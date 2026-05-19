@@ -81,6 +81,9 @@ let ensureInitialized () =
     else
         writeContext()
 
+let resetForCurrentWorld () =
+    resetForHeap()
+
 let installInContext () =
     ensureInitialized()
 

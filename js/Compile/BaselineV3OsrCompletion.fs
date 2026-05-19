@@ -50,7 +50,7 @@ let private tryHeapPointerInKnownSpace (bits: int64) : nativeint option =
 
 let tryReadPromiseStateValue (bits: int64) : (int * int64) option =
     try
-        let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         match tryHeapPointerInKnownSpace bits with
         | Some ptr when Marshal.ReadByte(ptr) = Js.Value.Tagged.HeapTag.Object ->
             let header = Marshal.ReadInt32(ptr)
@@ -58,7 +58,7 @@ let tryReadPromiseStateValue (bits: int64) : (int * int64) option =
             if slots >= 8 && Marshal.ReadInt32(ptr + 32n) = Js.Runtime.Promise.PromiseMarkerVal then
                 let stateRaw = Marshal.ReadInt32(ptr + 8n)
                 let state = if Js.Value.Tagged.isSmi stateRaw then stateRaw >>> 3 else stateRaw
-                let value = int64 (Marshal.ReadInt32(ptr + 12n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let value = int64 (Marshal.ReadInt32(ptr + 12n)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 Some(state, value)
             else None
         | _ -> None
@@ -78,7 +78,7 @@ let tryReadThrowCompletion (throwCompletionMarker: int) (bits: int64) : int64 op
                 let markerBits = int64 (Marshal.ReadInt32(abs + 8n))
                 let markerRaw = int32 markerBits
                 if (markerRaw &&& 7) = int Js.Value.Tagged.Tag.Smi && (markerRaw >>> 3) = throwCompletionMarker then
-                    Some(int64 (Marshal.ReadInt32(abs + 12n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
+                    Some(int64 (Marshal.ReadInt32(abs + 12n)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
                 else None
             else None
         | _ -> None

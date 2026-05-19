@@ -1,0 +1,411 @@
+/// GC-mode QuoteLang String prototype methods.
+///
+/// This is intentionally written over opaque JsHeap string operations. The
+/// managed side compiles and enters the installer, but it does not decode JS
+/// values or string heap layout for these methods.
+module Js.QuoteLang.StringRuntime
+
+open Microsoft.FSharp.Quotations
+module Float = Js.QuoteLang.Float
+module JsArgs = Js.QuoteLang.JsArgs
+module JsHeap = Js.QuoteLang.JsHeap
+module JsObjectDef = Js.QuoteLang.JsObjectDef
+
+type StringPrototypeBrand = StringPrototypeBrand
+
+let prototypeMethodsQuotation : Expr<JsHeap.Value> =
+    <@
+        let rec isUndefined (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.undefined
+
+        and usable (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind <> JsHeap.ValueKind.undefined && kind <> JsHeap.ValueKind.null_
+
+        and toIntegerOr (fallback: int64) (value: JsHeap.Value) =
+            if isUndefined value then
+                fallback
+            else
+                Float.toInt (JsHeap.float64Bits value)
+
+        and clamp (lo: int64) (hi: int64) (value: int64) =
+            let mutable result = value
+            if result < lo then
+                result <- lo
+            if result > hi then
+                result <- hi
+            result
+
+        and stringOf (value: JsHeap.Value) =
+            JsHeap.toString value
+
+        and emptyString () =
+            JsHeap.stringLiteral ""
+
+        and spaceString () =
+            JsHeap.stringLiteral " "
+
+        and charAtIndex (str: JsHeap.Value) (index: int64) =
+            JsHeap.stringSlice str index 1L
+
+        and sliceByLength (str: JsHeap.Value) (start: int64) (count: int64) =
+            JsHeap.stringSlice str start count
+
+        and equalAt (haystack: JsHeap.Value) (needle: JsHeap.Value) (start: int64) =
+            let needleLen = JsHeap.stringLength needle
+            let mutable j = 0L
+            let mutable same = true
+            while j < needleLen && same do
+                if JsHeap.stringCharCodeAt haystack (start + j) <> JsHeap.stringCharCodeAt needle j then
+                    same <- false
+                j <- j + 1L
+            same
+
+        and findFrom (haystack: JsHeap.Value) (needle: JsHeap.Value) (fromIndex: int64) =
+            let len = JsHeap.stringLength haystack
+            let needleLen = JsHeap.stringLength needle
+            let mutable result = -1L
+            if needleLen = 0L then
+                result <- clamp 0L len fromIndex
+            elif needleLen <= len then
+                let mutable i = clamp 0L len fromIndex
+                while i + needleLen <= len && result < 0L do
+                    if equalAt haystack needle i then
+                        result <- i
+                    i <- i + 1L
+            result
+
+        and stringAt (thisArg: JsHeap.Value) (indexArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let mutable index = toIntegerOr 0L indexArg
+            if index < 0L then
+                index <- len + index
+            if index < 0L || index >= len then
+                JsHeap.undefined()
+            else
+                charAtIndex str index
+
+        and stringCharAt (thisArg: JsHeap.Value) (indexArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let index = toIntegerOr 0L indexArg
+            if index < 0L || index >= len then
+                emptyString()
+            else
+                charAtIndex str index
+
+        and stringCharCodeAt (thisArg: JsHeap.Value) (indexArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let index = toIntegerOr 0L indexArg
+            if index < 0L || index >= len then
+                JsHeap.numberFromFloat64Bits 9221120237041090560L
+            else
+                JsHeap.int (JsHeap.stringCharCodeAt str index)
+
+        and stringCodePointAt (thisArg: JsHeap.Value) (indexArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let index = toIntegerOr 0L indexArg
+            if index < 0L || index >= len then
+                JsHeap.undefined()
+            else
+                JsHeap.int (JsHeap.stringCharCodeAt str index)
+
+        and stringSubstring (thisArg: JsHeap.Value) (startArg: JsHeap.Value) (endArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let mutable start = clamp 0L len (toIntegerOr 0L startArg)
+            let mutable finish = clamp 0L len (toIntegerOr len endArg)
+            if start > finish then
+                let tmp = start
+                start <- finish
+                finish <- tmp
+            sliceByLength str start (finish - start)
+
+        and stringSlice (thisArg: JsHeap.Value) (startArg: JsHeap.Value) (endArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let mutable start = toIntegerOr 0L startArg
+            let mutable finish = toIntegerOr len endArg
+            if start < 0L then
+                start <- len + start
+            if finish < 0L then
+                finish <- len + finish
+            start <- clamp 0L len start
+            finish <- clamp 0L len finish
+            if finish <= start then
+                emptyString()
+            else
+                sliceByLength str start (finish - start)
+
+        and stringSubstr (thisArg: JsHeap.Value) (startArg: JsHeap.Value) (lengthArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let mutable start = toIntegerOr 0L startArg
+            if start < 0L then
+                start <- len + start
+            start <- clamp 0L len start
+            let requested = toIntegerOr (len - start) lengthArg
+            let count = clamp 0L (len - start) requested
+            sliceByLength str start count
+
+        and stringIndexOf (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (fromArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let needle = stringOf searchArg
+            let len = JsHeap.stringLength str
+            let start = clamp 0L len (toIntegerOr 0L fromArg)
+            JsHeap.int (findFrom str needle start)
+
+        and stringLastIndexOf (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (fromArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let needle = stringOf searchArg
+            let len = JsHeap.stringLength str
+            let needleLen = JsHeap.stringLength needle
+            let fromIndex = clamp 0L len (toIntegerOr len fromArg)
+            let mutable result = -1L
+            if needleLen = 0L then
+                result <- fromIndex
+            elif needleLen <= len then
+                let maxStart = if fromIndex > len - needleLen then len - needleLen else fromIndex
+                let mutable i = 0L
+                while i <= maxStart do
+                    if equalAt str needle i then
+                        result <- i
+                    i <- i + 1L
+            JsHeap.int result
+
+        and stringToUpperCase (thisArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let mutable out = emptyString()
+            let mutable i = 0L
+            while i < len do
+                let mutable code = JsHeap.stringCharCodeAt str i
+                if code >= 97L && code <= 122L then
+                    code <- code - 32L
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                i <- i + 1L
+            out
+
+        and stringToLowerCase (thisArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let mutable out = emptyString()
+            let mutable i = 0L
+            while i < len do
+                let mutable code = JsHeap.stringCharCodeAt str i
+                if code >= 65L && code <= 90L then
+                    code <- code + 32L
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                i <- i + 1L
+            out
+
+        and isTrimCode (code: int64) =
+            code <= 32L
+
+        and stringTrim (thisArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let mutable start = 0L
+            while start < len && isTrimCode (JsHeap.stringCharCodeAt str start) do
+                start <- start + 1L
+            let mutable finish = len
+            while finish > start && isTrimCode (JsHeap.stringCharCodeAt str (finish - 1L)) do
+                finish <- finish - 1L
+            sliceByLength str start (finish - start)
+
+        and stringTrimStart (thisArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let mutable start = 0L
+            while start < len && isTrimCode (JsHeap.stringCharCodeAt str start) do
+                start <- start + 1L
+            sliceByLength str start (len - start)
+
+        and stringTrimEnd (thisArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let mutable finish = len
+            while finish > 0L && isTrimCode (JsHeap.stringCharCodeAt str (finish - 1L)) do
+                finish <- finish - 1L
+            sliceByLength str 0L finish
+
+        and stringStartsWith (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (positionArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let needle = stringOf searchArg
+            let len = JsHeap.stringLength str
+            let needleLen = JsHeap.stringLength needle
+            let start = clamp 0L len (toIntegerOr 0L positionArg)
+            JsHeap.bool (start + needleLen <= len && equalAt str needle start)
+
+        and stringEndsWith (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (lengthArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let needle = stringOf searchArg
+            let len = JsHeap.stringLength str
+            let needleLen = JsHeap.stringLength needle
+            let finish = clamp 0L len (toIntegerOr len lengthArg)
+            let start = finish - needleLen
+            JsHeap.bool (start >= 0L && equalAt str needle start)
+
+        and stringIncludes (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (positionArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let needle = stringOf searchArg
+            let len = JsHeap.stringLength str
+            let start = clamp 0L len (toIntegerOr 0L positionArg)
+            JsHeap.bool (findFrom str needle start >= 0L)
+
+        and stringConcat (thisArg: JsHeap.Value) =
+            let args = JsArgs.current()
+            let argc = JsArgs.count args
+            let mutable out = stringOf thisArg
+            let mutable i = 0L
+            while i < argc do
+                out <- JsHeap.concat out (stringOf (JsArgs.at args i))
+                i <- i + 1L
+            out
+
+        and stringRepeat (thisArg: JsHeap.Value) (countArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let count = toIntegerOr 0L countArg
+            let repeatCount = if count > 0L then count else 0L
+            let mutable out = emptyString()
+            let mutable i = 0L
+            while i < repeatCount do
+                out <- JsHeap.concat out str
+                i <- i + 1L
+            out
+
+        and repeatFill (fill: JsHeap.Value) (count: int64) =
+            let fillLen = JsHeap.stringLength fill
+            let mutable out = emptyString()
+            if fillLen > 0L then
+                let mutable i = 0L
+                while i < count do
+                    out <- JsHeap.concat out (charAtIndex fill (i % fillLen))
+                    i <- i + 1L
+            out
+
+        and stringPadStart (thisArg: JsHeap.Value) (targetArg: JsHeap.Value) (fillArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let target = toIntegerOr 0L targetArg
+            if target <= len then
+                str
+            else
+                let fill = if isUndefined fillArg then spaceString() else stringOf fillArg
+                let pad = repeatFill fill (target - len)
+                JsHeap.concat pad str
+
+        and stringPadEnd (thisArg: JsHeap.Value) (targetArg: JsHeap.Value) (fillArg: JsHeap.Value) =
+            let str = stringOf thisArg
+            let len = JsHeap.stringLength str
+            let target = toIntegerOr 0L targetArg
+            if target <= len then
+                str
+            else
+                let fill = if isUndefined fillArg then spaceString() else stringOf fillArg
+                let pad = repeatFill fill (target - len)
+                JsHeap.concat str pad
+
+        let stringProto = JsHeap.intrinsicStringPrototype()
+        if usable stringProto then
+            JsObjectDef.ofValue<StringPrototypeBrand> stringProto
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "at")
+                    (JsHeap.nameLiteral "String.prototype.at")
+                    stringAt
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "charAt")
+                    (JsHeap.nameLiteral "String.prototype.charAt")
+                    stringCharAt
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "charCodeAt")
+                    (JsHeap.nameLiteral "String.prototype.charCodeAt")
+                    stringCharCodeAt
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "codePointAt")
+                    (JsHeap.nameLiteral "String.prototype.codePointAt")
+                    stringCodePointAt
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "substring")
+                    (JsHeap.nameLiteral "String.prototype.substring")
+                    stringSubstring
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "slice")
+                    (JsHeap.nameLiteral "String.prototype.slice")
+                    stringSlice
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "substr")
+                    (JsHeap.nameLiteral "String.prototype.substr")
+                    stringSubstr
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "indexOf")
+                    (JsHeap.nameLiteral "String.prototype.indexOf")
+                    stringIndexOf
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "lastIndexOf")
+                    (JsHeap.nameLiteral "String.prototype.lastIndexOf")
+                    stringLastIndexOf
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "toUpperCase")
+                    (JsHeap.nameLiteral "String.prototype.toUpperCase")
+                    stringToUpperCase
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "toLowerCase")
+                    (JsHeap.nameLiteral "String.prototype.toLowerCase")
+                    stringToLowerCase
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "trim")
+                    (JsHeap.nameLiteral "String.prototype.trim")
+                    stringTrim
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "trimStart")
+                    (JsHeap.nameLiteral "String.prototype.trimStart")
+                    stringTrimStart
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "trimLeft")
+                    (JsHeap.nameLiteral "String.prototype.trimLeft")
+                    stringTrimStart
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "trimEnd")
+                    (JsHeap.nameLiteral "String.prototype.trimEnd")
+                    stringTrimEnd
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "trimRight")
+                    (JsHeap.nameLiteral "String.prototype.trimRight")
+                    stringTrimEnd
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "startsWith")
+                    (JsHeap.nameLiteral "String.prototype.startsWith")
+                    stringStartsWith
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "endsWith")
+                    (JsHeap.nameLiteral "String.prototype.endsWith")
+                    stringEndsWith
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "includes")
+                    (JsHeap.nameLiteral "String.prototype.includes")
+                    stringIncludes
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "concat")
+                    (JsHeap.nameLiteral "String.prototype.concat")
+                    stringConcat
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "repeat")
+                    (JsHeap.nameLiteral "String.prototype.repeat")
+                    stringRepeat
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "padStart")
+                    (JsHeap.nameLiteral "String.prototype.padStart")
+                    stringPadStart
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "padEnd")
+                    (JsHeap.nameLiteral "String.prototype.padEnd")
+                    stringPadEnd
+                |> ignore
+            stringProto
+        else
+            JsHeap.undefined()
+    @>

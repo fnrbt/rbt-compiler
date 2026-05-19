@@ -148,10 +148,18 @@ let movzxRegByte (dst: Reg) (src: Reg) = rr2Op 0xB6uy dst src
 let leaRegSib (dst: Reg) (baseReg: Reg) (index: Reg) (scale: int) =
     let s = match scale with 1 -> 0 | 2 -> 1 | 4 -> 2 | 8 -> 3
                            | _ -> failwithf "Invalid scale %d" scale
-    [| rex 1 (hi dst) (hi index) (hi baseReg)
-       0x8Duy
-       modrm 0b00 (lo dst) 0b100  // Rm=100 → SIB follows
-       byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg) |]
+    let baseLo = lo baseReg
+    // In SIB addressing, mod=00/base=101 means "no base + disp32", not RBP/R13.
+    // Use mod=01 with a zero displacement for [rbp + index*scale] and
+    // [r13 + index*scale].
+    let needsDisp0 = baseLo = 5
+    let md = if needsDisp0 then 0b01 else 0b00
+    let prefix =
+        [| rex 1 (hi dst) (hi index) (hi baseReg)
+           0x8Duy
+           modrm md (lo dst) 0b100  // Rm=100 -> SIB follows
+           byte ((s <<< 6) ||| ((lo index) <<< 3) ||| baseLo) |]
+    if needsDisp0 then Array.append prefix [| 0uy |] else prefix
 
 // ============================================================================
 // Call and Jump

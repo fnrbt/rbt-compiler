@@ -5,7 +5,7 @@ open System.Runtime.InteropServices
 open Js.Compile.BaselineV3OsrTypes
 
 let readSnapshotArraySlot (arrayBits: int64) (idx: int) =
-    try Js.Runtime.Builtins.arr_get arrayBits (int64 (Js.Value.Tagged.mkSmi idx)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+    try Js.Runtime.Builtins.arr_get arrayBits (int64 (Js.Value.Tagged.mkSmi idx)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
     with _ -> int64 Js.Value.Tagged.jsUndefined
 
 let rec private closureValueFromSnapshot
@@ -39,14 +39,14 @@ and captureAtomFromSnapshot
     | OsrCaptureThis ->
         let thisBits = readSnapshotArraySlot snapshotBits 2
         if thisBits = int64 Js.Value.Tagged.jsUndefined then
-            Js.Runtime.NetRuntime.getGlobalThis() |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            Js.Runtime.LegacyManagedRuntime.getGlobalThis() |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
         else thisBits
     | OsrCaptureArg idx -> readSnapshotArraySlot (readSnapshotArraySlot snapshotBits 6) idx
     | OsrCaptureLocal idx -> readSnapshotArraySlot (readSnapshotArraySlot snapshotBits 4) idx
     | OsrCaptureCapture idx -> readSnapshotArraySlot (readSnapshotArraySlot snapshotBits 9) idx
     | OsrCaptureEval idx -> readSnapshotArraySlot (readSnapshotArraySlot snapshotBits 8) idx
     | OsrCaptureControl idx -> readSnapshotArraySlot (readSnapshotArraySlot snapshotBits 7) idx
-    | OsrCaptureGlobalThis -> Js.Runtime.NetRuntime.getGlobalThis() |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+    | OsrCaptureGlobalThis -> Js.Runtime.LegacyManagedRuntime.getGlobalThis() |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
     | OsrCaptureEnv ->
         match plan.OriginalEnvCaptures with
         | Some caps -> caps |> List.map (captureAtomFromSnapshot createClosure boxCache createBox pointInfo snapshotBits awaitedValue plan) |> List.toArray |> createClosure 0
@@ -60,7 +60,7 @@ and captureAtomFromSnapshot
             if raw <> 0 && Js.Value.Tagged.isHeap raw then
                 try
                     let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
-                    int64 (Marshal.ReadInt32(ptr + nativeint (16 + idx * 4))) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    int64 (Marshal.ReadInt32(ptr + nativeint (16 + idx * 4))) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 with _ -> int64 Js.Value.Tagged.jsUndefined
             else int64 Js.Value.Tagged.jsUndefined
     | OsrCaptureAsyncPromise -> readSnapshotArraySlot snapshotBits 10
@@ -79,10 +79,10 @@ and captureAtomFromSnapshot
             boxCache.[label] <- bits
             bits
     | OsrCaptureProperty(OsrCaptureGlobalThis, name) ->
-        Js.Runtime.NetRuntime.getGlobalProperty name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
     | OsrCaptureProperty(baseAtom, name) ->
         let baseBits = captureAtomFromSnapshot createClosure boxCache createBox pointInfo snapshotBits awaitedValue plan baseAtom
         let keyBits = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(name).Bits)
-        try Js.Runtime.Builtins.obj_get_by_name baseBits keyBits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        try Js.Runtime.Builtins.obj_get_by_name baseBits keyBits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
         with _ -> int64 Js.Value.Tagged.jsUndefined
     | OsrCaptureUnresolved label -> invalidOp (sprintf "unresolved OSR capture reached snapshot materialization: %s" label)

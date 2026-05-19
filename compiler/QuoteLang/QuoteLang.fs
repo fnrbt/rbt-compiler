@@ -83,6 +83,10 @@ let numToStr (absPtr: int64) : int64 = 0L
 [<QuoteBuiltin>]
 let regexVmRun (bcBase: int64) (bcLen: int64) (strOff: int32) (flags: int64) (sp: int64) (numSlots: int64) (capsBase: int64) (stackBase: int64) : int64 = 0L
 
+/// Regex exec helper implemented in JIT-compiled QuoteLang, not managed code.
+[<QuoteBuiltin>]
+let regex_exec_from (reOff: int32) (strOff: int32) (fromPos: int32) : Val = 0
+
 /// Managed linear regex fast path for regular-subset patterns.
 [<QuoteBuiltin>]
 let regex_linear_exec (reOff: int32) (strOff: int32) (fromPos: int32) : Val = 0

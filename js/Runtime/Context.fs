@@ -243,7 +243,11 @@ type RuntimeContext =
     val mutable DynPropEntriesBase: int64         // [576:8] dense DynamicPropEntry array
     val mutable DynPropEntryCapacity: int64       // [584:8] entry capacity
     val mutable DynPropCount: int64               // [592:8] used entry count
-
+    val mutable JsonParseNext: int64              // [600:8] next input offset from JSON parser helpers
+    val mutable JsonParseSourceSlot: int64        // [608:8] native root slot for active JSON source string
+    val mutable FetchResponseFactory: int64       // [616:8] bridge-private function value for fetch response construction
+    val mutable FetchCompleteHandler: int64       // [624:8] bridge-private function value for fetch/XHR completion dispatch
+    val mutable WsDispatchHandler: int64          // [632:8] bridge-private function value for WebSocket event dispatch
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
     let AllocPtr = 0L
@@ -340,7 +344,11 @@ module ContextOffsets =
     let DynPropEntriesBase = 576L
     let DynPropEntryCapacity = 584L
     let DynPropCount = 592L
-
+    let JsonParseNext = 600L
+    let JsonParseSourceSlot = 608L
+    let FetchResponseFactory = 616L
+    let FetchCompleteHandler = 624L
+    let WsDispatchHandler = 632L
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
     let PreviousHandler = 0L   // Previous handler frame or 0
@@ -356,7 +364,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 600
+let ContextSize = 640
 
 [<Literal>]
 let NativeDynamicPropBucketCapacity = 1 <<< 22
@@ -580,3 +588,17 @@ module ICState =
 
 /// Size of polymorphic IC data
 let PolyICDataSize = Marshal.SizeOf<PolyICData>()
+
+/// Native IC arena stride.  Each slot stores the 72-byte PolyICData payload
+/// followed by B4 per-name metadata used by threaded IC words.
+[<Literal>]
+let ICDataSlotSize = 88
+
+[<Literal>]
+let ICDataNameStrOffset = 72
+
+[<Literal>]
+let ICDataNameMagicOffset = 76
+
+[<Literal>]
+let ICDataPropHashOffset = 80

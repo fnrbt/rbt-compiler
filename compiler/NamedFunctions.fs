@@ -12,6 +12,18 @@ open Js.QuoteLang.Compile    // Compiler
 /// Alias for HighLang to avoid conflicts with Quotations.Expr
 module HL = Js.IR.HighLang
 
+let private typeEnvForParams (parameters: Var list) : TypeEnv =
+    let pairs =
+        parameters
+        |> List.map (fun p ->
+            let id = Js.IR.Ident.gen p.Name
+            p, id)
+    {
+        Types = parameters |> List.map (fun p -> p.Name, TInt64) |> Map.ofList
+        VarIds = pairs |> Map.ofList
+        NameIds = pairs |> List.map (fun (p, id) -> p.Name, id) |> Map.ofList
+    }
+
 // ============================================================================
 // Free variable analysis
 // ============================================================================
@@ -136,10 +148,7 @@ let compileFunctionBody (expr: Expr) : string list * HL.Expr =
     let (parameters, body) = extractLambdaParams expr
 
     // Create environment with parameters
-    let paramEnv =
-        parameters
-        |> List.map (fun p -> (p.Name, TInt64))
-        |> Map.ofList
+    let paramEnv = typeEnvForParams parameters
 
     // Compile body with parameters in scope
     let (stmt, _, _) = compileExpr paramEnv body
@@ -161,10 +170,7 @@ let compileToProgram (expr: Expr) : HL.Module =
     let funDefs = lifted.Functions |> List.map (fun lf ->
         // All params = original params + captured free vars
         let allParams = lf.Params @ lf.FreeVars
-        let paramEnv =
-            allParams
-            |> List.map (fun p -> (p.Name, TInt64))
-            |> Map.ofList
+        let paramEnv = typeEnvForParams allParams
 
         // Use context-aware compilation for function bodies (they may call other local funcs)
         let ctx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
@@ -173,7 +179,7 @@ let compileToProgram (expr: Expr) : HL.Module =
     )
 
     // Compile main expression with local function context
-    let mainCtx = { TypeEnv = Map.empty; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
+    let mainCtx = { TypeEnv = typeEnvForParams []; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
     let (mainStmt, _) = compileStmtWithCtx mainCtx lifted.Main
 
     if List.isEmpty funDefs then
@@ -198,20 +204,14 @@ let compileNamedFunction (name: string) (expr: Expr) : HL.Module =
     // Compile lifted functions
     let localFunDefs = lifted.Functions |> List.map (fun lf ->
         let allParams = lf.Params @ lf.FreeVars
-        let paramEnv =
-            allParams
-            |> List.map (fun p -> (p.Name, TInt64))
-            |> Map.ofList
+        let paramEnv = typeEnvForParams allParams
         let ctx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
         let (stmt, _) = compileStmtWithCtx ctx lf.Body
         (Js.IR.Ident.gen lf.Name, allParams |> List.map (fun p -> Js.IR.Ident.gen p.Name), None, stmt)
     )
 
     // Compile main function body
-    let paramEnv =
-        parameters
-        |> List.map (fun p -> (p.Name, TInt64))
-        |> Map.ofList
+    let paramEnv = typeEnvForParams parameters
     let mainCtx = { TypeEnv = paramEnv; LocalFuncs = localFuncNames; FuncFreeVars = funcFreeVars }
     let (mainBody, _) = compileStmtWithCtx mainCtx lifted.Main
 

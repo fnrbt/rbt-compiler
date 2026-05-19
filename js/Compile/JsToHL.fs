@@ -8,7 +8,7 @@ open Js.Lang.Ast
 open System.Runtime.InteropServices
 open Js.Runtime.Context
 module Builtins = Js.Runtime.Builtins
-module NetRuntime = Js.Runtime.NetRuntime
+module LegacyManagedRuntime = Js.Runtime.LegacyManagedRuntime
 open Js.IR.Types
 open Js.IR.Ident
 module Id = Js.IR.Ident
@@ -22,7 +22,7 @@ extern nativeint private icArenaMmap(nativeint addr, unativeint length, int prot
 // ============================================================================
 
 // Global Name Registry removed — globals now live on globalThis and are
-// discovered dynamically from the globalStore (NetRuntime).
+// discovered dynamically from the globalStore (LegacyManagedRuntime).
 
 // ============================================================================
 // Special Values (tagged value representation)
@@ -174,7 +174,7 @@ type ShapeRegistryAdapter(registry: Js.Object.Shape.ShapeRegistry) =
 /// Keep IC data in one contiguous native reservation so runtime bounds checks and GC
 /// invalidation can treat it as a single region.
 type ICDataAllocator() =
-    let slotSize = 80  // 72 bytes IC data + 4 bytes propNameStr + 4 bytes padding
+    let slotSize = ICDataSlotSize  // 72 bytes IC data + B4 per-name metadata
     let arenaReservationSize = 1024L * 1024L * 1024L  // 1GB virtual reservation
     let arenaSlots = int (arenaReservationSize / int64 slotSize)
 
@@ -323,6 +323,11 @@ let private liveHostGlobalNames : Set<string> =
         "history"
         "screen"
         "fetch"
+        "Headers"
+        "Request"
+        "Response"
+        "XMLHttpRequest"
+        "WebSocket"
         "localStorage"
         "sessionStorage"
         "requestAnimationFrame"
@@ -339,7 +344,7 @@ let private resolveName (ctx: CompileCtx) (name: string) : Ident =
 
 /// Get current globals from prelude store
 let private getPreludeGlobals () : Map<string, int64> =
-    Js.Runtime.NetRuntime.getGlobalStore()
+    Js.Runtime.LegacyManagedRuntime.getGlobalStore()
 
 let private makeCtx (shapes: ShapeRegistryAdapter) =
     { FreshCounter = ref 0
@@ -1884,10 +1889,10 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
                     opre @ [HL.Set(objTmp, o)] @ mPre @ [HL.Set(methodTmp, mExpr)]
                     @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var methodTmp; HL.Var objTmp; argsArr]))])
             else
-                let (argExprs, argsPre) = compileArgsSequential ctx args
+                let (argsArr, argsPre) = buildSpreadArgs ctx args
                 (HL.Var resultTmp,
                     opre @ [HL.Set(objTmp, o)] @ mPre @ [HL.Set(methodTmp, mExpr)]
-                    @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var objTmp] @ argExprs))])
+                    @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var methodTmp; HL.Var objTmp; argsArr]))])
 
     | EProperty(obj, methodName) ->
         let (o, opre) = compileExpr ctx obj
@@ -1900,9 +1905,9 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
             (HL.Var resultTmp, opre @ [HL.Set(objTmp, o)] @ mPre @ [HL.Set(methodTmp, mExpr)]
                 @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var methodTmp; HL.Var objTmp; argsArr]))])
         else
-            let (argExprs, argsPre) = compileArgsSequential ctx args
+            let (argsArr, argsPre) = buildSpreadArgs ctx args
             (HL.Var resultTmp, opre @ [HL.Set(objTmp, o)] @ mPre @ [HL.Set(methodTmp, mExpr)]
-                @ argsPre @ [HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var objTmp] @ argExprs))])
+                @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var methodTmp; HL.Var objTmp; argsArr]))])
 
     // Index call: obj[expr](args)
     | EIndex(obj, idx) ->
@@ -1927,7 +1932,7 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
                     HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var methodTmp; HL.Var thisTmp; argsArr]))
                 ])
         else
-            let (argExprs, argsPre) = compileArgsSequential ctx args
+            let (argsArr, argsPre) = buildSpreadArgs ctx args
             (HL.Var resultTmp,
                 opre @ ipre @ [
                     HL.Set(objTmp, o)
@@ -1936,7 +1941,7 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
                     HL.Set(methodTmp, mExpr)
                     HL.Set(thisTmp, HL.Var objTmp)
                 ] @ argsPre @ [
-                    HL.Set(resultTmp, HL.Call(HL.Var methodTmp, [HL.Var thisTmp] @ argExprs))
+                    HL.Set(resultTmp, HL.Builtin("fn_apply", [HL.Var methodTmp; HL.Var thisTmp; argsArr]))
                 ])
 
     // General call: expr(args) → call with globalThis as __this (sloppy mode)
@@ -1948,9 +1953,9 @@ and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.
             let resultTmp = fresh ctx "call"
             (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [f; callThis; argsArr]))])
         else
-            let (argExprs, argsPre) = compileArgsSequential ctx args
+            let (argsArr, argsPre) = buildSpreadArgs ctx args
             let resultTmp = fresh ctx "call"
-            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Call(f, [callThis] @ argExprs))])
+            (HL.Var resultTmp, fpre @ argsPre @ [HL.Set(resultTmp, HL.Builtin("fn_apply", [f; callThis; argsArr]))])
 
 // ============================================================================
 // New Expression Compilation

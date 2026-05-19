@@ -7,7 +7,8 @@ open Js.Asm.Jit
 type InvokeApply = JitCompiler -> int64 -> int64 -> int64 -> int64
 
 let tryPromisePtr (promiseBits: int64) : nativeint option =
-    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue promiseBits
+    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "BaselineV3OsrPromise.tryPromisePtr"
+    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue promiseBits
     let raw = int32 bits
     if raw <> 0 && Js.Value.Tagged.isHeap raw then
         try
@@ -20,7 +21,7 @@ let tryPromisePtr (promiseBits: int64) : nativeint option =
     else None
 
 let isFunctionBits (bits: int64) =
-    let raw = int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits)
+    let raw = int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits)
     raw <> 0 && Js.Value.Tagged.isHeap raw && int (Js.Value.Tagged.readHeapTagVal raw) = 3
 
 let trySetContinuation (promiseBits: int64) (closureBits: int64) : bool =
@@ -37,10 +38,10 @@ let promiseStateFromPtr (ptr: nativeint) =
     if Js.Value.Tagged.isSmi stateRaw then stateRaw >>> 3 else stateRaw
 
 let promiseValueFromPtr (ptr: nativeint) =
-    int64 (Marshal.ReadInt32(ptr + 12n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+    int64 (Marshal.ReadInt32(ptr + 12n)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
 
 let promiseChildrenFromPtr (ptr: nativeint) =
-    int64 (Marshal.ReadInt32(ptr + 20n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+    int64 (Marshal.ReadInt32(ptr + 20n)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
 
 let detachChildren promiseBits =
     match tryPromisePtr promiseBits with
@@ -79,7 +80,7 @@ let private forEachChild childrenBits processChild =
             let rawLen = int32 lenBits
             let len = if (rawLen &&& 7) = int Js.Value.Tagged.Tag.Smi then rawLen >>> 3 else 0
             for i = 0 to max 0 (len - 1) do
-                let childBits = Js.Runtime.Builtins.arr_get childrenBits (int64 (Js.Value.Tagged.mkSmi i)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let childBits = Js.Runtime.Builtins.arr_get childrenBits (int64 (Js.Value.Tagged.mkSmi i)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 processChild childBits
 
 let settleRaw (tierUpJit: JitCompiler option) (invokeApplyOpt: InvokeApply option) (settledState: int) (promiseBits: int64) (settledBits: int64) : bool =
@@ -100,7 +101,7 @@ let settleRaw (tierUpJit: JitCompiler option) (invokeApplyOpt: InvokeApply optio
                     | None -> ()
                     | Some childPtr ->
                         let handlerSlot = if stateToWrite = Js.Runtime.Promise.StateResolved then 24n else 28n
-                        let handler = int64 (Marshal.ReadInt32(childPtr + handlerSlot)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        let handler = int64 (Marshal.ReadInt32(childPtr + handlerSlot)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         if traceEnabled() then
                             eprintfn "[blv3-osr-outer-child] child=0x%X state=%d handler=0x%X isFn=%b" (uint64 childBits) stateToWrite (uint64 handler) (isFunctionBits handler)
                         if isFunctionBits handler then
@@ -137,7 +138,7 @@ let notifySettled (tierUpJit: JitCompiler option) (invokeApplyOpt: InvokeApply o
             let childState = promiseStateFromPtr childPtr
             if childState = Js.Runtime.Promise.StatePending then
                 let handlerSlot = if settledState = Js.Runtime.Promise.StateResolved then 24n else 28n
-                let handler = int64 (Marshal.ReadInt32(childPtr + handlerSlot)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let handler = int64 (Marshal.ReadInt32(childPtr + handlerSlot)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 if isFunctionBits handler then
                     match tierUpJit, invokeApplyOpt with
                     | Some jit, Some invokeApply ->

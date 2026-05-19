@@ -108,7 +108,7 @@ let allocPtrReg = Reg.R12
 let heapBaseReg = Reg.R14
 
 /// Context size (must match Context.fs ContextSize)
-let contextSize = 600
+let contextSize = 640
 
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
@@ -2413,11 +2413,6 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.subImm32 Reg.RAX contextSize)
         ]
 
-    // Float-to-string via managed trampoline (numToStr)
-    // Context offset 336 = NumToStrFuncPtr
-    | LowBuiltin("num_to_str"), [absPtr] ->
-        genManagedCall ctx absPtr 336
-
     // JS semantics operations
     | LowJsOp(JsAdd), [a; b] ->
         let slowAddr = BuiltinRegistry.getAddress builtins "js_add_slow"
@@ -3913,11 +3908,47 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
     | LowBuiltin("load_exn_value"), _ ->
         loadContextField Reg.RAX 192  // Context.ExceptionValue
 
-    // Load globalThis from context — 32-bit load, zero-extends to 64-bit
-    // Must load at runtime (not bake as immediate) since GC can move globalThis
+    // Load globalThis from context and canonicalize it in generated code.
+    // Must load at runtime (not bake as immediate) since GC can move globalThis.
+    // QuoteLang install code can keep this value live across calls that normalize
+    // context.GlobalThis internally, so returning the raw forwarded offset can
+    // leak stale heap offsets into global properties such as window/self.
     | LowBuiltin("load_global_this"), _ ->
         let disp = 136 - contextSize  // ContextOffsets.GlobalThis=136
-        Instr(mov32RegMemDisp32 Reg.RAX heapBaseReg disp)
+        let entry = freshGuardLabel "load_global_this"
+        let checkNonNull = freshGuardLabel "load_global_this_non_null"
+        let checkForward = freshGuardLabel "load_global_this_forward_check"
+        let forwarded = freshGuardLabel "load_global_this_forwarded"
+        let doneLabel = freshGuardLabel "load_global_this_done"
+        LabelBlock [
+            (entry, seqList [
+                Instr(mov32RegMemDisp32 Reg.RAX heapBaseReg disp)
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(andImm32 Reg.RDX 7)
+                Br(Cond.CNotZero Reg.RDX, doneLabel, checkNonNull)
+            ])
+            (checkNonNull,
+                Br(Cond.CZero Reg.RAX, doneLabel, checkForward))
+            (checkForward, seqList [
+                Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                Instr(X64.addRegReg Reg.RCX heapBaseReg)
+                Instr(movzxRegMemByte Reg.RDX Reg.RCX)
+                Instr(X64.subImm32 Reg.RDX 7)
+                Br(Cond.CZero Reg.RDX, forwarded, doneLabel)
+            ])
+            (forwarded, seqList [
+                Instr(mov32RegMemDisp32 Reg.RAX Reg.RCX 4)
+                Instr(movMemDisp32Reg32 heapBaseReg (int32 disp) Reg.RAX)
+                Goto checkNonNull
+            ])
+            (doneLabel, Nil)
+        ]
+
+    | LowBuiltin("load_array_prototype"), _ ->
+        loadContextField Reg.RAX 224  // ContextOffsets.ArrayProtoAddr
+
+    | LowBuiltin("load_string_prototype"), _ ->
+        loadContextField Reg.RAX 200  // ContextOffsets.StringProtoAddr
 
     // Pre-compiled builtins - look up address and generate call
     // Must save/restore caller-saved registers (R8-R11, RDX) since builtins clobber them
@@ -3934,12 +3965,10 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                 Instr(X64.push Reg.RCX)
             ])
         let argBytes = List.length args * 8
-        let useRootChain =
-            match name with
-            | "arr_push" | "method_arr_push" | "arr_set" | "arr_alloc"
-            | "obj_set_prop" | "obj_set_by_val" | "obj_get_by_name" | "obj_get_by_val"
-            | "obj_create" | "obj_create_default" | "fn_apply" -> true
-            | _ -> false
+        // Only calls that can safepoint need to publish a temporary root frame.
+        // Register preservation is still unconditional because this is a normal
+        // call across the JIT/runtime ABI.
+        let useRootChain = BuiltinRegistry.maySafepoint builtins name
         if useRootChain then
             let rootLocs =
                 ctx.RootKinds

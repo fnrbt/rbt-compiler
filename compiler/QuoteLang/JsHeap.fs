@@ -1,0 +1,82 @@
+/// Opaque QuoteLang API for interacting with JS heap values.
+///
+/// Runtime code should use this module instead of inspecting JS tags or heap
+/// layout directly. The functions are markers: their bodies are never executed
+/// by managed code. QuoteLang lowering maps them to JIT runtime operations.
+module Js.QuoteLang.JsHeap
+
+[<Struct>]
+type Value = private Value of int64
+
+[<Struct>]
+type Name = private Name of int64
+
+module ValueKind =
+    let undefined = 0L
+    let null_ = 1L
+    let false_ = 2L
+    let true_ = 3L
+    let number = 4L
+    let string = 5L
+    let array = 6L
+    let object = 7L
+    let function_ = 8L
+    let other = 9L
+
+/// A `Name` is an opaque property-name handle. Runtime code must pass names
+/// through these handles so the lowering path can use the shape name-symbol
+/// machinery instead of treating property keys as ordinary strings.
+let undefined () : Value = failwith "QuoteLang marker"
+let null_ () : Value = failwith "QuoteLang marker"
+let bool (_value: bool) : Value = failwith "QuoteLang marker"
+let int (_value: int64) : Value = failwith "QuoteLang marker"
+/// Allocates a JS HeapNumber from raw IEEE754 float64 bits on the JIT heap.
+let numberFromFloat64Bits (_bits: int64) : Value = failwith "QuoteLang marker"
+let intValue (_value: Value) : int64 = failwith "QuoteLang marker"
+/// Coerces to Number and returns explicit IEEE754 float64 bits.
+let float64Bits (_value: Value) : int64 = failwith "QuoteLang marker"
+
+let nameLiteral (_name: string) : Name = failwith "QuoteLang marker"
+let stringLiteral (_value: string) : Value = failwith "QuoteLang marker"
+let functionValue (_function: 'fn) (_name: Name) : Value = failwith "QuoteLang marker"
+let toString (_value: Value) : Value = failwith "QuoteLang marker"
+let concat (_left: Value) (_right: Value) : Value = failwith "QuoteLang marker"
+let strictEquals (_left: Value) (_right: Value) : Value = failwith "QuoteLang marker"
+let sameValue (_left: Value) (_right: Value) : Value = failwith "QuoteLang marker"
+let kind (_value: Value) : int64 = failwith "QuoteLang marker"
+let stringLength (_value: Value) : int64 = failwith "QuoteLang marker"
+let stringCharCodeAt (_value: Value) (_index: int64) : int64 = failwith "QuoteLang marker"
+let stringSlice (_value: Value) (_start: int64) (_length: int64) : Value = failwith "QuoteLang marker"
+let stringFromCodeUnit (_codeUnit: int64) : Value = failwith "QuoteLang marker"
+
+let call (_fn: Value) (_thisArg: Value) (_argsArray: Value) : Value = failwith "QuoteLang marker"
+let call0 (_fn: Value) (_thisArg: Value) : Value = failwith "QuoteLang marker"
+let call1 (_fn: Value) (_thisArg: Value) (_arg0: Value) : Value = failwith "QuoteLang marker"
+let call2 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) : Value = failwith "QuoteLang marker"
+let call3 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) : Value = failwith "QuoteLang marker"
+let call4 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) (_arg3: Value) : Value = failwith "QuoteLang marker"
+let call5 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) (_arg3: Value) (_arg4: Value) : Value = failwith "QuoteLang marker"
+
+let globalThis () : Value = failwith "QuoteLang marker"
+let intrinsicArrayPrototype () : Value = failwith "QuoteLang marker"
+let intrinsicStringPrototype () : Value = failwith "QuoteLang marker"
+let newObject () : Value = failwith "QuoteLang marker"
+let newObjectWithPrototype (_prototype: Value) : Value = failwith "QuoteLang marker"
+let prototypeOf (_obj: Value) : Value = failwith "QuoteLang marker"
+let get (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
+let getByValue (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+let getOwnPropertyDescriptor (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+let set (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
+let setByValue (_obj: Value) (_key: Value) (_value: Value) : Value = failwith "QuoteLang marker"
+let defineOwnData (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
+let setGlobal (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
+
+let newArray (_length: int64) : Value = failwith "QuoteLang marker"
+let arrayPush (_array: Value) (_value: Value) : Value = failwith "QuoteLang marker"
+let arrayLength (_array: Value) : int64 = failwith "QuoteLang marker"
+let arrayGet (_array: Value) (_index: int64) : Value = failwith "QuoteLang marker"
+let arrayGetIndex (_array: Value) (_index: int64) : Value = failwith "QuoteLang marker"
+let arraySet (_array: Value) (_index: int64) (_value: Value) : Value = failwith "QuoteLang marker"
+let ownEnumerableStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
+let ownStringKeys (_obj: Value) : Value = failwith "QuoteLang marker"
+let getOwnValueByKey (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"

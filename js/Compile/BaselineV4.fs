@@ -122,8 +122,9 @@ type private ThreadedEmitter = {
     ShapeRegistry: Js.Object.Shape.ShapeRegistry option
     mutable StackBytes: int
     StackSizePatches: ResizeArray<int>
-    LocalRootBasePatches: ResizeArray<int>
+    LocalRootTablePatches: ResizeArray<int>
     LocalRootCountPatches: ResizeArray<int>
+    LocalRootDisps: ResizeArray<int32>
     ValueStackSlots: int
     ReturnPatches: ResizeArray<int>
     Labels: System.Collections.Generic.Dictionary<string, LabelTarget>
@@ -165,9 +166,11 @@ and private FunctionLayout = {
 let private builtinAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private binaryWordAddrCache = System.Collections.Generic.Dictionary<string * bool * bool, int64>()
 let private unaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+let private nullaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private binaryCachedWordAddrCache = System.Collections.Generic.Dictionary<string * bool * bool * int, int64>()
 let private unaryCachedWordAddrCache = System.Collections.Generic.Dictionary<string * int, int64>()
 let private stackCacheWordAddrCache = System.Collections.Generic.Dictionary<string * int, int64>()
+let private rootDispTableCache = Dictionary<int64, ResizeArray<int32 list * nativeint>>()
 
 let private baselineV4ActivationStubsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LAZY_THRESHOLD") = "0"
@@ -178,18 +181,19 @@ let private baselineV4ProfileEnabled () =
 let private baselineV4StackCacheEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_STACK_CACHE") = "1"
 
-/// Per-name monomorphic IC for global var read/write.  On by default — the
-/// slow path now populates the slot via `populateGlobalICSlotCallback`,
-/// which walks globalThis's shape descriptors directly and skips slot
-/// writes for getter properties.  That sidesteps the YT-bridge recursion
-/// bug (commit c6bc361, caused by ic_slow_get's accessor branch invoking
-/// `invoke_accessor_getter` and re-entering the global IC).  Set
-/// JS_BASELINE_V4_GLOBAL_IC=0 to disable for A/B comparison.
+/// Per-name monomorphic IC for global var read/write.  This is intentionally
+/// opt-in: runtime surface installation mutates globalThis heavily, and stale
+/// global binding slots can diverge from ordinary property reads.  The slow
+/// path is JIT-only, but the cache itself still needs stronger invalidation
+/// before it can be a default path again.
 let private globalICEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_GLOBAL_IC") <> "0"
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_GLOBAL_IC") = "1"
 
+/// Ordinary named-property monomorphic IC.  Keep this opt-in while runtime
+/// setup and minor-GC forwarding can still leave cached object/property reads
+/// observing stale heap offsets across page worlds.
 let private baselineV4MonoICEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_MONOIC") <> "0"
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_MONOIC") = "1"
 
 let private baselineV4ProfileNodeStatsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE_NODES") = "1"
@@ -326,6 +330,7 @@ let private exprEmitNodeKind expr =
     | EDelete(_, key) -> sprintf "expr.delete.%s" (propertyKeyKind key)
     | ECall(ERead(_, _, false), Some _, _, Method, _) -> "expr.call.methodRead"
     | ECall(_, _, _, kind, _) -> sprintf "expr.call.%s" (callKindName kind)
+    | EBuiltinCall(name, _) -> sprintf "expr.builtin.%s" name
     | EAwait _ -> "expr.await"
     | EYield None -> "expr.yield.none"
     | EYield(Some _) -> "expr.yield.value"
@@ -416,40 +421,14 @@ let private formatEmitNodeStats (stats: EmitNodeStats) =
     |> Seq.toList
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type private ForInKeysDelegate = delegate of int64 -> int64
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type private PropertyGetStringKeyDelegate = delegate of int64 * int64 -> int64
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type private AddDelegate = delegate of int64 * int64 -> int64
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type private TypeofDelegate = delegate of int64 -> int64
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type private NumberLiteralDelegate = delegate of int64 -> int64
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type private ReferenceErrorObjectDelegate = delegate of unit -> int64
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type private TracePositionDelegate = delegate of int64 * int64 * int64 -> int64
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type private RawCallTraceDelegate = delegate of int64 * int64 * int64 * int64 -> int64
 
-let mutable private forInKeysDelegate: ForInKeysDelegate = null
-let mutable private globalBindingReadDelegate: PropertyGetStringKeyDelegate = null
-let mutable private globalVarDeclareDelegate: PropertyGetStringKeyDelegate = null
-let mutable private addDelegate: AddDelegate = null
-let mutable private typeofDelegate: TypeofDelegate = null
-let mutable private numberLiteralDelegate: NumberLiteralDelegate = null
-let mutable private referenceErrorObjectDelegate: ReferenceErrorObjectDelegate = null
 let mutable private tracePositionDelegate: TracePositionDelegate = null
 let mutable private rawCallTraceDelegate: RawCallTraceDelegate = null
 let mutable private rawCallTraceCount = 0
-let mutable private invokeFnApplyManagedMethod: System.Reflection.MethodInfo option = None
 
 let private contextSize = Js.Runtime.Context.ContextSize
 let private globalThisDisp = int32 (Js.Runtime.Context.ContextOffsets.GlobalThis - int64 contextSize)
@@ -541,6 +520,7 @@ let mutable private wordSemanticGlobalNamedWriteICAddr = 0L
 let mutable private wordSemanticCallAddr = 0L
 let mutable private wordCallFromStackAddr = 0L
 let mutable private wordCallNoThisFromStackAddr = 0L
+let mutable private wordConstructNoThisFromStackAddr = 0L
 let mutable private wordSemanticObjectAddr = 0L
 let mutable private wordSemanticArrayAddr = 0L
 let mutable private wordArrayFromStackAddr = 0L
@@ -557,6 +537,7 @@ let mutable private wordAddAddr = 0L
 let mutable private wordTypeofAddr = 0L
 let mutable private wordPushNumberAddr = 0L
 let mutable private wordForceMinorGcAddr = 0L
+let mutable private wordObjectGetOwnPropertyDescriptorAddr = 0L
 
 let private stackCacheActive (emitter: ThreadedEmitter) =
     baselineV4StackCacheEnabled () && not emitter.TraceExec && emitter.StackCacheSuppression = 0
@@ -579,21 +560,30 @@ let private emitFlushStackCache (emitter: ThreadedEmitter) =
 let private alignAssertEnabledLazy =
     lazy (System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_ALIGN_ASSERT") = "1")
 
-let private emitThreadedCallRaw (emitter: ThreadedEmitter) (target: int64) =
+let private emitThreadedCallUnchecked (emitter: ThreadedEmitter) (target: int64) =
     // Diagnostic: assert body-RSP at every threaded call site is 0 mod 16
     // (so the called word enters at 8 mod 16, i.e. standard SysV post-CALL).
     if alignAssertEnabledLazy.Value then
         emitter.Buffer.Emit([| 0xF7uy; 0xC4uy; 0x0Fuy; 0x00uy; 0x00uy; 0x00uy |]) // test esp, 0xf
         emitter.Buffer.Emit([| 0x74uy; 0x01uy |])  // jz +1
         emitter.Buffer.Emit([| 0xCCuy |])           // int3
-    let patchOffset = emitter.Buffer.Position + 1
-    emitter.Buffer.Emit(X64.callRel32 0)
-    emitter.Patches.Add({ Offset = patchOffset; Target = target })
+    emitter.Buffer.Emit(X64.movImm64 Reg.R11 (uint64 target))
+    emitter.Buffer.Emit(X64.callReg Reg.R11)
     emitter.WordCount <- emitter.WordCount + 1
+
+let private emitThreadedCallNoLiveCache (emitter: ThreadedEmitter) (target: int64) =
+    if emitter.StackCacheDepth <> 0 then
+        failwithf "threaded call with live stack cache depth %d; use emitThreadedCall or emitThreadedCallStackCacheAware" emitter.StackCacheDepth
+    emitThreadedCallUnchecked emitter target
+
+let private emitThreadedCallStackCacheAware (emitter: ThreadedEmitter) (target: int64) =
+    // The callee is part of the stack-cache convention.  If it calls any raw or
+    // allocating target, it must first materialize TOS/NOS into their homes.
+    emitThreadedCallUnchecked emitter target
 
 let private emitThreadedCall (emitter: ThreadedEmitter) (target: int64) =
     emitFlushStackCache emitter
-    emitThreadedCallRaw emitter target
+    emitThreadedCallNoLiveCache emitter target
 
 let private withStackCacheSuppressed (emitter: ThreadedEmitter) (work: unit -> unit) =
     emitFlushStackCache emitter
@@ -635,6 +625,36 @@ let private localDisp (emitter: ThreadedEmitter) name =
         let disp = -emitter.NextLocalDisp
         emitter.Locals.[name] <- disp
         disp
+
+let private rootDispTableFor (rootDisps: int32 list) =
+    let mutable hash = 1469598103934665603L
+    for disp in rootDisps do
+        hash <- (hash ^^^ int64 disp) * 1099511628211L
+    match rootDispTableCache.TryGetValue hash with
+    | true, bucket ->
+        match bucket |> Seq.tryFind (fun (known, _) -> known = rootDisps) with
+        | Some(_, ptr) -> ptr
+        | None ->
+            let ptr = Marshal.AllocHGlobal(rootDisps.Length * 4)
+            rootDisps |> List.iteri (fun i disp -> Marshal.WriteInt32(ptr + nativeint (i * 4), disp))
+            bucket.Add(rootDisps, ptr)
+            ptr
+    | false, _ ->
+        let ptr = Marshal.AllocHGlobal(rootDisps.Length * 4)
+        rootDisps |> List.iteri (fun i disp -> Marshal.WriteInt32(ptr + nativeint (i * 4), disp))
+        let bucket = ResizeArray<int32 list * nativeint>()
+        bucket.Add(rootDisps, ptr)
+        rootDispTableCache.[hash] <- bucket
+        ptr
+
+let private markLocalRootDisp (emitter: ThreadedEmitter) disp =
+    if not (emitter.LocalRootDisps.Contains disp) then
+        emitter.LocalRootDisps.Add disp
+
+let private localRootDisp (emitter: ThreadedEmitter) name =
+    let disp = localDisp emitter name
+    markLocalRootDisp emitter disp
+    disp
 
 let private align8 value = (value + 7) &&& ~~~7
 
@@ -687,7 +707,7 @@ let private tryCreateStaticObjectLiteralDescriptor (shapeRegistry: Js.Object.Sha
 
 let private envFrameDisp = -40
 let private valueStackBaseDisp = -48
-let private localRootBaseDisp = -56
+let private localRootTableDisp = -56
 let private localRootCountDisp = -64
 let private fixedInternalLocalBytes = 64
 
@@ -752,13 +772,14 @@ let private emitPushValueStackRootFrame (buf: CodeBuffer) consumedBytes =
     buf.Emit(movMemSibDisp8Reg Reg.RSP Reg.R9 8 32y Reg.RCX)
 
     buf.Emit(movRegMemDisp8 Reg.R10 Reg.RBP (int8 localRootCountDisp))
-    buf.Emit(movRegMemDisp8 Reg.R11 Reg.RBP (int8 localRootBaseDisp))
+    buf.Emit(movRegMemDisp8 Reg.R11 Reg.RBP (int8 localRootTableDisp))
     buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
     let localLoopPos = buf.Position
     buf.Emit(X64.cmpRegReg Reg.R10 Reg.R9)
     buf.Emit(X64.jleRel32 0)
     let localDonePatch = buf.Position - 4
-    buf.Emit(movReg32MemSibDisp8 Reg.RCX Reg.R11 Reg.R9 8 0y)
+    buf.Emit(movsxdRegMemSibDisp8 Reg.RCX Reg.R11 Reg.R9 4 0y)
+    buf.Emit(movReg32MemSibDisp8 Reg.RCX Reg.RBP Reg.RCX 1 0y)
     buf.Emit(X64.movRegReg Reg.RAX Reg.R8)
     buf.Emit(X64.addImm32 Reg.RAX 1)
     buf.Emit(X64.addRegReg Reg.RAX Reg.R9)
@@ -796,7 +817,7 @@ let private emitPopValueStackRootFrame (buf: CodeBuffer) =
     buf.Emit(movReg32MemSibDisp8 Reg.RCX Reg.RSP Reg.RDI 8 32y)
     buf.Emit(movMemDisp32Reg32 Reg.RBP envFrameDisp Reg.RCX)
 
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBP (int8 localRootBaseDisp))
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBP (int8 localRootTableDisp))
     buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
     let localLoopPos = buf.Position
     buf.Emit(X64.cmpRegReg Reg.RDX Reg.R9)
@@ -806,7 +827,8 @@ let private emitPopValueStackRootFrame (buf: CodeBuffer) =
     buf.Emit(X64.addImm32 Reg.RDI 1)
     buf.Emit(X64.addRegReg Reg.RDI Reg.R9)
     buf.Emit(movReg32MemSibDisp8 Reg.RCX Reg.RSP Reg.RDI 8 32y)
-    buf.Emit(movMemSibDisp8Reg32 Reg.RSI Reg.R9 8 0y Reg.RCX)
+    buf.Emit(movsxdRegMemSibDisp8 Reg.R11 Reg.RSI Reg.R9 4 0y)
+    buf.Emit(movMemSibDisp8Reg32 Reg.RBP Reg.R11 1 0y Reg.RCX)
     buf.Emit(X64.addImm32 Reg.R9 1)
     let localBackPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -859,6 +881,8 @@ let rec private exprRefs (expr: Expr) =
         | ECall(target, thisArg, args, _, _) ->
             yield! exprRefs target
             match thisArg with Some thisExpr -> yield! exprRefs thisExpr | None -> ()
+            for arg in args do yield! exprRefs arg
+        | EBuiltinCall(_, args) ->
             for arg in args do yield! exprRefs arg
         | EAwait inner
         | EYield(Some inner)
@@ -1058,6 +1082,8 @@ let rec private exprChildRefs (expr: Expr) =
             yield! exprChildRefs target
             match thisArg with Some thisExpr -> yield! exprChildRefs thisExpr | None -> ()
             for arg in args do yield! exprChildRefs arg
+        | EBuiltinCall(_, args) ->
+            for arg in args do yield! exprChildRefs arg
         | EAwait inner
         | EYield(Some inner)
         | EUnary(_, inner)
@@ -1180,6 +1206,8 @@ let rec private collectEscapingFunctionRefsExpr (acc: Set<string>) (expr: Expr) 
             | Some expr -> collectEscapingFunctionRefsExpr acc expr
             | None -> acc
         List.fold collectEscapingFunctionRefsExpr acc args
+    | EBuiltinCall(_, args) ->
+        List.fold collectEscapingFunctionRefsExpr acc args
     | EAwait inner
     | EYield(Some inner)
     | EUnary(_, inner)
@@ -1281,6 +1309,8 @@ let rec private exprHasChildFunction (expr: Expr) =
         exprHasChildFunction target
         || (thisArg |> Option.exists exprHasChildFunction)
         || List.exists exprHasChildFunction args
+    | EBuiltinCall(_, args) ->
+        List.exists exprHasChildFunction args
     | EAwait inner
     | EYield(Some inner)
     | EUnary(_, inner)
@@ -1404,7 +1434,13 @@ let private buildFunctionLayouts rootRaw =
                 find firstParentDepth ancestors
         let bindings = System.Collections.Generic.Dictionary<string, BindingRef>(StringComparer.Ordinal)
         raw.DirectRefs |> Seq.iter (fun name -> bindings.[name] <- resolve name)
-        let childAncestors = envSlots :: ancestors
+        // Only functions that actually allocate an environment object appear
+        // in the runtime parent-env chain. No-env intermediate functions pass
+        // their current env pointer straight through to child closures, so
+        // counting an empty layout here shifts captured parent bindings by one
+        // depth and breaks nested callbacks.
+        let childAncestors =
+            if envSlots.Count > 0 then envSlots :: ancestors else ancestors
         let children = raw.Children |> Array.map (build childAncestors)
         let childByFunction = System.Collections.Generic.Dictionary<FuncDef, FunctionLayout>(HashIdentity.Reference)
         raw.Children
@@ -1498,6 +1534,8 @@ let rec private exprValueStackSlots (expr: Expr) =
             | Some thisExpr -> 1 + exprValueStackSlots thisExpr
             | None -> 2
         max (max targetMax thisMax) (cumulativeMax 2 args)
+    | EBuiltinCall(_, args) ->
+        max 1 (cumulativeMax 0 args)
     | EUnary(_, inner)
     | ETypeOf inner
     | EAwait inner ->
@@ -1588,6 +1626,9 @@ let private getPropertyNameOffset (value: string) =
 let private getInternedStringBits (value: string) =
     getPropertyNameOffset value
 
+let private getPropertyNameHash (value: string) =
+    Js.Runtime.Builtins.hashPropertyName value
+
 /// Per-name IC slot table.  Reads and writes for the same property name share
 /// a single slot — reads populate it via ic_slow_get, writes can then use it
 /// for the inline shape+offset write fast path.  Misses the case where the
@@ -1597,7 +1638,9 @@ let private namedICSlotByName =
     System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 
 /// Get or allocate the shared per-name IC slot.  Pre-loads the IC slot with
-/// NameStr at +72 and propHash at +24 (these are stable for a given name).
+/// metadata in the arena tail; the 72-byte PolyICData payload stays available
+/// for normal cache entries and can be invalidated by GC without losing the
+/// stable property identity.
 let private getOrAllocNamedICSlot (name: string) : int64 =
     match namedICSlotByName.TryGetValue name with
     | true, addr -> addr
@@ -1605,8 +1648,9 @@ let private getOrAllocNamedICSlot (name: string) : int64 =
         let addr = int64 (Js.Compile.JsToHL.allocICSlot())
         let propHash = Js.Runtime.Builtins.hashPropertyName name
         let nameStr = getPropertyNameOffset name
-        Marshal.WriteInt32(nativeint addr + 72n, int32 nameStr)
-        Marshal.WriteInt64(nativeint addr + 24n, propHash)
+        Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameStrOffset, int32 nameStr)
+        Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameMagicOffset, 0x344E4943)
+        Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
         namedICSlotByName.[name] <- addr
         addr
 
@@ -1619,7 +1663,8 @@ let private allocNamedReadICSlot (name: string) : int64 =
 /// (JS_RUNTEST_RESET_WORLD, navigation) since shape IDs get re-used and a
 /// cached shape ID from the previous world can spuriously match a different
 /// shape in the new one.  Poisons each slot's ShapeId field with the
-/// 0xDEADBEEF sentinel and clears ProtoValidity.
+/// 0xDEADBEEF sentinel and clears ProtoValidity while preserving the arena-tail
+/// metadata used to recover the property key on slow path.
 let invalidateAllICSlots () =
     for kv in namedICSlotByName do
         let addr = nativeint kv.Value
@@ -1704,6 +1749,26 @@ let private emitRootedRawBuiltinCall (buf: CodeBuffer) consumedBytes argCount bu
     if needPad then buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
 
+let private emitInvokeAccessorGetterIfNeeded (buf: CodeBuffer) consumedBytes =
+    buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotAccessorPatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf consumedBytes
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf "invoke_accessor_getter"
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let notAccessorPos = buf.Position
+    patchRel32 buf jneNotAccessorPatch notAccessorPos
+
 let private baselineV4TraceExecEnabled funcIdx =
     let globalTrace =
         match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_EXEC") with
@@ -1766,7 +1831,7 @@ let private baselineV4TraceExecKindMatches kind =
 
 let private tracePositionCallback (ftIdx: int64) (site: int64) (kind: int64) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx) ftIdx
-    Js.Runtime.NetRuntime.setActiveBaselineExecPosition (int ftIdx) (int site) (traceKindName kind)
+    Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition (int ftIdx) (int site) (traceKindName kind)
     0L
 
 let private getTracePositionCallbackPtr () =
@@ -1775,12 +1840,16 @@ let private getTracePositionCallbackPtr () =
     int64 (Marshal.GetFunctionPointerForDelegate(tracePositionDelegate))
 
 let private baselineV4TraceRawCallEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_RAW_CALL") with
-    | "1"
-    | "true"
-    | "True"
-    | "TRUE" -> true
-    | _ -> false
+    let requested =
+        match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_RAW_CALL") with
+        | "1"
+        | "true"
+        | "True"
+        | "TRUE" -> true
+        | _ -> false
+    if requested && Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
+        failwith "JS_BASELINE_V4_TRACE_RAW_CALL is a legacy raw-value trace path and is not allowed with JS_MANAGED_BOUNDARY_STRICT/JS_BOUNDARY_STRICT"
+    requested
 
 let private rawTraceIntListMatches envName value =
     let raw = System.Environment.GetEnvironmentVariable(envName)
@@ -1808,7 +1877,7 @@ let private describeRawTraceBits (bits: int64) =
     elif Js.Value.Tagged.isSmi raw then sprintf "smi(%d)" (raw >>> 3)
     elif Js.Value.Tagged.isHeap raw then
         try
-            let normalized = int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits)
+            let normalized = int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits)
             let tag = int (Js.Value.Tagged.readHeapTagVal normalized)
             match tag with
             | 1 ->
@@ -1833,7 +1902,7 @@ let private describeRawTraceFunction (fnBits: int64) =
         describeRawTraceBits fnBits
     else
         try
-            let normalized = int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue fnBits)
+            let normalized = int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue fnBits)
             let tag = int (Js.Value.Tagged.readHeapTagVal normalized)
             if tag <> int Js.Value.Tagged.HeapTag.Function then
                 sprintf "%s/tag=%d" (describeRawTraceBits (int64 normalized)) tag
@@ -1864,7 +1933,7 @@ let private describeRawTraceArgs (argsBits: int64) =
         describeRawTraceBits argsBits
     else
         try
-            let normalized = int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue argsBits)
+            let normalized = int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue argsBits)
             let abs = nativeint (Js.Value.Tagged.heapAbsolute normalized)
             let header = Marshal.ReadInt32(abs)
             let tag = header &&& 0xFF
@@ -1883,8 +1952,9 @@ let private describeRawTraceArgs (argsBits: int64) =
             sprintf "args-read-failed(bits=%d,err=%s)" raw ((ex.GetType()).Name)
 
 let private rawCallTraceCallback (fnBits: int64) (thisBits: int64) (argsBits: int64) (stage: int64) =
+    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "BaselineV4.rawCallTraceCallback"
     try
-        let scopeId, site, kind = Js.Runtime.NetRuntime.getActiveBaselineExecPosition ()
+        let scopeId, site, kind = Js.Runtime.LegacyManagedRuntime.getActiveBaselineExecPosition ()
         if rawTraceIntListMatches "JS_BASELINE_V4_TRACE_RAW_CALL_SCOPE" scopeId
            && rawTraceIntListMatches "JS_BASELINE_V4_TRACE_RAW_CALL_SITE" site then
             let count = System.Threading.Interlocked.Increment(&rawCallTraceCount)
@@ -1904,6 +1974,11 @@ let private rawCallTraceCallback (fnBits: int64) (thisBits: int64) (argsBits: in
     0L
 
 let private getRawCallTraceCallbackPtr () =
+    Js.Runtime.ManagedBoundary.registerManagedCallbackSurface
+        "BaselineV4.rawCallTrace"
+        Js.Runtime.ManagedBoundary.LegacyRawJsValueCompatibility
+        4
+    |> ignore
     if isNull rawCallTraceDelegate then
         rawCallTraceDelegate <- RawCallTraceDelegate(rawCallTraceCallback)
     int64 (Marshal.GetFunctionPointerForDelegate(rawCallTraceDelegate))
@@ -2102,18 +2177,70 @@ let private getBuiltinCall3RdiRsiRdxWord jit =
     if wordBuiltinCall3RdiRsiRdxAddr = 0L then wordBuiltinCall3RdiRsiRdxAddr <- compileBuiltinCall3RdiRsiRdxWord jit
     wordBuiltinCall3RdiRsiRdxAddr
 
+let private compileObjectGetOwnPropertyDescriptorWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.subImm32 Reg.R13 16)
+    buf.Emit(X64.movImm64 Reg.RDI (uint64 (int64 Js.Value.Tagged.jsUndefined)))
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 8y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 16
+    // Word entry RSP is 8 mod 16 and the root frame preserves that. Four
+    // pushes (saved R13 plus three raw args) need an extra pad before CALL.
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf "js_object_get_own_property_descriptor"
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private getObjectGetOwnPropertyDescriptorWord jit =
+    if wordObjectGetOwnPropertyDescriptorAddr = 0L then
+        wordObjectGetOwnPropertyDescriptorAddr <- compileObjectGetOwnPropertyDescriptorWord jit
+    wordObjectGetOwnPropertyDescriptorAddr
+
 let private compileForceMinorGcWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitPushValueStackRootFrame buf 0
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.xorRegReg Reg.RDI Reg.RDI)
-    buf.Emit(X64.xorRegReg Reg.RSI Reg.RSI)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf "gc_collect_minor"
-    buf.Emit(X64.addImm32 Reg.RSP 16)
-    buf.Emit(X64.pop Reg.R13)
+    let gcTrampoline = Js.IR.LowCodeGen.getGcTrampoline()
+    if gcTrampoline <> 0L then
+        // Use the same native GC entry as CPS/optimizing. The trampoline
+        // preserves the baseline callee-saved VM registers and calls the
+        // collector with the context register convention it expects.
+        buf.Emit(X64.movRegReg Reg.RDI Reg.RBP)
+        buf.Emit(movRegMemDisp32 Reg.RSI Reg.R14 gcRootSpillBaseDisp)
+        buf.Emit(X64.subImm32 Reg.RSP 8)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 gcTrampoline))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
+    else
+        buf.Emit(X64.push Reg.RBX)
+        buf.Emit(X64.push Reg.R12)
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.R14)
+        buf.Emit(X64.push Reg.R15)
+        buf.Emit(X64.xorRegReg Reg.RDI Reg.RDI)
+        buf.Emit(X64.xorRegReg Reg.RSI Reg.RSI)
+        buf.Emit(X64.push Reg.RSI)
+        buf.Emit(X64.push Reg.RDI)
+        emitRawCall buf "gc_collect_minor"
+        buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(X64.pop Reg.R15)
+        buf.Emit(X64.pop Reg.R14)
+        buf.Emit(X64.pop Reg.R13)
+        buf.Emit(X64.pop Reg.R12)
+        buf.Emit(X64.pop Reg.RBX)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
@@ -2219,9 +2346,35 @@ let private compilePushUndefinedWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
+let private emitNormalizeRaxForThreadedWord (buf: CodeBuffer) =
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 0
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RAX)
+    emitRawCall buf "normalize_heap_value"
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R13)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.pop Reg.RDX)
+    buf.Emit(X64.pop Reg.R10)
+
 let private compilePushGlobalThisWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
+    emitNormalizeRaxForThreadedWord buf
+    buf.Emit(movMemDisp32Reg Reg.R14 globalThisDisp Reg.RAX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -2280,6 +2433,8 @@ let private compilePushGlobalThisCachedWord (jit: JitCompiler) depth =
     let buf = CodeBuffer()
     emitStackCachePushPrefix buf depth
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
+    emitNormalizeRaxForThreadedWord buf
+    buf.Emit(movMemDisp32Reg Reg.R14 globalThisDisp Reg.RAX)
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
@@ -2302,30 +2457,6 @@ let private compileLoadLocalCachedWord (jit: JitCompiler) depth =
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.RAX 0y)
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
-
-let private emitNormalizeRaxForThreadedWord (buf: CodeBuffer) =
-    buf.Emit(X64.push Reg.R10)
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.push Reg.R15)
-    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.R13 8)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitPushValueStackRootFrame buf 0
-    buf.Emit(X64.subImm32 Reg.R13 8)
-    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RAX)
-    emitRawCall buf "normalize_heap_value"
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
-    buf.Emit(X64.pop Reg.R13)
-    emitPopValueStackRootFrame buf
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.pop Reg.RDX)
-    buf.Emit(X64.pop Reg.R10)
 
 let private compileLoadEnvSlotWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -2668,14 +2799,9 @@ let private compileNamedReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
     buf.Emit(X64.pop Reg.R10)
-    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
-    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R10 0y)
+    buf.Emit(X64.addImm32 Reg.R10 8)
     buf.Emit(X64.push Reg.R10)
-    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
-    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
-    buf.Emit(X64.shlImm Reg.RAX 4)
-    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
-    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsUndefined))
@@ -2685,8 +2811,9 @@ let private compileNamedReadWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeNullPatch = buf.Position - 4
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 8 2 "blv3_named_get"
+    emitRootedRawBuiltinCall buf 8 2 "obj_get_by_hash"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitInvokeAccessorGetterIfNeeded buf 8
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -2710,8 +2837,8 @@ let private compileNamedReadWord (jit: JitCompiler) =
 /// bits at slot+8), require ProtoValidity==0 (own property), and read the
 /// cached value at obj + ByteOffset (slot+16).  Slow path: call ic_slow_get,
 /// which performs the property lookup AND updates the IC slot for next time.
-/// The propHash needed by ic_slow_get is pre-baked into slot+24 by
-/// allocNamedReadICSlot.
+/// The propHash needed by ic_slow_get is pre-baked into the IC slot's metadata
+/// tail by allocNamedReadICSlot.
 let private compileNamedReadICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
@@ -2745,9 +2872,17 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneNonHeapPatch = buf.Position - 4
 
-    // --- Heap: convert offset → abs in R8, load shape ID. ---
+    // --- Heap: convert offset -> abs in R8.  Only ordinary objects store a
+    // shape id at +4; functions/arrays/regexps have different layouts and must
+    // use the slow builtin path.
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.addRegReg Reg.R8 Reg.R14)                // R8 = abs(obj)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RCX)
+    buf.Emit(andImm32 Reg.RDX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RDX 2)
+    buf.Emit(X64.jneRel32 0)
+    let jneNonOrdinaryHeapPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)          // RCX = shape ID (also kills tag=7 case)
 
     // --- Compare shape against cached low-32-bits. ---
@@ -2785,19 +2920,34 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
 
-    // --- Slow path: shape mismatch / invalid validity cell / non-heap.
+    // --- Non-object slow path: primitives/functions/arrays use the canonical
+    // name-aware heap accessor.  Ordinary object misses still go through
+    // ic_slow_get below so the IC can be populated.
+    let namedSlowPos = buf.Position
+    patchRel32 buf jneNonHeapPatch namedSlowPos
+    patchRel32 buf jneNonOrdinaryHeapPatch namedSlowPos
+
+    // Non-ordinary receivers use hash-only lookup so this path does not depend
+    // on managed-owned heap string literals.
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 8 2 "obj_get_by_hash"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let namedSlowDoneJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    // --- Ordinary object slow path: shape mismatch / invalid validity cell.
     // Call ic_slow_get(obj, propHash, ic_slot_addr).  The builtin updates
     // the slot.
-    let slowPos = buf.Position
-    patchRel32 buf jneNonHeapPatch slowPos
-    patchRel32 buf jneShapeMissPatch slowPos
-    patchRel32 buf jeInvalidCellPatch slowPos
+    let icSlowPos = buf.Position
+    patchRel32 buf jneShapeMissPatch icSlowPos
+    patchRel32 buf jeInvalidCellPatch icSlowPos
 
     // Set CurrentNameSymbol (some downstream builtins use it as a fast-find hint).
     buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
 
-    // Load propHash from the IC slot at +24 into RSI.
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 24y)
+    // Load propHash from the IC slot metadata tail into RSI.
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
 
     // ic_slow_get(obj=rdi, propHash=rsi, icSlotAddr=rdx).
     buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
@@ -2820,6 +2970,9 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+
+    let afterSlowLookupPos = buf.Position
+    patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
 
     // ic_slow_get returns 0x7 (Reserved2 tag) when it found an accessor; the
     // getter function + thisObj have been stashed in context state.  Invoke
@@ -2875,14 +3028,9 @@ let private compileMethodNamedReadWord (jit: JitCompiler) =
         buf.Emit(X64.ret())
 
     buf.Emit(X64.pop Reg.R10)
-    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
-    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R10 0y)
+    buf.Emit(X64.addImm32 Reg.R10 8)
     buf.Emit(X64.push Reg.R10)
-    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
-    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
-    buf.Emit(X64.shlImm Reg.RAX 4)
-    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
-    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
     buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsUndefined))
     buf.Emit(X64.jeRel32 0)
@@ -2891,8 +3039,9 @@ let private compileMethodNamedReadWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeNullPatch = buf.Position - 4
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 2 "blv3_named_get"
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_hash"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitInvokeAccessorGetterIfNeeded buf 0
     emitResultWithReceiver ()
 
     let throwPos = buf.Position
@@ -2955,9 +3104,16 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneNonHeapPatch = buf.Position - 4
 
-    // --- Convert to abs in R8, load shape ID. ---
+    // --- Convert to abs in R8.  Only ordinary objects store a shape id at +4;
+    // functions/arrays/regexps have different layouts and must use slow path.
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RCX)
+    buf.Emit(andImm32 Reg.RDX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RDX 2)
+    buf.Emit(X64.jneRel32 0)
+    let jneNonOrdinaryHeapPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
 
     // --- Compare against cached shape. ---
@@ -2988,17 +3144,32 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R9 16)
     emitResultWithReceiver ()
 
-    // --- Slow path: call ic_slow_get to look up + populate IC. ---
-    let slowPos = buf.Position
-    patchRel32 buf jneNonHeapPatch slowPos
-    patchRel32 buf jneShapeMissPatch slowPos
-    patchRel32 buf jeInvalidCellPatch slowPos
+    // --- Non-object slow path: primitives/functions/arrays use the canonical
+    // name-aware heap accessor.  Ordinary object misses still go through
+    // ic_slow_get below so the IC can be populated.
+    let namedSlowPos = buf.Position
+    patchRel32 buf jneNonHeapPatch namedSlowPos
+    patchRel32 buf jneNonOrdinaryHeapPatch namedSlowPos
+
+    // Non-ordinary receivers use hash-only lookup so this path does not depend
+    // on managed-owned heap string literals.
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_hash"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let namedSlowDoneJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    // --- Ordinary object slow path: call ic_slow_get to look up + populate IC. ---
+    let icSlowPos = buf.Position
+    patchRel32 buf jneShapeMissPatch icSlowPos
+    patchRel32 buf jeInvalidCellPatch icSlowPos
 
     // Set CurrentNameSymbol for downstream builtins.
     buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
 
-    // propHash from slot+24, ic_slot_addr in R9.
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 24y)
+    // propHash from the IC slot metadata tail, ic_slot_addr in R9.
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
     buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
 
     // SysV alignment pad before the 4 pushes — see compileNamedReadICWord
@@ -3018,6 +3189,9 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+
+    let afterSlowLookupPos = buf.Position
+    patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
 
     // Accessor sentinel handling.
     buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
@@ -3103,195 +3277,16 @@ let private emitThrowValueInRaxForWord (buf: CodeBuffer) =
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(X64.ret())
 
-let private globalBindingReadCallback (_globalThisBits: int64) (keyBits: int64) =
-    let ctx = Js.Runtime.Context.contextPtr
-    let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
-    if jitAllocPtr > 0L then
-        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-    let normalizedKey = Js.Runtime.NetRuntime.normalizeForwardedHeapValue keyBits
-    let keyPtr = nativeint (Js.Value.Tagged.heapAbsolute (int32 normalizedKey))
-    let name = Js.Runtime.Heap.readString keyPtr
-    let value =
-        Js.Runtime.NetRuntime.getGlobalProperty name
-        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-    let result =
-        if value <> int64 Js.Value.Tagged.jsUndefined then
-            value
-        elif Js.Runtime.NetRuntime.hasGlobalProperty name then
-            int64 Js.Value.Tagged.jsUndefined
-        else
-            0L
-    Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), int64 (Js.Runtime.Heap.get().FreePtr()))
-    result
-
-let private getGlobalBindingReadCallbackWord () =
-    if isNull globalBindingReadDelegate then
-        globalBindingReadDelegate <- PropertyGetStringKeyDelegate(globalBindingReadCallback)
-    int64 (Marshal.GetFunctionPointerForDelegate(globalBindingReadDelegate))
-
-/// Populate an IC slot for a successful global-binding read.
-///
-/// Called from the IC's slow path AFTER `globalBindingReadCallback` confirms
-/// the property exists and returns its value.  We walk globalThis's shape
-/// descriptors directly here — no `ic_slow_get` and no accessor invocation,
-/// which sidesteps the YT-bridge recursion bug (commit c6bc361):
-///   ic_slow_get's accessor branch invokes `invoke_accessor_getter`, which
-///   re-enters JS, which hits the global IC again → unbounded recursion.
-///
-/// On match for a non-accessor (no GETTER flag): writes shape ID + byte
-/// offset into the IC slot so the next read hits the fast path.  On match
-/// for an accessor or on no match: leaves the slot untouched.
-type private PopulateGlobalICSlotDelegate = delegate of int64 * int64 -> unit
-let mutable private populateGlobalICSlotDelegate : PopulateGlobalICSlotDelegate = null
-let private populateGlobalICSlotCallback (symbolIdx: int64) (icSlotAddr: int64) =
-    let ctx = Js.Runtime.Context.contextPtr
-    if symbolIdx <= 0L || icSlotAddr = 0L then () else
-    let globalThisOffset = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
-    if globalThisOffset = 0 then () else
-    let globalThisAbs = nativeint (Js.Value.Tagged.heapAbsolute globalThisOffset)
-    let shapeId = Marshal.ReadInt32(globalThisAbs + 4n)
-    let tableIdx = int64 (shapeId >>> 8)
-    let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.ShapeTableBase))
-    let mutable blkAddr = nativeint (shapeTableBase + tableIdx * int64 Js.Runtime.Context.ShapeDescriptorSize)
-    let propCount = Marshal.ReadInt32(blkAddr)
-    let mutable found = false
-    let mutable byteOffset = 0
-    let mutable isGetter = false
-    let mutable bj = 0
-    let mutable i = 0
-    let maxPB = Js.Runtime.Context.MaxPropsPerBlock
-    let headerSize = nativeint shapeHeaderSize
-    let descSize = nativeint propDescriptorSize
-    let linkOffset = nativeint shapeOverflowLinkOffset
-    while i < propCount && not found do
-        if bj >= maxPB then
-            blkAddr <- nativeint (Marshal.ReadInt64(blkAddr + linkOffset))
-            bj <- 0
-        let pdAddr = blkAddr + headerSize + nativeint bj * descSize
-        let descSymbol = Marshal.ReadInt32(pdAddr + nativeint descNameSymbolOffset)
-        if descSymbol <> 0 && int64 descSymbol = symbolIdx then
-            let rawSI = Marshal.ReadInt32(pdAddr + nativeint descSlotIndexOffset)
-            let slotIdx = rawSI &&& 0xFFFF
-            let flags = (rawSI >>> 16) &&& 0xFF
-            byteOffset <- 8 + slotIdx * 4
-            isGetter <- (flags &&& propFlagGetterBit) <> 0
-            found <- true
-        else
-            bj <- bj + 1
-            i <- i + 1
-    if found && not isGetter then
-        let slotPtr = nativeint icSlotAddr
-        Marshal.WriteInt32(slotPtr + nativeint (int icSlotShapeIdOffset), shapeId)
-        Marshal.WriteInt32(slotPtr + nativeint (int icSlotByteOffsetOffset), byteOffset)
-        Marshal.WriteInt32(slotPtr + nativeint (int icSlotProtoValidityOffset), 0)
-
-let private getPopulateGlobalICSlotCallbackAddr () =
-    if isNull populateGlobalICSlotDelegate then
-        populateGlobalICSlotDelegate <- PopulateGlobalICSlotDelegate(populateGlobalICSlotCallback)
-    int64 (Marshal.GetFunctionPointerForDelegate(populateGlobalICSlotDelegate))
-
-let private globalVarDeclareCallback (_globalBits: int64) (keyBits: int64) =
-    let ctx = Js.Runtime.Context.contextPtr
-    let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
-    if jitAllocPtr > 0L then
-        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-    let normalizedKey = Js.Runtime.NetRuntime.normalizeForwardedHeapValue keyBits
-    let keyPtr = nativeint (Js.Value.Tagged.heapAbsolute (int32 normalizedKey))
-    let name = Js.Runtime.Heap.readString keyPtr
-    if not (Js.Runtime.NetRuntime.hasGlobalProperty name) then
-        Js.Runtime.NetRuntime.setGlobal name (int64 Js.Value.Tagged.jsUndefined)
-        Js.Runtime.NetRuntime.setGlobalPropertySafe name (int64 Js.Value.Tagged.jsUndefined)
-    Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), int64 (Js.Runtime.Heap.get().FreePtr()))
-    int64 Js.Value.Tagged.jsUndefined
-
-let private getGlobalVarDeclareCallbackWord () =
-    if isNull globalVarDeclareDelegate then
-        globalVarDeclareDelegate <- PropertyGetStringKeyDelegate(globalVarDeclareCallback)
-    int64 (Marshal.GetFunctionPointerForDelegate(globalVarDeclareDelegate))
-
-let private referenceErrorObjectCallback () =
-    let ctx = Js.Runtime.Context.contextPtr
-    let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
-    if jitAllocPtr > 0L then
-        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-    let usable bits =
-        bits <> 0L
-        && bits <> int64 Js.Value.Tagged.jsUndefined
-        && bits <> int64 Js.Value.Tagged.jsNull
-    let existing =
-        Js.Runtime.NetRuntime.getGlobalProperty "referenceErrorObj"
-        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-    let existingIsReferenceError =
-        if usable existing then
-            let nameBits =
-                Js.Runtime.NetRuntime.getNamedProperty existing "name"
-                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 nameBits)) = "ReferenceError"
-        else
-            false
-    let result =
-        if existingIsReferenceError then
-            existing
-        else
-            let nameBits = int64 (Js.Runtime.Heap.allocStringValue "ReferenceError").Bits
-            let objPtr = Js.Runtime.Heap.get().AllocObject(4)
-            let obj = int64 (int32 (int64 objPtr - int64 Js.Value.Tagged.heapBase))
-            Js.Runtime.NetRuntime.setNamedPropertySafe obj "name" nameBits
-            Js.Runtime.NetRuntime.setGlobal "referenceErrorObj" obj
-            Js.Runtime.NetRuntime.setGlobalProperty "referenceErrorObj" obj
-            obj
-    Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), int64 (Js.Runtime.Heap.get().FreePtr()))
-    result
-
-let private getReferenceErrorObjectCallbackWord () =
-    if isNull referenceErrorObjectDelegate then
-        referenceErrorObjectDelegate <- ReferenceErrorObjectDelegate(referenceErrorObjectCallback)
-    int64 (Marshal.GetFunctionPointerForDelegate(referenceErrorObjectDelegate))
-
 let private compileGlobalBindingReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
-    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
-    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R10 0y)
+    buf.Emit(X64.addImm32 Reg.R10 8)
     buf.Emit(X64.push Reg.R10)
-    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
-    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
-    buf.Emit(X64.shlImm Reg.RAX 4)
-    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
-    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
-
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitPushValueStackRootFrame buf 0
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getGlobalBindingReadCallbackWord ())))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    emitPopValueStackRootFrame buf
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_hash"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.cmpImm32 Reg.RAX 0)
-    buf.Emit(X64.jneRel32 0)
-    let jneHasValuePatch = buf.Position - 4
-
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getReferenceErrorObjectCallbackWord ())))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    emitThrowValueInRaxForWord buf
-
-    let hasValuePos = buf.Position
-    patchRel32 buf jneHasValuePatch hasValuePos
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -3341,18 +3336,11 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
 
-    // Slow path: call globalBindingReadCallback to look up the property,
-    // then (on success) call populateGlobalICSlotCallback to fill the IC
-    // slot for the next read.  Both callbacks walk shapes themselves and
-    // never invoke accessors, sidestepping the c6bc361 recursion bug.
+    // Slow path: resolve on globalThis in JIT code. Managed must not inspect
+    // globalThis or return heap words from the side global store.
     let slowPos = buf.Position
     patchRel32 buf jneShapeMissPatch slowPos
     patchRel32 buf jneNotOwnPatch slowPos
-    // Save R9 (IC slot addr) and RAX (symbol_idx, set in CurrentNameSymbol
-    // but also kept in RAX for the name-table lookup below).  Both are
-    // caller-saved; the callback will clobber them.
-    buf.Emit(X64.push Reg.R9)
-    buf.Emit(X64.push Reg.RAX)
     // Set up RSI = nameStr from the name table (RAX still holds symbol_idx).
     buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
     buf.Emit(X64.shlImm Reg.RAX 4)
@@ -3360,65 +3348,8 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
     // RDI = globalThis offset (already loaded above for fast path).
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitPushValueStackRootFrame buf 0
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getGlobalBindingReadCallbackWord ())))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    emitPopValueStackRootFrame buf
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    // If callback returned 0, throw ReferenceError; else push value.
-    buf.Emit(X64.cmpImm32 Reg.RAX 0)
-    buf.Emit(X64.jneRel32 0)
-    let jneHasValuePatch = buf.Position - 4
-    // On ReferenceError path, drop the saved symbol/slot before falling
-    // through to the throw — we don't need to populate anything.
-    buf.Emit(X64.pop Reg.R10)  // pop saved symbol_idx (discarded)
-    buf.Emit(X64.pop Reg.R10)  // pop saved IC slot (discarded)
-    // Reference-error path.
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getReferenceErrorObjectCallbackWord ())))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    emitThrowValueInRaxForWord buf
-    let hasValuePos = buf.Position
-    patchRel32 buf jneHasValuePatch hasValuePos
-    // Stack layout (entering this block):
-    //   [rsp+0]  saved symbol_idx (pushed before slow callback)
-    //   [rsp+8]  saved IC slot addr
-    // Stash the value (RAX) on top, then call populateGlobalICSlotCallback
-    // with (RDI=symbol, RSI=slot) so future reads at this site hit the fast
-    // path.  Read symbol/slot via mov-from-[rsp+disp] without popping so
-    // they stay live across the call's stack manipulation.
-    buf.Emit(X64.push Reg.RAX)                       // [rsp+0]=value, [rsp+8]=symbol, [rsp+16]=slot
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RSP 8y)      // RDI = saved symbol_idx
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RSP 16y)     // RSI = saved IC slot addr
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitPushValueStackRootFrame buf 0
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPopulateGlobalICSlotCallbackAddr ())))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    emitPopValueStackRootFrame buf
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    // Recover value into RAX, then drop the two saves underneath.
-    buf.Emit(X64.pop Reg.RAX)          // value (originally returned by read callback)
-    buf.Emit(X64.pop Reg.R10)          // discard saved symbol_idx
-    buf.Emit(X64.pop Reg.R10)          // discard saved IC slot addr
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -3505,65 +3436,25 @@ let private compileGlobalVarDeclareWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitPushValueStackRootFrame buf 0
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getGlobalVarDeclareCallbackWord ())))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    emitPopValueStackRootFrame buf
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jneRel32 0)
+    let jneExistingPatch = buf.Position - 4
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 currentNameSymbolDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 3 "obj_define_own_data_by_name"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let donePos = buf.Position
+    patchRel32 buf jneExistingPatch donePos
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
-
-let private syncHeapFromJitAllocPtr () =
-    let ctx = Js.Runtime.Context.contextPtr
-    let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
-    if jitAllocPtr > 0L then
-        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-
-let private writeJitAllocPtrFromHeap () =
-    let ctx = Js.Runtime.Context.contextPtr
-    let freePtr = int64 (Js.Runtime.Heap.get().FreePtr())
-    Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), freePtr)
-
-let private isFunctionValueBits (bits: int64) =
-    let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-    Js.Value.Tagged.isHeap (int32 normalized)
-    && Js.Value.Tagged.readHeapTagVal (int32 normalized) = Js.Value.Tagged.HeapTag.Function
-
-let private createArrayValueForManagedCall (items: int64 array) =
-    syncHeapFromJitAllocPtr ()
-    let rootedItems = items |> Array.map Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-    let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots rootedItems
-    try
-        let rooted = Js.Runtime.NetRuntime.readTemporaryRoots rootStart rootedItems.Length
-        let heap = Js.Runtime.Heap.get()
-        let ptr = heap.AllocRaw(8 + rooted.Length * 4)
-        Marshal.WriteInt32(ptr, int32 (4L ||| (0x42L <<< 8) ||| (int64 rooted.Length <<< 16)))
-        Marshal.WriteInt32(ptr + 4n, 0)
-        for i = 0 to rooted.Length - 1 do
-            Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rooted.[i])
-        writeJitAllocPtrFromHeap ()
-        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-    finally
-        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
-
-let private createEmptyArrayValueForManagedCall () =
-    createArrayValueForManagedCall [||]
-
-let private invokeFnApplyManagedViaReflection (jit: JitCompiler) fnBits thisBits argsBits =
-    let methodInfo =
-        match invokeFnApplyManagedMethod with
-        | Some methodInfo -> methodInfo
-        | None ->
-            let moduleType = typeof<CompileResult>.Assembly.GetType("Js.Compile.Compile", true)
-            let methodInfo = moduleType.GetMethod("invokeFnApplyManaged")
-            invokeFnApplyManagedMethod <- Some methodInfo
-            methodInfo
-    methodInfo.Invoke(null, [| box jit; box fnBits; box thisBits; box argsBits |]) :?> int64
 
 let private compileNamedWriteWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3620,9 +3511,16 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneNonHeapPatch = buf.Position - 4
 
-    // --- Convert to abs, load and compare shape. ---
+    // --- Convert to abs, then ensure this is an ordinary object.  Other heap
+    // layouts do not have a shape id at +4 and must use the generic setter.
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.addRegReg Reg.R8 Reg.R14)                // R8 = abs(obj)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
+    buf.Emit(andImm32 Reg.R11 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.R11 2)
+    buf.Emit(X64.jneRel32 0)
+    let jneNonOrdinaryHeapPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)          // obj shape ID
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 8)          // cached shape ID
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
@@ -3646,6 +3544,7 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     // --- Slow path: call blv3_named_set just like the non-IC word. ---
     let slowPos = buf.Position
     patchRel32 buf jneNonHeapPatch slowPos
+    patchRel32 buf jneNonOrdinaryHeapPatch slowPos
     patchRel32 buf jneShapeMissPatch slowPos
     patchRel32 buf jneInheritedPatch slowPos
 
@@ -3913,8 +3812,10 @@ let private compileCreateObjectWord (jit: JitCompiler) =
 
 let private compileCreateArrayWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let arraySize = 8
+    let emptyArrayCapacity = 4
+    let arraySize = align8 (8 + emptyArrayCapacity * 4)
     let arrayHeader = 0x4204u
+    let capacitySmi = uint32 ((emptyArrayCapacity <<< 3) ||| 1)
 
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
@@ -3937,7 +3838,7 @@ let private compileCreateArrayWord (jit: JitCompiler) =
     patchRel32 buf inlinePatch inlinePos
     buf.Emit(X64.movImm32 Reg.RCX arrayHeader)
     buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
-    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.movImm32 Reg.RCX capacitySmi)
     buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)
     buf.Emit(X64.addImm32 Reg.R12 arraySize)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
@@ -3958,15 +3859,21 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
 
-    // arraySize = align8(8 + count * 4)
+    // capacity = count == 0 ? 4 : count; arraySize = align8(8 + capacity * 4)
     buf.Emit(X64.movRegReg Reg.R9 Reg.R8)
-    buf.Emit(X64.shlImm Reg.R9 2)
-    buf.Emit(X64.addImm32 Reg.R9 15)
-    buf.Emit(andImm32 Reg.R9 -8)
+    buf.Emit(X64.cmpImm32 Reg.R9 0)
+    let nonEmptyCapacityPatch = buf.Position
+    buf.Emit(X64.jneRel32 0)
+    buf.Emit(X64.movImm64 Reg.R9 4UL)
+    patchRel32 buf (nonEmptyCapacityPatch + 2) buf.Position
+    buf.Emit(X64.movRegReg Reg.R15 Reg.R9)
+    buf.Emit(X64.shlImm Reg.R15 2)
+    buf.Emit(X64.addImm32 Reg.R15 15)
+    buf.Emit(andImm32 Reg.R15 -8)
 
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
-    buf.Emit(X64.addRegReg Reg.RAX Reg.R9)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R15)
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 allocEndDisp)
     buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
     buf.Emit(X64.jleRel32 0)
@@ -3987,7 +3894,9 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.shlImm Reg.RCX 16)
     buf.Emit(X64.orImm32 Reg.RCX 0x4204)
     buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
-    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.movRegReg Reg.RCX Reg.R9)
+    buf.Emit(X64.shlImm Reg.RCX 3)
+    buf.Emit(X64.orImm32 Reg.RCX 1)
     buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)
 
     buf.Emit(X64.movRegReg Reg.RAX Reg.R8)
@@ -4007,7 +3916,7 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     patchRel32 buf (backPatch + 1) loopPos
     patchRel32 buf donePatch buf.Position
 
-    buf.Emit(X64.addRegReg Reg.R12 Reg.R9)
+    buf.Emit(X64.addRegReg Reg.R12 Reg.R15)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
     buf.Emit(subRegReg Reg.RAX Reg.R14)
@@ -4234,6 +4143,114 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    let prototypeName = getInternedStringBits "prototype"
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(andImm32 Reg.R8 0xFFFF)
+
+    // Convert top N values into [newThis/proto/result][argsArray] above the ctor:
+    // before: [ctor][arg0]...[argN-1]
+    // after args build: [ctor][undefined][argsArray]
+    buf.Emit(X64.movRegReg Reg.R9 Reg.R8)
+    buf.Emit(X64.shlImm Reg.R9 3)
+    buf.Emit(X64.movRegReg Reg.R11 Reg.R13)
+    buf.Emit(subRegReg Reg.R11 Reg.R9)
+
+    buf.Emit(X64.movRegReg Reg.R9 Reg.R8)
+    buf.Emit(X64.shlImm Reg.R9 2)
+    buf.Emit(X64.addImm32 Reg.R9 15)
+    buf.Emit(andImm32 Reg.R9 -8)
+
+    buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R9)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 allocEndDisp)
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jleRel32 0)
+    let inlinePatch = buf.Position - 4
+
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+    let haveArgsFallbackJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    let inlinePos = buf.Position
+    patchRel32 buf inlinePatch inlinePos
+    buf.Emit(X64.movRegReg Reg.RCX Reg.R8)
+    buf.Emit(X64.shlImm Reg.RCX 16)
+    buf.Emit(X64.orImm32 Reg.RCX 0x4204)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)
+
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    let loopPos = buf.Position
+    buf.Emit(X64.cmpRegReg Reg.R8 Reg.RCX)
+    buf.Emit(X64.jleRel32 0)
+    let donePatch = buf.Position - 4
+    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R11 Reg.RCX 8 0y)
+    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RCX 1)
+    let backPatch = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    patchRel32 buf (backPatch + 1) loopPos
+    patchRel32 buf donePatch buf.Position
+
+    buf.Emit(X64.addRegReg Reg.R12 Reg.R9)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(subRegReg Reg.RDX Reg.R14)
+
+    let haveArgsPos = buf.Position
+    patchRel32 buf (haveArgsFallbackJump + 1) haveArgsPos
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(movMemDisp8Reg Reg.R11 0y Reg.RAX)
+    buf.Emit(movMemDisp8Reg Reg.R11 8y Reg.RDX)
+    buf.Emit(X64.movRegReg Reg.R13 Reg.R11)
+    buf.Emit(X64.addImm32 Reg.R13 16)
+
+    // proto = ctor.prototype
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -24y)
+    buf.Emit(X64.movImm64 Reg.RSI (uint64 prototypeName))
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 -16y Reg.RAX)
+
+    // newThis = obj_create(proto)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 1 "obj_create"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 -16y Reg.RAX)
+
+    // ctorResult = fn_apply(ctor, newThis, argsArray)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -24y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -16y)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 -8y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 3 "fn_apply"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 -8y Reg.RAX)
+
+    // Return ctorResult when it is object-like, otherwise return newThis.
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 1 "is_ctor_result"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.cmpImm32 Reg.RAX (int32 Js.Value.Tagged.jsTrue))
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 -16y)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.R13 -8y)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+    buf.Emit(X64.cmove Reg.RAX Reg.RCX)
+    buf.Emit(X64.subImm32 Reg.R13 24)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -4481,11 +4498,26 @@ let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDI)
     emitRawCall buf builtinName
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileNullaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
+    let buf = CodeBuffer()
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.R13)
+    emitRawCall buf builtinName
+    buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -4532,12 +4564,14 @@ let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: strin
     else
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDI)
     emitRawCall buf builtinName
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     if depth >= 2 then
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 -16y)
@@ -4591,138 +4625,29 @@ let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: stri
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
-let private isStringBits (bits: int64) =
-    let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-    Js.Value.Tagged.isHeap (int32 normalized)
-    && Js.Value.Tagged.readHeapTagVal (int32 normalized) = Js.Value.Tagged.HeapTag.String
-
-let private isFunctionBits (bits: int64) =
-    let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-    Js.Value.Tagged.isHeap (int32 normalized)
-    && Js.Value.Tagged.readHeapTagVal (int32 normalized) = Js.Value.Tagged.HeapTag.Function
-
-let private shouldTryObjectToPrimitiveString (bits: int64) =
-    let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-    if not (Js.Value.Tagged.isHeap (int32 normalized)) then
-        false
-    else
-        match Js.Value.Tagged.readHeapTagVal (int32 normalized) with
-        | Js.Value.Tagged.HeapTag.Object
-        | Js.Value.Tagged.HeapTag.Array
-        | Js.Value.Tagged.HeapTag.Function
-        | Js.Value.Tagged.HeapTag.RegExp -> true
-        | _ -> false
-
-let private toPrimitiveStringForAdd (jit: JitCompiler) (valueBits: int64) =
-    let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue valueBits
-    if not (shouldTryObjectToPrimitiveString normalized) then
-        normalized
-    else
-        let methodBits =
-            Js.Runtime.NetRuntime.getNamedProperty normalized "toString"
-            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-        if not (isFunctionBits methodBits) then
-            normalized
-        else
-            let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots [| normalized; methodBits |]
-            try
-                let rooted = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 2
-                let argsBits = createEmptyArrayValueForManagedCall ()
-                invokeFnApplyManagedViaReflection jit rooted.[1] rooted.[0] argsBits
-                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            finally
-                Js.Runtime.NetRuntime.popTemporaryRoots rootStart
-
-let private numberToBits (value: double) =
-    if Double.IsFinite value
-       && Math.Truncate value = value
-       && value >= -268435456.0
-       && value <= 268435455.0 then
-        int64 (Js.Value.Tagged.mkSmi (int32 value))
-    else
-        int64 (Js.Runtime.Heap.allocNumber value).Bits
-
-let private typeofCallback (valueBits: int64) =
-    syncHeapFromJitAllocPtr ()
-    let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue valueBits
-    let bits = int32 normalized
-    let typeName =
-        if Js.Value.Tagged.isSmi bits then "number"
-        elif Js.Value.Tagged.isNull bits then "object"
-        elif Js.Value.Tagged.isUndefined bits then "undefined"
-        elif Js.Value.Tagged.isBool bits then "boolean"
-        elif (bits &&& 7) = int Js.Value.Tagged.Tag.Symbol then "symbol"
-        elif Js.Value.Tagged.isHeap bits then
-            match Js.Value.Tagged.readHeapTagVal bits with
-            | Js.Value.Tagged.HeapTag.Number -> "number"
-            | Js.Value.Tagged.HeapTag.String -> "string"
-            | Js.Value.Tagged.HeapTag.Function -> "function"
-            | Js.Value.Tagged.HeapTag.Symbol -> "symbol"
-            | _ -> "object"
-        else
-            "undefined"
-    let result = getInternedStringBits typeName
-    writeJitAllocPtrFromHeap ()
-    result
-
 let private compileTypeofWord (jit: JitCompiler) =
     compileUnaryBuiltinWord jit "js_typeof"
 
-let private numberLiteralCallback (bits: int64) =
-    let ctx = Js.Runtime.Context.contextPtr
-    let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
-    if jitAllocPtr > 0L then
-        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-    let result = numberToBits (BitConverter.Int64BitsToDouble bits)
-    Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), int64 (Js.Runtime.Heap.get().FreePtr()))
-    result
-
 let private compilePushNumberWord (jit: JitCompiler) =
-    if isNull numberLiteralDelegate then
-        numberLiteralDelegate <- NumberLiteralDelegate(numberLiteralCallback)
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(numberLiteralDelegate)
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(movRegMem Reg.RDI Reg.R10)
     buf.Emit(X64.addImm32 Reg.R10 8)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf "num_from_f64_bits"
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
-
-let private addCallback (jit: JitCompiler) (aBits: int64) (bBits: int64) =
-    let ctx = Js.Runtime.Context.contextPtr
-    let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
-    if jitAllocPtr > 0L then
-        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-    let aBits0 = Js.Runtime.NetRuntime.normalizeForwardedHeapValue aBits
-    let bBits0 = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bBits
-    let aBits, bBits =
-        if isStringBits aBits0 || isStringBits bBits0 then
-            toPrimitiveStringForAdd jit aBits0, toPrimitiveStringForAdd jit bBits0
-        else
-            aBits0, bBits0
-    let result =
-        if isStringBits aBits || isStringBits bBits then
-            let aText = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 aBits))
-            let bText = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bBits))
-            int64 (Js.Runtime.Heap.allocStringValue (aText + bText)).Bits
-        else
-            let a = Js.Value.Tagged.toNumber (int32 aBits)
-            let b = Js.Value.Tagged.toNumber (int32 bBits)
-            numberToBits (a + b)
-    Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), int64 (Js.Runtime.Heap.get().FreePtr()))
-    result
 
 /// Operand-tag check for Smi+Smi binops.  Branches to slowLabel hooks if
 /// either RDI or RSI is not a Smi (low 3 bits != 001).
@@ -4866,9 +4791,6 @@ let private emitSmiSmiUShrFastPath (buf: CodeBuffer) (recordSlowPatch: int -> un
     emitSmiRangeCheckAndEncode buf recordSlowPatch
 
 let private compileAddWord (jit: JitCompiler) =
-    if isNull addDelegate then
-        addDelegate <- AddDelegate(addCallback jit)
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(addDelegate)
     let buf = CodeBuffer()
     buf.Emit(X64.subImm32 Reg.R13 16)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
@@ -4879,19 +4801,14 @@ let private compileAddWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    // Slow path: fall back to the managed addCallback.
+    // Slow path stays on the JIT side.  The consumed operands are still live
+    // inputs to js_add_slow, so include them in the transient root frame.
     let slowPos = buf.Position
     for p in slowPatches do patchRel32 buf p slowPos
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
+    emitRootedRawBuiltinCall buf 16 2 "js_add_slow"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -4899,16 +4816,20 @@ let private compileAddWord (jit: JitCompiler) =
     int64 (jit.WriteCode(buf.ToArray()))
 
 let private compileAddCachedWord (jit: JitCompiler) depth =
-    if isNull addDelegate then
-        addDelegate <- AddDelegate(addCallback jit)
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(addDelegate)
     let depth = min 2 (max 0 depth)
     let buf = CodeBuffer()
+    // TOS/NOS are VM state, not caller-save temporaries.  Materialize cached
+    // operands before the fast path so any slow raw call sees walkable homes.
+    if depth >= 2 then
+        buf.Emit(movMemDisp8Reg Reg.R13 -16y Reg.RDX)
+        buf.Emit(movMemDisp8Reg Reg.R13 -8y Reg.RAX)
+    elif depth >= 1 then
+        buf.Emit(movMemDisp8Reg Reg.R13 -8y Reg.RAX)
     // Set up RDI = a, RSI = b from the cached/memory operands.  RSI is
     // preserved through the Smi+Smi fast path; RDI is clobbered.
     match depth with
     | d when d >= 2 ->
-        // Top-2 = RDX (a), Top-1 = RAX (b).  Memory at -16/-8 is stale.
+        // Top-2 = RDX (a), Top-1 = RAX (b).
         buf.Emit(X64.movRegReg Reg.RDI Reg.RDX)
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     | 1 ->
@@ -4925,21 +4846,13 @@ let private compileAddCachedWord (jit: JitCompiler) depth =
     buf.Emit(X64.ret())
     let slowPos = buf.Position
     for p in slowPatches do patchRel32 buf p slowPos
-    // Slow path: recover RDI=a from a depth-stable source. RSI=b is preserved
-    // through the fast path so we can leave it alone.
-    match depth with
-    | d when d >= 2 ->
-        buf.Emit(X64.movRegReg Reg.RDI Reg.RDX)
-    | _ ->
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
+    // Slow path: recover both operands from flushed homes and stay entirely in
+    // JIT code.  R13 still points at the old top, so consumedBytes=0 roots the
+    // cached operands already materialized on the eval stack.
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-    buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
+    emitRootedRawBuiltinCall buf 0 2 "js_add_slow"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -5127,6 +5040,14 @@ let private getUnaryBuiltinWord jit builtinName =
         unaryWordAddrCache.[builtinName] <- addr
         addr
 
+let private getNullaryBuiltinWord jit builtinName =
+    match nullaryWordAddrCache.TryGetValue builtinName with
+    | true, addr -> addr
+    | _ ->
+        let addr = compileNullaryBuiltinWord jit builtinName
+        nullaryWordAddrCache.[builtinName] <- addr
+        addr
+
 let private getBinaryBuiltinCachedWord jit builtinName invertBool swapOperands depth =
     let depth = min 2 (max 0 depth)
     let key = (builtinName, invertBool, swapOperands, depth)
@@ -5213,45 +5134,13 @@ let private tryGetBinaryWordForOp jit = function
     | Js.Lang.Ast.InstanceOf -> Some(getBinaryBuiltinWord jit "js_instanceof" false)
     | _ -> None
 
-let private forInKeysCallback (targetBits: int64) =
-    let keys = Js.Runtime.NetRuntime.enumerateEnumerableKeysIncludingPrototypes targetBits
-    let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots keys
-    let ctx = Js.Runtime.Context.contextPtr
-    let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
-    if jitAllocPtr > 0L then
-        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-    try
-        let heap = Js.Runtime.Heap.get()
-        let len = keys.Length
-        let ptr = heap.AllocRaw(8 + len * 4)
-        let rootedKeys = Js.Runtime.NetRuntime.readTemporaryRoots rootStart len
-        let header = 4 ||| (0x42 <<< 8) ||| (len <<< 16)
-        Marshal.WriteInt32(ptr, header)
-        Marshal.WriteInt32(ptr + 4n, Js.Value.Tagged.mkSmi len)
-        for i = 0 to len - 1 do
-            Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedKeys.[i])
-        Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), int64 (heap.FreePtr()))
-        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-    finally
-        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
-
 let private compileForInKeysWord (jit: JitCompiler) =
-    if isNull forInKeysDelegate then
-        forInKeysDelegate <- ForInKeysDelegate(forInKeysCallback)
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(forInKeysDelegate)
     let buf = CodeBuffer()
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(andImm32 Reg.RSP -16)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-    buf.Emit(X64.callReg Reg.RAX)
+    emitRootedRawBuiltinCall buf 8 1 "obj_keys_enum_proto"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -5466,6 +5355,10 @@ let private getCallNoThisFromStackWord jit =
     if wordCallNoThisFromStackAddr = 0L then wordCallNoThisFromStackAddr <- compileCallNoThisFromStackWord jit
     wordCallNoThisFromStackAddr
 
+let private getConstructNoThisFromStackWord jit =
+    if wordConstructNoThisFromStackAddr = 0L then wordConstructNoThisFromStackAddr <- compileConstructNoThisFromStackWord jit
+    wordConstructNoThisFromStackAddr
+
 let private getForceMinorGcWord jit =
     if wordForceMinorGcAddr = 0L then wordForceMinorGcAddr <- compileForceMinorGcWord jit
     wordForceMinorGcAddr
@@ -5517,7 +5410,7 @@ let private emitPushRaxMemoryInline emitter =
 
 let private emitStackCachePushWord emitter word =
     let oldDepth = emitter.StackCacheDepth
-    emitThreadedCallRaw emitter (word emitter.Jit oldDepth)
+    emitThreadedCallStackCacheAware emitter (word emitter.Jit oldDepth)
     emitter.StackCacheDepth <- min 2 (oldDepth + 1)
 
 let private emitMovTaggedImmToRax (emitter: ThreadedEmitter) bits =
@@ -5577,15 +5470,19 @@ let private emitSemantic0 jit emitter word opcode =
 let private emitUnaryBuiltinInline emitter builtinName =
     if stackCacheActive emitter then
         let oldDepth = emitter.StackCacheDepth
-        emitThreadedCallRaw emitter (getUnaryBuiltinCachedWord emitter.Jit builtinName oldDepth)
+        emitThreadedCallStackCacheAware emitter (getUnaryBuiltinCachedWord emitter.Jit builtinName oldDepth)
         emitter.StackCacheDepth <- max 1 oldDepth
     else
         emitThreadedCall emitter (getUnaryBuiltinWord emitter.Jit builtinName)
 
+let private emitNullaryBuiltinInline emitter builtinName =
+    emitFlushStackCache emitter
+    emitThreadedCall emitter (getNullaryBuiltinWord emitter.Jit builtinName)
+
 let private emitBinaryBuiltinInline emitter builtinName invertBool swapOperands =
     if stackCacheActive emitter then
         let oldDepth = emitter.StackCacheDepth
-        emitThreadedCallRaw emitter (getBinaryBuiltinCachedWord emitter.Jit builtinName invertBool swapOperands oldDepth)
+        emitThreadedCallStackCacheAware emitter (getBinaryBuiltinCachedWord emitter.Jit builtinName invertBool swapOperands oldDepth)
         emitter.StackCacheDepth <- 1
     else
         let word =
@@ -5595,10 +5492,13 @@ let private emitBinaryBuiltinInline emitter builtinName invertBool swapOperands 
                 getBinaryBuiltinWord emitter.Jit builtinName invertBool
         emitThreadedCall emitter word
 
+let private emitObjectGetOwnPropertyDescriptorInline emitter =
+    emitThreadedCall emitter (getObjectGetOwnPropertyDescriptorWord emitter.Jit)
+
 let private emitAddInline emitter =
     if stackCacheActive emitter then
         let oldDepth = emitter.StackCacheDepth
-        emitThreadedCallRaw emitter (getAddCachedWord emitter.Jit oldDepth)
+        emitThreadedCallStackCacheAware emitter (getAddCachedWord emitter.Jit oldDepth)
         emitter.StackCacheDepth <- 1
     else
         emitThreadedCall emitter (getAddWord emitter.Jit)
@@ -5674,7 +5574,7 @@ let private emitPushRaxInline emitter =
     emitPushRaxMemoryInline emitter
 
 let private emitStoreRaxToTempInline emitter name =
-    let disp = localDisp emitter name
+    let disp = localRootDisp emitter name
     emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP disp Reg.RAX)
 
 let private emitLoadCurrentThisInline emitter =
@@ -5692,10 +5592,9 @@ let private emitReserveStackFrame emitter =
 let private emitInitializeRootMetadata emitter =
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RBP (int8 valueStackBaseDisp) Reg.RSP)
 
-    emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.RBP)
-    emitter.Buffer.Emit(X64.subImm32 Reg.RAX 0)
-    emitter.LocalRootBasePatches.Add(emitter.Buffer.Position - 4)
-    emitter.Buffer.Emit(movMemDisp8Reg Reg.RBP (int8 localRootBaseDisp) Reg.RAX)
+    emitter.Buffer.Emit(X64.movImm64 Reg.RAX 0UL)
+    emitter.LocalRootTablePatches.Add(emitter.Buffer.Position - 8)
+    emitter.Buffer.Emit(movMemDisp8Reg Reg.RBP (int8 localRootTableDisp) Reg.RAX)
 
     emitter.Buffer.Emit(X64.movImm64 Reg.RAX 0UL)
     emitter.LocalRootCountPatches.Add(emitter.Buffer.Position - 8)
@@ -5713,7 +5612,15 @@ let private patchStackFrameSize emitter =
     let frameBytes = max 8192 (align8 (emitter.NextLocalDisp + valueStackBytes + 256))
     let frameBytes = (frameBytes + 15) &&& ~~~15
     emitter.StackBytes <- frameBytes
-    let localRootCount = max 0 ((emitter.NextLocalDisp - fixedInternalLocalBytes) / 8)
+    let localRootDisps =
+        emitter.LocalRootDisps
+        |> Seq.distinct
+        |> Seq.sort
+        |> Seq.toList
+    let localRootCount = localRootDisps.Length
+    let localRootTable =
+        if localRootCount = 0 then nativeint 0
+        else rootDispTableFor localRootDisps
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FRAME") = "1" then
         eprintfn
             "[b4-frame] fn=%s localsBytes=%d localRoots=%d valueSlots=%d frameBytes=%d patches=%d"
@@ -5725,10 +5632,10 @@ let private patchStackFrameSize emitter =
             emitter.StackSizePatches.Count
     for patch in emitter.StackSizePatches do
         emitter.Buffer.PatchInt32(patch, frameBytes)
-    for patch in emitter.LocalRootBasePatches do
-        emitter.Buffer.PatchInt32(patch, emitter.NextLocalDisp)
+    for patch in emitter.LocalRootTablePatches do
+        emitter.Buffer.PatchInt64(patch, int64 localRootTable)
     for patch in emitter.LocalRootCountPatches do
-        emitter.Buffer.PatchInt32(patch, localRootCount)
+        emitter.Buffer.PatchInt64(patch, int64 localRootCount)
 
 let private emitReturnRaxWithEpilogue emitter =
     emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
@@ -5763,7 +5670,7 @@ let private emitLoadBindingToRax emitter name =
     emitFlushStackCache emitter
     match bindingRef emitter name with
     | StackLocal ->
-        let disp = localDisp emitter name
+        let disp = localRootDisp emitter name
         emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.RBP disp)
     | LocalEnv slot ->
         emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RDX Reg.RBP envFrameDisp)
@@ -5836,7 +5743,7 @@ let private emitLoadFrameOriginToRdx (emitter: ThreadedEmitter) origin =
 let private emitStoreRaxToBinding emitter name =
     match bindingRef emitter name with
     | StackLocal ->
-        let disp = localDisp emitter name
+        let disp = localRootDisp emitter name
         emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP disp Reg.RAX)
     | LocalEnv slot ->
         emitter.Buffer.Emit(X64.movRegReg Reg.R15 Reg.RAX)
@@ -5855,17 +5762,17 @@ let private emitInitializeStackLocalsInline emitter =
         match bindingRef emitter name with
         | StackLocal ->
             emitThreadedCall emitter (getInitLocalUndefinedWord emitter.Jit)
-            emitI32 emitter (localDisp emitter name)
+            emitI32 emitter (localRootDisp emitter name)
         | _ -> ()
 
 let private emitLoadLocalInline emitter name =
     match bindingRef emitter name with
     | StackLocal when stackCacheActive emitter ->
         emitStackCachePushWord emitter getLoadLocalCachedWord
-        emitI32 emitter (localDisp emitter name)
+        emitI32 emitter (localRootDisp emitter name)
     | StackLocal ->
         emitThreadedCall emitter (getLoadLocalWord emitter.Jit)
-        emitI32 emitter (localDisp emitter name)
+        emitI32 emitter (localRootDisp emitter name)
     | _ ->
         emitLoadBindingToRax emitter name
         emitPushExistingRaxCachedFromK0 emitter
@@ -5879,10 +5786,10 @@ let private emitLoadNameInline jit emitter name =
     match bindingRef emitter name with
     | StackLocal when stackCacheActive emitter ->
         emitStackCachePushWord emitter getLoadLocalCachedWord
-        emitI32 emitter (localDisp emitter name)
+        emitI32 emitter (localRootDisp emitter name)
     | StackLocal ->
         emitThreadedCall emitter (getLoadLocalWord emitter.Jit)
-        emitI32 emitter (localDisp emitter name)
+        emitI32 emitter (localRootDisp emitter name)
     | LocalEnv slot ->
         emitLoadEnvSlotInline emitter 0 slot
     | ParentEnv(depth, slot) ->
@@ -5899,7 +5806,7 @@ let private emitLoadNameInline jit emitter name =
             emitI64 emitter icSlotAddr
         else
             emitThreadedCall emitter (getGlobalBindingReadWord jit)
-            emitI32 emitter (getNameSymbol name)
+            emitI64 emitter (getPropertyNameHash name)
 
 let private emitPushGlobalThisInline emitter =
     if stackCacheActive emitter then
@@ -5925,16 +5832,20 @@ let private emitCallFromStackInline emitter count kind =
     emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
 
 let private emitCallNoThisFromStackInline emitter count kind =
-    emitThreadedCall emitter (getCallNoThisFromStackWord emitter.Jit)
+    let word =
+        match kind with
+        | Construct -> getConstructNoThisFromStackWord emitter.Jit
+        | _ -> getCallNoThisFromStackWord emitter.Jit
+    emitThreadedCall emitter word
     emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
 
 let private emitObjectLiteralStaticInline emitter descriptorAddr =
     emitThreadedCall emitter (getObjectLiteralStaticWord emitter.Jit)
     emitI64 emitter descriptorAddr
 
-let private emitMethodNamedReadInline emitter nameSymbol =
+let private emitMethodNamedReadInline emitter nameHash =
     emitThreadedCall emitter (getMethodNamedReadWord emitter.Jit)
-    emitI32 emitter nameSymbol
+    emitI64 emitter nameHash
 
 let private emitMethodNamedReadICInline emitter nameSymbol (icSlotAddr: int64) =
     emitThreadedCall emitter (getMethodNamedReadICWord emitter.Jit)
@@ -5955,10 +5866,10 @@ let private emitPushFunctionObjectInline emitter funcIdx nameBits =
 let private emitStoreLocalInline emitter name =
     match bindingRef emitter name with
     | StackLocal when stackCacheActive emitter && emitter.StackCacheDepth > 0 ->
-        emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP (localDisp emitter name) Reg.RAX)
+        emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP (localRootDisp emitter name) Reg.RAX)
     | StackLocal ->
         emitThreadedCall emitter (getStoreLocalWord emitter.Jit)
-        emitI32 emitter (localDisp emitter name)
+        emitI32 emitter (localRootDisp emitter name)
     | _ ->
         emitFlushStackCache emitter
         emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.R13 -8y)
@@ -5970,12 +5881,12 @@ let private emitStoreTopToTempInline emitter name =
     else
         emitFlushStackCache emitter
         emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.R13 -8y)
-    let disp = localDisp emitter name
+    let disp = localRootDisp emitter name
     emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP disp Reg.RAX)
     emitDropInline emitter
 
 let private emitPushTempInline emitter name =
-    let disp = localDisp emitter name
+    let disp = localRootDisp emitter name
     if stackCacheActive emitter then
         emitPushCachedRaxResult emitter (fun () ->
             emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.RBP disp))
@@ -5985,6 +5896,10 @@ let private emitPushTempInline emitter name =
 
 let private emitStoreRawToTempInline emitter name reg =
     let disp = localDisp emitter name
+    emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP disp reg)
+
+let private emitStoreTaggedRegToTempInline emitter name reg =
+    let disp = localRootDisp emitter name
     emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP disp reg)
 
 let private emitLoadTempToRegInline emitter name reg =
@@ -6108,6 +6023,32 @@ let private emitInitializeRestParameterInline emitter fixedArgCount restName =
     emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R10)
     emitStoreRaxToBinding emitter restName
 
+let private emitB4CatchRestoreStub (buf: CodeBuffer) =
+    // Generic throw trampolines only promise RSP = handler frame and RAX =
+    // exception value. Restore B4's VM registers here before entering the
+    // actual catch body.
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RSP 24y)
+    buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.RDX)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    let jeNoRootFramePatch = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(movRegMemDisp8 Reg.R9 Reg.RDX 8y)
+    let jmpRootCountDonePatch = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let noRootFramePos = buf.Position
+    patchRel32 buf (jeNoRootFramePatch + 2) noRootFramePos
+    buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+    let rootCountDonePos = buf.Position
+    patchRel32 buf (jmpRootCountDonePatch + 1) rootCountDonePos
+    buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillCountDisp Reg.R9)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movRegMemDisp8 Reg.RBP Reg.RSP 16y)
+    buf.Emit(movRegMemDisp8 Reg.R13 Reg.RSP 32y)
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RSP 40y)
+    buf.Emit(movRegMemDisp8 Reg.R15 Reg.RSP 48y)
+    buf.Emit(movRegMemDisp8 Reg.R8 Reg.RSP 56y)
+    buf.Emit(jmpReg Reg.R8)
+
 let private emitPushExceptionHandlerInline emitter =
     emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.R14 exceptionHandlerChainDisp)
     // Allocate 64 bytes (was 56).  Frame uses offsets 0..48 (7 qwords); the
@@ -6116,7 +6057,7 @@ let private emitPushExceptionHandlerInline emitter =
     // SysV pre-CALL alignment for every threaded call inside a try block.
     emitter.Buffer.Emit(X64.subImm32 Reg.RSP 64)
     emitter.Buffer.Emit(movMemReg Reg.RSP Reg.RDX)
-    let catchTargetPatch = emitLeaRipRel32Placeholder emitter.Buffer Reg.RDX
+    let restoreStubPatch = emitLeaRipRel32Placeholder emitter.Buffer Reg.RDX
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RSP 8y Reg.RDX)
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RSP 16y Reg.RBP)
     emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.R14 gcRootSpillBaseDisp)
@@ -6124,8 +6065,10 @@ let private emitPushExceptionHandlerInline emitter =
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RSP 32y Reg.R13)
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RSP 40y Reg.R14)
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RSP 48y Reg.R15)
+    let catchTargetPatch = emitLeaRipRel32Placeholder emitter.Buffer Reg.RDX
+    emitter.Buffer.Emit(movMemDisp8Reg Reg.RSP 56y Reg.RDX)
     emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RSP)
-    catchTargetPatch
+    restoreStubPatch, catchTargetPatch
 
 let private emitPopExceptionHandlerInline emitter =
     emitter.Buffer.Emit(movRegMem Reg.RDX Reg.RSP)
@@ -6163,11 +6106,11 @@ let private emitGlobalVarDeclareIfNeeded jit emitter name =
 let private emitStoreLocalAndDropInline jit emitter name =
     match bindingRef emitter name with
     | StackLocal when stackCacheActive emitter && emitter.StackCacheDepth > 0 ->
-        emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP (localDisp emitter name) Reg.RAX)
+        emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP (localRootDisp emitter name) Reg.RAX)
         emitDropInline emitter
     | StackLocal ->
         emitThreadedCall emitter (getStoreLocalPopWord emitter.Jit)
-        emitI32 emitter (localDisp emitter name)
+        emitI32 emitter (localRootDisp emitter name)
     | _ ->
         emitStoreLocalInline emitter name
         emitGlobalNamedStoreIfNeeded jit emitter name
@@ -6177,7 +6120,7 @@ let private emitInitializeUndefinedAndDropInline jit emitter name =
     match bindingRef emitter name with
     | StackLocal ->
         emitThreadedCall emitter (getInitLocalUndefinedWord emitter.Jit)
-        emitI32 emitter (localDisp emitter name)
+        emitI32 emitter (localRootDisp emitter name)
     | _ ->
         emitPushUndefinedInline emitter
         emitStoreLocalAndDropInline jit emitter name
@@ -6242,7 +6185,7 @@ let private emitJumpIfNullishInline emitter =
 
 let private emitJumpIfFalseInline emitter =
     if stackCacheActive emitter && emitter.StackCacheDepth = 1 then
-        emitThreadedCallRaw emitter (getJumpIfFalseCachedWord emitter.Jit 1)
+        emitThreadedCallStackCacheAware emitter (getJumpIfFalseCachedWord emitter.Jit 1)
         emitter.StackCacheDepth <- 0
     else
         emitThreadedCall emitter (getJumpIfFalseWord emitter.Jit)
@@ -6528,8 +6471,9 @@ and private compileFunctionBody
         ShapeRegistry = shapeRegistry
         StackBytes = 0
         StackSizePatches = ResizeArray()
-        LocalRootBasePatches = ResizeArray()
+        LocalRootTablePatches = ResizeArray()
         LocalRootCountPatches = ResizeArray()
+        LocalRootDisps = ResizeArray()
         ValueStackSlots = valueStackSlots
         ReturnPatches = ResizeArray()
         Labels = System.Collections.Generic.Dictionary<string, LabelTarget>(StringComparer.Ordinal)
@@ -6750,7 +6694,10 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             emitI64 emitter icSlotAddr
         | Named _ ->
             emitThreadedCall emitter (getSemanticNamedReadWord jit)
-            emitI32 emitter (propertyKeyOperand key)
+            emitI64 emitter (match key with | Named name -> getPropertyNameHash name | _ -> 0L)
+        | Computed(ELiteral(LString name)) ->
+            emitThreadedCall emitter (getSemanticNamedReadWord jit)
+            emitI64 emitter (getPropertyNameHash name)
         | Computed keyExpr ->
             withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
             emitThreadedCall emitter (getSemanticReadWord jit)
@@ -6803,12 +6750,12 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             let icSlotAddr = getOrAllocNamedICSlot name
             emitMethodNamedReadICInline emitter (propertyKeyOperand key) icSlotAddr
         | Named _ ->
-            emitMethodNamedReadInline emitter (propertyKeyOperand key)
+            emitMethodNamedReadInline emitter (match key with | Named name -> getPropertyNameHash name | _ -> 0L)
         | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
             let icSlotAddr = getOrAllocNamedICSlot name
             emitMethodNamedReadICInline emitter (getNameSymbol name) icSlotAddr
         | Computed(ELiteral(LString name)) ->
-            emitMethodNamedReadInline emitter (getNameSymbol name)
+            emitMethodNamedReadInline emitter (getPropertyNameHash name)
         | Computed keyExpr ->
             withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
             emitMethodValueReadInline emitter
@@ -6842,6 +6789,19 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             for arg in args do
                 withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter arg)
             emitCallNoThisFromStackInline emitter args.Length kind
+    | EBuiltinCall(name, args) ->
+        match args with
+        | [] ->
+            emitNullaryBuiltinInline emitter name
+        | [arg] ->
+            emitExpr jit emitter arg
+            emitUnaryBuiltinInline emitter name
+        | [left; right] ->
+            emitExpr jit emitter left
+            emitExpr jit emitter right
+            emitBinaryBuiltinInline emitter name false false
+        | _ ->
+            failwithf "BaselineV4: builtin access supports up to 2 arguments for '%s' (%d provided)" name args.Length
     | EUnary(Js.Lang.Ast.Neg, inner) ->
         emitPushBits jit emitter (int64 (Js.Value.Tagged.mkSmi 0))
         emitExpr jit emitter inner
@@ -7150,13 +7110,16 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             match finallyBody, stmt with
             | Some _, SReturn value -> emitFinallyReturn value
             | _ -> emitStmt jit emitter stmt
-        let catchTargetPatch = emitPushExceptionHandlerInline emitter
+        let restoreStubPatch, catchTargetPatch = emitPushExceptionHandlerInline emitter
         emitter.ActiveExceptionHandlers <- emitter.ActiveExceptionHandlers + 1
         for stmt in body do
             emitTryBodyStmt stmt
         emitter.ActiveExceptionHandlers <- emitter.ActiveExceptionHandlers - 1
         emitPopExceptionHandlerInline emitter
         let noExceptionPatch = emitJumpInline emitter
+        let restoreStubPos = emitter.Buffer.Position
+        patchRel32 emitter.Buffer restoreStubPatch restoreStubPos
+        emitB4CatchRestoreStub emitter.Buffer
         let catchPos = emitter.Buffer.Position
         patchRel32 emitter.Buffer catchTargetPatch catchPos
         // Match the 64-byte alloc in emitPushExceptionHandlerInline.
@@ -7172,7 +7135,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             for stmt in c.Body do emitStmt jit emitter stmt
         | None ->
             let exceptionTemp = sprintf "$b4$tryException%d" catchPos
-            emitStoreRawToTempInline emitter exceptionTemp Reg.RAX
+            emitStoreTaggedRegToTempInline emitter exceptionTemp Reg.RAX
             finallyBody |> Option.iter (fun body -> for stmt in body do emitStmt jit emitter stmt)
             emitLoadTempToRegInline emitter exceptionTemp Reg.RAX
             emitPushRaxInline emitter
@@ -7189,7 +7152,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         let switchTemp = sprintf "$b4$switch%d" emitter.Buffer.Position
         emitExpr jit emitter expr
         emitStoreTopToTempInline emitter switchTemp
-        let switchDisp = localDisp emitter switchTemp
+        let switchDisp = localRootDisp emitter switchTemp
         let caseEntries = ResizeArray<SwitchCase * int option>()
         let mutable defaultPatch : int option = None
         for case in cases do
@@ -7312,8 +7275,9 @@ let compileProgramWithTierUpRegistration
         ShapeRegistry = shapeRegistry
         StackBytes = 0
         StackSizePatches = ResizeArray()
-        LocalRootBasePatches = ResizeArray()
+        LocalRootTablePatches = ResizeArray()
         LocalRootCountPatches = ResizeArray()
+        LocalRootDisps = ResizeArray()
         ValueStackSlots = valueStackSlots
         ReturnPatches = ResizeArray()
         Labels = System.Collections.Generic.Dictionary<string, LabelTarget>(StringComparer.Ordinal)

@@ -649,8 +649,19 @@ let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
 
         CpsLetCont(kName, phiParams, kind, blockBody, inBody)
 
+    let isThisParam (p: Ident) =
+        let name = Ident.name p
+        name = "this"
+        || name = "thisArg"
+        || name = "_thisArg"
+        || name = "thisValue"
+        || name = "_thisValue"
+        || name.StartsWith("thisArg_")
+        || name.StartsWith("_thisArg_")
+        || name.StartsWith("arrowThis")
+
     for i, p in ssa.Params |> List.indexed do
-        if i = 0 && (p = Ident.gen "this" || (Ident.name p).StartsWith("arrowThis")) then
+        if i = 0 && isThisParam p then
             FrameState.set p FrameThis
         else
             FrameState.set p (FrameLocal(Ident.name p))

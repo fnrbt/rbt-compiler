@@ -7,7 +7,7 @@ let traceEnabled () = Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_O
 
 let describeValueBits (bits: int64) : string =
     try
-        let n = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let n = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let raw = int32 n
         if raw = int32 Js.Value.Tagged.jsUndefined then "undefined"
         elif raw = int32 Js.Value.Tagged.jsNull then "null"
@@ -26,7 +26,7 @@ let describeValueBits (bits: int64) : string =
 let snapshotSlot (snapshotBits: int64) (slot: int) : int64 =
     try
         Js.Runtime.Builtins.arr_get snapshotBits (int64 (Js.Value.Tagged.mkSmi slot))
-        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
     with _ -> int64 Js.Value.Tagged.jsUndefined
 
 let smiValueOr (fallback: int) (bits: int64) : int =
@@ -61,7 +61,7 @@ let snapshotArrayLength snapshotBits slot = snapshotSlot snapshotBits slot |> ar
 
 let snapshotLocalsLength snapshotBits =
     try
-        let lenBits = Js.Runtime.NetRuntime.getNamedProperty (snapshotLocalsBits snapshotBits) "length"
+        let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty (snapshotLocalsBits snapshotBits) "length"
         smiValueOr -1 lenBits
     with _ -> -1
 
@@ -73,18 +73,18 @@ let snapshotArraySummary maxEntries snapshotBits slot =
         |> List.map (fun i ->
             let v =
                 Js.Runtime.Builtins.arr_get arrayBits (int64 (Js.Value.Tagged.mkSmi i))
-                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             sprintf "%d=0x%X" i (uint64 v))
         |> String.concat ","
     with _ -> ""
 
 let trySnapshotFromMicrotaskClosure (closureBits: int64) : int64 option =
     try
-        let liveClosureBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue closureBits
+        let liveClosureBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue closureBits
         let raw = int32 liveClosureBits
         if raw <> 0 && Js.Value.Tagged.isHeap raw then
             let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
-            let snapshotBits = int64 (Marshal.ReadInt32(ptr + 8n)) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let snapshotBits = int64 (Marshal.ReadInt32(ptr + 8n)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             if traceEnabled() then
                 eprintfn "[blv3-osr-microtask] closure=0x%X snapshot=0x%X" (uint64 liveClosureBits) (uint64 snapshotBits)
             Some snapshotBits

@@ -67,10 +67,11 @@ let createObject (slots: int) : int32 =
 let createFunctionFromIndex (funcTableIdx: int) : int32 =
     syncHeapFromContext()
     let heap = Heap.get()
-    // Minimal closure: 12 bytes (header + funcIdx + companion), aligned to 16
-    let ptr = heap.AllocRaw(16)
-    // Uniform header: tag=3, magic=0x42, gcSlotCount=3 (bytes 4..15 = 3 int32 slots)
-    let gcSlotCount = 3  // (16 - 4) / 4
+    // Native bridge functions do not take a closure/env argument. Store the
+    // same call metadata used by lowered QuoteLang closures so fn_apply builds
+    // a normal JsCall frame: [this, argc, arg0...].
+    let ptr = heap.AllocRaw(24)
+    let gcSlotCount = 4
     let header = 3 ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16)
     Marshal.WriteInt32(ptr, header)
     // FuncIdx as SMI at offset 4: (idx << 3) | 1
@@ -78,8 +79,10 @@ let createFunctionFromIndex (funcTableIdx: int) : int32 =
     Marshal.WriteInt32(ptr + 4n, smi)
     // Companion = undefined (0x03) at offset 8
     Marshal.WriteInt32(ptr + 8n, int32 jsUndefined)
-    // Pad at offset 12
-    Marshal.WriteInt32(ptr + 12n, 0)
+    // Name = undefined; call metadata = negative Smi payload(length=0, hasEnv=false).
+    Marshal.WriteInt32(ptr + 12n, int32 jsUndefined)
+    Marshal.WriteInt32(ptr + 16n, -7)
+    Marshal.WriteInt32(ptr + 20n, 0)
     // Return compressed pointer
     let offset = int32 (int64 ptr - int64 heapBase)
     syncAllocPtr()
@@ -96,11 +99,11 @@ let createFunction (codeAddr: int64) : int32 =
 let setProperty (objBits: int32) (name: string) (valueBits: int32) : unit =
     let objPtr = nativeint (int64 objBits + int64 heapBase)
     StructuredClone.registerPropertyName name
-    NetRuntime.setPropertyNative objPtr name valueBits
+    LegacyManagedRuntime.setPropertyNative objPtr name valueBits
 
 /// Set __proto__ on a heap value using the shared runtime prototype path.
 let setProto (objBits: int32) (protoBits: int32) : unit =
-    NetRuntime.setNamedPropertySafe (int64 objBits) NetRuntime.protoPropertyName (int64 protoBits)
+    LegacyManagedRuntime.setNamedPropertySafe (int64 objBits) LegacyManagedRuntime.protoPropertyName (int64 protoBits)
     syncAllocPtr()
 
 /// Register a JsCall-convention trampoline and return the FuncTable index.
@@ -246,4 +249,4 @@ let generateAccessorGlue (def: ClassDef) (protoVarName: string) : string =
 
 /// Register a prototype object as a global variable accessible from JS.
 let registerGlobal (name: string) (bits: int32) : unit =
-    NetRuntime.setGlobalProperty name (int64 bits)
+    LegacyManagedRuntime.setGlobalProperty name (int64 bits)

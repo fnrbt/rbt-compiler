@@ -1,5 +1,10 @@
-/// .NET F# runtime: globalThis management, global store, value display
-module Js.Runtime.NetRuntime
+/// Legacy managed runtime quarantine.
+///
+/// New managed/JIT communication must use ManagedBoundary primitives, ring
+/// messages, refcounted buffers, or managed callbacks with primitive payloads.
+/// This module still contains pre-migration heap/value helpers used by older
+/// runtime surfaces; do not add new call sites here.
+module Js.Runtime.LegacyManagedRuntime
 
 open System
 open System.Runtime.InteropServices
@@ -2517,165 +2522,57 @@ let enumerateOwnSymbolKeys (obj: int64) : int64 array =
 // Global Store (for compiler access to prelude globals)
 // ============================================================================
 
-/// Fast map-based global store for compiler
-/// Maps global name -> native root slot index.
+/// Fast map-based global store for compiler.
+/// Maps global name -> native root slot index owned by Runtime.Roots.
 let mutable private globalStore : Map<string, int> = Map.empty
-let private nativeScratchRootCount = 4
-let mutable private globalRootCapacity = 4096
-let mutable private globalRootTable =
-    let bytes = globalRootCapacity * 8
-    let p = Marshal.AllocHGlobal(bytes)
-    for i in 0..bytes-1 do Marshal.WriteByte(p + nativeint i, 0uy)
-    p
-let mutable private globalRootCount = nativeScratchRootCount
-let mutable private pinnedRootFloor = nativeScratchRootCount
-let mutable private persistentRootActiveCount = 0
-let private persistentRootFreeSlots = Collections.Generic.Stack<int>()
-let private persistentRootFreeSet = Collections.Generic.HashSet<int>()
-let private globalRootTableLock = obj()
-
-let private writeGlobalRootContext () =
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NativeRootTableBase) (int64 globalRootTable)
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NativeRootCount) (int64 globalRootCount)
-
-let private readGlobalRootValueByIndex (index: int) =
-    Marshal.ReadInt64(globalRootTable + nativeint (index * 8))
-
-let private writeGlobalRootValueByIndex (index: int) (value: int64) =
-    Marshal.WriteInt64(globalRootTable + nativeint (index * 8), value)
-
-let private clearNativeScratchRootsUnsafe () =
-    for i = 0 to nativeScratchRootCount - 1 do
-        writeGlobalRootValueByIndex i 0L
-
-let private isPersistentRootSlot (slot: int) =
-    slot >= nativeScratchRootCount && slot < globalRootCount
-
-let private ensureGlobalRootCapacity (neededCount: int) =
-    if neededCount > globalRootCapacity then
-        let oldCap = globalRootCapacity
-        while neededCount > globalRootCapacity do
-            globalRootCapacity <- globalRootCapacity * 2
-        let newBytes = globalRootCapacity * 8
-        let newPtr = Marshal.AllocHGlobal(newBytes)
-        for i in 0..newBytes-1 do Marshal.WriteByte(newPtr + nativeint i, 0uy)
-        for i in 0..(oldCap * 8) - 1 do
-            Marshal.WriteByte(newPtr + nativeint i, Marshal.ReadByte(globalRootTable + nativeint i))
-        globalRootTable <- newPtr
-        // Do not free the old table here. JIT/native code reads the table base
-        // from context at safepoints, and another execution thread may still
-        // have observed the previous pointer while managed code grows roots.
-        // Leaking the old slabs is temporary execution glue until root tables
-        // become per-context/per-execution arenas.
-        writeGlobalRootContext ()
-
-let private allocGlobalRootSlot (value: int64) =
-    lock globalRootTableLock (fun () ->
-        ensureGlobalRootCapacity (globalRootCount + 1)
-        let slot = globalRootCount
-        writeGlobalRootValueByIndex slot value
-        globalRootCount <- globalRootCount + 1
-        pinnedRootFloor <- max pinnedRootFloor globalRootCount
-        writeGlobalRootContext ()
-        slot)
+let private readGlobalRootValueByIndex = Js.Runtime.Roots.readGlobalRootValueByIndex
+let private writeGlobalRootValueByIndex = Js.Runtime.Roots.writeGlobalRootValueByIndex
+let private allocGlobalRootSlot = Js.Runtime.Roots.allocGlobalRootSlot
 
 /// Get the entire global store (for per-tab save)
 let getGlobalStore () =
-    lock globalRootTableLock (fun () ->
-        globalStore |> Map.map (fun _ idx -> readGlobalRootValueByIndex idx))
+    globalStore |> Map.map (fun _ idx -> readGlobalRootValueByIndex idx)
 
 /// Set the entire global store (for per-tab restore)
 let setGlobalStore (store: Map<string, int64>) =
-    lock globalRootTableLock (fun () ->
-        let count = nativeScratchRootCount + store.Count
-        ensureGlobalRootCapacity count
-        globalStore <- Map.empty
-        globalRootCount <- nativeScratchRootCount
-        pinnedRootFloor <- nativeScratchRootCount
-        persistentRootActiveCount <- 0
-        persistentRootFreeSlots.Clear()
-        persistentRootFreeSet.Clear()
-        clearNativeScratchRootsUnsafe ()
-        for KeyValue(name, value) in store do
-            ensureGlobalRootCapacity (globalRootCount + 1)
-            let slot = globalRootCount
-            writeGlobalRootValueByIndex slot value
-            globalRootCount <- globalRootCount + 1
-            pinnedRootFloor <- max pinnedRootFloor globalRootCount
-            globalStore <- Map.add name slot globalStore
-        pinnedRootFloor <- globalRootCount
-        writeGlobalRootContext ())
+    globalStore <- Js.Runtime.Roots.resetGlobalRootsFromStore store
 
 let pushTemporaryRoots (values: int64 array) =
-    lock globalRootTableLock (fun () ->
-        let start = globalRootCount
-        ensureGlobalRootCapacity (start + values.Length)
-        for i = 0 to values.Length - 1 do
-            writeGlobalRootValueByIndex (start + i) values.[i]
-        globalRootCount <- start + values.Length
-        writeGlobalRootContext ()
-        start)
+    Js.Runtime.Roots.pushTemporaryRoots values
 
 let readTemporaryRoots (start: int) (count: int) =
-    lock globalRootTableLock (fun () ->
-        Array.init count (fun i -> readGlobalRootValueByIndex (start + i)))
+    Js.Runtime.Roots.readTemporaryRoots start count
 
 let writeTemporaryRoot (index: int) (value: int64) =
-    lock globalRootTableLock (fun () ->
-        writeGlobalRootValueByIndex index value)
+    Js.Runtime.Roots.writeTemporaryRoot index value
 
 let pinTemporaryRoots (start: int) (count: int) =
-    lock globalRootTableLock (fun () ->
-        pinnedRootFloor <- max pinnedRootFloor (start + count)
-        if globalRootCount < pinnedRootFloor then
-            globalRootCount <- pinnedRootFloor
-        writeGlobalRootContext ())
+    Js.Runtime.Roots.pinTemporaryRoots start count
 
 let popTemporaryRoots (start: int) =
-    lock globalRootTableLock (fun () ->
-        globalRootCount <- max start pinnedRootFloor
-        writeGlobalRootContext ())
+    Js.Runtime.Roots.popTemporaryRoots start
 
 let allocPersistentRoot (value: int64) =
-    lock globalRootTableLock (fun () ->
-        let value = normalizeForwardedHeapValue value
-        if persistentRootFreeSlots.Count > 0 then
-            let slot = persistentRootFreeSlots.Pop()
-            persistentRootFreeSet.Remove(slot) |> ignore
-            writeGlobalRootValueByIndex slot value
-            persistentRootActiveCount <- persistentRootActiveCount + 1
-            slot
-        else
-            let slot = allocGlobalRootSlot value
-            persistentRootActiveCount <- persistentRootActiveCount + 1
-            slot)
+    Js.Runtime.Roots.allocPersistentRoot value
 
 let readPersistentRoot (slot: int) =
-    lock globalRootTableLock (fun () ->
-        if not (isPersistentRootSlot slot) then int64 jsUndefined
-        else readGlobalRootValueByIndex slot |> normalizeForwardedHeapValue)
+    Js.Runtime.Roots.readPersistentRoot slot
 
 do
     allocHiddenCarrierRootSlot <- allocPersistentRoot
     readHiddenCarrierRootSlot <- readPersistentRoot
 
 let writePersistentRoot (slot: int) (value: int64) =
-    lock globalRootTableLock (fun () ->
-        if isPersistentRootSlot slot then
-            writeGlobalRootValueByIndex slot (normalizeForwardedHeapValue value))
+    Js.Runtime.Roots.writePersistentRoot slot value
 
 do
     writeHiddenCarrierRootSlot <- writePersistentRoot
 
 let releasePersistentRoot (slot: int) =
-    lock globalRootTableLock (fun () ->
-        if slot >= nativeScratchRootCount && slot < pinnedRootFloor && persistentRootFreeSet.Add(slot) then
-            writeGlobalRootValueByIndex slot (int64 jsUndefined)
-            persistentRootActiveCount <- max 0 (persistentRootActiveCount - 1)
-            persistentRootFreeSlots.Push(slot))
+    Js.Runtime.Roots.releasePersistentRoot slot
 
 let getPersistentRootActiveCount () =
-    lock globalRootTableLock (fun () -> persistentRootActiveCount)
+    Js.Runtime.Roots.getPersistentRootActiveCount ()
 
 let setNamedPropertySafe (objBits: int64) (name: string) (value: int64) : unit =
     if name = protoPropertyName then
@@ -2831,7 +2728,7 @@ let syncSelectedGlobalsToGlobalThis (names: string seq) =
 /// Initialize native root table context fields for the compiler-visible global store.
 /// The collector now reads these roots directly from native memory.
 let registerGlobalStoreAsGcRoots () =
-    writeGlobalRootContext ()
+    Js.Runtime.Roots.registerGlobalStoreAsGcRoots ()
 
 // ============================================================================
 // Value Display (used by Program.fs for test output)

@@ -119,16 +119,30 @@ type AwaitResumeOsrInput = {
     RejectedContName: Ident option
 }
 
+let private isEnvParam (p: Ident) =
+    let name = Ident.name p
+    name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
+
 let private detectFunParams (ps: Ident list) : bool * bool =
+    let isThisParam p =
+        let name = Ident.name p
+        name = "this"
+        || name = "thisArg"
+        || name = "_thisArg"
+        || name = "thisValue"
+        || name = "_thisValue"
+        || name.StartsWith("thisArg_")
+        || name.StartsWith("_thisArg_")
+        || name.StartsWith("arrowThis")
     let hasThis =
         match ps with
         | first :: _ ->
-            first = Ident.gen "this" || (Ident.name first).StartsWith("arrowThis")
+            isThisParam first
         | [] -> false
     let hasEnv =
         match ps with
-        | _ :: second :: _ when hasThis -> Ident.name second = "env" || (Ident.name second).StartsWith("env_")
-        | first :: _ -> Ident.name first = "env" || (Ident.name first).StartsWith("env_")
+        | _ :: second :: _ when hasThis -> isEnvParam second
+        | first :: _ -> isEnvParam first
         | [] -> false
     hasThis, hasEnv
 
@@ -397,7 +411,7 @@ let private meaningfulValueUses (liveParams: Map<Ident, Ident list * Set<Ident>>
                         // Therefore args[1] maps to params[1] when params[0] is env.
                         let callPars =
                             match pars with
-                            | p :: rest when Ident.name p = "env" || (Ident.name p).StartsWith("env_") -> rest
+                            | p :: rest when isEnvParam p -> rest
                             | _ -> pars
                         args
                         |> List.mapi (fun i a -> i, a)

@@ -684,6 +684,8 @@ let private registerBaselineJsIrFunction (_ctx: BaselineCtx) (name: string) (ftI
                         | Some t -> expr acc t
                         | None -> acc
                     args |> List.fold expr acc
+                | EBuiltinCall(_, args) ->
+                    args |> List.fold expr acc
                 | EObject props ->
                     props |> List.fold (fun acc (_, v) -> expr acc v) acc
                 | EArray items
@@ -764,6 +766,8 @@ let private jsIrCollectMutableLocals (stmts: Js.Compile.JsIR.Stmt list) =
                     match thisArg with
                     | Some t -> expr acc t
                     | None -> acc
+                args |> List.fold expr acc
+            | EBuiltinCall(_, args) ->
                 args |> List.fold expr acc
             | EObject props ->
                 props |> List.fold (fun acc (_, v) -> expr acc v) acc
@@ -884,6 +888,8 @@ let rec private jsIrCollectFreeVarsOfFunc (fn: Js.Compile.JsIR.FuncDef) =
                 let acc = expr bound acc target
                 let acc = thisArg |> Option.map (expr bound acc) |> Option.defaultValue acc
                 args |> List.fold (expr bound) acc
+            | EBuiltinCall(_, args) ->
+                args |> List.fold (expr bound) acc
             | EAwait inner
             | ETypeOf inner
             | EUnary(_, inner) ->
@@ -978,6 +984,8 @@ let private collectJsIrClosureCapturesWithInterest (interesting: Set<string>) (i
         | ECall(target, thisArg, args, _, _) ->
             let acc = expr bound acc target
             let acc = thisArg |> Option.map (expr bound acc) |> Option.defaultValue acc
+            args |> List.fold (expr bound) acc
+        | EBuiltinCall(_, args) ->
             args |> List.fold (expr bound) acc
         | EAwait inner
         | ETypeOf inner
@@ -1109,6 +1117,8 @@ let rec private jsIrExprToHL (mutableLocals: Set<string>) (expr: Js.Compile.JsIR
         HL.Builtin("obj_delete_by_key", [jsIrExprToHL mutableLocals baseExpr; jsIrExprToHL mutableLocals key])
     | EDelete(baseExpr, Private pid) ->
         HL.Builtin("obj_delete_by_key", [jsIrExprToHL mutableLocals baseExpr; HL.Lit(HL.LFloat(float pid))])
+    | EBuiltinCall(name, args) ->
+        HL.Builtin(name, args |> List.map (jsIrExprToHL mutableLocals))
     | ECall(target, thisArg, args, kind, _) ->
         let argExprs = args |> List.map (jsIrExprToHL mutableLocals)
         match kind, thisArg with
@@ -4587,7 +4597,7 @@ and compileBuiltin (ctx: BaselineCtx) (block: int) (name: string) (args: HL.Expr
         | HL.Lit(HL.LInt keyBits) ->
             let keyVal = Js.Value.Tagged.JsValue.FromBits(int32 keyBits)
             if keyVal.IsString then
-                let prop = Js.Runtime.NetRuntime.valueToString keyVal
+                let prop = Js.Runtime.LegacyManagedRuntime.valueToString keyVal
                 let propHash = Js.Runtime.Builtins.hashPropertyName prop
                 let icAddr = int64 (Js.Compile.JsToHL.allocICSlot())
                 System.Runtime.InteropServices.Marshal.WriteInt32(nativeint icAddr + 72n, int32 keyBits)
@@ -7904,6 +7914,8 @@ and private compileJsIrExprDirect (ctx: BaselineCtx) (block: int) (mutableLocals
             | None -> compileJsIrCallDirect ctx block mutableLocals target None args
         | CallKind.Construct ->
             compileJsIrConstructDirect ctx block mutableLocals target args
+    | EBuiltinCall(name, args) ->
+        compileExpr ctx block (HL.Builtin(name, args |> List.map (jsIrExprToHL mutableLocals)))
     | EConditional(cond, thn, els) ->
         let trueBlock = jitNewBlock ctx.Cfg
         let falseBlock = jitNewBlock ctx.Cfg

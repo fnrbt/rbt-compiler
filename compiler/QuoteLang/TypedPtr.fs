@@ -35,7 +35,8 @@ let inline elemPtr (Arr(b,_): Arr<'T>) (i: int64) : Ptr<'T> = Ptr 0L
 /// Field pointer (usage: p |> fieldPtr (fun x -> x.Field))
 let inline fieldPtr (f: 'T -> 'F) (Ptr p: Ptr<'T>) : Ptr<'F> = Ptr 0L
 
-/// Pointer arithmetic (offset in bytes)
+/// Legacy byte offset helper. New QuoteLang code should use fieldPtr, elemPtr,
+/// and typed arrays; the compiler rejects this outside legacy raw mode.
 let inline ptrAdd (offset: int64) (Ptr p: Ptr<'T>) : Ptr<'T> = Ptr 0L
 
 /// Array base pointer
@@ -54,7 +55,8 @@ let inline ptr<'T> (addr: int64) : Ptr<'T> = Ptr addr
 /// Create typed array from base + length
 let inline arr<'T> (base': int64) (len: int64) : Arr<'T> = Arr(base', len)
 
-/// Get raw address from pointer
+/// Legacy raw address escape hatch. New QuoteLang code should keep values in
+/// Ptr<'T>/Arr<'T>; the compiler rejects this outside legacy raw mode.
 let inline raw (Ptr p: Ptr<'a>) : int64 = p
 
 /// Cast pointer to different type (unsafe but sometimes needed)
@@ -72,7 +74,7 @@ let inline ( .*-> ) (p: Ptr<'T>) (f: 'T -> 'F) : Ptr<'F> = fieldPtr f p
 /// arr .@. i - element pointer
 let inline ( .@. ) (a: Arr<'T>) (i: int64) : Ptr<'T> = elemPtr a i
 
-/// p .+. offset - pointer add (bytes)
+/// Legacy byte offset helper. Prefer Arr<'T> .@. i or field pointers.
 let inline ( .+. ) (p: Ptr<'T>) (offset: int64) : Ptr<'T> = ptrAdd offset p
 
 /// p *<- v - store through pointer

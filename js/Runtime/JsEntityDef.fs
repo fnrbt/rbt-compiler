@@ -42,7 +42,7 @@ type AccessorDef = {
 }
 
 type HiddenSlotInit = {
-    Slot: Js.Runtime.NetRuntime.HiddenSlot
+    Slot: Js.Runtime.LegacyManagedRuntime.HiddenSlot
     Value: int64 option
 }
 

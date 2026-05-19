@@ -5,6 +5,8 @@ module Js.QuoteLang.Compile
 open System
 open System.Reflection
 open System.Collections.Generic
+open System.Runtime.ExceptionServices
+open System.Threading
 open Microsoft.FSharp.Quotations
 open Microsoft.FSharp.Quotations.ExprShape
 open Microsoft.FSharp.Quotations.Patterns
@@ -51,9 +53,180 @@ type TrackedType =
     | TArrayPtr of LayoutType        // Pointer to array elements (full type info)
     | TJsVal                         // JsVal discriminated union
     | THeapVal                       // HeapVal discriminated union
+    | TJsArgs                        // Opaque current JS-call argument list
 
-/// Type environment
-type TypeEnv = Map<string, TrackedType>
+type MemoryAccessMode =
+    | GcManagedOnly
+    | TypedPointers
+    | LegacyRawMemory
+
+type AllocationMode =
+    | NoGcAllocation
+    | GcAllocation
+
+type CompileOptions = {
+    MemoryAccess: MemoryAccessMode
+    Allocation: AllocationMode
+}
+
+type BuiltinMode =
+    | RuntimeGc
+    | LowLevelNoGc
+
+let gcSafeOptions = { MemoryAccess = GcManagedOnly; Allocation = GcAllocation }
+let typedUnsafeOptions = { MemoryAccess = TypedPointers; Allocation = NoGcAllocation }
+let legacyRawOptions = { MemoryAccess = LegacyRawMemory; Allocation = NoGcAllocation }
+
+let optionsForBuiltinMode = function
+    | RuntimeGc -> gcSafeOptions
+    | LowLevelNoGc -> typedUnsafeOptions
+
+let private activeOptions = new System.Threading.AsyncLocal<CompileOptions>()
+
+let private currentOptions () =
+    let options = activeOptions.Value
+    if obj.ReferenceEquals(options, null) then legacyRawOptions else options
+
+let private withOptions (options: CompileOptions) (compile: unit -> 'T) =
+    let previous = activeOptions.Value
+    activeOptions.Value <- options
+    try compile()
+    finally activeOptions.Value <- previous
+
+let private compilerStackSize = 64 * 1024 * 1024
+let private runningOnCompilerStack = new ThreadLocal<bool>(fun () -> false)
+let mutable private tempCounter = 0
+
+let private freshIdent prefix =
+    let n = Interlocked.Increment(&tempCounter)
+    Ident.gen (sprintf "%s_%d" prefix n)
+
+let private withCompilerStack (name: string) (compile: unit -> 'T) =
+    if runningOnCompilerStack.Value then
+        compile()
+    else
+        let mutable result = Unchecked.defaultof<'T>
+        let mutable error: ExceptionDispatchInfo = null
+        let thread =
+            Thread(
+                ThreadStart(fun () ->
+                    runningOnCompilerStack.Value <- true
+                    try
+                        try
+                            result <- compile()
+                        with ex ->
+                            error <- ExceptionDispatchInfo.Capture ex
+                    finally
+                        runningOnCompilerStack.Value <- false),
+                compilerStackSize)
+        thread.Name <- sprintf "qlang-compile-%s" name
+        thread.Start()
+        thread.Join()
+        if not (isNull error) then
+            error.Throw()
+        result
+
+let private requireLegacyRawMemory (name: string) =
+    match (currentOptions()).MemoryAccess with
+    | LegacyRawMemory -> ()
+    | GcManagedOnly
+    | TypedPointers ->
+        failwithf "QuoteLang raw memory marker '%s' is not available in this mode; use typed pointer/array accessors instead" name
+
+let private requireTypedPointerMemory (name: string) =
+    match (currentOptions()).MemoryAccess with
+    | TypedPointers
+    | LegacyRawMemory -> ()
+    | GcManagedOnly ->
+        failwithf "QuoteLang typed pointer marker '%s' requires typed-unsafe mode" name
+
+let private requireTypedPointerNoByteArithmetic (name: string) =
+    match (currentOptions()).MemoryAccess with
+    | LegacyRawMemory -> ()
+    | TypedPointers ->
+        failwithf "QuoteLang pointer byte arithmetic marker '%s' is not available in typed-unsafe mode; use fieldPtr/elemPtr/typed arrays" name
+    | GcManagedOnly ->
+        failwithf "QuoteLang pointer marker '%s' requires typed-unsafe mode" name
+
+let private requireLegacyAllocation (name: string) =
+    match (currentOptions()).MemoryAccess, (currentOptions()).Allocation with
+    | LegacyRawMemory, _
+    | _, GcAllocation -> ()
+    | _ ->
+        failwithf "QuoteLang allocation marker '%s' requires GC allocation mode" name
+
+/// Type/id environment for quotation-local variables.
+///
+/// HighLang source-name uniquification is not currently active in the main
+/// runtime pipeline, so QuoteLang must emit already-distinct generated
+/// identifiers for lexical binders. NameIds is kept for older helper paths that
+/// only carry variable names after quotation analysis.
+type TypeEnv = {
+    Types: Map<string, TrackedType>
+    VarIds: Map<Var, Ident.Ident>
+    NameIds: Map<string, Ident.Ident>
+}
+
+let private emptyTypeEnv = {
+    Types = Map.empty
+    VarIds = Map.empty
+    NameIds = Map.empty
+}
+
+let private bindVar (env: TypeEnv) (var: Var) (typ: TrackedType) =
+    let id = freshIdent var.Name
+    { env with
+        Types = Map.add var.Name typ env.Types
+        VarIds = Map.add var id env.VarIds
+        NameIds = Map.add var.Name id env.NameIds },
+    id
+
+let private bindVarWithId (env: TypeEnv) (var: Var) (typ: TrackedType) (id: Ident.Ident) =
+    { env with
+        Types = Map.add var.Name typ env.Types
+        VarIds = Map.add var id env.VarIds
+        NameIds = Map.add var.Name id env.NameIds }
+
+let private isThisLikeParamName (name: string) =
+    name = "this"
+    || name = "thisArg"
+    || name = "_thisArg"
+    || name = "thisValue"
+    || name = "_thisValue"
+    || name.StartsWith("arrowThis")
+
+let private bindParam (env: TypeEnv) (index: int) (var: Var) (typ: TrackedType) =
+    if index = 0 && isThisLikeParamName var.Name then
+        let id = Ident.gen "this"
+        bindVarWithId env var typ id, id
+    else
+        bindVar env var typ
+
+let private bindName (env: TypeEnv) (name: string) (typ: TrackedType) =
+    let id = freshIdent name
+    { env with
+        Types = Map.add name typ env.Types
+        NameIds = Map.add name id env.NameIds },
+    id
+
+let private bindNameWithId (env: TypeEnv) (name: string) (typ: TrackedType) (id: Ident.Ident) =
+    { env with
+        Types = Map.add name typ env.Types
+        NameIds = Map.add name id env.NameIds }
+
+let private tryFindType (env: TypeEnv) (name: string) =
+    Map.tryFind name env.Types
+
+let private identForVar (env: TypeEnv) (var: Var) =
+    match Map.tryFind var env.VarIds with
+    | Some id -> id
+    | None ->
+        match Map.tryFind var.Name env.NameIds with
+        | Some id -> id
+        | None -> Ident.gen var.Name
+
+let private identForName (env: TypeEnv) (name: string) =
+    Map.tryFind name env.NameIds |> Option.defaultValue (Ident.gen name)
 
 /// Compilation context for tracking local functions
 type CompileCtx = {
@@ -62,7 +235,7 @@ type CompileCtx = {
     FuncFreeVars: Map<string, string list>  // Function name -> extra params (captured vars)
 }
 
-let emptyCtx = { TypeEnv = Map.empty; LocalFuncs = Set.empty; FuncFreeVars = Map.empty }
+let emptyCtx = { TypeEnv = emptyTypeEnv; LocalFuncs = Set.empty; FuncFreeVars = Map.empty }
 
 let private zext32To64 (expr: HL.Expr) =
     HL.Op(IAnd W64, [expr; HL.Lit (HL.LInt 0xFFFFFFFFL)])
@@ -99,6 +272,319 @@ let private compileSequential
         curType <- typ
         curEnv <- nextEnv
     (buildSequential (compiled |> Seq.toList), curType, curEnv)
+
+let private intLit n = HL.Lit(HL.LInt n)
+
+let private mkSmiExpr (value: HL.Expr) =
+    HL.Op(IOr W64, [HL.Op(IShl W64, [value; intLit 3L]); intLit Tag.Smi])
+
+let private decodeSmiExpr (value: HL.Expr) =
+    let signExt = HL.Op(IShl W64, [value; intLit 32L])
+    let signExt = HL.Op(IShr W64, [signExt; intLit 32L])
+    HL.Op(IShr W64, [signExt; intLit 3L])
+
+let private stringFromCodeUnitExpr (code: HL.Expr) =
+    let v = freshIdent "__js_string_char"
+    let charRef = HL.Var v
+    let header = 0x4201L ||| (1L <<< 16)
+    let storeHeader = HL.Store(W32, charRef, HL.Lit(HL.LInt header))
+    let storeCodeUnit = HL.Store(W16, HL.Op(IAdd W64, [charRef; intLit 4L]), code)
+    let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [charRef; intLit 8L])])
+    let offset = HL.Op(ISub W64, [charRef; HL.Builtin("HeapBase", [])])
+    HL.Let([v], HL.Builtin("AllocPtr", []), HL.Seq(storeHeader, HL.Seq(storeCodeUnit, HL.Seq(bump, offset))))
+
+let private boolValueExpr (value: HL.Expr) =
+    HL.If(value, HL.Lit(HL.LBool true), HL.Lit(HL.LBool false))
+
+let private jsStringLiteralExpr (s: string) =
+    HL.Lit(HL.LString s)
+
+let private jsRuntimeStringLiteralExpr (s: string) =
+    let chars = s.ToCharArray()
+    let len = chars.Length
+    let stringId = freshIdent "__js_string_lit"
+    let stringRef = HL.Var stringId
+    let header = 0x4201L ||| (int64 len <<< 16)
+    let stores =
+        [
+            yield HL.Store(W32, stringRef, intLit header)
+            for i = 0 to len - 1 do
+                let addr = HL.Op(IAdd W64, [stringRef; intLit (int64 (4 + i * 2))])
+                yield HL.Store(W16, addr, intLit (int64 (uint16 chars.[i])))
+        ]
+    let alignedSize = (4 + len * 2 + 7) &&& ~~~7
+    let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [stringRef; intLit (int64 alignedSize)])])
+    let offset = HL.Op(ISub W64, [stringRef; HL.Builtin("HeapBase", [])])
+    let body = (stores @ [bump; offset]) |> List.rev |> List.reduce (fun acc stmt -> HL.Seq(stmt, acc))
+    HL.Let([stringId], HL.Builtin("AllocPtr", []), body)
+
+let private jsHeapAbsExpr (value: HL.Expr) =
+    HL.Op(IAdd W64, [zext32To64 value; HL.Builtin("HeapBase", [])])
+
+let private jsNumberFromFloat64BitsExpr (bits: HL.Expr) =
+    let numberId = freshIdent "__js_number_alloc"
+    let numberRef = HL.Var numberId
+    let storeHeader = HL.Store(W32, numberRef, intLit 0x4200L)
+    let storeBits = HL.Store(W64, HL.Op(IAdd W64, [numberRef; intLit 4L]), bits)
+    let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [numberRef; intLit 16L])])
+    let offset = HL.Op(ISub W64, [numberRef; HL.Builtin("HeapBase", [])])
+    HL.Let([numberId], HL.Builtin("AllocPtr", []), HL.Seq(storeHeader, HL.Seq(storeBits, HL.Seq(bump, offset))))
+
+let private jsNumberFloat64BitsExpr (value: HL.Expr) =
+    let numberId = freshIdent "__js_number_value"
+    let absId = freshIdent "__js_number_abs"
+    let numberRef = HL.Var numberId
+    let absRef = HL.Var absId
+    let tagExpr = HL.Op(IAnd W64, [numberRef; intLit Tag.Mask])
+    let isSmi = HL.Op(ICmp(W64, Eq), [tagExpr; intLit Tag.Smi])
+    let isHeapTag = HL.Op(ICmp(W64, Eq), [tagExpr; intLit Tag.Heap])
+    let isNonZero = HL.Op(ICmp(W64, Ne), [numberRef; intLit 0L])
+    let isHeap = HL.If(isHeapTag, isNonZero, intLit 0L)
+    let nanBits = intLit 0x7FF8000000000000L
+    let heapBits =
+        HL.Let(
+            [absId],
+            jsHeapAbsExpr numberRef,
+            HL.If(
+                HL.Op(ICmp(W64, Eq), [HL.Load(W8, absRef); intLit HeapTag.Number]),
+                HL.Load(W64, HL.Op(IAdd W64, [absRef; intLit 4L])),
+                nanBits))
+    HL.Let(
+        [numberId],
+        HL.Builtin("to_number", [value]),
+        HL.If(
+            isSmi,
+            HL.Intrinsic(FloatFromInt, [decodeSmiExpr numberRef]),
+            HL.If(isHeap, heapBits, nanBits)))
+
+let private dataPropertyFlagsExpr writable enumerable configurable =
+    let flag bit cond = HL.If(cond, intLit bit, intLit 0L)
+    HL.Op(
+        IOr W64,
+        [
+            HL.Op(IOr W64, [flag 1L writable; flag 2L enumerable])
+            flag 4L configurable
+        ])
+
+let private defineDataPropertyWithFlagsExpr target name value flags =
+    HL.Seq(
+        HL.Builtin("obj_define_own_data_by_name", [target; name; value]),
+        HL.Seq(
+            HL.Builtin("obj_set_prop_flags", [target; name; flags]),
+            value))
+
+let private definePropertyValueExpr
+    (target: HL.Expr)
+    (name: HL.Expr)
+    (value: HL.Expr)
+    (writable: HL.Expr)
+    (enumerable: HL.Expr)
+    (configurable: HL.Expr)
+    =
+    defineDataPropertyWithFlagsExpr
+        target
+        name
+        value
+        (dataPropertyFlagsExpr writable enumerable configurable)
+
+let private definePropertyExpr target name value writable enumerable configurable =
+    let flags =
+        (if writable then 1L else 0L)
+        ||| (if enumerable then 2L else 0L)
+        ||| (if configurable then 4L else 0L)
+    defineDataPropertyWithFlagsExpr target name value (intLit flags)
+
+let private defineDataPropertyExpr target name value =
+    defineDataPropertyWithFlagsExpr target name value (intLit 7L)
+
+let private defineMethodPropertyExpr target name value =
+    HL.Seq(
+        defineDataPropertyExpr target name value,
+        HL.Seq(
+            HL.Builtin("obj_set_prop_flags", [target; name; intLit 5L]),
+            target))
+
+let private bindExpr name value body =
+    let id = freshIdent name
+    HL.Let([id], value, body (HL.Var id))
+
+let private classCtorSlot = jsStringLiteralExpr "__qlClassConstructor"
+let private classPrototypeSlot = jsStringLiteralExpr "__qlClassPrototype"
+
+let private newClassRecordExpr constructorRef prototypeRef =
+    let classId = freshIdent "__js_class_record"
+    let classRef = HL.Var classId
+    HL.Let([classId], HL.Builtin("obj_create_default", [intLit 0L]),
+        HL.Seq(
+            defineDataPropertyExpr classRef classCtorSlot constructorRef,
+            HL.Seq(
+                defineDataPropertyExpr classRef classPrototypeSlot prototypeRef,
+                classRef)))
+
+let private classConstructorExpr classRef =
+    HL.Builtin("obj_get_by_name", [classRef; classCtorSlot])
+
+let private classPrototypeExpr classRef =
+    HL.Builtin("obj_get_by_name", [classRef; classPrototypeSlot])
+
+let private defineAccessorPropertyValueExpr
+    (target: HL.Expr)
+    (name: HL.Expr)
+    (getter: HL.Expr)
+    (setter: HL.Expr)
+    (enumerable: HL.Expr)
+    (configurable: HL.Expr)
+    (hasGetter: bool)
+    (hasSetter: bool)
+    =
+    let flag bit cond = HL.If(cond, intLit bit, intLit 0L)
+    let flags =
+        [ flag 2L enumerable
+          flag 4L configurable
+          if hasGetter then intLit 8L
+          if hasSetter then intLit 16L ]
+        |> function
+            | [] -> intLit 0L
+            | first :: rest -> rest |> List.fold (fun acc item -> HL.Op(IOr W64, [acc; item])) first
+    bindExpr "__js_accessor_name" name (fun nameRef ->
+        bindExpr "__js_accessor_getter" getter (fun getterRef ->
+            bindExpr "__js_accessor_setter" setter (fun setterRef ->
+                let mainValue = if hasGetter then getterRef else HL.Lit HL.LUndefined
+                let actions = ResizeArray<HL.Expr>()
+                actions.Add(HL.Builtin("obj_define_own_data_by_name", [target; nameRef; mainValue]))
+                if hasGetter then
+                    let getName =
+                        HL.Builtin("js_add_slow", [jsStringLiteralExpr "__get_"; nameRef])
+                    actions.Add(
+                        bindExpr "__js_accessor_get_name" getName (fun getNameRef ->
+                            HL.Builtin("obj_define_own_data_by_name", [target; getNameRef; getterRef])))
+                if hasSetter then
+                    let setName =
+                        HL.Builtin("js_add_slow", [jsStringLiteralExpr "__set_"; nameRef])
+                    actions.Add(
+                        bindExpr "__js_accessor_set_name" setName (fun setNameRef ->
+                            HL.Builtin("obj_define_own_data_by_name", [target; setNameRef; setterRef])))
+                actions.Add(HL.Builtin("obj_set_prop_flags", [target; nameRef; flags]))
+                HL.seqList (Seq.toList actions))))
+
+let private defineAccessorPropertyExpr target name getter setter enumerable configurable =
+    defineAccessorPropertyValueExpr
+        target
+        name
+        getter
+        setter
+        (HL.Lit(HL.LBool enumerable))
+        (HL.Lit(HL.LBool configurable))
+        true
+        true
+
+let private setPropertyExpr target name value =
+    HL.Builtin("obj_set_by_val", [target; name; value])
+
+let private isModuleCall (moduleName: string) (mi: MethodInfo) =
+    not (isNull mi.DeclaringType) && mi.DeclaringType.Name = moduleName
+
+let private tryNameLiteralExpr expr =
+    match expr with
+    | Call(None, mi, [Patterns.Value((:? string as s), _)]) when isModuleCall "JsHeap" mi && mi.Name = "nameLiteral" ->
+        Some s
+    | _ -> None
+
+let private isJsHeapValueExpr (expr: Expr) =
+    expr.Type = typeof<Js.QuoteLang.JsHeap.Value>
+
+let private isExplicitFunctionValueExpr expr =
+    match expr with
+    | Call(None, mi, [_; _]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" -> true
+    | _ -> false
+
+let private preseedFunctionNameFromDirectExpr apiName functionExpr jsName =
+    match functionExpr with
+    | Var v when not (isJsHeapValueExpr functionExpr) ->
+        let funcLabel = Ident.toLabel (Ident.gen v.Name)
+        Js.IR.LowerToLowIR.preseedFunctionNames <- (funcLabel, jsName) :: Js.IR.LowerToLowIR.preseedFunctionNames
+    | _ ->
+        ()
+
+let private preseedFunctionNameFromProperty apiName nameExpr functionExpr =
+    match tryNameLiteralExpr nameExpr with
+    | Some jsName ->
+        preseedFunctionNameFromDirectExpr apiName functionExpr jsName
+    | None when isJsHeapValueExpr functionExpr || isExplicitFunctionValueExpr functionExpr ->
+        ()
+    | None ->
+        failwithf "%s requires a compile-time JsHeap.nameLiteral for automatic function naming; use JsHeap.functionValue for an explicit function name" apiName
+
+let private preseedFunctionNameFromExplicit apiName functionNameExpr functionExpr =
+    match tryNameLiteralExpr functionNameExpr with
+    | Some jsName ->
+        preseedFunctionNameFromDirectExpr apiName functionExpr jsName
+    | None ->
+        failwithf "%s requires a compile-time JsHeap.nameLiteral function name" apiName
+
+let private isInlineableQuotationLiteral (expr: Expr) =
+    match expr with
+    | Patterns.Value _ -> true
+    | Call(None, mi, [Patterns.Value((:? string), _)])
+        when isModuleCall "JsHeap" mi && (mi.Name = "nameLiteral" || mi.Name = "stringLiteral") ->
+        true
+    | _ -> false
+
+let rec private tryApplyQuotationFunction (funcExpr: Expr) (argExpr: Expr) : Expr option =
+    match funcExpr with
+    | Lambda(param, body) ->
+        Some (Expr.Let(param, argExpr, body))
+    | Let(var, value, body) ->
+        tryApplyQuotationFunction body argExpr
+        |> Option.map (fun applied ->
+            if isInlineableQuotationLiteral value then
+                applied.Substitute(fun v -> if v = var then Some value else None)
+            else
+                Expr.Let(var, value, applied))
+    | _ ->
+        None
+
+let private tryApplyQuotationFunctionArgs (funcExpr: Expr) (argExprs: Expr list) : Expr option =
+    ((Some funcExpr), argExprs)
+    ||> List.fold (fun current arg ->
+        current |> Option.bind (fun func -> tryApplyQuotationFunction func arg))
+
+let private callFunctionExpr fn thisArg argsArray =
+    HL.Builtin("fn_apply", [fn; thisArg; argsArray])
+
+let private callFunctionWithArgListExpr fn thisArg args =
+    let argsId = freshIdent "__js_call_args"
+    let argsRef = HL.Var argsId
+    let writes =
+        args
+        |> List.mapi (fun i arg ->
+            HL.Builtin("arr_set", [argsRef; mkSmiExpr (intLit (int64 i)); arg]))
+    HL.Let(
+        [argsId],
+        HL.Builtin("arr_alloc", [mkSmiExpr (intLit (int64 args.Length))]),
+        HL.seqList (writes @ [callFunctionExpr fn thisArg argsRef]))
+
+let private isFSharpListCase (caseInfo: UnionCaseInfo) =
+    let declaring = caseInfo.DeclaringType
+    not (isNull declaring)
+    && declaring.IsGenericType
+    && declaring.GetGenericTypeDefinition() = typedefof<list<_>>
+
+let rec private tryListLiteralElements expr =
+    match expr with
+    | NewUnionCase(caseInfo, []) when isFSharpListCase caseInfo && caseInfo.Name = "Empty" ->
+        Some []
+    | NewUnionCase(caseInfo, [head; tail]) when isFSharpListCase caseInfo && caseInfo.Name = "Cons" ->
+        match tryListLiteralElements tail with
+        | Some rest -> Some(head :: rest)
+        | None -> None
+    | _ ->
+        None
+
+let private listLiteralElements apiName expr =
+    match tryListLiteralElements expr with
+    | Some elements -> elements
+    | None -> failwithf "%s requires a literal F# list of JsObjectDef member expressions" apiName
 
 // ============================================================================
 // JsVal/HeapVal Pattern Matching Helpers
@@ -165,9 +651,48 @@ let private resultType (w: Width) : TrackedType =
 
 /// Map F# System.Type to TrackedType
 let private typeToTracked (ty: System.Type) : TrackedType =
-    if ty = typeof<int32> || ty = typeof<int> then TInt32
+    if ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.TypedPtr.Ptr<_>> then
+        let elemType = ty.GetGenericArguments().[0]
+        match typeToLayout elemType with
+        | Struct layout -> TStructPtr layout
+        | _ -> TPtr
+    elif ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.TypedPtr.Arr<_>> then
+        let elemType = ty.GetGenericArguments().[0]
+        TArrayPtr (typeToLayout elemType)
+    elif ty = typeof<int32> || ty = typeof<int> then TInt32
     elif ty = typeof<int64> then TInt64
+    elif ty = typeof<Js.QuoteLang.JsArgs.Args> then TJsArgs
     else TInt64
+
+let private tryRecordFieldIndex (propInfo: PropertyInfo) =
+    let declaring = propInfo.DeclaringType
+    if isNull declaring || not (FSharpType.IsRecord declaring) then None
+    else
+        FSharpType.GetRecordFields declaring
+        |> Array.tryFindIndex (fun p -> p.Name = propInfo.Name)
+
+let private tupleOrItemIndex (propName: string) =
+    if propName.StartsWith("Item", StringComparison.Ordinal) then
+        let suffix = propName.Substring(4)
+        if suffix = "" then Some 0
+        else
+            match Int32.TryParse suffix with
+            | true, n when n > 0 -> Some (n - 1)
+            | _ -> None
+    else
+        None
+
+let private tryUnionFieldIndex (propInfo: PropertyInfo) =
+    let declaring = propInfo.DeclaringType
+    if isNull declaring || not (FSharpType.IsUnion declaring) then None
+    else
+        match tupleOrItemIndex propInfo.Name with
+        | Some idx -> Some idx
+        | None ->
+            FSharpType.GetUnionCases declaring
+            |> Array.tryPick (fun caseInfo ->
+                caseInfo.GetFields()
+                |> Array.tryFindIndex (fun p -> p.Name = propInfo.Name))
 
 // ============================================================================
 // Quotation to Expr with type tracking
@@ -175,6 +700,81 @@ let private typeToTracked (ty: System.Type) : TrackedType =
 
 /// Compile quotation to HL expression with type tracking
 let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
+    let lowerObjectMember (objectRef: HL.Expr) (curEnv: TypeEnv) (memberExpr: Expr) =
+        match memberExpr with
+        | Call(None, mi, [nameExpr; valueExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "data" ->
+            let (nameImp, _, env') = compileExpr curEnv nameExpr
+            let (valueImp, _, env'') = compileExpr env' valueExpr
+            let action =
+                bindExpr "__js_object_member_value" valueImp (fun valueRef ->
+                    bindExpr "__js_object_member_name" nameImp (fun nameRef ->
+                        defineDataPropertyExpr objectRef nameRef valueRef))
+            (action, env'')
+
+        | Call(None, mi, [nameExpr; functionExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "method_" ->
+            preseedFunctionNameFromProperty "JsObjectDef.method_" nameExpr functionExpr
+            let (nameImp, _, env') = compileExpr curEnv nameExpr
+            let (functionImp, _, env'') = compileExpr env' functionExpr
+            let action =
+                bindExpr "__js_object_member_method_value" functionImp (fun functionRef ->
+                    bindExpr "__js_object_member_method_name" nameImp (fun nameRef ->
+                        defineMethodPropertyExpr objectRef nameRef functionRef))
+            (action, env'')
+
+        | Call(None, mi, [nameExpr; functionNameExpr; functionExpr])
+            when isModuleCall "JsObjectDef" mi && mi.Name = "namedMethod" ->
+            preseedFunctionNameFromExplicit "JsObjectDef.namedMethod" functionNameExpr functionExpr
+            let (nameImp, _, env') = compileExpr curEnv nameExpr
+            let (functionImp, _, env'') = compileExpr env' functionExpr
+            let action =
+                bindExpr "__js_object_member_method_value" functionImp (fun functionRef ->
+                    bindExpr "__js_object_member_method_name" nameImp (fun nameRef ->
+                        defineMethodPropertyExpr objectRef nameRef functionRef))
+            (action, env'')
+
+        | Call(None, mi, [nameExpr; valueExpr; writableExpr; enumerableExpr; configurableExpr])
+            when isModuleCall "JsObjectDef" mi && mi.Name = "property" ->
+            let (nameImp, _, env') = compileExpr curEnv nameExpr
+            let (valueImp, _, env'') = compileExpr env' valueExpr
+            let (writableImp, _, env''') = compileExpr env'' writableExpr
+            let (enumerableImp, _, env'''') = compileExpr env''' enumerableExpr
+            let (configurableImp, _, env''''') = compileExpr env'''' configurableExpr
+            let action =
+                bindExpr "__js_object_member_value" valueImp (fun valueRef ->
+                    bindExpr "__js_object_member_name" nameImp (fun nameRef ->
+                        definePropertyValueExpr
+                            objectRef
+                            nameRef
+                            valueRef
+                            (boolValueExpr writableImp)
+                            (boolValueExpr enumerableImp)
+                            (boolValueExpr configurableImp)))
+            (action, env''''')
+
+        | Call(None, mi, [nameExpr; valueExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "frozen" ->
+            let (nameImp, _, env') = compileExpr curEnv nameExpr
+            let (valueImp, _, env'') = compileExpr env' valueExpr
+            let action =
+                bindExpr "__js_object_member_value" valueImp (fun valueRef ->
+                    bindExpr "__js_object_member_name" nameImp (fun nameRef ->
+                        definePropertyExpr objectRef nameRef valueRef false false false))
+            (action, env'')
+
+        | _ ->
+            failwithf "Unsupported JsObjectDef member expression: %A" memberExpr
+
+    let lowerObjectMembers objectRef curEnv members =
+        let actions = ResizeArray<HL.Expr>()
+        let mutable nextEnv = curEnv
+        for memberExpr in members do
+            let (action, env') = lowerObjectMember objectRef nextEnv memberExpr
+            actions.Add action
+            nextEnv <- env'
+        let body =
+            if actions.Count = 0 then objectRef
+            else HL.seqList ((actions |> Seq.toList) @ [objectRef])
+        (body, nextEnv)
+
     match expr with
     | DerivedPatterns.Int32 n -> (HL.Lit (HL.LInt (int64 n)), TInt32, env)
     | DerivedPatterns.Int64 n -> (HL.Lit (HL.LInt n), TInt64, env)
@@ -186,7 +786,6 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         | null -> (HL.Lit(HL.LInt 0L), TInt64, env)
         | :? int64 as n -> (HL.Lit(HL.LInt n), TInt64, env)
         | :? int32 as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
-        | :? int as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
         | :? bool as b -> (HL.Lit(HL.LInt (if b then 1L else 0L)), TInt64, env)
         | :? char as c -> (HL.Lit(HL.LInt (int64 c)), TInt64, env)
         | :? string as s -> (HL.Lit(HL.LString s), TInt64, env)
@@ -194,11 +793,43 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         | _ -> failwithf "Unsupported value: %A (type: %s)" obj (ty.Name)
 
     | Var v ->
-        let typ = Map.tryFind v.Name env |> Option.defaultValue TInt64
-        (HL.Var (Ident.gen v.Name), typ, env)
+        let typ = tryFindType env v.Name |> Option.defaultValue TInt64
+        (HL.Var (identForVar env v), typ, env)
+
+    // Ordinary F# records/tuples/DUs lower to structured IR values. This keeps
+    // GC-safe QuoteLang on value-shaped operations instead of raw memory markers.
+    | NewRecord(_recordType, fields) ->
+        let compiled, env' =
+            fields
+            |> List.fold (fun (items, curEnv) fieldExpr ->
+                let (fieldImp, _, nextEnv) = compileExpr curEnv fieldExpr
+                (items @ [fieldImp], nextEnv)) ([], env)
+        (HL.Builtin("NewRecord", compiled), TInt64, env')
+
+    | NewTuple fields ->
+        let compiled, env' =
+            fields
+            |> List.fold (fun (items, curEnv) fieldExpr ->
+                let (fieldImp, _, nextEnv) = compileExpr curEnv fieldExpr
+                (items @ [fieldImp], nextEnv)) ([], env)
+        (HL.Builtin("NewRecord", compiled), TInt64, env')
+
+    | TupleGet(tupleExpr, idx) ->
+        let (tupleImp, _, env') = compileExpr env tupleExpr
+        (HL.Builtin("FieldGet", [tupleImp; HL.Lit(HL.LInt(int64 idx))]), TInt64, env')
+
+    | NewUnionCase(unionCase, fields) ->
+        let tag = HL.Lit(HL.LInt(int64 unionCase.Tag))
+        let compiled, env' =
+            fields
+            |> List.fold (fun (items, curEnv) fieldExpr ->
+                let (fieldImp, _, nextEnv) = compileExpr curEnv fieldExpr
+                (items @ [fieldImp], nextEnv)) ([tag], env)
+        (HL.Builtin("NewRecord", compiled), TInt64, env')
 
     // fromPtr<T>(ptr) - reinterpret pointer as struct
     | Call(None, mi, [ptrExpr]) when mi.Name = "fromPtr" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let structType = mi.GetGenericArguments().[0]
         let layout = getStructLayout structType
@@ -207,6 +838,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // fromPtrArray<T>(ptr, len) - reinterpret pointer as array
     | Call(None, mi, [ptrExpr; _lenExpr]) when mi.Name = "fromPtrArray" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
@@ -214,40 +846,49 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // toPtr(value) - extract pointer from typed reference
     | Call(None, mi, [valueExpr]) when mi.Name = "toPtr" ->
+        requireLegacyRawMemory mi.Name
         let (valueImp, _, env') = compileExpr env valueExpr
         (valueImp, TPtr, env')
 
     // load8/load16/load32/load64 (nativeint address)
     | Call(None, mi, [ptrExpr]) when mi.Name = "load8" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W8, ptrImp), TInt64, env')
 
     | Call(None, mi, [ptrExpr]) when mi.Name = "load16" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W16, ptrImp), TInt64, env')
 
     | Call(None, mi, [ptrExpr]) when mi.Name = "load32" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W32, ptrImp), TInt64, env')
 
     | Call(None, mi, [ptrExpr]) when mi.Name = "load64" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W64, ptrImp), TInt64, env')
 
     // load8i/load32i/load64i (int64 address)
     | Call(None, mi, [addrExpr]) when mi.Name = "load8i" ->
+        requireLegacyRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W8, addrImp), TInt64, env')
 
     | Call(None, mi, [addrExpr]) when mi.Name = "load16i" ->
+        requireLegacyRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W16, addrImp), TInt64, env')
 
     | Call(None, mi, [addrExpr]) when mi.Name = "load32i" ->
+        requireLegacyRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W32, addrImp), TInt64, env')
 
     | Call(None, mi, [addrExpr]) when mi.Name = "load64i" ->
+        requireLegacyRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W64, addrImp), TInt64, env')
 
@@ -259,42 +900,50 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // store8/store16/store32/store64
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store8" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W8, ptrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store16" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W16, ptrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store32" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W32, ptrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store64" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W64, ptrImp, valueImp), TInt64, env'')
 
     // store8i/store16i/store32i/store64i (int64 address)
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store8i" ->
+        requireLegacyRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W8, addrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store16i" ->
+        requireLegacyRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W16, addrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store32i" ->
+        requireLegacyRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W32, addrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store64i" ->
+        requireLegacyRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W64, addrImp, valueImp), TInt64, env'')
@@ -303,24 +952,27 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, []) when mi.Name = "memBarrier" ->
         (HL.Intrinsic(MemBarrier, []), TInt64, env)
 
-    // numToStr - convert heap number to heap string via managed trampoline
+    // numToStr - convert heap number to heap string via JIT runtime builtin
     | Call(None, mi, [absPtrExpr]) when mi.Name = "numToStr" ->
         let (absPtrImp, _, env') = compileExpr env absPtrExpr
         (HL.Builtin("num_to_str", [absPtrImp]), TInt64, env')
 
     // callIndirect1/2/3/4 - indirect function calls (used by Intrinsics and Builtins)
     | Call(None, mi, [funcPtrExpr; arg1Expr]) when mi.Name = "callIndirect1" ->
+        requireTypedPointerMemory mi.Name
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         (HL.Call(funcPtrImp, [arg1Imp]), TInt64, env'')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr]) when mi.Name = "callIndirect2" ->
+        requireTypedPointerMemory mi.Name
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
         (HL.Call(funcPtrImp, [arg1Imp; arg2Imp]), TInt64, env''')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr]) when mi.Name = "callIndirect3" ->
+        requireTypedPointerMemory mi.Name
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
@@ -328,6 +980,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Call(funcPtrImp, [arg1Imp; arg2Imp; arg3Imp]), TInt64, env'''')
 
     | Call(None, mi, [funcPtrExpr; arg1Expr; arg2Expr; arg3Expr; arg4Expr]) when mi.Name = "callIndirect4" ->
+        requireTypedPointerMemory mi.Name
         let (funcPtrImp, _, env') = compileExpr env funcPtrExpr
         let (arg1Imp, _, env'') = compileExpr env' arg1Expr
         let (arg2Imp, _, env''') = compileExpr env'' arg2Expr
@@ -344,19 +997,23 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // allocPtr() - get current heap allocation pointer
     | Call(None, mi, []) when mi.Name = "allocPtr" ->
+        requireLegacyRawMemory mi.Name
         (HL.Builtin("AllocPtr", []), TInt64, env)
 
     // allocPtrSet(value) - set heap allocation pointer, return old value
     | Call(None, mi, [valueExpr]) when mi.Name = "allocPtrSet" ->
+        requireLegacyRawMemory mi.Name
         let (valueImp, _, env') = compileExpr env valueExpr
         (HL.Builtin("AllocPtrSet", [valueImp]), TInt64, env')
 
     // heapBase() - get heap base register (R14)
     | Call(None, mi, []) when mi.Name = "heapBase" ->
+        requireLegacyRawMemory mi.Name
         (HL.Builtin("HeapBase", []), TInt64, env)
 
     // contextBase() - get context pointer register (R13)
     | Call(None, mi, []) when mi.Name = "contextBase" ->
+        requireLegacyRawMemory mi.Name
         (HL.Builtin("CtxPtr", []), TInt64, env)
 
     // Static property/module value access (e.g., Sizes.TrieLeaf)
@@ -366,7 +1023,6 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         match value with
         | :? int64 as v -> (HL.Lit (HL.LInt v), TInt64, env)
         | :? int32 as v -> (HL.Lit (HL.LInt (int64 v)), TInt32, env)
-        | :? int as v -> (HL.Lit (HL.LInt (int64 v)), TInt32, env)
         | _ -> failwithf "Unsupported static property type: %A = %A" propInfo.PropertyType value
 
     // Struct field access: obj.Field
@@ -395,10 +1051,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         | _ ->
             // Fall back to record field access by index
             let fieldIdx =
-                if propInfo.Name.StartsWith("Item") then
-                    let numStr = propInfo.Name.Substring(4)
-                    (int numStr) - 1
-                else 0
+                match tryRecordFieldIndex propInfo with
+                | Some idx -> idx
+                | None ->
+                    match tryUnionFieldIndex propInfo with
+                    | Some idx -> idx + 1
+                    | None -> tupleOrItemIndex propInfo.Name |> Option.defaultValue 0
             (HL.Builtin("FieldGet", [objImp; HL.Lit (HL.LInt (int64 fieldIdx))]), TInt64, env')
 
     // Array indexing: arr.[i]
@@ -585,24 +1243,28 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // |> (pipe right): x |> f = f x
     | Call(None, mi, [arg; func]) when mi.Name = "op_PipeRight" ->
         // Apply the function to the argument
-        match func with
-        | Lambda(param, body) ->
-            // Check if body uses the parameter
-            let usesParam = body.GetFreeVars() |> Seq.exists (fun v -> v = param)
-            if usesParam then
-                // Normal case: substitute argument for parameter in body
-                let substituted = body.Substitute(fun v -> if v = param then Some arg else None)
-                compileExpr env substituted
-            else
-                // Body doesn't use param (e.g., ignore) - evaluate arg for side effects, then body
-                let (argImp, _, env') = compileExpr env arg
-                let (bodyImp, bodyType, env'') = compileExpr env' body
-                (HL.Seq(argImp, bodyImp), bodyType, env'')
-        | _ ->
-            // Non-lambda function - compile arg and func, then use CallIndirect
-            let (argImp, argType, env') = compileExpr env arg
-            let (funcImp, _, env'') = compileExpr env' func
-            (HL.Call(funcImp, [argImp]), TInt64, env'')
+        match tryApplyQuotationFunction func arg with
+        | Some applied ->
+            compileExpr env applied
+        | None ->
+            match func with
+            | Lambda(param, body) ->
+                // Check if body uses the parameter
+                let usesParam = body.GetFreeVars() |> Seq.exists (fun v -> v = param)
+                if usesParam then
+                    // Normal case: substitute argument for parameter in body
+                    let substituted = body.Substitute(fun v -> if v = param then Some arg else None)
+                    compileExpr env substituted
+                else
+                    // Body doesn't use param (e.g., ignore) - evaluate arg for side effects, then body
+                    let (argImp, _, env') = compileExpr env arg
+                    let (bodyImp, bodyType, env'') = compileExpr env' body
+                    (HL.Seq(argImp, bodyImp), bodyType, env'')
+            | _ ->
+                // Non-lambda function - compile arg and func, then use CallIndirect
+                let (argImp, _argType, env') = compileExpr env arg
+                let (funcImp, _, env'') = compileExpr env' func
+                (HL.Call(funcImp, [argImp]), TInt64, env'')
 
     // int64: 'T -> int64 (type conversion)
     | Call(None, mi, [arg]) when mi.Name = "ToInt64" || (mi.Name = "op_Explicit" && mi.ReturnType = typeof<int64>) ->
@@ -639,6 +1301,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // deref: Ptr<'T> -> 'T (load through typed pointer)
     // Also matches: !*p (op_TwiddleBangMultiply)
     | Call(None, mi, [ptrExpr]) when mi.Name = "deref" || mi.Name = "op_TwiddleBangMultiply" ->
+        requireTypedPointerMemory mi.Name
         let (ptrImp, ptrType, env') = compileExpr env ptrExpr
         // Get element type from generic arg of Ptr<'T>
         let elemType = mi.GetGenericArguments().[0]
@@ -660,6 +1323,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // fieldPtr: ('T -> 'F) -> Ptr<'T> -> Ptr<'F> (get pointer to struct field)
     // Also matches: p .*-> (fun x -> x.Field) (op_DotMultiplyMinusGreater)
     | Call(None, mi, [fieldLambda; ptrExpr]) when mi.Name = "fieldPtr" ->
+        requireTypedPointerMemory mi.Name
         let (ptrImp, ptrType, env') = compileExpr env ptrExpr
         // Extract field name from lambda
         let fieldName, fieldType =
@@ -684,6 +1348,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // p .*-> f (infix operator version - args are swapped)
     | Call(None, mi, [ptrExpr; fieldLambda]) when mi.Name = "op_DotMultiplyMinusGreater" ->
+        requireTypedPointerMemory mi.Name
         let (ptrImp, ptrType, env') = compileExpr env ptrExpr
         // Extract field name from lambda
         let fieldName, fieldType =
@@ -709,6 +1374,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // elemPtr: Arr<'T> -> int64 -> Ptr<'T> (get pointer to array element)
     // Also matches: arr .@. i (op_DotAtDot)
     | Call(None, mi, [arrExpr; idxExpr]) when mi.Name = "elemPtr" || mi.Name = "op_DotAtDot" ->
+        requireTypedPointerMemory mi.Name
         let (arrImp, arrType, env') = compileExpr env arrExpr
         let (idxImp, _, env'') = compileExpr env' idxExpr
         // Get element type from generic arg of Arr<'T>
@@ -729,6 +1395,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // ptrAdd: int64 -> Ptr<'T> -> Ptr<'T> (pointer arithmetic, offset in bytes)
     | Call(None, mi, [offsetExpr; ptrExpr]) when mi.Name = "ptrAdd" ->
+        requireTypedPointerNoByteArithmetic mi.Name
         let (ptrImp, ptrType, env') = compileExpr env ptrExpr
         let (offsetImp, _, env'') = compileExpr env' offsetExpr
         let addr = HL.Op(IAdd W64, [ptrImp; offsetImp])
@@ -736,6 +1403,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // p .+. offset (op_DotPlusDot)
     | Call(None, mi, [ptrExpr; offsetExpr]) when mi.Name = "op_DotPlusDot" ->
+        requireTypedPointerNoByteArithmetic mi.Name
         let (ptrImp, ptrType, env') = compileExpr env ptrExpr
         let (offsetImp, _, env'') = compileExpr env' offsetExpr
         let addr = HL.Op(IAdd W64, [ptrImp; offsetImp])
@@ -743,6 +1411,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // ptr<'T>(addr) - create typed pointer from raw address
     | Call(None, mi, [addrExpr]) when mi.Name = "ptr" ->
+        requireTypedPointerMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
@@ -753,6 +1422,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // header(addr) - typed pointer constructor wrapper used by accessor modules
     | Call(None, mi, [addrExpr]) when mi.Name = "header" ->
+        requireTypedPointerMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         if not mi.ReturnType.IsGenericType then
             failwithf "header wrapper must return Ptr<_>, got %A" mi.ReturnType
@@ -774,6 +1444,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
           || mi.Name = "slotIndexPtr"
           || mi.Name = "nameStrPtr"
           || mi.Name = "nameSymbolPtr" ->
+        requireTypedPointerMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let structType =
             let pt = mi.GetParameters().[0].ParameterType
@@ -806,6 +1477,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // Shape.props(hdr) - array view over property descriptors in a shape block
     | Call(None, mi, [hdrExpr]) when mi.Name = "props" ->
+        requireTypedPointerMemory mi.Name
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let baseAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt Js.QuoteLang.TypedPtr.Sizes.ShapeHeader)])
         let elemLayout = typeToLayout typeof<Js.QuoteLang.TypedPtr.NativePropDescriptor>
@@ -813,6 +1485,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // Shape.propPtr(hdr, i) - pointer to property descriptor in a shape block
     | Call(None, mi, [hdrExpr; idxExpr]) when mi.Name = "propPtr" ->
+        requireTypedPointerMemory mi.Name
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (idxImp, _, env'') = compileExpr env' idxExpr
         let baseAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt Js.QuoteLang.TypedPtr.Sizes.ShapeHeader)])
@@ -826,6 +1499,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // Shape.nextBlockPtr(hdr) - pointer to overflow link slot in a shape block
     | Call(None, mi, [hdrExpr]) when mi.Name = "nextBlockPtr" ->
+        requireTypedPointerMemory mi.Name
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let linkOffset =
             Js.QuoteLang.TypedPtr.Sizes.ShapeHeader
@@ -835,6 +1509,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // arr<'T>(base, len) - create typed array from base + length
     | Call(None, mi, [baseExpr; _lenExpr]) when mi.Name = "arr" ->
+        requireTypedPointerMemory mi.Name
         let (baseImp, _, env') = compileExpr env baseExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
@@ -842,11 +1517,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // raw(ptr) - extract raw address from typed pointer
     | Call(None, mi, [ptrExpr]) when mi.Name = "raw" ->
+        requireLegacyRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (ptrImp, TInt64, env')
 
     // cast<'U>(ptr) - cast pointer type
     | Call(None, mi, [ptrExpr]) when mi.Name = "cast" ->
+        requireTypedPointerMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let targetType = mi.GetGenericArguments().[0]  // First generic arg is target type
         let targetLayout = typeToLayout targetType
@@ -857,6 +1534,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // basePtr(arr) - get base pointer from array
     | Call(None, mi, [arrExpr]) when mi.Name = "basePtr" ->
+        requireTypedPointerMemory mi.Name
         let (arrImp, arrType, env') = compileExpr env arrExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
@@ -867,6 +1545,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // arrLen(arr) - get array length
     | Call(None, mi, [arrExpr]) when mi.Name = "arrLen" ->
+        requireTypedPointerMemory mi.Name
         let (arrImp, _, env') = compileExpr env arrExpr
         // For Arr struct, length is second field (offset 8)
         let lenAddr = HL.Op(IAdd W64, [arrImp; HL.Lit (HL.LInt 8L)])
@@ -880,23 +1559,1197 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Lit (HL.LInt (int64 size)), TInt64, env)
 
     // ========================================================================
+    // JsHeap module: opaque JS heap value operations
+    // ========================================================================
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "undefined" ->
+        (HL.Lit HL.LUndefined, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "null_" ->
+        (HL.Lit HL.LNull, TInt64, env)
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "bool" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (boolValueExpr valueImp, TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "int" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (mkSmiExpr valueImp, TInt64, env')
+
+    | Call(None, mi, [bitsExpr]) when isModuleCall "JsHeap" mi && mi.Name = "numberFromFloat64Bits" ->
+        let (bitsImp, _, env') = compileExpr env bitsExpr
+        (jsNumberFromFloat64BitsExpr bitsImp, TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "intValue" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (decodeSmiExpr valueImp, TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "float64Bits" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (jsNumberFloat64BitsExpr valueImp, TInt64, env')
+
+    | Call(None, mi, [Patterns.Value((:? string as s), _)]) when isModuleCall "JsHeap" mi && mi.Name = "nameLiteral" ->
+        (jsStringLiteralExpr s, TInt64, env)
+
+    | Call(None, mi, [Patterns.Value((:? string as s), _)]) when isModuleCall "JsHeap" mi && mi.Name = "stringLiteral" ->
+        (jsRuntimeStringLiteralExpr s, TInt64, env)
+
+    | Call(None, mi, [_]) when isModuleCall "JsHeap" mi && (mi.Name = "nameLiteral" || mi.Name = "stringLiteral") ->
+        failwithf "JsHeap.%s requires a compile-time string literal" mi.Name
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "toString" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("to_string", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "JsHeap" mi && mi.Name = "concat" ->
+        let (leftImp, _, env') = compileExpr env leftExpr
+        let (rightImp, _, env'') = compileExpr env' rightExpr
+        (HL.Builtin("js_add_slow", [leftImp; rightImp]), TInt64, env'')
+
+    | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "JsHeap" mi && mi.Name = "strictEquals" ->
+        let (leftImp, _, env') = compileExpr env leftExpr
+        let (rightImp, _, env'') = compileExpr env' rightExpr
+        (HL.Builtin("strict_eq_slow", [leftImp; rightImp]), TInt64, env'')
+
+    | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "JsHeap" mi && mi.Name = "sameValue" ->
+        let (leftImp, _, env') = compileExpr env leftExpr
+        let (rightImp, _, env'') = compileExpr env' rightExpr
+        (HL.Builtin("js_same_value", [leftImp; rightImp]), TInt64, env'')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "kind" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("js_value_kind", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringLength" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("js_string_length_value", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [valueExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringCharCodeAt" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("js_string_char_code_at", [valueImp; indexImp]), TInt64, env'')
+
+    | Call(None, mi, [valueExpr; startExpr; lengthExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringSlice" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        let (startImp, _, env'') = compileExpr env' startExpr
+        let (lengthImp, _, env''') = compileExpr env'' lengthExpr
+        (HL.Builtin("method_str_substr", [valueImp; mkSmiExpr startImp; mkSmiExpr lengthImp]), TInt64, env''')
+
+    | Call(None, mi, [codeUnitExpr]) when isModuleCall "JsHeap" mi && mi.Name = "stringFromCodeUnit" ->
+        let (codeUnitImp, _, env') = compileExpr env codeUnitExpr
+        (stringFromCodeUnitExpr codeUnitImp, TInt64, env')
+
+    | Call(None, mi, [functionExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" ->
+        match functionExpr, tryNameLiteralExpr nameExpr with
+        | Var _, Some jsName ->
+            preseedFunctionNameFromDirectExpr "JsHeap.functionValue" functionExpr jsName
+            let (functionImp, _, env') = compileExpr env functionExpr
+            (functionImp, TInt64, env')
+        | _ ->
+            failwith "JsHeap.functionValue requires a local function value and compile-time JsHeap.nameLiteral"
+
+    | Call(None, mi, [fnExpr; thisExpr; argsArrayExpr]) when isModuleCall "JsHeap" mi && mi.Name = "call" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (argsArrayImp, _, env''') = compileExpr env'' argsArrayExpr
+        (callFunctionExpr fnImp thisImp argsArrayImp, TInt64, env''')
+
+    | Call(None, mi, [fnExpr; thisExpr]) when isModuleCall "JsHeap" mi && mi.Name = "call0" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        (callFunctionWithArgListExpr fnImp thisImp [], TInt64, env'')
+
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call1" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        (callFunctionWithArgListExpr fnImp thisImp [arg0Imp], TInt64, env''')
+
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr; arg1Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call2" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        let (arg1Imp, _, env'''') = compileExpr env''' arg1Expr
+        (callFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp], TInt64, env'''')
+
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr; arg1Expr; arg2Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call3" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        let (arg1Imp, _, env'''') = compileExpr env''' arg1Expr
+        let (arg2Imp, _, env''''') = compileExpr env'''' arg2Expr
+        (callFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp; arg2Imp], TInt64, env''''')
+
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr; arg1Expr; arg2Expr; arg3Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call4" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        let (arg1Imp, _, env'''') = compileExpr env''' arg1Expr
+        let (arg2Imp, _, env''''') = compileExpr env'''' arg2Expr
+        let (arg3Imp, _, env'''''') = compileExpr env''''' arg3Expr
+        (callFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp; arg2Imp; arg3Imp], TInt64, env'''''')
+
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr; arg1Expr; arg2Expr; arg3Expr; arg4Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call5" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        let (arg1Imp, _, env'''') = compileExpr env''' arg1Expr
+        let (arg2Imp, _, env''''') = compileExpr env'''' arg2Expr
+        let (arg3Imp, _, env'''''') = compileExpr env''''' arg3Expr
+        let (arg4Imp, _, env''''''') = compileExpr env'''''' arg4Expr
+        (callFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp; arg2Imp; arg3Imp; arg4Imp], TInt64, env''''''')
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "globalThis" ->
+        (HL.Builtin("load_global_this", []), TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "intrinsicArrayPrototype" ->
+        (HL.Builtin("load_array_prototype", []), TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "intrinsicStringPrototype" ->
+        (HL.Builtin("load_string_prototype", []), TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "newObject" ->
+        (HL.Builtin("obj_create_default", [intLit 0L]), TInt64, env)
+
+    | Call(None, mi, [prototypeExpr]) when isModuleCall "JsHeap" mi && mi.Name = "newObjectWithPrototype" ->
+        let (prototypeImp, _, env') = compileExpr env prototypeExpr
+        (HL.Builtin("obj_create", [prototypeImp]), TInt64, env')
+
+    | Call(None, mi, [objExpr]) when isModuleCall "JsHeap" mi && mi.Name = "prototypeOf" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        (HL.Builtin("obj_get_prototype", [objImp]), TInt64, env')
+
+    | Call(None, mi, [objExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "get" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (nameImp, _, env'') = compileExpr env' nameExpr
+        (HL.Builtin("obj_get_by_name", [objImp; nameImp]), TInt64, env'')
+
+    | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getByValue" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (keyImp, _, env'') = compileExpr env' keyExpr
+        (HL.Builtin("obj_get_by_val", [objImp; keyImp]), TInt64, env'')
+
+    | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getOwnPropertyDescriptor" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (keyImp, _, env'') = compileExpr env' keyExpr
+        (HL.Builtin("js_object_get_own_property_descriptor", [HL.Lit HL.LUndefined; objImp; keyImp]), TInt64, env'')
+
+    | Call(None, mi, [objExpr; nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "set" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (nameImp, _, env'') = compileExpr env' nameExpr
+        let (valueImp, _, env''') = compileExpr env'' valueExpr
+        let body objRef =
+            bindExpr "__js_set_value" valueImp (fun valueRef ->
+                bindExpr "__js_set_name" nameImp (fun nameRef ->
+                    setPropertyExpr objRef nameRef valueRef))
+        (bindExpr "__js_set_obj" objImp body, TInt64, env''')
+
+    | Call(None, mi, [objExpr; keyExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setByValue" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (keyImp, _, env'') = compileExpr env' keyExpr
+        let (valueImp, _, env''') = compileExpr env'' valueExpr
+        (setPropertyExpr objImp keyImp valueImp, TInt64, env''')
+
+    | Call(None, mi, [objExpr; nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "defineOwnData" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (nameImp, _, env'') = compileExpr env' nameExpr
+        let (valueImp, _, env''') = compileExpr env'' valueExpr
+        let body objRef =
+            bindExpr "__js_define_own_value" valueImp (fun valueRef ->
+                bindExpr "__js_define_own_name" nameImp (fun nameRef ->
+                    defineDataPropertyExpr objRef nameRef valueRef))
+        (bindExpr "__js_define_own_obj" objImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setGlobal" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        let body valueRef =
+            bindExpr "__js_global_name" nameImp (fun nameRef ->
+                HL.Builtin("global_set_by_val", [nameRef; valueRef]))
+        (bindExpr "__js_global_value" valueImp body, TInt64, env'')
+
+    | Call(None, mi, [lengthExpr]) when isModuleCall "JsHeap" mi && mi.Name = "newArray" ->
+        let (lengthImp, _, env') = compileExpr env lengthExpr
+        (HL.Builtin("arr_alloc", [mkSmiExpr lengthImp]), TInt64, env')
+
+    | Call(None, mi, [arrayExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayPush" ->
+        let (arrayImp, _, env') = compileExpr env arrayExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        (HL.Builtin("method_arr_push", [arrayImp; valueImp]), TInt64, env'')
+
+    | Call(None, mi, [arrayExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayLength" ->
+        let (arrayImp, _, env') = compileExpr env arrayExpr
+        (HL.Builtin("js_array_length_value", [arrayImp]), TInt64, env')
+
+    | Call(None, mi, [arrayExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayGet" ->
+        let (arrayImp, _, env') = compileExpr env arrayExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("js_array_get_index", [arrayImp; indexImp]), TInt64, env'')
+
+    | Call(None, mi, [arrayExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayGetIndex" ->
+        let (arrayImp, _, env') = compileExpr env arrayExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("js_array_get_index", [arrayImp; indexImp]), TInt64, env'')
+
+    | Call(None, mi, [arrayExpr; indexExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arraySet" ->
+        let (arrayImp, _, env') = compileExpr env arrayExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        let (valueImp, _, env''') = compileExpr env'' valueExpr
+        (HL.Builtin("arr_set", [arrayImp; mkSmiExpr indexImp; valueImp]), TInt64, env''')
+
+    | Call(None, mi, [objExpr]) when isModuleCall "JsHeap" mi && mi.Name = "ownEnumerableStringKeys" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        (HL.Builtin("obj_keys_enum", [objImp]), TInt64, env')
+
+    | Call(None, mi, [objExpr]) when isModuleCall "JsHeap" mi && mi.Name = "ownStringKeys" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        (HL.Builtin("obj_keys", [objImp]), TInt64, env')
+
+    | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getOwnValueByKey" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (keyImp, _, env'') = compileExpr env' keyExpr
+        (HL.Builtin("js_object_own_value_by_key", [objImp; keyImp]), TInt64, env'')
+
+    // ========================================================================
+    // JsArgs module: opaque current JS-call argument list
+    // ========================================================================
+
+    | Call(None, mi, []) when isModuleCall "JsArgs" mi && mi.Name = "current" ->
+        (intLit 0L, TJsArgs, env)
+
+    | Call(None, mi, [_argsExpr]) when isModuleCall "JsArgs" mi && mi.Name = "count" ->
+        (HL.Builtin("js_arg_count", []), TInt64, env)
+
+    | Call(None, mi, [_argsExpr; indexExpr]) when isModuleCall "JsArgs" mi && mi.Name = "at" ->
+        let (indexImp, _, env') = compileExpr env indexExpr
+        let argcId = freshIdent "__js_args_count"
+        let argsBaseId = freshIdent "__js_args_base"
+        let indexId = freshIdent "__js_args_index"
+        let inRange =
+            HL.Op(
+                IAnd W64,
+                [
+                    HL.Op(ICmp(W64, Ge), [HL.Var indexId; intLit 0L])
+                    HL.Op(ICmp(W64, Lt), [HL.Var indexId; HL.Var argcId])
+                ])
+        let byteOffset = HL.Op(IMul W64, [HL.Var indexId; intLit 8L])
+        let loadArg =
+            HL.Let(
+                [argsBaseId],
+                HL.Builtin("js_args_base", []),
+                HL.Load(W64, HL.Op(IAdd W64, [HL.Var argsBaseId; byteOffset])))
+        (HL.Let(
+            [argcId],
+            HL.Builtin("js_arg_count", []),
+            HL.Let([indexId], indexImp, HL.If(inRange, loadArg, HL.Lit HL.LUndefined))),
+         TInt64,
+         env')
+
+    // ========================================================================
+    // HostBuffer module: primitive immutable-buffer-chain handles
+    // ========================================================================
+
+    | Call(None, mi, []) when isModuleCall "HostBuffer" mi && mi.Name = "none" ->
+        (intLit 0L, TInt64, env)
+
+    | Call(None, mi, [idExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "ofInt" ->
+        compileExpr env idExpr
+
+    | Call(None, mi, [chainExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "id" ->
+        compileExpr env chainExpr
+
+    | Call(None, mi, [chainExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "length" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        (HL.Builtin("browser_buffer_length", [mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [chainExpr; offsetExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "byteAt" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        let (offsetImp, _, env'') = compileExpr env' offsetExpr
+        (HL.Builtin("browser_buffer_u8", [mkSmiExpr chainImp; mkSmiExpr offsetImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [chainExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "retain" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        (HL.Builtin("browser_buffer_retain", [mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [chainExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "release" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        (HL.Builtin("browser_buffer_release", [mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env')
+
+    // ========================================================================
+    // HostFetch module: abstract HTTP message emission handles
+    // ========================================================================
+
+    | Call(None, mi, [idExpr]) when isModuleCall "HostFetch" mi && mi.Name = "requestId" ->
+        compileExpr env idExpr
+
+    | Call(None, mi, [requestExpr]) when isModuleCall "HostFetch" mi && mi.Name = "id" ->
+        compileExpr env requestExpr
+
+    | Call(None, mi, [requestExpr]) when isModuleCall "HostFetch" mi && mi.Name = "beginMessage" ->
+        let (requestImp, _, env') = compileExpr env requestExpr
+        (HL.Builtin("browser_fetch_message_begin", [mkSmiExpr requestImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [requestExpr; codeUnitExpr]) when isModuleCall "HostFetch" mi && mi.Name = "writeMessageCodeUnit" ->
+        let (requestImp, _, env') = compileExpr env requestExpr
+        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
+        (HL.Builtin("browser_fetch_message_code_unit", [mkSmiExpr requestImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [requestExpr]) when isModuleCall "HostFetch" mi && mi.Name = "commitMessage" ->
+        let (requestImp, _, env') = compileExpr env requestExpr
+        (HL.Builtin("browser_fetch_message_commit", [mkSmiExpr requestImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "HostFetch" mi && mi.Name = "responseFactory" ->
+        (HL.Builtin("browser_fetch_response_factory_get", []), TInt64, env)
+
+    | Call(None, mi, [factoryExpr]) when isModuleCall "HostFetch" mi && mi.Name = "setResponseFactory" ->
+        let (factoryImp, _, env') = compileExpr env factoryExpr
+        (HL.Builtin("browser_fetch_response_factory_set", [factoryImp]), TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "HostFetch" mi && mi.Name = "completeHandler" ->
+        (HL.Builtin("browser_fetch_complete_get", []), TInt64, env)
+
+    | Call(None, mi, [handlerExpr]) when isModuleCall "HostFetch" mi && mi.Name = "setCompleteHandler" ->
+        let (handlerImp, _, env') = compileExpr env handlerExpr
+        (HL.Builtin("browser_fetch_complete_set", [handlerImp]), TInt64, env')
+
+    // ========================================================================
+    // HostWebSocket module: primitive WebSocket IPC handles
+    // ========================================================================
+
+    | Call(None, mi, [idExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "socketId" ->
+        compileExpr env idExpr
+
+    | Call(None, mi, [socketExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "id" ->
+        compileExpr env socketExpr
+
+    | Call(None, mi, [socketExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "beginConnect" ->
+        let (socketImp, _, env') = compileExpr env socketExpr
+        (HL.Builtin("browser_ws_begin", [mkSmiExpr socketImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [socketExpr; codeUnitExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "writeUrlCodeUnit" ->
+        let (socketImp, _, env') = compileExpr env socketExpr
+        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
+        (HL.Builtin("browser_ws_url_code_unit", [mkSmiExpr socketImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [socketExpr; codeUnitExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "writeProtocolCodeUnit" ->
+        let (socketImp, _, env') = compileExpr env socketExpr
+        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
+        (HL.Builtin("browser_ws_protocol_code_unit", [mkSmiExpr socketImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [socketExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "connect" ->
+        let (socketImp, _, env') = compileExpr env socketExpr
+        (HL.Builtin("browser_ws_connect", [mkSmiExpr socketImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [socketExpr; opcodeExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "beginSend" ->
+        let (socketImp, _, env') = compileExpr env socketExpr
+        let (opcodeImp, _, env'') = compileExpr env' opcodeExpr
+        (HL.Builtin("browser_ws_send_begin", [mkSmiExpr socketImp; mkSmiExpr opcodeImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [socketExpr; codeUnitExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "writeSendCodeUnit" ->
+        let (socketImp, _, env') = compileExpr env socketExpr
+        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
+        (HL.Builtin("browser_ws_send_code_unit", [mkSmiExpr socketImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [socketExpr; valueExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "writeSendByte" ->
+        let (socketImp, _, env') = compileExpr env socketExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        (HL.Builtin("browser_ws_send_byte", [mkSmiExpr socketImp; mkSmiExpr valueImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [socketExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "commitSend" ->
+        let (socketImp, _, env') = compileExpr env socketExpr
+        (HL.Builtin("browser_ws_send_commit", [mkSmiExpr socketImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [socketExpr; codeExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "close" ->
+        let (socketImp, _, env') = compileExpr env socketExpr
+        let (codeImp, _, env'') = compileExpr env' codeExpr
+        (HL.Builtin("browser_ws_close", [mkSmiExpr socketImp; mkSmiExpr codeImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, []) when isModuleCall "HostWebSocket" mi && mi.Name = "dispatchHandler" ->
+        (HL.Builtin("browser_ws_dispatch_get", []), TInt64, env)
+
+    | Call(None, mi, [handlerExpr]) when isModuleCall "HostWebSocket" mi && mi.Name = "setDispatchHandler" ->
+        let (handlerImp, _, env') = compileExpr env handlerExpr
+        (HL.Builtin("browser_ws_dispatch_set", [handlerImp]), TInt64, env')
+
+    // ========================================================================
+    // HostEvent module: primitive current ring-event payload reads
+    // ========================================================================
+
+    | Call(None, mi, []) when isModuleCall "HostEvent" mi && mi.Name = "currentType" ->
+        (HL.Builtin("browser_event_current_type", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, [offsetExpr]) when isModuleCall "HostEvent" mi && mi.Name = "i32" ->
+        let (offsetImp, _, env') = compileExpr env offsetExpr
+        (HL.Builtin("browser_event_i32", [mkSmiExpr offsetImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [offsetExpr]) when isModuleCall "HostEvent" mi && mi.Name = "u16" ->
+        let (offsetImp, _, env') = compileExpr env offsetExpr
+        (HL.Builtin("browser_event_u16", [mkSmiExpr offsetImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [offsetExpr]) when isModuleCall "HostEvent" mi && mi.Name = "u8" ->
+        let (offsetImp, _, env') = compileExpr env offsetExpr
+        (HL.Builtin("browser_event_u8", [mkSmiExpr offsetImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [offsetExpr]) when isModuleCall "HostEvent" mi && mi.Name = "f32i" ->
+        let (offsetImp, _, env') = compileExpr env offsetExpr
+        (HL.Builtin("browser_event_f32_i32", [mkSmiExpr offsetImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "HostEvent" mi && mi.Name = "defaultPrevented" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("browser_event_default_prevented", [mkSmiExpr valueImp]), TInt64, env')
+
+    // ========================================================================
+    // HostDom module: primitive DOM handles and ring-mutation operations
+    // ========================================================================
+
+    | Call(None, mi, [idExpr]) when isModuleCall "HostDom" mi && mi.Name = "nodeHandle" ->
+        compileExpr env idExpr
+
+    | Call(None, mi, [handleExpr]) when isModuleCall "HostDom" mi && mi.Name = "id" ->
+        compileExpr env handleExpr
+
+    | Call(None, mi, [slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "beginText" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        (HL.Builtin("browser_dom_text_begin", [mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [slotExpr; codeUnitExpr]) when isModuleCall "HostDom" mi && mi.Name = "writeTextCodeUnit" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
+        (HL.Builtin("browser_dom_text_code_unit", [mkSmiExpr slotImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "bodyHandle" ->
+        (HL.Builtin("browser_dom_body_handle", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "headHandle" ->
+        (HL.Builtin("browser_dom_head_handle", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "documentElementHandle" ->
+        (HL.Builtin("browser_dom_document_element_handle", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "currentScriptHandle" ->
+        (HL.Builtin("browser_dom_current_script_handle", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "readyState" ->
+        (HL.Builtin("browser_dom_ready_state", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, [componentExpr]) when isModuleCall "HostDom" mi && mi.Name = "locationComponentChain" ->
+        let (componentImp, _, env') = compileExpr env componentExpr
+        (HL.Builtin("browser_dom_location_component_chain", [mkSmiExpr componentImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "createElement" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        (HL.Builtin("browser_dom_create_element", [mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "createTextNode" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        (HL.Builtin("browser_dom_create_text_node", [mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "createComment" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        (HL.Builtin("browser_dom_create_comment", [mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "createDocumentFragment" ->
+        (HL.Builtin("browser_dom_create_document_fragment", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, [slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "getElementById" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        (HL.Builtin("browser_dom_get_element_by_id", [mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [rootExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "querySelector" ->
+        let (rootImp, _, env') = compileExpr env rootExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_query_selector", [mkSmiExpr rootImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [rootExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "querySelectorAllCount" ->
+        let (rootImp, _, env') = compileExpr env rootExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_query_selector_all_count", [mkSmiExpr rootImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [rootExpr; slotExpr; indexExpr]) when isModuleCall "HostDom" mi && mi.Name = "querySelectorAllNth" ->
+        let (rootImp, _, env') = compileExpr env rootExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        let (indexImp, _, env''') = compileExpr env'' indexExpr
+        (HL.Builtin("browser_dom_query_selector_all_nth", [mkSmiExpr rootImp; mkSmiExpr slotImp; mkSmiExpr indexImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [rootExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "getElementsByClassNameCount" ->
+        let (rootImp, _, env') = compileExpr env rootExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_get_elements_by_class_name_count", [mkSmiExpr rootImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [rootExpr; slotExpr; indexExpr]) when isModuleCall "HostDom" mi && mi.Name = "getElementsByClassNameNth" ->
+        let (rootImp, _, env') = compileExpr env rootExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        let (indexImp, _, env''') = compileExpr env'' indexExpr
+        (HL.Builtin("browser_dom_get_elements_by_class_name_nth", [mkSmiExpr rootImp; mkSmiExpr slotImp; mkSmiExpr indexImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [rootExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "getElementsByTagNameCount" ->
+        let (rootImp, _, env') = compileExpr env rootExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_get_elements_by_tag_name_count", [mkSmiExpr rootImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [rootExpr; slotExpr; indexExpr]) when isModuleCall "HostDom" mi && mi.Name = "getElementsByTagNameNth" ->
+        let (rootImp, _, env') = compileExpr env rootExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        let (indexImp, _, env''') = compileExpr env'' indexExpr
+        (HL.Builtin("browser_dom_get_elements_by_tag_name_nth", [mkSmiExpr rootImp; mkSmiExpr slotImp; mkSmiExpr indexImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "childNodesCount" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_child_nodes_count", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr; indexExpr]) when isModuleCall "HostDom" mi && mi.Name = "childNodesNth" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("browser_dom_child_nodes_nth", [mkSmiExpr nodeImp; mkSmiExpr indexImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "childrenCount" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_children_count", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr; indexExpr]) when isModuleCall "HostDom" mi && mi.Name = "childrenNth" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("browser_dom_children_nth", [mkSmiExpr nodeImp; mkSmiExpr indexImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "tagNameChain" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_tag_name_chain", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "nodeNameChain" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_node_name_chain", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "textContentChain" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_text_content_chain", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "getAttributeChain" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_get_attribute_chain", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "hasAttribute" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_has_attribute", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "attributeCount" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_attribute_count", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr; indexExpr]) when isModuleCall "HostDom" mi && mi.Name = "attributeNameChain" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("browser_dom_attribute_name_chain", [mkSmiExpr nodeImp; mkSmiExpr indexImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "innerHtmlChain" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_inner_html_chain", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "outerHtmlChain" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_outer_html_chain", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "getStylePropertyChain" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_get_style_property_chain", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "hasClass" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_has_class", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "addClass" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_add_class", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "removeClass" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_remove_class", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "toggleClass" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_toggle_class", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [parentExpr; childExpr]) when isModuleCall "HostDom" mi && mi.Name = "appendChild" ->
+        let (parentImp, _, env') = compileExpr env parentExpr
+        let (childImp, _, env'') = compileExpr env' childExpr
+        (HL.Builtin("browser_dom_append_child", [mkSmiExpr parentImp; mkSmiExpr childImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [parentExpr; childExpr]) when isModuleCall "HostDom" mi && mi.Name = "removeChild" ->
+        let (parentImp, _, env') = compileExpr env parentExpr
+        let (childImp, _, env'') = compileExpr env' childExpr
+        (HL.Builtin("browser_dom_remove_child", [mkSmiExpr parentImp; mkSmiExpr childImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [parentExpr; newChildExpr; refChildExpr]) when isModuleCall "HostDom" mi && mi.Name = "insertBefore" ->
+        let (parentImp, _, env') = compileExpr env parentExpr
+        let (newChildImp, _, env'') = compileExpr env' newChildExpr
+        let (refChildImp, _, env''') = compileExpr env'' refChildExpr
+        (HL.Builtin("browser_dom_insert_before", [mkSmiExpr parentImp; mkSmiExpr newChildImp; mkSmiExpr refChildImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [parentExpr; newChildExpr; oldChildExpr]) when isModuleCall "HostDom" mi && mi.Name = "replaceChild" ->
+        let (parentImp, _, env') = compileExpr env parentExpr
+        let (newChildImp, _, env'') = compileExpr env' newChildExpr
+        let (oldChildImp, _, env''') = compileExpr env'' oldChildExpr
+        (HL.Builtin("browser_dom_replace_child", [mkSmiExpr parentImp; mkSmiExpr newChildImp; mkSmiExpr oldChildImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [nodeExpr; deepExpr]) when isModuleCall "HostDom" mi && mi.Name = "cloneNode" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (deepImp, _, env'') = compileExpr env' deepExpr
+        (HL.Builtin("browser_dom_clone_node", [mkSmiExpr nodeImp; mkSmiExpr deepImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [parentExpr; childExpr]) when isModuleCall "HostDom" mi && mi.Name = "contains" ->
+        let (parentImp, _, env') = compileExpr env parentExpr
+        let (childImp, _, env'') = compileExpr env' childExpr
+        (HL.Builtin("browser_dom_contains", [mkSmiExpr parentImp; mkSmiExpr childImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "parentNode" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_parent_node", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "firstChild" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_first_child", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "lastChild" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_last_child", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "nextSibling" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_next_sibling", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "previousSibling" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_previous_sibling", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "nodeType" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_node_type", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "matches" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_matches", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "setAttribute" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_set_attribute", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "removeAttribute" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_remove_attribute", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "setTextContent" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_set_text_content", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "setInnerHtml" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_set_inner_html", [mkSmiExpr nodeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; positionSlotExpr; htmlSlotExpr]) when isModuleCall "HostDom" mi && mi.Name = "insertAdjacentHtml" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (positionSlotImp, _, env'') = compileExpr env' positionSlotExpr
+        let (htmlSlotImp, _, env''') = compileExpr env'' htmlSlotExpr
+        (HL.Builtin("browser_dom_insert_adjacent_html", [mkSmiExpr nodeImp; mkSmiExpr positionSlotImp; mkSmiExpr htmlSlotImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "parseHtml" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        (HL.Builtin("browser_dom_parse_html", [mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "setStyle" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_dom_set_style", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    // ========================================================================
+    // HostCanvas module: primitive canvas context handles and draw commands
+    // ========================================================================
+
+    | Call(None, mi, [idExpr]) when isModuleCall "HostCanvas" mi && mi.Name = "contextHandle" ->
+        compileExpr env idExpr
+
+    | Call(None, mi, [handleExpr]) when isModuleCall "HostCanvas" mi && mi.Name = "id" ->
+        compileExpr env handleExpr
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostCanvas" mi && mi.Name = "getContext2D" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_canvas_get_context_2d", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [ctxExpr; indexExpr; bitsExpr]) when isModuleCall "HostCanvas" mi && mi.Name = "setArgF64" ->
+        let (ctxImp, _, env') = compileExpr env ctxExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        let (bitsImp, _, env''') = compileExpr env'' bitsExpr
+        (HL.Builtin("browser_canvas_set_arg_f64", [ctxImp; indexImp; bitsImp]), TInt64, env''')
+
+    | Call(None, mi, [ctxExpr; opExpr]) when isModuleCall "HostCanvas" mi && mi.Name = "command" ->
+        let (ctxImp, _, env') = compileExpr env ctxExpr
+        let (opImp, _, env'') = compileExpr env' opExpr
+        (HL.Builtin("browser_canvas_command", [ctxImp; opImp]), TInt64, env'')
+
+    | Call(None, mi, [ctxExpr; styleExpr; slotExpr]) when isModuleCall "HostCanvas" mi && mi.Name = "setStyleText" ->
+        let (ctxImp, _, env') = compileExpr env ctxExpr
+        let (styleImp, _, env'') = compileExpr env' styleExpr
+        let (slotImp, _, env''') = compileExpr env'' slotExpr
+        (HL.Builtin("browser_canvas_set_style_text", [ctxImp; styleImp; slotImp]), TInt64, env''')
+
+    | Call(None, mi, [ctxExpr; styleExpr; bitsExpr]) when isModuleCall "HostCanvas" mi && mi.Name = "setStyleF64" ->
+        let (ctxImp, _, env') = compileExpr env ctxExpr
+        let (styleImp, _, env'') = compileExpr env' styleExpr
+        let (bitsImp, _, env''') = compileExpr env'' bitsExpr
+        (HL.Builtin("browser_canvas_set_style_f64", [ctxImp; styleImp; bitsImp]), TInt64, env''')
+
+    // ========================================================================
+    // HostTimer module: primitive host time/wait operations
+    // ========================================================================
+
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "nowMs" ->
+        (HL.Builtin("browser_host_now_ms", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, [millisecondsExpr]) when isModuleCall "HostTimer" mi && mi.Name = "waitMs" ->
+        let (millisecondsImp, _, env') = compileExpr env millisecondsExpr
+        (HL.Seq(HL.Builtin("browser_host_wait_ms", [mkSmiExpr millisecondsImp]), intLit 0L), TInt64, env')
+
+    | Call(None, mi, [timerIdExpr; deadlineMsExpr]) when isModuleCall "HostTimer" mi && mi.Name = "armTimer" ->
+        let (timerIdImp, _, env') = compileExpr env timerIdExpr
+        let (deadlineMsImp, _, env'') = compileExpr env' deadlineMsExpr
+        (HL.Builtin("browser_host_timer_arm", [mkSmiExpr timerIdImp; mkSmiExpr deadlineMsImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [timerIdExpr]) when isModuleCall "HostTimer" mi && mi.Name = "clearTimer" ->
+        let (timerIdImp, _, env') = compileExpr env timerIdExpr
+        (HL.Builtin("browser_host_timer_clear", [mkSmiExpr timerIdImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "microtaskCheckpoint" ->
+        (HL.Builtin("microtask_checkpoint", []), TInt64, env)
+
+    | Call(None, mi, [callbackExpr]) when isModuleCall "HostTimer" mi && mi.Name = "enqueueMicrotask" ->
+        let (callbackImp, _, env') = compileExpr env callbackExpr
+        (HL.Builtin("microtask_enqueue", [callbackImp]), TInt64, env')
+
+    // ========================================================================
+    // HostTestReport module: primitive browser test-report callbacks
+    // ========================================================================
+
+    | Call(None, mi, [idExpr]) when isModuleCall "HostTestReport" mi && mi.Name = "beginReport" ->
+        let (idImp, _, env') = compileExpr env idExpr
+        (HL.Builtin("browser_test_report_begin", [mkSmiExpr idImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [idExpr; codeUnitExpr]) when isModuleCall "HostTestReport" mi && mi.Name = "writeCodeUnit" ->
+        let (idImp, _, env') = compileExpr env idExpr
+        let (codeUnitImp, _, env'') = compileExpr env' codeUnitExpr
+        (HL.Builtin("browser_test_report_code_unit", [mkSmiExpr idImp; mkSmiExpr codeUnitImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [idExpr; passedExpr]) when isModuleCall "HostTestReport" mi && mi.Name = "commitReport" ->
+        let (idImp, _, env') = compileExpr env idExpr
+        let (passedImp, _, env'') = compileExpr env' passedExpr
+        (HL.Builtin("browser_test_report_commit", [mkSmiExpr idImp; mkSmiExpr passedImp]) |> decodeSmiExpr, TInt64, env'')
+
+    // ========================================================================
+    // JsObjectDef module: no-managed-involvement object/prototype definitions
+    // ========================================================================
+
+    | Call(None, mi, [prototypeExpr; membersExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "define" ->
+        let members = listLiteralElements "JsObjectDef.define" membersExpr
+        let (prototypeImp, _, env') = compileExpr env prototypeExpr
+        let objectId = freshIdent "__js_object_def"
+        let objectRef = HL.Var objectId
+        let (body, env'') = lowerObjectMembers objectRef env' members
+        (HL.Let([objectId], HL.Builtin("obj_create", [prototypeImp]), body), TInt64, env'')
+
+    | Call(None, mi, [membersExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "defineDefault" ->
+        let members = listLiteralElements "JsObjectDef.defineDefault" membersExpr
+        let objectId = freshIdent "__js_object_def"
+        let objectRef = HL.Var objectId
+        let (body, env') = lowerObjectMembers objectRef env members
+        (HL.Let([objectId], HL.Builtin("obj_create_default", [intLit 0L]), body), TInt64, env')
+
+    | Call(None, mi, [membersExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "defineNullPrototypeObject" ->
+        let members = listLiteralElements "JsObjectDef.defineNullPrototypeObject" membersExpr
+        let objectId = freshIdent "__js_object_def"
+        let objectRef = HL.Var objectId
+        let (body, env') = lowerObjectMembers objectRef env members
+        (HL.Let([objectId], HL.Builtin("obj_create", [HL.Lit HL.LNull]), body), TInt64, env')
+
+    | Call(None, mi, [prototypeExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "create" ->
+        let (prototypeImp, _, env') = compileExpr env prototypeExpr
+        (HL.Builtin("obj_create", [prototypeImp]), TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "JsObjectDef" mi && mi.Name = "createDefault" ->
+        (HL.Builtin("obj_create_default", [intLit 0L]), TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "JsObjectDef" mi && mi.Name = "createNullPrototype" ->
+        (HL.Builtin("obj_create", [HL.Lit HL.LNull]), TInt64, env)
+
+    | Call(None, mi, [objectExpr])
+        when isModuleCall "JsObjectDef" mi
+             && (mi.Name = "ofValue"
+                 || mi.Name = "value"
+                 || mi.Name = "ofPrototype"
+                 || mi.Name = "asPrototype") ->
+        compileExpr env objectExpr
+
+    | Call(None, mi, [nameExpr; valueExpr; objectExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "set" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        let (objectImp, _, env''') = compileExpr env'' objectExpr
+        let body objectRef =
+            bindExpr "__js_object_set_value" valueImp (fun valueRef ->
+                bindExpr "__js_object_set_name" nameImp (fun nameRef ->
+                    HL.Seq(setPropertyExpr objectRef nameRef valueRef, objectRef)))
+        (bindExpr "__js_object_set" objectImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionExpr; objectExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "setMethod" ->
+        preseedFunctionNameFromProperty "JsObjectDef.setMethod" nameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (objectImp, _, env''') = compileExpr env'' objectExpr
+        let body objectRef =
+            bindExpr "__js_object_set_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_object_set_method_name" nameImp (fun nameRef ->
+                    HL.Seq(setPropertyExpr objectRef nameRef functionRef, objectRef)))
+        (bindExpr "__js_object_set_method" objectImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionNameExpr; functionExpr; objectExpr])
+        when isModuleCall "JsObjectDef" mi && mi.Name = "setNamedMethod" ->
+        preseedFunctionNameFromExplicit "JsObjectDef.setNamedMethod" functionNameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (objectImp, _, env''') = compileExpr env'' objectExpr
+        let body objectRef =
+            bindExpr "__js_object_set_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_object_set_method_name" nameImp (fun nameRef ->
+                    HL.Seq(setPropertyExpr objectRef nameRef functionRef, objectRef)))
+        (bindExpr "__js_object_set_method" objectImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; objectExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "publishGlobal" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (objectImp, _, env'') = compileExpr env' objectExpr
+        let body objectRef =
+            bindExpr "__js_global_name" nameImp (fun nameRef ->
+                bindExpr "__js_global_this" (HL.Builtin("load_global_this", [])) (fun globalRef ->
+                    HL.Seq(setPropertyExpr globalRef nameRef objectRef, objectRef)))
+        (bindExpr "__js_global_object" objectImp body, TInt64, env'')
+
+    | Call(None, mi, [nameExpr; valueExpr; writableExpr; enumerableExpr; configurableExpr; objectExpr])
+        when isModuleCall "JsObjectDef" mi && mi.Name = "defineProperty" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        let (writableImp, _, env''') = compileExpr env'' writableExpr
+        let (enumerableImp, _, env'''') = compileExpr env''' enumerableExpr
+        let (configurableImp, _, env''''') = compileExpr env'''' configurableExpr
+        let (objectImp, _, env'''''') = compileExpr env''''' objectExpr
+        let body objectRef =
+            bindExpr "__js_object_def_value" valueImp (fun valueRef ->
+                bindExpr "__js_object_def_name" nameImp (fun nameRef ->
+                    HL.Seq(
+                        definePropertyValueExpr
+                            objectRef
+                            nameRef
+                            valueRef
+                            (boolValueExpr writableImp)
+                            (boolValueExpr enumerableImp)
+                            (boolValueExpr configurableImp),
+                        objectRef)))
+        (bindExpr "__js_object_def" objectImp body, TInt64, env'''''')
+
+    | Call(None, mi, [nameExpr; valueExpr; objectExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "defineData" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        let (objectImp, _, env''') = compileExpr env'' objectExpr
+        let body objectRef =
+            bindExpr "__js_object_def_value" valueImp (fun valueRef ->
+                bindExpr "__js_object_def_name" nameImp (fun nameRef ->
+                    HL.Seq(defineDataPropertyExpr objectRef nameRef valueRef, objectRef)))
+        (bindExpr "__js_object_def" objectImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionExpr; objectExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "defineMethod" ->
+        preseedFunctionNameFromProperty "JsObjectDef.defineMethod" nameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (objectImp, _, env''') = compileExpr env'' objectExpr
+        let body objectRef =
+            bindExpr "__js_object_def_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_object_def_method_name" nameImp (fun nameRef ->
+                    HL.Seq(defineMethodPropertyExpr objectRef nameRef functionRef, objectRef)))
+        (bindExpr "__js_object_def" objectImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionNameExpr; functionExpr; objectExpr])
+        when isModuleCall "JsObjectDef" mi && mi.Name = "defineNamedMethod" ->
+        preseedFunctionNameFromExplicit "JsObjectDef.defineNamedMethod" functionNameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (objectImp, _, env''') = compileExpr env'' objectExpr
+        let body objectRef =
+            bindExpr "__js_object_def_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_object_def_method_name" nameImp (fun nameRef ->
+                    HL.Seq(defineMethodPropertyExpr objectRef nameRef functionRef, objectRef)))
+        (bindExpr "__js_object_def" objectImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; valueExpr; objectExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "defineFrozen" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        let (objectImp, _, env''') = compileExpr env'' objectExpr
+        let body objectRef =
+            bindExpr "__js_object_def_value" valueImp (fun valueRef ->
+                bindExpr "__js_object_def_name" nameImp (fun nameRef ->
+                    HL.Seq(definePropertyExpr objectRef nameRef valueRef false false false, objectRef)))
+        (bindExpr "__js_object_def" objectImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; getterExpr; setterExpr; enumerableExpr; configurableExpr; objectExpr])
+        when isModuleCall "JsObjectDef" mi && mi.Name = "defineAccessor" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (getterImp, _, env'') = compileExpr env' getterExpr
+        let (setterImp, _, env''') = compileExpr env'' setterExpr
+        let (enumerableImp, _, env'''') = compileExpr env''' enumerableExpr
+        let (configurableImp, _, env''''') = compileExpr env'''' configurableExpr
+        let (objectImp, _, env'''''') = compileExpr env''''' objectExpr
+        let body objectRef =
+            HL.Seq(
+                defineAccessorPropertyValueExpr
+                    objectRef
+                    nameImp
+                    getterImp
+                    setterImp
+                    (boolValueExpr enumerableImp)
+                    (boolValueExpr configurableImp)
+                    true
+                    true,
+                objectRef)
+        (bindExpr "__js_object_def" objectImp body, TInt64, env'''''')
+
+    | Call(None, mi, [nameExpr; getterExpr; enumerableExpr; configurableExpr; objectExpr])
+        when isModuleCall "JsObjectDef" mi && mi.Name = "defineGetter" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (getterImp, _, env'') = compileExpr env' getterExpr
+        let (enumerableImp, _, env''') = compileExpr env'' enumerableExpr
+        let (configurableImp, _, env'''') = compileExpr env''' configurableExpr
+        let (objectImp, _, env''''') = compileExpr env'''' objectExpr
+        let body objectRef =
+            HL.Seq(
+                defineAccessorPropertyValueExpr
+                    objectRef
+                    nameImp
+                    getterImp
+                    (HL.Lit HL.LUndefined)
+                    (boolValueExpr enumerableImp)
+                    (boolValueExpr configurableImp)
+                    true
+                    false,
+                objectRef)
+        (bindExpr "__js_object_def" objectImp body, TInt64, env''''')
+
+    | Call(None, mi, [nameExpr; setterExpr; enumerableExpr; configurableExpr; objectExpr])
+        when isModuleCall "JsObjectDef" mi && mi.Name = "defineSetter" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (setterImp, _, env'') = compileExpr env' setterExpr
+        let (enumerableImp, _, env''') = compileExpr env'' enumerableExpr
+        let (configurableImp, _, env'''') = compileExpr env''' configurableExpr
+        let (objectImp, _, env''''') = compileExpr env'''' objectExpr
+        let body objectRef =
+            HL.Seq(
+                defineAccessorPropertyValueExpr
+                    objectRef
+                    nameImp
+                    (HL.Lit HL.LUndefined)
+                    setterImp
+                    (boolValueExpr enumerableImp)
+                    (boolValueExpr configurableImp)
+                    false
+                    true,
+                objectRef)
+        (bindExpr "__js_object_def" objectImp body, TInt64, env''''')
+
+    // ========================================================================
+    // JsClass module: no-managed-involvement class/prototype DSL
+    // ========================================================================
+
+    | Call(None, mi, [basePrototypeExpr]) when isModuleCall "JsClass" mi && mi.Name = "createPrototype" ->
+        let (basePrototypeImp, _, env') = compileExpr env basePrototypeExpr
+        (HL.Builtin("obj_create", [basePrototypeImp]), TInt64, env')
+
+    | Call(None, mi, [prototypeExpr]) when isModuleCall "JsClass" mi && mi.Name = "prototypeValue" ->
+        compileExpr env prototypeExpr
+
+    | Call(None, mi, [nameExpr; valueExpr; prototypeExpr]) when isModuleCall "JsClass" mi && mi.Name = "defineValue" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        let (prototypeImp, _, env''') = compileExpr env'' prototypeExpr
+        let body prototypeRef =
+            bindExpr "__js_proto_value" valueImp (fun valueRef ->
+                bindExpr "__js_proto_name" nameImp (fun nameRef ->
+                    HL.Seq(defineDataPropertyExpr prototypeRef nameRef valueRef, prototypeRef)))
+        (bindExpr "__js_proto" prototypeImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionExpr; prototypeExpr]) when isModuleCall "JsClass" mi && mi.Name = "defineMethod" ->
+        preseedFunctionNameFromProperty "JsClass.defineMethod" nameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (prototypeImp, _, env''') = compileExpr env'' prototypeExpr
+        let body prototypeRef =
+            bindExpr "__js_proto_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_proto_method_name" nameImp (fun nameRef ->
+                    HL.Seq(defineMethodPropertyExpr prototypeRef nameRef functionRef, prototypeRef)))
+        (bindExpr "__js_proto" prototypeImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionNameExpr; functionExpr; prototypeExpr])
+        when isModuleCall "JsClass" mi && mi.Name = "defineNamedMethod" ->
+        preseedFunctionNameFromExplicit "JsClass.defineNamedMethod" functionNameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (prototypeImp, _, env''') = compileExpr env'' prototypeExpr
+        let body prototypeRef =
+            bindExpr "__js_proto_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_proto_method_name" nameImp (fun nameRef ->
+                    HL.Seq(defineMethodPropertyExpr prototypeRef nameRef functionRef, prototypeRef)))
+        (bindExpr "__js_proto" prototypeImp body, TInt64, env''')
+
+    | Call(None, mi, [prototypeExpr]) when isModuleCall "JsClass" mi && mi.Name = "newInstance" ->
+        let (prototypeImp, _, env') = compileExpr env prototypeExpr
+        (HL.Builtin("obj_create", [prototypeImp]), TInt64, env')
+
+    | Call(None, mi, [instanceExpr]) when isModuleCall "JsClass" mi && mi.Name = "instanceValue" ->
+        compileExpr env instanceExpr
+
+    | Call(None, mi, [nameExpr; constructorExpr; basePrototypeExpr]) when isModuleCall "JsClass" mi && mi.Name = "defineClass" ->
+        preseedFunctionNameFromProperty "JsClass.defineClass" nameExpr constructorExpr
+        let (constructorImp, _, env') = compileExpr env constructorExpr
+        let (basePrototypeImp, _, env'') = compileExpr env' basePrototypeExpr
+        let body constructorRef =
+            let prototype = freshIdent "__js_class_proto"
+            let prototypeRef = HL.Var prototype
+            let defineCtorPrototype = defineMethodPropertyExpr constructorRef (jsStringLiteralExpr "prototype") prototypeRef
+            let defineProtoConstructor = defineMethodPropertyExpr prototypeRef (jsStringLiteralExpr "constructor") constructorRef
+            HL.Let([prototype], HL.Builtin("obj_create", [basePrototypeImp]),
+                HL.Seq(defineCtorPrototype, HL.Seq(defineProtoConstructor, newClassRecordExpr constructorRef prototypeRef)))
+        (bindExpr "__js_ctor" constructorImp body, TInt64, env'')
+
+    | Call(None, mi, [nameExpr; functionNameExpr; constructorExpr; basePrototypeExpr])
+        when isModuleCall "JsClass" mi && mi.Name = "defineNamedClass" ->
+        preseedFunctionNameFromExplicit "JsClass.defineNamedClass" functionNameExpr constructorExpr
+        let (constructorImp, _, env') = compileExpr env constructorExpr
+        let (basePrototypeImp, _, env'') = compileExpr env' basePrototypeExpr
+        let body constructorRef =
+            let prototype = freshIdent "__js_class_proto"
+            let prototypeRef = HL.Var prototype
+            let defineCtorPrototype = defineMethodPropertyExpr constructorRef (jsStringLiteralExpr "prototype") prototypeRef
+            let defineProtoConstructor = defineMethodPropertyExpr prototypeRef (jsStringLiteralExpr "constructor") constructorRef
+            HL.Let([prototype], HL.Builtin("obj_create", [basePrototypeImp]),
+                HL.Seq(defineCtorPrototype, HL.Seq(defineProtoConstructor, newClassRecordExpr constructorRef prototypeRef)))
+        (bindExpr "__js_ctor" constructorImp body, TInt64, env'')
+
+    | Call(None, mi, [classExpr]) when isModuleCall "JsClass" mi && mi.Name = "classConstructor" ->
+        let (classImp, _, env') = compileExpr env classExpr
+        (classConstructorExpr classImp, TInt64, env')
+
+    | Call(None, mi, [classExpr]) when isModuleCall "JsClass" mi && mi.Name = "classPrototype" ->
+        let (classImp, _, env') = compileExpr env classExpr
+        (classPrototypeExpr classImp, TInt64, env')
+
+    | Call(None, mi, [nameExpr; valueExpr; classExpr]) when isModuleCall "JsClass" mi && mi.Name = "defineClassValue" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        let (classImp, _, env''') = compileExpr env'' classExpr
+        let body classRef =
+            let prototypeImp = classPrototypeExpr classRef
+            bindExpr "__js_class_value" valueImp (fun valueRef ->
+                bindExpr "__js_class_name" nameImp (fun nameRef ->
+                    HL.Seq(defineDataPropertyExpr prototypeImp nameRef valueRef, classRef)))
+        (bindExpr "__js_class" classImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionExpr; classExpr]) when isModuleCall "JsClass" mi && mi.Name = "defineClassMethod" ->
+        preseedFunctionNameFromProperty "JsClass.defineClassMethod" nameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (classImp, _, env''') = compileExpr env'' classExpr
+        let body classRef =
+            let prototypeImp = classPrototypeExpr classRef
+            bindExpr "__js_class_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_class_method_name" nameImp (fun nameRef ->
+                    HL.Seq(defineMethodPropertyExpr prototypeImp nameRef functionRef, classRef)))
+        (bindExpr "__js_class" classImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionNameExpr; functionExpr; classExpr])
+        when isModuleCall "JsClass" mi && mi.Name = "defineNamedClassMethod" ->
+        preseedFunctionNameFromExplicit "JsClass.defineNamedClassMethod" functionNameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (classImp, _, env''') = compileExpr env'' classExpr
+        let body classRef =
+            let prototypeImp = classPrototypeExpr classRef
+            bindExpr "__js_class_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_class_method_name" nameImp (fun nameRef ->
+                    HL.Seq(defineMethodPropertyExpr prototypeImp nameRef functionRef, classRef)))
+        (bindExpr "__js_class" classImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; valueExpr; classExpr]) when isModuleCall "JsClass" mi && mi.Name = "defineStaticValue" ->
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        let (classImp, _, env''') = compileExpr env'' classExpr
+        let body classRef =
+            let constructorImp = classConstructorExpr classRef
+            bindExpr "__js_class_static_value" valueImp (fun valueRef ->
+                bindExpr "__js_class_static_name" nameImp (fun nameRef ->
+                    HL.Seq(defineDataPropertyExpr constructorImp nameRef valueRef, classRef)))
+        (bindExpr "__js_class" classImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionExpr; classExpr]) when isModuleCall "JsClass" mi && mi.Name = "defineStaticMethod" ->
+        preseedFunctionNameFromProperty "JsClass.defineStaticMethod" nameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (classImp, _, env''') = compileExpr env'' classExpr
+        let body classRef =
+            let constructorImp = classConstructorExpr classRef
+            bindExpr "__js_class_static_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_class_static_method_name" nameImp (fun nameRef ->
+                    HL.Seq(defineMethodPropertyExpr constructorImp nameRef functionRef, classRef)))
+        (bindExpr "__js_class" classImp body, TInt64, env''')
+
+    | Call(None, mi, [nameExpr; functionNameExpr; functionExpr; classExpr])
+        when isModuleCall "JsClass" mi && mi.Name = "defineNamedStaticMethod" ->
+        preseedFunctionNameFromExplicit "JsClass.defineNamedStaticMethod" functionNameExpr functionExpr
+        let (nameImp, _, env') = compileExpr env nameExpr
+        let (functionImp, _, env'') = compileExpr env' functionExpr
+        let (classImp, _, env''') = compileExpr env'' classExpr
+        let body classRef =
+            let constructorImp = classConstructorExpr classRef
+            bindExpr "__js_class_static_method_value" functionImp (fun functionRef ->
+                bindExpr "__js_class_static_method_name" nameImp (fun nameRef ->
+                    HL.Seq(defineMethodPropertyExpr constructorImp nameRef functionRef, classRef)))
+        (bindExpr "__js_class" classImp body, TInt64, env''')
+
+    | Call(None, mi, [classExpr]) when isModuleCall "JsClass" mi && mi.Name = "newClassInstance" ->
+        let (classImp, _, env') = compileExpr env classExpr
+        let prototypeImp = classPrototypeExpr classImp
+        (HL.Builtin("obj_create", [prototypeImp]), TInt64, env')
+
+    // ========================================================================
     // JsVal/HeapVal discriminator intrinsics
     // ========================================================================
 
     // jsVal: int64 -> JsVal (discriminate by 3 low tag bits)
     | Call(None, mi, [arg]) when mi.Name = "jsVal" && mi.DeclaringType.Name = "JsTypes" ->
+        requireLegacyRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         // The discriminator returns the raw value - pattern matching extracts the DU case
         (argImp, TJsVal, env')
 
     // heapVal: int64 -> HeapVal (discriminate by header tag byte)
     | Call(None, mi, [arg]) when mi.Name = "heapVal" && mi.DeclaringType.Name = "JsTypes" ->
+        requireLegacyRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         // The discriminator returns the raw pointer - pattern matching extracts the DU case
         (argImp, THeapVal, env')
 
     // toRaw: JsVal -> int64 (convert DU back to raw)
     | Call(None, mi, [arg]) when mi.Name = "toRaw" && mi.DeclaringType.Name = "JsTypes" ->
+        requireLegacyRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         (argImp, TInt64, env')
 
@@ -915,46 +2768,48 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // UnionCaseTest - for pattern matching on DUs
     // Returns comparison result (used in If condition)
     | UnionCaseTest(target, unionCase) ->
-        let (targetImp, _, _) = compileExpr env target
+        let (targetImp, targetType, _) = compileExpr env target
         // JsVal tag constants: Heap=0, Smi=1, Null=2, Undefined=3, False=4, True=5
         // HeapVal tag constants (header byte): Number=0, String=1, Object=2, Function=3, Array=4
-        match unionCase.Name with
-        | "Null" ->
+        match targetType, unionCase.Name with
+        | TJsVal, "Null" ->
             let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
             (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Null)]), TInt64, env)
-        | "Undefined" ->
+        | TJsVal, "Undefined" ->
             let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
             (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Undefined)]), TInt64, env)
-        | "Bool" ->
+        | TJsVal, "Bool" ->
             // Bool is 100 or 101, so (tag &&& 6) = 4
             let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
             let maskedTag = HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt (Tag.False ||| Tag.True))])
             (HL.Op(ICmp(W64, Eq), [maskedTag; HL.Lit (HL.LInt Tag.False)]), TInt64, env)
-        | "Smi" ->
+        | TJsVal, "Smi" ->
             let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
             (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Smi)]), TInt64, env)
-        | "Heap" ->
+        | TJsVal, "Heap" ->
             // Heap is tag = 0 and value != 0
             let tagExpr = HL.Op(IAnd W64, [targetImp; HL.Lit (HL.LInt Tag.Mask)])
             let isTagZero = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Heap)])
             (isTagZero, TInt64, env)
         // HeapVal cases (header byte)
-        | "Number" ->
+        | THeapVal, "Number" ->
             let loadTag = HL.Load(W8, targetImp)
             (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.Number)]), TInt64, env)
-        | "String" ->
+        | THeapVal, "String" ->
             let loadTag = HL.Load(W8, targetImp)
             (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.String)]), TInt64, env)
-        | "Object" ->
+        | THeapVal, "Object" ->
             let loadTag = HL.Load(W8, targetImp)
             (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.Object)]), TInt64, env)
-        | "Function" ->
+        | THeapVal, "Function" ->
             let loadTag = HL.Load(W8, targetImp)
             (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.Function)]), TInt64, env)
-        | "Array" ->
+        | THeapVal, "Array" ->
             let loadTag = HL.Load(W8, targetImp)
             (HL.Op(ICmp(W64, Eq), [loadTag; HL.Lit (HL.LInt HeapTag.Array)]), TInt64, env)
-        | other -> failwithf "Unsupported union case: %s" other
+        | _ ->
+            let tagExpr = HL.Builtin("FieldGet", [targetImp; HL.Lit(HL.LInt 0L)])
+            (HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit(HL.LInt(int64 unionCase.Tag))]), TInt64, env)
 
     // ========================================================================
     // TypedPtr Accessor Module Functions
@@ -963,11 +2818,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // JsObject.header: int64 -> Ptr<JsObjectHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.header"
         let (addrImp, _, env') = compileExpr env addrExpr
         (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>), env')
 
     // JsObject.slots: Ptr<JsObjectHeader> -> int64 -> Arr<JsObjectSlot>
     | Call(None, mi, [hdrExpr; nExpr]) when mi.Name = "slots" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.slots"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (_, _, env'') = compileExpr env' nExpr  // n is for type info only
         let slotsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // ObjectHeader = 4 bytes
@@ -975,16 +2832,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // JsObject.shapeId: Ptr<JsObjectHeader> -> int32
     | Call(None, mi, [hdrExpr]) when mi.Name = "shapeId" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.shapeId"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         (HL.Load(W32, hdrImp), TInt32, env')  // ShapeId is at offset 0
 
     // JsArray.header: int64 -> Ptr<JsArrayHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsArray" ->
+        requireTypedPointerMemory "JsArray.header"
         let (addrImp, _, env') = compileExpr env addrExpr
         (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayHeader>), env')
 
     // JsArray.elems: Ptr<JsArrayHeader> -> Arr<JsArrayElem>
     | Call(None, mi, [hdrExpr]) when mi.Name = "elems" && mi.DeclaringType.Name = "JsArray" ->
+        requireTypedPointerMemory "JsArray.elems"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         // Elements start after 8-byte header (packed:4 + companion:4)
         let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
@@ -992,23 +2852,27 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // JsArray.elemsN: Ptr<JsArrayHeader> -> int64 -> Arr<JsArrayElem>
     | Call(None, mi, [hdrExpr; _nExpr]) when mi.Name = "elemsN" && mi.DeclaringType.Name = "JsArray" ->
+        requireTypedPointerMemory "JsArray.elemsN"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
         (elemsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>)), env')
 
     // JsArray.tag: Ptr<JsArrayHeader> -> int32 (low byte of packed header)
     | Call(None, mi, [hdrExpr]) when mi.Name = "tag" && mi.DeclaringType.Name = "JsArray" ->
+        requireTypedPointerMemory "JsArray.tag"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         (HL.Load(W8, hdrImp), TInt32, env')  // Tag is byte 0 of packed header
 
     // JsArray.length: Ptr<JsArrayHeader> -> int32 (bits 16-31 of packed header)
     | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsArray" ->
+        requireTypedPointerMemory "JsArray.length"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let headerWord = HL.Load(W32, hdrImp)  // Packed header at offset 0
         (HL.Op(IShrU W64, [headerWord; HL.Lit (HL.LInt 16L)]), TInt32, env')
 
     // JsArray.setLength: Ptr<JsArrayHeader> -> int32 -> unit (update bits 16-31 of packed header)
     | Call(None, mi, [hdrExpr; lenExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "JsArray" ->
+        requireTypedPointerMemory "JsArray.setLength"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (lenImp, _, env'') = compileExpr env' lenExpr
         // Read current header, clear length bits, OR in new length
@@ -1020,51 +2884,60 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // JsString.header: int64 -> Ptr<JsStringHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsString" ->
+        requireTypedPointerMemory "JsString.header"
         let (addrImp, _, env') = compileExpr env addrExpr
         (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringHeader>), env')
 
     // JsString.chars: Ptr<JsStringHeader> -> Arr<JsStringChar>
     | Call(None, mi, [hdrExpr]) when mi.Name = "chars" && mi.DeclaringType.Name = "JsString" ->
+        requireTypedPointerMemory "JsString.chars"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // StringHeader = 4 bytes (packed)
         (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
 
     // JsString.charsN: Ptr<JsStringHeader> -> int64 -> Arr<JsStringChar>
     | Call(None, mi, [hdrExpr; _nExpr]) when mi.Name = "charsN" && mi.DeclaringType.Name = "JsString" ->
+        requireTypedPointerMemory "JsString.charsN"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // StringHeader = 4 bytes (packed)
         (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
 
     // JsString.tag: Ptr<JsStringHeader> -> int32 (low byte of packed header)
     | Call(None, mi, [hdrExpr]) when mi.Name = "tag" && mi.DeclaringType.Name = "JsString" ->
+        requireTypedPointerMemory "JsString.tag"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         (HL.Load(W8, hdrImp), TInt32, env')  // Tag is byte 0 of packed header
 
     // JsString.length: Ptr<JsStringHeader> -> int32 (bits 16-31 of packed header)
     | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsString" ->
+        requireTypedPointerMemory "JsString.length"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let headerWord = HL.Load(W32, hdrImp)  // Packed header at offset 0
         (HL.Op(IShrU W64, [headerWord; HL.Lit (HL.LInt 16L)]), TInt32, env')
 
     // JsNumber.header: int64 -> Ptr<JsNumberHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsNumber" ->
+        requireTypedPointerMemory "JsNumber.header"
         let (addrImp, _, env') = compileExpr env addrExpr
         (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsNumberHeader>), env')
 
     // JsNumber.valuePtr: Ptr<JsNumberHeader> -> Ptr<JsNumberValue>
     | Call(None, mi, [hdrExpr]) when mi.Name = "valuePtr" && mi.DeclaringType.Name = "JsNumber" ->
+        requireTypedPointerMemory "JsNumber.valuePtr"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let valAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // NumberHeader = 4 bytes (tag only)
         (valAddr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsNumberValue>), env')
 
     // JsNumber.bits: Ptr<JsNumberHeader> -> int64
     | Call(None, mi, [hdrExpr]) when mi.Name = "bits" && mi.DeclaringType.Name = "JsNumber" ->
+        requireTypedPointerMemory "JsNumber.bits"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
         (HL.Load(W64, bitsAddr), TInt64, env')
 
     // JsNumber.setBits: Ptr<JsNumberHeader> -> int64 -> unit
     | Call(None, mi, [hdrExpr; bitsExpr]) when mi.Name = "setBits" && mi.DeclaringType.Name = "JsNumber" ->
+        requireTypedPointerMemory "JsNumber.setBits"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (bitsImp, _, env'') = compileExpr env' bitsExpr
         let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
@@ -1111,26 +2984,26 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         | None ->
             // Not a deref, compile normally with general Let handler
             let (valueImp, valueType, env') = compileExpr env value
-            let env'' = Map.add var.Name valueType env'
+            let env'', varId = bindVar env' var valueType
             let bodyExpr = Expr.FieldGet(Expr.Var var, fi)
             let (bodyImp, bodyType, env''') = compileExpr env'' bodyExpr
-            (HL.Let([Ident.gen var.Name], valueImp, bodyImp), bodyType, env''')
+            (HL.Let([varId], valueImp, bodyImp), bodyType, env')
 
     // General Let expression handler
     | Let(var, value, body) ->
         let (valueImp, valueType, env') = compileExpr env value
-        let env'' = Map.add var.Name valueType env'
+        let env'', varId = bindVar env' var valueType
         let (bodyImp, bodyType, env''') = compileExpr env'' body
-        (HL.Let([Ident.gen var.Name], valueImp, bodyImp), bodyType, env''')
+        (HL.Let([varId], valueImp, bodyImp), bodyType, env')
 
     // FieldGet on a struct variable - load from the struct's address + field offset
     // This handles accessing fields on struct values stored in variables
     | FieldGet(Some(Var v), fi) ->
-        match Map.tryFind v.Name env with
+        match tryFindType env v.Name with
         | Some (TStructPtr structLayout) ->
             match findField structLayout fi.Name with
             | Some field ->
-                let varRef = HL.Var (Ident.gen v.Name)
+                let varRef = HL.Var (identForVar env v)
                 let addr = if field.Offset = 0 then varRef
                            else HL.Op(IAdd W64, [varRef; HL.Lit (HL.LInt (int64 field.Offset))])
                 let fieldSize = layoutSize field.Type
@@ -1148,7 +3021,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         | _ ->
             // Variable not a struct pointer - just load the field value
             // This happens when the struct is stored as a value
-            let varRef = HL.Var (Ident.gen v.Name)
+            let varRef = HL.Var (identForVar env v)
             (varRef, TInt64, env)
 
     // ========================================================================
@@ -1176,11 +3049,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // toAbsolute: (offset: int32) -> int64 = offset + heapBase
     // Offsets are logically 32-bit even if a spilled vreg carries stale high bits.
     | Call(None, mi, [arg]) when mi.Name = "toAbsolute" ->
+        requireLegacyRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         (HL.Op(IAdd W64, [zext32To64 argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
     // toOffset: (absPtr: int64) -> int32 = absPtr - heapBase
     | Call(None, mi, [arg]) when mi.Name = "toOffset" ->
+        requireLegacyRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         let retTy = typeToTracked mi.ReturnType
         (HL.Op(ISub W64, [argImp; HL.Builtin("HeapBase", [])]), retTy, env')
@@ -1576,33 +3451,49 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             HL.Let([nVar], nImp,
                 HL.Store(W32, aRef, newHeader))), TInt64, env'')
 
-    // Arr.create: int64 → int64 (alloc + write uniform header + expando ptr, return absolute ptr)
+    // Arr.create: int64 → int64 (alloc + write uniform header + capacity, return absolute ptr)
     | Call(None, mi, [countExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Arr" ->
         let (countImp, _, env') = compileExpr env countExpr
         let v = Ident.gen "__arr_alloc"
+        let countVar = Ident.gen "__arr_count"
+        let countRef = HL.Var countVar
+        let cap =
+            HL.If(
+                HL.Op(ICmp(W64, Eq), [countRef; HL.Lit (HL.LInt 0L)]),
+                HL.Lit (HL.LInt 4L),
+                countRef)
+        let capSmi = HL.Op(IOr W64, [HL.Op(IShl W64, [cap; HL.Lit (HL.LInt 3L)]); HL.Lit (HL.LInt 1L)])
         // header = tag(4) | magic(0x42<<8) | (count << 16)
-        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4204L); HL.Op(IShl W64, [countImp; HL.Lit (HL.LInt 16L)])])
-        (HL.Let([v], HL.Builtin("AllocPtr", []),
+        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4204L); HL.Op(IShl W64, [countRef; HL.Lit (HL.LInt 16L)])])
+        (HL.Let([countVar], countImp,
+            HL.Let([v], HL.Builtin("AllocPtr", []),
             HL.Seq(HL.Store(W32, HL.Var v, header),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), HL.Lit (HL.LInt 0L)),
-                    HL.Var v))), TInt64, env')
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), capSmi),
+                    HL.Var v)))), TInt64, env')
 
-    // Arr.finish: int64 → int64 (read len from header, align(8+len*4), bump alloc, return offset)
+    // Arr.finish: int64 → int64 (reserve capacity, bump alloc, return offset)
     // Only bumps alloc pointer forward — never backward.  This prevents arr_push
     // from overwriting objects allocated after the array.
     | Call(None, mi, [aExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = compileExpr env aExpr
-        let len = HL.Op(IShrU W64, [HL.Load(W32, aImp); HL.Lit (HL.LInt 16L)])
-        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [len; HL.Lit (HL.LInt 4L)])])
+        let aVar = Ident.gen "__arrfin_a"
+        let curVar = Ident.gen "__arrfin_cur"
+        let aRef = HL.Var aVar
+        let len = HL.Op(IShrU W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 16L)])
+        let capRaw = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt 4L)]))
+        let capValue = HL.Op(IShr W64, [capRaw; HL.Lit (HL.LInt 3L)])
+        let hasCap = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [capRaw; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt 1L)])
+        let capBeatsLen = HL.Op(ICmp(W64, Gt), [capValue; len])
+        let reserveLen = HL.If(HL.Op(IAnd W64, [hasCap; capBeatsLen]), capValue, len)
+        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [reserveLen; HL.Lit (HL.LInt 4L)])])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
-        let newEnd = HL.Op(IAdd W64, [aImp; aligned])
-        let v = "__arrfin_cur"
-        let bump = HL.Let([Ident.gen v], HL.Builtin("AllocPtr", []),
-            HL.If(HL.Op(ICmp(W64, Gt), [newEnd; HL.Var (Ident.gen v)]),
+        let newEnd = HL.Op(IAdd W64, [aRef; aligned])
+        let bump = HL.Let([curVar], HL.Builtin("AllocPtr", []),
+            HL.If(HL.Op(ICmp(W64, Gt), [newEnd; HL.Var curVar]),
                 HL.Builtin("AllocPtrSet", [newEnd]),
                 HL.Lit(HL.LInt 0L)))
-        let offset = HL.Op(ISub W64, [aImp; HL.Builtin("HeapBase", [])])
-        (HL.Seq(bump, offset), TInt64, env')
+        let offset = HL.Op(ISub W64, [aRef; HL.Builtin("HeapBase", [])])
+        (HL.Let([aVar], aImp, HL.Seq(bump, offset)), TInt64, env')
 
     // Arr.copy: dst dstIdx src srcIdx len → unit (element copy loop, 32-bit elements)
     | Call(None, mi, [dstExpr; dstIdxExpr; srcExpr; srcIdxExpr; lenExpr])
@@ -1684,9 +3575,9 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // Lambda: fun x -> body
     | Lambda(var, body) ->
         let paramType = typeToTracked var.Type
-        let env' = Map.add var.Name paramType env
+        let env', paramId = bindParam env 0 var paramType
         let (bodyImp, _, _) = compileExpr env' body
-        (HL.Lambda([Ident.gen var.Name], None, bodyImp), TInt64, env)
+        (HL.Lambda([paramId], None, bodyImp), TInt64, env)
 
     // Application: f x (collect all args for nested applications)
     | Application(_, _) ->
@@ -1697,13 +3588,17 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 (func, args @ [arg])
             | _ -> (expr, [])
         let (func, args) = collectArgs expr
-        let compiledArgs = args |> List.map (fun a -> let (imp, _, _) = compileExpr env a in imp)
-        match func with
-        | Var v ->
-            (HL.Call(HL.Var (Ident.gen v.Name), compiledArgs), TInt64, env)
+        match tryApplyQuotationFunctionArgs func args with
+        | Some applied ->
+            compileExpr env applied
         | _ ->
-            let (funcImp, _, _) = compileExpr env func
-            (HL.Call(funcImp, compiledArgs), TInt64, env)
+            let compiledArgs = args |> List.map (fun a -> let (imp, _, _) = compileExpr env a in imp)
+            match func with
+            | Var v ->
+                (HL.Call(HL.Var (identForVar env v), compiledArgs), TInt64, env)
+            | _ ->
+                let (funcImp, _, _) = compileExpr env func
+                (HL.Call(funcImp, compiledArgs), TInt64, env)
 
     // ========================================================================
     // For loops: for i = start to end_ do body
@@ -1712,38 +3607,50 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (startImp, startTy, env') = compileExpr env startExpr
         let (endImp, _, env'') = compileExpr env' endExpr
         let varTy = typeToTracked var.Type
-        let env''' = Map.add var.Name varTy env''
+        let env''', loopVarId = bindVar env'' var varTy
         let (bodyImp, _, _) = compileExpr env''' body
-        let endVar = sprintf "__end_%s" var.Name
+        let endVarId = freshIdent (sprintf "__end_%s" var.Name)
         let w = inferWidth varTy varTy
         // let i = start in let __end = end_ in loop { if i <= __end then { body; i := i + 1; continue } else break }
         let loopBody =
             HL.If(
-                HL.Op(ICmp(w, Le), [HL.Var (Ident.gen var.Name); HL.Var (Ident.gen endVar)]),
+                HL.Op(ICmp(w, Le), [HL.Var loopVarId; HL.Var endVarId]),
                 HL.Seq(bodyImp,
-                    HL.Seq(HL.Set(Ident.gen var.Name, HL.Op(IAdd w, [HL.Var (Ident.gen var.Name); HL.Lit (HL.LInt 1L)])),
+                    HL.Seq(HL.Set(loopVarId, HL.Op(IAdd w, [HL.Var loopVarId; HL.Lit (HL.LInt 1L)])),
                         HL.Continue 0)),
                 HL.Break(0, []))
-        (HL.Let([Ident.gen var.Name], startImp,
-            HL.Let([Ident.gen endVar], endImp,
+        (HL.Let([loopVarId], startImp,
+            HL.Let([endVarId], endImp,
                 HL.Loop(loopBody))), TInt64, env'')
 
     // ========================================================================
     // LetRecursive: let rec f x = ... and g y = ... in body
     // ========================================================================
     | LetRecursive(bindings, body) ->
+        let envWithFunctions, functionIds =
+            bindings
+            |> List.fold (fun (curEnv, ids) (var, _) ->
+                let functionId = Ident.gen var.Name
+                (bindVarWithId curEnv var TInt64 functionId, Map.add var functionId ids)
+            ) (env, Map.empty)
         let hlBindings = bindings |> List.map (fun (var, expr) ->
             // Each binding should be a lambda: var = fun params -> body
             let rec extractLambda acc e =
                 match e with
-                | Lambda(p, b) -> extractLambda (p.Name :: acc) b
+                | Lambda(p, b) -> extractLambda (p :: acc) b
                 | _ -> (List.rev acc, e)
-            let (paramNames, funcBody) = extractLambda [] expr
-            let env' = paramNames |> List.fold (fun e p -> Map.add p TInt64 e) env
-            let (bodyImp, _, _) = compileExpr env' funcBody
-            (Ident.gen var.Name, paramNames |> List.map Ident.gen, None, bodyImp))
-        let (mainImp, mainType, env') = compileExpr env body
-        (HL.LetRec(hlBindings, mainImp), mainType, env')
+            let (params_, funcBody) = extractLambda [] expr
+            let envForBody, paramIds =
+                params_
+                |> List.indexed
+                |> List.fold (fun (curEnv, ids) (index, p) ->
+                    let nextEnv, paramId = bindParam curEnv index p TInt64
+                    (nextEnv, ids @ [paramId])
+                ) (envWithFunctions, [])
+            let (bodyImp, _, _) = compileExpr envForBody funcBody
+            (Map.find var functionIds, paramIds, None, bodyImp))
+        let (mainImp, mainType, _) = compileExpr envWithFunctions body
+        (HL.LetRec(hlBindings, mainImp), mainType, env)
 
     // Sequential: expr1; expr2 (evaluate first for side effects, return second)
     | Sequential(first, second) ->
@@ -1764,7 +3671,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | VarSet(var, value) ->
         let (valueImp, _, env') = compileExpr env value
         // Set mutates var, returns the assigned value, sequence with unit
-        (HL.Seq(HL.Set(Ident.gen var.Name, valueImp), HL.Lit(HL.LInt 0L)), TInt64, env')
+        (HL.Seq(HL.Set(identForVar env var, valueImp), HL.Lit(HL.LInt 0L)), TInt64, env')
 
     // Store to struct field: obj.Field <- value
     | PropertySet(Some objExpr, propInfo, [], valueExpr) ->
@@ -1848,10 +3755,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             match funcExpr with
             | Lambda(v, body) ->
                 // Compile body with v bound to loaded value
-                let env'' = Map.add v.Name TInt64 env'
+                let env'', valueId = bindVar env' v TInt64
                 let (bodyImp, _, _) = compileExpr env'' body
                 // Substitute the load for the variable reference
-                HL.Let([Ident.gen v.Name], loadExpr, bodyImp)
+                HL.Let([valueId], loadExpr, bodyImp)
             | _ -> failwithf "Expected lambda for modify operator"
         // Store new value
         let storeExpr = HL.Let([Ident.gen "_newVal"], newValueExpr,
@@ -1871,6 +3778,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 /// Converts: match jsVal x with | Null -> e1 | Undefined -> e2 | Bool b -> e3 | Smi n -> e4 | Heap p -> e5
 /// To: let tag = x &&& 7 in if tag = 2 then e1 elif tag = 3 then e2 elif (tag &&& 6) = 4 then e3 elif tag = 1 then e4 else e5
 and compileJsValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
+    requireLegacyRawMemory "jsVal match"
     // First, extract the target variable from the match
     let targetVar =
         match extractMatchTarget expr with
@@ -1879,23 +3787,24 @@ and compileJsValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * Type
         | None -> failwith "Could not extract JsVal match target"
 
     // Now compile the cascading if-else to a tag-based switch
-    let tagExpr = HL.Op(IAnd W64, [HL.Var (Ident.gen targetVar); HL.Lit (HL.LInt Tag.Mask)])
-    compileJsValCases env targetVar tagExpr expr
+    let targetId = identForName env targetVar
+    let tagExpr = HL.Op(IAnd W64, [HL.Var targetId; HL.Lit (HL.LInt Tag.Mask)])
+    compileJsValCases env targetVar targetId tagExpr expr
 
-and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
+and compileJsValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Ident) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
     match expr with
     | IfThenElse(cond, thenBranch, elseBranch) ->
         // Check what case this condition represents
         match detectJsValCase cond with
         | Some "Null" ->
             let (thenImp, _, env') = compileExpr env thenBranch
-            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
+            let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
             // tag = 2 (Null)
             let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Null)])
             (HL.If(cmp, thenImp, elseImp), TInt64, env')
         | Some "Undefined" ->
             let (thenImp, _, env') = compileExpr env thenBranch
-            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
+            let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
             // tag = 3 (Undefined)
             let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Undefined)])
             (HL.If(cmp, thenImp, elseImp), TInt64, env')
@@ -1906,34 +3815,34 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (exp
             let isBool = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt (Tag.False ||| Tag.True))]); HL.Lit (HL.LInt Tag.False)])
             // Bind bool value: (tag &&& 1) = 1 means true
             let boolValue = HL.Op(IAnd W64, [tagExpr; HL.Lit (HL.LInt 1L)])
-            let env' = Map.add boolVar TInt64 env
+            let env', boolId = bindName env boolVar TInt64
             let (thenImp, _, env'') = compileExpr env' thenBranch
-            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
-            (HL.If(isBool, HL.Let([Ident.gen boolVar], boolValue, thenImp), elseImp), TInt64, env'')
+            let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
+            (HL.If(isBool, HL.Let([boolId], boolValue, thenImp), elseImp), TInt64, env'')
         | Some "Smi" ->
             // Extract bound variable for Smi value
             let smiVar = extractBoundVar cond "Smi"
             // Smi case: tag = 1
             let isSmi = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Smi)])
             // Bind Smi value: value >>> 3
-            let smiValue = HL.Op(IShr W64, [HL.Var (Ident.gen targetVar); HL.Lit (HL.LInt 3L)])
-            let env' = Map.add smiVar TInt32 env
+            let smiValue = HL.Op(IShr W64, [HL.Var targetId; HL.Lit (HL.LInt 3L)])
+            let env', smiId = bindName env smiVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
-            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
-            (HL.If(isSmi, HL.Let([Ident.gen smiVar], smiValue, thenImp), elseImp), TInt64, env'')
+            let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
+            (HL.If(isSmi, HL.Let([smiId], smiValue, thenImp), elseImp), TInt64, env'')
         | Some "Heap" ->
             // Extract bound variable for heap pointer
             let heapVar = extractBoundVar cond "Heap"
             // Heap case: tag = 0 and value != 0
             let isHeap = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Heap)])
-            let notZero = HL.Op(ICmp(W64, Ne), [HL.Var (Ident.gen targetVar); HL.Lit (HL.LInt 0L)])
+            let notZero = HL.Op(ICmp(W64, Ne), [HL.Var targetId; HL.Lit (HL.LInt 0L)])
             let isValidHeap = HL.Op(IAnd W64, [isHeap; notZero])
             // Bind heap pointer: convert offset to absolute address (offset + heapBase)
-            let absPtr = HL.Op(IAdd W64, [HL.Var (Ident.gen targetVar); HL.Builtin("HeapBase", [])])
-            let env' = Map.add heapVar TInt64 env
+            let absPtr = HL.Op(IAdd W64, [HL.Var targetId; HL.Builtin("HeapBase", [])])
+            let env', heapId = bindName env heapVar TInt64
             let (thenImp, _, env'') = compileExpr env' thenBranch
-            let (elseImp, _, _) = compileJsValCases env targetVar tagExpr elseBranch
-            (HL.If(isValidHeap, HL.Let([Ident.gen heapVar], absPtr, thenImp), elseImp), TInt64, env'')
+            let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
+            (HL.If(isValidHeap, HL.Let([heapId], absPtr, thenImp), elseImp), TInt64, env'')
         | _ ->
             // Unknown case - treat as default
             compileExpr env thenBranch
@@ -1973,6 +3882,7 @@ and extractVarFromUnion (expr: Expr) (caseName: string) : string =
 /// Converts: match heapVal p with | Number n -> e1 | String(len, s) -> e2 | ...
 /// To: let tag = load8(p) in if tag = 0 then e1 elif tag = 1 then e2 ...
 and compileHeapValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
+    requireLegacyRawMemory "heapVal match"
     // Extract the target pointer variable
     let targetVar =
         match extractMatchTarget expr with
@@ -1981,60 +3891,65 @@ and compileHeapValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * Ty
         | None -> failwith "Could not extract HeapVal match target"
 
     // Load the header tag byte
-    let tagExpr = HL.Load(W8, HL.Var (Ident.gen targetVar))
-    compileHeapValCases env targetVar tagExpr expr
+    let targetId = identForName env targetVar
+    let tagExpr = HL.Load(W8, HL.Var targetId)
+    compileHeapValCases env targetVar targetId tagExpr expr
 
-and compileHeapValCases (env: TypeEnv) (targetVar: string) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
+and compileHeapValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Ident) (tagExpr: HL.Expr) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
     match expr with
     | IfThenElse(cond, thenBranch, elseBranch) ->
         match detectHeapValCase cond with
         | Some "Number" ->
             let ptrVar = extractHeapValVar cond "Number" 0
             let isNumber = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.Number)])
-            let env' = Map.add ptrVar TPtr env
+            let env', ptrId = bindName env ptrVar TPtr
             let (thenImp, _, env'') = compileExpr env' thenBranch
-            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isNumber, HL.Let([Ident.gen ptrVar], HL.Var (Ident.gen targetVar), thenImp), elseImp), TInt64, env'')
+            let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
+            (HL.If(isNumber, HL.Let([ptrId], HL.Var targetId, thenImp), elseImp), TInt64, env'')
         | Some "String" ->
             let lenVar = extractHeapValVar cond "String" 0
             let ptrVar = extractHeapValVar cond "String" 1
             let isString = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.String)])
             // Load length from header (offset 4, 32-bit)
-            let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var (Ident.gen targetVar); HL.Lit (HL.LInt 4L)]))
-            let env' = Map.add lenVar TInt32 (Map.add ptrVar TPtr env)
+            let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetId; HL.Lit (HL.LInt 4L)]))
+            let env', ptrId = bindName env ptrVar TPtr
+            let env', lenId = bindName env' lenVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
-            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isString, HL.Let([Ident.gen lenVar], lenExpr, HL.Let([Ident.gen ptrVar], HL.Var (Ident.gen targetVar), thenImp)), elseImp), TInt64, env'')
+            let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
+            (HL.If(isString, HL.Let([lenId], lenExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
         | Some "Object" ->
             let shapeVar = extractHeapValVar cond "Object" 0
             let ptrVar = extractHeapValVar cond "Object" 1
             let isObject = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.Object)])
             // Load shapeId from header (offset 4, 32-bit)
-            let shapeExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var (Ident.gen targetVar); HL.Lit (HL.LInt 4L)]))
-            let env' = Map.add shapeVar TInt32 (Map.add ptrVar TPtr env)
+            let shapeExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetId; HL.Lit (HL.LInt 4L)]))
+            let env', ptrId = bindName env ptrVar TPtr
+            let env', shapeId = bindName env' shapeVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
-            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isObject, HL.Let([Ident.gen shapeVar], shapeExpr, HL.Let([Ident.gen ptrVar], HL.Var (Ident.gen targetVar), thenImp)), elseImp), TInt64, env'')
+            let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
+            (HL.If(isObject, HL.Let([shapeId], shapeExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
         | Some "Function" ->
             let funcIdVar = extractHeapValVar cond "Function" 0
             let ptrVar = extractHeapValVar cond "Function" 1
             let isFunction = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.Function)])
             // Load funcId from header (offset 4, 32-bit)
-            let funcIdExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var (Ident.gen targetVar); HL.Lit (HL.LInt 4L)]))
-            let env' = Map.add funcIdVar TInt32 (Map.add ptrVar TPtr env)
+            let funcIdExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetId; HL.Lit (HL.LInt 4L)]))
+            let env', ptrId = bindName env ptrVar TPtr
+            let env', funcId = bindName env' funcIdVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
-            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isFunction, HL.Let([Ident.gen funcIdVar], funcIdExpr, HL.Let([Ident.gen ptrVar], HL.Var (Ident.gen targetVar), thenImp)), elseImp), TInt64, env'')
+            let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
+            (HL.If(isFunction, HL.Let([funcId], funcIdExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
         | Some "Array" ->
             let lenVar = extractHeapValVar cond "Array" 0
             let ptrVar = extractHeapValVar cond "Array" 1
             let isArray = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt HeapTag.Array)])
             // Load length from header (offset 4, 32-bit)
-            let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var (Ident.gen targetVar); HL.Lit (HL.LInt 4L)]))
-            let env' = Map.add lenVar TInt32 (Map.add ptrVar TPtr env)
+            let lenExpr = HL.Load(W32, HL.Op(IAdd W64, [HL.Var targetId; HL.Lit (HL.LInt 4L)]))
+            let env', ptrId = bindName env ptrVar TPtr
+            let env', lenId = bindName env' lenVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
-            let (elseImp, _, _) = compileHeapValCases env targetVar tagExpr elseBranch
-            (HL.If(isArray, HL.Let([Ident.gen lenVar], lenExpr, HL.Let([Ident.gen ptrVar], HL.Var (Ident.gen targetVar), thenImp)), elseImp), TInt64, env'')
+            let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
+            (HL.If(isArray, HL.Let([lenId], lenExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
         | _ ->
             compileExpr env thenBranch
     | _ ->
@@ -2097,8 +4012,8 @@ let rec compileExprWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * TrackedTyp
                 ctx.FuncFreeVars
                 |> Map.tryFind v.Name
                 |> Option.defaultValue []
-                |> List.map (fun n -> HL.Var (Ident.gen n))
-            (HL.Call(HL.Var (Ident.gen v.Name), argImps @ extraArgs), TInt64, ctx')
+                |> List.map (fun n -> HL.Var (identForName ctx.TypeEnv n))
+            (HL.Call(HL.Var (identForVar ctx.TypeEnv v), argImps @ extraArgs), TInt64, ctx')
         | _ ->
             failwithf "Unsupported application: %A" expr
 
@@ -2112,9 +4027,10 @@ let rec compileStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx
     match expr with
     | Let(var, value, body) ->
         let (valueImp, valueType, ctx') = compileExprWithCtx ctx value
-        let ctx'' = { ctx' with TypeEnv = Map.add var.Name valueType ctx'.TypeEnv }
+        let nextTypeEnv, varId = bindVar ctx'.TypeEnv var valueType
+        let ctx'' = { ctx' with TypeEnv = nextTypeEnv }
         let (bodyStmt, ctx''') = compileStmtWithCtx ctx'' body
-        (HL.Let([Ident.gen var.Name], valueImp, bodyStmt), ctx''')
+        (HL.Let([varId], valueImp, bodyStmt), ctx')
 
     | IfThenElse(cond, thenBranch, elseBranch) ->
         let (condImp, _, ctx') = compileExprWithCtx ctx cond
@@ -2139,7 +4055,7 @@ let rec compileStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx
     | VarSet(var, value) ->
         let (valueImp, _, ctx') = compileExprWithCtx ctx value
         // Set mutates var, returns the assigned value, sequence with unit
-        (HL.Seq(HL.Set(Ident.gen var.Name, valueImp), HL.Lit(HL.LInt 0L)), ctx')
+        (HL.Seq(HL.Set(identForVar ctx.TypeEnv var, valueImp), HL.Lit(HL.LInt 0L)), ctx')
 
     // Sequential with application - the app is not terminal, discard result
     | Sequential(Application(_, _) as app, rest) ->
@@ -2200,9 +4116,6 @@ let rec private lowerRestrictedLocalHelpers (expr: Expr) : Expr =
             helperFreeVars funcBody
             |> Set.remove funcVar
             |> Set.filter (fun v -> not (Set.contains v paramSet))
-        if not (Set.isEmpty captured) then
-            let names = captured |> Seq.map (fun v -> v.Name) |> String.concat ", "
-            failwithf "QuoteLang local helper '%s' cannot capture outer variables (%s)" funcVar.Name names
         Expr.LetRecursive([(funcVar, loweredLambda)], loweredBody)
     | ShapeLambda(param, body) ->
         Expr.Lambda(param, lowerRestrictedLocalHelpers body)
@@ -2211,8 +4124,41 @@ let rec private lowerRestrictedLocalHelpers (expr: Expr) : Expr =
     | ShapeVar _ ->
         expr
 
-/// Top-level: compile typed quotation to imperative statement
+let compileTypedQuotationWithOptions (options: CompileOptions) (expr: Expr) : HL.Expr =
+    withOptions options (fun () ->
+        let lowered = lowerRestrictedLocalHelpers expr
+        let (result, _, _) = compileExpr emptyTypeEnv lowered
+        result)
+
+let compileStmtWithCtxWithOptions (options: CompileOptions) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
+    withOptions options (fun () -> compileStmtWithCtx ctx expr)
+
+let compileTypedQuotationOnCompilerStack (name: string) (expr: Expr) : HL.Expr =
+    withCompilerStack name (fun () -> compileTypedQuotationWithOptions legacyRawOptions expr)
+
+let compileBuiltinQuotationOnCompilerStack (mode: BuiltinMode) (name: string) (expr: Expr) : HL.Expr =
+    withCompilerStack name (fun () -> compileTypedQuotationWithOptions (optionsForBuiltinMode mode) expr)
+
+let compileStmtWithCtxOnCompilerStack (name: string) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
+    withCompilerStack name (fun () -> compileStmtWithCtx ctx expr)
+
+let compileStmtWithCtxOnCompilerStackWithMode (mode: BuiltinMode) (name: string) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
+    withCompilerStack name (fun () -> compileStmtWithCtxWithOptions (optionsForBuiltinMode mode) ctx expr)
+
+let compileGcQuotation (expr: Expr) : HL.Expr =
+    withCompilerStack "quotelang-gc" (fun () -> compileTypedQuotationWithOptions gcSafeOptions expr)
+
+let compileTypedUnsafeQuotation (expr: Expr) : HL.Expr =
+    compileTypedQuotationWithOptions typedUnsafeOptions expr
+
+/// Top-level: compile typed quotation to imperative statement.
+/// Existing runtime builtins still use the legacy raw mode until they are
+/// converted to typed accessors.
 let compileTypedQuotation (expr: Expr) : HL.Expr =
+    compileTypedQuotationWithOptions legacyRawOptions expr
+
+let compileLegacyRawQuotation (expr: Expr) : HL.Expr =
     let lowered = lowerRestrictedLocalHelpers expr
-    let (result, _, _) = compileExpr Map.empty lowered
-    result
+    withOptions legacyRawOptions (fun () ->
+        let (result, _, _) = compileExpr emptyTypeEnv lowered
+        result)

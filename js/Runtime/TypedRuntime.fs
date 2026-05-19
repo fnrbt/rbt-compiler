@@ -15,9 +15,7 @@ let arrayLen (arrPtr: Ptr<JsArrayHeader>) : int32 =
 
 /// Get pointer to array element i
 let arrayElemPtr (arrPtr: Ptr<JsArrayHeader>) (i: int64) : Ptr<JsArrayElem> =
-    // Elements start after header (8 bytes)
-    let elemsBase: Ptr<JsArrayElem> = arrPtr |> ptrAdd Sizes.ArrayHeader |> cast<JsArrayHeader, JsArrayElem>
-    elemsBase |> ptrAdd (i * Sizes.ArrayElem)
+    JsArray.elemsN arrPtr (i + 1L) .@. i
 
 /// Get array element
 let arrayGet (arrPtr: Ptr<JsArrayHeader>) (i: int64) : int32 =
@@ -47,9 +45,7 @@ let objectShape (objPtr: Ptr<JsObjectHeader>) : int32 =
 
 /// Get pointer to object slot i
 let objectSlotPtr (objPtr: Ptr<JsObjectHeader>) (i: int64) : Ptr<JsObjectSlot> =
-    // Slots start after header (4 bytes)
-    let slotsBase: Ptr<JsObjectSlot> = objPtr |> ptrAdd Sizes.ObjectHeader |> cast<JsObjectHeader, JsObjectSlot>
-    slotsBase |> ptrAdd (i * Sizes.ObjectSlot)
+    JsObject.slots objPtr (i + 1L) .@. i
 
 /// Get object slot value
 let objectSlot (objPtr: Ptr<JsObjectHeader>) (i: int64) : int32 =
@@ -71,9 +67,7 @@ let stringLen (strPtr: Ptr<JsStringHeader>) : int32 =
 
 /// Get pointer to string character i
 let stringCharPtr (strPtr: Ptr<JsStringHeader>) (i: int64) : Ptr<JsStringChar> =
-    // Characters start after header (8 bytes)
-    let charsBase: Ptr<JsStringChar> = strPtr |> ptrAdd Sizes.StringHeader |> cast<JsStringHeader, JsStringChar>
-    charsBase |> ptrAdd (i * Sizes.StringChar)
+    JsString.charsN strPtr (i + 1L) .@. i
 
 /// Get character at index (as int32 code point)
 let stringChar (strPtr: Ptr<JsStringHeader>) (i: int64) : int32 =
@@ -176,13 +170,13 @@ type ShapeEntry =
 /// Linear search for property in shape (simplified)
 /// Real impl uses hash table
 let shapeFindSlot
-    (shapePtr: Ptr<ShapeEntry>)
+    (shapeEntries: Arr<ShapeEntry>)
     (numProps: int64)
     (nameHash: int32) : int32 =
     let mutable i = 0L
     let mutable result = -1
     while i < numProps && result < 0 do
-        let entryPtr = shapePtr |> ptrAdd (i * 8L)  // sizeof ShapeEntry = 8
+        let entryPtr = shapeEntries .@. i
         let hash = entryPtr |> fieldPtr (fun e -> e.NameHash) |> deref
         if hash = nameHash then
             result <- entryPtr |> fieldPtr (fun e -> e.SlotIndex) |> deref

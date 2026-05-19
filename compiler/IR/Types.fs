@@ -115,20 +115,46 @@ module HeapTag =
 /// For runtime helpers that don't need compiler reasoning
 type Builtin = string
 
-/// Registry of pre-compiled builtin functions
-/// Passed through compilation to resolve builtin calls to addresses
+/// GC/safepoint behavior for a pre-compiled builtin call.
+///
+/// NoSafepoint means the call cannot allocate or run GC, so the codegen does
+/// not need to publish a temporary root frame for the call. MaySafepoint is the
+/// conservative default for legacy/unannotated builtins.
+type BuiltinCallEffect =
+    | NoSafepoint
+    | MaySafepoint
+
+type BuiltinInfo = {
+    Address: int64
+    Effect: BuiltinCallEffect
+}
+
+/// Registry of pre-compiled builtin functions.
+/// Passed through compilation to resolve builtin calls to addresses and to
+/// decide whether a call can safepoint.
 type BuiltinRegistry = {
     /// Try to get address of a builtin by name
     TryGetAddress: string -> int64 option
+    /// Try to get safepoint effect of a builtin by name
+    TryGetEffect: string -> BuiltinCallEffect option
 }
 
 module BuiltinRegistry =
     /// Empty registry (no builtins registered)
-    let empty = { TryGetAddress = fun _ -> None }
+    let empty =
+        { TryGetAddress = fun _ -> None
+          TryGetEffect = fun _ -> None }
 
-    /// Create registry from a map
+    /// Create registry from an address map. Entries are conservative.
     let fromMap (m: Map<string, int64>) =
-        { TryGetAddress = fun name -> Map.tryFind name m }
+        { TryGetAddress = fun name -> Map.tryFind name m
+          TryGetEffect = fun name ->
+              if Map.containsKey name m then Some MaySafepoint else None }
+
+    /// Create registry from full builtin metadata.
+    let fromInfoMap (m: Map<string, BuiltinInfo>) =
+        { TryGetAddress = fun name -> Map.tryFind name m |> Option.map (fun info -> info.Address)
+          TryGetEffect = fun name -> Map.tryFind name m |> Option.map (fun info -> info.Effect) }
 
     /// Check if a builtin is registered
     let isRegistered (reg: BuiltinRegistry) (name: string) =
@@ -139,3 +165,11 @@ module BuiltinRegistry =
         match reg.TryGetAddress name with
         | Some addr -> addr
         | None -> failwithf "Unknown builtin: %s" name
+
+    /// Safepoint behavior for a registered builtin. Unknown effect is
+    /// conservative so older registries remain GC-safe.
+    let effect (reg: BuiltinRegistry) (name: string) =
+        reg.TryGetEffect name |> Option.defaultValue MaySafepoint
+
+    let maySafepoint (reg: BuiltinRegistry) (name: string) =
+        effect reg name = MaySafepoint

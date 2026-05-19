@@ -12,7 +12,7 @@ open Js.Runtime.Context
 
 // ============================================================================
 // Property name registry: maps FNV-1a hash → property name
-// Populated by BridgeClass.setProperty and NetRuntime.setPropertyNative
+// Populated by BridgeClass.setProperty and LegacyManagedRuntime.setPropertyNative
 // ============================================================================
 
 let private hashToName = Dictionary<int64, string>()
@@ -271,7 +271,7 @@ let deserialize (data: byte[]) : int32 =
             for _ in 0..propCount-1 do
                 let name = readStringFrom stream
                 let valueBits = read ()
-                NetRuntime.setPropertyNative objPtr name valueBits
+                LegacyManagedRuntime.setPropertyNative objPtr name valueBits
             objBits
         | 0x09 ->
             let id = refs.Count

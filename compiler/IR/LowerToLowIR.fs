@@ -9,6 +9,10 @@ module Js.IR.LowerToLowIR
 open Js.IR.Types
 open Js.IR.Linearity
 open Js.IR.Ident
+
+let private isEnvParam (p: Ident) =
+    let name = Ident.name p
+    name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
 module Low = Js.IR.LowIR
 
 // ============================================================================
@@ -24,13 +28,15 @@ module BoxLayout =
     // Box header: tag=5, magic=0x42, slotCount=1 (one 32-bit slot holding the boxed value)
     let Header = 5L ||| (0x42L <<< 8) ||| (1L <<< 16)  // 0x00014205
 
-/// Closure layout: [header:4][funcIdx:4][companion:4][capture0:4][capture1:4]...
+/// Closure layout: [header:4][funcIdx:4][companion:4][name:4][callMeta:4][capture0:4][capture1:4]...
 /// header = tag=3 | (slotCount << 16)
 /// funcIdx = Smi-encoded FuncTable index
 /// companion = heap-relative offset of companion object for properties (or 3=undefined)
+/// name = function.name string value (or 3=undefined)
+/// callMeta = negative Smi encoding function.length and whether the callee expects an env arg
 /// captures = captured variable values
 module ClosureLayout =
-    /// Uniform header at offset 0 (tag=3 Closure, slotCount=2+numCaptures)
+    /// Uniform header at offset 0 (tag=3 Closure, slotCount=4+numCaptures)
     let HeaderOffset = 0L
     /// FuncTable Smi index at offset 4
     let FuncIdxOffset = 4L
@@ -38,11 +44,13 @@ module ClosureLayout =
     let CompanionOffset = 8L
     /// Function name string offset at offset 12 (heap-relative, or 3=undefined)
     let NameOffset = 12L
-    /// Captures start at offset 16
-    let CapturesOffset = 16L
+    /// Call metadata at offset 16 (negative Smi)
+    let CallMetaOffset = 16L
+    /// Captures start at offset 20
+    let CapturesOffset = 20L
     let captureOffset (i: int) = CapturesOffset + (int64 i * 4L)
     let size (numCaptures: int) =
-        let raw = 16L + (int64 numCaptures * 4L)
+        let raw = 20L + (int64 numCaptures * 4L)
         (raw + 7L) &&& ~~~7L  // align to 8
 
 /// FuncTable callbacks (set by js/Compile before lowering)
@@ -62,6 +70,11 @@ let mutable private funcUserParamCounts = System.Collections.Generic.Dictionary<
 
 /// Map function Ident → JS name string (for function.name)
 let mutable private funcJsNames = System.Collections.Generic.Dictionary<Ident, string>()
+
+/// Function JS names to pre-seed before lowering. QuoteLang runtime builders use
+/// this to keep object-definition code declarative while closure allocation still
+/// writes the normal function metadata at creation time.
+let mutable preseedFunctionNames: (string * string) list = []
 
 /// Callback to allocate a permanent string on the heap (set by js/Compile before lowering)
 let mutable allocPermanentString: (string -> int64) = fun _ -> 3L
@@ -110,6 +123,13 @@ type LowerCtx = {
     ClosureConts: System.Collections.Generic.Dictionary<Ident, int>
     /// When true, internal closure/continuation calls use JsCallIndirect convention
     JsCallConvention: bool
+    /// Direct-call target this-param metadata. In JsCall convention, helpers
+    /// without an explicit this parameter still need a dummy this slot so their
+    /// first real argument is not consumed as `this`.
+    FuncThisParams: System.Collections.Generic.Dictionary<Ident, bool>
+    /// Direct-call target env-param metadata. Runtime closure values encode this
+    /// bit so generic fn_apply can decide whether the closure itself is an env arg.
+    FuncEnvParams: System.Collections.Generic.Dictionary<Ident, bool>
     /// When true, current function has env param (closure-converted).
     /// js_arg_count/js_args_base must adjust to exclude the env slot.
     mutable HasEnvParam: bool
@@ -383,11 +403,24 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     let assignParamsIter (ctx: LowerCtx) (labelName: string) (paramVregs: Low.VReg list) (args: LValue list) : Low.Expr =
         let pairs = List.zip paramVregs args
         let argAtoms = pairs |> List.map (fun (_, a) -> lowerValue ctx a)
+        let destinationSet = paramVregs |> Set.ofList
+        let stagedAtoms =
+            argAtoms
+            |> List.map (function
+                | Low.Vreg src when destinationSet.Contains src ->
+                    let temp = fresh ctx
+                    Some(temp, Low.Vreg src), Low.Vreg temp
+                | atom ->
+                    None, atom)
         let mutable res = Low.Goto labelName
         for i = pairs.Length - 1 downto 0 do
             let (v, _) = pairs.[i]
-            let atom = argAtoms.[i]
+            let (_, atom) = stagedAtoms.[i]
             res <- Low.LetAtom(v, atom, res)
+        for i = stagedAtoms.Length - 1 downto 0 do
+            match fst stagedAtoms.[i] with
+            | Some(temp, atom) -> res <- Low.LetAtom(temp, atom, res)
+            | None -> ()
         res
 
     push ctx e (fun low -> result <- Some low)
@@ -491,10 +524,16 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let allocPtrReg = fresh ctx
                     let newAllocPtrReg = fresh ctx
                     let smiIdx = reserveFuncTableSlot funcLabel
-                    let headerVal = 3L ||| (0x42L <<< 8) ||| ((3L + int64 captures.Length) <<< 16)
-                    let companionVal =
+                    let headerVal = 3L ||| (0x42L <<< 8) ||| ((4L + int64 captures.Length) <<< 16)
+                    let callMetaVal =
                         match funcUserParamCounts.TryGetValue(funcName) with
-                        | true, pc -> (int64 pc <<< 3) ||| 1L
+                        | true, pc ->
+                            let hasEnv =
+                                match ctx.FuncEnvParams.TryGetValue(funcName) with
+                                | true, value -> value
+                                | false, _ -> false
+                            let payload = (int64 pc <<< 1) ||| (if hasEnv then 1L else 0L)
+                            ((-(payload + 1L)) <<< 3) ||| 1L
                         | false, _ -> 3L
                     let nameVal =
                         match funcJsNames.TryGetValue(funcName) with
@@ -513,8 +552,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                     Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
                                         Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit headerVal,
                                             Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.FuncIdxOffset, Low.Lit smiIdx,
-                                                Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit companionVal,
-                                                    Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.NameOffset, Low.Lit nameVal, cont)))))))))
+                                                Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CompanionOffset, Low.Lit 3L,
+                                                    Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.NameOffset, Low.Lit nameVal,
+                                                        Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.CallMetaOffset, Low.Lit callMetaVal, cont))))))))))
                     cur <- body
                 | LLetEnvGet(var, env, slot, body) ->
                     let vreg = bindVar ctx var
@@ -573,9 +613,16 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let argAtoms = lowerValues ctx args
                     let funcLabel = Ident.toLabel func
                     if ctx.JsCallConvention then
-                        match argAtoms with
-                        | thisAtom :: restArgAtoms -> frames.Add(fun b -> Low.JsCall(vreg, funcLabel, thisAtom, restArgAtoms, b))
-                        | [] -> frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b))
+                        let calleeHasThis =
+                            match ctx.FuncThisParams.TryGetValue(func) with
+                            | true, value -> value
+                            | false, _ -> false
+                        if calleeHasThis then
+                            match argAtoms with
+                            | thisAtom :: restArgAtoms -> frames.Add(fun b -> Low.JsCall(vreg, funcLabel, thisAtom, restArgAtoms, b))
+                            | [] -> frames.Add(fun b -> Low.JsCall(vreg, funcLabel, Low.Lit 3L, [], b))
+                        else
+                            frames.Add(fun b -> Low.JsCall(vreg, funcLabel, Low.Lit 3L, argAtoms, b))
                     else
                         frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b))
                     cur <- body
@@ -651,7 +698,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 | Linearity.AwaitResume | Linearity.Escaping ->
                     let contHasEnvParam =
                         match pars with
-                        | first :: _ -> Ident.name first = "env" || (Ident.name first).StartsWith("env_")
+                        | first :: _ -> isEnvParam first
                         | [] -> false
                     let contCtx = {
                         FuncName = ctx.FuncName + "/" + nameLabel
@@ -663,6 +710,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         LiftedConts = ctx.LiftedConts
                         ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
                         JsCallConvention = ctx.JsCallConvention
+                        FuncThisParams = ctx.FuncThisParams
+                        FuncEnvParams = ctx.FuncEnvParams
                         HasEnvParam = contHasEnvParam
                         CaptureParamCount = 0
                         UninitVRegs = ResizeArray<Low.VReg>()
@@ -813,22 +862,34 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
     funcUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
     // Build function name map for function.name support
     funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
+    let funcThisParams = System.Collections.Generic.Dictionary<Ident, bool>()
+    let funcEnvParams = System.Collections.Generic.Dictionary<Ident, bool>()
+    let explicitFunctionNames = System.Collections.Generic.Dictionary<string, string>()
+    for (funcLabel, jsName) in preseedFunctionNames do
+        explicitFunctionNames.[funcLabel] <- jsName
+    preseedFunctionNames <- []
     for f in prog.Functions do
         let hasThis, hasEnv = f.HasThisParam, f.HasEnvParam
+        funcThisParams.[f.Name] <- hasThis
+        funcEnvParams.[f.Name] <- hasEnv
         if containsEnvGetL f.Body && not hasEnv then
             eprintfn "[lower-diag] envget-without-env func=%s params=%A hasThis=%b hasEnv=%b" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel) hasThis hasEnv
         let fLabel = Ident.toLabel f.Name
-        let captureCount = match CoreToCFG.captureParamCounts.TryGetValue(fLabel) with true, c -> c | _ -> 0
+        let captureCount =
+            match CoreToCFG.captureParamCounts.TryGetValue(fLabel) with true, c -> c | _ -> 0
         let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0) - captureCount
         funcUserParamCounts.[f.Name] <- userParams
         // Extract JS-visible name: source names keep their name, generated names check funcExprJsNames
         let jsName =
-            match f.Name with
-            | (n, 0) -> n
-            | _ ->
-                match lookupFuncExprJsName (Ident.toLabel f.Name) with
-                | Some n -> n
-                | None -> ""
+            match explicitFunctionNames.TryGetValue(fLabel) with
+            | true, n -> n
+            | false, _ ->
+                match f.Name with
+                | (n, 0) -> n
+                | _ ->
+                    match lookupFuncExprJsName (Ident.toLabel f.Name) with
+                    | Some n -> n
+                    | None -> ""
         funcJsNames.[f.Name] <- jsName
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()
@@ -845,6 +906,8 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             LiftedConts = liftedConts
             ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
             JsCallConvention = jsCallConvention
+            FuncThisParams = funcThisParams
+            FuncEnvParams = funcEnvParams
             HasEnvParam = false
             CaptureParamCount = 0
             UninitVRegs = ResizeArray<Low.VReg>()
@@ -886,6 +949,8 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         LiftedConts = liftedConts
         ClosureConts = System.Collections.Generic.Dictionary<Ident, int>()
         JsCallConvention = jsCallConvention
+        FuncThisParams = funcThisParams
+        FuncEnvParams = funcEnvParams
         HasEnvParam = false
         CaptureParamCount = 0
         UninitVRegs = ResizeArray<Low.VReg>()

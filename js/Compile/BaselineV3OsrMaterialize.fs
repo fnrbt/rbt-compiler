@@ -26,10 +26,10 @@ let createFunctionValueFromIndex (funcTableIdx: int) : int64 =
     heapOffset heap ptr
 
 let createFunctionValueWithCompanion (funcTableIdx: int) (companionBits: int64) : int64 =
-    let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots [| companionBits |]
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots [| companionBits |]
     try
         let heap = syncHeapWithJitAllocPtr ()
-        let rootedCompanion = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 1 |> fun xs -> xs.[0]
+        let rootedCompanion = Js.Runtime.Roots.readTemporaryRoots rootStart 1 |> fun xs -> xs.[0]
         let rawCompanion = int32 rootedCompanion
         if rawCompanion <> 0 && Js.Value.Tagged.isHeap rawCompanion then
             let objPtr = nativeint (int64 Js.Value.Tagged.heapBase + int64 rawCompanion)
@@ -54,13 +54,13 @@ let createFunctionValueWithCompanion (funcTableIdx: int) (companionBits: int64) 
         Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
         heapOffset heap ptr
     finally
-        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
+        Js.Runtime.Roots.popTemporaryRoots rootStart
 
 let createClosureWithCaptures (funcTableIdx: int) (captures: int64 array) : int64 =
-    let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots captures
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots captures
     try
         let heap = syncHeapWithJitAllocPtr ()
-        let rootedCaptures = Js.Runtime.NetRuntime.readTemporaryRoots rootStart captures.Length
+        let rootedCaptures = Js.Runtime.Roots.readTemporaryRoots rootStart captures.Length
         let rawSize = 16 + rootedCaptures.Length * 4
         let size = (rawSize + 7) &&& ~~~7
         let ptr = heap.AllocRaw(size)
@@ -80,27 +80,27 @@ let createClosureWithCaptures (funcTableIdx: int) (captures: int64 array) : int6
         Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
         heapOffset heap ptr
     finally
-        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
+        Js.Runtime.Roots.popTemporaryRoots rootStart
 
 let createBoxWithValue (value: int64) : int64 =
     let roots = [| value |]
-    let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots roots
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots roots
     try
         let heap = syncHeapWithJitAllocPtr ()
-        let rooted = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 1
+        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 1
         let ptr = heap.AllocRaw(8)
         Marshal.WriteInt32(ptr, int32 (5L ||| (0x42L <<< 8) ||| (1L <<< 16)))
         Marshal.WriteInt32(ptr + 4n, int32 rooted.[0])
         Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
         heapOffset heap ptr
     finally
-        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
+        Js.Runtime.Roots.popTemporaryRoots rootStart
 
 let createArgsArray (items: int64 array) : int64 =
-    let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots items
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots items
     try
         let heap = syncHeapWithJitAllocPtr ()
-        let rootedItems = Js.Runtime.NetRuntime.readTemporaryRoots rootStart items.Length
+        let rootedItems = Js.Runtime.Roots.readTemporaryRoots rootStart items.Length
         let ptr = heap.AllocRaw(8 + rootedItems.Length * 4)
         Marshal.WriteInt32(ptr, int32 (4L ||| (0x42L <<< 8) ||| (int64 rootedItems.Length <<< 16)))
         Marshal.WriteInt32(ptr + 4n, Js.Value.Tagged.mkSmi rootedItems.Length)
@@ -109,4 +109,4 @@ let createArgsArray (items: int64 array) : int64 =
         Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
         heapOffset heap ptr
     finally
-        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
+        Js.Runtime.Roots.popTemporaryRoots rootStart

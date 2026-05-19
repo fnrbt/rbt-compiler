@@ -14,6 +14,35 @@ let mutable captureParamCounts: System.Collections.Generic.Dictionary<string, in
 
 module C = Js.IR.Core
 
+let private isThisParam (p: Ident) =
+    let name = Ident.name p
+    name = "this"
+    || name = "thisArg"
+    || name = "_thisArg"
+    || name = "thisValue"
+    || name = "_thisValue"
+    || name.StartsWith("thisArg_")
+    || name.StartsWith("_thisArg_")
+    || name.StartsWith("arrowThis")
+
+let private isEnvParam (p: Ident) =
+    let name = Ident.name p
+    name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
+
+let private hasEnvParam (ps: Ident list) =
+    match ps with
+    | first :: second :: _ when isThisParam first -> isEnvParam second
+    | first :: _ -> isEnvParam first
+    | [] -> false
+
+let private ensureEnvParam (ps: Ident list) =
+    if hasEnvParam ps then
+        ps
+    else
+        match ps with
+        | first :: rest when isThisParam first -> first :: Ident.gen "env" :: rest
+        | _ -> Ident.gen "env" :: ps
+
 // ============================================================================
 // Fresh name / block ID generator
 // ============================================================================
@@ -1268,11 +1297,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             // Emit EEnvGet loads for extra captures at entry
             let extraCaps = match Map.tryFind f.Name capExtExtraCaps with Some c -> c | None -> []
             let paramsWithEnv =
-                if List.isEmpty extraCaps then f.Params
-                else
-                    match f.Params with
-                    | thisParam :: rest -> thisParam :: Ident.gen "env" :: rest
-                    | [] -> [Ident.gen "env"]
+                if List.isEmpty extraCaps && maxEnvGetTerm f.Body < 0 then f.Params
+                else ensureEnvParam f.Params
             if not extraCaps.IsEmpty then
                 for i, c in List.indexed extraCaps do
                     innerBb.Emit(SLet([c], EEnvGet (sharedEnvSize + i)))
@@ -1292,7 +1318,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
             let blocks = innerBb.GetBlocks()
-            if Ident.toLabel uniqueName = "b$949" || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") paramsWithEnv)) then
+            if Ident.toLabel uniqueName = "b$949" || (blocksContainEnvGet blocks && not (hasEnvParam paramsWithEnv)) then
                 eprintfn "[coretocfg-diag] site=capturableExtractable name=%s params=%A extraCaps=%A envget=%b" (Ident.toLabel uniqueName) (paramsWithEnv |> List.map Ident.toLabel) (extraCaps |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
             ctx.ExtraFunctions.Add({
                 Name = uniqueName

@@ -6,7 +6,7 @@
 /// File layout (single binary file, little-endian):
 ///
 ///   magic         : 8 bytes  = "BLV4SNAP"
-///   version       : u32      = 1
+///   version       : u32      = 2
 ///   created_unix  : i64      = unix epoch seconds (for staleness checks)
 ///   source_hash   : 32 bytes = SHA-256 over key source files; if the loader
 ///                              recomputes a different hash, the snapshot is
@@ -40,6 +40,7 @@
 ///     address     : u64
 ///     param_count : u32
 ///     is_managed  : u8
+///     mode        : u8       = 0 legacy/conservative, 1 RuntimeGc, 2 LowLevelNoGc
 ///
 /// LOAD STATUS: Save is implemented (this module).  Load is TODO and
 /// requires:
@@ -67,7 +68,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 1u
+let private VERSION = 2u
 
 /// Source inputs hashed for snapshot freshness.  A file or directory is
 /// listed here iff editing it can change the bytes/contents of the
@@ -86,7 +87,7 @@ let private VERSION = 1u
 ///     bearing on the snapshot's builtin bytes.
 ///   - js/Lang/*, js/Compile/Js*.fs — front-end (parser, AST lowering)
 ///     for user JS, not for builtin compilation.
-///   - js/Runtime/NetRuntime.fs and other managed runtime helpers — those
+///   - js/Runtime/LegacyManagedRuntime.fs and other managed runtime helpers — those
 ///     are called via managed delegates that are re-resolved per process.
 ///   - js/Program.fs and the rest of Program/entry plumbing.
 ///
@@ -133,6 +134,14 @@ let private writeString (w: BinaryWriter) (s: string) =
     let utf8 = Encoding.UTF8.GetBytes(s)
     writeU32 w (uint32 utf8.Length)
     writeBytes w utf8
+
+let private writeBuiltinMode (w: BinaryWriter) (mode: Js.QuoteLang.Compile.BuiltinMode option) =
+    let tag =
+        match mode with
+        | Some Js.QuoteLang.Compile.RuntimeGc -> 1uy
+        | Some Js.QuoteLang.Compile.LowLevelNoGc -> 2uy
+        | None -> 0uy
+    writeU8 w tag
 
 /// Snapshot one JIT segment (header + raw bytes).
 let private writeJitSegment (w: BinaryWriter) (seg: Js.Asm.Memory.DualMappedRegion) =
@@ -188,13 +197,10 @@ let private writeCompileTimeAddrs (w: BinaryWriter) =
     writeI64 w (Js.IR.LowCodeGen.getGcTrampoline())
 
 /// Snapshot the builtin registry as (name, segment_index, offset, paramCount,
-/// isManaged) tuples.  Storing offsets instead of absolute addresses keeps
+/// isManaged, mode) tuples.  Storing offsets instead of absolute addresses keeps
 /// the snapshot relocatable: the loader computes
 ///     new_address = new_segments.[segment_index].ExecPtr + offset
 /// to re-register each builtin against the freshly-mmap'd JIT region.
-/// Managed-delegate builtins (IsManaged=true) skip the offset path — their
-/// addresses come from Marshal.GetFunctionPointerForDelegate on load and
-/// will differ per process.
 let private writeBuiltinRegistry (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler) =
     let names = Js.Runtime.BuiltinRegistry.getAllNames()
     // Pre-filter so we know the count before writing.
@@ -208,6 +214,7 @@ let private writeBuiltinRegistry (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler)
         writeString w name
         writeU32 w (uint32 b.ParamCount)
         writeU8 w (if b.IsManaged then 1uy else 0uy)
+        writeBuiltinMode w b.Mode
         if b.IsManaged then
             // Managed delegates can't be relocated.  Loader will re-resolve
             // these via Marshal.GetFunctionPointerForDelegate at runtime.
@@ -250,6 +257,12 @@ let private readBytes (r: BinaryReader) (n: int) : byte[] = r.ReadBytes(n)
 let private readString (r: BinaryReader) : string =
     let len = int (readU32 r)
     Encoding.UTF8.GetString(readBytes r len)
+
+let private readBuiltinMode (r: BinaryReader) : Js.QuoteLang.Compile.BuiltinMode option =
+    match readU8 r with
+    | 1uy -> Some Js.QuoteLang.Compile.RuntimeGc
+    | 2uy -> Some Js.QuoteLang.Compile.LowLevelNoGc
+    | _ -> None
 
 /// Result of a successful Snapshot.load.  Only the JitCompiler is
 /// returned — heap/context/shape state are NOT in the snapshot;
@@ -329,24 +342,24 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
     if polyIcSlowAddr <> 0L then Js.IR.LowCodeGen.setPolyICSlowPath polyIcSlowAddr
     if typeErrorAddr <> 0L then Js.IR.LowCodeGen.setTypeErrorThrow typeErrorAddr
     if gcTrampAddr <> 0L then Js.IR.LowCodeGen.setGcTrampoline gcTrampAddr
-    // Managed-delegate arithmetic overrides (js_div_slow, js_mod_slow,
-    // math_pow) and the initialized flag — both normally set by
-    // BuiltinRegistry.initialize, which we skipped.
-    Js.Runtime.BuiltinRegistry.registerManagedArithmeticOverridesPublic ()
+    // BuiltinRegistry.initialize normally sets this after compiling the
+    // builtin batch. Snapshot loading restores the batch from bytes instead.
     Js.Runtime.BuiltinRegistry.markInitializedForSnapshot ()
-    // Builtin registry — re-register each entry at its new address.  Skip
-    // managed-delegate entries: the loader's environment will re-register
-    // them via the normal initialization helpers.
+    // Builtin registry — re-register each pure native entry at its new address.
+    // Skip entries that reach managed code. JIT-generated callback trampolines
+    // embed process-local delegate addresses and must be rebuilt by normal
+    // initialization helpers in the loading process.
     let builtinCount = int (readU32 r)
     for _ = 1 to builtinCount do
         let name = readString r
         let paramCount = int (readU32 r)
         let isManaged = readU8 r <> 0uy
+        let mode = readBuiltinMode r
         let segIdx = int (readU32 r)
         let off = readU64 r
         if not isManaged && segIdx < segCount then
             let newAddr = int64 segBases.[segIdx] + int64 off
-            Js.Runtime.BuiltinRegistry.registerByAddress name newAddr paramCount
+            Js.Runtime.BuiltinRegistry.registerByAddressWithMode mode name newAddr paramCount
         elif isManaged then
             // Sentinel: managed delegates are re-resolved on load — skip.
             ()

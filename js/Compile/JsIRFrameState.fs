@@ -91,6 +91,7 @@ let private recExprShape =
         | J.ERead(b, k, _) -> sprintf "Read(%s%s)" (go (depth - 1) b) (propKeyShape k)
         | J.EWrite(b, k, v, _) -> sprintf "Write(%s%s,%s)" (go (depth - 1) b) (propKeyShape k) (go (depth - 1) v)
         | J.ECall(t, _, args, kind, _) -> sprintf "Call(%A,%s,%d)" kind (go (depth - 1) t) args.Length
+        | J.EBuiltinCall(name, args) -> sprintf "Builtin(%s,%d)" name args.Length
         | J.EConditional(c, t, e) -> sprintf "Cond(%s,%s,%s)" (go (depth - 1) c) (go (depth - 1) t) (go (depth - 1) e)
         | J.ESequence xs -> sprintf "Seq(%d)" xs.Length
         | J.EObject ps -> sprintf "Object(%d)" ps.Length
@@ -197,6 +198,18 @@ let rec private evalExpr (st: WalkState) (expr: J.Expr) : FrameSlotOrigin * Walk
         let popCount = 1 + args.Length + (if thisArg.IsSome then 1 else 0)
         let st = popN popCount st
         freshEvalKind ResultCall st
+    | J.EBuiltinCall(_, args) ->
+        let st =
+            args |> List.fold (fun st arg ->
+                let av, st = evalExpr st arg
+                push av st) st
+        let rec popN n st =
+            if n <= 0 then st
+            else
+                let _, st = pop st
+                popN (n - 1) st
+        let st = popN args.Length st
+        freshEvalKind ResultCall st
     | J.EObject props ->
         let builder, st = freshEvalKind ResultNewObject st
         let st = push builder st
@@ -300,6 +313,8 @@ let collectFunctionSafepoints (program: J.Program) : Map<string, Safepoint list>
         | J.ECall(t, thisArg, args, _, _) ->
             let acc = walkExpr acc t
             let acc = thisArg |> Option.map (walkExpr acc) |> Option.defaultValue acc
+            args |> List.fold walkExpr acc
+        | J.EBuiltinCall(_, args) ->
             args |> List.fold walkExpr acc
         | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr acc e
         | J.EYield e -> e |> Option.map (walkExpr acc) |> Option.defaultValue acc

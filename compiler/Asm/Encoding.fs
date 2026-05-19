@@ -371,6 +371,17 @@ type CodeBuffer(?capacity: int) =
         buffer.[offset + 2] <- bytes.[2]
         buffer.[offset + 3] <- bytes.[3]
 
+    member _.PatchInt64(offset: int, value: int64) =
+        let bytes = System.BitConverter.GetBytes(value)
+        buffer.[offset] <- bytes.[0]
+        buffer.[offset + 1] <- bytes.[1]
+        buffer.[offset + 2] <- bytes.[2]
+        buffer.[offset + 3] <- bytes.[3]
+        buffer.[offset + 4] <- bytes.[4]
+        buffer.[offset + 5] <- bytes.[5]
+        buffer.[offset + 6] <- bytes.[6]
+        buffer.[offset + 7] <- bytes.[7]
+
     // Convenience emitters
     member this.MovImm64(dst, imm) = this.Emit(X64.movImm64 dst imm)
     member this.MovImm32(dst, imm) = this.Emit(X64.movImm32 dst imm)

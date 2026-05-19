@@ -57,7 +57,7 @@ type JsTabContext(heapSize: int) =
         Js.Runtime.Context.setValidityCellState validityCellPtr validityCellCapacity validityCellSize
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
-        Js.Runtime.NetRuntime.setGlobalStore globalStore
+        Js.Runtime.LegacyManagedRuntime.setGlobalStore globalStore
         Js.Runtime.Gc.cardTableBase <- cardTableBase
         Js.Runtime.Gc.cardTableSize <- cardTableSize
         Js.Runtime.Gc.gcGeneration <- gcGeneration
@@ -73,7 +73,7 @@ type JsTabContext(heapSize: int) =
         validityCellPtr <- Js.Runtime.Context.validityCellPtr
         validityCellCapacity <- Js.Runtime.Context.getValidityCellCapacity()
         validityCellSize <- Js.Runtime.Context.getValidityCellSize()
-        globalStore <- Js.Runtime.NetRuntime.getGlobalStore()
+        globalStore <- Js.Runtime.LegacyManagedRuntime.getGlobalStore()
         cardTableBase <- Js.Runtime.Gc.cardTableBase
         cardTableSize <- Js.Runtime.Gc.cardTableSize
         gcGeneration <- Js.Runtime.Gc.gcGeneration
@@ -85,16 +85,17 @@ type JsTabContext(heapSize: int) =
         Js.Compile.Compile.initHeapStateForTab heap shapeTableBase
         Js.Runtime.Gc.initGcFields heap.HeapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
         Js.Runtime.Context.initConsoleOutput()
-        Js.Runtime.NetRuntime.initGlobalThis() |> ignore
+        Js.Runtime.LegacyManagedRuntime.initGlobalThis() |> ignore
         Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
         Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
         Js.Runtime.ObjectDef.installRegisteredPrototypes jit
-        Js.Runtime.ObjectDef.installArrayCallbackOverrides jit
+        // Callback-bearing Array methods must execute on the JIT side.
         Js.Runtime.ObjectDef.installArrayPushOverride jit
         Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
-        Js.Runtime.NetRuntime.syncMissingGlobalStoreToGlobalThis()
+        Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
+        Js.Runtime.LegacyManagedRuntime.syncMissingGlobalStoreToGlobalThis()
         Js.Runtime.ObjectDef.repairCoreConstructorStatics jit
-        Js.Runtime.NetRuntime.registerGlobalStoreAsGcRoots()
+        Js.Runtime.Roots.registerGlobalStoreAsGcRoots()
         Js.Compile.Compile.dumpShapeTableSnapshot "post-bootstrap"
         // Save checkpoint
         let heapObj = Js.Runtime.Heap.get()
@@ -119,6 +120,6 @@ type JsTabContext(heapSize: int) =
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
             let heapObj = Js.Runtime.Heap.get()
             heapObj.SyncWithJitAllocPtr(checkpointAllocPtr)
-            Js.Runtime.NetRuntime.syncGlobalStoreToGlobalThis()
+            Js.Runtime.LegacyManagedRuntime.syncGlobalStoreToGlobalThis()
             Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
             Js.Compile.Compile.dumpShapeTableSnapshot "reset-for-navigation"

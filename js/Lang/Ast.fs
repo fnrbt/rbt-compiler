@@ -322,27 +322,8 @@ let private isLegacyBuiltinName (name: string) =
             i <- i + 1
         ok
 
-/// Resolve $context_set slot name to context field offset
-let private contextSlotOffset (name: string) : float option =
-    match name with
-    | "string_proto"            -> Some 200.0   // StringProtoAddr
-    | "number_proto"            -> Some 208.0   // NumberProtoAddr
-    | "boolean_proto"           -> Some 216.0   // BooleanProtoAddr
-    | "array_proto"             -> Some 224.0   // ArrayProtoAddr
-    | "type_error_null"         -> Some 232.0   // TypeErrorNullValue
-    | "type_error_undefined"    -> Some 240.0   // TypeErrorUndefinedValue
-    | "object_proto"            -> Some 248.0   // ObjectProtoAddr
-    | "function_proto"          -> Some 160.0   // FunctionProtoAddr
-    | "regexp_proto"            -> Some 272.0   // RegExpProtoAddr
-    | _ -> None
-
 let rec private rewriteExpr (expr: Expr) : Expr =
     match expr with
-    // $context_set("slot_name", value) → EBuiltinCall("context_set", [ENumber(offset), value])
-    | ECall(EVar "$context_set", [EString slotName; valueExpr]) ->
-        match contextSlotOffset slotName with
-        | Some offset -> EBuiltinCall("context_set", [ENumber offset; rewriteExpr valueExpr])
-        | None -> failwithf "$context_set: unknown slot name '%s'" slotName
     | ECall(EVar name, args) when name.Length > 1 && name.[0] = '$' ->
         EBuiltinCall(name.Substring(1), args |> List.map rewriteExpr)
     | ECall(EVar name, args) when name.Length > 2 && name.[0] = '_' && name.[1] = '_' && isLegacyBuiltinName name ->

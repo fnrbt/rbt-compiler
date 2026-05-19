@@ -31,20 +31,18 @@ module FloatI = Js.QuoteLang.Float
 // ============================================================================
 
 /// Compiled builtin: name, address, parameter count.
-/// `IsManaged` is true when `Address` is a `Marshal.GetFunctionPointerForDelegate`
-/// result (a .NET P/Invoke stub) rather than a native CPS-compiled function in
-/// our JIT region.  Managed-delegate calls need SysV pre-CALL stack alignment
-/// because the stub's prologue does MOVDQA-based XMM saves; native calls don't.
+/// `IsManaged` is true when the entry reaches managed code, either by pointing
+/// directly at a .NET P/Invoke stub or by pointing at a JIT-generated trampoline
+/// that embeds a managed delegate address. Snapshotting must not persist those
+/// addresses; they are process-local and must be rebuilt for the current run.
 type CompiledBuiltin = {
     Name: string
     Address: int64
     ParamCount: int
     MethodInfo: MethodInfo option
     IsManaged: bool
+    Mode: QLang.BuiltinMode option
 }
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type private BinaryValueDelegate = delegate of int64 * int64 -> int64
 
 /// Global registry state - now indexed by MethodInfo
 /// Using Dictionary instead of Map because MethodInfo doesn't support comparison
@@ -53,9 +51,11 @@ let mutable private builtinsByName: Map<string, CompiledBuiltin> = Map.empty
 let mutable private jit: JitCompiler option = None
 let mutable private backend: IBackend option = None
 let mutable private initialized = false
-let mutable private managedDivSlowDelegate: BinaryValueDelegate = null
-let mutable private managedModSlowDelegate: BinaryValueDelegate = null
-let mutable private managedPowDelegate: BinaryValueDelegate = null
+
+let private callEffectOfMode (mode: QLang.BuiltinMode option) =
+    match mode with
+    | Some QLang.LowLevelNoGc -> Js.IR.Types.BuiltinCallEffect.NoSafepoint
+    | _ -> Js.IR.Types.BuiltinCallEffect.MaySafepoint
 
 let private hashPropertyName (name: string) : int64 =
     let mutable hash = 0xcbf29ce484222325UL
@@ -64,106 +64,10 @@ let private hashPropertyName (name: string) : int64 =
         hash <- hash * 0x100000001b3UL
     int64 hash
 
-let private syncHeapFromJitAllocPtr () =
-    let ctx = Js.Runtime.Context.contextPtr
-    let jitAllocPtr = Marshal.ReadInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr))
-    if jitAllocPtr > 0L then
-        Js.Runtime.Heap.get().SyncWithJitAllocPtr(nativeint jitAllocPtr)
-
-let private writeJitAllocPtrFromHeap () =
-    let ctx = Js.Runtime.Context.contextPtr
-    Marshal.WriteInt64(ctx + nativeint (int Js.Runtime.Context.ContextOffsets.AllocPtr), int64 (Js.Runtime.Heap.get().FreePtr()))
-
-let private managedValueToNumber (valueBits: int64) =
-    let v = Js.Value.Tagged.JsValue.FromBits(int32 valueBits)
-    if v.IsSmi then
-        float (v.ToSmi())
-    elif v.IsNumber then
-        v.AsDouble
-    elif v.IsBool then
-        if valueBits = int64 Js.Value.Tagged.jsTrue then 1.0 else 0.0
-    elif v.IsNull then
-        0.0
-    elif v.IsUndefined then
-        nan
-    elif v.IsString then
-        nan
-    else
-        nan
-
-let private managedDivSlowCallback (a: int64) (b: int64) =
-    syncHeapFromJitAllocPtr ()
-    let result = (managedValueToNumber a) / (managedValueToNumber b)
-    let value =
-        if not (Double.IsNaN result) && not (Double.IsInfinity result) then
-            let ri = int64 result
-            if float ri = result && ri >= -268435456L && ri <= 268435455L then
-                int64 (Js.Value.Tagged.mkSmi (int32 ri))
-            else
-                int64 (Js.Runtime.Heap.allocNumber result).Bits
-        else
-            int64 (Js.Runtime.Heap.allocNumber result).Bits
-    writeJitAllocPtrFromHeap ()
-    value
-
-let private managedNumberResult (result: double) =
-    if not (Double.IsNaN result) && not (Double.IsInfinity result) then
-        let ri = int64 result
-        if float ri = result && ri >= -268435456L && ri <= 268435455L then
-            int64 (Js.Value.Tagged.mkSmi (int32 ri))
-        else
-            int64 (Js.Runtime.Heap.allocNumber result).Bits
-    else
-        int64 (Js.Runtime.Heap.allocNumber result).Bits
-
-let private managedModSlowCallback (a: int64) (b: int64) =
-    syncHeapFromJitAllocPtr ()
-    let result = (managedValueToNumber a) % (managedValueToNumber b)
-    let value = managedNumberResult result
-    writeJitAllocPtrFromHeap ()
-    value
-
-let private managedPowCallback (a: int64) (b: int64) =
-    syncHeapFromJitAllocPtr ()
-    let result = Math.Pow(managedValueToNumber a, managedValueToNumber b)
-    let value = managedNumberResult result
-    writeJitAllocPtrFromHeap ()
-    value
-
-let private registerManagedBuiltinByAddress (name: string) (address: int64) (paramCount: int) =
-    let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None; IsManaged = true }
-    builtinsByName <- Map.add name builtin builtinsByName
-
-/// Re-register the managed-delegate arithmetic builtins (js_div_slow,
-/// js_mod_slow, math_pow).  Called by the snapshot load path, which skips
-/// the normal `initialize` step but still needs these fresh per-process
-/// delegate function pointers in the registry.
-let registerManagedArithmeticOverridesPublic () =
-    if isNull managedDivSlowDelegate then
-        managedDivSlowDelegate <- BinaryValueDelegate(managedDivSlowCallback)
-    if isNull managedModSlowDelegate then
-        managedModSlowDelegate <- BinaryValueDelegate(managedModSlowCallback)
-    if isNull managedPowDelegate then
-        managedPowDelegate <- BinaryValueDelegate(managedPowCallback)
-    registerManagedBuiltinByAddress "js_div_slow" (int64 (Marshal.GetFunctionPointerForDelegate managedDivSlowDelegate)) 2
-    registerManagedBuiltinByAddress "js_mod_slow" (int64 (Marshal.GetFunctionPointerForDelegate managedModSlowDelegate)) 2
-    registerManagedBuiltinByAddress "math_pow" (int64 (Marshal.GetFunctionPointerForDelegate managedPowDelegate)) 2
-
 /// Mark the builtin registry as initialized.  Called by the snapshot load
 /// path so `getAddress` doesn't throw "Builtin not registered yet".
 let markInitializedForSnapshot () =
     initialized <- true
-
-let private registerManagedArithmeticOverrides () =
-    if isNull managedDivSlowDelegate then
-        managedDivSlowDelegate <- BinaryValueDelegate(managedDivSlowCallback)
-    if isNull managedModSlowDelegate then
-        managedModSlowDelegate <- BinaryValueDelegate(managedModSlowCallback)
-    if isNull managedPowDelegate then
-        managedPowDelegate <- BinaryValueDelegate(managedPowCallback)
-    registerManagedBuiltinByAddress "js_div_slow" (int64 (Marshal.GetFunctionPointerForDelegate managedDivSlowDelegate)) 2
-    registerManagedBuiltinByAddress "js_mod_slow" (int64 (Marshal.GetFunctionPointerForDelegate managedModSlowDelegate)) 2
-    registerManagedBuiltinByAddress "math_pow" (int64 (Marshal.GetFunctionPointerForDelegate managedPowDelegate)) 2
 
 // ============================================================================
 // MethodInfo Extraction
@@ -188,7 +92,7 @@ let getMethodInfoTyped<'T> (expr: Expr<'T>) : MethodInfo =
 // ============================================================================
 
 /// Pending builtin definitions to be batch-compiled
-let private pendingBuiltins = ResizeArray<string * string list * HL.Expr * MethodInfo option>()
+let private pendingBuiltins = ResizeArray<string * string list * HL.Expr * MethodInfo option * QLang.BuiltinMode option>()
 
 /// Rewrite HL.Builtin(name, args) → HL.Call(name, args) for intra-module references
 let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
@@ -231,6 +135,10 @@ let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
 let private rewriteBuiltinCalls (names: Set<string>) (expr: HL.Expr) : HL.Expr =
     rewriteBuiltinCallsPublic names expr
 
+let private allocInternedStringLiteral (value: string) =
+    let symbol = Js.Runtime.NameSymbols.internName value
+    int64 (Js.Runtime.NameSymbols.stringBits symbol)
+
 /// Compile all pending builtins as a single HL.Module
 let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     if pendingBuiltins.Count = 0 then ()
@@ -240,23 +148,29 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     let deduped =
         let seen = System.Collections.Generic.Dictionary<string, int>()
         for i = 0 to pendingBuiltins.Count - 1 do
-            let (name, _, _, _) = pendingBuiltins.[i]
+            let (name, _, _, _, _) = pendingBuiltins.[i]
             seen.[name] <- i
         [| for i = 0 to pendingBuiltins.Count - 1 do
-               let (name, _, _, _) = pendingBuiltins.[i]
+               let (name, _, _, _, _) = pendingBuiltins.[i]
                if seen.[name] = i then yield pendingBuiltins.[i] |]
-    let nameSet = deduped |> Array.map (fun (name, _, _, _) -> name) |> Set.ofArray
-    let letrecBindings = deduped |> Array.map (fun (name, pars, body, _) ->
+    let nameSet = deduped |> Array.map (fun (name, _, _, _, _) -> name) |> Set.ofArray
+    let letrecBindings = deduped |> Array.map (fun (name, pars, body, _, _) ->
         let genName = Js.IR.Ident.gen name
         let genPars = pars |> List.map Js.IR.Ident.gen
         (genName, genPars, None, rewriteBuiltinCalls nameSet body)) |> Array.toList
     let hlModule: HL.Module = {
         Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])
     }
+    LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
+    Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
     let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule false false
-    let registry = Js.IR.Types.BuiltinRegistry.fromMap (builtinsByName |> Map.map (fun _ b -> b.Address))
+    let registry =
+        builtinsByName
+        |> Map.map (fun _ b ->
+            ({ Address = b.Address; Effect = callEffectOfMode b.Mode } : Js.IR.Types.BuiltinInfo))
+        |> Js.IR.Types.BuiltinRegistry.fromInfoMap
     let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule false
     let codeBase = jitCompiler.WriteCode(code)
     match System.Environment.GetEnvironmentVariable("JS_DEBUG_ADDR") with
@@ -294,11 +208,11 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
         |> Seq.sortBy snd
         |> Seq.iter (fun (label, offset) ->
             eprintfn "[builtins-label] +0x%X %s" offset label)
-    for (name, pars, _, mi) in deduped do
+    for (name, pars, _, mi, mode) in deduped do
         let labelName = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
         let offset = Map.tryFind labelName labelOffsets |> Option.defaultValue 0
         let addr = int64 codeBase + int64 offset
-        let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi; IsManaged = false }
+        let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi; IsManaged = false; Mode = mode }
         builtinsByName <- Map.add name builtin builtinsByName
         mi |> Option.iter (fun m -> builtinsByMethod.[m] <- builtin)
         if System.Environment.GetEnvironmentVariable("JS_DEBUG_BUILTIN_ADDRS") <> null then
@@ -327,7 +241,7 @@ let private extractBuiltinGroupDefs (expr: Expr) : (string * Expr) list =
 
 /// Register a quotation group containing sibling let-bound non-capturing functions.
 /// Functions in the group can call each other directly by name.
-let private registerBuiltinGroup (quotation: Expr) =
+let private registerBuiltinGroupWithMode (mode: QLang.BuiltinMode option) (quotation: Expr) =
     let defs = extractBuiltinGroupDefs quotation
     if List.isEmpty defs then
         failwithf "Expected let-bound function definitions in builtin group, got: %A" quotation
@@ -335,21 +249,34 @@ let private registerBuiltinGroup (quotation: Expr) =
     let funcFreeVars = defs |> List.map (fun (name, _) -> name, []) |> Map.ofList
     for (name, lambdaExpr) in defs do
         let (parameters, body) = extractParams lambdaExpr
-        let paramEnv =
-            parameters
-            |> List.map (fun p -> p, QLang.TInt64)
-            |> Map.ofList
+        let paramIds = parameters |> List.map (fun p -> p, Js.IR.Ident.gen p)
+        let paramEnv : QLang.TypeEnv =
+            { Types = parameters |> List.map (fun p -> p, QLang.TInt64) |> Map.ofList
+              VarIds = Map.empty
+              NameIds = paramIds |> Map.ofList }
         let ctx: QLang.CompileCtx =
             { TypeEnv = paramEnv
               LocalFuncs = localFuncNames
               FuncFreeVars = funcFreeVars }
-        let (stmt, _) = QLang.compileStmtWithCtx ctx body
-        pendingBuiltins.Add((name, parameters, stmt, None))
+        let (stmt, _) =
+            match mode with
+            | Some mode -> QLang.compileStmtWithCtxOnCompilerStackWithMode mode name ctx body
+            | None -> QLang.compileStmtWithCtxOnCompilerStack name ctx body
+        pendingBuiltins.Add((name, parameters, stmt, None, mode))
+
+let private registerBuiltinGroup (quotation: Expr) =
+    registerBuiltinGroupWithMode None quotation
 
 /// Define a group of sibling QuoteLang builtin functions compiled as one unit.
 /// Functions in the group can reference each other directly by name.
 let defineBuiltins (quotation: Expr) =
     registerBuiltinGroup quotation
+
+let defineRuntimeBuiltins (quotation: Expr) =
+    registerBuiltinGroupWithMode (Some QLang.RuntimeGc) quotation
+
+let defineLowLevelBuiltins (quotation: Expr) =
+    registerBuiltinGroupWithMode (Some QLang.LowLevelNoGc) quotation
 
 // ============================================================================
 // Public API - MethodInfo-based Registration
@@ -357,18 +284,36 @@ let defineBuiltins (quotation: Expr) =
 
 /// Register a builtin by its marker function quotation and implementation quotation
 /// The marker is the function signature, the impl is the actual code
-let registerBuiltin (marker: Expr) (impl: Expr) =
+let registerBuiltinWithMode (mode: QLang.BuiltinMode option) (marker: Expr) (impl: Expr) =
     let mi = getMethodInfo marker
     let name = mi.Name
     let (parameters, body) = extractParams impl
-    let hlBody = QLang.compileTypedQuotation body
-    pendingBuiltins.Add((name, parameters, hlBody, Some mi))
+    let hlBody =
+        match mode with
+        | Some mode -> QLang.compileBuiltinQuotationOnCompilerStack mode name body
+        | None -> QLang.compileTypedQuotationOnCompilerStack name body
+    pendingBuiltins.Add((name, parameters, hlBody, Some mi, mode))
     // Register with QuoteLang compiler for builtin call recognition
     QLang.registerBuiltinMethod mi
+
+let registerBuiltin (marker: Expr) (impl: Expr) =
+    registerBuiltinWithMode None marker impl
+
+let registerRuntimeBuiltin (marker: Expr) (impl: Expr) =
+    registerBuiltinWithMode (Some QLang.RuntimeGc) marker impl
+
+let registerLowLevelBuiltin (marker: Expr) (impl: Expr) =
+    registerBuiltinWithMode (Some QLang.LowLevelNoGc) marker impl
 
 /// Register a builtin with typed marker
 let registerBuiltinTyped<'T> (marker: Expr<'T>) (impl: Expr) =
     registerBuiltin marker.Raw impl
+
+let registerRuntimeBuiltinTyped<'T> (marker: Expr<'T>) (impl: Expr) =
+    registerRuntimeBuiltin marker.Raw impl
+
+let registerLowLevelBuiltinTyped<'T> (marker: Expr<'T>) (impl: Expr) =
+    registerLowLevelBuiltin marker.Raw impl
 
 /// Check if a MethodInfo is a registered builtin
 let isBuiltinMethod (mi: MethodInfo) : bool =
@@ -393,8 +338,8 @@ let getAddressByMethod (mi: MethodInfo) : int64 =
 /// Define a builtin by name (legacy API)
 let private define (name: string) (quotation: Expr<_>) =
     let (parameters, body) = extractParams quotation.Raw
-    let hlBody = QLang.compileTypedQuotation body
-    pendingBuiltins.Add((name, parameters, hlBody, None))
+    let hlBody = QLang.compileTypedQuotationOnCompilerStack name body
+    pendingBuiltins.Add((name, parameters, hlBody, None, None))
 
 /// Initialize the builtin registry
 /// Must be called before any builtin lookup.
@@ -574,6 +519,36 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             3  // undefined
         @>
 
+        // Bridge-private fetch response factory slot. The function value is
+        // installed by QuoteLang bootstrap and read by the temporary fetch
+        // compatibility surface without publishing an internal global name.
+        define "browser_fetch_response_factory_get" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.FetchResponseFactory)
+        @>
+
+        define "browser_fetch_response_factory_set" <@ fun (factory: Val) ->
+            store64i (contextBase() + ContextOffsets.FetchResponseFactory) (int64 factory) |> ignore
+            3
+        @>
+
+        define "browser_fetch_complete_get" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.FetchCompleteHandler)
+        @>
+
+        define "browser_fetch_complete_set" <@ fun (handler: Val) ->
+            store64i (contextBase() + ContextOffsets.FetchCompleteHandler) (int64 handler) |> ignore
+            3
+        @>
+
+        define "browser_ws_dispatch_get" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.WsDispatchHandler)
+        @>
+
+        define "browser_ws_dispatch_set" <@ fun (handler: Val) ->
+            store64i (contextBase() + ContextOffsets.WsDispatchHandler) (int64 handler) |> ignore
+            3
+        @>
+
         // =========================================================================
         // Microtask queue enqueue
         // =========================================================================
@@ -594,14 +569,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             else
                 store64i (tailNode + 16L) nodeAddr |> ignore     // old tail.Next = new node
                 store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
-            3  // undefined
-        @>
-
-        // =========================================================================
-        // Context field setter ($context_set resolves slot name at compile time)
-        // =========================================================================
-        define "context_set" <@ fun (offset: Val) (value: Val) ->
-            store64i (contextBase() + int64 (decodeSmi offset)) (int64 value) |> ignore
             3  // undefined
         @>
 
@@ -998,7 +965,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "small_arr_alloc" <@ fun (len: int32) ->
             let rawLen = int64 (decodeSmi len)
             let a = Arr.create rawLen
-            store32i (a + 4L) (mkSmi (int32 rawLen)) |> ignore
+            let cap = if rawLen = 0L then 4L else rawLen
+            store32i (a + 4L) (mkSmi (int32 cap)) |> ignore
             // Initialize element slots to undefined so Array(n) has holes, not garbage.
             let mutable i = 0L
             while i < rawLen do
@@ -1023,7 +991,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "arr_alloc" <@ fun (len: int32) ->
             let rawLen = int64 (decodeSmi len)
             let a = Arr.create rawLen
-            store32i (a + 4L) (mkSmi (int32 rawLen)) |> ignore
+            let cap = if rawLen = 0L then 4L else rawLen
+            store32i (a + 4L) (mkSmi (int32 cap)) |> ignore
             // Initialize element slots to undefined so callers can safely read before writes.
             let mutable i = 0L
             while i < rawLen do
@@ -2007,7 +1976,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Join array elements as a string with separator
         define "method_arr_join" <@ fun (arr: Val) (sep: Val) ->
-            let a = Arr.open_ arr
+            let mutable arrLive = arr
+            if (arrLive &&& 7) = 0 && arrLive <> 0 then
+                let mutable arrAbs = int64 arrLive + heapBase()
+                let mutable arrTag = load8i arrAbs
+                while arrTag = 7L do
+                    arrLive <- load32i (arrAbs + 4L)
+                    arrAbs <- int64 arrLive + heapBase()
+                    arrTag <- load8i arrAbs
+            let a = Arr.open_ arrLive
             let len = Arr.length a
             // Allocate output string buffer (generous estimate, header written at end)
             let strAddr = allocPtr()
@@ -2133,7 +2110,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             // null/undefined sub-elements: write nothing
                             si <- si + 1L
                     elif heapTag = 0L then
-                        // Heap number: call managed numToStr trampoline
+                        // Heap number: format inside JIT runtime.
                         let numStr = numToStr absElem
                         let numLen = Str.length numStr
                         let mutable nk = 0L
@@ -2504,7 +2481,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let mutable matchesDone = 0L
                 let mutable searching1 = 1L
                 while searching1 = 1L && (maxMatches < 0L || matchesDone < maxMatches) do
-                    let result = regex_linear_exec reOff (int32 str) (int32 (pos <<< 3))
+                    let result = regex_exec_from reOff (int32 str) (int32 (pos <<< 3))
                     if result = 2 then searching1 <- 0L
                     else
                         totalElems <- totalElems + 1L + int64 numGroups
@@ -2526,7 +2503,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 matchesDone <- 0L
                 let mutable searching2 = 1L
                 while searching2 = 1L && (maxMatches < 0L || matchesDone < maxMatches) do
-                    let result = regex_linear_exec reOff (int32 str) (int32 (pos <<< 3))
+                    let result = regex_exec_from reOff (int32 str) (int32 (pos <<< 3))
                     if result = 2 then searching2 <- 0L
                     else
                         let matchArr = Arr.open_ result
@@ -3170,6 +3147,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Num.create resultBits
         @>
 
+        define "num_from_f64_bits" <@ fun (bits: Val) ->
+            let n = FloatI.toInt bits
+            if FloatI.fromInt n = bits && n >= -268435456L && n <= 268435455L then
+                mkSmi (int32 n)
+            else
+                Num.create bits
+        @>
+
         // Relational comparison slow path: converts both to Number, returns difference as heap float
         // Caller uses sign to determine <, >, <=, >= result
         define "js_relcmp" <@ fun (a: Val) (b: Val) ->
@@ -3283,6 +3268,115 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     pos <- pos - 1L
             if isNeg then Str.set newStr 0L 45L  // '-'
             Str.finish newStr
+        @>
+
+        registerBuiltinGroup <@
+            let signedIntToAbsString (num: int64) =
+                let isNeg = num < 0L
+                let mutable n = if isNeg then -num else num
+                let mutable digitCount = 0L
+                let mutable tmp = n
+                if tmp = 0L then digitCount <- 1L
+                else
+                    while tmp > 0L do
+                        digitCount <- digitCount + 1L
+                        tmp <- tmp / 10L
+                let strLen = if isNeg then digitCount + 1L else digitCount
+                let newStr = Str.create strLen
+                let mutable pos = strLen - 1L
+                if n = 0L then
+                    Str.set newStr pos 48L
+                else
+                    while n > 0L do
+                        Str.set newStr pos (n % 10L + 48L)
+                        n <- n / 10L
+                        pos <- pos - 1L
+                if isNeg then Str.set newStr 0L 45L
+                Str.finish newStr |> ignore
+                newStr
+
+            let unsignedFixedWidthToAbsString (num: int64) (width: int64) =
+                let newStr = Str.create width
+                let mutable n = num
+                let mutable pos = width - 1L
+                while pos >= 0L do
+                    Str.set newStr pos (n % 10L + 48L)
+                    n <- n / 10L
+                    pos <- pos - 1L
+                Str.finish newStr |> ignore
+                newStr
+
+            let trimTrailingZerosLen (s: int64) =
+                let mutable len = Str.length s
+                while len > 0L && Str.get s (len - 1L) = 48L do
+                    len <- len - 1L
+                len
+
+            let copyStringPart (dst: int64) (dstPos: int64) (src: int64) (len: int64) =
+                let mutable i = 0L
+                while i < len do
+                    Str.set dst (dstPos + i) (Str.get src i)
+                    i <- i + 1L
+                0L
+
+            let decimalToAbsString (sign: int64) (intPart: int64) (fracPart: int64) (fracWidth: int64) =
+                let intStr = signedIntToAbsString intPart
+                let fracStr = unsignedFixedWidthToAbsString fracPart fracWidth
+                let fracLen = trimTrailingZerosLen fracStr
+                if fracLen = 0L then
+                    if sign = 1L && intPart <> 0L then
+                        let intLen = Str.length intStr
+                        let out = Str.create (intLen + 1L)
+                        Str.set out 0L 45L
+                        copyStringPart out 1L intStr intLen |> ignore
+                        Str.finish out |> ignore
+                        out
+                    else
+                        intStr
+                else
+                    let intLen = Str.length intStr
+                    let prefix = if sign = 1L then 1L else 0L
+                    let out = Str.create (prefix + intLen + 1L + fracLen)
+                    if sign = 1L then Str.set out 0L 45L
+                    copyStringPart out prefix intStr intLen |> ignore
+                    Str.set out (prefix + intLen) 46L
+                    copyStringPart out (prefix + intLen + 1L) fracStr fracLen |> ignore
+                    Str.finish out |> ignore
+                    out
+
+            let num_to_str (absPtr: int64) =
+                let bits = Num.bits absPtr
+                let sign = (bits >>> 63) &&& 1L
+                let absBits = bits &&& 0x7FFFFFFFFFFFFFFFL
+                let exp = (absBits >>> 52) &&& 0x7FFL
+                let mantissa = absBits &&& 0x000FFFFFFFFFFFFFL
+                if exp = 0x7FFL then
+                    if mantissa <> 0L then
+                        Str.open_ (Str.literal "NaN")
+                    elif sign = 1L then
+                        Str.open_ (Str.literal "-Infinity")
+                    else
+                        Str.open_ (Str.literal "Infinity")
+                elif absBits = 0L then
+                    Str.open_ (Str.literal "0")
+                else
+                    let signedInt = FloatI.toInt bits
+                    if FloatI.fromInt signedInt = bits then
+                        signedIntToAbsString signedInt
+                    else
+                        let absInt = FloatI.toInt absBits
+                        let fracBits = FloatI.sub absBits (FloatI.fromInt absInt)
+                        let scale = 1000000L
+                        let scaled = FloatI.mul fracBits (FloatI.fromInt scale)
+                        let rounded = FloatI.add scaled 0x3FE0000000000000L
+                        let mutable fracInt = FloatI.toInt rounded
+                        let mutable intPart = absInt
+                        if fracInt >= scale then
+                            intPart <- intPart + 1L
+                            fracInt <- fracInt - scale
+                        decimalToAbsString sign intPart fracInt 6L
+
+            num_to_str
         @>
 
         // String.fromCharCode: create 1-char string from Smi char code
@@ -4873,9 +4967,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
             bpos <- bpos + 1L
 
-            // Determine whether the compiled bytecode stays in the regular subset
-            // handled by the linear Pike VM fast path.
-            let mutable linearCapable = 1L
+            // The managed linear regex fast path is retired from the modern
+            // runtime boundary. Keep regex execution inside JIT-compiled code.
+            let mutable linearCapable = 0L
             let mutable scanPc = 16L
             while scanPc < bpos && linearCapable = 1L do
                 let scanOp = load8i (regexpAddr + scanPc)
@@ -4899,7 +4993,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // Fill in header
             let bcLen = bpos - 16L
             store8i regexpAddr 6L |> ignore            // tag = 6 (RegExp)
-            let storedFlags = if linearCapable = 1L then flagBits ||| 128L else flagBits
+            let storedFlags = flagBits
             store8i (regexpAddr + 1L) storedFlags |> ignore // flags (+ regular-subset bit)
             store8i (regexpAddr + 2L) (groupCount &&& 0xFFL) |> ignore  // numGroups lo
             store8i (regexpAddr + 3L) (groupCount >>> 8) |> ignore      // numGroups hi
@@ -5239,9 +5333,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let s = Str.open_ strOff
             let sLen = Str.length s
             let re = toAbsolute reOff
-            let flags = load8i (re + 1L)
+            let flags = load8i (re + 1L) &&& 127L
             if flags &&& 128L <> 0L then
-                regex_linear_exec reOff strOff fromPos
+                2
             else
                 let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
                 let bcLen = int64 (load32i (re + 8L))
@@ -5297,14 +5391,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "regex_test" <@ fun (reOff: int32) (strOff: int32) ->
             let sLen = Str.length (Str.open_ strOff)
             let re = toAbsolute reOff
-            let flags = load8i (re + 1L)
+            let flags = load8i (re + 1L) &&& 127L
             if flags &&& 128L <> 0L then
-                let startPos =
-                    if flags &&& 1L <> 0L then load32i (re + 4L) else 0
-                let result = regex_linear_exec reOff strOff ((int32 startPos <<< 3) ||| 1)
-                if result = 2 && flags &&& 1L <> 0L then
-                    store32i (re + 4L) 0 |> ignore
-                if result = 2 then 4 else 5
+                4
             else
                 let bcLen = int64 (load32i (re + 8L))
                 let bcBase = re + 16L
@@ -6208,6 +6297,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Object method builtins
         // =========================================================================
 
+        // Boundary cleanup stub for old managed method surfaces that are not
+        // available in full QuoteLang browser mode. The function is JIT-native;
+        // using it avoids registering raw managed callbacks that can inspect JIT
+        // heap values.
+        define "managed_legacy_stub" <@ fun () ->
+            3
+        @>
+
         // Object.prototype.toString: return "[object Object]" string literal
         define "method_obj_toString" <@ fun (obj: Val) ->
             Str.literal "[object Object]"
@@ -6291,45 +6388,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        // json_stringify is now compiled in Builtins.fs with full object/array support
-
-        // __json_parse: basic JSON parsing (just parseInt for now)
-        define "json_parse" <@ fun (value: Val) ->
-            // Try to parse as integer first
-            let s = Str.open_ value
-            let len = Str.length s
-            if len = 0L then 3  // undefined
-            elif len = 4L then
-                // Check for "null", "true"
-                let c0 = Str.get s 0L
-                if c0 = 110L then 2  // "null" -> null
-                elif c0 = 116L then 5  // "true" -> true
-                else 3
-            elif len = 5L then
-                let c0 = Str.get s 0L
-                if c0 = 102L then 4  // "false" -> false
-                else 3
-            else
-                // Try numeric
-                let mutable i = 0L
-                let mutable neg = false
-                let c0 = Str.get s 0L
-                if c0 = 45L then
-                    neg <- true
-                    i <- 1L
-                let mutable result = 0L
-                let mutable valid = false
-                while i < len do
-                    let c = Str.get s i
-                    if c >= 48L && c <= 57L then
-                        result <- result * 10L + (c - 48L)
-                        valid <- true
-                    i <- i + 1L
-                if valid then
-                    let n = if neg then -result else result
-                    mkSmi (int32 n)
-                else 3  // undefined
-        @>
+        // JSON parse/stringify are compiled in Builtins.fs so managed code does
+        // not parse JSON text or materialize JS heap values.
 
         // __obj_tostring_tag: returns "[object Type]" based on runtime type
         // Used by Object.prototype.toString.call(x) pattern
@@ -8124,6 +8184,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             mkSmi 1000
         @>
 
+        // Boundary-clean fallback for String.prototype.normalize in the full
+        // QuoteLang runtime. Unicode normalization data/algorithms still need a
+        // JIT-side implementation; returning the already-coerced string keeps
+        // the modern browser path free of managed JS value decoding.
+        define "unicode_normalize" <@ fun (str: Val) (_form: Val) ->
+            str
+        @>
+
         // =========================================================================
         // Number.prototype.toFixed builtin
         // Takes a number Val and digits count (Smi), returns string
@@ -8318,16 +8386,27 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // Compile all builtins in one batch
         compileAllPending jitCompiler (backend.Value)
-        registerManagedArithmeticOverrides ()
 
         printfn "Compiled %d builtins" builtinsByName.Count
         initialized <- true
 
 /// Register a pre-compiled builtin by address (for builtins compiled outside the registry)
-let registerByAddress (name: string) (address: int64) (paramCount: int) =
-    let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None; IsManaged = false }
+let private registerByAddressWithManagedFlag (isManaged: bool) (mode: QLang.BuiltinMode option) (name: string) (address: int64) (paramCount: int) =
+    let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None; IsManaged = isManaged; Mode = mode }
     builtinsByName <- Map.add name builtin builtinsByName
     printfn "  registered %s(%d params) @ 0x%X" name paramCount address
+
+let registerByAddressWithMode (mode: QLang.BuiltinMode option) (name: string) (address: int64) (paramCount: int) =
+    registerByAddressWithManagedFlag false mode name address paramCount
+
+let registerManagedCallbackByAddressWithMode (mode: QLang.BuiltinMode option) (name: string) (address: int64) (paramCount: int) =
+    registerByAddressWithManagedFlag true mode name address paramCount
+
+let registerByAddress (name: string) (address: int64) (paramCount: int) =
+    registerByAddressWithMode None name address paramCount
+
+let registerManagedCallbackByAddress (name: string) (address: int64) (paramCount: int) =
+    registerManagedCallbackByAddressWithMode None name address paramCount
 
 /// Get address of a builtin by name (legacy API)
 let getAddress (name: string) : int64 =

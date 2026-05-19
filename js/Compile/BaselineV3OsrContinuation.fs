@@ -62,7 +62,9 @@ let tryCompileRealAwaitContinuation
         LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
         LowerToLowIR.preseedIndices <- env.PreseedIndices()
         LowerToLowIR.heapBaseAddr <- env.ReadHeapBase()
-        let allocPermString s = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
+        let allocPermString s =
+            let symbol = Js.Runtime.NameSymbols.internName s
+            int64 (Js.Runtime.NameSymbols.stringBits symbol)
         LowerToLowIR.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
 

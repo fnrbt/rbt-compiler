@@ -10,24 +10,19 @@ open Js.QuoteLang.TypedPtr
 module Functional =
     /// Get array element - functional style
     let arrayGet (arrPtr: Ptr<JsArrayHeader>) (i: int64) : int32 =
-        let elemsBase = arrPtr |> ptrAdd Sizes.ArrayHeader |> cast<JsArrayHeader, JsArrayElem>
-        elemsBase
-        |> ptrAdd (i * Sizes.ArrayElem)
-        |> fieldPtr (fun e -> e.Value)
-        |> deref
+        let elem = elemPtr (JsArray.elemsN arrPtr (i + 1L)) i
+        elem |> fieldPtr (fun e -> e.Value) |> deref
 
     /// Set array element - functional style
     let arraySet (arrPtr: Ptr<JsArrayHeader>) (i: int64) (v: int32) : unit =
-        let elemsBase = arrPtr |> ptrAdd Sizes.ArrayHeader |> cast<JsArrayHeader, JsArrayElem>
-        let valuePtr = elemsBase |> ptrAdd (i * Sizes.ArrayElem) |> fieldPtr (fun e -> e.Value)
+        let valuePtr = (JsArray.elemsN arrPtr (i + 1L) .@. i) |> fieldPtr (fun e -> e.Value)
         store valuePtr v
 
     /// Inline cache property get - functional style
     let icGet (objPtr: Ptr<JsObjectHeader>) (expectedShape: int32) (slot: int64) : int32 =
         let shape = objPtr |> fieldPtr (fun h -> h.ShapeId) |> deref
         if shape = expectedShape then
-            let slotsBase = objPtr |> ptrAdd Sizes.ObjectHeader |> cast<JsObjectHeader, JsObjectSlot>
-            slotsBase |> ptrAdd (slot * Sizes.ObjectSlot) |> fieldPtr (fun s -> s.Value) |> deref
+            (JsObject.slots objPtr (slot + 1L) .@. slot) |> fieldPtr (fun s -> s.Value) |> deref
         else
             0
 
@@ -38,33 +33,30 @@ module Functional =
 module Operators =
     /// Get array element - operator style
     let arrayGet (arrPtr: Ptr<JsArrayHeader>) (i: int64) : int32 =
-        let elemsBase = (arrPtr .+. Sizes.ArrayHeader) |> cast<JsArrayHeader, JsArrayElem>
-        (elemsBase .+. (i * Sizes.ArrayElem)) .*-> (fun e -> e.Value) |> deref
+        (JsArray.elemsN arrPtr (i + 1L) .@. i) .*-> (fun e -> e.Value) |> deref
 
     /// Set array element - operator style
     let arraySet (arrPtr: Ptr<JsArrayHeader>) (i: int64) (v: int32) : unit =
-        let elemsBase = (arrPtr .+. Sizes.ArrayHeader) |> cast<JsArrayHeader, JsArrayElem>
-        (elemsBase .+. (i * Sizes.ArrayElem)) .*-> (fun e -> e.Value) *<- v
+        (JsArray.elemsN arrPtr (i + 1L) .@. i) .*-> (fun e -> e.Value) *<- v
 
     /// Array push - operator style
     let arrayPush (arrPtr: Ptr<JsArrayHeader>) (value: int32) : int32 =
         let len = JsArray.length arrPtr
         let newLen = len + 1
         // Store element
-        let elemsBase = (arrPtr .+. Sizes.ArrayHeader) |> cast<JsArrayHeader, JsArrayElem>
-        (elemsBase .+. (int64 len * Sizes.ArrayElem)) .*-> (fun e -> e.Value) *<- value
+        (JsArray.elemsN arrPtr (int64 newLen) .@. int64 len) .*-> (fun e -> e.Value) *<- value
         // Update length
         JsArray.setLength arrPtr newLen
         newLen
 
     /// Copy array range - operator style
     let arrayCopy (src: Ptr<JsArrayHeader>) (dst: Ptr<JsArrayHeader>) (start: int64) (count: int64) =
-        let srcElems = (src .+. Sizes.ArrayHeader) |> cast<JsArrayHeader, JsArrayElem>
-        let dstElems = (dst .+. Sizes.ArrayHeader) |> cast<JsArrayHeader, JsArrayElem>
+        let srcElems = JsArray.elemsN src (start + count)
+        let dstElems = JsArray.elemsN dst (start + count)
         let mutable i = 0L
         while i < count do
-            let v = (srcElems .+. ((start + i) * Sizes.ArrayElem)) .*-> (fun e -> e.Value) |> deref
-            (dstElems .+. ((start + i) * Sizes.ArrayElem)) .*-> (fun e -> e.Value) *<- v
+            let v = (srcElems .@. (start + i)) .*-> (fun e -> e.Value) |> deref
+            (dstElems .@. (start + i)) .*-> (fun e -> e.Value) *<- v
             i <- i + 1L
 
 // ============================================================================
@@ -78,13 +70,13 @@ module Mixed =
         let len2 = JsString.length s2
         if len1 <> len2 then false
         else
-            let chars1 = s1 .+. Sizes.StringHeader |> cast<JsStringHeader, JsStringChar>
-            let chars2 = s2 .+. Sizes.StringHeader |> cast<JsStringHeader, JsStringChar>
+            let chars1 = JsString.charsN s1 (int64 len1)
+            let chars2 = JsString.charsN s2 (int64 len2)
             let mutable i = 0
             let mutable equal = true
             while equal && i < int len1 do
-                let c1 = (chars1 .+. int64 i) .*-> (fun c -> c.Char) |> deref
-                let c2 = (chars2 .+. int64 i) .*-> (fun c -> c.Char) |> deref
+                let c1 = (chars1 .@. int64 i) .*-> (fun c -> c.Char) |> deref
+                let c2 = (chars2 .@. int64 i) .*-> (fun c -> c.Char) |> deref
                 equal <- c1 = c2
                 i <- i + 1
             equal
@@ -104,13 +96,9 @@ module Mixed =
 //
 //   p .*-> f     field pointer:  Ptr<T> -> (T -> F) -> Ptr<F>
 //   a .@. i      element ptr:    Arr<T> -> int64 -> Ptr<T>
-//   p .+. n      ptr add:        Ptr<T> -> int64 -> Ptr<T>
 //   p *<- v      store:          Ptr<T> -> T -> unit
 //   p.i          deref:          Ptr<T> -> T (extension member)
 //   deref p      deref:          Ptr<T> -> T (function)
 //
-// The operators chain nicely:
-//   (arr .+. 8L) .*-> (fun e -> e.Value) *<- 42
-//
-// Equivalent to:
-//   store (fieldPtr (fun e -> e.Value) (ptrAdd 8L arr)) 42
+// The operators chain without byte arithmetic:
+//   (arr .@. i) .*-> (fun e -> e.Value) *<- 42

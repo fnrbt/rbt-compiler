@@ -67,6 +67,8 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
         HL.Builtin("obj_delete_by_key", [lowerExpr ctx baseExpr; HL.Lit(HL.LFloat(float pid))])
     | ECall(target, thisArg, args, kind, _) ->
         lowerCall ctx target thisArg args kind
+    | EBuiltinCall(name, args) ->
+        HL.Builtin(name, args |> List.map (lowerExpr ctx))
     | EAwait inner ->
         HL.Await(lowerExpr ctx inner, id "__asyncPromise")
     | EYield inner ->
@@ -457,6 +459,8 @@ and private collectMutableLocals (stmts: Stmt list) =
         | ECall(target, thisArg, args, _, _) ->
             let acc = expr acc target
             let acc = thisArg |> Option.map (expr acc) |> Option.defaultValue acc
+            args |> List.fold expr acc
+        | EBuiltinCall(_, args) ->
             args |> List.fold expr acc
         | EObject props ->
             props |> List.fold (fun acc (_, v) -> expr acc v) acc

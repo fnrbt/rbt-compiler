@@ -6,7 +6,7 @@ open Js.Compile.BaselineIR
 open Js.Lang.Parser
 open Js.Runtime.Context
 open Js.Runtime.Heap
-open Js.Runtime.NetRuntime
+open Js.Runtime.LegacyManagedRuntime
 open Js.Runtime.ObjectDef
 open Js.Value.Tagged
 open System.Collections.Generic
@@ -317,7 +317,7 @@ let private allocFrame (scope: ScopeLayout) (parent: Frame option) (thisValue: i
         scope.Slots
         |> List.fold (fun maxSlot (_, slot, _) -> max maxSlot (slot + 1)) 0
     let rootStart =
-        Js.Runtime.NetRuntime.pushTemporaryRoots
+        Js.Runtime.Roots.pushTemporaryRoots
             (Array.append [| thisValue |] (Array.create slotCount (int64 jsUndefined)))
     {
         Scope = scope
@@ -339,7 +339,7 @@ let private releaseFrame (frame: Frame) =
             frame.SharedStorage
             frame.Scope.NeedsEnvironment
     if not frame.SharedStorage && not frame.Scope.NeedsEnvironment then
-        Js.Runtime.NetRuntime.popTemporaryRoots frame.RootStart
+        Js.Runtime.Roots.popTemporaryRoots frame.RootStart
 
 let private retainFrameChain (frameOpt: Frame option) =
     let mutable cur = frameOpt
@@ -352,13 +352,13 @@ let private retainFrameChain (frameOpt: Frame option) =
                 cur.Value.SharedStorage
         if not cur.Value.SharedStorage then
             cur.Value.SharedStorage <- true
-            Js.Runtime.NetRuntime.pinTemporaryRoots cur.Value.RootStart (1 + cur.Value.Locals.Length)
+            Js.Runtime.Roots.pinTemporaryRoots cur.Value.RootStart (1 + cur.Value.Locals.Length)
         cur <- cur.Value.Parent
 
 let private setFrameThis (frame: Frame) (value: int64) =
-    let value = Js.Runtime.NetRuntime.normalizeForwardedHeapValue value
+    let value = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue value
     frame.ThisValue <- value
-    Js.Runtime.NetRuntime.writeTemporaryRoot frame.RootStart value
+    Js.Runtime.Roots.writeTemporaryRoot frame.RootStart value
 
 let rec private resolveLocalSlot (frame: Frame) (slot: int) =
     if slot < 0 then
@@ -381,7 +381,7 @@ let rec private resolveLocalSlot (frame: Frame) (slot: int) =
         | _ -> frame, slot
 
 let private setFrameLocal (frame: Frame) (slot: int) (value: int64) =
-    let value = Js.Runtime.NetRuntime.normalizeForwardedHeapValue value
+    let value = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue value
     let targetFrame, targetSlot = resolveLocalSlot frame slot
     if targetSlot < 0 || targetSlot >= targetFrame.Locals.Length then
         // Temporary bring-up guard: stale capture/local slot maps can surface during
@@ -392,7 +392,7 @@ let private setFrameLocal (frame: Frame) (slot: int) (value: int64) =
         if current <> value then
             targetFrame.Locals.[targetSlot] <- value
             try
-                Js.Runtime.NetRuntime.writeTemporaryRoot (targetFrame.RootStart + targetSlot + 1) value
+                Js.Runtime.Roots.writeTemporaryRoot (targetFrame.RootStart + targetSlot + 1) value
             with ex ->
                 // Temporary bring-up guard: stale root spans can lag slot redirects in runtime-exec.
                 // Keep execution moving and rely on subsequent materialization paths.
@@ -468,10 +468,10 @@ let private setFrameLocal (frame: Frame) (slot: int) (value: int64) =
             targetFrame.Scope.Slots
             |> List.tryPick (fun (name, candidateSlot, _) ->
                 if name = "r" && candidateSlot >= 0 && candidateSlot < targetFrame.Locals.Length then
-                    Some (Js.Runtime.NetRuntime.normalizeForwardedHeapValue targetFrame.Locals.[candidateSlot])
+                    Some (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue targetFrame.Locals.[candidateSlot])
                 else None)
             |> Option.map (fun bits ->
-                try Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 bits))
+                try Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 bits))
                 with _ -> sprintf "<bits:%d>" bits)
             |> Option.defaultValue "<no-r>"
         eprintfn "[bre-11775-C-write] frame=%d root=%d prop=%s value=%d"
@@ -633,7 +633,7 @@ let private parseJsStringNumber (text: string) =
             Double.NaN
 
 let private tryReadHeapTagBits (bits: int64) =
-    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
     let raw = int32 bits
     if Js.Value.Tagged.isHeap raw && raw <> 0 then
         let heap = Js.Runtime.Heap.get()
@@ -650,7 +650,7 @@ let private tryReadHeapTagBits (bits: int64) =
         None
 
 let private valueToConcatStringBits (bits: int64) =
-    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
     let raw = int32 bits
     if bits = int64 jsUndefined then "undefined"
     elif bits = int64 jsNull then "null"
@@ -671,7 +671,7 @@ let private isStringBitsSafe (bits: int64) =
     | None -> false
 
 let private isNumberBitsSafe (bits: int64) =
-    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
     let raw = int32 bits
     Js.Value.Tagged.isSmi raw
     || (match tryReadHeapTagBits bits with
@@ -679,7 +679,7 @@ let private isNumberBitsSafe (bits: int64) =
         | None -> false)
 
 let private tryGetClosureFuncIdx (bits: int64) =
-    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
     match tryReadHeapTagBits bits with
     | Some tag when tag = int HeapTag.Function ->
         try
@@ -691,7 +691,7 @@ let private tryGetClosureFuncIdx (bits: int64) =
     | _ -> None
 
 let private numberToDoubleBitsSafe (bits: int64) =
-    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
     let raw = int32 bits
     if Js.Value.Tagged.isSmi raw then
         float (Js.Value.Tagged.smiValue raw)
@@ -722,7 +722,7 @@ let private describeThrownBits (bits: int64) =
     | None, None -> sprintf "%s (bits=%d)" display bits
 
 let private normalizeForwardedBits (bits: int64) =
-    let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+    let normalized = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
     // Temporary baseline bring-up guard:
     // shared/runtime-backed paths occasionally surface raw 0 for a missing/invalid
     // JS value. Zero is not a valid tagged JS value here, so normalize it to
@@ -761,16 +761,16 @@ let private tryDecodePropertyNameBits (keyBits: int64) =
     else
         let hiddenKeyBits =
             try
-                let hidden = Js.Runtime.NetRuntime.tryGetHiddenSymbolKey keyBits |> normalizeForwardedBits
+                let hidden = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSymbolKey keyBits |> normalizeForwardedBits
                 if hidden <> 0L && hidden <> int64 jsUndefined && hidden <> int64 jsNull then hidden
-                else Js.Runtime.NetRuntime.tryGetNamedPropertyNoAlloc keyBits "__symKey" |> normalizeForwardedBits
+                else Js.Runtime.LegacyManagedRuntime.tryGetNamedPropertyNoAlloc keyBits "__symKey" |> normalizeForwardedBits
             with _ ->
                 int64 jsUndefined
         if hiddenKeyBits <> 0L && hiddenKeyBits <> int64 jsUndefined && hiddenKeyBits <> int64 jsNull then
             Some (valueToStringBits hiddenKeyBits)
         elif Js.Value.Tagged.isHeap raw && raw <> 0 then
             try
-                Some (Js.Runtime.NetRuntime.valueToString (JsValue.FromBits raw))
+                Some (Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits raw))
             with _ ->
                 None
         else
@@ -839,7 +839,7 @@ let private safeSharedGetByName (objBits: int64) (name: string) =
         if not hasSharedNamedPropertySurface then
             int64 jsUndefined
         elif name = "__proto__" then
-            Js.Runtime.NetRuntime.tryGetDirectPrototypeBits objBits
+            Js.Runtime.LegacyManagedRuntime.tryGetDirectPrototypeBits objBits
             |> Option.defaultValue (int64 jsNull)
             |> normalizeForwardedBits
         elif name = "__proto_shadow__" then
@@ -849,11 +849,11 @@ let private safeSharedGetByName (objBits: int64) (name: string) =
             // Bridge internals still execute through ordinary property reads in
             // runtime-exec. Store the handle in an engine-hidden slot so it does
             // not need to exist as an enumerable/collidable object property.
-            Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.HostHandle
+            Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.HostHandle
             |> normalizeForwardedBits
         elif name = "length" then
             if isString then
-                int64 (mkSmi ((Js.Runtime.NetRuntime.valueToString value).Length))
+                int64 (mkSmi ((Js.Runtime.LegacyManagedRuntime.valueToString value).Length))
             elif isArray then
                 let absPtr = nativeint (heapAbsolute (int32 objBits))
                 let headerTag = int64 (Marshal.ReadInt32(absPtr)) &&& 0xFFL
@@ -866,35 +866,35 @@ let private safeSharedGetByName (objBits: int64) (name: string) =
                             let header = Marshal.ReadInt32(fwdPtr)
                             int64 (mkSmi ((header >>> 16) &&& 0xFFFF))
                         else
-                            Js.Runtime.NetRuntime.getNamedProperty objBits name |> normalizeForwardedBits
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits name |> normalizeForwardedBits
                     else
-                        Js.Runtime.NetRuntime.getNamedProperty objBits name |> normalizeForwardedBits
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits name |> normalizeForwardedBits
                 elif headerTag = int64 HeapTag.Array then
                     let header = Marshal.ReadInt32(absPtr)
                     int64 (mkSmi ((header >>> 16) &&& 0xFFFF))
                 else
-                    Js.Runtime.NetRuntime.getNamedProperty objBits name |> normalizeForwardedBits
+                    Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits name |> normalizeForwardedBits
             else
-                Js.Runtime.NetRuntime.getNamedProperty objBits name |> normalizeForwardedBits
+                Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits name |> normalizeForwardedBits
         elif isString then
             match Int32.TryParse(name) with
             | true, idx when idx >= 0 ->
-                let s = Js.Runtime.NetRuntime.valueToString value
+                let s = Js.Runtime.LegacyManagedRuntime.valueToString value
                 if idx < s.Length then
                     int64 ((allocStringValue (string s.[idx])).Bits)
                 else
                     int64 jsUndefined
             | _ ->
-                Js.Runtime.NetRuntime.getNamedProperty objBits name |> normalizeForwardedBits
+                Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits name |> normalizeForwardedBits
         elif isArray then
             match Int32.TryParse(name) with
             | true, idx when idx >= 0 ->
                 tryDenseArrayItem idx
-                |> Option.defaultValue (Js.Runtime.NetRuntime.getNamedProperty objBits name |> normalizeForwardedBits)
+                |> Option.defaultValue (Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits name |> normalizeForwardedBits)
             | _ ->
-                Js.Runtime.NetRuntime.getNamedProperty objBits name |> normalizeForwardedBits
+                Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits name |> normalizeForwardedBits
         else
-            Js.Runtime.NetRuntime.getNamedProperty objBits name
+            Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits name
             |> normalizeForwardedBits
     with _ ->
         int64 jsUndefined
@@ -916,13 +916,13 @@ let private syncManagedHeapFromContext () =
         Js.Runtime.Heap.syncWithJitAllocPtr (nativeint jitAllocPtr)
 
 let private rootResultAcrossManagedSync (resultBits: int64) =
-    let start = Js.Runtime.NetRuntime.pushTemporaryRoots [| resultBits |]
+    let start = Js.Runtime.Roots.pushTemporaryRoots [| resultBits |]
     try
         syncManagedHeapFromContext ()
-        let rooted = Js.Runtime.NetRuntime.readTemporaryRoots start 1
+        let rooted = Js.Runtime.Roots.readTemporaryRoots start 1
         rooted.[0] |> normalizeForwardedBits
     finally
-        Js.Runtime.NetRuntime.popTemporaryRoots start
+        Js.Runtime.Roots.popTemporaryRoots start
 
 let private invokeManagedObjGetByName (jit: JitCompiler) (objBits: int64) (nameBits: int64) =
     try
@@ -970,7 +970,7 @@ let private invokeManagedObjGetByName (jit: JitCompiler) (objBits: int64) (nameB
                         let v = JsValue.FromBits(int32 (normalizeForwardedBits bits))
                         v.IsObject || v.IsArray || v.IsFunction
                     let hiddenObjLike slot =
-                        try isObjLike (Js.Runtime.NetRuntime.tryGetHiddenSlot objBits slot)
+                        try isObjLike (Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits slot)
                         with _ -> false
                     hiddenObjLike HiddenSlot.MapKeys
                     || hiddenObjLike HiddenSlot.MapValues
@@ -1090,7 +1090,7 @@ let private invokeManagedFnApply (jit: JitCompiler) (calleeBits: int64) (thisBit
                 try valueToStringBits bits
                 with _ -> "<display-error>"
             let handle =
-                try Js.Runtime.NetRuntime.tryGetHiddenSlot bits HiddenSlot.HostHandle |> normalizeForwardedBits
+                try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits HiddenSlot.HostHandle |> normalizeForwardedBits
                 with _ -> int64 jsUndefined
             sprintf "bits=%d arr=%b obj=%b fn=%b str=%b undef=%b handle=%d disp=%s"
                 bits v.IsArray v.IsObject v.IsFunction v.IsString v.IsUndefined handle disp
@@ -1144,7 +1144,7 @@ let private withRootedFrames (frame: Frame option) (extraRoots: int64 list) (act
     for v in extraRoots do
         rootValues.[pos] <- v
         pos <- pos + 1
-    let start = Js.Runtime.NetRuntime.pushTemporaryRoots rootValues
+    let start = Js.Runtime.Roots.pushTemporaryRoots rootValues
     let mutable result = Unchecked.defaultof<'T>
     let mutable caught: exn option = None
     try
@@ -1153,10 +1153,10 @@ let private withRootedFrames (frame: Frame option) (extraRoots: int64 list) (act
         if System.Environment.GetEnvironmentVariable("JS_TRACE_ROOTED_EX") = "1" then
             eprintfn "[bre-rooted-ex] %s" (ex.ToString())
         caught <- Some ex
-    let updated = Js.Runtime.NetRuntime.readTemporaryRoots start rootValues.Length
-    Js.Runtime.NetRuntime.popTemporaryRoots start
+    let updated = Js.Runtime.Roots.readTemporaryRoots start rootValues.Length
+    Js.Runtime.Roots.popTemporaryRoots start
     for f in frames do
-        let liveRoots = Js.Runtime.NetRuntime.readTemporaryRoots f.RootStart (1 + f.Locals.Length)
+        let liveRoots = Js.Runtime.Roots.readTemporaryRoots f.RootStart (1 + f.Locals.Length)
         f.ThisValue <- liveRoots.[0]
         for i = 0 to f.Locals.Length - 1 do
             f.Locals.[i] <- liveRoots.[i + 1]
@@ -1181,7 +1181,7 @@ let private withRootedFramesAndValues (frame: Frame option) (extraRoots: int64 l
     for v in extraRoots do
         rootValues.[pos] <- v
         pos <- pos + 1
-    let start = Js.Runtime.NetRuntime.pushTemporaryRoots rootValues
+    let start = Js.Runtime.Roots.pushTemporaryRoots rootValues
     let mutable result = Unchecked.defaultof<'T>
     let mutable caught: exn option = None
     try
@@ -1190,10 +1190,10 @@ let private withRootedFramesAndValues (frame: Frame option) (extraRoots: int64 l
         if System.Environment.GetEnvironmentVariable("JS_TRACE_ROOTED_EX") = "1" then
             eprintfn "[bre-rooted-ex] %s" (ex.ToString())
         caught <- Some ex
-    let updated = Js.Runtime.NetRuntime.readTemporaryRoots start rootValues.Length
-    Js.Runtime.NetRuntime.popTemporaryRoots start
+    let updated = Js.Runtime.Roots.readTemporaryRoots start rootValues.Length
+    Js.Runtime.Roots.popTemporaryRoots start
     for f in frames do
-        let liveRoots = Js.Runtime.NetRuntime.readTemporaryRoots f.RootStart (1 + f.Locals.Length)
+        let liveRoots = Js.Runtime.Roots.readTemporaryRoots f.RootStart (1 + f.Locals.Length)
         f.ThisValue <- liveRoots.[0]
         for i = 0 to f.Locals.Length - 1 do
             f.Locals.[i] <- liveRoots.[i + 1]
@@ -1775,7 +1775,7 @@ let private traceNonCallableIfEnabled (frame: Frame) (calleeExpr: Expr) (calleeB
             try getNamedProperty thisBits "resolve"
             with _ -> int64 jsUndefined
         let thisResolveNoAllocBits =
-            try Js.Runtime.NetRuntime.tryGetNamedPropertyNoAlloc thisBits "resolve"
+            try Js.Runtime.LegacyManagedRuntime.tryGetNamedPropertyNoAlloc thisBits "resolve"
             with _ -> int64 jsUndefined
         let thisResolveDisplay =
             try valueToStringBits thisResolveBits
@@ -1787,7 +1787,7 @@ let private traceNonCallableIfEnabled (frame: Frame) (calleeExpr: Expr) (calleeB
             try getNamedProperty thisBits "keys"
             with _ -> int64 jsUndefined
         let thisKeysNoAllocBits =
-            try Js.Runtime.NetRuntime.tryGetNamedPropertyNoAlloc thisBits "keys"
+            try Js.Runtime.LegacyManagedRuntime.tryGetNamedPropertyNoAlloc thisBits "keys"
             with _ -> int64 jsUndefined
         let thisKeysDisplay =
             try valueToStringBits thisKeysBits
@@ -1840,7 +1840,7 @@ let private tryGetOwnNamedProperty (ctx: RuntimeExecContext) (objBits: int64) (n
         | "__bre_styleObj" -> Some HiddenSlot.StyleObject
         | _ -> None
     let tryReadHiddenSlot slot =
-        let bits = Js.Runtime.NetRuntime.tryGetHiddenSlot objBits slot |> normalizeForwardedBits
+        let bits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits slot |> normalizeForwardedBits
         if bits <> 3L && bits <> int64 jsUndefined then Some bits else None
     let objectLike =
         match tryReadHeapTagBits objBits with
@@ -1857,14 +1857,14 @@ let private tryGetOwnNamedProperty (ctx: RuntimeExecContext) (objBits: int64) (n
             tryReadHiddenSlot slot
             |> Option.orElseWith (fun () ->
                 // Transitional fallback while legacy wrappers still carry string keys.
-                let valueBits = Js.Runtime.NetRuntime.tryGetNamedPropertyNoAlloc objBits name
+                let valueBits = Js.Runtime.LegacyManagedRuntime.tryGetNamedPropertyNoAlloc objBits name
                 let valueBits =
                     match ctx.Jit with
                     | Some jit when valueBits = 7L -> Js.Compile.Compile.invokeAccessorGetterManaged jit
                     | _ -> valueBits
                 if valueBits <> 3L && valueBits <> int64 jsUndefined then Some valueBits else None)
         | None ->
-            let valueBits = Js.Runtime.NetRuntime.tryGetNamedPropertyNoAlloc objBits name
+            let valueBits = Js.Runtime.LegacyManagedRuntime.tryGetNamedPropertyNoAlloc objBits name
             let valueBits =
                 match ctx.Jit with
                 | Some jit when valueBits = 7L -> Js.Compile.Compile.invokeAccessorGetterManaged jit
@@ -1875,13 +1875,13 @@ let private setOwnNamedProperty (ctx: RuntimeExecContext) (objBits: int64) (name
     let objBits = safeNormalizeForwardedBits objBits
     let valueBits = normalizeForwardedBits valueBits
     match name with
-    | "__proto_shadow__" -> Js.Runtime.NetRuntime.setHiddenSlot objBits HiddenSlot.ProtoShadow valueBits
-    | "__h" -> Js.Runtime.NetRuntime.setHiddenSlot objBits HiddenSlot.HostHandle valueBits
-    | "__breClosureId" -> Js.Runtime.NetRuntime.setHiddenSlot objBits HiddenSlot.ClosureId valueBits
-    | "__bre_styleTarget" -> Js.Runtime.NetRuntime.setHiddenSlot objBits HiddenSlot.StyleTarget valueBits
-    | "__bre_computedStyleTarget" -> Js.Runtime.NetRuntime.setHiddenSlot objBits HiddenSlot.ComputedStyleTarget valueBits
-    | "__bre_styleObj" -> Js.Runtime.NetRuntime.setHiddenSlot objBits HiddenSlot.StyleObject valueBits
-    | _ -> Js.Runtime.NetRuntime.setNamedPropertySafe objBits name valueBits
+    | "__proto_shadow__" -> Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits HiddenSlot.ProtoShadow valueBits
+    | "__h" -> Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits HiddenSlot.HostHandle valueBits
+    | "__breClosureId" -> Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits HiddenSlot.ClosureId valueBits
+    | "__bre_styleTarget" -> Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits HiddenSlot.StyleTarget valueBits
+    | "__bre_computedStyleTarget" -> Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits HiddenSlot.ComputedStyleTarget valueBits
+    | "__bre_styleObj" -> Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits HiddenSlot.StyleObject valueBits
+    | _ -> Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits name valueBits
 
 let private isEngineHiddenName = function
     | "__proto_shadow__"
@@ -1963,7 +1963,7 @@ let private wrapBridgeHandle (ctx: RuntimeExecContext) (handleBits: int64) (prot
                         SlotCapacity = Some 16
                         Properties = []
                     }
-                Js.Runtime.NetRuntime.setHiddenSlot objBits HiddenSlot.HostHandle handleBits
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits HiddenSlot.HostHandle handleBits
                 defineProperty objBits { Name = "__h"; Value = handleBits; Flags = PropertyFlags.frozen }
                 ctx.BridgeWrapperCache.[cacheKey] <- objBits
                 objBits
@@ -2397,7 +2397,7 @@ let private isCollectionBackedObject (objBits: int64) =
         let v = JsValue.FromBits(int32 (normalizeForwardedBits bits))
         v.IsObject || v.IsArray || v.IsFunction
     let hiddenObjLike slot =
-        try hasObjLike (Js.Runtime.NetRuntime.tryGetHiddenSlot objBits slot)
+        try hasObjLike (Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits slot)
         with _ -> false
     hiddenObjLike HiddenSlot.MapKeys
     || hiddenObjLike HiddenSlot.MapValues
@@ -2412,7 +2412,7 @@ let private tryCanonicalWeakMapMethod (ctx: RuntimeExecContext) (objBits: int64)
     else
         let hasHidden slot =
             try
-                let bits = Js.Runtime.NetRuntime.tryGetHiddenSlot objBits slot |> normalizeForwardedBits
+                let bits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits slot |> normalizeForwardedBits
                 bits <> 0L && bits <> int64 jsUndefined && bits <> int64 jsNull
             with _ -> false
         let hasKeys = hasHidden HiddenSlot.WeakMapKeys
@@ -2421,20 +2421,20 @@ let private tryCanonicalWeakMapMethod (ctx: RuntimeExecContext) (objBits: int64)
             None
         else
             let protoBits =
-                Js.Runtime.NetRuntime.tryGetDirectPrototypeBits objBits
+                Js.Runtime.LegacyManagedRuntime.tryGetDirectPrototypeBits objBits
                 |> Option.defaultValue (int64 jsUndefined)
                 |> normalizeForwardedBits
             let weakMapProtoBits =
-                match Js.Runtime.NetRuntime.tryGetGlobal "__WeakMapCtor" with
+                match Js.Runtime.LegacyManagedRuntime.tryGetGlobal "__WeakMapCtor" with
                 | Some ctorBits when ctorBits <> 0L && ctorBits <> int64 jsUndefined ->
-                    Js.Runtime.NetRuntime.getNamedProperty ctorBits "prototype"
+                    Js.Runtime.LegacyManagedRuntime.getNamedProperty ctorBits "prototype"
                     |> normalizeForwardedHeapValue
                 | _ -> int64 jsUndefined
             if protoBits <> 0L && protoBits <> int64 jsUndefined && protoBits = weakMapProtoBits then
                 match name with
-                | "set" -> Js.Runtime.NetRuntime.tryGetGlobal "__WeakMapSetFn"
-                | "get" -> Js.Runtime.NetRuntime.tryGetGlobal "__WeakMapGetFn"
-                | "has" -> Js.Runtime.NetRuntime.tryGetGlobal "__WeakMapHasFn"
+                | "set" -> Js.Runtime.LegacyManagedRuntime.tryGetGlobal "__WeakMapSetFn"
+                | "get" -> Js.Runtime.LegacyManagedRuntime.tryGetGlobal "__WeakMapGetFn"
+                | "has" -> Js.Runtime.LegacyManagedRuntime.tryGetGlobal "__WeakMapHasFn"
                 | _ -> None
             else
                 None
@@ -2442,10 +2442,10 @@ let private tryCanonicalWeakMapMethod (ctx: RuntimeExecContext) (objBits: int64)
 let private tryGetWeakMapStorage (ctx: RuntimeExecContext) (objBits: int64) =
     let objBits = normalizeForwardedBits objBits
     let hiddenKeys =
-        try Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.WeakMapKeys |> normalizeForwardedBits
+        try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.WeakMapKeys |> normalizeForwardedBits
         with _ -> int64 jsUndefined
     let hiddenVals =
-        try Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.WeakMapValues |> normalizeForwardedBits
+        try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.WeakMapValues |> normalizeForwardedBits
         with _ -> int64 jsUndefined
     let keysOpt =
         if hiddenKeys <> 0L && hiddenKeys <> int64 jsUndefined && hiddenKeys <> int64 jsNull then Some hiddenKeys
@@ -2506,7 +2506,7 @@ let private getPrototypeBitsDirect (ctx: RuntimeExecContext) (objBits: int64) =
             if localShadowBits <> int64 jsUndefined then
                 localShadowBits
             else
-                Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.ProtoShadow
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.ProtoShadow
                 |> normalizeForwardedBits
                 |> fun bits -> if isObjectLikeBits bits then bits else int64 jsUndefined
         if shouldTraceProtoOps() && shadowProtoBits <> int64 jsUndefined then
@@ -2515,7 +2515,7 @@ let private getPrototypeBitsDirect (ctx: RuntimeExecContext) (objBits: int64) =
             shadowProtoBits
         else
         let sharedProtoBits =
-            Js.Runtime.NetRuntime.tryGetDirectPrototypeBits objBits
+            Js.Runtime.LegacyManagedRuntime.tryGetDirectPrototypeBits objBits
             |> Option.defaultValue (int64 jsNull)
             |> normalizeForwardedBits
         if shouldTraceProtoOps() then
@@ -2587,7 +2587,7 @@ let private setPrototypeBitsDirect (ctx: RuntimeExecContext) (targetBits: int64)
     elif tryGetOwnNamedProperty ctx targetBits "__h" |> Option.isSome then
         // Keep host-wrapper prototype mutation in the shared runtime property
         // model so all execution modes observe the same shadow prototype.
-        Js.Runtime.NetRuntime.setHiddenSlot targetBits HiddenSlot.ProtoShadow protoBits
+        Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits HiddenSlot.ProtoShadow protoBits
         targetBits
     else
         Js.Runtime.ObjectDef.applyObjectSetPrototypeOf targetBits protoBits
@@ -2598,7 +2598,7 @@ let rec private makeManagedClosureValue (jit: JitCompiler) (debugName: string) (
 
 let private synthesizeClassListObject (ctx: RuntimeExecContext) (objBits: int64) =
     let cachedBits =
-        try Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.ClassListObject |> normalizeForwardedBits
+        try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.ClassListObject |> normalizeForwardedBits
         with _ -> int64 jsUndefined
     if cachedBits <> 0L && cachedBits <> int64 jsUndefined && cachedBits <> int64 jsNull then
         cachedBits
@@ -2651,12 +2651,12 @@ let private synthesizeClassListObject (ctx: RuntimeExecContext) (objBits: int64)
         defineProperty classListBits { Name = "remove"; Value = removeFn; Flags = PropertyFlags.data }
         defineProperty classListBits { Name = "contains"; Value = containsFn; Flags = PropertyFlags.data }
         defineProperty classListBits { Name = "toggle"; Value = toggleFn; Flags = PropertyFlags.data }
-        Js.Runtime.NetRuntime.setHiddenSlot objBits HiddenSlot.ClassListObject classListBits
+        Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits HiddenSlot.ClassListObject classListBits
         classListBits
 
 let private synthesizeBridgeHostMethod (ctx: RuntimeExecContext) (objBits: int64) (name: string) =
     let hiddenHandleBits =
-        try Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.HostHandle |> normalizeForwardedBits
+        try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.HostHandle |> normalizeForwardedBits
         with _ -> int64 jsUndefined
     let looksLikeHeapObject = Js.Value.Tagged.isHeap (int32 objBits) && objBits <> 0L
     match ctx.Jit, (hiddenHandleBits <> 3L && hiddenHandleBits <> int64 jsUndefined) || looksLikeHeapObject with
@@ -2741,7 +2741,7 @@ let private synthesizeBridgeHostMethod (ctx: RuntimeExecContext) (objBits: int64
                         match tryPropertyKeyName ctx propBits with
                         | Some propName ->
                             let ownBits =
-                                try Js.Runtime.NetRuntime.tryGetNamedPropertyNoAlloc thisBits propName |> normalizeForwardedBits
+                                try Js.Runtime.LegacyManagedRuntime.tryGetNamedPropertyNoAlloc thisBits propName |> normalizeForwardedBits
                                 with _ -> int64 jsUndefined
                             if ownBits <> 3L && ownBits <> int64 jsUndefined then int64 jsTrue else int64 jsFalse
                         | None ->
@@ -2765,7 +2765,7 @@ let private synthesizeStyleObject (ctx: RuntimeExecContext) (objBits: int64) =
                     SlotCapacity = Some 16
                     Properties = []
                 }
-            Js.Runtime.NetRuntime.setHiddenSlot styleBits HiddenSlot.StyleTarget handleBits
+            Js.Runtime.LegacyManagedRuntime.setHiddenSlot styleBits HiddenSlot.StyleTarget handleBits
             setOwnNamedProperty ctx objBits "__bre_styleObj" styleBits
             styleBits
 
@@ -2805,7 +2805,7 @@ let private synthesizeChildrenObject (ctx: RuntimeExecContext) (objBits: int64) 
         childrenBits
 
 let private tryGetBridgeHandleBits (ctx: RuntimeExecContext) (objBits: int64) =
-    let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.HostHandle |> normalizeForwardedBits
+    let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.HostHandle |> normalizeForwardedBits
     if hiddenBits <> 3L && hiddenBits <> int64 jsUndefined then
         Some hiddenBits
     else
@@ -2855,7 +2855,7 @@ let private tryGetBaselineClosureId (ctx: RuntimeExecContext) (objBits: int64) =
                 // Closure-id probing must stay non-allocating. A normal shared
                 // function property read can create a companion object, which
                 // perturbs heap pressure and changes call-dispatch behavior.
-                let bits = Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits HiddenSlot.ClosureId |> normalizeForwardedBits
+                let bits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits HiddenSlot.ClosureId |> normalizeForwardedBits
                 let raw = int32 bits
                 if Js.Value.Tagged.isSmi raw then Some (Js.Value.Tagged.smiValue raw) else None
             with _ ->
@@ -2871,7 +2871,7 @@ let private tryGetBaselineClosureId (ctx: RuntimeExecContext) (objBits: int64) =
     | Some id -> Some id
     | None ->
         let fromPrototype =
-            let protoBits = Js.Runtime.NetRuntime.tryGetNamedPropertyNoAlloc objBits "prototype" |> normalizeForwardedBits
+            let protoBits = Js.Runtime.LegacyManagedRuntime.tryGetNamedPropertyNoAlloc objBits "prototype" |> normalizeForwardedBits
             if isObjectLikeBits protoBits then
                 tryReadClosureIdFromTarget protoBits
             else
@@ -2880,7 +2880,7 @@ let private tryGetBaselineClosureId (ctx: RuntimeExecContext) (objBits: int64) =
         | Some id -> Some id
         | None ->
             try
-                let ctorBits = Js.Runtime.NetRuntime.tryGetNamedPropertyNoAlloc objBits "constructor" |> normalizeForwardedBits
+                let ctorBits = Js.Runtime.LegacyManagedRuntime.tryGetNamedPropertyNoAlloc objBits "constructor" |> normalizeForwardedBits
                 if isObjectLikeBits ctorBits then
                     tryReadClosureIdFromTarget ctorBits
                 else
@@ -2916,7 +2916,7 @@ let private synthesizeComputedStyleObject (ctx: RuntimeExecContext) (targetBits:
                 SlotCapacity = Some 24
                 Properties = []
             }
-        Js.Runtime.NetRuntime.setHiddenSlot styleBits HiddenSlot.ComputedStyleTarget handleBits
+        Js.Runtime.LegacyManagedRuntime.setHiddenSlot styleBits HiddenSlot.ComputedStyleTarget handleBits
         let getPropertyValueFn =
             makeManagedClosureValue jit "bre_computedStyle_getPropertyValue" (fun methodFrame ->
                 let thisBits = Js.Compile.Compile.MethodFrame.thisArg methodFrame
@@ -3007,7 +3007,7 @@ let private tryGetByShadowProto (ctx: RuntimeExecContext) (objBits: int64) (name
         None
     else
         let protoShadowBits =
-            Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.ProtoShadow
+            Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.ProtoShadow
             |> normalizeForwardedBits
         if runtimeExecTracePropsEnabled() && isTrackedPropName name then
             tracePropLoad "shadow-proto" objBits "__proto_shadow__" protoShadowBits
@@ -3320,7 +3320,7 @@ let private readName (frame: Frame) nameRef =
         if targetSlot >= 0 && targetSlot < targetFrame.Locals.Length then
             let rootBits =
                 try
-                    Js.Runtime.NetRuntime.readTemporaryRoots (targetFrame.RootStart + targetSlot + 1) 1
+                    Js.Runtime.Roots.readTemporaryRoots (targetFrame.RootStart + targetSlot + 1) 1
                     |> fun roots -> roots.[0]
                     |> normalizeForwardedBits
                 with _ ->
@@ -3392,10 +3392,10 @@ let private readName (frame: Frame) nameRef =
                 targetFrame.Scope.Slots
                 |> List.tryPick (fun (name, candidateSlot, _) ->
                     if name = "r" && candidateSlot >= 0 && candidateSlot < targetFrame.Locals.Length then
-                        Some (Js.Runtime.NetRuntime.normalizeForwardedHeapValue targetFrame.Locals.[candidateSlot])
+                        Some (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue targetFrame.Locals.[candidateSlot])
                     else None)
                 |> Option.map (fun bits ->
-                    try Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 bits))
+                    try Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 bits))
                     with _ -> sprintf "<bits:%d>" bits)
                 |> Option.defaultValue "<no-r>"
             eprintfn "[bre-11775-C-read] frame=%d root=%d prop=%s value=%d"
@@ -3435,7 +3435,7 @@ let private readName (frame: Frame) nameRef =
             if isObjectLikeBits bits then
                 let keys =
                     try
-                        Js.Runtime.NetRuntime.enumerateEnumerableKeys bits
+                        Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys bits
                         |> Array.truncate 12
                         |> Array.map valueToStringBits
                         |> String.concat ","
@@ -3493,10 +3493,10 @@ let private readName (frame: Frame) nameRef =
                 targetFrame.Scope.Slots
                 |> List.tryPick (fun (name, candidateSlot, _) ->
                     if name = "r" && candidateSlot >= 0 && candidateSlot < targetFrame.Locals.Length then
-                        Some (Js.Runtime.NetRuntime.normalizeForwardedHeapValue targetFrame.Locals.[candidateSlot])
+                        Some (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue targetFrame.Locals.[candidateSlot])
                     else None)
                 |> Option.map (fun bits ->
-                    try Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 bits))
+                    try Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 bits))
                     with _ -> sprintf "<bits:%d>" bits)
                 |> Option.defaultValue "<no-r>"
             eprintfn "[bre-11775-C-capture] fromScope=%d frame=%d root=%d prop=%s value=%d"
@@ -3703,7 +3703,7 @@ let private writeObjectIndex (objBits: int64) (idx: int) (valueBits: int64) =
 let private tryFastMapSet (mapBits: int64) (keyBits: int64) (valueBits: int64) =
     try
         let hiddenStorage slot =
-            try Js.Runtime.NetRuntime.tryGetHiddenSlot mapBits slot |> normalizeForwardedBits
+            try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot mapBits slot |> normalizeForwardedBits
             with _ -> int64 jsUndefined
         let keysBits = hiddenStorage HiddenSlot.MapKeys
         let valsBits = hiddenStorage HiddenSlot.MapValues
@@ -3980,7 +3980,7 @@ let rec private evalFunctionBody (ctx: RuntimeExecContext) (parentFrame: Frame o
                                 let keys =
                                     if v.IsObject || v.IsFunction || v.IsArray then
                                         try
-                                            Js.Runtime.NetRuntime.enumerateEnumerableKeys bits
+                                            Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys bits
                                             |> Array.truncate 8
                                             |> Array.map valueToStringBits
                                             |> String.concat ","
@@ -4250,7 +4250,7 @@ let rec private evalFunctionBody (ctx: RuntimeExecContext) (parentFrame: Frame o
                         | Some scopeId when fn.Scope.ScopeId = scopeId ->
                             let keys =
                                 try
-                                    Js.Runtime.NetRuntime.enumerateEnumerableKeys thisBits
+                                    Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys thisBits
                                     |> Array.truncate 16
                                     |> Array.map valueToStringBits
                                     |> String.concat ","
@@ -4346,11 +4346,11 @@ and private ensureSharedClosureDispatcher (ctx: RuntimeExecContext) (jit: JitCom
                             if isObjectLikeBits bits then Some bits else None
                         | None -> None
                     let ownId =
-                        let bits = Js.Runtime.NetRuntime.tryGetHiddenSlot norm HiddenSlot.ClosureId |> normalizeForwardedBits
+                        let bits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot norm HiddenSlot.ClosureId |> normalizeForwardedBits
                         if bits = 3L || bits = int64 jsUndefined then None else Some bits
                     let sharedId =
                         try
-                            let bits = Js.Runtime.NetRuntime.tryGetHiddenSlot norm HiddenSlot.ClosureId |> normalizeForwardedBits
+                            let bits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot norm HiddenSlot.ClosureId |> normalizeForwardedBits
                             if bits = 3L || bits = int64 jsUndefined then None else Some bits
                         with _ ->
                             None
@@ -4395,7 +4395,7 @@ and private ensureSharedClosureDispatcher (ctx: RuntimeExecContext) (jit: JitCom
                             None
                         else
                             try
-                                Js.Runtime.NetRuntime.enumerateEnumerableKeys bits
+                                Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys bits
                                 |> Array.truncate 12
                                 |> Array.map valueToStringBits
                                 |> String.concat ","
@@ -4530,7 +4530,7 @@ and private makeFunctionValue (ctx: RuntimeExecContext) (parentFrame: Frame opti
                 | _ -> ()
             let closureId = ctx.NextClosureId
             ctx.NextClosureId <- ctx.NextClosureId + 1
-            Js.Runtime.NetRuntime.setHiddenSlot bits HiddenSlot.ClosureId (int64 (mkSmi closureId))
+            Js.Runtime.LegacyManagedRuntime.setHiddenSlot bits HiddenSlot.ClosureId (int64 (mkSmi closureId))
             if System.Environment.GetEnvironmentVariable("JS_TRACE_SCOPE_1865") = "1"
                && fn.Scope.ScopeId = 1865 then
                 eprintfn "[bre-1865-fn] bits=%d closureId=%d code=0x%X name=%s"
@@ -4841,7 +4841,7 @@ and private invokeCallableBits (ctx: RuntimeExecContext) (frame: Frame) (calleeE
                     with _ -> int64 jsUndefined
                 if isObjectLikeBits protoBits then
                     try
-                        Js.Runtime.NetRuntime.enumerateEnumerableKeys protoBits
+                        Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys protoBits
                         |> Array.isEmpty
                         |> not
                     with _ -> false
@@ -5295,7 +5295,7 @@ and private invokeCallableBits (ctx: RuntimeExecContext) (frame: Frame) (calleeE
                                   "weakSetItems", HiddenSlot.WeakSetItems ]
                                 |> List.map (fun (label, slot) ->
                                     let bits =
-                                        try Js.Runtime.NetRuntime.tryGetHiddenSlot arg0 slot |> normalizeForwardedBits
+                                        try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot arg0 slot |> normalizeForwardedBits
                                         with _ -> int64 jsUndefined
                                     let len =
                                         try getArrayLikeLength ctx bits
@@ -5350,7 +5350,7 @@ and private invokeCallableBits (ctx: RuntimeExecContext) (frame: Frame) (calleeE
         if traceFuncIdx = 1100 || traceFuncIdx = 1102 || traceFuncIdx = 1104 then
             let rv = JsValue.FromBits(int32 resultBits)
             let handleBits =
-                try Js.Runtime.NetRuntime.tryGetHiddenSlot resultBits HiddenSlot.HostHandle |> normalizeForwardedBits
+                try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot resultBits HiddenSlot.HostHandle |> normalizeForwardedBits
                 with _ -> int64 jsUndefined
             let display =
                 try valueToStringBits resultBits
@@ -5645,7 +5645,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
     | This ->
         let bits =
             try
-                Js.Runtime.NetRuntime.readTemporaryRoots frame.RootStart 1
+                Js.Runtime.Roots.readTemporaryRoots frame.RootStart 1
                 |> fun roots -> roots.[0]
                 |> normalizeForwardedBits
             with _ ->
@@ -5673,7 +5673,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         let styleMarker =
             if not preferSharedNamedRead
                && heapTag = int Js.Value.Tagged.HeapTag.Object then
-                let bits = Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.StyleTarget |> normalizeForwardedBits
+                let bits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.StyleTarget |> normalizeForwardedBits
                 if bits <> 3L && bits <> int64 jsUndefined then Some bits else None
             else
                 None
@@ -5716,10 +5716,10 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                                 }
                                 Js.Runtime.ObjectDef.linkConstructorAndPrototype normalizedObjBits protoBits
                                 let closureIdBits =
-                                    Js.Runtime.NetRuntime.tryGetHiddenSlot normalizedObjBits HiddenSlot.ClosureId
+                                    Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot normalizedObjBits HiddenSlot.ClosureId
                                     |> normalizeForwardedBits
                                 if closureIdBits <> int64 jsUndefined && closureIdBits <> 0L then
-                                    Js.Runtime.NetRuntime.setHiddenSlot protoBits HiddenSlot.ClosureId closureIdBits
+                                    Js.Runtime.LegacyManagedRuntime.setHiddenSlot protoBits HiddenSlot.ClosureId closureIdBits
                                     match tryGetBaselineClosure ctx normalizedObjBits with
                                     | Some closure -> ctx.FunctionClosuresByBits.[normalizeForwardedBits protoBits] <- closure
                                     | None -> ()
@@ -6004,7 +6004,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                     None
             let objKeys =
                 try
-                    Js.Runtime.NetRuntime.enumerateEnumerableKeys objBits
+                    Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys objBits
                     |> Array.truncate 16
                     |> Array.map valueToStringBits
                     |> String.concat ","
@@ -6316,11 +6316,11 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                     else -1
                 sprintf "tag=%d arr=%b obj=%b fn=%b str=%b num=%b bool=%b undef=%b" tag v.IsArray v.IsObject v.IsFunction v.IsString v.IsNumber v.IsBool v.IsUndefined
             let protoBits =
-                try Js.Runtime.NetRuntime.tryGetDirectPrototypeBits objBits |> Option.defaultValue (int64 jsUndefined)
+                try Js.Runtime.LegacyManagedRuntime.tryGetDirectPrototypeBits objBits |> Option.defaultValue (int64 jsUndefined)
                 with _ -> int64 jsUndefined
             let ownKeys bits =
                 try
-                    Js.Runtime.NetRuntime.enumerateEnumerableKeys bits
+                    Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys bits
                     |> Array.truncate 16
                     |> Array.map valueToStringBits
                     |> String.concat ","
@@ -6353,7 +6353,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                 sprintf "tag=%d arr=%b obj=%b fn=%b str=%b num=%b" tag v.IsArray v.IsObject v.IsFunction v.IsString v.IsNumber
             let ownKeys bits =
                 try
-                    Js.Runtime.NetRuntime.enumerateEnumerableKeys bits
+                    Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys bits
                     |> Array.truncate 12
                     |> Array.map valueToStringBits
                     |> String.concat ","
@@ -6425,22 +6425,22 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                     setGlobal name resizedBits
                 | LoadProp(baseExpr, Named baseName) ->
                     let baseBits = evalExpr ctx frame baseExpr
-                    Js.Runtime.NetRuntime.setNamedPropertySafe baseBits baseName resizedBits
+                    Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe baseBits baseName resizedBits
                 | LoadProp(baseExpr, Computed keyExpr) ->
                     let baseBits = evalExpr ctx frame baseExpr
                     let baseKeyBits = evalExpr ctx frame keyExpr
                     let baseKeyVal = JsValue.FromBits(int32 baseKeyBits)
                     if baseKeyVal.IsString then
-                        Js.Runtime.NetRuntime.setNamedPropertySafe baseBits (valueToStringBits baseKeyBits) resizedBits
+                        Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe baseBits (valueToStringBits baseKeyBits) resizedBits
                     else
                         match ctx.Jit with
                         | Some jit -> Js.Compile.Compile.invokeObjSetByValManaged jit baseBits baseKeyBits resizedBits |> ignore
                         | None -> Js.Runtime.Builtins.obj_set_by_val baseBits baseKeyBits resizedBits |> ignore
             else
-                Js.Runtime.NetRuntime.setNamedPropertySafe objBits name valueBits
+                Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits name valueBits
         | _ ->
             let styleTargetBits =
-                try Js.Runtime.NetRuntime.tryGetHiddenSlot objBits HiddenSlot.StyleTarget |> normalizeForwardedBits
+                try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits HiddenSlot.StyleTarget |> normalizeForwardedBits
                 with _ -> int64 jsUndefined
             let hasStyleTarget = styleTargetBits <> 3L && styleTargetBits <> int64 jsUndefined && styleTargetBits <> int64 jsNull
             match hasStyleTarget, ctx.Jit with
@@ -6456,8 +6456,8 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                     tryGetBridgeHandleBits ctx objBits |> Option.defaultValue (int64 jsUndefined)
                 Js.Compile.Compile.invokeBridgeSetTextContentManaged jit handleBits valueBits |> ignore
             | _, Some jit ->
-                Js.Runtime.NetRuntime.setNamedPropertySafe objBits name valueBits
-            | _, None -> Js.Runtime.NetRuntime.setNamedPropertySafe objBits name valueBits
+                Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits name valueBits
+            | _, None -> Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits name valueBits
         if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_ADDPROPS") = "1" && name = "addPropertiesHandler" then
             let readBack = getNamedProperty objBits name
             eprintfn "[bre-addprops-readback] obj=%d value=%d" objBits readBack
@@ -6510,13 +6510,13 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                     setGlobal name resizedBits
                 | LoadProp(baseExpr, Named name) ->
                     let baseBits = evalExpr ctx frame baseExpr
-                    Js.Runtime.NetRuntime.setNamedPropertySafe baseBits name resizedBits
+                    Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe baseBits name resizedBits
                 | LoadProp(baseExpr, Computed keyExpr) ->
                     let baseBits = evalExpr ctx frame baseExpr
                     let baseKeyBits = evalExpr ctx frame keyExpr
                     let baseKeyVal = JsValue.FromBits(int32 baseKeyBits)
                     if baseKeyVal.IsString then
-                        Js.Runtime.NetRuntime.setNamedPropertySafe baseBits (valueToStringBits baseKeyBits) resizedBits
+                        Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe baseBits (valueToStringBits baseKeyBits) resizedBits
                     else
                         match ctx.Jit with
                         | Some jit -> Js.Compile.Compile.invokeObjSetByValManaged jit baseBits baseKeyBits resizedBits |> ignore
@@ -6527,7 +6527,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
             | None ->
                 match tryPropertyKeyName ctx keyBits with
                 | Some keyName ->
-                    Js.Runtime.NetRuntime.setNamedPropertySafe objBits keyName valueBits
+                    Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits keyName valueBits
                 | None ->
                     match ctx.Jit with
                     | Some jit -> Js.Compile.Compile.invokeObjSetByValManaged jit objBits keyBits valueBits |> ignore
@@ -6536,7 +6536,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         | None ->
             match tryPropertyKeyName ctx keyBits with
             | Some keyName ->
-                Js.Runtime.NetRuntime.setNamedPropertySafe objBits keyName valueBits
+                Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits keyName valueBits
             | None ->
                 match ctx.Jit with
                 | Some jit -> Js.Compile.Compile.invokeObjSetByValManaged jit objBits keyBits valueBits |> ignore
@@ -6563,7 +6563,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                 |> materializeAccessorIfNeeded ctx
                 |> normalizeForwardedBits
             let newBits = computeNew oldBits |> normalizeForwardedBits
-            Js.Runtime.NetRuntime.setNamedPropertySafe objBits name newBits
+            Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits name newBits
             oldBits
         | LoadProp(obj, Computed key) ->
             let objBits = evalExpr ctx frame obj |> rootResultAcrossManagedSync |> normalizeForwardedBits
@@ -6582,7 +6582,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                 writeObjectIndex objBits idx newBits
             | None ->
                 match tryPropertyKeyName ctx keyBits with
-                | Some keyName -> Js.Runtime.NetRuntime.setNamedPropertySafe objBits keyName newBits
+                | Some keyName -> Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits keyName newBits
                 | None ->
                     match ctx.Jit with
                     | Some jit -> Js.Compile.Compile.invokeObjSetByValManaged jit objBits keyBits newBits |> ignore
@@ -6603,7 +6603,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
             let resultBits =
                 invokeDeleteHelper ctx frame "__obj_delete_by_name" (getGlobalThis ()) (boxString name)
             if resultBits = int64 jsTrue then
-                Js.Runtime.NetRuntime.removeGlobal name
+                Js.Runtime.LegacyManagedRuntime.removeGlobal name
             resultBits
         | Read(Local _)
         | Read(Capture _) ->
@@ -6825,7 +6825,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         let nameBits =
             try safeSharedGetByName ctorBits "is" |> materializeAccessorIfNeeded ctx |> normalizeForwardedBits
             with _ -> int64 jsUndefined
-        match Js.Runtime.NetRuntime.tryInvokeCustomElementDefineHook nameBits ctorBits (int64 jsUndefined) with
+        match Js.Runtime.LegacyManagedRuntime.tryInvokeCustomElementDefineHook nameBits ctorBits (int64 jsUndefined) with
         | Some resultBits -> resultBits
         | None ->
             let ceBits = getRuntimeGlobalValue "customElements" |> normalizeForwardedBits
@@ -6836,7 +6836,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         let nameBits = if argValues.Length > 0 then argValues.[0] else int64 jsUndefined
         let ctorBits = if argValues.Length > 1 then argValues.[1] else int64 jsUndefined
         let optionsBits = if argValues.Length > 2 then argValues.[2] else int64 jsUndefined
-        match Js.Runtime.NetRuntime.tryInvokeCustomElementDefineHook nameBits ctorBits optionsBits with
+        match Js.Runtime.LegacyManagedRuntime.tryInvokeCustomElementDefineHook nameBits ctorBits optionsBits with
         | Some resultBits -> resultBits
         | None ->
             let ceBits = getRuntimeGlobalValue "customElements" |> normalizeForwardedBits
@@ -6900,7 +6900,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                 if args.Length > 0 then evalExpr ctx frame args.[0] |> normalizeForwardedBits
                 else int64 jsUndefined
             let keys =
-                Js.Runtime.NetRuntime.enumerateEnumerableKeys targetBits
+                Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys targetBits
                 |> Array.map normalizeForwardedBits
             Js.Runtime.ObjectDef.arrayValue keys
         else
@@ -6917,7 +6917,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                 if args.Length > 0 then evalExpr ctx frame args.[0] |> normalizeForwardedBits
                 else int64 jsUndefined
             let keys =
-                Js.Runtime.NetRuntime.enumerateEnumerableKeys targetBits
+                Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys targetBits
                 |> Array.map normalizeForwardedBits
             let values =
                 keys
@@ -6940,7 +6940,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                 if args.Length > 0 then evalExpr ctx frame args.[0] |> normalizeForwardedBits
                 else int64 jsUndefined
             let keys =
-                Js.Runtime.NetRuntime.enumerateEnumerableKeys targetBits
+                Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys targetBits
                 |> Array.map normalizeForwardedBits
             let entries = ResizeArray<int64>()
             let traceEntries = System.Environment.GetEnvironmentVariable("JS_TRACE_OBJECT_ENTRIES") = "1"
@@ -6989,7 +6989,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
                 raise (RuntimeThrow (makeTypeErrorValue "Cannot convert undefined or null to object"))
             else
                 let keys =
-                    Js.Runtime.NetRuntime.enumerateEnumerableKeys targetBits
+                    Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys targetBits
                     |> Array.map normalizeForwardedBits
                 Js.Runtime.ObjectDef.arrayValue keys
         else
@@ -7107,30 +7107,30 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         if strictEqBits objBits objectBits || strictEqBits objBits reflectBits then
             let targetObj0 =
                 evalExpr ctx frame targetExpr
-                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             let sourceValues, rooted = evalExprListRooted ctx frame [ targetObj0 ] sourceExprs
-            let targetObj = rooted.[0] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let targetObj = rooted.[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             let mutable currentTarget = targetObj
             for sourceObj in sourceValues do
                 if sourceObj <> int64 jsUndefined && sourceObj <> int64 jsNull then
                     let rootStart =
-                        Js.Runtime.NetRuntime.pushTemporaryRoots
+                        Js.Runtime.Roots.pushTemporaryRoots
                             [| currentTarget; sourceObj |]
                     try
-                        let rooted = Js.Runtime.NetRuntime.readTemporaryRoots rootStart 2
+                        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 2
                         let liveTargetObj = rooted[0]
                         let liveSourceObj = rooted[1]
-                        let keys = Js.Runtime.NetRuntime.enumerateEnumerableKeys liveSourceObj
+                        let keys = Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys liveSourceObj
                         for keyBits in keys do
-                            let keyBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue keyBits
-                            let keyStr = Js.Runtime.NetRuntime.valueToString (JsValue.FromBits(int32 keyBits))
+                            let keyBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue keyBits
+                            let keyStr = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 keyBits))
                             let valueBits =
-                                Js.Runtime.NetRuntime.getNamedProperty liveSourceObj keyStr
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            Js.Runtime.NetRuntime.setNamedPropertySafe liveTargetObj keyStr valueBits
-                        currentTarget <- Js.Runtime.NetRuntime.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
+                                Js.Runtime.LegacyManagedRuntime.getNamedProperty liveSourceObj keyStr
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveTargetObj keyStr valueBits
+                        currentTarget <- Js.Runtime.Roots.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
                     finally
-                        Js.Runtime.NetRuntime.popTemporaryRoots rootStart
+                        Js.Runtime.Roots.popTemporaryRoots rootStart
             currentTarget
         else
             let calleeBits = evalExpr ctx frame (LoadProp(objExpr, Named "assign"))
@@ -7340,7 +7340,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
         let receiverBits = evalExpr ctx frame objExpr |> normalizeForwardedBits
         let keyBits = evalExpr ctx frame keyExpr |> normalizeForwardedBits
         let valueBits = evalExpr ctx frame valueExpr |> normalizeForwardedBits
-        if Js.Runtime.NetRuntime.tryWeakMapNativeSet receiverBits keyBits valueBits then
+        if Js.Runtime.LegacyManagedRuntime.tryWeakMapNativeSet receiverBits keyBits valueBits then
             receiverBits
         else
             match tryGetWeakMapStorage ctx receiverBits with
@@ -7363,7 +7363,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
     | Call(LoadProp(objExpr, Named "get"), Some thisExpr, [keyExpr]) when objExpr = thisExpr ->
         let receiverBits = evalExpr ctx frame objExpr |> normalizeForwardedBits
         let keyBits = evalExpr ctx frame keyExpr |> normalizeForwardedBits
-        match Js.Runtime.NetRuntime.tryWeakMapNativeGet receiverBits keyBits with
+        match Js.Runtime.LegacyManagedRuntime.tryWeakMapNativeGet receiverBits keyBits with
         | Some resultBits -> resultBits
         | None ->
             match tryGetWeakMapStorage ctx receiverBits with
@@ -7377,7 +7377,7 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
     | Call(LoadProp(objExpr, Named "has"), Some thisExpr, [keyExpr]) when objExpr = thisExpr ->
         let receiverBits = evalExpr ctx frame objExpr |> normalizeForwardedBits
         let keyBits = evalExpr ctx frame keyExpr |> normalizeForwardedBits
-        match Js.Runtime.NetRuntime.tryWeakMapNativeHas receiverBits keyBits with
+        match Js.Runtime.LegacyManagedRuntime.tryWeakMapNativeHas receiverBits keyBits with
         | Some found -> if found then int64 jsTrue else int64 jsFalse
         | None ->
             match tryGetWeakMapStorage ctx receiverBits with
@@ -7396,11 +7396,11 @@ and private evalExpr (ctx: RuntimeExecContext) (frame: Frame) = function
             // Shared bridge fast path: browser customElements.define is backed by
             // the native CE registry. Avoid the generic JS call wrapper in large
             // framework registration loops while preserving the same registry.
-            match Js.Runtime.NetRuntime.tryInvokeCustomElementDefineHook nameBits ctorBits optionsBits with
+            match Js.Runtime.LegacyManagedRuntime.tryInvokeCustomElementDefineHook nameBits ctorBits optionsBits with
             | Some resultBits -> resultBits
             | None ->
                 let hiddenDefineBits =
-                    try Js.Runtime.NetRuntime.tryGetHiddenSlot receiverBits HiddenSlot.CustomElementsDefine |> normalizeForwardedBits
+                    try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot receiverBits HiddenSlot.CustomElementsDefine |> normalizeForwardedBits
                     with _ -> int64 jsUndefined
                 let defineBits =
                     if hiddenDefineBits <> 0L && hiddenDefineBits <> int64 jsUndefined && hiddenDefineBits <> int64 jsNull then
@@ -8113,7 +8113,7 @@ and private tryEvalFastPairArrayAssignScope (ctx: RuntimeExecContext) (frame: Fr
                     let valueBits = readName frame (Capture(valueDepth, valueSlot)) |> normalizeForwardedBits
                     match tryPropertyKeyName ctx keyBits with
                     | Some keyName ->
-                        Js.Runtime.NetRuntime.setNamedPropertySafe objBits keyName valueBits
+                        Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits keyName valueBits
                     | None ->
                         match ctx.Jit with
                         | Some jit -> Js.Compile.Compile.invokeObjSetByValManaged jit objBits keyBits valueBits |> ignore
@@ -8255,7 +8255,7 @@ and private tryEvalFastCountedArrayWriteLoop
             Some(bits, fun newBits -> writeName frame (Local slot) newBits)
         | LoadProp(This, Named name) ->
             let bits = getNamedProperty frame.ThisValue name |> normalizeForwardedBits
-            Some(bits, fun newBits -> Js.Runtime.NetRuntime.setNamedPropertySafe frame.ThisValue name newBits)
+            Some(bits, fun newBits -> Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe frame.ThisValue name newBits)
         | _ ->
             None
     let tryFastValue idxSlot = function
@@ -8343,7 +8343,7 @@ and private evalStmtList (ctx: RuntimeExecContext) (frame: Frame) (stmts: Stmt l
     let prevActiveStmtIdx = activeRuntimeStmtIdx
     activeRuntimeScopeId <- frame.Scope.ScopeId
     activeRuntimeStmtIdx <- -1
-    Js.Runtime.NetRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId idx "<enter>"
+    Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId idx "<enter>"
     let traceScopeStmts =
         match tryGetTargetScopeStmtTraceId () with
         | Some scopeId when scopeId = frame.Scope.ScopeId -> true
@@ -8382,7 +8382,7 @@ and private evalStmtList (ctx: RuntimeExecContext) (frame: Frame) (stmts: Stmt l
             activeRuntimeStmtIdx <- idx
             lastSelfArrayAssignMemo <- None
             lastSelfAssignMemo <- None
-            Js.Runtime.NetRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId idx (stmtKindName stmtArr.[idx])
+            Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId idx (stmtKindName stmtArr.[idx])
             if runtimeExecTraceStmtsEnabled() then
                 eprintfn "[bre-stmt] scope=%d idx=%d kind=%s" frame.Scope.ScopeId idx (stmtKindName stmtArr.[idx])
             if traceScopeStmtHeartbeat && idx % 100 = 0 then
@@ -8652,7 +8652,7 @@ and private evalStmtList (ctx: RuntimeExecContext) (frame: Frame) (stmts: Stmt l
                     |> String.concat ","
                 let local2Keys =
                     if local2 <> int64 jsUndefined then
-                        Js.Runtime.NetRuntime.enumerateEnumerableKeys local2
+                        Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys local2
                         |> Array.map valueToStringBits
                         |> String.concat "|"
                     else
@@ -9905,7 +9905,7 @@ and private evalStmtList (ctx: RuntimeExecContext) (frame: Frame) (stmts: Stmt l
                 let cap2Keys =
                     if isObjectLikeBits cap2 then
                         try
-                            Js.Runtime.NetRuntime.enumerateEnumerableKeys cap2
+                            Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys cap2
                             |> Array.truncate 12
                             |> Array.map valueToStringBits
                             |> String.concat ","
@@ -9949,7 +9949,7 @@ and private evalStmtList (ctx: RuntimeExecContext) (frame: Frame) (stmts: Stmt l
                 let navKeys =
                     if isObjectLikeBits navBits then
                         try
-                            Js.Runtime.NetRuntime.enumerateEnumerableKeys navBits
+                            Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys navBits
                             |> Array.truncate 12
                             |> Array.map valueToStringBits
                             |> String.concat ","
@@ -10092,7 +10092,7 @@ and private evalStmtList (ctx: RuntimeExecContext) (frame: Frame) (stmts: Stmt l
                     local2
                     (if isObjectLikeBits local2 then
                         try
-                            Js.Runtime.NetRuntime.enumerateEnumerableKeys local2
+                            Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys local2
                             |> Array.truncate 10
                             |> Array.map valueToStringBits
                             |> String.concat ","
@@ -10729,7 +10729,7 @@ and private evalStmtList (ctx: RuntimeExecContext) (frame: Frame) (stmts: Stmt l
             idx <- idx + 1
         control
     finally
-        Js.Runtime.NetRuntime.setActiveBaselineExecPosition prevActiveScopeId -1 ""
+        Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition prevActiveScopeId -1 ""
         activeRuntimeScopeId <- prevActiveScopeId
         activeRuntimeStmtIdx <- prevActiveStmtIdx
 
@@ -10846,12 +10846,12 @@ and private evalForLoop (ctx: RuntimeExecContext) (frame: Frame) (loopLabel: str
             fastResult
         | None ->
             init |> Option.iter (fun stmt ->
-                Js.Runtime.NetRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -2 "ForInit"
+                Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -2 "ForInit"
                 evalStmt ctx frame stmt |> ignore)
             let testCond () =
                 match cond with
                 | Some condExpr ->
-                    Js.Runtime.NetRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -3 "ForCond"
+                    Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -3 "ForCond"
                     let bits = evalExpr ctx frame condExpr
                     let truthy = isTruthyBits bits
                     if traceForScope then
@@ -10884,21 +10884,21 @@ and private evalForLoop (ctx: RuntimeExecContext) (frame: Frame) (loopLabel: str
                 match evalStmtList ctx frame body with
                 | ExecNormal ->
                     step |> Option.iter (fun stepExpr ->
-                        Js.Runtime.NetRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -4 "ForStep"
+                        Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -4 "ForStep"
                         if traceForScope then
                             eprintfn "[bre-for-step] scope=%d iter=%d expr=%s"
                                 frame.Scope.ScopeId iter (Js.Compile.BaselineIR.Pretty.exprDebug stepExpr)
                         evalExpr ctx frame stepExpr |> ignore)
                 | ExecContinue None ->
                     step |> Option.iter (fun stepExpr ->
-                        Js.Runtime.NetRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -4 "ForStep"
+                        Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -4 "ForStep"
                         if traceForScope then
                             eprintfn "[bre-for-step] scope=%d iter=%d expr=%s"
                                 frame.Scope.ScopeId iter (Js.Compile.BaselineIR.Pretty.exprDebug stepExpr)
                         evalExpr ctx frame stepExpr |> ignore)
                 | ExecContinue(Some label) when loopLabel = Some label ->
                     step |> Option.iter (fun stepExpr ->
-                        Js.Runtime.NetRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -4 "ForStep"
+                        Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition frame.Scope.ScopeId -4 "ForStep"
                         if traceForScope then
                             eprintfn "[bre-for-step] scope=%d iter=%d expr=%s"
                                 frame.Scope.ScopeId iter (Js.Compile.BaselineIR.Pretty.exprDebug stepExpr)
@@ -10975,7 +10975,7 @@ and private collectForInKeys (ctx: RuntimeExecContext) (sourceBits: int64) =
     let mutable guard = 0
     while cur <> int64 jsNull && cur <> int64 jsUndefined && guard < 1024 do
         guard <- guard + 1
-        for keyBits in Js.Runtime.NetRuntime.enumerateEnumerableKeys cur do
+        for keyBits in Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys cur do
             addKeyBits keyBits
         cur <- getPrototypeBitsDirect ctx cur
     keys |> Seq.toList
@@ -11439,7 +11439,7 @@ and private evalStmt (ctx: RuntimeExecContext) (frame: Frame) = function
                     try getPrototypeBitsDirect ctx local0 |> normalizeForwardedBits
                     with _ -> int64 jsUndefined
                 let local0HostHandle =
-                    try Js.Runtime.NetRuntime.tryGetHiddenSlot local0 HiddenSlot.HostHandle |> normalizeForwardedBits
+                    try Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot local0 HiddenSlot.HostHandle |> normalizeForwardedBits
                     with _ -> int64 jsUndefined
                 let local0SafeLength =
                     try safeSharedGetByName local0 "length" |> normalizeForwardedBits
@@ -11452,7 +11452,7 @@ and private evalStmt (ctx: RuntimeExecContext) (frame: Frame) = function
                     with _ -> int64 jsUndefined
                 let local0Keys =
                     try
-                        Js.Runtime.NetRuntime.enumerateEnumerableKeys local0
+                        Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys local0
                         |> Array.truncate 12
                         |> Array.map (fun keyBits ->
                             let keyBits = normalizeForwardedBits keyBits
@@ -11763,7 +11763,7 @@ let compileWithJit (jit: JitCompiler) (source: string) : Js.Compile.Compile.Comp
                         while not !stop do
                             System.Threading.Thread.Sleep(1000)
                             if not !stop then
-                                let scopeId, stmtIdx, stmtKind = Js.Runtime.NetRuntime.getActiveBaselineExecPosition()
+                                let scopeId, stmtIdx, stmtKind = Js.Runtime.LegacyManagedRuntime.getActiveBaselineExecPosition()
                                 eprintfn "[bre-top] still executing after %dms body=%d activeScope=%d activeStmt=%d kind=%s"
                                     sw.ElapsedMilliseconds
                                     program.Body.Length
@@ -11790,7 +11790,7 @@ let compileWithJit (jit: JitCompiler) (source: string) : Js.Compile.Compile.Comp
                 stop := true
                 eprintfn "[bre-top] threw after %dms body=%d" sw.ElapsedMilliseconds program.Body.Length
             | None -> ()
-            let activeScopeId, activeStmtIdx, activeStmtKind = Js.Runtime.NetRuntime.getActiveBaselineExecPosition ()
+            let activeScopeId, activeStmtIdx, activeStmtKind = Js.Runtime.LegacyManagedRuntime.getActiveBaselineExecPosition ()
             eprintfn "[baseline-runtime-exec] top-level script threw: %s (active scope=%d stmt=%d kind=%s stack=%s)"
                 (describeThrownBits thrown)
                 activeScopeId

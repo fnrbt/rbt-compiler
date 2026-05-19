@@ -27,6 +27,7 @@ let functionResultOriginEvents (sourceFunctionName: string) (jsir: Js.Compile.Js
         | Js.Compile.JsIR.EWrite(b, Js.Compile.JsIR.Computed k, v, _) -> findFnExpr b |> Option.orElseWith (fun () -> findFnExpr k) |> Option.orElseWith (fun () -> findFnExpr v)
         | Js.Compile.JsIR.EWrite(b, _, v, _) -> findFnExpr b |> Option.orElseWith (fun () -> findFnExpr v)
         | Js.Compile.JsIR.ECall(t, thisArg, args, _, _) -> findFnExpr t |> Option.orElseWith (fun () -> thisArg |> Option.bind findFnExpr) |> Option.orElseWith (fun () -> args |> List.tryPick findFnExpr)
+        | Js.Compile.JsIR.EBuiltinCall(_, args) -> args |> List.tryPick findFnExpr
         | Js.Compile.JsIR.EAwait e | Js.Compile.JsIR.EUnary(_, e) | Js.Compile.JsIR.ETypeOf e -> findFnExpr e
         | Js.Compile.JsIR.EYield e -> e |> Option.bind findFnExpr
         | Js.Compile.JsIR.EBinary(_, a, b) | Js.Compile.JsIR.EAssign(a, b) | Js.Compile.JsIR.EInstanceOf(a, b) | Js.Compile.JsIR.EIn(a, b) -> findFnExpr a |> Option.orElseWith (fun () -> findFnExpr b)

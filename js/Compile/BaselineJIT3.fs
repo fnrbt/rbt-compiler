@@ -402,9 +402,11 @@ type TierUpFunctionInfo = {
 let private makeStringLiteralBits (s: string) : int64 =
     int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
 
+let private getPropertyNameSymbol (s: string) =
+    Js.Runtime.NameSymbols.internName s
+
 let private makePropertyNameOffset (s: string) : int64 =
-    let ptr = Js.Runtime.Heap.get().AllocPermanentString(s)
-    int64 ptr - int64 Js.Value.Tagged.heapBase
+    int64 (Js.Runtime.NameSymbols.stringBits (getPropertyNameSymbol s))
 
 let private forDeclName = function
     | ForVar name
@@ -505,13 +507,13 @@ let private rootDispTableFor (rootDisps: int list) =
 let private getStringLiteralBits (value: string) =
     match stringLiteralBitsCache.TryGetValue value with
     | true, bits ->
-        let norm = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let norm = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         if norm <> bits then
             stringLiteralBitsCache.[value] <- norm
         norm
     | _ ->
         let bits = makeStringLiteralBits value
-        let norm = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let norm = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         stringLiteralBitsCache.[value] <- norm
         norm
 
@@ -2568,6 +2570,7 @@ let private accessorSetterValueDisp = int (Js.Runtime.Context.ContextOffsets.Acc
 let private proxyTargetDisp = int (Js.Runtime.Context.ContextOffsets.ProxyTarget - int64 contextSize)
 let private proxyPropKeyDisp = int (Js.Runtime.Context.ContextOffsets.ProxyPropKey - int64 contextSize)
 let private proxyReceiverDisp = int (Js.Runtime.Context.ContextOffsets.ProxyReceiver - int64 contextSize)
+let private currentNameSymbolDisp = int (Js.Runtime.Context.ContextOffsets.CurrentNameSymbol - int64 contextSize)
 
 let mutable private currentEmitterState : CompilerState option = None
 
@@ -3249,6 +3252,13 @@ let private emitBuiltinCallNFromJsEvalStack (buf: CodeBuffer) (addr: int64) (arg
             buf.Emit(X64.push Reg.RAX)
     )
 
+let private emitBuiltinCallNFromJsEvalSpills (buf: CodeBuffer) (addr: int64) (argc: int) =
+    emitGcSafeRawCall buf addr argc (fun () ->
+        for i = argc - 1 downto 0 do
+            loadJsEvalSpillToReg buf Reg.RAX i
+            buf.Emit(X64.push Reg.RAX)
+    )
+
 let private patchRel32 (buf: CodeBuffer) (patchOffset: int) (targetPos: int) =
     buf.PatchInt32(patchOffset, targetPos - (patchOffset + 4))
 
@@ -3336,6 +3346,8 @@ let private emitLoadGlobalNamed (buf: CodeBuffer) (name: string) =
         eprintfn "[blv3-emit-load-global] %s" name
     emitLoadGlobalThis buf
     buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameSymbol name)))
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameOffset name)))
     buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
     emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
@@ -3846,27 +3858,32 @@ let private tryEmitLoadResolvedBinding (state: CompilerState) (buf: CodeBuffer) 
             emitDerefBoxInRax buf
         true
     | None ->
-        if isScriptGlobalName state name then
+        match name with
+        | "globalThis"
+        | "window" ->
+            emitLoadGlobalThis buf
+            true
+        | _ when isScriptGlobalName state name ->
             emitLoadGlobalNamed buf name
             true
-        else
-        match state.CurrentFunctionName with
-        | Some selfName when selfName = name ->
-            buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP callFrameEnvDisp)
-            true
         | _ ->
-        match tryResolveCapture state name, tryResolveCaptureKind state name with
-        | Some captSlot, Some ByValue ->
-            emitLoadCaptureValue state buf captSlot
-            true
-        | Some captSlot, Some ByBox ->
-            emitLoadCaptureValue state buf captSlot
-            emitDerefBoxInRax buf
-            true
-        | Some _, None ->
-            failwithf "BaselineJIT3: missing capture kind for %s" name
-        | None, _ ->
-            false
+            match state.CurrentFunctionName with
+            | Some selfName when selfName = name ->
+                buf.Emit(movRegMemDisp32 Reg.RAX Reg.RBP callFrameEnvDisp)
+                true
+            | _ ->
+                match tryResolveCapture state name, tryResolveCaptureKind state name with
+                | Some captSlot, Some ByValue ->
+                    emitLoadCaptureValue state buf captSlot
+                    true
+                | Some captSlot, Some ByBox ->
+                    emitLoadCaptureValue state buf captSlot
+                    emitDerefBoxInRax buf
+                    true
+                | Some _, None ->
+                    failwithf "BaselineJIT3: missing capture kind for %s" name
+                | None, _ ->
+                    false
 
 let private tryEmitStoreResolvedBinding (state: CompilerState) (buf: CodeBuffer) (name: string) =
     match tryResolveLocal state name with
@@ -3964,6 +3981,8 @@ let private emitLoadStringLiteral (buf: CodeBuffer) (value: string) =
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (getStringLiteralBits value)))
 
 let private emitLoadPropertyNameOffset (buf: CodeBuffer) (value: string) =
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameSymbol value)))
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 (getPropertyNameOffset value)))
 
 let private emitLoadNumberLiteral (buf: CodeBuffer) (value: float) =
@@ -4695,7 +4714,15 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
     | EVar name ->
         let traceGlobalVars =
             System.Environment.GetEnvironmentVariable("JS_TRACE_BLV3_GLOBAL_VARS") = "1"
-            && (name = "Object" || name = "globalThis" || name = "window")
+            && (name = "Object"
+                || name = "globalThis"
+                || name = "window"
+                || name = "Headers"
+                || name = "Request"
+                || name = "Response"
+                || name = "fetch"
+                || name = "XMLHttpRequest"
+                || name = "WebSocket")
         if traceGlobalVars then
             eprintfn "[blv3-evar-global] name=%s local=%b capture=%b scriptGlobal=%b"
                 name
@@ -4719,7 +4746,8 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
                 (tryResolveLocal state name |> Option.isSome)
                 (tryResolveCapture state name |> Option.isSome)
                 (isScriptGlobalName state name)
-        if not (tryEmitLoadResolvedBinding state buf name) then
+        let resolvedBinding = tryEmitLoadResolvedBinding state buf name
+        if not resolvedBinding then
             match name with
             | "globalThis"
             | "window" ->
@@ -4736,7 +4764,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             eprintfn "[blv3-symbol-load]"
         if traceItFlow && name = "it" then
             eprintfn "[blv3-it-load]"
-        if name <> "globalThis" && name <> "window" then
+        if resolvedBinding then
             setSingleJsResultFromRax buf
     | EFunction(nameOpt, parameters, body) ->
         emitCreateFunctionObject state buf IncomingThisArg nameOpt parameters false false true false body
@@ -5092,59 +5120,14 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             emitBuiltinCall2RdiRsi buf (getBuiltinAddr "strictEqual")
             setSingleJsResultFromRax buf
         | EProperty(EVar "Object", "getOwnPropertyDescriptor") when args.Length = 2 ->
-            let descriptorShapeId = int Js.Object.Shape.registry.DataDescriptorShape.Id
             emitExpr state buf args[0]
             storeRootedValueSlotFromCurrentExpr state buf RootedValue
             emitExpr state buf args[1]
             storeRootedValueSlotFromCurrentExpr state buf RootedComputedKey
+            buf.Emit(X64.movImm64 Reg.RDI (uint64 Js.Value.Tagged.jsUndefined))
             loadRootedValueSlotToReg state buf RootedValue Reg.RSI
-            buf.Emit(X64.movRegReg Reg.RDI Reg.RSI)
-            loadRootedValueSlotToReg state buf RootedComputedKey Reg.RSI
-            emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
-            buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
-            buf.Emit(X64.jeRel32 0)
-            let missingPatch = buf.Position - 4
-            storeRootedValueSlotFromRax state buf RootedOuterCallValue
-
-            loadRootedValueSlotToReg state buf RootedValue Reg.RDI
-            loadRootedValueSlotToReg state buf RootedComputedKey Reg.RSI
-            emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_prop_flags")
-            storeRootedValueSlotFromRax state buf RootedAssignReceiver
-
-            buf.Emit(X64.movImm64 Reg.RAX 0UL)
-            emitBuiltinCall1WithRawRax buf (getBuiltinAddr "obj_create_default")
-            storeRootedValueSlotFromRax state buf RootedAssignKey
-
-            loadRootedValueSlotToReg state buf RootedAssignKey Reg.R11
-            buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
-            buf.Emit(X64.movImm64 Reg.RCX (uint64 descriptorShapeId))
-            buf.Emit(movMemDisp8Reg32 Reg.R11 4y Reg.RCX)
-            let emitDescriptorFlagSlot bit disp =
-                loadRootedValueSlotToReg state buf RootedAssignReceiver Reg.RCX
-                buf.Emit(X64.sarImm Reg.RCX 3)
-                buf.Emit(andImm32 Reg.RCX bit)
-                buf.Emit(X64.cmpImm32 Reg.RCX 0)
-                buf.Emit(X64.movImm64 Reg.RCX (uint64 Js.Value.Tagged.jsFalse))
-                buf.Emit(X64.jeRel32 0)
-                let falsePatch = buf.Position - 4
-                buf.Emit(X64.movImm64 Reg.RCX (uint64 Js.Value.Tagged.jsTrue))
-                let storePos = buf.Position
-                patchRel32 buf falsePatch storePos
-                buf.Emit(movMemDisp8Reg32 Reg.R11 disp Reg.RCX)
-            emitDescriptorFlagSlot 2 12y
-            emitDescriptorFlagSlot 4 16y
-            loadRootedValueSlotToReg state buf RootedOuterCallValue Reg.RCX
-            buf.Emit(movMemDisp8Reg32 Reg.R11 20y Reg.RCX)
-            emitDescriptorFlagSlot 1 24y
-
-            loadRootedValueSlotToRax state buf RootedAssignKey
-            buf.Emit(X64.jmpRel32 0)
-            let donePatch = buf.Position - 4
-            let missingPos = buf.Position
-            patchRel32 buf missingPatch missingPos
-            buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-            let donePos = buf.Position
-            patchRel32 buf donePatch donePos
+            loadRootedValueSlotToReg state buf RootedComputedKey Reg.RDX
+            emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "js_object_get_own_property_descriptor")
             setSingleJsResultFromRax buf
         | EProperty(EVar "Object", "freeze") when args.Length = 1 ->
             emitExpr state buf args.Head
@@ -5527,7 +5510,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         currentEmitterState <- savedState
         setSingleJsResultFromRax buf
     | EBinary(InstanceOf, left, right) ->
-        emitExpr state buf (ECall(EVar "jsInstanceOfOp", [ left; right ]))
+        emitBinaryBuiltinViaSpill state buf left right "js_instanceof"
     | EBinary(BitAnd, left, right) ->
         emitBinaryBuiltinViaSpill state buf left right "js_bitand"
     | EBinary(BitOr, left, right) ->
@@ -5546,60 +5529,20 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
             emitStoreGlobalNamedFromCurrentExpr state buf name
         setSingleJsResultFromRax buf
     | EProperty(obj, name) ->
-        let site = reserveICSite state NamedGet (Some name)
         emitExpr state buf obj
         loadCurrentExprResultToRax buf
         emitBuiltinCall1WithRawRax buf (getBuiltinAddr "normalize_heap_value")
         emitNullishPropertyReceiverGuard state buf
-        storeRootedValueSlotFromRax state buf RootedReceiver
-        loadRootedValueSlotToReg state buf RootedReceiver Reg.RDI
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 (getStringLiteralBits name)))
-        buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
-        emitBuiltinCall2RdiRsi buf (getBuiltinAddr "proxy_prepare_get_call")
-        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-        buf.Emit(X64.cmpImm32 Reg.RAX 3)
-        buf.Emit(X64.jeRel32 0)
-        let jeNotProxyPatch = buf.Position - 4
-        buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
-        buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
-        buf.Emit(mov32RegMemDisp32 Reg.RBX Reg.R11 8)
-        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 12)
-        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R11 16)
-        buf.Emit(X64.movImm64 Reg.RAX 0UL)
-        buf.Emit(movMemDisp32Reg Reg.R14 accessorGetterFnDisp Reg.RAX)
-        buf.Emit(movMemDisp32Reg Reg.R14 accessorThisObjDisp Reg.RAX)
-        buf.Emit(movMemDisp32Reg Reg.R14 proxyTargetDisp Reg.RAX)
-        buf.Emit(movMemDisp32Reg Reg.R14 proxyPropKeyDisp Reg.RAX)
-        buf.Emit(movMemDisp32Reg Reg.R14 proxyReceiverDisp Reg.RAX)
-        buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)
-        buf.Emit(X64.movRegReg Reg.RSI Reg.RCX)
-        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-        buf.Emit(X64.jmpRel32 0)
-        let jmpDonePatch = buf.Position - 4
-        let normalGetPos = buf.Position
-        patchRel32 buf jeNotProxyPatch normalGetPos
-        loadRootedValueSlotToReg state buf RootedReceiver Reg.RDI
+        buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
         emitLoadPropertyNameOffset buf name
         buf.Emit(X64.movRegReg Reg.RSI Reg.RAX)
         emitBuiltinCall2RdiRsi buf (getBuiltinAddr "obj_get_by_name")
-        let donePos = buf.Position
-        patchRel32 buf jmpDonePatch donePos
         buf.Emit(X64.cmpImm32 Reg.RAX 7)
         buf.Emit(X64.jneRel32 0)
         let jneNoAccessorPatch = buf.Position - 4
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
-        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "arr_alloc")
-        buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-        buf.Emit(movRegMemDisp32 Reg.RDI Reg.R14 accessorGetterFnDisp)
-        buf.Emit(movRegMemDisp32 Reg.RSI Reg.R14 accessorThisObjDisp)
-        emitBuiltinCall3RdiRsiRdx buf (getBuiltinAddr "fn_apply")
-        buf.Emit(X64.cmpImm32 Reg.RAX 7)
-        buf.Emit(X64.jneRel32 0)
-        let jneAccessorHandledPatch = buf.Position - 4
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+        emitBuiltinCall1WithRawRax buf (getBuiltinAddr "invoke_accessor_getter")
         let noAccessorPos = buf.Position
         patchRel32 buf jneNoAccessorPatch noAccessorPos
-        patchRel32 buf jneAccessorHandledPatch noAccessorPos
         setSingleJsResultFromRax buf
     | EIndex(obj, key) ->
         match tryConstantComputedPropertyName key with
@@ -6199,9 +6142,18 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         match exprs with
         | [] ->
             buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+        | [single] ->
+            emitExpr state buf single
+            loadCurrentExprResultToRax buf
         | _ ->
-            for item in exprs do
+            let lastIndex = exprs.Length - 1
+            for i, item in exprs |> List.indexed do
+                if i > 0 then
+                    clearOperandHomeState ()
                 emitExpr state buf item
+                if i < lastIndex then
+                    clearOperandHomeState ()
+            loadCurrentExprResultToRax buf
         setSingleJsResultFromRax buf
     | ESpread expr ->
         emitExpr state buf expr
@@ -6244,6 +6196,7 @@ let rec private emitExpr (state: CompilerState) (buf: CodeBuffer) expr =
         setSingleJsResultFromRax buf
     | EUnary(TypeOf, expr) ->
         emitExpr state buf expr
+        loadCurrentExprResultToRax buf
         emitBuiltinCall1WithRawRax buf (getBuiltinAddr "typeofOp")
         setSingleJsResultFromRax buf
     | EUnary(Delete, EProperty(objExpr, name)) ->
@@ -6393,12 +6346,14 @@ and private emitBinaryBuiltinViaSpill
     loadCurrentExprResultToRax buf
     if exprContainsAwait right then
         storeRootedValueSlotFromRax state buf RootedBinaryLeft
+        clearOperandHomeState ()
         emitExpr state buf right
         loadCurrentExprResultToRax buf
         storeRootedValueSlotFromRax state buf RootedValue
         loadRootedValueSlotToReg state buf RootedBinaryLeft Reg.RAX
     else
         emitPushTemporaryRootFromRax buf
+        clearOperandHomeState ()
         emitExpr state buf right
         loadCurrentExprResultToRax buf
         storeRootedValueSlotFromRax state buf RootedValue
@@ -6457,12 +6412,14 @@ and private emitJsAddViaSpill
     loadCurrentExprResultToRax buf
     if exprContainsAwait right then
         storeRootedValueSlotFromRax state buf RootedBinaryLeft
+        clearOperandHomeState ()
         emitExpr state buf right
         loadCurrentExprResultToRax buf
         storeRootedValueSlotFromRax state buf RootedValue
         loadRootedValueSlotToReg state buf RootedBinaryLeft Reg.RAX
     else
         emitPushTemporaryRootFromRax buf
+        clearOperandHomeState ()
         emitExpr state buf right
         loadCurrentExprResultToRax buf
         storeRootedValueSlotFromRax state buf RootedValue
@@ -6507,10 +6464,16 @@ and private emitBuiltinCallFromExprListViaJsStack
     =
     let savedState = currentEmitterState
     currentEmitterState <- savedState |> Option.map stageJsEvalStackState
-    for arg in args do
+    for i, arg in args |> List.indexed do
         emitExpr state buf arg
-        pushJsFromRax buf
-    emitBuiltinCallNFromJsEvalStack buf addr args.Length
+        loadCurrentExprResultToRax buf
+        storeJsEvalSpillFromRax buf i
+        updateCurrentEmitterState (fun state ->
+            { state with
+                JsEvalStackDepth = max state.JsEvalStackDepth (i + 3)
+                HasTos = false
+                HasNext = false })
+    emitBuiltinCallNFromJsEvalSpills buf addr args.Length
     currentEmitterState <- savedState
     setSingleJsResultFromRax buf
 

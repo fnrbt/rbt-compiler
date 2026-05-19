@@ -52,6 +52,7 @@ type Expr =
     | EWrite of baseExpr: Expr * key: PropertyKey * value: Expr * isStrict: bool
     | EDelete of baseExpr: Expr * key: PropertyKey
     | ECall of target: Expr * thisArg: Expr option * args: Expr list * kind: CallKind * isOptional: bool
+    | EBuiltinCall of name: string * args: Expr list
     | EAwait of Expr
     | EYield of Expr option
     | EUnary of Ast.UnaryOp * Expr
@@ -150,6 +151,8 @@ module Analysis =
             + exprNodeCount target
             + (thisArg |> Option.map exprNodeCount |> Option.defaultValue 0)
             + (args |> List.sumBy exprNodeCount)
+        | EBuiltinCall(_, args) ->
+            1 + (args |> List.sumBy exprNodeCount)
         | EAwait inner
         | ETypeOf inner
         | EUnary(_, inner) ->
@@ -221,6 +224,7 @@ module Pretty =
             | EWrite(baseExpr, key, _, strict) -> sprintf "Write(%s%s,%b)" (exprShape (depth - 1) baseExpr) (propKey key) strict
             | EDelete(baseExpr, key) -> sprintf "Delete(%s%s)" (exprShape (depth - 1) baseExpr) (propKey key)
             | ECall(target, _, args, kind, opt) -> sprintf "Call(%A,%b,%s,%d)" kind opt (exprShape (depth - 1) target) args.Length
+            | EBuiltinCall(name, args) -> sprintf "Builtin(%s,%d)" name args.Length
             | EAwait inner -> sprintf "Await(%s)" (exprShape (depth - 1) inner)
             | EYield inner -> sprintf "Yield(%s)" (inner |> Option.map (exprShape (depth - 1)) |> Option.defaultValue "None")
             | EUnary(_, inner) -> sprintf "Unary(%s)" (exprShape (depth - 1) inner)

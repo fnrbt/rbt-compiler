@@ -149,18 +149,22 @@ let private hasObjectAccessor (props: (AST.PropKey * AST.Expr) list) =
         | _ -> false)
 
 let private buildSpreadArrayAst (items: AST.Expr list) : AST.Expr =
-    let args =
+    let arrName = freshSynthetic "spreadArr"
+    let stmts =
         [
+            yield AST.SVar(arrName, Some(AST.EArray []))
             for item in items do
                 match item with
                 | AST.ESpread inner ->
-                    yield AST.EBool true
-                    yield inner
+                    yield AST.SExpr(AST.EBuiltinCall("array_spread_append", [AST.EVar arrName; inner]))
                 | _ ->
-                    yield AST.EBool false
-                    yield item
+                    yield AST.SExpr(AST.EBuiltinCall("method_arr_push", [AST.EVar arrName; item]))
+            yield AST.SReturn(Some(AST.EVar arrName))
         ]
-    AST.ECall(AST.EVar "arraySpreadNative", args)
+    AST.ECall(AST.EFunction(None, [], stmts), [])
+
+let private reflectApplyAst (fn: AST.Expr) (thisArg: AST.Expr) (argsExpr: AST.Expr) : AST.Expr =
+    AST.ECall(AST.EProperty(AST.EVar "Reflect", "apply"), [fn; thisArg; argsExpr])
 
 let private desugarSpreadCallAst (callee: AST.Expr) (args: AST.Expr list) : AST.Expr =
     let argsExpr = buildSpreadArrayAst args
@@ -177,9 +181,7 @@ let private desugarSpreadCallAst (callee: AST.Expr) (args: AST.Expr list) : AST.
                     AST.SVar(fnName, Some(AST.EProperty(AST.EVar objName, name)))
                     AST.SReturn(
                         Some(
-                            AST.ECall(
-                                AST.EVar "fnApplyNative",
-                                [AST.EVar fnName; AST.EVar objName; argsExpr])))
+                            reflectApplyAst (AST.EVar fnName) (AST.EVar objName) argsExpr))
                 ]),
             [])
     | AST.EIndex(obj, key) ->
@@ -196,13 +198,11 @@ let private desugarSpreadCallAst (callee: AST.Expr) (args: AST.Expr list) : AST.
                     AST.SVar(fnName, Some(AST.EIndex(AST.EVar objName, AST.EVar keyName)))
                     AST.SReturn(
                         Some(
-                            AST.ECall(
-                                AST.EVar "fnApplyNative",
-                                [AST.EVar fnName; AST.EVar objName; argsExpr])))
+                            reflectApplyAst (AST.EVar fnName) (AST.EVar objName) argsExpr))
                 ]),
             [])
     | _ ->
-        AST.ECall(AST.EVar "fnApplyNative", [callee; AST.EUndefined; argsExpr])
+        reflectApplyAst callee AST.EUndefined argsExpr
 
 let private desugarSpreadConstructAst (ctor: AST.Expr) (args: AST.Expr list) : AST.Expr =
     let argsExpr = buildSpreadArrayAst args
@@ -315,7 +315,7 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.ENew(_, args) when hasSpreadArgs args ->
         lowerExpr scope (desugarSpreadConstructAst (match expr with | AST.ENew(ctor, _) -> ctor | _ -> failwith "unreachable") args)
     | AST.ENew(ctor, args) ->
-        lowerExpr scope (AST.ECall(AST.EProperty(AST.EVar "Reflect", "construct"), [ctor; AST.EArray args]))
+        JIR.ECall(lowerExpr scope ctor, None, args |> List.map (lowerExpr scope), JIR.CallKind.Construct, false)
     | AST.EObject props when hasObjectSpread props || hasObjectAccessor props ->
         lowerExpr scope (desugarObjectSpreadAst props)
     | AST.EObject props ->
@@ -356,7 +356,7 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.ERegex(pattern, flags) ->
         JIR.ECall(JIR.EVar "RegExp", None, [JIR.ELiteral(JIR.LString pattern); JIR.ELiteral(JIR.LString flags)], JIR.CallKind.Construct, false)
     | AST.EBuiltinCall(name, args) ->
-        JIR.ECall(JIR.EVar ("$" + name), None, args |> List.map (lowerExpr scope), JIR.CallKind.Plain, false)
+        JIR.EBuiltinCall(name, args |> List.map (lowerExpr scope))
     | AST.EPrivateSymbol id ->
         JIR.ELiteral(JIR.LNumber(float id))
 

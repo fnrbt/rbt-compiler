@@ -178,12 +178,47 @@ type ShapeRegistry() =
                 current <- newShape
         current
 
+    /// Accessor property descriptor shape used by native Object.getOwnPropertyDescriptor.
+    /// Slot layout: [0]=[[Prototype]], [1]=enumerable, [2]=configurable,
+    /// [3]=get, [4]=set.
+    let accessorDescriptorShape =
+        let mutable current = protoBaseShape
+        for name in [ "enumerable"; "configurable"; "get"; "set" ] do
+            match current.Transitions.TryGetValue(name) with
+            | true, existing ->
+                current <- existing
+            | false, _ ->
+                let newSlotIndex = current.SlotCount
+                let newPropertyMap = Dictionary(current.PropertyMap)
+                newPropertyMap.[name] <- newSlotIndex
+
+                let newId = (nextCounter <<< 8) ||| heapTagObject
+                nextCounter <- nextCounter + 1L
+
+                let newShape = {
+                    Id = newId
+                    Parent = Some current
+                    PropertyName = Some name
+                    PropertyIndex = newSlotIndex
+                    Transitions = Dictionary()
+                    PropertyMap = newPropertyMap
+                    SlotCount = current.SlotCount + 1
+                    HasProto = true
+                    IsProxy = false
+                }
+
+                shapes.[newShape.Id] <- newShape
+                current.Transitions.[name] <- newShape
+                current <- newShape
+        current
+
     member _.EmptyShape = emptyShape
     member _.ProtoBaseShape = protoBaseShape
     member _.ProtoCtorShape = protoCtorShape
     member _.FuncProtoCompanionShape = funcProtoCompanionShape
     member _.ProxyShape = proxyShape
     member _.DataDescriptorShape = dataDescriptorShape
+    member _.AccessorDescriptorShape = accessorDescriptorShape
 
     /// Sync the managed counter with JIT runtime's ShapeCount to avoid ID collisions.
     /// JIT builtins (e.g., obj_set_prop) allocate shapes at runtime using ShapeCount,
