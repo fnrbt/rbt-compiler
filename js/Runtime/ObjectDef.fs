@@ -1907,9 +1907,18 @@ let installStringRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-string-install" func |> ignore
 
+let installCollectionRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.CollectionRuntime.collectionGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-collection-install" func |> ignore
+
 let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installArrayRuntimeGlobals jit
     installStringRuntimeGlobals jit
+    installCollectionRuntimeGlobals jit
 
 let private propertyFlagsMatch (targetBits: int64) (name: string) (flags: PropertyFlags) =
     let expected = (PropertyFlags.rawDescriptorBits flags >>> 16) &&& 0x7F

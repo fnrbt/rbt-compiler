@@ -224,6 +224,49 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             result
 
+        and iteratorIdentity (thisArg: JsHeap.Value) =
+            thisArg
+
+        and iteratorResult (value: JsHeap.Value) (done_: bool) =
+            let result = JsHeap.newObject()
+            JsHeap.defineOwnData result (JsHeap.nameLiteral "value") value |> ignore
+            JsHeap.defineOwnData result (JsHeap.nameLiteral "done") (JsHeap.bool done_) |> ignore
+            result
+
+        and iteratorIndexOf (iterator: JsHeap.Value) =
+            let indexValue = JsHeap.get iterator (JsHeap.nameLiteral "__qlIteratorIndex")
+            if JsHeap.kind indexValue = JsHeap.ValueKind.number then JsHeap.intValue indexValue else 0L
+
+        and setIteratorIndex (iterator: JsHeap.Value) (index: int64) =
+            JsHeap.set iterator (JsHeap.nameLiteral "__qlIteratorIndex") (JsHeap.int index) |> ignore
+
+        and arrayIteratorNext (thisArg: JsHeap.Value) =
+            let source = JsHeap.get thisArg (JsHeap.nameLiteral "__qlArrayIteratorSource")
+            let index = iteratorIndexOf thisArg
+            let len = lengthOf source
+            if index < len then
+                let value = itemAt source index
+                setIteratorIndex thisArg (index + 1L)
+                iteratorResult value false
+            else
+                iteratorResult (JsHeap.undefined()) true
+
+        and arrayValueIterator (thisArg: JsHeap.Value) =
+            let iterator = JsHeap.newObject()
+            JsHeap.defineOwnData iterator (JsHeap.nameLiteral "__qlArrayIteratorSource") thisArg |> ignore
+            JsHeap.defineOwnData iterator (JsHeap.nameLiteral "__qlIteratorIndex") (JsHeap.int 0L) |> ignore
+            JsHeap.defineOwnData
+                iterator
+                (JsHeap.nameLiteral "next")
+                (JsHeap.functionValue arrayIteratorNext (JsHeap.nameLiteral "Array.iterator.next"))
+            |> ignore
+            JsHeap.defineOwnData
+                iterator
+                (JsHeap.nameLiteral "@@1")
+                (JsHeap.functionValue iteratorIdentity (JsHeap.nameLiteral "iterator.@@1"))
+            |> ignore
+            iterator
+
         and arrayIndexOf (thisArg: JsHeap.Value) (search: JsHeap.Value) (fromIndex: JsHeap.Value) =
             let len = lengthOf thisArg
             let mutable i = clampIndex len 0L fromIndex
@@ -500,6 +543,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "entries")
                     (JsHeap.nameLiteral "Array.prototype.entries")
                     arrayEntries
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "@@1")
+                    (JsHeap.nameLiteral "Array.prototype.@@iterator")
+                    arrayValueIterator
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "forEach")
                     (JsHeap.nameLiteral "Array.prototype.forEach")
