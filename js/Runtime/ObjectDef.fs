@@ -81,28 +81,6 @@ type NativeMethodBody =
     | Quote1 of quotation: Expr<Val -> Val -> int64>
     | Quote2 of quotation: Expr<Val -> Val -> Val -> int64>
 
-type JsVal = private JsVal of int64 with
-    member x.Bits =
-        let (JsVal bits) = x
-        bits
-    member x.Value = JsValue.FromBits(int32 x.Bits)
-    member x.IsUndefined = x.Value.IsUndefined
-    member x.AsInt() =
-        let v = x.Value
-        if v.IsInt32 then v.ToInt32()
-        elif v.IsSmi then v.ToSmi()
-        else 0
-    member x.AsString() =
-        let v = x.Value
-        if v.IsString then Some (Js.Runtime.LegacyManagedRuntime.valueToString v)
-        else None
-    static member FromBits(bits: int64) = JsVal bits
-    static member Undefined = JsVal (int64 jsUndefined)
-    static member True = JsVal (int64 jsTrue)
-    static member False = JsVal (int64 jsFalse)
-    static member Bool(value: bool) = if value then JsVal.True else JsVal.False
-    static member Int(value: int) = JsVal (int64 (mkSmi value))
-
 let mutable private propertyNameValueCache = Collections.Generic.Dictionary<string, int64>()
 let mutable private createGeneratorIteratorObjectImpl : (int64 -> int64 -> int64 -> int64) option = None
 
@@ -2432,135 +2410,8 @@ let getRuntimeInternalSymbol (jit: Js.Asm.Jit.JitCompiler) (name: string) : int6
     else
         int64 jsUndefined
 
-type JsArgs(values: int64 array) =
-    member _.Length = values.Length
-    member _.Item
-        with get (index: int) = values.[index]
-    member _.Values = values
-    member _.TryGet(index: int) =
-        if index < 0 || index >= values.Length then None else Some values.[index]
-    member _.Value(index: int) =
-        if index < 0 || index >= values.Length then JsVal.Undefined
-        else JsVal.FromBits values.[index]
-    member _.TryGetString(index: int) =
-        if index < 0 || index >= values.Length then
-            None
-        else
-            let v = JsValue.FromBits(int32 values.[index])
-            if v.IsString then Some (Js.Runtime.LegacyManagedRuntime.valueToString v)
-            else None
-    member this.String(index: int) = this.TryGetString(index)
-    member _.TryGetInt(index: int) =
-        if index < 0 || index >= values.Length then
-            None
-        else
-            let v = JsValue.FromBits(int32 values.[index])
-            if v.IsInt32 then Some (v.ToInt32())
-            elif v.IsSmi then Some (v.ToSmi())
-            else None
-    member this.Int(index: int) = this.TryGetInt(index)
-    static member FromArray(values: int64 array) =
-        let canonicalized =
-            values
-            |> Array.map (fun bits -> int64 (int32 bits))
-        JsArgs canonicalized
-
-type JsArrayHandle(jit: Js.Asm.Jit.JitCompiler, bits: int64) =
-    member _.Bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
-    member _.Push(valueBits: int64) =
-        JsVal.FromBits (arrayPushValue (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits) valueBits)
-    member this.Push(value: JsVal) = this.Push(value.Bits)
-    member _.Pop() =
-        JsVal.FromBits (arrayPopValue (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits))
-    member _.Shift() =
-        JsVal.FromBits (arrayShiftValue (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits))
-    member _.Unshift(valueBits: int64) =
-        JsVal.FromBits (arrayUnshiftValue (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits) valueBits)
-    member this.Unshift(value: JsVal) = this.Unshift(value.Bits)
-    member _.Length =
-        let lenBits = Compile.invokeArrLenManaged jit (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits)
-        let lenVal = JsValue.FromBits(int32 lenBits)
-        if lenVal.IsInt32 then lenVal.ToInt32()
-        elif lenVal.IsSmi then lenVal.ToSmi()
-        else 0
-    member _.Item(index: int) =
-        JsVal.FromBits (Compile.invokeArrGetManaged jit (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits) index)
-    member this.Peek() =
-        if this.Length > 0 then this.Item(this.Length - 1)
-        else JsVal.Undefined
-    member this.PushAll(args: JsArgs) =
-        let mutable result = JsVal.Int 0
-        for valueBits in args.Values do
-            result <- this.Push(valueBits)
-        result
-    member this.UnshiftAll(args: JsArgs) =
-        let mutable result = JsVal.Int this.Length
-        for i = args.Length - 1 downto 0 do
-            result <- this.Unshift(args.[i])
-        result
-
-type JsReceiver(jit: Js.Asm.Jit.JitCompiler, bits: int64) =
-    member _.Bits = bits
-    member _.Value = JsValue.FromBits(int32 bits)
-    member _.AsArray() = JsArrayHandle(jit, bits)
-    member _.Apply(thisBits: int64, argsArrayBits: int64) =
-        Compile.invokeFnApplyManaged jit bits thisBits argsArrayBits
-    member _.HasOwnNamedProperty(name: string) = hasOwnNamedProperty bits name
-    member this.HasOwn(name: string) = this.HasOwnNamedProperty(name)
-    member _.Get(name: string) =
-        JsVal.FromBits (Compile.invokeObjGetByNameManaged jit bits (propertyNameValue name))
-    member _.Set(name: string, valueBits: int64) =
-        Compile.invokeObjSetPropManaged jit bits (propertyNameValue name) valueBits |> ignore
-        JsVal.FromBits valueBits
-    member this.Set(name: string, value: JsVal) = this.Set(name, value.Bits)
-
 type PrototypeDefiner internal (jit: Js.Asm.Jit.JitCompiler, targetBits: int64) =
     member _.Jit = jit
-
-    member _.Method(name: string, impl: JsReceiver -> JsArgs -> int64) =
-        defineMethodProperty
-            jit
-            targetBits
-            name
-            PropertyFlags.method_
-            (fun selfBits args ->
-                impl (JsReceiver(jit, selfBits)) (JsArgs.FromArray args))
-        |> ignore
-
-    member _.MethodV(name: string, impl: JsReceiver -> JsArgs -> JsVal) =
-        defineMethodProperty
-            jit
-            targetBits
-            name
-            PropertyFlags.method_
-            (fun selfBits args ->
-                (impl (JsReceiver(jit, selfBits)) (JsArgs.FromArray args)).Bits)
-        |> ignore
-
-    member _.CallMethod(name: string, ?flags: PropertyFlags) =
-        defineMethodProperty
-            jit
-            targetBits
-            name
-            (defaultArg flags PropertyFlags.method_)
-            (fun fnBits args ->
-                let thisArg =
-                    if args.Length > 0 then args.[0]
-                    else int64 Js.Value.Tagged.jsUndefined
-                let callArgs =
-                    if args.Length <= 1 then [||]
-                    else args.[1..]
-                invokeMethod jit fnBits thisArg callArgs)
-        |> ignore
-
-    member _.SourceMethod(name: string, source: string, ?flags: PropertyFlags) =
-        defineMethodPropertyFromSource
-            jit
-            targetBits
-            name
-            (defaultArg flags PropertyFlags.method_)
-            source
-        |> ignore
 
     member _.JsMethodCode(name: string, codeFactory: Js.Asm.Jit.JitCompiler -> int64, ?flags: PropertyFlags) =
         let codeAddr = codeFactory jit
@@ -2570,12 +2421,6 @@ type PrototypeDefiner internal (jit: Js.Asm.Jit.JitCompiler, targetBits: int64) 
             (defaultArg flags PropertyFlags.method_)
             codeAddr
         |> ignore
-
-    member this.ObjectMethod(name: string, impl: JsReceiver -> JsArgs -> JsVal) =
-        this.MethodV(name, impl)
-
-    member this.ArrayMethod(name: string, impl: JsArrayHandle -> JsArgs -> JsVal) =
-        this.MethodV(name, fun this args -> impl (this.AsArray()) args)
 
     member _.NativeMethod0(name: string, builtinAddr: int64, ?flags: PropertyFlags) =
         defineNativeMethodProperty0
@@ -4619,14 +4464,6 @@ let registerCorePrototypeOverrides () =
 
         definePrototype (GlobalBinding "Object") <|
             fun p ->
-                let objectArg (args: JsArgs) =
-                    args.Value(0).Bits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                let enumerableKeysOf objBits =
-                    if objBits = int64 jsNull || objBits = int64 jsUndefined || objBits = 0L then
-                        [||]
-                    else
-                        Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys objBits
-                        |> Array.map Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 p.NativeBuiltinFunction1("keys", "obj_keys_enum")
                 p.NativeBuiltinFunction1("values", "obj_values")
                 p.NativeBuiltinFunction1("entries", "obj_entries")
