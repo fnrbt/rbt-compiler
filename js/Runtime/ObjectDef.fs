@@ -2336,10 +2336,6 @@ let invokeMethod (jit: Js.Asm.Jit.JitCompiler) (fnBits: int64) (thisBits: int64)
     let argsArrayBits = arrayValue args
     Compile.invokeFnApplyManaged jit fnBits thisBits argsArrayBits
 
-let enqueueMicrotaskViaBuiltin (jit: Js.Asm.Jit.JitCompiler) (callbackBits: int64) : unit =
-    let enqueueBits = defineBuiltinFunctionValue1 jit "microtask_enqueue"
-    invokeMethod jit enqueueBits (int64 jsUndefined) [| callbackBits |] |> ignore
-
 type PrototypeDefiner internal (jit: Js.Asm.Jit.JitCompiler, targetBits: int64) =
     member _.Jit = jit
 
