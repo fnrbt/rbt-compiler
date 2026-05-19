@@ -352,6 +352,23 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             writeMessageLine request (JsHeap.toString (JsHeap.int (JsHeap.stringLength text))) |> ignore
             writeMessageText request text
 
+        and writeBodyChain (request: HostFetch.RequestId) (bodyValue: JsHeap.Value) =
+            if HostFetch.beginBody request = 0L then
+                0L
+            else
+                let body = JsHeap.toString bodyValue
+                let len = JsHeap.stringLength body
+                let mutable i = 0L
+                let mutable ok = 1L
+                while i < len && ok <> 0L do
+                    ok <- HostFetch.writeBodyCodeUnit request (JsHeap.stringCharCodeAt body i)
+                    i <- i + 1L
+                if ok = 0L then
+                    HostFetch.commitBody request |> ignore
+                    0L
+                else
+                    HostFetch.commitBody request
+
         and collectHeaderPairs (headerInit: JsHeap.Value) =
             let pairs = JsHeap.newArray 0L
             if usable headerInit then
@@ -395,7 +412,8 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             if HostFetch.beginMessage request = 0L then
                 false
             else
-                writeMessageLine request (JsHeap.stringLiteral "BRHTTP1") |> ignore
+                let mutable bodyChainId = 0L
+                writeMessageLine request (JsHeap.stringLiteral "BRHTTP2") |> ignore
                 writeMessageField request methodText |> ignore
                 writeMessageField request url |> ignore
                 let headers = collectHeaderPairs headerInit
@@ -409,10 +427,12 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 if isUndefinedOrNull bodyText then
                     writeMessageLine request (JsHeap.stringLiteral "-1") |> ignore
                 else
-                    let body = JsHeap.toString bodyText
-                    writeMessageLine request (JsHeap.toString (JsHeap.int (JsHeap.stringLength body))) |> ignore
-                    writeMessageText request body |> ignore
-                HostFetch.commitMessage request <> 0L
+                    bodyChainId <- writeBodyChain request bodyText
+                    writeMessageLine request (JsHeap.concat (JsHeap.stringLiteral "chain:") (JsHeap.toString (JsHeap.int bodyChainId))) |> ignore
+                let committed = HostFetch.commitMessage request <> 0L
+                if not committed && bodyChainId > 0L then
+                    HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                committed
 
         and fetchRoot () =
             let root = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState")
@@ -792,6 +812,23 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             writeMessageLine request (JsHeap.toString (JsHeap.int (JsHeap.stringLength text))) |> ignore
             writeMessageText request text
 
+        and writeBodyChain (request: HostFetch.RequestId) (bodyValue: JsHeap.Value) =
+            if HostFetch.beginBody request = 0L then
+                0L
+            else
+                let body = JsHeap.toString bodyValue
+                let len = JsHeap.stringLength body
+                let mutable i = 0L
+                let mutable ok = 1L
+                while i < len && ok <> 0L do
+                    ok <- HostFetch.writeBodyCodeUnit request (JsHeap.stringCharCodeAt body i)
+                    i <- i + 1L
+                if ok = 0L then
+                    HostFetch.commitBody request |> ignore
+                    0L
+                else
+                    HostFetch.commitBody request
+
         and collectHeaderPairs (headerInit: JsHeap.Value) =
             let pairs = JsHeap.newArray 0L
             if usable headerInit then
@@ -835,7 +872,8 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             if HostFetch.beginMessage request = 0L then
                 false
             else
-                writeMessageLine request (JsHeap.stringLiteral "BRHTTP1") |> ignore
+                let mutable bodyChainId = 0L
+                writeMessageLine request (JsHeap.stringLiteral "BRHTTP2") |> ignore
                 writeMessageField request methodText |> ignore
                 writeMessageField request url |> ignore
                 let headers = collectHeaderPairs headerInit
@@ -849,10 +887,12 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 if isUndefinedOrNull bodyText then
                     writeMessageLine request (JsHeap.stringLiteral "-1") |> ignore
                 else
-                    let body = JsHeap.toString bodyText
-                    writeMessageLine request (JsHeap.toString (JsHeap.int (JsHeap.stringLength body))) |> ignore
-                    writeMessageText request body |> ignore
-                HostFetch.commitMessage request <> 0L
+                    bodyChainId <- writeBodyChain request bodyText
+                    writeMessageLine request (JsHeap.concat (JsHeap.stringLiteral "chain:") (JsHeap.toString (JsHeap.int bodyChainId))) |> ignore
+                let committed = HostFetch.commitMessage request <> 0L
+                if not committed && bodyChainId > 0L then
+                    HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                committed
 
         and fetchRoot () =
             let root = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState")
