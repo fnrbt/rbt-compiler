@@ -21,7 +21,6 @@ type ValueDef =
     | Constant of int64
     | RuntimeMethod of name: string * impl: (int64 -> int64 array -> int64)
     | ManagedServiceMethod of name: string * impl: (int64 -> int64 array -> int64)
-    | SourceMethod of source: string
     | NativeBuiltin of builtinName: string * arityHint: int option
     | NativeBuiltinArgc1 of builtinName: string
 
@@ -91,15 +90,6 @@ let private methodMember key valueDef =
     }
 
 let methodRuntime name impl = methodMember (StringKey name) (RuntimeMethod(name, impl))
-
-let methodManagedService name impl =
-    ValueMember {
-        Key = StringKey name
-        Value = ManagedServiceMethod(name, impl)
-        Attrs = PropertyAttrs.method_
-    }
-
-let methodSource name source = methodMember (StringKey name) (SourceMethod source)
 
 let methodBuiltin name builtinName = methodMember (StringKey name) (NativeBuiltin(builtinName, None))
 

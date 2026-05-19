@@ -1381,7 +1381,6 @@ let private realizeValueDef (jit: Js.Asm.Jit.JitCompiler) = function
     | Js.Runtime.JsEntityDef.ValueDef.Constant bits -> bits
     | Js.Runtime.JsEntityDef.ValueDef.RuntimeMethod(name, impl) -> defineMethodValue jit name impl
     | Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod(name, impl) -> defineMethodValue jit name impl
-    | Js.Runtime.JsEntityDef.ValueDef.SourceMethod source -> defineMethodValueFromSource jit source
     | Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin(builtinName, arityHint) ->
         match arityHint with
         | Some 0 -> defineBuiltinFunctionValue0 jit builtinName
