@@ -50,12 +50,17 @@ let stringSlice (_value: Value) (_start: int64) (_length: int64) : Value = failw
 let stringFromCodeUnit (_codeUnit: int64) : Value = failwith "QuoteLang marker"
 
 let call (_fn: Value) (_thisArg: Value) (_argsArray: Value) : Value = failwith "QuoteLang marker"
+let callProtected (_fn: Value) (_thisArg: Value) (_argsArray: Value) : Value = failwith "QuoteLang marker"
 let call0 (_fn: Value) (_thisArg: Value) : Value = failwith "QuoteLang marker"
 let call1 (_fn: Value) (_thisArg: Value) (_arg0: Value) : Value = failwith "QuoteLang marker"
 let call2 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) : Value = failwith "QuoteLang marker"
 let call3 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) : Value = failwith "QuoteLang marker"
 let call4 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) (_arg3: Value) : Value = failwith "QuoteLang marker"
 let call5 (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) (_arg2: Value) (_arg3: Value) (_arg4: Value) : Value = failwith "QuoteLang marker"
+let call1Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) : Value = failwith "QuoteLang marker"
+let call2Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) : Value = failwith "QuoteLang marker"
+let hasException () : bool = failwith "QuoteLang marker"
+let takeException () : Value = failwith "QuoteLang marker"
 
 let globalThis () : Value = failwith "QuoteLang marker"
 let intrinsicArrayPrototype () : Value = failwith "QuoteLang marker"

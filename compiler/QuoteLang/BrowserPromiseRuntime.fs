@@ -14,6 +14,7 @@ module JsObjectDef = Js.QuoteLang.JsObjectDef
 type PromiseBrand = PromiseBrand
 type PromiseReactionBrand = PromiseReactionBrand
 type PromiseSettledResultBrand = PromiseSettledResultBrand
+type PromiseRejectionEventBrand = PromiseRejectionEventBrand
 
 let promiseGlobalsQuotation : Expr<JsHeap.Value> =
     <@
@@ -58,6 +59,16 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.set globalObj (JsHeap.nameLiteral "__qlPromiseReactionQueue") queue |> ignore
                 queue
 
+        and unhandledQueue () =
+            let globalObj = ensureGlobalAliases()
+            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__qlPromiseUnhandledQueue")
+            if usable existing then
+                existing
+            else
+                let queue = JsHeap.newArray 0L
+                JsHeap.set globalObj (JsHeap.nameLiteral "__qlPromiseUnhandledQueue") queue |> ignore
+                queue
+
         and stateOf (promise: JsHeap.Value) =
             let state = JsHeap.get promise (JsHeap.nameLiteral "__qlPromiseState")
             if JsHeap.kind state = JsHeap.ValueKind.number then JsHeap.intValue state else -1L
@@ -82,10 +93,66 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set target (JsHeap.nameLiteral "__qlPromiseState") (JsHeap.int state) |> ignore
             JsHeap.set target (JsHeap.nameLiteral "__qlPromiseValue") value |> ignore
             JsHeap.set target (JsHeap.nameLiteral "__qlPromiseHandlers") (JsHeap.newArray 0L) |> ignore
+            JsHeap.set target (JsHeap.nameLiteral "__qlPromiseHandled") (JsHeap.bool false) |> ignore
             target
 
         and makePromise (state: int64) (value: JsHeap.Value) =
             initPromise (JsHeap.newObjectWithPrototype (promisePrototypeValue())) state value
+
+        and markPromiseHandled (promise: JsHeap.Value) =
+            if isPromise promise then
+                JsHeap.set promise (JsHeap.nameLiteral "__qlPromiseHandled") (JsHeap.bool true) |> ignore
+            JsHeap.undefined()
+
+        and promiseHandled (promise: JsHeap.Value) =
+            JsHeap.get promise (JsHeap.nameLiteral "__qlPromiseHandled") = JsHeap.bool true
+
+        and unhandledEventPreventDefault (thisArg: JsHeap.Value) =
+            JsHeap.set thisArg (JsHeap.nameLiteral "defaultPrevented") (JsHeap.bool true) |> ignore
+            JsHeap.undefined()
+
+        and makeUnhandledRejectionEvent (reason: JsHeap.Value) =
+            let eventObj =
+                JsObjectDef.defineDefault<PromiseRejectionEventBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "type") (JsHeap.stringLiteral "unhandledrejection")
+                    JsObjectDef.data (JsHeap.nameLiteral "reason") reason
+                    JsObjectDef.data (JsHeap.nameLiteral "bubbles") (JsHeap.bool false)
+                    JsObjectDef.data (JsHeap.nameLiteral "cancelable") (JsHeap.bool true)
+                    JsObjectDef.data (JsHeap.nameLiteral "defaultPrevented") (JsHeap.bool false)
+                    JsObjectDef.data (JsHeap.nameLiteral "preventDefault") (JsHeap.functionValue unhandledEventPreventDefault (JsHeap.nameLiteral "PromiseRejectionEvent.preventDefault"))
+                ]
+                |> JsObjectDef.value
+            eventObj
+
+        and dispatchUnhandledRejection (promise: JsHeap.Value) =
+            if stateOf promise = 2L && not (promiseHandled promise) then
+                let globalObj = ensureGlobalAliases()
+                let dispatch = JsHeap.get globalObj (JsHeap.nameLiteral "dispatchEvent")
+                if JsHeap.kind dispatch = JsHeap.ValueKind.function_ then
+                    JsHeap.call1Protected dispatch globalObj (makeUnhandledRejectionEvent (valueOf promise)) |> ignore
+                    if JsHeap.hasException() then
+                        JsHeap.takeException() |> ignore
+            JsHeap.undefined()
+
+        and drainUnhandledRejections (_thisArg: JsHeap.Value) =
+            let globalObj = ensureGlobalAliases()
+            let queue = unhandledQueue()
+            let len = JsHeap.arrayLength queue
+            JsHeap.set globalObj (JsHeap.nameLiteral "__qlPromiseUnhandledQueue") (JsHeap.newArray 0L) |> ignore
+            let mutable i = 0L
+            while i < len do
+                dispatchUnhandledRejection (JsHeap.arrayGetIndex queue i) |> ignore
+                i <- i + 1L
+            JsHeap.undefined()
+
+        and scheduleUnhandledRejection (promise: JsHeap.Value) =
+            JsHeap.arrayPush (unhandledQueue()) promise |> ignore
+            HostTimer.enqueueMicrotask
+                (JsHeap.functionValue
+                    drainUnhandledRejections
+                    (JsHeap.nameLiteral "Promise.drainUnhandledRejections"))
+            |> ignore
+            JsHeap.undefined()
 
         and queueReaction (reaction: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
             JsHeap.set reaction (JsHeap.nameLiteral "state") (JsHeap.int state) |> ignore
@@ -105,8 +172,11 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     JsHeap.get reaction (JsHeap.nameLiteral "onRejected")
             if isFunction handler then
-                let mapped = JsHeap.call1 handler (JsHeap.undefined()) value
-                resolvePromise child mapped |> ignore
+                let mapped = JsHeap.call1Protected handler (JsHeap.undefined()) value
+                if JsHeap.hasException() then
+                    rejectPromise child (JsHeap.takeException()) |> ignore
+                else
+                    resolvePromise child mapped |> ignore
             else
                 settlePromise child state value |> ignore
             JsHeap.undefined()
@@ -139,6 +209,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.set promise (JsHeap.nameLiteral "__qlPromiseState") (JsHeap.int state) |> ignore
                 JsHeap.set promise (JsHeap.nameLiteral "__qlPromiseValue") value |> ignore
                 drainHandlers promise |> ignore
+                if state = 2L then
+                    scheduleUnhandledRejection promise |> ignore
             promise
 
         and rejectPromise (promise: JsHeap.Value) (reason: JsHeap.Value) =
@@ -231,6 +303,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let child = makePromise 0L (JsHeap.undefined())
             let reaction = makeReaction onFulfilled onRejected child
             let state = stateOf thisArg
+            if state = 0L || state = 1L || state = 2L then
+                markPromiseHandled thisArg |> ignore
             if state = 0L then
                 JsHeap.arrayPush (handlersOf thisArg) reaction |> ignore
             elif state = 1L || state = 2L then
@@ -253,19 +327,23 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 let rejectCallback (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
                     rejectPromise promise reason |> ignore
                     JsHeap.undefined()
-                JsHeap.call2
+                JsHeap.call2Protected
                     executor
                     (JsHeap.undefined())
                     (JsHeap.functionValue resolveCallback (JsHeap.nameLiteral "Promise.resolveCallback"))
                     (JsHeap.functionValue rejectCallback (JsHeap.nameLiteral "Promise.rejectCallback"))
                 |> ignore
+                if JsHeap.hasException() then
+                    rejectPromise promise (JsHeap.takeException()) |> ignore
             promise
 
         and promiseResolve (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             if isPromise value then value else makePromise 1L value
 
         and promiseReject (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
-            makePromise 2L reason
+            let promise = makePromise 0L (JsHeap.undefined())
+            rejectPromise promise reason |> ignore
+            promise
 
         and promiseAll (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
             let len = JsHeap.arrayLength values

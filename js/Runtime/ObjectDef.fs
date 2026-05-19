@@ -1923,6 +1923,14 @@ let installPromiseRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-promise-install" func |> ignore
 
+let installErrorRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.ErrorRuntime.errorGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-error-install" func |> ignore
+
 let installMessageRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.BrowserMessageRuntime.messageGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1935,6 +1943,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installArrayRuntimeGlobals jit
     installStringRuntimeGlobals jit
     installCollectionRuntimeGlobals jit
+    installErrorRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
 

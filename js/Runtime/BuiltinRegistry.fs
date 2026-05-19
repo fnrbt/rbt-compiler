@@ -557,6 +557,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             3
         @>
 
+        define "js_has_exception" <@ fun () ->
+            if load64i (contextBase() + ContextOffsets.ExceptionValue) <> 0L then 1L else 0L
+        @>
+
+        define "js_take_exception" <@ fun () ->
+            let ctx = contextBase()
+            let exnValue = load64i (ctx + ContextOffsets.ExceptionValue)
+            if exnValue <> 0L then
+                store64i (ctx + ContextOffsets.ExceptionValue) 0L |> ignore
+                int32 exnValue
+            else
+                3
+        @>
+
         // =========================================================================
         // Microtask queue enqueue
         // =========================================================================

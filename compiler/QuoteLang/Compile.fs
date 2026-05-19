@@ -552,6 +552,9 @@ let private tryApplyQuotationFunctionArgs (funcExpr: Expr) (argExprs: Expr list)
 let private callFunctionExpr fn thisArg argsArray =
     HL.Builtin("fn_apply", [fn; thisArg; argsArray])
 
+let private callProtectedFunctionExpr fn thisArg argsArray =
+    HL.Builtin("fn_apply_protected", [fn; thisArg; argsArray])
+
 let private callFunctionWithArgListExpr fn thisArg args =
     let argsId = freshIdent "__js_call_args"
     let argsRef = HL.Var argsId
@@ -563,6 +566,18 @@ let private callFunctionWithArgListExpr fn thisArg args =
         [argsId],
         HL.Builtin("arr_alloc", [mkSmiExpr (intLit (int64 args.Length))]),
         HL.seqList (writes @ [callFunctionExpr fn thisArg argsRef]))
+
+let private callProtectedFunctionWithArgListExpr fn thisArg args =
+    let argsId = freshIdent "__js_call_args"
+    let argsRef = HL.Var argsId
+    let writes =
+        args
+        |> List.mapi (fun i arg ->
+            HL.Builtin("arr_set", [argsRef; mkSmiExpr (intLit (int64 i)); arg]))
+    HL.Let(
+        [argsId],
+        HL.Builtin("arr_alloc", [mkSmiExpr (intLit (int64 args.Length))]),
+        HL.seqList (writes @ [callProtectedFunctionExpr fn thisArg argsRef]))
 
 let private isFSharpListCase (caseInfo: UnionCaseInfo) =
     let declaring = caseInfo.DeclaringType
@@ -1654,6 +1669,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (argsArrayImp, _, env''') = compileExpr env'' argsArrayExpr
         (callFunctionExpr fnImp thisImp argsArrayImp, TInt64, env''')
 
+    | Call(None, mi, [fnExpr; thisExpr; argsArrayExpr]) when isModuleCall "JsHeap" mi && mi.Name = "callProtected" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (argsArrayImp, _, env''') = compileExpr env'' argsArrayExpr
+        (callProtectedFunctionExpr fnImp thisImp argsArrayImp, TInt64, env''')
+
     | Call(None, mi, [fnExpr; thisExpr]) when isModuleCall "JsHeap" mi && mi.Name = "call0" ->
         let (fnImp, _, env') = compileExpr env fnExpr
         let (thisImp, _, env'') = compileExpr env' thisExpr
@@ -1698,6 +1719,25 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arg3Imp, _, env'''''') = compileExpr env''''' arg3Expr
         let (arg4Imp, _, env''''''') = compileExpr env'''''' arg4Expr
         (callFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp; arg2Imp; arg3Imp; arg4Imp], TInt64, env''''''')
+
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call1Protected" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        (callProtectedFunctionWithArgListExpr fnImp thisImp [arg0Imp], TInt64, env''')
+
+    | Call(None, mi, [fnExpr; thisExpr; arg0Expr; arg1Expr]) when isModuleCall "JsHeap" mi && mi.Name = "call2Protected" ->
+        let (fnImp, _, env') = compileExpr env fnExpr
+        let (thisImp, _, env'') = compileExpr env' thisExpr
+        let (arg0Imp, _, env''') = compileExpr env'' arg0Expr
+        let (arg1Imp, _, env'''') = compileExpr env''' arg1Expr
+        (callProtectedFunctionWithArgListExpr fnImp thisImp [arg0Imp; arg1Imp], TInt64, env'''')
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "hasException" ->
+        (HL.Builtin("js_has_exception", []), TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "takeException" ->
+        (HL.Builtin("js_take_exception", []), TInt64, env)
 
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "globalThis" ->
         (HL.Builtin("load_global_this", []), TInt64, env)

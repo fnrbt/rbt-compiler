@@ -1,0 +1,186 @@
+/// GC-mode QuoteLang Error constructors.
+///
+/// Error objects are ordinary heap objects built on the JIT side. Managed code
+/// does not allocate the object, set JS-visible properties, or interpret the
+/// thrown value representation.
+module Js.QuoteLang.ErrorRuntime
+
+open Microsoft.FSharp.Quotations
+module JsClass = Js.QuoteLang.JsClass
+module JsHeap = Js.QuoteLang.JsHeap
+
+type ErrorBrand = ErrorBrand
+type TypeErrorBrand = TypeErrorBrand
+type RangeErrorBrand = RangeErrorBrand
+type SyntaxErrorBrand = SyntaxErrorBrand
+type ReferenceErrorBrand = ReferenceErrorBrand
+type URIErrorBrand = URIErrorBrand
+type EvalErrorBrand = EvalErrorBrand
+
+let errorGlobalsQuotation : Expr<JsHeap.Value> =
+    <@
+        let rec usable (value: JsHeap.Value) =
+            not (isUndefinedOrNull value)
+
+        and isUndefinedOrNull (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
+
+        and isObjectLike (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array || kind = JsHeap.ValueKind.function_
+
+        and define (obj: JsHeap.Value) (name: JsHeap.Name) (value: JsHeap.Value) =
+            JsHeap.set obj name value |> ignore
+            JsHeap.defineOwnData obj name value |> ignore
+            value
+
+        and publish (name: JsHeap.Name) (value: JsHeap.Value) =
+            let globalObj = JsHeap.globalThis()
+            JsHeap.setGlobal name value |> ignore
+            define globalObj name value |> ignore
+            value
+
+        and objectPrototype () =
+            let objectCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Object")
+            let proto = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
+            if usable proto then proto else JsHeap.null_()
+
+        and prototypeFor (ctorName: JsHeap.Name) (fallback: JsHeap.Value) =
+            let ctor = JsHeap.get (JsHeap.globalThis()) ctorName
+            let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+            if usable proto then proto else fallback
+
+        and messageText (message: JsHeap.Value) =
+            if message = JsHeap.undefined() then
+                JsHeap.stringLiteral ""
+            else
+                JsHeap.toString message
+
+        and initError (target: JsHeap.Value) (nameText: JsHeap.Value) (message: JsHeap.Value) =
+            define target (JsHeap.nameLiteral "name") nameText |> ignore
+            define target (JsHeap.nameLiteral "message") (messageText message) |> ignore
+            define target (JsHeap.nameLiteral "stack") (JsHeap.stringLiteral "") |> ignore
+            target
+
+        and constructError (thisArg: JsHeap.Value) (ctorName: JsHeap.Name) (nameText: JsHeap.Value) (fallbackProto: JsHeap.Value) (message: JsHeap.Value) =
+            let target =
+                if isObjectLike thisArg then
+                    thisArg
+                else
+                    JsHeap.newObjectWithPrototype (prototypeFor ctorName fallbackProto)
+            initError target nameText message
+
+        and errorToString (thisArg: JsHeap.Value) =
+            let rawName = JsHeap.get thisArg (JsHeap.nameLiteral "name")
+            let rawMessage = JsHeap.get thisArg (JsHeap.nameLiteral "message")
+            let nameText =
+                if rawName = JsHeap.undefined() then
+                    JsHeap.stringLiteral "Error"
+                else
+                    JsHeap.toString rawName
+            let message =
+                if rawMessage = JsHeap.undefined() then
+                    JsHeap.stringLiteral ""
+                else
+                    JsHeap.toString rawMessage
+            if JsHeap.stringLength nameText = 0L then
+                message
+            elif JsHeap.stringLength message = 0L then
+                nameText
+            else
+                JsHeap.concat (JsHeap.concat nameText (JsHeap.stringLiteral ": ")) message
+
+        and errorConstructor (thisArg: JsHeap.Value) (message: JsHeap.Value) =
+            constructError thisArg (JsHeap.nameLiteral "Error") (JsHeap.stringLiteral "Error") (objectPrototype()) message
+
+        and typeErrorConstructor (thisArg: JsHeap.Value) (message: JsHeap.Value) =
+            let baseProto = prototypeFor (JsHeap.nameLiteral "Error") (objectPrototype())
+            constructError thisArg (JsHeap.nameLiteral "TypeError") (JsHeap.stringLiteral "TypeError") baseProto message
+
+        and rangeErrorConstructor (thisArg: JsHeap.Value) (message: JsHeap.Value) =
+            let baseProto = prototypeFor (JsHeap.nameLiteral "Error") (objectPrototype())
+            constructError thisArg (JsHeap.nameLiteral "RangeError") (JsHeap.stringLiteral "RangeError") baseProto message
+
+        and syntaxErrorConstructor (thisArg: JsHeap.Value) (message: JsHeap.Value) =
+            let baseProto = prototypeFor (JsHeap.nameLiteral "Error") (objectPrototype())
+            constructError thisArg (JsHeap.nameLiteral "SyntaxError") (JsHeap.stringLiteral "SyntaxError") baseProto message
+
+        and referenceErrorConstructor (thisArg: JsHeap.Value) (message: JsHeap.Value) =
+            let baseProto = prototypeFor (JsHeap.nameLiteral "Error") (objectPrototype())
+            constructError thisArg (JsHeap.nameLiteral "ReferenceError") (JsHeap.stringLiteral "ReferenceError") baseProto message
+
+        and uriErrorConstructor (thisArg: JsHeap.Value) (message: JsHeap.Value) =
+            let baseProto = prototypeFor (JsHeap.nameLiteral "Error") (objectPrototype())
+            constructError thisArg (JsHeap.nameLiteral "URIError") (JsHeap.stringLiteral "URIError") baseProto message
+
+        and evalErrorConstructor (thisArg: JsHeap.Value) (message: JsHeap.Value) =
+            let baseProto = prototypeFor (JsHeap.nameLiteral "Error") (objectPrototype())
+            constructError thisArg (JsHeap.nameLiteral "EvalError") (JsHeap.stringLiteral "EvalError") baseProto message
+
+        let errorClass =
+            JsClass.defineNamedClass<ErrorBrand, _>
+                (JsHeap.nameLiteral "Error")
+                (JsHeap.nameLiteral "Error")
+                errorConstructor
+                (objectPrototype())
+
+        let errorPrototype =
+            errorClass
+            |> JsClass.classPrototype
+            |> JsClass.defineNamedMethod
+                (JsHeap.nameLiteral "toString")
+                (JsHeap.nameLiteral "Error.prototype.toString")
+                errorToString
+            |> JsClass.prototypeValue
+
+        publish (JsHeap.nameLiteral "Error") (JsClass.classConstructor errorClass) |> ignore
+
+        let typeErrorClass =
+            JsClass.defineNamedClass<TypeErrorBrand, _>
+                (JsHeap.nameLiteral "TypeError")
+                (JsHeap.nameLiteral "TypeError")
+                typeErrorConstructor
+                errorPrototype
+        publish (JsHeap.nameLiteral "TypeError") (JsClass.classConstructor typeErrorClass) |> ignore
+
+        let rangeErrorClass =
+            JsClass.defineNamedClass<RangeErrorBrand, _>
+                (JsHeap.nameLiteral "RangeError")
+                (JsHeap.nameLiteral "RangeError")
+                rangeErrorConstructor
+                errorPrototype
+        publish (JsHeap.nameLiteral "RangeError") (JsClass.classConstructor rangeErrorClass) |> ignore
+
+        let syntaxErrorClass =
+            JsClass.defineNamedClass<SyntaxErrorBrand, _>
+                (JsHeap.nameLiteral "SyntaxError")
+                (JsHeap.nameLiteral "SyntaxError")
+                syntaxErrorConstructor
+                errorPrototype
+        publish (JsHeap.nameLiteral "SyntaxError") (JsClass.classConstructor syntaxErrorClass) |> ignore
+
+        let referenceErrorClass =
+            JsClass.defineNamedClass<ReferenceErrorBrand, _>
+                (JsHeap.nameLiteral "ReferenceError")
+                (JsHeap.nameLiteral "ReferenceError")
+                referenceErrorConstructor
+                errorPrototype
+        publish (JsHeap.nameLiteral "ReferenceError") (JsClass.classConstructor referenceErrorClass) |> ignore
+
+        let uriErrorClass =
+            JsClass.defineNamedClass<URIErrorBrand, _>
+                (JsHeap.nameLiteral "URIError")
+                (JsHeap.nameLiteral "URIError")
+                uriErrorConstructor
+                errorPrototype
+        publish (JsHeap.nameLiteral "URIError") (JsClass.classConstructor uriErrorClass) |> ignore
+
+        let evalErrorClass =
+            JsClass.defineNamedClass<EvalErrorBrand, _>
+                (JsHeap.nameLiteral "EvalError")
+                (JsHeap.nameLiteral "EvalError")
+                evalErrorConstructor
+                errorPrototype
+        publish (JsHeap.nameLiteral "EvalError") (JsClass.classConstructor evalErrorClass)
+    @>

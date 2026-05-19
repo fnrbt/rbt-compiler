@@ -10256,6 +10256,67 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     printfn "  compiled fn_apply (%d bytes) @ 0x%X" code.Length funcAddr
     funcAddr
 
+/// Protected JIT-side fn_apply wrapper.
+/// This preserves the no-managed-reentry rule while giving QuoteLang runtime
+/// code the same exception isolation that the old managed callback path used:
+/// the callee records an uncaught throw in context.ExceptionValue and returns
+/// `undefined`; the QuoteLang caller can then consume that exception explicitly.
+let private compileFnApplyProtected (jit: JitCompiler) (fnApplyAddr: int64) : int64 =
+    let buf = CodeBuffer()
+    let entryRBPDisp = int ContextOffsets.EntryRBP - ContextSize
+    let exceptionHandlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
+    let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
+
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.subImm32 Reg.RSP 16)
+
+    buf.Emit(movRegMemDisp8 Reg.RBX Reg.RBP 16y)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP 32y)
+    buf.Emit(X64.truncate32 Reg.RBX)
+    buf.Emit(X64.truncate32 Reg.RCX)
+    buf.Emit(X64.truncate32 Reg.RDX)
+
+    buf.Emit(movRegMemDisp32 Reg.R15 Reg.R14 entryRBPDisp)
+    buf.Emit(movMemDisp8Reg Reg.RBP (int8 -24) Reg.R15)
+    buf.Emit(movRegMemDisp32 Reg.R15 Reg.R14 exceptionHandlerChainDisp)
+    buf.Emit(movMemDisp8Reg Reg.RBP (int8 -32) Reg.R15)
+    buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 entryRBPDisp Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RAX)
+
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.truncate32 Reg.RAX)
+
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.subImm32 Reg.RSP 32)
+    buf.Emit(movRegMemDisp8 Reg.R15 Reg.RBP (int8 -24))
+    buf.Emit(movMemDisp32Reg Reg.R14 entryRBPDisp Reg.R15)
+    buf.Emit(movRegMemDisp8 Reg.R15 Reg.RBP (int8 -32))
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.R15)
+
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+
+    let code = buf.ToArray()
+    let addr = jit.WriteCode(code)
+    let funcAddr = int64 addr
+    Js.Runtime.BuiltinRegistry.registerByAddress "fn_apply_protected" funcAddr 3
+    printfn "  compiled fn_apply_protected (%d bytes) @ 0x%X" code.Length funcAddr
+    funcAddr
+
 /// Hand-assembled invoke_accessor_setter(dummy) trampoline
 /// Reads setter fn, thisArg, value from RuntimeContext fields and calls setter(value)
 /// Also handles proxy SET: if ProxyTarget != 0, calls setTrap(target, propKey, value, receiver) via fn_apply
@@ -12380,6 +12441,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjIsExtensibleBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createInvalidateValidityCellBuiltin ctxAddr) 1 |> ignore
     let fnApplyAddr = compileFnApply jit
+    compileFnApplyProtected jit fnApplyAddr |> ignore
     Js.IR.LowCodeGen.setFnApply fnApplyAddr
     compileSingleBuiltin jit (createReflectConstructBuiltin()) 3 |> ignore
     let methodArrPushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
