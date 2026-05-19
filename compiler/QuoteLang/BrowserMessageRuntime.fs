@@ -1,8 +1,8 @@
-/// GC-mode QuoteLang MessageChannel surface.
+/// GC-mode QuoteLang browser message/error surface.
 ///
-/// Channel ports, queued message records, message events, and handler calls
-/// live in compiled QuoteLang. Managed code only provides the primitive
-/// microtask enqueue edge.
+/// Channel ports, queued message records, message events, reportError dispatch,
+/// and handler calls live in compiled QuoteLang. Managed code only provides the
+/// primitive microtask enqueue edge.
 module Js.QuoteLang.BrowserMessageRuntime
 
 open Microsoft.FSharp.Quotations
@@ -108,6 +108,16 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 queueDelivery (JsHeap.get thisArg (JsHeap.nameLiteral "peerPort")) data
 
+        and reportError (arrowThis: JsHeap.Value) (error: JsHeap.Value) =
+            let globalObj = ensureGlobalAliases()
+            let consoleObj = JsHeap.get globalObj (JsHeap.nameLiteral "console")
+            let errorFn = JsHeap.get consoleObj (JsHeap.nameLiteral "error")
+            if isFunction errorFn then
+                JsHeap.call1Protected errorFn consoleObj error |> ignore
+                if JsHeap.hasException() then
+                    JsHeap.takeException() |> ignore
+            JsHeap.undefined()
+
         and createPort () =
             JsObjectDef.defineDefault<MessagePortBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "onmessage") (JsHeap.null_())
@@ -136,5 +146,6 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
                 messageChannelCtor
                 (objectPrototypeValue())
 
+        publish (JsHeap.nameLiteral "reportError") (JsHeap.functionValue reportError (JsHeap.nameLiteral "reportError")) |> ignore
         publish (JsHeap.nameLiteral "MessageChannel") (JsClass.classConstructor channelClass)
     @>

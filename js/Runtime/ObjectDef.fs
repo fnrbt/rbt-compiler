@@ -5894,48 +5894,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         }
     publishGlobal "esmCache" esmCacheObj
 
-    let messageChannelCtor =
-        defineMethodValue jit "MessageChannel" (fun thisBits _ ->
-            let target =
-                if isObjectLikeValueBits thisBits then thisBits
-                else defineObjectRaw { DebugName = Some "MessageChannel"; Prototype = Some objectProto; SlotCapacity = Some 8; Properties = [] }
-            let createPort localName peerName =
-                let portBits =
-                    defineObjectRaw {
-                        DebugName = Some localName
-                        Prototype = Some objectProto
-                        SlotCapacity = Some 8
-                        Properties = [ { Name = "onmessage"; Value = int64 jsNull; Flags = PropertyFlags.data } ]
-                    }
-                ignore (defineMethodProperty jit portBits "close" PropertyFlags.method_ (fun _ _ -> int64 jsUndefined))
-                ignore (defineMethodProperty jit portBits "postMessage" PropertyFlags.method_ (fun _ args ->
-                    let dataBits = if args.Length > 0 then args[0] else int64 jsUndefined
-                    let peerBits = LegacyManagedRuntime.getNamedProperty portBits peerName |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    let deliverBits =
-                        defineMethodValue jit (localName + ".deliver") (fun _ _ ->
-                            let onmessageBits = LegacyManagedRuntime.getNamedProperty peerBits "onmessage" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                            if JsValue.FromBits(int32 onmessageBits).IsFunction then
-                                let evtBits =
-                                    defineObjectRaw {
-                                        DebugName = Some (localName + ".messageEvent")
-                                        Prototype = Some objectProto
-                                        SlotCapacity = Some 4
-                                        Properties = [ { Name = "data"; Value = dataBits; Flags = PropertyFlags.data } ]
-                                    }
-                                Compile.invokeFnApplyManaged jit onmessageBits peerBits (arrayValue [| evtBits |]) |> ignore
-                            int64 jsUndefined)
-                    invokeMethod jit queueMicrotaskFn (int64 jsUndefined) [| deliverBits |] |> ignore
-                    int64 jsUndefined))
-                portBits
-            let port1Bits = createPort "MessagePort1" "peerPort"
-            let port2Bits = createPort "MessagePort2" "peerPort"
-            defineProperty port1Bits { Name = "peerPort"; Value = port2Bits; Flags = PropertyFlags.frozen }
-            defineProperty port2Bits { Name = "peerPort"; Value = port1Bits; Flags = PropertyFlags.frozen }
-            defineProperty target { Name = "port1"; Value = port1Bits; Flags = PropertyFlags.data }
-            defineProperty target { Name = "port2"; Value = port2Bits; Flags = PropertyFlags.data }
-            target)
-    publishGlobal "MessageChannel" messageChannelCtor
-
     let performanceObj =
         let timingBits =
             defineObjectRaw {
@@ -5959,17 +5917,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
 
     // Browser frame/idle timers are installed by the QuoteLang browser timer
     // runtime. Do not publish managed callback wrappers here.
-    let reportErrorFn =
-        defineMethodValue jit "reportError" (fun _ args ->
-            let errBits = if args.Length > 0 then args[0] else int64 jsUndefined
-            try
-                let consoleBits = LegacyManagedRuntime.getGlobalProperty "console"
-                let errorBits = LegacyManagedRuntime.getNamedProperty consoleBits "error" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                if JsValue.FromBits(int32 errorBits).IsFunction then
-                    Compile.invokeFnApplyManaged jit errorBits consoleBits (arrayValue [| errBits |]) |> ignore
-            with _ -> ()
-            int64 jsUndefined)
-    publishGlobal "reportError" reportErrorFn
 
     let globalThisBits = Context.readCtx64 (int ContextOffsets.GlobalThis)
     publishGlobal "globalThis" globalThisBits
