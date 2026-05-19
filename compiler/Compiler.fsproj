@@ -59,6 +59,7 @@
     <Compile Include="QuoteLang\JsonRuntime.fs" />
     <Compile Include="QuoteLang\JsonRuntimeRegistration.fs" />
     <Compile Include="QuoteLang\CollectionRuntime.fs" />
+    <Compile Include="QuoteLang\CorePrototypeRuntime.fs" />
     <Compile Include="QuoteLang\ErrorRuntime.fs" />
     <Compile Include="QuoteLang\Compile.fs" />
     <Compile Include="QuoteLang\BrowserCoreRuntime.fs" />
