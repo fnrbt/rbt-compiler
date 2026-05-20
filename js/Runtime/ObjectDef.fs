@@ -2767,112 +2767,6 @@ let private defineConstructorValueFromSource (jit: Js.Asm.Jit.JitCompiler) (sour
     linkConstructorAndPrototype ctorBits protoBits
     ctorBits
 
-let installSymbolRuntime (jit: Js.Asm.Jit.JitCompiler) =
-    let functionProto = readCtx64 (int ContextOffsets.FunctionProtoAddr)
-    let objectProto = readCtx64 (int ContextOffsets.ObjectProtoAddr)
-    let symbolProtoDef =
-        Js.Runtime.JsEntityDef.prototype
-            (Some "Symbol.prototype")
-            (fun () -> objectProto)
-            (Some 8)
-            [
-                Js.Runtime.JsEntityDef.methodRuntime "toString" (fun thisBits _ ->
-                    let descBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "description"
-                    if descBits = int64 jsUndefined then
-                        stringValue "Symbol()"
-                    else
-                        let descText = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 descBits))
-                        stringValue ("Symbol(" + descText + ")"))
-                Js.Runtime.JsEntityDef.methodRuntime "valueOf" (fun thisBits _ -> thisBits)
-            ]
-    let symbolRegistry =
-        definePrototypeRaw {
-            DebugName = Some "Symbol.registry"
-            Prototype = Some objectProto
-            SlotCapacity = Some 8
-            Properties = []
-        }
-    let mutable symbolProto = 0L
-    let createSymbolBits (descriptionBits: int64) =
-        syncHeapFromContext ()
-        let heap = Heap.get()
-        let ptr = heap.AllocRaw(512)
-        Marshal.WriteInt32(ptr, int32 (5L ||| (0x42L <<< 8) ||| (126L <<< 16)))
-        Marshal.WriteInt32(ptr + 4n, int32 (Js.Object.Shape.registry.ProtoBaseShape.Id))
-        let mutable zi = 8n
-        while zi < 512n do
-            Marshal.WriteInt64(ptr + zi, 0L)
-            zi <- zi + 8n
-        Marshal.WriteInt32(ptr + 8n, int32 symbolProto)
-        let bits = int64 (int64 ptr - int64 Js.Value.Tagged.heapBase)
-        syncAllocPtrToContext ()
-        let symKey = stringValue (sprintf "@@s%d" bits)
-        Js.Runtime.LegacyManagedRuntime.setHiddenSymbolKey bits symKey
-        if descriptionBits <> int64 jsUndefined then
-            let descValue = JsValue.FromBits(int32 descriptionBits)
-            let descBits =
-                if descValue.IsString then descriptionBits
-                else stringValue (Js.Runtime.LegacyManagedRuntime.valueToString descValue)
-            defineProperty bits { Name = "description"; Value = descBits; Flags = PropertyFlags.frozen }
-        bits
-    let symbolClass =
-        Js.Runtime.JsEntityDef.classDef
-            "Symbol"
-            (Js.Runtime.JsEntityDef.ValueDef.RuntimeMethod("Symbol", (fun _thisBits args ->
-                let descriptionBits = if args.Length > 0 then args.[0] else int64 jsUndefined
-                createSymbolBits descriptionBits)))
-            (fun () -> functionProto)
-            symbolProtoDef
-            [
-                Js.Runtime.JsEntityDef.methodRuntime "for" (fun _thisBits args ->
-                    let keyBits = if args.Length > 0 then args.[0] else int64 jsUndefined
-                    let keyStr =
-                        let keyVal = JsValue.FromBits(int32 keyBits)
-                        if keyVal.IsString then Js.Runtime.LegacyManagedRuntime.valueToString keyVal
-                        elif keyVal.IsUndefined then "undefined"
-                        else Js.Runtime.LegacyManagedRuntime.valueToString keyVal
-                    let existing = Js.Runtime.LegacyManagedRuntime.getNamedProperty symbolRegistry keyStr
-                    if existing <> int64 jsUndefined then
-                        existing
-                    else
-                        let symBits = createSymbolBits (stringValue keyStr)
-                        Js.Runtime.LegacyManagedRuntime.setNamedProperty symbolRegistry keyStr symBits
-                        symBits)
-                Js.Runtime.JsEntityDef.methodRuntime "keyFor" (fun _thisBits args ->
-                    let symBits = if args.Length > 0 then args.[0] else int64 jsUndefined
-                    let mutable found = int64 jsUndefined
-                    let keys = Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys symbolRegistry
-                    let mutable i = 0
-                    while i < keys.Length && found = int64 jsUndefined do
-                        let keyBits = keys.[i]
-                        let keyStr = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 keyBits))
-                        let valueBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty symbolRegistry keyStr
-                        if valueBits = symBits then
-                            found <- keyBits
-                        i <- i + 1
-                    found)
-            ]
-    let symbolCtor, symbolProtoBits = realizeClassDef jit symbolClass
-    symbolProto <- symbolProtoBits
-    let wellKnownSymbol id = (id <<< 3) ||| 6L
-    let symbolIterator = wellKnownSymbol 1L
-    let symbolToPrimitive = wellKnownSymbol 2L
-    let symbolToStringTag = wellKnownSymbol 3L
-    let symbolHasInstance = wellKnownSymbol 4L
-    realizeEntityMember jit symbolCtor (Js.Runtime.JsEntityDef.readonlyData "iterator" symbolIterator)
-    realizeEntityMember jit symbolCtor (Js.Runtime.JsEntityDef.readonlyData "toPrimitive" symbolToPrimitive)
-    realizeEntityMember jit symbolCtor (Js.Runtime.JsEntityDef.readonlyData "toStringTag" symbolToStringTag)
-    realizeEntityMember jit symbolCtor (Js.Runtime.JsEntityDef.readonlyData "hasInstance" symbolHasInstance)
-    realizeEntityMember jit symbolProto (Js.Runtime.JsEntityDef.symbolReadonlyData symbolToStringTag (stringValue "Symbol"))
-    publishContext ContextOffsets.SymbolCtorAddr symbolCtor
-    publishContext ContextOffsets.SymbolProtoAddr symbolProto
-    publishContext ContextOffsets.SymbolIteratorValue symbolIterator
-    publishContext ContextOffsets.SymbolToPrimitiveValue symbolToPrimitive
-    publishContext ContextOffsets.SymbolToStringTagValue symbolToStringTag
-    publishContext ContextOffsets.SymbolHasInstanceValue symbolHasInstance
-    publishGlobal "Symbol" symbolCtor
-    symbolCtor
-
 let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let dbg = System.Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") = "1"
     if dbg then eprintfn "[objectdef-bootstrap] start"
@@ -3229,7 +3123,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "AsyncFunction" asyncFunctionCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-asyncfunction-ctor"
 
-    let symbolCtor = installSymbolRuntime jit
+    installSymbolRuntimeGlobals jit
     if dbg then eprintfn "[objectdef-bootstrap] after-symbol-runtime"
 
     installJsonRuntimeGlobals jit
