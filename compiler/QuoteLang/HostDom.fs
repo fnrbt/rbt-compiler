@@ -24,6 +24,17 @@ let readyState () : int64 = failwith "QuoteLang marker"
 /// 6=pathname, 7=search, 8=hash, 9=origin.
 let locationComponentChain (_part: int64) : int64 = failwith "QuoteLang marker"
 
+let viewportWidth () : int64 = failwith "QuoteLang marker"
+let viewportHeight () : int64 = failwith "QuoteLang marker"
+let scrollTo (_xBits: int64) (_yBits: int64) : int64 = failwith "QuoteLang marker"
+let scrollBy (_xBits: int64) (_yBits: int64) : int64 = failwith "QuoteLang marker"
+/// Uses the supplied text slot for URL-bearing actions.
+/// Modes: 1=assign, 2=replace, 3=reload.
+let navigate (_mode: int64) (_slot: int64) : int64 = failwith "QuoteLang marker"
+/// Uses the supplied text slot for push/replace URL-bearing actions.
+/// Modes: 1=pushState, 2=replaceState, 3=go.
+let history (_mode: int64) (_delta: int64) (_slot: int64) : int64 = failwith "QuoteLang marker"
+
 let createElement (_slot: int64) : NodeHandle = failwith "QuoteLang marker"
 let createTextNode (_slot: int64) : NodeHandle = failwith "QuoteLang marker"
 let createComment (_slot: int64) : NodeHandle = failwith "QuoteLang marker"

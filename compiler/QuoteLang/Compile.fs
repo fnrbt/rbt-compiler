@@ -2132,6 +2132,33 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (componentImp, _, env') = compileExpr env componentExpr
         (HL.Builtin("browser_dom_location_component_chain", [mkSmiExpr componentImp]) |> decodeSmiExpr, TInt64, env')
 
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "viewportWidth" ->
+        (HL.Builtin("browser_dom_viewport_width", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "viewportHeight" ->
+        (HL.Builtin("browser_dom_viewport_height", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, [xBitsExpr; yBitsExpr]) when isModuleCall "HostDom" mi && mi.Name = "scrollTo" ->
+        let (xBitsImp, _, env') = compileExpr env xBitsExpr
+        let (yBitsImp, _, env'') = compileExpr env' yBitsExpr
+        (HL.Builtin("browser_dom_scroll_to", [xBitsImp; yBitsImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [xBitsExpr; yBitsExpr]) when isModuleCall "HostDom" mi && mi.Name = "scrollBy" ->
+        let (xBitsImp, _, env') = compileExpr env xBitsExpr
+        let (yBitsImp, _, env'') = compileExpr env' yBitsExpr
+        (HL.Builtin("browser_dom_scroll_by", [xBitsImp; yBitsImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [modeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "navigate" ->
+        let (modeImp, _, env') = compileExpr env modeExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        (HL.Builtin("browser_dom_navigate", [mkSmiExpr modeImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [modeExpr; deltaExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "history" ->
+        let (modeImp, _, env') = compileExpr env modeExpr
+        let (deltaImp, _, env'') = compileExpr env' deltaExpr
+        let (slotImp, _, env''') = compileExpr env'' slotExpr
+        (HL.Builtin("browser_dom_history", [mkSmiExpr modeImp; mkSmiExpr deltaImp; mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env''')
+
     | Call(None, mi, [slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "createElement" ->
         let (slotImp, _, env') = compileExpr env slotExpr
         (HL.Builtin("browser_dom_create_element", [mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env')

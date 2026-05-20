@@ -4234,8 +4234,10 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                     else
                         let result = objGetProtoByName liveObj liveObj liveNameStr
                         if currentGlobalLiveOff <> 0L && liveObj = currentGlobalLiveOff then
-                            let ownDyn = dyn_prop_get liveObj liveNameStr
-                            if ownDyn <> 3L then ownDyn else result
+                            if result = 3L then
+                                dyn_prop_get liveObj liveNameStr
+                            else
+                                result
                         else
                             result
                 else

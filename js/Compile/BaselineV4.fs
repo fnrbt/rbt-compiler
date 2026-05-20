@@ -3427,6 +3427,7 @@ let private compileGlobalBindingReadWord (jit: JitCompiler) =
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitInvokeAccessorGetterIfNeeded buf 0
     emitReferenceErrorIfMissingGlobal buf
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -3489,6 +3490,7 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitInvokeAccessorGetterIfNeeded buf 0
     emitReferenceErrorIfMissingGlobal buf
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)

@@ -33,6 +33,7 @@ type DOMTokenListBrand = DOMTokenListBrand
 type DOMStringMapBrand = DOMStringMapBrand
 type CSSStyleDeclarationBrand = CSSStyleDeclarationBrand
 type AttrBrand = AttrBrand
+type WindowBrand = WindowBrand
 type LocationBrand = LocationBrand
 type HistoryBrand = HistoryBrand
 type ScreenBrand = ScreenBrand
@@ -230,6 +231,48 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and locationComponent (part: int64) =
             textFromChainAndRelease (HostDom.locationComponentChain part)
+
+        and viewportWidthValue (_thisArg: JsHeap.Value) =
+            JsHeap.int (HostDom.viewportWidth())
+
+        and viewportHeightValue (_thisArg: JsHeap.Value) =
+            JsHeap.int (HostDom.viewportHeight())
+
+        and scrollCoordinate (arg0: JsHeap.Value) (arg1: JsHeap.Value) (name: JsHeap.Name) =
+            let nested = JsHeap.get arg0 name
+            if usable nested then nested else arg1
+
+        and windowScrollTo (_thisArg: JsHeap.Value) =
+            let args = JsArgs.current()
+            let first = JsArgs.at args 0L
+            let x =
+                if isObjectLike first then
+                    scrollCoordinate first (JsHeap.int 0L) (JsHeap.nameLiteral "left")
+                else
+                    first
+            let y =
+                if isObjectLike first then
+                    scrollCoordinate first (JsHeap.int 0L) (JsHeap.nameLiteral "top")
+                else
+                    JsArgs.at args 1L
+            HostDom.scrollTo (JsHeap.float64Bits x) (JsHeap.float64Bits y) |> ignore
+            JsHeap.undefined()
+
+        and windowScrollBy (_thisArg: JsHeap.Value) =
+            let args = JsArgs.current()
+            let first = JsArgs.at args 0L
+            let x =
+                if isObjectLike first then
+                    scrollCoordinate first (JsHeap.int 0L) (JsHeap.nameLiteral "left")
+                else
+                    first
+            let y =
+                if isObjectLike first then
+                    scrollCoordinate first (JsHeap.int 0L) (JsHeap.nameLiteral "top")
+                else
+                    JsArgs.at args 1L
+            HostDom.scrollBy (JsHeap.float64Bits x) (JsHeap.float64Bits y) |> ignore
+            JsHeap.undefined()
 
         and handleOf (value: JsHeap.Value) =
             let raw = JsHeap.get value (JsHeap.nameLiteral "__qlHostHandle")
@@ -4072,6 +4115,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and locationHrefSetter (thisArg: JsHeap.Value) (href: JsHeap.Value) =
             let text = JsHeap.toString href
             JsHeap.set thisArg (JsHeap.nameLiteral "__qlLocationHref") text |> ignore
+            writeText 1L text |> ignore
+            HostDom.navigate 1L 1L |> ignore
             text
 
         and locationProtocolGetter (_thisArg: JsHeap.Value) =
@@ -4102,14 +4147,41 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             locationHrefSetter thisArg href |> ignore
             JsHeap.undefined()
 
+        and locationReplace (thisArg: JsHeap.Value) (href: JsHeap.Value) =
+            let text = JsHeap.toString href
+            JsHeap.set thisArg (JsHeap.nameLiteral "__qlLocationHref") text |> ignore
+            writeText 1L text |> ignore
+            HostDom.navigate 2L 1L |> ignore
+            JsHeap.undefined()
+
         and locationReload (_thisArg: JsHeap.Value) =
+            HostDom.navigate 3L 0L |> ignore
             JsHeap.undefined()
 
-        and historyNoop (_thisArg: JsHeap.Value) =
+        and historyBack (_thisArg: JsHeap.Value) =
+            HostDom.history 3L -1L 0L |> ignore
             JsHeap.undefined()
 
-        and historySetState (thisArg: JsHeap.Value) (state: JsHeap.Value) (_title: JsHeap.Value) (_url: JsHeap.Value) =
+        and historyForward (_thisArg: JsHeap.Value) =
+            HostDom.history 3L 1L 0L |> ignore
+            JsHeap.undefined()
+
+        and historyGo (_thisArg: JsHeap.Value) (delta: JsHeap.Value) =
+            HostDom.history 3L (numericInt delta) 0L |> ignore
+            JsHeap.undefined()
+
+        and historyPushState (thisArg: JsHeap.Value) (state: JsHeap.Value) (_title: JsHeap.Value) (url: JsHeap.Value) =
             JsHeap.set thisArg (JsHeap.nameLiteral "state") state |> ignore
+            if usable url then
+                writeText 1L (JsHeap.toString url) |> ignore
+                HostDom.history 1L 0L 1L |> ignore
+            JsHeap.undefined()
+
+        and historyReplaceState (thisArg: JsHeap.Value) (state: JsHeap.Value) (_title: JsHeap.Value) (url: JsHeap.Value) =
+            JsHeap.set thisArg (JsHeap.nameLiteral "state") state |> ignore
+            if usable url then
+                writeText 1L (JsHeap.toString url) |> ignore
+                HostDom.history 2L 0L 1L |> ignore
             JsHeap.undefined()
 
         and domNodeForHostHandle (_thisArg: JsHeap.Value) (handleValue: JsHeap.Value) =
@@ -5486,6 +5558,33 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "scrollY") (JsHeap.int 0L) |> ignore
         JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "pageXOffset") (JsHeap.int 0L) |> ignore
         JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "pageYOffset") (JsHeap.int 0L) |> ignore
+        JsObjectDef.ofValue<WindowBrand> globalObj
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "innerWidth")
+            (JsHeap.functionValue viewportWidthValue (JsHeap.nameLiteral "Window.innerWidth.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "innerHeight")
+            (JsHeap.functionValue viewportHeightValue (JsHeap.nameLiteral "Window.innerHeight.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "outerWidth")
+            (JsHeap.functionValue viewportWidthValue (JsHeap.nameLiteral "Window.outerWidth.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "outerHeight")
+            (JsHeap.functionValue viewportHeightValue (JsHeap.nameLiteral "Window.outerHeight.get"))
+            true
+            true
+        |> JsObjectDef.value
+        |> ignore
+        let scrollToValue = JsHeap.functionValue windowScrollTo (JsHeap.nameLiteral "Window.scrollTo")
+        publish (JsHeap.nameLiteral "scrollTo") scrollToValue |> ignore
+        publish (JsHeap.nameLiteral "scroll") scrollToValue |> ignore
+        publish (JsHeap.nameLiteral "scrollBy") (JsHeap.functionValue windowScrollBy (JsHeap.nameLiteral "Window.scrollBy")) |> ignore
 
         publish (JsHeap.nameLiteral "EventTarget") (JsClass.classConstructor eventTargetClass) |> ignore
         publish (JsHeap.nameLiteral "Event") (JsClass.classConstructor eventClass) |> ignore
@@ -5573,7 +5672,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "replace")
                 (JsHeap.nameLiteral "Location.replace")
-                locationAssign
+                locationReplace
             |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "reload")
                 (JsHeap.nameLiteral "Location.reload")
@@ -5634,11 +5733,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsObjectDef.defineDefault<HistoryBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 1L)
                 JsObjectDef.data (JsHeap.nameLiteral "state") (JsHeap.null_())
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "back") (JsHeap.nameLiteral "History.back") historyNoop
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "forward") (JsHeap.nameLiteral "History.forward") historyNoop
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "go") (JsHeap.nameLiteral "History.go") historyNoop
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "pushState") (JsHeap.nameLiteral "History.pushState") historySetState
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "replaceState") (JsHeap.nameLiteral "History.replaceState") historySetState
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "back") (JsHeap.nameLiteral "History.back") historyBack
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "forward") (JsHeap.nameLiteral "History.forward") historyForward
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "go") (JsHeap.nameLiteral "History.go") historyGo
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "pushState") (JsHeap.nameLiteral "History.pushState") historyPushState
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "replaceState") (JsHeap.nameLiteral "History.replaceState") historyReplaceState
             ]
             |> JsObjectDef.value
         publish (JsHeap.nameLiteral "history") historyObj |> ignore
