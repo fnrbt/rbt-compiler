@@ -1528,10 +1528,84 @@ let private defineDataPropertyConstructor1Value
         Name = name
         Parameters = [ "thisArg"; "value" ]
         Body = body
-        Mode = None
+        Mode = Some Js.QuoteLang.Compile.RuntimeGc
     }
     let builtinAddr = Compile.compileBuiltinNative jit builtin 2
     int64 (BridgeClass.createFunction (defineNativeMethodCode1 jit builtinAddr))
+
+let private defineErrorToStringMethodProperty
+    (jit: Js.Asm.Jit.JitCompiler)
+    (errorProto: int64)
+    : int64 =
+    let thisId = Js.IR.Ident.gen "thisArg"
+    let nameId = Js.IR.Ident.gen "name"
+    let messageId = Js.IR.Ident.gen "message"
+    let nameTextId = Js.IR.Ident.gen "nameText"
+    let messageTextId = Js.IR.Ident.gen "messageText"
+    let colonMessageId = Js.IR.Ident.gen "colonMessage"
+    let hlUndefined = Js.IR.HighLang.Lit(Js.IR.HighLang.LInt(int64 jsUndefined))
+    let hlEmpty = Js.IR.HighLang.Lit(Js.IR.HighLang.LString "")
+    let eq64 left right =
+        Js.IR.HighLang.Op(
+            Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq),
+            [ left; right ])
+    let stringLength value =
+        Js.IR.HighLang.Builtin("js_string_length_value", [ value ])
+    let toString value =
+        Js.IR.HighLang.Builtin("to_string", [ value ])
+    let concat left right =
+        Js.IR.HighLang.Builtin("js_add_slow", [ left; right ])
+    let body =
+        Js.IR.HighLang.Let(
+            [ nameId ],
+            Js.IR.HighLang.JsPropGet(Js.IR.HighLang.Var thisId, "name"),
+            Js.IR.HighLang.Let(
+                [ messageId ],
+                Js.IR.HighLang.JsPropGet(Js.IR.HighLang.Var thisId, "message"),
+                Js.IR.HighLang.Let(
+                    [ nameTextId ],
+                    Js.IR.HighLang.If(
+                        eq64 (Js.IR.HighLang.Var nameId) hlUndefined,
+                        Js.IR.HighLang.Lit(Js.IR.HighLang.LString "Error"),
+                        toString (Js.IR.HighLang.Var nameId)),
+                    Js.IR.HighLang.Let(
+                        [ messageTextId ],
+                        Js.IR.HighLang.If(
+                            eq64 (Js.IR.HighLang.Var messageId) hlUndefined,
+                            hlEmpty,
+                            toString (Js.IR.HighLang.Var messageId)),
+                        Js.IR.HighLang.If(
+                            eq64 (stringLength (Js.IR.HighLang.Var nameTextId)) (Js.IR.HighLang.Lit(Js.IR.HighLang.LInt 0L)),
+                            Js.IR.HighLang.Var messageTextId,
+                            Js.IR.HighLang.If(
+                                eq64 (stringLength (Js.IR.HighLang.Var messageTextId)) (Js.IR.HighLang.Lit(Js.IR.HighLang.LInt 0L)),
+                                Js.IR.HighLang.Var nameTextId,
+                                Js.IR.HighLang.Let(
+                                    [ colonMessageId ],
+                                    concat (Js.IR.HighLang.Var nameTextId) (Js.IR.HighLang.Lit(Js.IR.HighLang.LString ": ")),
+                                    concat (Js.IR.HighLang.Var colonMessageId) (Js.IR.HighLang.Var messageTextId))))))))
+    let builtin: Js.Runtime.Builtins.Builtin = {
+        Name = "bootstrap_Error.prototype.toString"
+        Parameters = [ "thisArg" ]
+        Body = body
+        Mode = Some Js.QuoteLang.Compile.RuntimeGc
+    }
+    let builtinAddr = Compile.compileBuiltinNative jit builtin 1
+    defineNativeMethodProperty0 jit errorProto "toString" PropertyFlags.method_ builtinAddr
+
+let private defineIdentityMethodValue
+    (jit: Js.Asm.Jit.JitCompiler)
+    (name: string)
+    : int64 =
+    let thisId = Js.IR.Ident.gen "thisArg"
+    let builtin: Js.Runtime.Builtins.Builtin = {
+        Name = name
+        Parameters = [ "thisArg" ]
+        Body = Js.IR.HighLang.Var thisId
+        Mode = Some Js.QuoteLang.Compile.RuntimeGc
+    }
+    let builtinAddr = Compile.compileBuiltinNative jit builtin 1
+    int64 (BridgeClass.createFunction (defineNativeMethodCode0 jit builtinAddr))
 
 /// Publish a runtime class constructor deliberately. Runtime classes remain hidden
 /// until this is called. The constructor delegates instance creation to the
@@ -2310,59 +2384,6 @@ let arrayUnshiftValue (arrBits: int64) (valueBits: int64) =
     Marshal.WriteInt32(arrPtr + 8n, int32 valueBits)
     syncAllocPtrToContext ()
     newLenBits
-
-let private tryGetRegexState (regexBits: int64) =
-    try
-        let liveBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue regexBits
-        let raw = int32 liveBits
-        if not (Js.Value.Tagged.isHeap raw) then
-            None
-        else
-            let ptr = objectPtrFromVal liveBits |> resolveForwardedPtr
-            let heapTag = int64 (Marshal.ReadByte ptr)
-            if heapTag <> int64 HeapTag.RegExp then
-                None
-            else
-                let flags = int (Marshal.ReadByte(ptr + 1n))
-                let sourceBits = int64 (Marshal.ReadInt32(ptr + 12n))
-                let sourceVal = JsValue.FromBits(int32 sourceBits)
-                let source = Js.Runtime.LegacyManagedRuntime.valueToString sourceVal
-                if System.Environment.GetEnvironmentVariable("JS_TRACE_REGEX_STATE") = "1" then
-                    eprintfn "[regex-state] bits=%d live=%d ptr=%d tag=%d flags=%d sourceBits=%d source=%s"
-                        regexBits
-                        liveBits
-                        (int64 ptr - int64 Js.Value.Tagged.heapBase)
-                        heapTag
-                        flags
-                        sourceBits
-                        source
-                Some(ptr, source, flags)
-    with _ ->
-        None
-
-let private regexFlagsFromString (flagsText: string) =
-    let mutable flags = 0
-    for ch in flagsText do
-        match ch with
-        | 'g' -> flags <- flags ||| 1
-        | 'i' -> flags <- flags ||| 2
-        | 'm' -> flags <- flags ||| 4
-        | 's' -> flags <- flags ||| 8
-        | _ -> ()
-    flags
-
-let private createManagedRegexObject (source: string) (flags: int) =
-    let sourceBits = stringValue source
-    syncHeapFromContext ()
-    let ptr = Heap.get().AllocRaw(16)
-    Marshal.WriteByte(ptr, byte HeapTag.RegExp)
-    Marshal.WriteByte(ptr + 1n, byte flags)
-    Marshal.WriteInt16(ptr + 2n, int16 0)
-    Marshal.WriteInt32(ptr + 4n, 0)
-    Marshal.WriteInt32(ptr + 8n, 0)
-    Marshal.WriteInt32(ptr + 12n, int32 sourceBits)
-    syncAllocPtrToContext ()
-    int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
 
 let invokeMethod (jit: Js.Asm.Jit.JitCompiler) (fnBits: int64) (thisBits: int64) (args: int64 array) =
     let traceManagedToJit = System.Environment.GetEnvironmentVariable("JS_MANAGED_TO_JIT_TRACE") = "1"
@@ -3163,25 +3184,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     if dbg then eprintfn "[objectdef-bootstrap] after-boolean-ctor"
 
     publishGlobal "regexCompileNative" (defineBuiltinFunctionValue2 jit "regex_compile")
-    let regexpCtor =
-        defineMethodValue jit "RegExp" (fun _thisBits args ->
-            let source, flags =
-                match args |> Array.tryItem 0 with
-                | Some bits ->
-                    match tryGetRegexState bits with
-                    | Some(_, existingSource, existingFlags) when args.Length < 2 ->
-                        existingSource, existingFlags
-                    | _ ->
-                        let sourceText = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits)))
-                        let flagsText =
-                            args
-                            |> Array.tryItem 1
-                            |> Option.filter (fun v -> v <> int64 jsUndefined)
-                            |> Option.map (fun v -> Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue v))))
-                            |> Option.defaultValue ""
-                        sourceText, regexFlagsFromString flagsText
-                | None -> "(?:)", 0
-            createManagedRegexObject source flags)
+    let regexpCtor = defineBuiltinFunctionValue2 jit "regex_compile"
     defineProperty regexpCtor { Name = "prototype"; Value = regexpProto; Flags = PropertyFlags.data }
     publishGlobal "RegExp" regexpCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-regexp-ctor"
@@ -3241,20 +3244,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         }
     if dbg then eprintfn "[objectdef-bootstrap] errors after-error-proto"
     let errorToStringBits =
-        defineMethodProperty jit errorProto "toString" PropertyFlags.method_ (fun selfBits _ ->
-            let nameBits = LegacyManagedRuntime.getNamedProperty selfBits "name"
-            let msgBits = LegacyManagedRuntime.getNamedProperty selfBits "message"
-            let nameText =
-                if nameBits = int64 jsUndefined then "Error"
-                else Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 nameBits))
-            let msgText =
-                if msgBits = int64 jsUndefined then ""
-                else Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 msgBits))
-            let rendered =
-                if nameText = "" then msgText
-                elif msgText = "" then nameText
-                else nameText + ": " + msgText
-            int64 (allocStringValue rendered).Bits)
+        defineErrorToStringMethodProperty jit errorProto
     ignore errorToStringBits
     if dbg then eprintfn "[objectdef-bootstrap] errors after-error-tostring"
 
@@ -3333,40 +3323,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 bits header shape valueBits doneBits valueRead doneRead
         bits
 
-    let arrayLengthBits (arrBits: int64) =
-        let arrPtr = objectPtrFromVal arrBits |> resolveForwardedPtr
-        let headerTag = int64 (Marshal.ReadInt32(arrPtr)) &&& 0xFFL
-        if headerTag = int64 HeapTag.Array then
-            (Marshal.ReadInt32(arrPtr) >>> 16) &&& 0xFFFF
-        else
-            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits "length"
-            let lenRaw = int32 lenBits
-            if Js.Value.Tagged.isSmi lenRaw then lenRaw >>> 3 else 0
-
-    let arrayIndexBits (arrBits: int64) (idx: int) =
-        let arrPtr = objectPtrFromVal arrBits |> resolveForwardedPtr
-        let headerTag = int64 (Marshal.ReadInt32(arrPtr)) &&& 0xFFL
-        if headerTag = int64 HeapTag.Array then
-            let len = (Marshal.ReadInt32(arrPtr) >>> 16) &&& 0xFFFF
-            if idx >= 0 && idx < len then
-                int64 (Marshal.ReadInt32(arrPtr + nativeint (8 + idx * 4)))
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            else
-                int64 jsUndefined
-        else
-            Js.Runtime.Builtins.obj_get_by_val arrBits (int64 (mkSmi idx))
-
     let iteratorIdentityMethodBits =
-        defineMethodValue jit "iterator.@@1" (fun thisBits _ ->
-            Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue thisBits)
-
-    let arrayIteratorProto =
-        defineObjectRaw {
-            DebugName = Some "Array.Iterator.prototype"
-            Prototype = Some objectProto
-            SlotCapacity = Some 4
-            Properties = []
-        }
+        defineIdentityMethodValue jit "iterator.@@1"
 
     let generatorIteratorProto =
         defineObjectRaw {
@@ -3496,70 +3454,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             iterBits)
     Compile.createGeneratorIteratorObjectRef <- createGeneratorIteratorObjectImpl
     Compile.definePropertyDirectRef <- Some applyDefinePropertyDirect
-
-    let arrayIteratorNextBits =
-        defineMethodValue jit "Array.iterator.next" (fun thisBits _ ->
-            let iterBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue thisBits
-            let sourceBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.IteratorSource
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let idxBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.IteratorIndex
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let idxRaw = int32 idxBits
-            let idx =
-                if Js.Value.Tagged.isSmi idxRaw then idxRaw >>> 3 else 0
-            let len = arrayLengthBits sourceBits
-            if System.Environment.GetEnvironmentVariable("JS_TRACE_ARRAY_ITERATOR_RESULT") = "1" then
-                eprintfn "[iter-next] iter=0x%X source=0x%X idxBits=0x%X idx=%d len=%d"
-                    iterBits sourceBits idxBits idx len
-            let resultRoots =
-                if idx < len then
-                    let valueBits =
-                        Js.Runtime.Builtins.arr_get sourceBits (int64 (mkSmi idx))
-                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    [| iterBits; sourceBits; valueBits |]
-                else
-                    [| iterBits; sourceBits |]
-            let rootStart = Js.Runtime.Roots.pushTemporaryRoots resultRoots
-            try
-                let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart resultRoots.Length
-                let liveIterBits = rooted[0]
-                let _liveSourceBits = rooted[1]
-                if idx < len then
-                    let liveValueBits = rooted[2]
-                    if System.Environment.GetEnvironmentVariable("JS_TRACE_ARRAY_ITERATOR_RESULT") = "1" then
-                        eprintfn "[iter-next-live] iter=0x%X value=0x%X nextIdx=0x%X"
-                            liveIterBits liveValueBits (int64 (mkSmi (idx + 1)))
-                    Js.Runtime.LegacyManagedRuntime.setHiddenSlot liveIterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.IteratorIndex (int64 (mkSmi (idx + 1)))
-                    iteratorResultObject liveValueBits (int64 jsFalse)
-                else
-                    iteratorResultObject (int64 jsUndefined) (int64 jsTrue)
-            finally
-                Js.Runtime.Roots.popTemporaryRoots rootStart)
-
-    defineProperty arrayIteratorProto { Name = "next"; Value = arrayIteratorNextBits; Flags = PropertyFlags.method_ }
-    defineProperty arrayIteratorProto { Name = "@@1"; Value = iteratorIdentityMethodBits; Flags = PropertyFlags.method_ }
-
-    let defineArrayValueIteratorMethod (targetBits: int64) (name: string) =
-        defineMethodProperty jit targetBits name PropertyFlags.method_ (fun thisBits _ ->
-            let sourceBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue thisBits
-            let iterBits =
-                defineObjectRaw {
-                    DebugName = Some (sprintf "Array.%s.Iterator" name)
-                    Prototype = Some arrayIteratorProto
-                    SlotCapacity = Some 4
-                    Properties =
-                        [ { Name = "next"; Value = arrayIteratorNextBits; Flags = PropertyFlags.method_ } ]
-                }
-            Js.Runtime.LegacyManagedRuntime.setHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.IteratorSource sourceBits
-            Js.Runtime.LegacyManagedRuntime.setHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.IteratorIndex (int64 (mkSmi 0))
-            iterBits)
-    // Provide the actual iterable protocol entry point on arrays. The older
-    // registered prototype layer exposes array helpers, but without this live
-    // shared-prototype iterator transpiled helpers fall back to array-like
-    // wrappers under baseline runtime-exec.
-    ignore (defineArrayValueIteratorMethod arrayProto "@@1")
 
     let proxyCtor =
         if baselineV4Enabled () then
