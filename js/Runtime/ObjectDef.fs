@@ -1066,6 +1066,9 @@ let private defineBuiltinFunctionValue3 (jit: Js.Asm.Jit.JitCompiler) (builtinNa
 let private defineBuiltinFunctionValue5 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
     int64 (BridgeClass.createFunction (defineNativeFunctionCode5 jit (builtinAddress builtinName)))
 
+let private defineBuiltinMethodValue0 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
+    int64 (BridgeClass.createFunction (defineNativeMethodCode0 jit (builtinAddress builtinName)))
+
 let private defineBuiltinFunctionProperty1
     (jit: Js.Asm.Jit.JitCompiler)
     (targetBits: int64)
@@ -1268,9 +1271,7 @@ let private sourceMethodSnippet (source: string) =
 let private tryDefineBaselineV4SourceMethod (jit: Js.Asm.Jit.JitCompiler) (source: string) =
     let normalized = normalizeSourceMethodSource source
     if normalized = "(function() { this.defaultPrevented = true; })" then
-        Some (defineMethodValue jit "Event.preventDefault" (fun thisBits _ ->
-            Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "defaultPrevented" (int64 jsTrue)
-            int64 jsUndefined))
+        Some (defineBuiltinMethodValue0 jit "event_prevent_default")
     else
         None
 
@@ -1280,7 +1281,7 @@ let defineMethodValueFromSource (jit: Js.Asm.Jit.JitCompiler) (source: string) =
         | Some bits -> bits
         | None when Environment.GetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED") = "1" ->
             failwithf "B4 unsupported source method: %s" (sourceMethodSnippet source)
-        | None -> defineMethodValue jit "sourceMethod.threadedStub" (fun _ _ -> int64 jsUndefined)
+        | None -> defineLegacyManagedCallbackStub jit
     else
         let traceSourceBootstrap =
             System.Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") = "1"

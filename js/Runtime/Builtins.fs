@@ -7624,6 +7624,14 @@ let createJsObjectConstructorBuiltin () : Builtin =
     @>
     defineBuiltin "js_object_constructor" quot.Raw
 
+let createEventPreventDefaultBuiltin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) ->
+            objSetNamedObjectProp thisArg (int64 (Str.literal "defaultPrevented")) (int64 jsTrue) |> ignore
+            int64 jsUndefined
+    @>
+    defineBuiltin "event_prevent_default" quot.Raw
+
 let createJsStringConstructorBuiltin (toStringAddr: int64) : Builtin =
     let quot = <@
         fun (argc: int64) (value: int64) ->
