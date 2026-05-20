@@ -1510,6 +1510,29 @@ let createRuntimeFactoryFunction
         let properties, hiddenSlots = init thisBits args
         createRuntimeInstanceWithHidden runtimeClass None properties hiddenSlots)
 
+let private defineDataPropertyConstructor1Value
+    (jit: Js.Asm.Jit.JitCompiler)
+    (name: string)
+    (propertyName: string)
+    : int64 =
+    let thisId = Js.IR.Ident.gen "thisArg"
+    let valueId = Js.IR.Ident.gen "value"
+    let body =
+        Js.IR.HighLang.Seq(
+            Js.IR.HighLang.JsPropSet(
+                Js.IR.HighLang.Var thisId,
+                propertyName,
+                Js.IR.HighLang.Var valueId),
+            Js.IR.HighLang.Var thisId)
+    let builtin: Js.Runtime.Builtins.Builtin = {
+        Name = name
+        Parameters = [ "thisArg"; "value" ]
+        Body = body
+        Mode = None
+    }
+    let builtinAddr = Compile.compileBuiltinNative jit builtin 2
+    int64 (BridgeClass.createFunction (defineNativeMethodCode1 jit builtinAddr))
+
 /// Publish a runtime class constructor deliberately. Runtime classes remain hidden
 /// until this is called. The constructor delegates instance creation to the
 /// runtime initializer and returns the created instance, keeping allocation and
@@ -1524,6 +1547,21 @@ let publishRuntimeClassConstructor
         defineMethodValue jit (globalName + ".$ctor") (fun thisBits args ->
             let properties, hiddenSlots = init thisBits args
             createRuntimeInstanceWithHidden runtimeClass None properties hiddenSlots)
+    defineProperty ctorBits { Name = "prototype"; Value = runtimeClass.PrototypeBits; Flags = PropertyFlags.method_ }
+    defineProperty runtimeClass.PrototypeBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
+    Js.Runtime.LegacyManagedRuntime.setGlobal globalName ctorBits
+    Js.Runtime.LegacyManagedRuntime.setGlobalProperty globalName ctorBits
+    ctorBits
+
+/// Publish a JIT-owned runtime class constructor that initializes one data
+/// property from the first constructor argument.
+let publishRuntimeClassDataPropertyConstructor1
+    (jit: Js.Asm.Jit.JitCompiler)
+    (globalName: string)
+    (runtimeClass: RuntimeClass)
+    (propertyName: string)
+    : int64 =
+    let ctorBits = defineDataPropertyConstructor1Value jit (globalName + ".$ctor") propertyName
     defineProperty ctorBits { Name = "prototype"; Value = runtimeClass.PrototypeBits; Flags = PropertyFlags.method_ }
     defineProperty runtimeClass.PrototypeBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
     Js.Runtime.LegacyManagedRuntime.setGlobal globalName ctorBits
@@ -3255,13 +3293,16 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         linkConstructorAndPrototype ctorBits protoBits
         publishGlobal name ctorBits
         if dbg then eprintfn "[objectdef-bootstrap] errors published-%s" name
+        ctorBits, protoBits
 
-    publishDerivedError "TypeError"
-    publishDerivedError "RangeError"
-    publishDerivedError "SyntaxError"
-    publishDerivedError "ReferenceError"
-    publishDerivedError "URIError"
-    publishDerivedError "EvalError"
+    let _typeErrorCtorBits, typeErrorProtoBits = publishDerivedError "TypeError"
+    let _rangeErrorCtorBits, _rangeErrorProtoBits = publishDerivedError "RangeError"
+    let _syntaxErrorCtorBits, _syntaxErrorProtoBits = publishDerivedError "SyntaxError"
+    let _referenceErrorCtorBits, referenceErrorProtoBits = publishDerivedError "ReferenceError"
+    let _uriErrorCtorBits, _uriErrorProtoBits = publishDerivedError "URIError"
+    let _evalErrorCtorBits, _evalErrorProtoBits = publishDerivedError "EvalError"
+    let typeErrorProtoRoot = Js.Runtime.Roots.allocPersistentRoot typeErrorProtoBits
+    let referenceErrorProtoRoot = Js.Runtime.Roots.allocPersistentRoot referenceErrorProtoBits
     if dbg then eprintfn "[objectdef-bootstrap] errors after-derived"
     for name in [ "Error"; "TypeError"; "RangeError"; "SyntaxError"; "ReferenceError"; "URIError"; "EvalError" ] do
         let bits = LegacyManagedRuntime.getGlobalProperty name
@@ -3573,14 +3614,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "objDeleteByNameOp" objDeleteFn
     publishGlobal "objDeleteByKeyOp" objDeleteFn
 
-    let typeErrorCtorBits = LegacyManagedRuntime.getGlobalProperty "TypeError"
-    let typeErrorProtoBits =
-        if typeErrorCtorBits <> 0L && typeErrorCtorBits <> int64 jsUndefined then
-            let protoBits = LegacyManagedRuntime.getNamedProperty typeErrorCtorBits "prototype"
-            if protoBits <> 0L && protoBits <> int64 jsUndefined then protoBits else objectProto
-        else
-            objectProto
-
+    let typeErrorProtoBits = Js.Runtime.Roots.readPersistentRoot typeErrorProtoRoot
     let typeErrorNullObj =
         defineObjectRaw {
             DebugName = Some "TypeErrorNullObject"
@@ -3606,14 +3640,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "typeErrorUndefinedObj" typeErrorUndefinedObj
     publishContext ContextOffsets.TypeErrorUndefinedValue typeErrorUndefinedObj
 
-    let referenceErrorCtorBits = LegacyManagedRuntime.getGlobalProperty "ReferenceError"
-    let referenceErrorProtoBits =
-        if referenceErrorCtorBits <> 0L && referenceErrorCtorBits <> int64 jsUndefined then
-            let protoBits = LegacyManagedRuntime.getNamedProperty referenceErrorCtorBits "prototype"
-            if protoBits <> 0L && protoBits <> int64 jsUndefined then protoBits else objectProto
-        else
-            objectProto
-
+    let referenceErrorProtoBits = Js.Runtime.Roots.readPersistentRoot referenceErrorProtoRoot
     let referenceErrorObj =
         defineObjectRaw {
             DebugName = Some "ReferenceErrorObject"
@@ -3625,6 +3652,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             ]
         }
     publishGlobal "referenceErrorObj" referenceErrorObj
+    Js.Runtime.Roots.releasePersistentRoot typeErrorProtoRoot
+    Js.Runtime.Roots.releasePersistentRoot referenceErrorProtoRoot
 
     publishGlobal "forInKeysIter" (defineBuiltinFunctionValue1 jit "obj_keys_enum_proto")
 

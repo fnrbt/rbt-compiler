@@ -3372,6 +3372,46 @@ let private emitThrowValueInRaxForWord (buf: CodeBuffer) =
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(X64.ret())
 
+let private emitReferenceErrorIfMissingGlobal (buf: CodeBuffer) =
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jneRel32 0)
+    let jneValueFoundPatch = buf.Position - 4
+
+    // Undefined is a valid value for an existing global binding. Throw only
+    // when the binding name is absent from globalThis/prototypes.
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 currentNameSymbolDisp)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R14 globalThisDisp)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 2 "js_in"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.cmpImm32 Reg.RAX (int Js.Value.Tagged.jsFalse))
+    buf.Emit(X64.jneRel32 0)
+    let jneBindingExistsPatch = buf.Position - 4
+
+    let refSymbol = getNameSymbol "referenceErrorObj"
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 refSymbol))
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitThrowValueInRaxForWord buf
+
+    let bindingExistsPos = buf.Position
+    patchRel32 buf jneBindingExistsPatch bindingExistsPos
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+
+    let valueFoundPos = buf.Position
+    patchRel32 buf jneValueFoundPatch valueFoundPos
+
 let private compileGlobalBindingReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
@@ -3387,6 +3427,7 @@ let private compileGlobalBindingReadWord (jit: JitCompiler) =
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitReferenceErrorIfMissingGlobal buf
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -3396,10 +3437,8 @@ let private compileGlobalBindingReadWord (jit: JitCompiler) =
 ///   <symbol_idx: 4 bytes> <ic_slot_addr: 8 bytes>
 /// Fast path: load globalThis, compare its shape to the cached shape (slot+8),
 /// require ProtoValidity==0 (own property), and read value at globalThis+ByteOffset.
-/// Slow path: call ic_slow_get on globalThis to populate the IC; result is pushed.
-/// Does NOT throw ReferenceError on undeclared globals — caller is expected to
-/// declare via `var` before access (the common case).  Mismatches that need
-/// the throwing behavior should fall through to compileGlobalBindingReadWord.
+/// Slow path: call ic_slow_get on globalThis to populate the IC; missing
+/// bindings throw ReferenceError after a JIT-side `in` check.
 let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
@@ -3450,6 +3489,7 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitReferenceErrorIfMissingGlobal buf
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
