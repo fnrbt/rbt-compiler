@@ -7711,6 +7711,13 @@ let createJsTypedArrayConstructorBootstrapBuiltin () : Builtin =
     @>
     defineBuiltin "js_typed_array_constructor_bootstrap" quot.Raw
 
+let createJsFunctionConstructorBootstrapBuiltin () : Builtin =
+    let quot = <@
+        fun (_argc: int64) (_value: int64) ->
+            int64 jsUndefined
+    @>
+    defineBuiltin "js_function_constructor_bootstrap" quot.Raw
+
 let createEventPreventDefaultBuiltin () : Builtin =
     let quot = <@
         fun (thisArg: int64) ->

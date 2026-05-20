@@ -62,6 +62,7 @@
     <Compile Include="QuoteLang\JsonRuntimeRegistration.fs" />
     <Compile Include="QuoteLang\CollectionRuntime.fs" />
     <Compile Include="QuoteLang\CorePrototypeRuntime.fs" />
+    <Compile Include="QuoteLang\FunctionRuntime.fs" />
     <Compile Include="QuoteLang\ForOfRuntime.fs" />
     <Compile Include="QuoteLang\NumberRuntime.fs" />
     <Compile Include="QuoteLang\MathRuntime.fs" />

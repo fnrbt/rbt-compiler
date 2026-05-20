@@ -7258,9 +7258,6 @@ let private dynCompileCallback (argsVal: int64) : int64 =
         eprintfn "[dyn_compile] EXCEPTION: %s" ex.Message
         int64 Js.Value.Tagged.jsUndefined
 
-let compileDynamicFunctionFromArgsArray (argsArrayBits: int64) : int64 =
-    dynCompileCallback argsArrayBits
-
 /// Initialize dynamic compilation infrastructure
 /// Creates the callback delegate, assembles a thin trampoline, registers builtin
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
@@ -12370,6 +12367,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsArrayConstructorBootstrapBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createJsNumberConstructorBootstrapBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin()) 2 |> ignore
+    compileSingleBuiltin jit (createJsFunctionConstructorBootstrapBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createEventPreventDefaultBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsValueKindBuiltin()) 1 |> ignore

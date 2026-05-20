@@ -1774,6 +1774,14 @@ let installCorePrototypeRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-core-prototype-install" func |> ignore
 
+let installFunctionRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.FunctionRuntime.functionGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-function-install" func |> ignore
+
 let installForOfRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.ForOfRuntime.forOfGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -1891,6 +1899,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installArrayRuntimeGlobals jit
     installStringRuntimeGlobals jit
     installCollectionRuntimeGlobals jit
+    installFunctionRuntimeGlobals jit
     installForOfRuntimeGlobals jit
     installNumberRuntimeGlobals jit
     installMathRuntimeGlobals jit
@@ -2963,17 +2972,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let functionClass =
         Js.Runtime.JsEntityDef.classDefWithHidden
             "Function"
-            (Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod("Function", (fun _thisBits args ->
-                let sourceArgs =
-                    if args.Length = 0 then
-                        [| stringValue "" |]
-                    else
-                        args
-                        |> Array.map (fun bits ->
-                            if bits = int64 jsUndefined then stringValue ""
-                            else stringValue (Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 bits))))
-                let argsArrayBits = arrayValue sourceArgs
-                Compile.compileDynamicFunctionFromArgsArray argsArrayBits)))
+            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_function_constructor_bootstrap")
             (fun () -> functionProto)
             []
             (Js.Runtime.JsEntityDef.prototype (Some "Function.prototype") (fun () -> objectProto) (Some 64) [])
@@ -3038,7 +3037,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "symbolAllocNative" (defineBuiltinFunctionValue0 jit "symbol_alloc")
     publishGlobal "symbolWellKnownNative" (defineBuiltinFunctionValue1 jit "symbol_wellknown")
     let microtaskEnqueueFn = defineBuiltinFunctionValue1 jit "microtask_enqueue"
-    publishGlobal "dynCompileNative" (defineBuiltinFunctionValue1 jit "dyn_compile")
     publishGlobal "dateNowNative" (defineBuiltinFunctionValue0 jit "date_now")
     publishGlobal "isRegexValue" (defineBuiltinFunctionValue1 jit "is_regex")
     publishGlobal "regexIsGlobalNative" (defineBuiltinFunctionValue1 jit "regex_is_global")
