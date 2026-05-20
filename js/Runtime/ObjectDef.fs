@@ -102,7 +102,6 @@ let private objectPtrFromVal (objBits: int64) =
     nativeint (heapAbsolute (int32 objBits))
 
 let mutable private traceSetProtoCounter = 0
-let mutable private traceInstanceOfCounter = 0
 
 let private resolveForwardedHeapPtr (ptr: nativeint) =
     let mutable cur = ptr
@@ -3571,122 +3570,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let queueMicrotaskFn = microtaskEnqueueFn
     publishGlobal "queueMicrotask" queueMicrotaskFn
 
-    let jsInstanceOfHandler objBits ctorBits =
-        let normalizeBits (bits: int64) =
-            Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
-        let traceTargetBits =
-            match System.Environment.GetEnvironmentVariable("JS_TRACE_INSTANCEOF_BITS") with
-            | null
-            | "" -> 0L
-            | raw ->
-                match Int64.TryParse(raw) with
-                | true, bits -> bits
-                | _ -> 0L
-        let sameGlobalCtor (names: string list) =
-            names
-            |> List.exists (fun name ->
-                match LegacyManagedRuntime.tryGetGlobal name with
-                | Some bits -> normalizeBits bits = ctorBits
-                | None -> false)
-        let objBits = normalizeBits objBits
-        let ctorBits = normalizeBits ctorBits
-        let objVal = JsValue.FromBits(int32 objBits)
-        let ctorVal = JsValue.FromBits(int32 ctorBits)
-        let isObjectLike (bits: int64) =
-            let bits = normalizeBits bits
-            let value = JsValue.FromBits(int32 bits)
-            value.IsObject || value.IsFunction || value.IsArray
-        let hasBreClosureId (bits: int64) =
-            let bits = normalizeBits bits
-            if not (isObjectLike bits) then
-                false
-            else
-                let marker =
-                    Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ClosureId
-                    |> normalizeBits
-                marker <> 0L && marker <> int64 jsUndefined && marker <> int64 jsNull
-        let getProtoBits (bits: int64) =
-            let bits = normalizeBits bits
-            let shadow = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow |> normalizeBits
-            if isObjectLike shadow then
-                shadow
-            else
-                match Js.Runtime.LegacyManagedRuntime.tryGetDirectPrototypeBits bits with
-                | Some protoBits when isObjectLike protoBits -> protoBits
-                | _ ->
-                    let direct = Js.Runtime.LegacyManagedRuntime.getNamedProperty bits Js.Runtime.LegacyManagedRuntime.protoPropertyName |> normalizeBits
-                    if isObjectLike direct then direct else int64 jsNull
-        if objBits = int64 jsNull || objBits = int64 jsUndefined then
-            int64 jsFalse
-        elif not (objVal.IsObject || objVal.IsFunction || objVal.IsArray) then
-            int64 jsFalse
-        elif ctorBits = int64 jsNull || ctorBits = int64 jsUndefined then
-            int64 jsFalse
-        elif not (ctorVal.IsObject || ctorVal.IsFunction || ctorVal.IsArray) then
-            int64 jsFalse
-        // Shared-runtime fast paths:
-        // raw heap arrays/functions do not always expose a fully materialized
-        // prototype chain, but `instanceof` against the built-in constructors
-        // still needs to honor their shared runtime tags.
-        elif objVal.IsArray && sameGlobalCtor [ "Array" ] then
-            int64 jsTrue
-        elif objVal.IsFunction && sameGlobalCtor [ "Function" ] then
-            int64 jsTrue
-        elif (objVal.IsObject || objVal.IsFunction || objVal.IsArray)
-             && sameGlobalCtor [ "Object" ] then
-            int64 jsTrue
-        else
-            let ctorProto = Js.Runtime.LegacyManagedRuntime.getNamedProperty ctorBits "prototype" |> normalizeBits
-            let traceBreClosure =
-                System.Environment.GetEnvironmentVariable("JS_TRACE_INSTANCEOF_BRECLOSURE") = "1"
-            if traceInstanceOfCounter < 128
-               && ((traceTargetBits <> 0L && objBits = traceTargetBits)
-                   || (traceBreClosure && hasBreClosureId ctorBits)) then
-                traceInstanceOfCounter <- traceInstanceOfCounter + 1
-                let shadowBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow |> normalizeBits
-                let directBits =
-                    Js.Runtime.LegacyManagedRuntime.tryGetDirectPrototypeBits objBits
-                    |> Option.defaultValue 0L
-                    |> normalizeBits
-                let mutable chain = ResizeArray<int64>()
-                let mutable curTrace = getProtoBits objBits
-                let mutable guardTrace = 0
-                while curTrace <> int64 jsNull && curTrace <> int64 jsUndefined && curTrace <> 0L && guardTrace < 8 do
-                    chain.Add(curTrace)
-                    curTrace <- getProtoBits curTrace
-                    guardTrace <- guardTrace + 1
-                let chainStr = String.Join(">", chain)
-                eprintfn "[instanceof-trace] n=%d obj=%d ctor=%d ctorProto=%d shadow=%d direct=%d chain=%s"
-                    traceInstanceOfCounter objBits ctorBits ctorProto shadowBits directBits chainStr
-            if ctorProto = int64 jsNull || ctorProto = int64 jsUndefined || not (isObjectLike ctorProto) then
-                int64 jsFalse
-            else
-                let mutable cur = getProtoBits objBits
-                let mutable found = false
-                let mutable guard = 0
-                while not found && cur <> int64 jsNull && cur <> int64 jsUndefined && guard < 1024 do
-                    if cur = ctorProto then
-                        found <- true
-                    else
-                        cur <- getProtoBits cur
-                        guard <- guard + 1
-                if found then int64 jsTrue else int64 jsFalse
-    publishGlobal "jsInstanceOfOp" (defineMethodValue jit "jsInstanceOfOp" (fun _ args ->
-        let objBits = if args.Length > 0 then args.[0] else int64 jsUndefined
-        let ctorBits = if args.Length > 1 then args.[1] else int64 jsUndefined
-        jsInstanceOfHandler objBits ctorBits))
-    let jsInHandler (frame: nativeint) =
-        let propBits = Compile.MethodFrame.arg frame 0
-        let objBits = Compile.MethodFrame.arg frame 1
-        let objVal = JsValue.FromBits(int32 objBits)
-        if objBits = int64 jsNull || objBits = int64 jsUndefined then
-            int64 jsFalse
-        elif not (objVal.IsObject || objVal.IsFunction || objVal.IsArray) then
-            int64 jsFalse
-        elif hasPropertyByKey objBits propBits then
-            int64 jsTrue
-        else
-            int64 jsFalse
+    publishGlobal "jsInstanceOfOp" (defineBuiltinFunctionValue2 jit "js_instanceof")
     publishGlobal "jsInOp" (defineBuiltinFunctionValue2 jit "js_in")
     let objDeleteFn = defineBuiltinFunctionValue2 jit "reflect_delete_property"
     publishGlobal "objDeleteByNameOp" objDeleteFn
