@@ -3522,10 +3522,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
 
     let proxyCtor =
         if baselineV4Enabled () then
-            let ctorBits =
-                defineMethodValue jit "Proxy" (fun _thisBits args ->
-                    if args.Length > 0 then args[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    else int64 jsUndefined)
+            let ctorBits = defineBuiltinFunctionValue2 jit "js_proxy_constructor_placeholder"
             let protoBits =
                 defineObjectRaw {
                     DebugName = Some "Proxy.prototype.threaded-placeholder"
@@ -3629,15 +3626,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         }
     publishGlobal "referenceErrorObj" referenceErrorObj
 
-    let forInKeysFn =
-        if suppressLegacyManagedCallbacks () then
-            defineBuiltinFunctionValue1 jit "obj_keys_enum_proto"
-        else
-            defineMethodValue jit "forInKeysIter" (fun _ args ->
-                let targetBits = if args.Length > 0 then args[0] else int64 jsUndefined
-                let keys = Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeysIncludingPrototypes targetBits
-                arrayValue keys)
-    publishGlobal "forInKeysIter" forInKeysFn
+    publishGlobal "forInKeysIter" (defineBuiltinFunctionValue1 jit "obj_keys_enum_proto")
 
     let dynamicImportFn =
         defineMethodValue jit "dynamicImportImpl" (fun _ args ->

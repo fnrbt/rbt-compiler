@@ -12389,6 +12389,7 @@ let initializeIC (jit: JitCompiler) =
     ]
     compileSingleBuiltin jit (createObjKeysBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjKeysEnumBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjKeysEnumProtoBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsObjectAssignBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore

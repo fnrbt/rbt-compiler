@@ -6896,6 +6896,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // proxy_create: allocate a Proxy object with PROXY shape
         // Slots: [0]=null(proto), [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap, [6]=deleteTrap
         let proxyShapeId = int32 (Js.Object.Shape.registry.ProxyShape.Id)
+
+        // Baseline-v4 currently exposes Proxy as a target-returning placeholder.
+        // Keep that compatibility behavior in JIT-owned code instead of a managed
+        // callback; the full Proxy object/trap path is handled by the older source
+        // constructor path below.
+        define "js_proxy_constructor_placeholder" <@ fun (target: Val) (_handler: Val) ->
+            target
+        @>
+
         define "proxy_create" <@ fun (target: Val) (handler: Val) (getTrap: Val) (setTrap: Val) (hasTrap: Val) ->
             let objAddr0 = allocPtr()
             let objEnd0 = objAddr0 + 32L

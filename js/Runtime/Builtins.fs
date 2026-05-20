@@ -8723,6 +8723,59 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "obj_keys_enum" quot.Raw
 
+let createObjKeysEnumProtoBuiltin () : Builtin =
+    let quot = <@
+        fun (obj: int64) ->
+            let tag = obj &&& 7L
+            if tag = 0L && obj <> 0L then
+                let protoName = int64 (Str.literal "__proto__")
+                let mutable current = obj
+                let mutable guard = 0L
+                let mutable total = 0L
+                while guard < 1024L
+                      && current <> 0L
+                      && current <> int64 jsUndefined
+                      && current <> int64 jsNull
+                      && (current &&& 7L) = 0L do
+                    let keys = obj_keys_enum current
+                    let lenSmi = arr_len_smi keys
+                    if (lenSmi &&& 7L) = 1L then
+                        total <- total + (lenSmi >>> 3)
+                    current <- obj_get_by_name current protoName
+                    guard <- guard + 1L
+
+                let result = Arr.create total
+                let resultVal = Arr.finish result
+                current <- obj
+                guard <- 0L
+                let mutable outIdx = 0L
+                while guard < 1024L
+                      && current <> 0L
+                      && current <> int64 jsUndefined
+                      && current <> int64 jsNull
+                      && (current &&& 7L) = 0L do
+                    let keys = obj_keys_enum current
+                    let lenSmi = arr_len_smi keys
+                    let len =
+                        if (lenSmi &&& 7L) = 1L then lenSmi >>> 3
+                        else 0L
+                    let mutable i = 0L
+                    while i < len do
+                        let key = arr_get keys (int64 (mkSmi (int32 i)))
+                        let resultNow = Arr.open_ resultVal
+                        Arr.set resultNow outIdx (int32 key)
+                        outIdx <- outIdx + 1L
+                        i <- i + 1L
+                    current <- obj_get_by_name current protoName
+                    guard <- guard + 1L
+                let resultNow = Arr.open_ resultVal
+                Arr.setLength resultNow outIdx
+                int64 resultVal
+            else
+                int64 (Arr.finish (Arr.create 0L))
+    @>
+    defineBuiltin "obj_keys_enum_proto" quot.Raw
+
 /// Allocate IC data slot - monomorphic version
 /// Parameters: ctxAddr, shapeId, slotIndex
 /// Returns: IC data address

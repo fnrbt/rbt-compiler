@@ -2406,25 +2406,6 @@ let enumerateEnumerableKeys (obj: int64) : int64 array =
         with _ ->
             [||]
 
-let enumerateEnumerableKeysIncludingPrototypes (obj: int64) : int64 array =
-    let keys = ResizeArray<int64>()
-    let addKeys bits =
-        for keyBits in enumerateEnumerableKeys bits do
-            keys.Add keyBits
-    let mutable current = normalizeForwardedHeapValue obj
-    let mutable guard = 0
-    while guard < 1024
-          && current <> 0L
-          && current <> int64 jsUndefined
-          && current <> int64 jsNull
-          && (int32 current |> Js.Value.Tagged.isHeap) do
-        addKeys current
-        match tryGetDirectPrototypeBits current with
-        | Some protoBits -> current <- normalizeForwardedHeapValue protoBits
-        | None -> current <- int64 jsNull
-        guard <- guard + 1
-    keys.ToArray()
-
 let enumerateOwnSymbolKeys (obj: int64) : int64 array =
     let addUnique (keys: ResizeArray<int64>) (seen: Collections.Generic.HashSet<int64>) (symbolBits: int64) =
         let liveBits = normalizeForwardedHeapValue symbolBits
