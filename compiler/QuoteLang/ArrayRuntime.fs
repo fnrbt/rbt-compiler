@@ -149,6 +149,39 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
                 result
 
+        and arrayIsArrayStatic (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.bool (isArray value)
+
+        and arrayOfStatic (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
+            let args = JsArgs.current()
+            let argc = JsArgs.count args
+            let result = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < argc do
+                JsHeap.arrayPush result (JsArgs.at args i) |> ignore
+                i <- i + 1L
+            result
+
+        and arrayFromStatic
+            (_thisArg: JsHeap.Value)
+            (source: JsHeap.Value)
+            (mapper: JsHeap.Value)
+            (mapThisArg: JsHeap.Value)
+            =
+            let len = lengthOf source
+            let result = JsHeap.newArray 0L
+            let mutable i = 0L
+            while i < len do
+                let value = itemAt source i
+                let mapped =
+                    if isFunction mapper then
+                        JsHeap.call2 mapper mapThisArg value (JsHeap.int i)
+                    else
+                        value
+                JsHeap.arrayPush result mapped |> ignore
+                i <- i + 1L
+            result
+
         and callback3 (callback: JsHeap.Value) (thisArg: JsHeap.Value) (value: JsHeap.Value) (index: int64) (self: JsHeap.Value) =
             if isFunction callback then
                 JsHeap.call3 callback thisArg value (JsHeap.int index) self
@@ -566,7 +599,6 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             thisArg
 
         let globalObj = JsHeap.globalThis()
-        let oldArrayCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Array")
         let arrayCtor = JsHeap.functionValue arrayConstructor (JsHeap.nameLiteral "Array")
         let arrayProtoValue = JsHeap.intrinsicArrayPrototype()
         if usable arrayProtoValue then
@@ -577,15 +609,18 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     false
                     false
                     false
-                |> JsObjectDef.defineData
+                |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "isArray")
-                    (JsHeap.get oldArrayCtor (JsHeap.nameLiteral "isArray"))
-                |> JsObjectDef.defineData
+                    (JsHeap.nameLiteral "Array.isArray")
+                    arrayIsArrayStatic
+                |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "from")
-                    (JsHeap.get oldArrayCtor (JsHeap.nameLiteral "from"))
-                |> JsObjectDef.defineData
+                    (JsHeap.nameLiteral "Array.from")
+                    arrayFromStatic
+                |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "of")
-                    (JsHeap.get oldArrayCtor (JsHeap.nameLiteral "of"))
+                    (JsHeap.nameLiteral "Array.of")
+                    arrayOfStatic
                 |> JsObjectDef.value
                 |> ignore
 

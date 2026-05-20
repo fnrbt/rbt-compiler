@@ -12367,6 +12367,9 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createGlobalSetByValBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjAllocDefaultBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsObjectConstructorBuiltin()) 1 |> ignore
+    compileSingleBuiltin jit (createJsArrayConstructorBootstrapBuiltin()) 2 |> ignore
+    compileSingleBuiltin jit (createJsNumberConstructorBootstrapBuiltin()) 2 |> ignore
+    compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createEventPreventDefaultBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsValueKindBuiltin()) 1 |> ignore

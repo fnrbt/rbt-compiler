@@ -25,6 +25,7 @@ module HL = Js.IR.HighLang
 
 /// Use consolidated quotation compiler
 module QLang = Js.QuoteLang.Compile
+module FloatI = Js.QuoteLang.Float
 
 /// Markers module
 module QMarkers = Js.QuoteLang.QuoteLang
@@ -7623,6 +7624,92 @@ let createJsObjectConstructorBuiltin () : Builtin =
                 value
     @>
     defineBuiltin "js_object_constructor" quot.Raw
+
+let createJsArrayConstructorBootstrapBuiltin () : Builtin =
+    let quot = <@
+        fun (argc: int64) (value: int64) ->
+            let makeArray (length: int64) =
+                let arrAbs = Arr.create length
+                let mutable i = 0L
+                while i < length do
+                    Arr.set arrAbs i jsUndefined
+                    i <- i + 1L
+                int64 (Arr.finish arrAbs)
+
+            if argc <= 0L then
+                makeArray 0L
+            elif argc = 1L then
+                let tag = value &&& 7L
+                if tag = 1L then
+                    let length = int64 (decodeSmi (int32 value))
+                    if length >= 0L then
+                        makeArray length
+                    else
+                        let arrAbs = Arr.create 1L
+                        Arr.set arrAbs 0L (int32 value)
+                        int64 (Arr.finish arrAbs)
+                else
+                    let arrAbs = Arr.create 1L
+                    Arr.set arrAbs 0L (int32 value)
+                    int64 (Arr.finish arrAbs)
+            else
+                let arrAbs = Arr.create 1L
+                Arr.set arrAbs 0L (int32 value)
+                int64 (Arr.finish arrAbs)
+    @>
+    defineBuiltin "js_array_constructor_bootstrap" quot.Raw
+
+let createJsNumberConstructorBootstrapBuiltin () : Builtin =
+    let quot = <@
+        fun (argc: int64) (value: int64) ->
+            if argc <= 0L then
+                int64 (mkSmi 0)
+            else
+                let tag = value &&& 7L
+                if tag = 1L then
+                    value
+                elif tag = 0L && value <> 0L then
+                    let abs = toAbsolute (int32 value)
+                    if int64 (load8i abs) = 0L then
+                        value
+                    else
+                        int64 (Num.create 0x7FF8000000000000L)
+                elif value = int64 jsTrue then
+                    int64 (mkSmi 1)
+                elif value = int64 jsFalse || value = int64 jsNull then
+                    int64 (mkSmi 0)
+                else
+                    int64 (Num.create 0x7FF8000000000000L)
+    @>
+    defineBuiltin "js_number_constructor_bootstrap" quot.Raw
+
+let createJsTypedArrayConstructorBootstrapBuiltin () : Builtin =
+    let quot = <@
+        fun (argc: int64) (value: int64) ->
+            let mutable length = 0L
+            if argc > 0L then
+                let tag = value &&& 7L
+                if tag = 1L then
+                    length <- int64 (decodeSmi (int32 value))
+                elif tag = 0L && value <> 0L then
+                    let abs = toAbsolute (int32 value)
+                    if int64 (load8i abs) = 0L then
+                        length <- FloatI.toInt (Num.bits abs)
+            if length < 0L then
+                length <- 0L
+
+            let viewBits = obj_create_default 0L
+            objSetNamedObjectProp viewBits (int64 (Str.literal "length")) (int64 (mkSmi (int32 length))) |> ignore
+            objSetNamedObjectProp viewBits (int64 (Str.literal "byteLength")) (int64 (mkSmi (int32 length))) |> ignore
+            objSetNamedObjectProp viewBits (int64 (Str.literal "byteOffset")) (int64 (mkSmi 0)) |> ignore
+            objSetNamedObjectProp viewBits (int64 (Str.literal "buffer")) viewBits |> ignore
+            let mutable i = 0L
+            while i < length do
+                obj_set_by_val viewBits (int64 (mkSmi (int32 i))) (int64 (mkSmi 0)) |> ignore
+                i <- i + 1L
+            viewBits
+    @>
+    defineBuiltin "js_typed_array_constructor_bootstrap" quot.Raw
 
 let createEventPreventDefaultBuiltin () : Builtin =
     let quot = <@

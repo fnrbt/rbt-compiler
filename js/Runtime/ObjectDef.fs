@@ -2115,24 +2115,6 @@ let stringValue (value: string) =
     syncAllocPtrToContext ()
     bits
 
-let private valueBitsToNumber (bits: int64) =
-    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
-    let v = JsValue.FromBits(int32 bits)
-    if v.IsInt32 then float (v.ToInt32())
-    elif v.IsSmi then float (v.ToSmi())
-    elif v.IsNumber then v.AsDouble
-    elif v.IsBool then if bits = int64 jsTrue then 1.0 else 0.0
-    elif v.IsNull then 0.0
-    elif v.IsUndefined then nan
-    elif v.IsString then
-        let text = Js.Runtime.LegacyManagedRuntime.valueToString v
-        if String.IsNullOrWhiteSpace text then 0.0
-        else
-            match Double.TryParse(text, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
-            | true, n -> n
-            | _ -> nan
-    else nan
-
 let private isObjectLikeValueBits (bits: int64) =
     let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
     let value = JsValue.FromBits(int32 bits)
@@ -2932,20 +2914,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let arrayClass =
         Js.Runtime.JsEntityDef.classDefWithHidden
             "Array"
-            (Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod("Array", (fun _thisBits args ->
-                if args.Length = 1 then
-                    let arg = JsValue.FromBits(int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0]))
-                    let lengthOpt =
-                        if arg.IsSmi then Some(arg.ToSmi())
-                        elif arg.IsInt32 then Some(arg.ToInt32())
-                        else None
-                    match lengthOpt with
-                    | Some length when length >= 0 ->
-                        Array.create length (int64 jsUndefined) |> arrayValue
-                    | _ ->
-                        arrayValue args
-                else
-                    arrayValue args)))
+            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_array_constructor_bootstrap")
             (fun () -> functionProto)
             []
             arrayProtoDef
@@ -2963,22 +2932,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     if dbg then eprintfn "[objectdef-bootstrap] after-array-ctor"
 
     let defineTypedArrayCtor name =
-        let makeTypedArray (args: int64 array) =
-            let length =
-                if args.Length > 0 then
-                    let input = JsValue.FromBits(int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0]))
-                    if input.IsSmi then max 0 (input.ToSmi())
-                    elif input.IsInt32 then max 0 (input.ToInt32())
-                    else 0
-                else 0
-            let arrBits = Array.create length (int64 (mkSmi 0)) |> arrayValue
-            Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "byteLength" (int64 (mkSmi length))
-            Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "buffer" arrBits
-            arrBits
         let typedArrayClass =
             Js.Runtime.JsEntityDef.classDefWithHidden
                 name
-                (Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod(name, (fun _thisBits args -> makeTypedArray args)))
+                (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_typed_array_constructor_bootstrap")
                 (fun () -> functionProto)
                 []
                 (Js.Runtime.JsEntityDef.prototype (Some (name + ".prototype")) (fun () -> arrayProto) (Some 32) [])
@@ -3039,13 +2996,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let numberClass =
         Js.Runtime.JsEntityDef.classDef
             "Number"
-            (Js.Runtime.JsEntityDef.ValueDef.RuntimeMethod(
-                "Number",
-                fun _ args ->
-                    if args.Length = 0 then
-                        Compile.domInt 0
-                    else
-                        Compile.domFloat (valueBitsToNumber args[0])))
+            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_number_constructor_bootstrap")
             (fun () -> functionProto)
             (Js.Runtime.JsEntityDef.prototype (Some "Number.prototype") (fun () -> objectProto) (Some 24) [])
             [
