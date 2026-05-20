@@ -9104,10 +9104,17 @@ let createReflectDefinePropertyBuiltin () : Builtin =
     }
 
 let createReflectDeletePropertyBuiltin () : Builtin =
+    let target = Js.IR.Ident.gen "target"
+    let prop = Js.IR.Ident.gen "prop"
     {
         Name = "reflect_delete_property"
         Parameters = [ "target"; "prop" ]
-        Body = HL.Lit(HL.LInt(int64 jsTrue))
+        Body =
+            HL.Seq(
+                HL.Builtin(
+                    "obj_set_by_val",
+                    [ HL.Var target; HL.Var prop; HL.Lit(HL.LInt Js.Value.Tagged.Tag.Reserved2) ]),
+                HL.Lit(HL.LInt(int64 jsTrue)))
         Mode = None
     }
 

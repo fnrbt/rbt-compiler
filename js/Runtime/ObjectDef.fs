@@ -3688,12 +3688,9 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
         else
             int64 jsFalse
     publishGlobal "jsInOp" (defineBuiltinFunctionValue2 jit "js_in")
-    let objDeleteByNameFn =
-        defineMethodValue jit "objDeleteByNameOp" (fun _ _ -> int64 jsTrue)
-    publishGlobal "objDeleteByNameOp" objDeleteByNameFn
-    let objDeleteByKeyFn =
-        defineMethodValue jit "objDeleteByKeyOp" (fun _ _ -> int64 jsTrue)
-    publishGlobal "objDeleteByKeyOp" objDeleteByKeyFn
+    let objDeleteFn = defineBuiltinFunctionValue2 jit "reflect_delete_property"
+    publishGlobal "objDeleteByNameOp" objDeleteFn
+    publishGlobal "objDeleteByKeyOp" objDeleteFn
 
     let typeErrorCtorBits = LegacyManagedRuntime.getGlobalProperty "TypeError"
     let typeErrorProtoBits =
