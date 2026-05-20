@@ -3009,17 +3009,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "Array" arrayCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-array-ctor"
 
-    let typedArrayCtorSource ctorName =
-        "(function(input) { " +
-        "var a = []; var i = 0; " +
-        "if (typeof input === 'number') { a.length = input; while (i < input) { a[i] = 0; i = i + 1; } } " +
-        "else if (input && typeof input.length === 'number') { a.length = input.length; while (i < input.length) { a[i] = input[i] || 0; i = i + 1; } } " +
-        "else { a.length = 0; } " +
-        "a.byteLength = a.length; a.buffer = a; " +
-        "a.set = function(src, offset) { offset = offset || 0; var j = 0; while (j < src.length) { this[offset + j] = src[j]; j = j + 1; } }; " +
-        "a.subarray = function(start, end) { start = start || 0; if (end === undefined || end > this.length) end = this.length; var out = []; var j = start; while (j < end) { out[out.length] = this[j]; j = j + 1; } return new " + ctorName + "(out); }; " +
-        "return a; })"
-
     let defineTypedArrayCtor name =
         let makeTypedArray (args: int64 array) =
             let length =
@@ -3053,8 +3042,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     // returning/mutating the wrong slots). Keep semantics on the shared runtime
     // surface by replacing the live Array.prototype entries with managed
     // implementations that use the shared dense array get/set/length primitives.
-    let isFrozenArray bits =
-        getHiddenObjectFlag bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ObjectFrozen = int64 jsTrue
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") <> "1"
        && not (baselineV4Enabled ()) then
         ignore (defineNativeBuiltinMethodProperty1 jit arrayProto "push" PropertyFlags.method_ "method_arr_push")
@@ -3812,34 +3799,6 @@ let installArrayPushOverride (jit: Js.Asm.Jit.JitCompiler) =
         PropertyFlags.method_
         "method_arr_push"
     |> ignore
-
-let repairArrayPrototypeAfterReset (jit: Js.Asm.Jit.JitCompiler) =
-    installArrayPushOverride jit
-
-let repairFunctionPrototypeAfterReset (jit: Js.Asm.Jit.JitCompiler) =
-    let functionProtoBits = readCtx64 (int ContextOffsets.FunctionProtoAddr)
-    let callCodeAddr = Compile.compileJsFunctionCallMethodAdapter jit
-    let callBits = int64 (BridgeClass.createFunction callCodeAddr)
-    defineProperty functionProtoBits { Name = "call"; Value = callBits; Flags = PropertyFlags.method_ }
-    |> ignore
-    defineNativeBuiltinMethodProperty2
-        jit
-        functionProtoBits
-        "apply"
-        PropertyFlags.method_
-        "fn_apply"
-    |> ignore
-    let bindCodeAddr = Compile.compileJsBindAdapter jit
-    let bindBits = int64 (BridgeClass.createFunction bindCodeAddr)
-    defineProperty functionProtoBits { Name = "bind"; Value = bindBits; Flags = PropertyFlags.method_ }
-    |> ignore
-
-let repairCorePrototypesAfterReset (jit: Js.Asm.Jit.JitCompiler) =
-    repairArrayPrototypeAfterReset jit
-    repairFunctionPrototypeAfterReset jit
-
-let installArrayCallbackOverrides (_jit: Js.Asm.Jit.JitCompiler) =
-    ()
 
 let mutable private corePrototypeOverridesRegistered = false
 
