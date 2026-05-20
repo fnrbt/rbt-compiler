@@ -28,6 +28,8 @@ let viewportWidth () : int64 = failwith "QuoteLang marker"
 let viewportHeight () : int64 = failwith "QuoteLang marker"
 let scrollTo (_xBits: int64) (_yBits: int64) : int64 = failwith "QuoteLang marker"
 let scrollBy (_xBits: int64) (_yBits: int64) : int64 = failwith "QuoteLang marker"
+/// Uses the supplied text slot for the media query string.
+let matchMedia (_slot: int64) : int64 = failwith "QuoteLang marker"
 /// Uses the supplied text slot for URL-bearing actions.
 /// Modes: 1=assign, 2=replace, 3=reload.
 let navigate (_mode: int64) (_slot: int64) : int64 = failwith "QuoteLang marker"

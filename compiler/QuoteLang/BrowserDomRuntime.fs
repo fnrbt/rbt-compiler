@@ -903,8 +903,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and windowMatchMedia (_thisArg: JsHeap.Value) (query: JsHeap.Value) =
+            writeText 1L query |> ignore
+            let matches = HostDom.matchMedia 1L <> 0L
             JsObjectDef.defineDefault<MediaQueryListBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "matches") (JsHeap.bool false)
+                JsObjectDef.data (JsHeap.nameLiteral "matches") (JsHeap.bool matches)
                 JsObjectDef.data (JsHeap.nameLiteral "media") (JsHeap.toString query)
                 JsObjectDef.data (JsHeap.nameLiteral "onchange") (JsHeap.null_())
                 JsObjectDef.data (JsHeap.nameLiteral "__qlListeners") (JsHeap.newArray 0L)

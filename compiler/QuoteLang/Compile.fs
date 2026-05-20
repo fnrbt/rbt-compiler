@@ -2148,6 +2148,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (yBitsImp, _, env'') = compileExpr env' yBitsExpr
         (HL.Builtin("browser_dom_scroll_by", [xBitsImp; yBitsImp]) |> decodeSmiExpr, TInt64, env'')
 
+    | Call(None, mi, [slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "matchMedia" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        (HL.Builtin("browser_dom_match_media", [mkSmiExpr slotImp]) |> decodeSmiExpr, TInt64, env')
+
     | Call(None, mi, [modeExpr; slotExpr]) when isModuleCall "HostDom" mi && mi.Name = "navigate" ->
         let (modeImp, _, env') = compileExpr env modeExpr
         let (slotImp, _, env'') = compileExpr env' slotExpr
