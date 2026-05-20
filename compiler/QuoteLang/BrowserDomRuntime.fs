@@ -40,6 +40,7 @@ type NavigatorBrand = NavigatorBrand
 type NodeFilterBrand = NodeFilterBrand
 type DomRectBrand = DomRectBrand
 type MutationObserverBrand = MutationObserverBrand
+type CustomElementRegistryBrand = CustomElementRegistryBrand
 type IntersectionObserverBrand = IntersectionObserverBrand
 type IntersectionObserverEntryBrand = IntersectionObserverEntryBrand
 type MediaSourceBrand = MediaSourceBrand
@@ -80,6 +81,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and isObjectLike (value: JsHeap.Value) =
             let kind = JsHeap.kind value
             kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array || kind = JsHeap.ValueKind.function_
+
+        and isFunction (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.function_
 
         and ensureGlobalAliases () =
             let globalObj = JsHeap.globalThis()
@@ -130,6 +134,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and createDomState () =
             JsObjectDef.defineDefault<DomStateBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "objectCache") (JsHeap.newArray 262144L)
+                JsObjectDef.data (JsHeap.nameLiteral "customElementDefinitions") (JsHeap.newObject())
+                JsObjectDef.data (JsHeap.nameLiteral "customElementNames") (JsHeap.newArray 0L)
             ]
             |> JsObjectDef.value
 
@@ -236,6 +242,35 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.intValue value
             else
                 0L
+
+        and lowerText (value: JsHeap.Value) =
+            let text = JsHeap.toString value
+            let len = JsHeap.stringLength text
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable i = 0L
+            while i < len do
+                let mutable code = JsHeap.stringCharCodeAt text i
+                if code >= 65L && code <= 90L then
+                    code <- code + 32L
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                i <- i + 1L
+            out
+
+        and stringValueEquals (left: JsHeap.Value) (right: JsHeap.Value) =
+            let leftText = JsHeap.toString left
+            let rightText = JsHeap.toString right
+            let leftLen = JsHeap.stringLength leftText
+            let rightLen = JsHeap.stringLength rightText
+            if leftLen <> rightLen then
+                false
+            else
+                let mutable i = 0L
+                let mutable equal = true
+                while i < leftLen && equal do
+                    if JsHeap.stringCharCodeAt leftText i <> JsHeap.stringCharCodeAt rightText i then
+                        equal <- false
+                    i <- i + 1L
+                equal
 
         and noop0 (_thisArg: JsHeap.Value) =
             JsHeap.undefined()
@@ -919,6 +954,228 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and dynamicImportStub (_thisArg: JsHeap.Value) (_specifier: JsHeap.Value) =
             promiseResolveValue (JsHeap.undefined())
 
+        and customElementDefinitions () =
+            let state = domState()
+            let existing = JsHeap.get state (JsHeap.nameLiteral "customElementDefinitions")
+            if isObjectLike existing then
+                existing
+            else
+                let created = JsHeap.newObject()
+                JsHeap.set state (JsHeap.nameLiteral "customElementDefinitions") created |> ignore
+                created
+
+        and customElementNames () =
+            let state = domState()
+            let existing = JsHeap.get state (JsHeap.nameLiteral "customElementNames")
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.set state (JsHeap.nameLiteral "customElementNames") created |> ignore
+                created
+
+        and customElementName (value: JsHeap.Value) =
+            lowerText value
+
+        and customElementRegisteredName (name: JsHeap.Value) =
+            let normalized = customElementName name
+            let names = customElementNames()
+            let length = JsHeap.arrayLength names
+            let mutable i = 0L
+            let mutable found = JsHeap.undefined()
+            while i < length && not (usable found) do
+                let candidate = JsHeap.arrayGetIndex names i
+                if stringValueEquals candidate normalized then
+                    found <- candidate
+                i <- i + 1L
+            if usable found then found else normalized
+
+        and customElementNameHasHyphen (name: JsHeap.Value) =
+            let len = JsHeap.stringLength name
+            let mutable i = 0L
+            let mutable found = false
+            while i < len && not found do
+                if JsHeap.stringCharCodeAt name i = 45L then
+                    found <- true
+                i <- i + 1L
+            found
+
+        and customElementCtorForName (name: JsHeap.Value) =
+            let ctor = JsHeap.getByValue (customElementDefinitions()) (customElementRegisteredName name)
+            if isFunction ctor then ctor else JsHeap.undefined()
+
+        and customElementPrototypeForCtor (ctor: JsHeap.Value) =
+            if isFunction ctor then
+                let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+                if isObjectLike prototype then prototype else currentElementPrototype()
+            else
+                currentElementPrototype()
+
+        and setObjectPrototypeIfPossible (obj: JsHeap.Value) (prototype: JsHeap.Value) =
+            if isObjectLike obj && isObjectLike prototype then
+                let objectCtor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Object")
+                let setPrototypeOf = JsHeap.get objectCtor (JsHeap.nameLiteral "setPrototypeOf")
+                if isFunction setPrototypeOf then
+                    JsHeap.call2 setPrototypeOf objectCtor obj prototype |> ignore
+            obj
+
+        and customElementTagName (element: JsHeap.Value) =
+            let handle = handleOf element
+            if HostDom.id handle > 0L then
+                lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+            else
+                customElementName (JsHeap.get element (JsHeap.nameLiteral "tagName"))
+
+        and customElementIsUpgraded (element: JsHeap.Value) =
+            JsHeap.get element (JsHeap.nameLiteral "__qlCustomElementUpgraded") = JsHeap.bool true
+
+        and customElementMarkUpgraded (element: JsHeap.Value) =
+            JsObjectDef.ofValue<ElementBrand> element
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlCustomElementUpgraded") (JsHeap.bool true) false false false
+            |> JsObjectDef.value
+            |> ignore
+
+        and customElementInvokeLifecycle (element: JsHeap.Value) (callbackName: JsHeap.Name) =
+            if customElementIsUpgraded element then
+                let callback = JsHeap.get element callbackName
+                if isFunction callback then
+                    JsHeap.call0 callback element |> ignore
+            JsHeap.undefined()
+
+        and customElementConnected (element: JsHeap.Value) =
+            customElementInvokeLifecycle element (JsHeap.nameLiteral "connectedCallback")
+
+        and customElementDisconnected (element: JsHeap.Value) =
+            customElementInvokeLifecycle element (JsHeap.nameLiteral "disconnectedCallback")
+
+        and customElementObservedContains (ctor: JsHeap.Value) (name: JsHeap.Value) =
+            let observedByName = JsHeap.get ctor (JsHeap.nameLiteral "observedAttributes")
+            let observed =
+                if usable observedByName then
+                    observedByName
+                else
+                    JsHeap.getByValue ctor (JsHeap.stringLiteral "observedAttributes")
+            if not (usable observed) then
+                true
+            else
+                let observedKind = JsHeap.kind observed
+                let lengthValue = JsHeap.get observed (JsHeap.nameLiteral "length")
+                let rawLength =
+                    if observedKind = JsHeap.ValueKind.array then
+                        JsHeap.arrayLength observed
+                    elif JsHeap.kind lengthValue = JsHeap.ValueKind.number then
+                        JsHeap.intValue lengthValue
+                    else
+                        0L
+                let length = if rawLength > 0L then rawLength else 0L
+                let mutable i = 0L
+                let mutable found = false
+                while i < length && not found do
+                    let itemValue =
+                        if observedKind = JsHeap.ValueKind.array then
+                            JsHeap.arrayGetIndex observed i
+                        else
+                            JsHeap.getByValue observed (JsHeap.int i)
+                    let item = lowerText itemValue
+                    if stringValueEquals item name then
+                        found <- true
+                    i <- i + 1L
+                found
+
+        and customElementMaybeAttributeChanged (element: JsHeap.Value) (name: JsHeap.Value) (oldValue: JsHeap.Value) (newValue: JsHeap.Value) =
+            if customElementIsUpgraded element then
+                let ctor = customElementCtorForName (customElementTagName element)
+                if isFunction ctor && customElementObservedContains ctor name then
+                    let callback = JsHeap.get element (JsHeap.nameLiteral "attributeChangedCallback")
+                    if isFunction callback then
+                        JsHeap.call3 callback element name oldValue newValue |> ignore
+            JsHeap.undefined()
+
+        and customElementUpgradeElement (element: JsHeap.Value) (name: JsHeap.Value) (ctor: JsHeap.Value) =
+            if isObjectLike element && isFunction ctor && not (customElementIsUpgraded element) then
+                let prototype = customElementPrototypeForCtor ctor
+                setObjectPrototypeIfPossible element prototype |> ignore
+                customElementMarkUpgraded element
+                JsHeap.call0 ctor element |> ignore
+            element
+
+        and customElementUpgradeHandle (handle: HostDom.NodeHandle) (name: JsHeap.Value) (ctor: JsHeap.Value) =
+            if HostDom.id handle > 0L then
+                customElementUpgradeElement (objectForHandle (customElementPrototypeForCtor ctor) handle) name ctor |> ignore
+            JsHeap.undefined()
+
+        and customElementUpgradeRootByName (root: JsHeap.Value) (name: JsHeap.Value) (ctor: JsHeap.Value) =
+            if isFunction ctor then
+                let rootHandle0 = handleOf root
+                let rootHandle =
+                    if HostDom.id rootHandle0 > 0L then rootHandle0 else HostDom.documentElementHandle()
+                if HostDom.id rootHandle > 0L then
+                    if HostDom.nodeType rootHandle = 1L then
+                        let rootName = lowerText (textFromChainAndRelease (HostDom.tagNameChain rootHandle))
+                        if stringValueEquals rootName name then
+                            customElementUpgradeHandle rootHandle name ctor |> ignore
+                    writeText 1L name |> ignore
+                    let count = HostDom.querySelectorAllCount rootHandle 1L
+                    let mutable i = 0L
+                    while i < count do
+                        customElementUpgradeHandle (HostDom.querySelectorAllNth rootHandle 1L i) name ctor |> ignore
+                        i <- i + 1L
+            JsHeap.undefined()
+
+        and customElementUpgradeAll (root: JsHeap.Value) =
+            let names = customElementNames()
+            let definitions = customElementDefinitions()
+            let length = JsHeap.arrayLength names
+            let mutable i = 0L
+            while i < length do
+                let name = JsHeap.arrayGetIndex names i
+                let ctor = JsHeap.getByValue definitions name
+                if isFunction ctor then
+                    customElementUpgradeRootByName root name ctor |> ignore
+                i <- i + 1L
+            JsHeap.undefined()
+
+        and customElementRegistryCtor (thisArg: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "CustomElementRegistry")
+            self
+
+        and customElementRegistryDefine (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) (ctor: JsHeap.Value) (_options: JsHeap.Value) =
+            let name = customElementName nameValue
+            if JsHeap.stringLength name > 0L && customElementNameHasHyphen name && isFunction ctor then
+                let definitions = customElementDefinitions()
+                let registeredName = customElementRegisteredName name
+                let existing = JsHeap.getByValue definitions registeredName
+                if not (usable existing) then
+                    JsHeap.arrayPush (customElementNames()) name |> ignore
+                JsHeap.setByValue definitions (if usable existing then registeredName else name) ctor |> ignore
+                let document = documentObject()
+                customElementUpgradeRootByName document name ctor |> ignore
+            JsHeap.undefined()
+
+        and customElementRegistryGet (_thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            customElementCtorForName (customElementName nameValue)
+
+        and customElementRegistryUpgrade (_thisArg: JsHeap.Value) (root: JsHeap.Value) =
+            customElementUpgradeAll root
+
+        and customElementRegistryFlush (thisArg: JsHeap.Value) =
+            let callback = JsHeap.get thisArg (JsHeap.nameLiteral "__qlCustomElementFlushCallback")
+            if isFunction callback then
+                JsHeap.call0 callback thisArg |> ignore
+            customElementUpgradeAll (documentObject())
+
+        and customElementRegistryPolyfillWrapFlushCallback (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
+            let value =
+                if isFunction callback then callback else JsHeap.null_()
+            JsObjectDef.ofValue<CustomElementRegistryBrand> thisArg
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlCustomElementFlushCallback") value false false false
+            |> JsObjectDef.value
+            |> ignore
+            JsHeap.undefined()
+
+        and customElementRegistryWhenDefined (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            promiseResolveValue (customElementRegistryGet thisArg nameValue)
+
         and objectForHandle (prototypeValue: JsHeap.Value) (handle: HostDom.NodeHandle) =
             let raw = HostDom.id handle
             if raw <= 0L then
@@ -1300,7 +1557,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             elif nodeType = 11L then
                 objectForHandle (currentDocumentFragmentPrototype()) handle
             else
-                objectForHandle (currentElementPrototype()) handle
+                let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+                let ctor = customElementCtorForName name
+                let element = objectForHandle (customElementPrototypeForCtor ctor) handle
+                if isFunction ctor then
+                    customElementUpgradeElement element name ctor |> ignore
+                element
 
         and pushHandleArrayItem (arrayValue: JsHeap.Value) (handle: HostDom.NodeHandle) =
             if HostDom.id handle > 0L then
@@ -2608,18 +2870,23 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and nodeAppendChild (thisArg: JsHeap.Value) (child: JsHeap.Value) =
             HostDom.appendChild (handleOf thisArg) (handleOf child) |> ignore
+            customElementConnected child |> ignore
             child
 
         and nodeRemoveChild (thisArg: JsHeap.Value) (child: JsHeap.Value) =
             HostDom.removeChild (handleOf thisArg) (handleOf child) |> ignore
+            customElementDisconnected child |> ignore
             child
 
         and nodeInsertBefore (thisArg: JsHeap.Value) (newChild: JsHeap.Value) (refChild: JsHeap.Value) =
             HostDom.insertBefore (handleOf thisArg) (handleOf newChild) (handleOf refChild) |> ignore
+            customElementConnected newChild |> ignore
             newChild
 
         and nodeReplaceChild (thisArg: JsHeap.Value) (newChild: JsHeap.Value) (oldChild: JsHeap.Value) =
             HostDom.replaceChild (handleOf thisArg) (handleOf newChild) (handleOf oldChild) |> ignore
+            customElementDisconnected oldChild |> ignore
+            customElementConnected newChild |> ignore
             oldChild
 
         and nodeCloneNode (thisArg: JsHeap.Value) (deep: JsHeap.Value) =
@@ -2683,9 +2950,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             value
 
         and elementSetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L name |> ignore
+            let attrName = lowerText name
+            writeText 1L attrName |> ignore
+            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) 1L)
+            writeText 1L attrName |> ignore
             writeText 2L value |> ignore
             HostDom.setAttribute (handleOf thisArg) |> ignore
+            customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.toString value) |> ignore
             JsHeap.undefined()
 
         and elementGetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
@@ -2700,8 +2971,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.bool (HostDom.hasAttribute (handleOf thisArg) 1L <> 0L)
 
         and elementRemoveAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-            writeText 1L name |> ignore
+            let attrName = lowerText name
+            writeText 1L attrName |> ignore
+            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) 1L)
+            writeText 1L attrName |> ignore
             HostDom.removeAttribute (handleOf thisArg) 1L |> ignore
+            customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.null_()) |> ignore
             JsHeap.undefined()
 
         and elementSetStyle (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
@@ -3428,14 +3703,24 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             thisArg
 
         and documentCreateElement (_thisArg: JsHeap.Value) (name: JsHeap.Value) =
-            writeText 1L name |> ignore
+            let tagName = customElementName name
+            writeText 1L tagName |> ignore
             let handle = HostDom.createElement 1L
-            objectForHandle (currentElementPrototype()) handle
+            let ctor = customElementCtorForName tagName
+            let element = objectForHandle (customElementPrototypeForCtor ctor) handle
+            if isFunction ctor then
+                customElementUpgradeElement element tagName ctor |> ignore
+            element
 
         and documentCreateElementNS (_thisArg: JsHeap.Value) (_namespace: JsHeap.Value) (name: JsHeap.Value) =
-            writeText 1L name |> ignore
+            let tagName = customElementName name
+            writeText 1L tagName |> ignore
             let handle = HostDom.createElement 1L
-            objectForHandle (currentElementPrototype()) handle
+            let ctor = customElementCtorForName tagName
+            let element = objectForHandle (customElementPrototypeForCtor ctor) handle
+            if isFunction ctor then
+                customElementUpgradeElement element tagName ctor |> ignore
+            element
 
         and documentCreateTextNode (_thisArg: JsHeap.Value) (text: JsHeap.Value) =
             writeText 1L text |> ignore
@@ -3710,6 +3995,50 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             mutationObserverTakeRecords
         |> JsObjectDef.value
         |> ignore
+
+        let customElementRegistryClass =
+            JsClass.defineClass<CustomElementRegistryBrand, _>
+                (JsHeap.nameLiteral "CustomElementRegistry")
+                customElementRegistryCtor
+                objectPrototype
+
+        let customElementRegistryPrototypeValue =
+            customElementRegistryClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<CustomElementRegistryBrand> customElementRegistryPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "define")
+            (JsHeap.nameLiteral "CustomElementRegistry.define")
+            customElementRegistryDefine
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "get")
+            (JsHeap.nameLiteral "CustomElementRegistry.get")
+            customElementRegistryGet
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "whenDefined")
+            (JsHeap.nameLiteral "CustomElementRegistry.whenDefined")
+            customElementRegistryWhenDefined
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "upgrade")
+            (JsHeap.nameLiteral "CustomElementRegistry.upgrade")
+            customElementRegistryUpgrade
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "flush")
+            (JsHeap.nameLiteral "CustomElementRegistry.flush")
+            customElementRegistryFlush
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "polyfillWrapFlushCallback")
+            (JsHeap.nameLiteral "CustomElementRegistry.polyfillWrapFlushCallback")
+            customElementRegistryPolyfillWrapFlushCallback
+        |> JsObjectDef.value
+        |> ignore
+
+        let customElementsObject =
+            customElementRegistryCtor (JsHeap.newObjectWithPrototype customElementRegistryPrototypeValue)
+
+        JsHeap.defineOwnData customElementsObject (JsHeap.nameLiteral "ready") (promiseResolveValue (JsHeap.undefined())) |> ignore
 
         let intersectionObserverClass =
             JsClass.defineClass<IntersectionObserverBrand, _> (JsHeap.nameLiteral "IntersectionObserver") intersectionObserverCtor objectPrototype
@@ -4890,6 +5219,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "InputEvent") (JsClass.classConstructor inputEventClass) |> ignore
         publish (JsHeap.nameLiteral "WheelEvent") (JsClass.classConstructor wheelEventClass) |> ignore
         publish (JsHeap.nameLiteral "MutationObserver") (JsClass.classConstructor mutationObserverClass) |> ignore
+        publish (JsHeap.nameLiteral "CustomElementRegistry") (JsClass.classConstructor customElementRegistryClass) |> ignore
+        publish (JsHeap.nameLiteral "customElements") customElementsObject |> ignore
         publish (JsHeap.nameLiteral "IntersectionObserver") (JsClass.classConstructor intersectionObserverClass) |> ignore
         publish (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass) |> ignore
         publish (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass) |> ignore
