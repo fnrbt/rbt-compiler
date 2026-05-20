@@ -345,6 +345,9 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             rejectPromise promise reason |> ignore
             promise
 
+        and dynamicImportImpl (_thisArg: JsHeap.Value) (_specifier: JsHeap.Value) =
+            promiseResolve (JsHeap.undefined()) (JsHeap.undefined())
+
         and promiseAll (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
             let len = JsHeap.arrayLength values
             let result = makePromise 0L (JsHeap.undefined())
@@ -533,5 +536,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsClass.prototypeValue
 
         promisePrototype |> ignore
-        publish (JsHeap.nameLiteral "Promise") (JsClass.classConstructor promiseClass)
+        publish (JsHeap.nameLiteral "Promise") (JsClass.classConstructor promiseClass) |> ignore
+        publish
+            (JsHeap.nameLiteral "dynamicImportImpl")
+            (JsHeap.functionValue dynamicImportImpl (JsHeap.nameLiteral "dynamicImportImpl"))
     @>

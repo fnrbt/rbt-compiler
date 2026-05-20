@@ -3181,7 +3181,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "strPadEndNative" (defineBuiltinFunctionValue3 jit "method_str_padEnd")
     publishGlobal "proxyCreateNative" (defineBuiltinFunctionValue5 jit "proxy_create")
     publishGlobal "proxySetDeleteTrapNative" (defineBuiltinFunctionValue2 jit "proxy_set_delete_trap")
-    let dynamicImportNativeFn = defineBuiltinFunctionValue1 jit "dynamic_import"
     publishGlobal "compiledCountNative" (defineBuiltinFunctionValue0 jit "lazy_compiled_count")
     if dbg then eprintfn "[objectdef-bootstrap] after-runtime-helper-globals"
 
@@ -3628,18 +3627,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "referenceErrorObj" referenceErrorObj
 
     publishGlobal "forInKeysIter" (defineBuiltinFunctionValue1 jit "obj_keys_enum_proto")
-
-    let dynamicImportFn =
-        defineMethodValue jit "dynamicImportImpl" (fun _ args ->
-            let specifierBits = if args.Length > 0 then args[0] else int64 jsUndefined
-            let moduleBits = invokeMethod jit dynamicImportNativeFn (int64 jsUndefined) [| specifierBits |]
-            let promiseCtorBits = LegacyManagedRuntime.getGlobalProperty "Promise"
-            let resolveBits = LegacyManagedRuntime.getNamedProperty promiseCtorBits "resolve"
-            if JsValue.FromBits(int32 resolveBits).IsFunction then
-                invokeMethod jit resolveBits promiseCtorBits [| moduleBits |]
-            else
-                moduleBits)
-    publishGlobal "dynamicImportImpl" dynamicImportFn
 
     let esmCacheObj =
         defineObjectRaw {
