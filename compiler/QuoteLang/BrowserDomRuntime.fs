@@ -48,6 +48,7 @@ type SourceBufferBrand = SourceBufferBrand
 type TimeRangesBrand = TimeRangesBrand
 type URLBrand = URLBrand
 type URLSearchParamsBrand = URLSearchParamsBrand
+type FormDataBrand = FormDataBrand
 type BlobBrand = BlobBrand
 type FileBrand = FileBrand
 type FileReaderBrand = FileReaderBrand
@@ -2531,6 +2532,226 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             JsHeap.undefined()
 
+        and formDataPair (name: JsHeap.Value) (value: JsHeap.Value) =
+            let pair = JsHeap.newArray 0L
+            JsHeap.arrayPush pair (JsHeap.toString name) |> ignore
+            JsHeap.arrayPush pair (JsHeap.toString value) |> ignore
+            pair
+
+        and formDataEntries (thisArg: JsHeap.Value) =
+            let entries = JsHeap.get thisArg (JsHeap.nameLiteral "__qlFormDataEntries")
+            if JsHeap.kind entries = JsHeap.ValueKind.array then
+                entries
+            else
+                let created = JsHeap.newArray 0L
+                JsObjectDef.ofValue<FormDataBrand> thisArg
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlFormDataEntries") created true false true
+                |> JsObjectDef.value
+                |> ignore
+                created
+
+        and formDataSetEntries (thisArg: JsHeap.Value) (entries: JsHeap.Value) =
+            JsObjectDef.ofValue<FormDataBrand> thisArg
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlFormDataEntries") entries true false true
+            |> JsObjectDef.value
+            |> ignore
+            entries
+
+        and formDataAppendText (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.arrayPush (formDataEntries thisArg) (formDataPair name value) |> ignore
+            JsHeap.undefined()
+
+        and hostAttributeText (handle: HostDom.NodeHandle) (attrName: JsHeap.Value) =
+            writeText 1L attrName |> ignore
+            if HostDom.hasAttribute handle 1L <> 0L then
+                writeText 1L attrName |> ignore
+                textFromChainAndRelease (HostDom.getAttributeChain handle 1L)
+            else
+                JsHeap.stringLiteral ""
+
+        and hostHasAttribute (handle: HostDom.NodeHandle) (attrName: JsHeap.Value) =
+            writeText 1L attrName |> ignore
+            HostDom.hasAttribute handle 1L <> 0L
+
+        and formDataControlValue (handle: HostDom.NodeHandle) (isCheckedControl: bool) =
+            if hostHasAttribute handle (JsHeap.stringLiteral "value") then
+                hostAttributeText handle (JsHeap.stringLiteral "value")
+            elif isCheckedControl then
+                JsHeap.stringLiteral "on"
+            else
+                JsHeap.stringLiteral ""
+
+        and formDataAppendControlHandle (entries: JsHeap.Value) (handle: HostDom.NodeHandle) =
+            let tag = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+            let isInput = stringValueEquals tag (JsHeap.stringLiteral "input")
+            let isSelect = stringValueEquals tag (JsHeap.stringLiteral "select")
+            let isTextarea = stringValueEquals tag (JsHeap.stringLiteral "textarea")
+            let isButton = stringValueEquals tag (JsHeap.stringLiteral "button")
+            let name = hostAttributeText handle (JsHeap.stringLiteral "name")
+            if (isInput || isSelect || isTextarea || isButton)
+               && JsHeap.stringLength name > 0L
+               && not (hostHasAttribute handle (JsHeap.stringLiteral "disabled")) then
+                let typ = lowerText (hostAttributeText handle (JsHeap.stringLiteral "type"))
+                let isCheckbox = isInput && stringValueEquals typ (JsHeap.stringLiteral "checkbox")
+                let isRadio = isInput && stringValueEquals typ (JsHeap.stringLiteral "radio")
+                if isCheckbox || isRadio then
+                    if hostHasAttribute handle (JsHeap.stringLiteral "checked") then
+                        JsHeap.arrayPush entries (formDataPair name (formDataControlValue handle true)) |> ignore
+                else
+                    JsHeap.arrayPush entries (formDataPair name (formDataControlValue handle false)) |> ignore
+            entries
+
+        and formDataAppendControlsInSubtree (entries: JsHeap.Value) (rootHandle: HostDom.NodeHandle) =
+            let mutable child = HostDom.firstChild rootHandle
+            while HostDom.id child > 0L do
+                if HostDom.nodeType child = 1L then
+                    formDataAppendControlHandle entries child |> ignore
+                    formDataAppendControlsInSubtree entries child |> ignore
+                child <- HostDom.nextSibling child
+            entries
+
+        and formDataInitFromForm (thisArg: JsHeap.Value) (form: JsHeap.Value) =
+            let rootHandle = handleOf form
+            if HostDom.id rootHandle > 0L then
+                let entries = formDataEntries thisArg
+                formDataAppendControlsInSubtree entries rootHandle |> ignore
+            thisArg
+
+        and formDataInit (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+            formDataSetEntries thisArg (JsHeap.newArray 0L) |> ignore
+            if usable init then
+                formDataInitFromForm thisArg init |> ignore
+            thisArg
+
+        and formDataCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "FormData")
+            JsObjectDef.ofValue<FormDataBrand> self
+            |> JsObjectDef.value
+            |> ignore
+            formDataInit self init
+
+        and formDataAppend (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) (value: JsHeap.Value) =
+            formDataAppendText thisArg (JsHeap.toString nameValue) (JsHeap.toString value)
+
+        and formDataDelete (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            let name = JsHeap.toString nameValue
+            let entries = formDataEntries thisArg
+            let next = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                if not (urlStringEquals (JsHeap.arrayGetIndex pair 0L) name) then
+                    JsHeap.arrayPush next pair |> ignore
+                i <- i + 1L
+            formDataSetEntries thisArg next |> ignore
+            JsHeap.undefined()
+
+        and formDataGet (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            let name = JsHeap.toString nameValue
+            let entries = formDataEntries thisArg
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            let mutable found = JsHeap.null_()
+            while i < len && found = JsHeap.null_() do
+                let pair = JsHeap.arrayGetIndex entries i
+                if urlStringEquals (JsHeap.arrayGetIndex pair 0L) name then
+                    found <- JsHeap.arrayGetIndex pair 1L
+                i <- i + 1L
+            found
+
+        and formDataGetAll (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            let name = JsHeap.toString nameValue
+            let entries = formDataEntries thisArg
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                if urlStringEquals (JsHeap.arrayGetIndex pair 0L) name then
+                    JsHeap.arrayPush result (JsHeap.arrayGetIndex pair 1L) |> ignore
+                i <- i + 1L
+            result
+
+        and formDataHas (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            JsHeap.bool (formDataGet thisArg nameValue <> JsHeap.null_())
+
+        and formDataSet (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) (value: JsHeap.Value) =
+            let name = JsHeap.toString nameValue
+            let entries = formDataEntries thisArg
+            let next = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                if not (urlStringEquals (JsHeap.arrayGetIndex pair 0L) name) then
+                    JsHeap.arrayPush next pair |> ignore
+                i <- i + 1L
+            JsHeap.arrayPush next (formDataPair name (JsHeap.toString value)) |> ignore
+            formDataSetEntries thisArg next |> ignore
+            JsHeap.undefined()
+
+        and formDataEntriesMethod (thisArg: JsHeap.Value) =
+            let entries = formDataEntries thisArg
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                JsHeap.arrayPush result (formDataPair (JsHeap.arrayGetIndex pair 0L) (JsHeap.arrayGetIndex pair 1L)) |> ignore
+                i <- i + 1L
+            result
+
+        and formDataKeys (thisArg: JsHeap.Value) =
+            let entries = formDataEntries thisArg
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arrayPush result (JsHeap.arrayGetIndex (JsHeap.arrayGetIndex entries i) 0L) |> ignore
+                i <- i + 1L
+            result
+
+        and formDataValues (thisArg: JsHeap.Value) =
+            let entries = formDataEntries thisArg
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength entries
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arrayPush result (JsHeap.arrayGetIndex (JsHeap.arrayGetIndex entries i) 1L) |> ignore
+                i <- i + 1L
+            result
+
+        and formDataForEach (thisArg: JsHeap.Value) (callback: JsHeap.Value) (thisValue: JsHeap.Value) =
+            if isFunction callback then
+                let entries = formDataEntries thisArg
+                let callbackThis = if usable thisValue then thisValue else JsHeap.undefined()
+                let len = JsHeap.arrayLength entries
+                let mutable i = 0L
+                while i < len do
+                    let pair = JsHeap.arrayGetIndex entries i
+                    JsHeap.call3 callback callbackThis (JsHeap.arrayGetIndex pair 1L) (JsHeap.arrayGetIndex pair 0L) thisArg |> ignore
+                    i <- i + 1L
+            JsHeap.undefined()
+
+        and formDataToString (thisArg: JsHeap.Value) =
+            let entries = formDataEntries thisArg
+            let len = JsHeap.arrayLength entries
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                if i > 0L then
+                    out <- JsHeap.concat out (JsHeap.stringLiteral "&")
+                out <-
+                    JsHeap.concat
+                        out
+                        (JsHeap.concat
+                            (JsHeap.concat (urlQueryEncode (JsHeap.arrayGetIndex pair 0L)) (JsHeap.stringLiteral "="))
+                            (urlQueryEncode (JsHeap.arrayGetIndex pair 1L)))
+                i <- i + 1L
+            out
+
         and urlCtor (thisArg: JsHeap.Value) (urlValue: JsHeap.Value) (_base: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "URL")
             let href = JsHeap.toString urlValue
@@ -4180,6 +4401,62 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.value
         |> ignore
 
+        let formDataClass =
+            JsClass.defineClass<FormDataBrand, _> (JsHeap.nameLiteral "FormData") formDataCtor objectPrototype
+
+        let formDataPrototypeValue =
+            formDataClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<FormDataBrand> formDataPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "append")
+            (JsHeap.nameLiteral "FormData.append")
+            formDataAppend
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "delete")
+            (JsHeap.nameLiteral "FormData.delete")
+            formDataDelete
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "get")
+            (JsHeap.nameLiteral "FormData.get")
+            formDataGet
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getAll")
+            (JsHeap.nameLiteral "FormData.getAll")
+            formDataGetAll
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "has")
+            (JsHeap.nameLiteral "FormData.has")
+            formDataHas
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "set")
+            (JsHeap.nameLiteral "FormData.set")
+            formDataSet
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "entries")
+            (JsHeap.nameLiteral "FormData.entries")
+            formDataEntriesMethod
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "keys")
+            (JsHeap.nameLiteral "FormData.keys")
+            formDataKeys
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "values")
+            (JsHeap.nameLiteral "FormData.values")
+            formDataValues
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "forEach")
+            (JsHeap.nameLiteral "FormData.forEach")
+            formDataForEach
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "toString")
+            (JsHeap.nameLiteral "FormData.toString")
+            formDataToString
+        |> JsObjectDef.value
+        |> ignore
+
         let urlClass =
             JsClass.defineClass<URLBrand, _> (JsHeap.nameLiteral "URL") urlCtor objectPrototype
             |> JsClass.defineNamedStaticMethod
@@ -5225,6 +5502,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass) |> ignore
         publish (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass) |> ignore
         publish (JsHeap.nameLiteral "URLSearchParams") (JsClass.classConstructor urlSearchParamsClass) |> ignore
+        publish (JsHeap.nameLiteral "FormData") (JsClass.classConstructor formDataClass) |> ignore
         publish (JsHeap.nameLiteral "URL") (JsClass.classConstructor urlClass) |> ignore
         publish (JsHeap.nameLiteral "Blob") (JsClass.classConstructor blobClass) |> ignore
         publish (JsHeap.nameLiteral "File") (JsClass.classConstructor fileClass) |> ignore
