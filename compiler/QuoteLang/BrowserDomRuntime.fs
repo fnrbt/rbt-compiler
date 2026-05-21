@@ -1276,6 +1276,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                             (JsHeap.nameLiteral "contains")
                             (JsHeap.nameLiteral "Node.contains")
                             nodeContains
+                        |> JsObjectDef.defineNamedMethod
+                            (JsHeap.nameLiteral "getRootNode")
+                            (JsHeap.nameLiteral "Node.getRootNode")
+                            nodeGetRootNode
                         |> JsObjectDef.defineGetter
                             (JsHeap.nameLiteral "childNodes")
                             (JsHeap.functionValue nodeChildNodesGetter (JsHeap.nameLiteral "Node.childNodes.get"))
@@ -1558,6 +1562,37 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                                 true
                                 true
                             |> JsObjectDef.defineAccessor
+                                (JsHeap.nameLiteral "text")
+                                (JsHeap.functionValue elementTextGetter (JsHeap.nameLiteral "Element.text.get"))
+                                (JsHeap.functionValue elementTextSetter (JsHeap.nameLiteral "Element.text.set"))
+                                true
+                                true
+                            |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "clientWidth")
+                                (JsHeap.functionValue elementClientWidthGetter (JsHeap.nameLiteral "Element.clientWidth.get"))
+                                true
+                                true
+                            |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "clientHeight")
+                                (JsHeap.functionValue elementClientHeightGetter (JsHeap.nameLiteral "Element.clientHeight.get"))
+                                true
+                                true
+                            |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "offsetWidth")
+                                (JsHeap.functionValue elementOffsetWidthGetter (JsHeap.nameLiteral "Element.offsetWidth.get"))
+                                true
+                                true
+                            |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "offsetHeight")
+                                (JsHeap.functionValue elementOffsetHeightGetter (JsHeap.nameLiteral "Element.offsetHeight.get"))
+                                true
+                                true
+                            |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "readyState")
+                                (JsHeap.functionValue elementReadyStateGetter (JsHeap.nameLiteral "Element.readyState.get"))
+                                true
+                                true
+                            |> JsObjectDef.defineAccessor
                                 (JsHeap.nameLiteral "innerHTML")
                                 (JsHeap.functionValue elementInnerHtmlGetter (JsHeap.nameLiteral "Element.innerHTML.get"))
                                 (JsHeap.functionValue elementInnerHtmlSetter (JsHeap.nameLiteral "Element.innerHTML.set"))
@@ -1572,7 +1607,6 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "duration") (JsHeap.int 0L)
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "paused") (JsHeap.bool true)
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "ended") (JsHeap.bool false)
-                            |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.int 0L)
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "networkState") (JsHeap.int 0L)
                             |> JsObjectDef.defineNamedMethod
                                 (JsHeap.nameLiteral "load")
@@ -2008,6 +2042,29 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             ]
             |> JsObjectDef.value
 
+        and tagNameLowerFromHandle (handle: HostDom.NodeHandle) =
+            if HostDom.id handle > 0L then
+                lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+            else
+                JsHeap.stringLiteral ""
+
+        and tagNameIsScript (tagName: JsHeap.Value) =
+            stringValueEquals tagName (JsHeap.stringLiteral "script")
+
+        and tagNameIsMedia (tagName: JsHeap.Value) =
+            stringValueEquals tagName (JsHeap.stringLiteral "audio")
+            || stringValueEquals tagName (JsHeap.stringLiteral "video")
+
+        and handleIsScriptElement (handle: HostDom.NodeHandle) =
+            tagNameIsScript (tagNameLowerFromHandle handle)
+
+        and scriptElementDidLoad (target: JsHeap.Value) =
+            let handle = handleOf target
+            if handleIsScriptElement handle then
+                HostDom.setAttribute handle (textChain (JsHeap.stringLiteral "data-loaded")) (textChain (JsHeap.stringLiteral "true")) |> ignore
+                dispatchSimpleEvent target (JsHeap.stringLiteral "load") |> ignore
+            JsHeap.undefined()
+
         and elementGetBoundingClientRect (_thisArg: JsHeap.Value) =
             domRect 0L 0L
 
@@ -2015,6 +2072,37 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let rects = JsHeap.newArray 0L
             JsHeap.arrayPush rects (elementGetBoundingClientRect thisArg) |> ignore
             rects
+
+        and elementClientWidthGetter (_thisArg: JsHeap.Value) =
+            JsHeap.int 0L
+
+        and elementClientHeightGetter (_thisArg: JsHeap.Value) =
+            JsHeap.int 0L
+
+        and elementOffsetWidthGetter (_thisArg: JsHeap.Value) =
+            JsHeap.int 0L
+
+        and elementOffsetHeightGetter (_thisArg: JsHeap.Value) =
+            JsHeap.int 0L
+
+        and elementTextGetter (thisArg: JsHeap.Value) =
+            nodeTextContentGetter thisArg
+
+        and elementTextSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            nodeTextContentSetter thisArg value
+
+        and elementReadyStateGetter (thisArg: JsHeap.Value) =
+            let handle = handleOf thisArg
+            let tagName = tagNameLowerFromHandle handle
+            if tagNameIsScript tagName then
+                if stringValueEquals (hostAttributeText handle (JsHeap.stringLiteral "data-loaded")) (JsHeap.stringLiteral "true") then
+                    JsHeap.stringLiteral "complete"
+                else
+                    JsHeap.stringLiteral "loading"
+            elif tagNameIsMedia tagName then
+                JsHeap.int 0L
+            else
+                JsHeap.undefined()
 
         and mutationObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
             JsHeap.set thisArg (JsHeap.nameLiteral "__qlMutationObserverCallback") callback |> ignore
@@ -3155,6 +3243,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and nodeContains (thisArg: JsHeap.Value) (child: JsHeap.Value) =
             JsHeap.bool (HostDom.contains (handleOf thisArg) (handleOf child) <> 0L)
 
+        and nodeGetRootNode (thisArg: JsHeap.Value) =
+            if HostDom.id (handleOf thisArg) > 0L then documentObject()
+            else thisArg
+
         and nodeChildNodesGetter (thisArg: JsHeap.Value) =
             childNodesArray (handleOf thisArg)
 
@@ -4120,6 +4212,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and domHostHandleOf (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             JsHeap.int (HostDom.id (handleOf value))
 
+        and domScriptDidLoad (_thisArg: JsHeap.Value) (handleValue: JsHeap.Value) =
+            if JsHeap.kind handleValue = JsHeap.ValueKind.number then
+                objectForAnyHandle (HostDom.nodeHandle (JsHeap.intValue handleValue))
+                |> scriptElementDidLoad
+                |> ignore
+            JsHeap.undefined()
+
         let globalObj = ensureGlobalAliases()
         resetDomState() |> ignore
         let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
@@ -4136,6 +4235,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineProperty
             (JsHeap.nameLiteral "__qlDomHostHandleOf")
             (JsHeap.functionValue domHostHandleOf (JsHeap.nameLiteral "DOM.hostHandleOf"))
+            false
+            false
+            false
+        |> JsObjectDef.defineProperty
+            (JsHeap.nameLiteral "__qlDomScriptDidLoad")
+            (JsHeap.functionValue domScriptDidLoad (JsHeap.nameLiteral "DOM.scriptDidLoad"))
             false
             false
             false
@@ -4821,6 +4926,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "contains")
             (JsHeap.nameLiteral "Node.contains")
             nodeContains
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getRootNode")
+            (JsHeap.nameLiteral "Node.getRootNode")
+            nodeGetRootNode
         |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "childNodes")
             (JsHeap.functionValue nodeChildNodesGetter (JsHeap.nameLiteral "Node.childNodes.get"))
@@ -5107,6 +5216,37 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "style")
             (JsHeap.functionValue elementStyleGetter (JsHeap.nameLiteral "Element.style.get"))
+            true
+            true
+        |> JsObjectDef.defineAccessor
+            (JsHeap.nameLiteral "text")
+            (JsHeap.functionValue elementTextGetter (JsHeap.nameLiteral "Element.text.get"))
+            (JsHeap.functionValue elementTextSetter (JsHeap.nameLiteral "Element.text.set"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "clientWidth")
+            (JsHeap.functionValue elementClientWidthGetter (JsHeap.nameLiteral "Element.clientWidth.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "clientHeight")
+            (JsHeap.functionValue elementClientHeightGetter (JsHeap.nameLiteral "Element.clientHeight.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "offsetWidth")
+            (JsHeap.functionValue elementOffsetWidthGetter (JsHeap.nameLiteral "Element.offsetWidth.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "offsetHeight")
+            (JsHeap.functionValue elementOffsetHeightGetter (JsHeap.nameLiteral "Element.offsetHeight.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "readyState")
+            (JsHeap.functionValue elementReadyStateGetter (JsHeap.nameLiteral "Element.readyState.get"))
             true
             true
         |> JsObjectDef.defineAccessor
