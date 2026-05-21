@@ -1080,7 +1080,8 @@ let private invokeManagedFnApply (jit: JitCompiler) (calleeBits: int64) (thisBit
     let traceDomManagedReturns =
         System.Environment.GetEnvironmentVariable("JS_TRACE_DOM_MANAGED_RETURNS") = "1"
         && (tracedFuncIdx = 1100 || tracedFuncIdx = 1102 || tracedFuncIdx = 1104)
-    let result = Js.Compile.Compile.invokeFnApplyManaged jit calleeBits thisBits argsArrayBits
+    let result =
+        unsupported "managed fn_apply re-entry has been removed from the active runtime"
     let liveResult = rootResultAcrossManagedSync result
     if traceDomManagedReturns then
         let show bits =

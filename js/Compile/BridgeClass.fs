@@ -1,38 +1,13 @@
-/// BridgeClass: Create prototype objects programmatically from F#.
-/// Produces real heap objects with native shapes, going through the same IC path
-/// as JS-created objects. No JS string generation needed for method bodies.
-///
-/// Methods use JsCall convention: when called as closures via JsCallIndirect,
-/// the handler receives a stack frame pointer and reads this/args via MethodFrame.
+/// Helpers for the remaining managed bootstrap-created function closures.
+/// The class/prototype wrapper surface that used to live here has been removed;
+/// runtime object/class construction should go through QuoteLang/JIT-owned
+/// definitions instead.
 module Js.Compile.BridgeClass
 
 open System
 open System.Runtime.InteropServices
 open Js.Value.Tagged
 open Js.Runtime
-
-/// Method definition for a bridge class
-type MethodDef = {
-    Name: string                       // JS method name
-    Handler: nativeint -> int64        // frame pointer → return value (use MethodFrame to read args)
-    Arity: int                         // Number of JS args (excluding 'this')
-}
-
-/// Property definition (getter/setter) for a bridge class
-type PropDef = {
-    Name: string
-    Getter: (int64 -> int64) option    // self → value
-    Setter: (int64 -> int64 -> unit) option  // self, value → ()
-}
-
-/// High-level class definition
-type ClassDef = {
-    Name: string
-    Methods: MethodDef list
-    Properties: PropDef list
-    ParentProto: int32 option      // compressed bits of parent prototype
-    StaticMethods: (string * (nativeint -> int64) * int) list  // name, handler, arity
-}
 
 /// Sync the heap's managed FreePtr from the context's AllocPtr.
 /// The JIT bumps R12 (AllocPtr) directly without updating the managed Heap object.
@@ -50,16 +25,6 @@ let syncAllocPtr () : unit =
     let heap = Heap.get()
     let freePtr = heap.FreePtr()
     Marshal.WriteInt64(Context.contextPtr, int64 freePtr)
-
-/// Allocate a JS object on the heap with the given number of slots.
-/// Returns the compressed heap offset (tagged value with tag=0).
-let createObject (slots: int) : int32 =
-    syncHeapFromContext()
-    let heap = Heap.get()
-    let ptr = heap.AllocObject(slots)
-    let offset = int32 (int64 ptr - int64 heapBase)
-    syncAllocPtr()
-    offset  // tag=0 (heap pointer, low 3 bits = 0 due to 8-byte alignment)
 
 /// Create a function value from a FuncTable index.
 /// Allocates a closure on heap: [tag=3][magic=0x42][gcSlotCount=2][funcIdx:SMI][companion=undefined]
@@ -93,160 +58,3 @@ let createFunctionFromIndex (funcTableIdx: int) : int32 =
 let createFunction (codeAddr: int64) : int32 =
     let idx = FuncTable.register codeAddr
     createFunctionFromIndex idx
-
-/// Set a property on a heap object using native shape table (IC-compatible).
-/// objBits: compressed heap offset, name: property name, valueBits: compressed value
-let setProperty (objBits: int32) (name: string) (valueBits: int32) : unit =
-    let objPtr = nativeint (int64 objBits + int64 heapBase)
-    StructuredClone.registerPropertyName name
-    LegacyManagedRuntime.setPropertyNative objPtr name valueBits
-
-/// Set __proto__ on a heap value using the shared runtime prototype path.
-let setProto (objBits: int32) (protoBits: int32) : unit =
-    LegacyManagedRuntime.setNamedPropertySafe (int64 objBits) LegacyManagedRuntime.protoPropertyName (int64 protoBits)
-    syncAllocPtr()
-
-/// Register a JsCall-convention trampoline and return the FuncTable index.
-/// Uses Compile.registerJsCallTrampoline for the correct stack frame layout.
-let private registerMethodTrampoline (jit: Js.Asm.Jit.JitCompiler) (name: string) (handler: nativeint -> int64) : int64 =
-    Compile.registerJsCallTrampoline jit name handler
-
-/// Cached trampoline info for a registered class.
-/// Trampoline code lives in JIT code memory and FuncTable — both survive resetForNavigation().
-/// Heap objects (prototypes, closures) must be re-created after each reset.
-type RegisteredClass = {
-    TotalSlots: int
-    ParentProto: int32 option
-    /// (propertyName, funcTableIdx) for each method
-    MethodEntries: (string * int) list
-    /// (propName, "__get_" prefixed name, funcTableIdx) for getters
-    GetterEntries: (string * string * int) list
-    /// (propName, "__set_" prefixed name, funcTableIdx) for setters
-    SetterEntries: (string * string * int) list
-    /// (name, funcTableIdx) for static methods on the constructor
-    StaticEntries: (string * int) list
-    HasStatics: bool
-}
-
-/// Phase 1: Register JIT trampolines and FuncTable entries for a class definition.
-/// This is safe to call before resetForNavigation() — JIT code and FuncTable survive reset.
-/// Returns a RegisteredClass that can be materialized after reset.
-let registerClass (jit: Js.Asm.Jit.JitCompiler) (def: ClassDef) : RegisteredClass =
-    let totalSlots = def.Methods.Length + def.Properties.Length + 10
-
-    let methodEntries =
-        def.Methods |> List.map (fun meth ->
-            let builtinName = sprintf "bc_%s_%s" def.Name meth.Name
-            let codeAddr = registerMethodTrampoline jit builtinName meth.Handler
-            let idx = FuncTable.register codeAddr
-            (meth.Name, idx))
-
-    let getterEntries =
-        def.Properties |> List.choose (fun prop ->
-            match prop.Getter with
-            | Some getter ->
-                let getterName = sprintf "bc_%s_get_%s" def.Name prop.Name
-                // Accessor glue calls: proto.__get_X(this)
-                // In JsCall convention: thisArg=proto, arg0=self
-                let getterHandler (frame: nativeint) =
-                    let self = Compile.MethodFrame.arg frame 0
-                    getter self
-                let codeAddr = registerMethodTrampoline jit getterName getterHandler
-                let idx = FuncTable.register codeAddr
-                Some (prop.Name, sprintf "__get_%s" prop.Name, idx)
-            | None -> None)
-
-    let setterEntries =
-        def.Properties |> List.choose (fun prop ->
-            match prop.Setter with
-            | Some setter ->
-                let setterName = sprintf "bc_%s_set_%s" def.Name prop.Name
-                // Accessor glue calls: proto.__set_X(this, value)
-                // In JsCall convention: thisArg=proto, arg0=self, arg1=value
-                let setterHandler (frame: nativeint) =
-                    let self = Compile.MethodFrame.arg frame 0
-                    let value = Compile.MethodFrame.arg frame 1
-                    setter self value
-                    int64 jsUndefined
-                let codeAddr = registerMethodTrampoline jit setterName setterHandler
-                let idx = FuncTable.register codeAddr
-                Some (prop.Name, sprintf "__set_%s" prop.Name, idx)
-            | None -> None)
-
-    let staticEntries =
-        def.StaticMethods |> List.map (fun (name, handler, _arity) ->
-            let builtinName = sprintf "bc_%s_static_%s" def.Name name
-            let codeAddr = registerMethodTrampoline jit builtinName handler
-            let idx = FuncTable.register codeAddr
-            (name, idx))
-
-    { TotalSlots = totalSlots
-      ParentProto = def.ParentProto
-      MethodEntries = methodEntries
-      GetterEntries = getterEntries
-      SetterEntries = setterEntries
-      StaticEntries = staticEntries
-      HasStatics = not def.StaticMethods.IsEmpty }
-
-/// Phase 2: Create heap objects for a previously registered class.
-/// Must be called AFTER resetForNavigation() since it allocates on the heap.
-let materializeClass (reg: RegisteredClass) : int32 * int32 option =
-    let protoBits = createObject reg.TotalSlots
-
-    match reg.ParentProto with
-    | Some parentBits -> setProto protoBits parentBits
-    | None -> ()
-
-    for (name, funcIdx) in reg.MethodEntries do
-        let funcBits = createFunctionFromIndex funcIdx
-        setProperty protoBits name funcBits
-
-    for (_, propName, funcIdx) in reg.GetterEntries do
-        let funcBits = createFunctionFromIndex funcIdx
-        setProperty protoBits propName funcBits
-
-    for (_, propName, funcIdx) in reg.SetterEntries do
-        let funcBits = createFunctionFromIndex funcIdx
-        setProperty protoBits propName funcBits
-
-    let ctorBits =
-        if not reg.HasStatics then
-            None
-        else
-            let ctorObjBits = createObject (reg.StaticEntries.Length + 4)
-            for (name, funcIdx) in reg.StaticEntries do
-                let funcBits = createFunctionFromIndex funcIdx
-                setProperty ctorObjBits name funcBits
-            setProperty ctorObjBits "prototype" protoBits
-            Some ctorObjBits
-
-    (protoBits, ctorBits)
-
-/// Define a bridge class from a declarative definition (convenience wrapper).
-/// Registers trampolines AND creates heap objects in one call.
-/// For code that needs to survive resetForNavigation(), use registerClass + materializeClass separately.
-let defineClass (jit: Js.Asm.Jit.JitCompiler) (def: ClassDef) : int32 * int32 option =
-    let reg = registerClass jit def
-    materializeClass reg
-
-/// Generate minimal JS glue for accessor properties (Object.defineProperty calls).
-/// These can't be set from F# without accessor shape support, so we generate
-/// a tiny JS snippet that wires up getters/setters.
-let generateAccessorGlue (def: ClassDef) (protoVarName: string) : string =
-    let sb = System.Text.StringBuilder()
-    for prop in def.Properties do
-        let hasGetter = prop.Getter.IsSome
-        let hasSetter = prop.Setter.IsSome
-        if hasGetter || hasSetter then
-            sb.Append(sprintf "Object.defineProperty(%s, \"%s\", {" protoVarName prop.Name) |> ignore
-            if hasGetter then
-                sb.Append(sprintf "get: function() { return %s.__get_%s(this); }" protoVarName prop.Name) |> ignore
-                if hasSetter then sb.Append(", ") |> ignore
-            if hasSetter then
-                sb.Append(sprintf "set: function(v) { %s.__set_%s(this, v); }" protoVarName prop.Name) |> ignore
-            sb.AppendLine(", configurable: true});") |> ignore
-    sb.ToString()
-
-/// Register a prototype object as a global variable accessible from JS.
-let registerGlobal (name: string) (bits: int32) : unit =
-    LegacyManagedRuntime.setGlobalProperty name (int64 bits)

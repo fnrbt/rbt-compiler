@@ -8,8 +8,8 @@ module HL = Js.IR.HighLang
 /// Transitional compatibility facade.
 /// The legacy baseline implementation has been archived under
 /// js/Compile/reference/baseline-legacy/. Active baseline work now belongs in
-/// BaselineJIT3. This module preserves the old call surface so Compile.fs can
-/// be migrated incrementally.
+/// BaselineV4. This module preserves the archived call surface for code paths
+/// that still need an explicit guard.
 
 type PendingFunctionBody =
     | PendingHL of HL.Expr
@@ -43,7 +43,7 @@ let patchFuncTable (_codeBase: int64) (_labelOffsets: Map<string, int>) : unit =
 let private unsupported entryPoint =
     let msg =
         sprintf
-            "BaselineJIT v3 scaffold: %s is not implemented yet. Compile through BaselineJIT3's AST-direct path instead of the archived baseline pipeline."
+            "Archived BaselineJIT scaffold: %s is not implemented. Compile through BaselineV4 instead of the archived baseline pipeline."
             entryPoint
     raise (System.NotSupportedException(msg))
 

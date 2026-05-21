@@ -423,12 +423,7 @@ let private formatEmitNodeStats (stats: EmitNodeStats) =
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type private TracePositionDelegate = delegate of int64 * int64 * int64 -> int64
 
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type private RawCallTraceDelegate = delegate of int64 * int64 * int64 * int64 -> int64
-
 let mutable private tracePositionDelegate: TracePositionDelegate = null
-let mutable private rawCallTraceDelegate: RawCallTraceDelegate = null
-let mutable private rawCallTraceCount = 0
 
 let private contextSize = Js.Runtime.Context.ContextSize
 let private globalThisDisp = int32 (Js.Runtime.Context.ContextOffsets.GlobalThis - int64 contextSize)
@@ -1914,149 +1909,14 @@ let private getTracePositionCallbackPtr () =
         tracePositionDelegate <- TracePositionDelegate(tracePositionCallback)
     int64 (Marshal.GetFunctionPointerForDelegate(tracePositionDelegate))
 
-let private baselineV4TraceRawCallEnabled () =
-    let requested =
-        match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_RAW_CALL") with
-        | "1"
-        | "true"
-        | "True"
-        | "TRUE" -> true
-        | _ -> false
-    if requested && Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
-        failwith "JS_BASELINE_V4_TRACE_RAW_CALL is a legacy raw-value trace path and is not allowed with JS_MANAGED_BOUNDARY_STRICT/JS_BOUNDARY_STRICT"
-    requested
-
-let private rawTraceIntListMatches envName value =
-    let raw = System.Environment.GetEnvironmentVariable(envName)
-    if System.String.IsNullOrWhiteSpace raw then true
-    else
-        raw.Split([|','; ' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
-        |> Array.exists (fun part ->
-            match System.Int32.TryParse(part.Trim()) with
-            | true, v -> v = value
-            | _ -> false)
-
-let private rawCallTraceMax () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_RAW_CALL_MAX") with
-    | null
-    | "" -> 200
-    | raw ->
-        match System.Int32.TryParse(raw.Trim()) with
-        | true, value when value > 0 -> value
-        | _ -> 200
-
-let private describeRawTraceBits (bits: int64) =
-    let raw = int32 bits
-    if raw = int32 Js.Value.Tagged.jsUndefined then "undefined"
-    elif raw = int32 Js.Value.Tagged.jsNull then "null"
-    elif Js.Value.Tagged.isSmi raw then sprintf "smi(%d)" (raw >>> 3)
-    elif Js.Value.Tagged.isHeap raw then
-        try
-            let normalized = int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits)
-            let tag = int (Js.Value.Tagged.readHeapTagVal normalized)
-            match tag with
-            | 1 ->
-                let text = Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute normalized))
-                let preview = if text.Length > 48 then text.Substring(0, 48) + "..." else text
-                sprintf "string(%s)" preview
-            | 2 -> sprintf "object(%d)" normalized
-            | 3 -> sprintf "function(%d)" normalized
-            | 4 ->
-                let abs = nativeint (Js.Value.Tagged.heapAbsolute normalized)
-                let header = Marshal.ReadInt32(abs)
-                sprintf "array(len=%d,bits=%d)" ((header >>> 16) &&& 0xFFFF) normalized
-            | _ -> sprintf "heap(tag=%d,bits=%d)" tag normalized
-        with ex ->
-            sprintf "heap(bits=%d,err=%s)" raw ((ex.GetType()).Name)
-    else
-        sprintf "raw(%d)" raw
-
-let private describeRawTraceFunction (fnBits: int64) =
-    let raw = int32 fnBits
-    if not (Js.Value.Tagged.isHeap raw) then
-        describeRawTraceBits fnBits
-    else
-        try
-            let normalized = int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue fnBits)
-            let tag = int (Js.Value.Tagged.readHeapTagVal normalized)
-            if tag <> int Js.Value.Tagged.HeapTag.Function then
-                sprintf "%s/tag=%d" (describeRawTraceBits (int64 normalized)) tag
-            else
-                let absPtr = nativeint (Js.Value.Tagged.heapAbsolute normalized)
-                let funcIdxSmi = Marshal.ReadInt32(absPtr + 4n)
-                let funcIdx = funcIdxSmi >>> 3
-                let nameBits = int64 (Marshal.ReadInt32(absPtr + 12n))
-                let nameHint =
-                    match Js.Compile.BaselineJIT3.tryGetTierUpFunctionInfo funcIdx with
-                    | Some info when not (System.String.IsNullOrWhiteSpace info.Name) -> info.Name
-                    | _ -> "<unknown>"
-                let codeAddr =
-                    try Js.Runtime.FuncTable.lookup funcIdx
-                    with _ -> 0L
-                sprintf "function(bits=%d,idx=%d,name=%s,code=0x%X,nameVal=%s)"
-                    normalized
-                    funcIdx
-                    nameHint
-                    codeAddr
-                    (describeRawTraceBits nameBits)
-        with ex ->
-            sprintf "function-read-failed(bits=%d,err=%s)" raw ((ex.GetType()).Name)
-
-let private describeRawTraceArgs (argsBits: int64) =
-    let raw = int32 argsBits
-    if not (Js.Value.Tagged.isHeap raw) then
-        describeRawTraceBits argsBits
-    else
-        try
-            let normalized = int32 (Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue argsBits)
-            let abs = nativeint (Js.Value.Tagged.heapAbsolute normalized)
-            let header = Marshal.ReadInt32(abs)
-            let tag = header &&& 0xFF
-            let len = (header >>> 16) &&& 0xFFFF
-            let sampleCount = min len 3
-            let samples =
-                [ for i in 0 .. sampleCount - 1 ->
-                    let value = int64 (Marshal.ReadInt32(abs + nativeint (8 + i * 4)))
-                    describeRawTraceBits value ]
-                |> String.concat "; "
-            if sampleCount = 0 then
-                sprintf "tag=%d len=%d bits=%d" tag len normalized
-            else
-                sprintf "tag=%d len=%d bits=%d items=[%s]" tag len normalized samples
-        with ex ->
-            sprintf "args-read-failed(bits=%d,err=%s)" raw ((ex.GetType()).Name)
-
-let private rawCallTraceCallback (fnBits: int64) (thisBits: int64) (argsBits: int64) (stage: int64) =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "BaselineV4.rawCallTraceCallback"
-    try
-        let scopeId, site, kind = Js.Runtime.LegacyManagedRuntime.getActiveBaselineExecPosition ()
-        if rawTraceIntListMatches "JS_BASELINE_V4_TRACE_RAW_CALL_SCOPE" scopeId
-           && rawTraceIntListMatches "JS_BASELINE_V4_TRACE_RAW_CALL_SITE" site then
-            let count = System.Threading.Interlocked.Increment(&rawCallTraceCount)
-            if count <= rawCallTraceMax () then
-                eprintfn
-                    "[b4-raw-call] #%d stage=%d active=%d:%d:%s fn=%s this=%s args=%s"
-                    count
-                    stage
-                    scopeId
-                    site
-                    kind
-                    (describeRawTraceFunction fnBits)
-                    (describeRawTraceBits thisBits)
-                    (describeRawTraceArgs argsBits)
-    with ex ->
-        eprintfn "[b4-raw-call] trace failed: %s" (string ex)
-    0L
-
-let private getRawCallTraceCallbackPtr () =
-    Js.Runtime.ManagedBoundary.registerManagedCallbackSurface
-        "BaselineV4.rawCallTrace"
-        Js.Runtime.ManagedBoundary.LegacyRawJsValueCompatibility
-        4
-    |> ignore
-    if isNull rawCallTraceDelegate then
-        rawCallTraceDelegate <- RawCallTraceDelegate(rawCallTraceCallback)
-    int64 (Marshal.GetFunctionPointerForDelegate(rawCallTraceDelegate))
+let private rejectRemovedBaselineV4RawCallTraceFlag () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_RAW_CALL") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" ->
+        failwith "JS_BASELINE_V4_TRACE_RAW_CALL has been removed; raw tagged JS value callbacks are not a supported managed/JIT boundary."
+    | _ -> ()
 
 let private baselineV4TraceExecMapEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_EXEC_MAP") with
@@ -3501,7 +3361,7 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
 ///   <symbol_idx: 4 bytes> <ic_slot_addr: 8 bytes>
 /// Fast path: load globalThis, shape-check vs cached, ProtoValidity==0, then
 /// store the popped value into globalThis at the cached byteOffset.
-/// Slow path: fall through to the standard blv3_named_set behavior.
+/// Slow path: fall through to the standard baseline_named_set behavior.
 let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
 
@@ -3544,7 +3404,7 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     let slowPos = buf.Position
     patchRel32 buf jneShapeMissPatch slowPos
     patchRel32 buf jneNotOwnPatch slowPos
-    // Put value back on stack so blv3_named_set sees it.
+    // Put value back on stack so baseline_named_set sees it.
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     // Name-table lookup using symbol_idx (RAX).
@@ -3557,7 +3417,7 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 8 3 "blv3_named_set"
+    emitRootedRawBuiltinCall buf 8 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -3613,7 +3473,7 @@ let private compileNamedWriteWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 16 3 "blv3_named_set"
+    emitRootedRawBuiltinCall buf 16 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 8y)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -3627,7 +3487,7 @@ let private compileNamedWriteWord (jit: JitCompiler) =
 ///   - obj's shape matches the cached shape (slot+8)
 ///   - ProtoValidity (slot+20) == 0 (own property)
 /// On hit, stores the value directly into obj[ByteOffset].  On miss, falls
-/// through to blv3_named_set; we do NOT update the IC slot here (reads handle
+/// through to baseline_named_set; we do NOT update the IC slot here (reads handle
 /// population).  Call-stream layout:
 ///   <symbol_idx: 4 bytes>
 ///   <ic_slot_addr: 8 bytes>
@@ -3683,7 +3543,7 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
 
-    // --- Slow path: call blv3_named_set just like the non-IC word. ---
+    // --- Slow path: call baseline_named_set just like the non-IC word. ---
     let slowPos = buf.Position
     patchRel32 buf jneNonHeapPatch slowPos
     patchRel32 buf jneNonOrdinaryHeapPatch slowPos
@@ -3698,7 +3558,7 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 16 3 "blv3_named_set"
+    emitRootedRawBuiltinCall buf 16 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 8y)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -3752,7 +3612,7 @@ let private compileGlobalNamedWriteWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 8 3 "blv3_named_set"
+    emitRootedRawBuiltinCall buf 8 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -4074,7 +3934,7 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
 
 let private compileCallFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let traceRawCall = baselineV4TraceRawCallEnabled ()
+    rejectRemovedBaselineV4RawCallTraceFlag ()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
     buf.Emit(X64.addImm32 Reg.R10 4)
@@ -4144,22 +4004,6 @@ let private compileCallFromStackWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitPushValueStackRootFrame buf 24
-    if traceRawCall then
-        buf.Emit(X64.push Reg.RBX)
-        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-        buf.Emit(andImm32 Reg.RSP -16)
-        buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 (getRawCallTraceCallbackPtr ())))
-        buf.Emit(X64.callReg Reg.RAX)
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(X64.pop Reg.RBX)
-        emitPopValueStackRootFrame buf
-        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
-        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
-        buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
-        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        emitPushValueStackRootFrame buf 24
     // SysV alignment pad before 4-push pattern.  Word entry RSP = 8 mod 16
     // (SysV post-CALL); pop+push r10 prologue is net 0; rootframe is 16-
     // aligned shift; 4 pushes are -32 (0 mod 16); pre-CALL would land at
@@ -4184,7 +4028,7 @@ let private compileCallFromStackWord (jit: JitCompiler) =
 
 let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let traceRawCall = baselineV4TraceRawCallEnabled ()
+    rejectRemovedBaselineV4RawCallTraceFlag ()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
     buf.Emit(X64.addImm32 Reg.R10 4)
@@ -4256,22 +4100,6 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitPushValueStackRootFrame buf 24
-    if traceRawCall then
-        buf.Emit(X64.push Reg.RBX)
-        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-        buf.Emit(andImm32 Reg.RSP -16)
-        buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 (getRawCallTraceCallbackPtr ())))
-        buf.Emit(X64.callReg Reg.RAX)
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(X64.pop Reg.RBX)
-        emitPopValueStackRootFrame buf
-        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
-        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
-        buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
-        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        emitPushValueStackRootFrame buf 24
     // SysV alignment pad: same rationale as in compileCallFromStackWord above.
     buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
@@ -4537,7 +4365,7 @@ let private compileArrayPushWord (jit: JitCompiler) =
 
 let private compileCallWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let traceRawCall = baselineV4TraceRawCallEnabled ()
+    rejectRemovedBaselineV4RawCallTraceFlag ()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
@@ -4547,22 +4375,6 @@ let private compileCallWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitPushValueStackRootFrame buf 24
-    if traceRawCall then
-        buf.Emit(X64.push Reg.RBX)
-        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-        buf.Emit(andImm32 Reg.RSP -16)
-        buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 (getRawCallTraceCallbackPtr ())))
-        buf.Emit(X64.callReg Reg.RAX)
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(X64.pop Reg.RBX)
-        emitPopValueStackRootFrame buf
-        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
-        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
-        buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
-        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        emitPushValueStackRootFrame buf 24
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
@@ -4677,13 +4489,19 @@ let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (i
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf builtinName
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 16)
-    buf.Emit(X64.pop Reg.R13)
+    match builtinName with
+    | "array_spread_append"
+    | "method_arr_push"
+    | "arr_push" ->
+        emitRootedRawBuiltinCall buf 16 2 builtinName
+    | _ ->
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.RSI)
+        buf.Emit(X64.push Reg.RDI)
+        emitRawCall buf builtinName
+        buf.Emit(X64.truncate32 Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     if invertBool then
         buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkBool true)))
@@ -4750,13 +4568,19 @@ let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: stri
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -16y)
 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf builtinName
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 16)
-    buf.Emit(X64.pop Reg.R13)
+    match builtinName with
+    | "array_spread_append"
+    | "method_arr_push"
+    | "arr_push" ->
+        emitRootedRawBuiltinCall buf 0 2 builtinName
+    | _ ->
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.RSI)
+        buf.Emit(X64.push Reg.RDI)
+        emitRawCall buf builtinName
+        buf.Emit(X64.truncate32 Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     if invertBool then
         buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkBool true)))
@@ -4950,7 +4774,7 @@ let private compileAddWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 16 2 "js_add_slow"
+    emitRootedRawBuiltinCall buf 16 2 "js_add_slow_runtime"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -4994,7 +4818,7 @@ let private compileAddCachedWord (jit: JitCompiler) depth =
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 2 "js_add_slow"
+    emitRootedRawBuiltinCall buf 0 2 "js_add_slow_runtime"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -6469,13 +6293,8 @@ let private emitBuildAwaitOsrSnapshot emitter osrPointId awaitedTemp snapshotTem
         emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
         emitArraySetFromRdx emitter capturesTemp i
 
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
-        emitter.Buffer.Emit(X64.movImm64 Reg.RAX 0UL)
-        emitBuiltinCall1Rax emitter (getBuiltinAddr "blv3_promise_create_managed")
-        emitStoreRaxToTempInline emitter outerPromiseTemp
-    else
-        emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-        emitStoreRaxToTempInline emitter outerPromiseTemp
+    emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    emitStoreRaxToTempInline emitter outerPromiseTemp
 
     emitAllocArrayToTemp emitter snapshotTemp 12
 
@@ -6528,16 +6347,7 @@ let rec private emitAwaitOsrInline jit emitter awaited =
     emitExpr jit emitter awaited
     emitStoreTopToTempInline emitter awaitedTemp
     emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
-    let promiseStateBuiltin =
-        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1" then
-            "blv3_promise_get_state_managed"
-        else
-            "promise_get_state"
-    emitBuiltinCall1Rax emitter (getBuiltinAddr promiseStateBuiltin)
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-        emitter.Buffer.Emit(X64.movRegReg Reg.RDI Reg.RAX)
-        emitLoadTempToRegInline emitter awaitedTemp Reg.RSI
-        emitBuiltinCall2RdiRsi emitter (getBuiltinAddr "blv3_trace_await_state")
+    emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_state")
     emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StateResolved)
     emitter.Buffer.Emit(X64.jeRel32 0)
     let resolvedPatch = emitter.Buffer.Position - 4
@@ -6560,9 +6370,7 @@ let rec private emitAwaitOsrInline jit emitter awaited =
 
     let pendingPos = emitter.Buffer.Position
     patchRel32 emitter.Buffer pendingPatch pendingPos
-    emitBuildAwaitOsrSnapshot emitter osrPointId awaitedTemp snapshotTemp
-    emitLoadTempToRegInline emitter snapshotTemp Reg.RAX
-    emitBuiltinCall1Rax emitter (getBuiltinAddr "blv3_osr_enter_snapshot")
+    emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     emitReturnRaxWithEpilogue emitter
 
     let donePos = emitter.Buffer.Position

@@ -73,6 +73,18 @@ let publishSymbolContext
     : Value =
     failwith "QuoteLang marker"
 
+let publishErrorContext
+    (_typeErrorNull: Value)
+    (_typeErrorUndefined: Value)
+    : Value =
+    failwith "QuoteLang marker"
+
+let runtimeScratchRoot0 () : Value = failwith "QuoteLang marker"
+let runtimeScratchRoot1 () : Value = failwith "QuoteLang marker"
+let runtimeScratchRoot2 () : Value = failwith "QuoteLang marker"
+let runtimeScratchRoot3 () : Value = failwith "QuoteLang marker"
+let runtimeScratchInt3 () : int64 = failwith "QuoteLang marker"
+
 let call (_fn: Value) (_thisArg: Value) (_argsArray: Value) : Value = failwith "QuoteLang marker"
 let callProtected (_fn: Value) (_thisArg: Value) (_argsArray: Value) : Value = failwith "QuoteLang marker"
 let call0 (_fn: Value) (_thisArg: Value) : Value = failwith "QuoteLang marker"
@@ -92,12 +104,15 @@ let intrinsicStringPrototype () : Value = failwith "QuoteLang marker"
 let newObject () : Value = failwith "QuoteLang marker"
 let newObjectWithPrototype (_prototype: Value) : Value = failwith "QuoteLang marker"
 let prototypeOf (_obj: Value) : Value = failwith "QuoteLang marker"
+let setPrototype (_obj: Value) (_prototype: Value) : Value = failwith "QuoteLang marker"
 let get (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
 let getByValue (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 let getOwnPropertyDescriptor (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 let set (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
 let setByValue (_obj: Value) (_key: Value) (_value: Value) : Value = failwith "QuoteLang marker"
 let defineOwnData (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
+let defineOwnDataByValue (_obj: Value) (_key: Value) (_value: Value) : Value = failwith "QuoteLang marker"
+let setOwnPropertyFlagsByValue (_obj: Value) (_key: Value) (_flags: int64) : Value = failwith "QuoteLang marker"
 let setGlobal (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
 
 let newArray (_length: int64) : Value = failwith "QuoteLang marker"

@@ -6342,6 +6342,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let symbolToPrimitiveValueOffset = Js.Runtime.Context.ContextOffsets.SymbolToPrimitiveValue
         let symbolToStringTagValueOffset = Js.Runtime.Context.ContextOffsets.SymbolToStringTagValue
         let symbolHasInstanceValueOffset = Js.Runtime.Context.ContextOffsets.SymbolHasInstanceValue
+        let typeErrorNullValueOffset = Js.Runtime.Context.ContextOffsets.TypeErrorNullValue
+        let typeErrorUndefinedValueOffset = Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue
 
         // Create a well-known symbol immediate: (id << 3) | 6
         define "symbol_wellknown" <@ fun (id: Val) ->
@@ -6358,6 +6360,29 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             store64i (ctx + symbolToStringTagValueOffset) (int64 toStringTag) |> ignore
             store64i (ctx + symbolHasInstanceValueOffset) (int64 hasInstance) |> ignore
             int64 ctor
+        @>
+
+        define "error_publish_context" <@ fun (typeErrorNullObj: Val) (typeErrorUndefinedObj: Val) ->
+            let ctx = contextBase()
+            store64i (ctx + typeErrorNullValueOffset) (int64 typeErrorNullObj) |> ignore
+            store64i (ctx + typeErrorUndefinedValueOffset) (int64 typeErrorUndefinedObj) |> ignore
+            int64 typeErrorUndefinedObj
+        @>
+
+        define "runtime_scratch_root0" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.RuntimeScratchRoot0)
+        @>
+
+        define "runtime_scratch_root1" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.RuntimeScratchRoot1)
+        @>
+
+        define "runtime_scratch_root2" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.RuntimeScratchRoot2)
+        @>
+
+        define "runtime_scratch_root3" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.RuntimeScratchRoot3)
         @>
 
         // Convert a symbol to an internal property key string
@@ -6897,10 +6922,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Slots: [0]=null(proto), [1]=target, [2]=handler, [3]=getTrap, [4]=setTrap, [5]=hasTrap, [6]=deleteTrap
         let proxyShapeId = int32 (Js.Object.Shape.registry.ProxyShape.Id)
 
-        // Baseline-v4 currently exposes Proxy as a target-returning placeholder.
+        // Bootstrap currently exposes Proxy as a target-returning placeholder.
         // Keep that compatibility behavior in JIT-owned code instead of a managed
-        // callback; the full Proxy object/trap path is handled by the older source
-        // constructor path below.
+        // callback or source-compiled constructor.
         define "js_proxy_constructor_placeholder" <@ fun (target: Val) (_handler: Val) ->
             target
         @>
@@ -8171,9 +8195,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // =========================================================================
-        // Baseline v3 OSR snapshot scaffolding
+        // Baseline OSR snapshot scaffolding
         // =========================================================================
-        define "blv3_osr_snapshot2" <@ fun (osrPoint: Val) (awaited: Val) ->
+        define "baseline_osr_snapshot2" <@ fun (osrPoint: Val) (awaited: Val) ->
             let a = Arr.create 2L
             store32i (a + 4L) (mkSmi 2) |> ignore
             Arr.set a 0L osrPoint
@@ -8181,7 +8205,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.finish a
         @>
 
-        define "blv3_osr_snapshot5" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) ->
+        define "baseline_osr_snapshot5" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) ->
             let a = Arr.create 5L
             store32i (a + 4L) (mkSmi 5) |> ignore
             Arr.set a 0L osrPoint
@@ -8192,7 +8216,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.finish a
         @>
 
-        define "blv3_osr_snapshot6" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) (ftIdxSmi: Val) ->
+        define "baseline_osr_snapshot6" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) (ftIdxSmi: Val) ->
             let a = Arr.create 6L
             store32i (a + 4L) (mkSmi 6) |> ignore
             Arr.set a 0L osrPoint
@@ -8204,7 +8228,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.finish a
         @>
 
-        define "blv3_osr_snapshot7" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) (ftIdxSmi: Val) (argsArr: Val) ->
+        define "baseline_osr_snapshot7" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) (ftIdxSmi: Val) (argsArr: Val) ->
             let a = Arr.create 12L
             store32i (a + 4L) (mkSmi 12) |> ignore
             Arr.set a 0L osrPoint
@@ -8222,9 +8246,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.finish a
         @>
 
-        define "blv3_osr_enter_snapshot" <@ fun (snapshot: Val) ->
+        define "baseline_osr_enter_snapshot" <@ fun (snapshot: Val) ->
             // Placeholder OSR runtime hook. Returning the snapshot keeps it live
-            // across the call and gives B3 a concrete call site to replace with
+            // across the call and gives baseline a concrete call site to replace with
             // CPS continuation dispatch.
             snapshot
         @>

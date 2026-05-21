@@ -19,8 +19,6 @@ module PropertyAttrs =
 
 type ValueDef =
     | Constant of int64
-    | RuntimeMethod of name: string * impl: (int64 -> int64 array -> int64)
-    | ManagedServiceMethod of name: string * impl: (int64 -> int64 array -> int64)
     | NativeBuiltin of builtinName: string * arityHint: int option
     | NativeBuiltinArgc1 of builtinName: string
 
@@ -41,11 +39,6 @@ type AccessorDef = {
     Attrs: PropertyAttrs
 }
 
-type HiddenSlotInit = {
-    Slot: Js.Runtime.LegacyManagedRuntime.HiddenSlot
-    Value: int64 option
-}
-
 type EntityMember =
     | ValueMember of MemberDef
     | AccessorMember of AccessorDef
@@ -54,7 +47,6 @@ type PrototypeDef = {
     DebugName: string option
     PrototypeOf: unit -> int64
     SlotCapacity: int option
-    HiddenSlots: HiddenSlotInit list
     Members: EntityMember list
 }
 
@@ -62,7 +54,6 @@ type ClassDef = {
     Name: string
     Constructor: ValueDef
     ConstructorPrototype: unit -> int64
-    HiddenSlots: HiddenSlotInit list
     InstancePrototype: PrototypeDef
     StaticMembers: EntityMember list
 }
@@ -89,8 +80,6 @@ let private methodMember key valueDef =
         Attrs = PropertyAttrs.method_
     }
 
-let methodRuntime name impl = methodMember (StringKey name) (RuntimeMethod(name, impl))
-
 let methodBuiltin name builtinName = methodMember (StringKey name) (NativeBuiltin(builtinName, None))
 
 let methodBuiltin0 name builtinName = methodMember (StringKey name) (NativeBuiltin(builtinName, Some 0))
@@ -113,21 +102,10 @@ let accessorNamed name getter setter attrs = accessor (StringKey name) getter se
 
 let accessorSymbol keyBits getter setter attrs = accessor (SymbolValueKey keyBits) getter setter attrs
 
-let hiddenSlot slot value = { Slot = slot; Value = value }
-
 let prototype debugName prototypeOf slotCapacity members = {
     DebugName = debugName
     PrototypeOf = prototypeOf
     SlotCapacity = slotCapacity
-    HiddenSlots = []
-    Members = members
-}
-
-let prototypeWithHidden debugName prototypeOf slotCapacity hiddenSlots members = {
-    DebugName = debugName
-    PrototypeOf = prototypeOf
-    SlotCapacity = slotCapacity
-    HiddenSlots = hiddenSlots
     Members = members
 }
 
@@ -135,16 +113,6 @@ let classDef name ctor ctorProto instanceProto staticMembers = {
     Name = name
     Constructor = ctor
     ConstructorPrototype = ctorProto
-    HiddenSlots = []
-    InstancePrototype = instanceProto
-    StaticMembers = staticMembers
-}
-
-let classDefWithHidden name ctor ctorProto hiddenSlots instanceProto staticMembers = {
-    Name = name
-    Constructor = ctor
-    ConstructorPrototype = ctorProto
-    HiddenSlots = hiddenSlots
     InstancePrototype = instanceProto
     StaticMembers = staticMembers
 }

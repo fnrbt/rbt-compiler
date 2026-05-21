@@ -10,7 +10,6 @@ open Js.Asm.Backend
 open Js.Asm.BackendInterface
 open Js.Asm.Jit
 open Js.Lang.Parser
-open Js.Compile.BaselineV3OsrTypes
 open Js.Runtime.Builtins
 open Js.Runtime.Context
 open Js.Runtime.BuiltinRegistry
@@ -29,8 +28,6 @@ open Js.Asm.X64Codec
 open Js.IR.Ident
 module Id = Js.IR.Ident
 
-let private osrContinuationCache = System.Collections.Generic.Dictionary<int * int * BaselineV3OsrResumeMode, BaselineV3OsrCompiledContinuation>()
-
 let private allocInternedStringLiteral (value: string) =
     let symbol = Js.Runtime.NameSymbols.internName value
     int64 (Js.Runtime.NameSymbols.stringBits symbol)
@@ -45,30 +42,19 @@ let mutable useBaselineJIT = false
 let private directOptimizingEntryEnabled () =
     System.Environment.GetEnvironmentVariable("JS_DIRECT_OPTIMIZING") = "1"
 
-/// The old BaselineJIT (HL/CPS → BaselineJIT.fs) has been archived as a stub.
-/// Only BaselineJIT3 (AST-direct) and the optimizing (HL/CPS/LowCodeGen) path
-/// are functional. This guard prevents the stub from being called.
+/// The HL/CPS BaselineJIT path is archived as a stub. Baseline execution goes
+/// through BaselineV4; this guard prevents accidental calls into the archived path.
 let private baselineLegacyAvailable () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_LEGACY") = "1"
-
-let private baselineV3Enabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
 
 let private baselineV4Enabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
 
-let private baselineV3BuiltinAccessEnabled () =
-    let explicit = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS")
-    explicit = "1" || (baselineV3Enabled() && explicit <> "0")
-
-let private baselineV3GeneralEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_GENERAL") = "1"
-
 let private baselineCompilerEnabled () =
-    baselineV3Enabled() || baselineV4Enabled()
+    useBaselineJIT || baselineV4Enabled()
 
-let private b3CompileTimerMs () =
-    match System.Environment.GetEnvironmentVariable("JS_B3_COMPILE_TIMER_MS") with
+let private baselineCompileTimerMs () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_COMPILE_TIMER_MS") with
     | null
     | "" -> 0L
     | raw ->
@@ -76,24 +62,24 @@ let private b3CompileTimerMs () =
         | true, value when value > 0L -> value
         | _ -> 0L
 
-let private b3CompileTraceEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_B3_COMPILE_TRACE") = "1"
+let private baselineCompileTraceEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_COMPILE_TRACE") = "1"
 
-let mutable private b3CompileTimerDepth = 0
+let mutable private baselineCompileTimerDepth = 0
 
-let private withB3CompileTimer (label: string) (work: unit -> 'T) : 'T =
-    let thresholdMs = b3CompileTimerMs ()
-    let trace = b3CompileTraceEnabled ()
-    if b3CompileTimerDepth > 0 || (thresholdMs <= 0L && not trace) then
+let private withBaselineCompileTimer (label: string) (work: unit -> 'T) : 'T =
+    let thresholdMs = baselineCompileTimerMs ()
+    let trace = baselineCompileTraceEnabled ()
+    if baselineCompileTimerDepth > 0 || (thresholdMs <= 0L && not trace) then
         work ()
     else
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        b3CompileTimerDepth <- b3CompileTimerDepth + 1
+        baselineCompileTimerDepth <- baselineCompileTimerDepth + 1
         use timeoutTimer =
             if thresholdMs > 0L then
                 new System.Threading.Timer(
                     (fun _ ->
-                        eprintfn "[b3-compile-timeout] label=%s threshold=%dms elapsed=%dms" label thresholdMs sw.ElapsedMilliseconds),
+                        eprintfn "[baseline-compile-timeout] label=%s threshold=%dms elapsed=%dms" label thresholdMs sw.ElapsedMilliseconds),
                     null,
                     int thresholdMs,
                     System.Threading.Timeout.Infinite)
@@ -103,13 +89,13 @@ let private withB3CompileTimer (label: string) (work: unit -> 'T) : 'T =
             try
                 let result = work ()
                 if trace || (thresholdMs > 0L && sw.ElapsedMilliseconds >= thresholdMs) then
-                    eprintfn "[b3-compile-done] label=%s elapsed=%dms" label sw.ElapsedMilliseconds
+                    eprintfn "[baseline-compile-done] label=%s elapsed=%dms" label sw.ElapsedMilliseconds
                 result
             with ex ->
-                eprintfn "[b3-compile-failed] label=%s elapsed=%dms error=%s" label sw.ElapsedMilliseconds ex.Message
+                eprintfn "[baseline-compile-failed] label=%s elapsed=%dms error=%s" label sw.ElapsedMilliseconds ex.Message
                 reraise ()
         finally
-            b3CompileTimerDepth <- b3CompileTimerDepth - 1
+            baselineCompileTimerDepth <- baselineCompileTimerDepth - 1
 
 // ============================================================================
 // Builtin Registry Bridge
@@ -585,9 +571,9 @@ let private dumpLinearityAwaitResumeMap (phase: string) (linearProg: Linearity.L
                 (fmtOrigins info.ClosureCaptureOrigins)
                 (fmtList info.FreeVars)
                 (fmtList info.ResumeBodyFreeVars)
-        match System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_DUMP_AWAIT_MAP") with
+        match System.Environment.GetEnvironmentVariable("JS_BASELINE_OSR_DUMP_AWAIT_MAP") with
         | null | "" ->
-            if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
                 for info in infos do eprintfn "[osr-await-map] %s" (line info)
         | path ->
             try
@@ -911,7 +897,6 @@ let private deoptFunction (ftIdx: int32) : int64 =
     match baselineAddresses.TryGetValue(idx) with
     | true, baselineAddr ->
         Js.Runtime.FuncTable.patch idx baselineAddr
-        Js.Compile.BaselineJIT3.markTieredUp idx |> ignore  // prevent re-tier-up
         eprintfn "[deopt] ftIdx=%d: guard failed, falling back to baseline 0x%X" idx baselineAddr
         baselineAddr
     | false, _ ->
@@ -968,199 +953,11 @@ let private emitGuardTrampoline (jit: JitCompiler) (ftIdx: int) (optimizedAddr: 
     code.AddRange([| 0xFFuy; 0xE0uy |])  // jmp rax
     jit.WriteCode(code.ToArray())
 
-/// Tier-up callback: recompile a baseline function through the optimizing pipeline
-/// Returns the optimized code address (for OSR tail-jump), or 0 on failure
-let private buildBaselineV3TierUpProgram (info: Js.Compile.BaselineJIT3.TierUpFunctionInfo) : Js.Lang.Ast.Program =
-    let expr =
-        match info.FunctionKind with
-        | Js.Compile.BaselineJIT3.OrdinaryFunction ->
-            Js.Lang.Ast.EFunction(info.NameOpt, info.Parameters, info.Body)
-        | Js.Compile.BaselineJIT3.ArrowFunction ->
-            Js.Lang.Ast.EArrowFunction(info.Parameters, info.Body)
-        | Js.Compile.BaselineJIT3.AsyncFunction ->
-            Js.Lang.Ast.EAsyncFunction(info.NameOpt, info.Parameters, info.Body)
-        | Js.Compile.BaselineJIT3.GeneratorFunction ->
-            Js.Lang.Ast.EGeneratorFunction(info.NameOpt, info.Parameters, info.Body)
-    [Js.Lang.Ast.SExpr expr]
-
-let private collectDirectMainBindingRefs (expr: HL.Expr) : Set<string> =
-    let rec loop (acc: Set<string>) (expr: HL.Expr) =
-        match expr with
-        | HL.Var name -> Set.add (Id.toLabel name) acc
-        | HL.Let(_, value, body) -> loop (loop acc value) body
-        | HL.Set(name, value) -> loop (Set.add (Id.toLabel name) acc) value
-        | HL.LetRec(_, body) -> loop acc body
-        | HL.Seq(a, b) -> loop (loop acc a) b
-        | HL.If(cond, thn, els) -> loop (loop (loop acc cond) thn) els
-        | HL.Block body
-        | HL.Loop body -> loop acc body
-        | HL.Try(body, catches, catchAll) ->
-            let withBody = loop acc body
-            let withCatches =
-                catches |> List.fold (fun s (_, _, handler) -> loop s handler) withBody
-            match catchAll with
-            | Some handler -> loop withCatches handler
-            | None -> withCatches
-        | HL.Op(_, args)
-        | HL.JsOp(_, args)
-        | HL.Call(_, args)
-        | HL.Builtin(_, args)
-        | HL.Intrinsic(_, args) ->
-            args |> List.fold loop acc
-        | HL.Load(_, ptr) -> loop acc ptr
-        | HL.Store(_, ptr, value) -> loop (loop acc ptr) value
-        | HL.JsPropGet(obj, _) -> loop acc obj
-        | HL.JsPropSet(obj, _, value) -> loop (loop acc obj) value
-        | HL.JsPropGetDyn(obj, key) -> loop (loop acc obj) key
-        | HL.JsPropSetDyn(obj, key, value) -> loop (loop (loop acc obj) key) value
-        | HL.JsArrayGet(arr, idx) -> loop (loop acc arr) idx
-        | HL.JsArraySet(arr, idx, value) -> loop (loop (loop acc arr) idx) value
-        | HL.JsNewArray elems -> elems |> List.fold loop acc
-        | HL.JsNewObject props -> props |> List.fold (fun s (_, v) -> loop s v) acc
-        | HL.Throw(_, payload)
-        | HL.Return payload -> payload |> List.fold loop acc
-        | HL.Await(promise, asyncPromise) -> loop (Set.add (Id.toLabel asyncPromise) acc) promise
-        | HL.Yield(value, generatorState) -> loop (Set.add (Id.toLabel generatorState) acc) value
-        | HL.Break(_, values) -> values |> List.fold loop acc
-        | HL.Continue _
-        | HL.Rethrow _
-        | HL.Lambda _
-        | HL.Lit _ -> acc
-    loop Set.empty expr
-
-let private collectLetRecBindingNames (expr: HL.Expr) : Set<string> =
-    let rec loop (acc: Set<string>) (expr: HL.Expr) =
-        match expr with
-        | HL.Let(_, value, body) -> loop (loop acc value) body
-        | HL.Set(_, value) -> loop acc value
-        | HL.LetRec(bindings, body) ->
-            let withBindings =
-                bindings
-                |> List.fold (fun s (name, _, _, bindingBody) ->
-                    loop (Set.add (Id.toLabel name) s) bindingBody) acc
-            loop withBindings body
-        | HL.Seq(a, b) -> loop (loop acc a) b
-        | HL.If(cond, thn, els) -> loop (loop (loop acc cond) thn) els
-        | HL.Block body
-        | HL.Loop body -> loop acc body
-        | HL.Try(body, catches, catchAll) ->
-            let withBody = loop acc body
-            let withCatches =
-                catches |> List.fold (fun s (_, _, handler) -> loop s handler) withBody
-            match catchAll with
-            | Some handler -> loop withCatches handler
-            | None -> withCatches
-        | HL.Op(_, args)
-        | HL.JsOp(_, args)
-        | HL.Call(_, args)
-        | HL.Builtin(_, args)
-        | HL.Intrinsic(_, args) ->
-            args |> List.fold loop acc
-        | HL.Load(_, ptr) -> loop acc ptr
-        | HL.Store(_, ptr, value) -> loop (loop acc ptr) value
-        | HL.JsPropGet(obj, _) -> loop acc obj
-        | HL.JsPropSet(obj, _, value) -> loop acc value
-        | HL.JsPropGetDyn(obj, key) -> loop (loop acc obj) key
-        | HL.JsPropSetDyn(obj, key, value) -> loop (loop (loop acc obj) key) value
-        | HL.JsArrayGet(arr, idx) -> loop (loop acc arr) idx
-        | HL.JsArraySet(arr, idx, value) -> loop (loop (loop acc arr) idx) value
-        | HL.JsNewArray elems -> elems |> List.fold loop acc
-        | HL.JsNewObject props -> props |> List.fold (fun s (_, v) -> loop s v) acc
-        | HL.Throw(_, payload)
-        | HL.Return payload -> payload |> List.fold loop acc
-        | HL.Await(promise, _) -> loop acc promise
-        | HL.Yield(value, _) -> loop acc value
-        | HL.Break(_, values) -> values |> List.fold loop acc
-        | HL.Continue _
-        | HL.Rethrow _
-        | HL.Lambda _
-        | HL.Lit _
-        | HL.Var _ -> acc
-    loop Set.empty expr
-
-let private tryResolveBaselineV3TierUpLabel (prog: HL.Module) (info: Js.Compile.BaselineJIT3.TierUpFunctionInfo) : string option =
-    let topLevelBindingNames = collectLetRecBindingNames prog.Main
-    let directMainDeps =
-        collectDirectMainBindingRefs prog.Main
-        |> Set.filter (fun name -> Set.contains name topLevelBindingNames)
-        |> Set.toList
-    let resolved =
-        match info.NameOpt with
-        | Some name when List.contains name directMainDeps -> Some name
-        | Some name ->
-            let prefixMatches =
-                topLevelBindingNames
-                |> Seq.filter (fun candidate ->
-                    candidate = name ||
-                    candidate.StartsWith(name + "$", StringComparison.Ordinal) ||
-                    candidate.StartsWith(name + "_", StringComparison.Ordinal))
-                |> Seq.toList
-            match prefixMatches with
-            | [candidate] -> Some candidate
-            | _ ->
-                match directMainDeps with
-                | [candidate] -> Some candidate
-                | _ -> None
-        | _ ->
-            match directMainDeps with
-            | [name] -> Some name
-            | _ -> None
-    resolved
-
-let private compileBaselineV3TierUpSlot (idx: int) (allowClosure: bool) : int64 =
-    match Js.Compile.BaselineJIT3.tryGetTierUpFunctionInfo idx with
-    | None ->
-        eprintfn "[tier-up] WARNING: no BaselineJIT3 tier-up metadata for ftIdx=%d" idx
-        0L
-    | Some info ->
-        let hasClosure = info.HasClosure
-        let baselineAddr = Js.Runtime.FuncTable.lookup idx
-        baselineAddresses.[idx] <- baselineAddr
-        match tierUpJit, tierUpCompileMiniModule with
-        | Some jit, Some compile ->
-            try
-                let sw = System.Diagnostics.Stopwatch.StartNew()
-                if hasClosure && not allowClosure then
-                    eprintfn "[tier-up] %s (ftIdx=%d): skipped (closure env handoff not implemented yet)" info.Name idx
-                    0L
-                else
-                    let astProgram = buildBaselineV3TierUpProgram info
-                    let miniProg = Js.Compile.JsToHL.compileProgramToIR astProgram
-                    match tryResolveBaselineV3TierUpLabel miniProg info with
-                    | None ->
-                        eprintfn "[tier-up] WARNING: could not resolve outer function label for %s (ftIdx=%d)" info.Name idx
-                        0L
-                    | Some targetLabel ->
-                        Js.Compile.BaselineJIT3.markTieredUp idx
-                        tierUpPreseed <- [(targetLabel, idx)]
-                        let (_codeBase, _labelOffsets, codeSize) = compile jit miniProg
-                        let optimizedAddr = Js.Runtime.FuncTable.lookup idx
-                        let t = sw.ElapsedMilliseconds
-                        if optimizedAddr = 0L || optimizedAddr = baselineAddr then
-                            eprintfn "[tier-up] WARNING: %s (ftIdx=%d) did not produce a distinct optimized target" info.Name idx
-                            0L
-                        else
-                            eprintfn "[tier-up] %s (ftIdx=%d): %dms, %d bytes → opt=0x%X base=0x%X" info.Name idx t codeSize optimizedAddr baselineAddr
-                            optimizedAddr
-            with ex ->
-                eprintfn "[tier-up] ERROR compiling %s (ftIdx=%d): %s" info.Name idx ex.Message
-                0L
-        | _ ->
-            eprintfn "[tier-up] WARNING: tier-up not fully initialized for ftIdx=%d" idx
-            0L
-
+/// Tier-up for the archived HL/CPS baseline is disabled. BaselineV4 has its own
+/// compilation path and must not depend on removed V3 metadata.
 let private tierUpFunction (ftIdx: int32) : int64 =
-    let idx = int ftIdx
-    if Js.Compile.BaselineJIT3.isAlreadyTieredUp idx then
-        Js.Runtime.FuncTable.lookup idx  // already compiled, return existing address
-    else
-        compileBaselineV3TierUpSlot idx false
-
-let private ensureBaselineV3FunctionCompiled (ftIdx: int) (allowClosure: bool) : int64 =
-    if Js.Compile.BaselineJIT3.isAlreadyTieredUp ftIdx then
-        Js.Runtime.FuncTable.lookup ftIdx
-    else
-        compileBaselineV3TierUpSlot ftIdx allowClosure
+    eprintfn "[tier-up] disabled for ftIdx=%d" (int ftIdx)
+    0L
 
 /// Initialize tier-up: set up callback and wire address into BaselineJIT
 let private initTierUp (jit: JitCompiler) =
@@ -3140,9 +2937,9 @@ let initLazyCompilation (jit: JitCompiler) =
     buf.Emit(X64.movImm64 Reg.RAX (uint64 lazyCompileCounterAddr))
     // mov rax, [rax]              — load counter value
     buf.Emit(movRegMem Reg.RAX Reg.RAX)
-    // Include BaselineJIT3 activation stubs. Those stubs patch an already-emitted
-    // direct function-table slot on first call, which is the b-v3 equivalent of
-    // the lazy reachability event observed by this test builtin.
+    // Include activation stubs. Those stubs patch an already-emitted direct
+    // function-table slot on first call, matching the lazy reachability event
+    // observed by this test builtin.
     buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Runtime.FuncTable.activationCountAddress())))
     buf.Emit(movRegMem Reg.RDX Reg.RDX)
     buf.Emit(X64.addRegReg Reg.RAX Reg.RDX)
@@ -3169,22 +2966,10 @@ let initLazyCompilation (jit: JitCompiler) =
 // Dynamic Compilation (new Function("...") support)
 // ============================================================================
 
-/// Delegate type for the dyn_compile callback from JIT
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type DynCompileDelegate = delegate of int64 -> int64
-
-/// JIT reference for dynamic compilation callback
-let mutable private dynCompileJit: JitCompiler option = None
-
-/// Prevent GC from collecting the delegate
-let mutable private dynCompileDelegate: DynCompileDelegate = null
-
-/// Mutable reference to the compilation function (set after compileWithFunctions is defined)
-let mutable private dynCompileFunc: (JitCompiler -> string -> CompiledFuncWithHeap) option = None
-
-/// Cache compiled dynamic-source modules to avoid recompiling identical Function(...) bodies.
-let mutable private dynCompileCache = System.Collections.Generic.Dictionary<string, CompiledFuncWithHeap>()
-let mutable private dynCompileNoopFactory: CompiledFuncWithHeap option = None
+// Runtime dynamic source compilation must not read source text out of the JIT
+// heap. The modern Function constructor installs a JIT-owned inert function;
+// this builtin remains an explicit undefined stub until source text can cross
+// through primitive buffers/handles.
 
 // ============================================================================
 // DOM Bridge Builtins ($bridge_*)
@@ -3199,1029 +2984,15 @@ type DomBinaryDelegate = delegate of int64 * int64 -> int64
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type DomTernaryDelegate = delegate of int64 * int64 * int64 -> int64
 
-/// Universal delegate for JsCall-convention trampolines.
-/// Receives the stack frame pointer (nativeint); handler reads this/args via MethodFrame.
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type MethodDelegate = delegate of nativeint -> int64
-
-let mutable private domBridgeInitialized = false
 let mutable domNullaryDelegates: DomNullaryDelegate list = []
 let mutable domUnaryDelegates: DomUnaryDelegate list = []
 let mutable domBinaryDelegates: DomBinaryDelegate list = []
 let mutable domTernaryDelegates: DomTernaryDelegate list = []
-/// GC roots for MethodDelegate instances (prevent collection)
-let mutable methodDelegates: MethodDelegate list = []
 
-let mutable private domSetAttrByIdHandler: (string -> string -> string -> bool) option = None
-let mutable private domGetElementByIdHandler: (string -> int) option = None
-let mutable private domGetBodyHandler: (unit -> int) option = None
-let mutable private domCreateElementHandler: (string -> int) option = None
-let mutable private domCreateTextNodeHandler: (string -> int) option = None
-let mutable private domCreateCommentHandler: (string -> int) option = None
-let mutable private domCreateDocumentFragmentHandler: (unit -> int) option = None
-let mutable private domCreateShadowRootHandler: (int -> string -> int) option = None
-let mutable private domAppendChildHandler: (int -> int -> bool) option = None
-let mutable private domRemoveChildHandler: (int -> int -> bool) option = None
-let mutable private domInsertBeforeHandler: (int -> int -> int -> bool) option = None
-let mutable private domReplaceChildHandler: (int -> int -> int -> bool) option = None
-let mutable private domContainsHandler: (int -> int -> bool) option = None
-let mutable private domGetNextSiblingHandler: (int -> int) option = None
-let mutable private domGetPreviousSiblingHandler: (int -> int) option = None
-let mutable private domGetParentNodeHandler: (int -> int) option = None
-let mutable private domGetFirstChildHandler: (int -> int) option = None
-let mutable private domGetLastChildHandler: (int -> int) option = None
-let mutable private domIsElementHandler: (int -> bool) option = None
-let mutable private domGetNodeTypeHandler: (int -> int) option = None
-let mutable private domGetTagNameHandler: (int -> string option) option = None
-let mutable private domSetAttributeHandler: (int -> string -> string -> bool) option = None
-let mutable private domGetAttributeHandler: (int -> string -> string option) option = None
-let mutable private domHasAttributeHandler: (int -> string -> bool) option = None
-let mutable private domRemoveAttributeHandler: (int -> string -> bool) option = None
-let mutable private domAddClassHandler: (int -> string -> bool) option = None
-let mutable private domHasClassHandler: (int -> string -> bool) option = None
-let mutable private domRemoveClassHandler: (int -> string -> bool) option = None
-let mutable private domToggleClassHandler: (int -> string -> bool) option = None
-let mutable private domSetClassNameHandler: (int -> string -> bool) option = None
-let mutable private domGetClassNameHandler: (int -> string) option = None
-let mutable private domGetTextContentHandler: (int -> string) option = None
-let mutable private domSetStyleHandler: (int -> string -> string -> bool) option = None
-let mutable private domSetTextContentHandler: (int -> string -> bool) option = None
-let mutable private domSetInnerHtmlHandler: (int -> string -> bool) option = None
-let mutable private domQuerySelectorHandler: (string -> int) option = None
-let mutable private domMatchesHandler: (int -> string -> bool) option = None
-let mutable private domQuerySelectorAllNthHandler: (int -> string -> int -> int) option = None
-let mutable private domInsertAdjacentHtmlHandler: (int -> string -> string -> bool) option = None
-let mutable private domGetAttributeNamesHandler: (int -> string) option = None
-
-/// Host hooks used by DOM bridge builtins.
-let setDomSetAttrByIdHandler (handler: (string -> string -> string -> bool) option) =
-    domSetAttrByIdHandler <- handler
-let setDomGetElementByIdHandler (handler: (string -> int) option) =
-    domGetElementByIdHandler <- handler
-    Js.Runtime.HostInteropRegistry.getDomHooks().GetElementById <- handler
-let setDomGetBodyHandler (handler: (unit -> int) option) =
-    domGetBodyHandler <- handler
-    Js.Runtime.HostInteropRegistry.getDomHooks().GetBody <- handler
-let setDomCreateElementHandler (handler: (string -> int) option) =
-    domCreateElementHandler <- handler
-let setDomCreateTextNodeHandler (handler: (string -> int) option) =
-    domCreateTextNodeHandler <- handler
-let setDomCreateCommentHandler (handler: (string -> int) option) =
-    domCreateCommentHandler <- handler
-let setDomCreateDocumentFragmentHandler (handler: (unit -> int) option) =
-    domCreateDocumentFragmentHandler <- handler
-let setDomCreateShadowRootHandler (handler: (int -> string -> int) option) =
-    domCreateShadowRootHandler <- handler
-let setDomAppendChildHandler (handler: (int -> int -> bool) option) =
-    domAppendChildHandler <- handler
-let setDomRemoveChildHandler (handler: (int -> int -> bool) option) =
-    domRemoveChildHandler <- handler
-let setDomInsertBeforeHandler (handler: (int -> int -> int -> bool) option) =
-    domInsertBeforeHandler <- handler
-let setDomReplaceChildHandler (handler: (int -> int -> int -> bool) option) =
-    domReplaceChildHandler <- handler
-let setDomContainsHandler (handler: (int -> int -> bool) option) =
-    domContainsHandler <- handler
-let setDomGetNextSiblingHandler (handler: (int -> int) option) =
-    domGetNextSiblingHandler <- handler
-let setDomGetPreviousSiblingHandler (handler: (int -> int) option) =
-    domGetPreviousSiblingHandler <- handler
-let setDomGetParentNodeHandler (handler: (int -> int) option) =
-    domGetParentNodeHandler <- handler
-let setDomGetFirstChildHandler (handler: (int -> int) option) =
-    domGetFirstChildHandler <- handler
-let setDomGetLastChildHandler (handler: (int -> int) option) =
-    domGetLastChildHandler <- handler
-let setDomIsElementHandler (handler: (int -> bool) option) =
-    domIsElementHandler <- handler
-let setDomGetNodeTypeHandler (handler: (int -> int) option) =
-    domGetNodeTypeHandler <- handler
-let setDomGetTagNameHandler (handler: (int -> string option) option) =
-    domGetTagNameHandler <- handler
-let setDomSetAttributeHandler (handler: (int -> string -> string -> bool) option) =
-    domSetAttributeHandler <- handler
-    Js.Runtime.HostInteropRegistry.getDomHooks().SetAttribute <- handler
-let setDomGetAttributeHandler (handler: (int -> string -> string option) option) =
-    domGetAttributeHandler <- handler
-    Js.Runtime.HostInteropRegistry.getDomHooks().GetAttribute <- handler
-let setDomHasAttributeHandler (handler: (int -> string -> bool) option) =
-    domHasAttributeHandler <- handler
-let setDomRemoveAttributeHandler (handler: (int -> string -> bool) option) =
-    domRemoveAttributeHandler <- handler
-let setDomAddClassHandler (handler: (int -> string -> bool) option) =
-    domAddClassHandler <- handler
-let setDomHasClassHandler (handler: (int -> string -> bool) option) =
-    domHasClassHandler <- handler
-let setDomRemoveClassHandler (handler: (int -> string -> bool) option) =
-    domRemoveClassHandler <- handler
-let setDomToggleClassHandler (handler: (int -> string -> bool) option) =
-    domToggleClassHandler <- handler
-let setDomSetClassNameHandler (handler: (int -> string -> bool) option) =
-    domSetClassNameHandler <- handler
-let setDomGetClassNameHandler (handler: (int -> string) option) =
-    domGetClassNameHandler <- handler
-let setDomGetTextContentHandler (handler: (int -> string) option) =
-    domGetTextContentHandler <- handler
-    Js.Runtime.HostInteropRegistry.getDomHooks().GetTextContent <- handler
-let setDomSetStyleHandler (handler: (int -> string -> string -> bool) option) =
-    domSetStyleHandler <- handler
-let setDomSetTextContentHandler (handler: (int -> string -> bool) option) =
-    domSetTextContentHandler <- handler
-    Js.Runtime.HostInteropRegistry.getDomHooks().SetTextContent <- handler
-let setDomSetInnerHtmlHandler (handler: (int -> string -> bool) option) =
-    domSetInnerHtmlHandler <- handler
-let setDomQuerySelectorHandler (handler: (string -> int) option) =
-    domQuerySelectorHandler <- handler
-    Js.Runtime.HostInteropRegistry.getDomHooks().QuerySelector <- handler
-let setDomQuerySelectorAllCountHandler (handler: (int -> string -> int) option) =
-    Js.Runtime.HostInteropRegistry.getDomHooks().QuerySelectorAllCount <- handler
-let setDomMatchesHandler (handler: (int -> string -> bool) option) =
-    domMatchesHandler <- handler
-    Js.Runtime.HostInteropRegistry.getDomHooks().Matches <- handler
-let setDomComputedStyleHandler (handler: (int -> string -> string option) option) =
-    Js.Runtime.HostInteropRegistry.getDomHooks().GetComputedStyle <- handler
-let setDomQuerySelectorAllNthHandler (handler: (int -> string -> int -> int) option) =
-    domQuerySelectorAllNthHandler <- handler
-    Js.Runtime.HostInteropRegistry.getDomHooks().QuerySelectorAllNth <- handler
-let setDomInsertAdjacentHtmlHandler (handler: (int -> string -> string -> bool) option) =
-    domInsertAdjacentHtmlHandler <- handler
-let setDomGetAttributeNamesHandler (handler: (int -> string) option) =
-    domGetAttributeNamesHandler <- handler
-
-let domValueToString (raw: int64) =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domValueToString"
-    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 raw))
-
-let private domTryGetHeapTag (raw32: int32) : byte option =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domTryGetHeapTag"
-    if not (Js.Value.Tagged.isHeap raw32) || raw32 = 0 then None
-    else
-        let abs = nativeint (Js.Value.Tagged.heapAbsolute raw32)
-        let heap = Js.Runtime.Heap.get()
-        let fromBase = heap.FromSpaceBase()
-        let fromLimit = heap.FromSpaceLimit()
-        let toBase = heap.ToSpaceBase()
-        let toLimit = toBase + nativeint heap.SpaceSize
-        let oldBase = heap.OldGenBase()
-        let oldLimit = heap.OldGenEnd()
-        let inManagedHeap =
-            (abs >= fromBase && abs < fromLimit)
-            || (abs >= toBase && abs < toLimit)
-            || (abs >= oldBase && abs < oldLimit)
-        if inManagedHeap then
-            Some (System.Runtime.InteropServices.Marshal.ReadByte(abs))
-        else
-            try Some (System.Runtime.InteropServices.Marshal.ReadByte(abs))
-            with
-            | :? System.AccessViolationException
-            | :? System.NullReferenceException
-            | :? System.ArgumentException -> None
-
-let domValueToInt32 (raw: int64) : int option =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domValueToInt32"
-    let raw32 = int32 raw
-    if Js.Value.Tagged.isSmi raw32 then
-        Some (Js.Value.Tagged.smiValue raw32)
-    else
-        match domTryGetHeapTag raw32 with
-        | Some tag when tag = byte Js.Value.Tagged.HeapTag.Number ->
-            Some (int (Js.Value.Tagged.JsValue.FromBits(raw32).AsDouble))
-        | Some tag when tag = byte Js.Value.Tagged.HeapTag.String ->
-            let text = domValueToString raw
-            match Int32.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture) with
-            | true, n -> Some n
-            | _ ->
-                match Double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                | true, d -> Some (int d)
-                | _ -> None
-        | _ -> None
-
-let private domValueToNumberJs (raw: int64) : float =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domValueToNumberJs"
-    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue raw
-    let raw32 = int32 bits
-    if Js.Value.Tagged.isSmi raw32 then
-        float (Js.Value.Tagged.smiValue raw32)
-    elif raw32 = int Js.Value.Tagged.jsTrue then
-        1.0
-    elif raw32 = int Js.Value.Tagged.jsFalse || raw32 = int Js.Value.Tagged.jsNull then
-        0.0
-    elif raw32 = int Js.Value.Tagged.jsUndefined then
-        Double.NaN
-    else
-        match domTryGetHeapTag raw32 with
-        | Some tag when tag = byte Js.Value.Tagged.HeapTag.Number ->
-            Js.Value.Tagged.JsValue.FromBits(raw32).AsDouble
-        | Some tag when tag = byte Js.Value.Tagged.HeapTag.String ->
-            let text = domValueToString bits
-            if String.IsNullOrWhiteSpace text then
-                0.0
-            else
-                match Double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                | true, n -> n
-                | _ -> Double.NaN
-        | _ ->
-            Double.NaN
-
-let domBool (ok: bool) =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domBool"
-    if ok then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse
-let domInt (n: int) =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domInt"
-    int64 (Js.Value.Tagged.ofInt32 n).Bits
-let domFailBool () =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domFailBool"
-    int64 Js.Value.Tagged.jsFalse
-let domFailInt () =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domFailInt"
-    int64 Js.Value.Tagged.jsNull
-let domString (value: string) =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domString"
-    int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-let domUndefined () =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domUndefined"
-    int64 Js.Value.Tagged.jsUndefined
-let domNull () =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domNull"
-    int64 Js.Value.Tagged.jsNull
 let private domDebugEnabled = lazy (System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1")
 let private domDebug (msg: string) =
     if domDebugEnabled.Value then eprintfn "[js-bridge] %s" msg
 let private microtaskDebugEnabled = lazy (System.Environment.GetEnvironmentVariable("JS_MICROTASK_DEBUG") = "1")
-let private regexLinearFlagBit = 0x80
-
-type private LinearRegexState = { Pc: int; Caps: int[] }
-
-let private regexDecodeUtf8 (bc: byte[]) (pc: int) : int * int =
-    let b0 = int bc.[pc]
-    if b0 < 0x80 then b0, 1
-    elif b0 < 0xE0 then
-        (((b0 &&& 0x1F) <<< 6) ||| (int bc.[pc + 1] &&& 0x3F)), 2
-    elif b0 < 0xF0 then
-        (((b0 &&& 0x0F) <<< 12) ||| ((int bc.[pc + 1] &&& 0x3F) <<< 6) ||| (int bc.[pc + 2] &&& 0x3F)), 3
-    else
-        (((b0 &&& 0x07) <<< 18) ||| ((int bc.[pc + 1] &&& 0x3F) <<< 12) ||| ((int bc.[pc + 2] &&& 0x3F) <<< 6) ||| (int bc.[pc + 3] &&& 0x3F)), 4
-
-let private regexLowerAscii (cp: int) =
-    if cp >= int 'A' && cp <= int 'Z' then cp + 32 else cp
-
-let private regexIsWordChar (cp: int) =
-    (cp >= int '0' && cp <= int '9')
-    || (cp >= int 'A' && cp <= int 'Z')
-    || (cp >= int 'a' && cp <= int 'z')
-    || cp = int '_'
-
-let private regexReadCodeUnit (text: string) (pos: int) =
-    int text.[pos]
-
-let private regexReadBytecode (reAbs: nativeint) =
-    let bcLen = Marshal.ReadInt32(reAbs + 8n)
-    let bc = Array.zeroCreate<byte> bcLen
-    Marshal.Copy(reAbs + 16n, bc, 0, bcLen)
-    bc
-
-let private allocRegexResultArray (elements: int32[]) : int64 =
-    let len = elements.Length
-    let cap = max 8 len
-    let newAbs = Js.Runtime.Context.readCtx (int ContextOffsets.AllocPtr)
-    let header = int32 (4L ||| (0x42L <<< 8) ||| (int64 len <<< 16))
-    Marshal.WriteInt32(newAbs, header)
-    Marshal.WriteInt32(newAbs + 4n, 0)
-    for i in 0 .. cap - 1 do
-        let v = if i < len then elements.[i] else Js.Value.Tagged.jsUndefined
-        Marshal.WriteInt32(newAbs + nativeint (8 + i * 4), v)
-    let sizeBytes = ((8 + cap * 4 + 7) / 8) * 8
-    let newAlloc = newAbs + nativeint sizeBytes
-    Js.Runtime.Context.writeCtx (int ContextOffsets.AllocPtr) newAlloc
-    Js.Runtime.Heap.syncWithJitAllocPtr newAlloc
-    int64 (int32 (int64 newAbs - int64 Js.Value.Tagged.heapBase))
-
-let private tryRunLinearRegex (reAbs: nativeint) (text: string) (startPos: int) : int[] option =
-    let flags = Marshal.ReadByte(reAbs + 1n) |> int
-    let groupCount = (int (Marshal.ReadByte(reAbs + 2n))) ||| ((int (Marshal.ReadByte(reAbs + 3n))) <<< 8)
-    let numSlots = (groupCount + 1) * 2
-    let bc = regexReadBytecode reAbs
-    let bcLen = bc.Length
-    let caseInsensitive = (flags &&& 2) <> 0
-    let textLen = text.Length
-
-    let addState (states: ResizeArray<LinearRegexState>) (seen: bool[]) =
-        let rec go (pc: int) (pos: int) (caps: int[]) =
-            if pc < 0 || pc >= bcLen || seen.[pc] then ()
-            else
-                seen.[pc] <- true
-                let op = int bc.[pc]
-                let inst = op / 4
-                let opFlags = op &&& 3
-                match inst with
-                | 1 ->
-                    let target = ((int bc.[pc + 1]) <<< 8) ||| int bc.[pc + 2]
-                    go target pos caps
-                | 2 ->
-                    let t1 = ((int bc.[pc + 1]) <<< 8) ||| int bc.[pc + 2]
-                    let t2 = ((int bc.[pc + 3]) <<< 8) ||| int bc.[pc + 4]
-                    go t1 pos caps
-                    go t2 pos (Array.copy caps)
-                | 3 ->
-                    let slot = ((int bc.[pc + 1]) <<< 8) ||| int bc.[pc + 2]
-                    let caps' = Array.copy caps
-                    if slot >= 0 && slot < caps'.Length then caps'.[slot] <- pos
-                    go (pc + 3) pos caps'
-                | 5 ->
-                    let ok = pos = textLen || (((flags &&& 4) <> 0) && pos < textLen && regexReadCodeUnit text pos = 10)
-                    if ok then go (pc + 1) pos caps
-                | 6 ->
-                    let ok = pos = 0 || (((flags &&& 4) <> 0) && pos > 0 && regexReadCodeUnit text (pos - 1) = 10)
-                    if ok then go (pc + 1) pos caps
-                | 7 ->
-                    states.Add({ Pc = pc; Caps = caps })
-                | 8 ->
-                    states.Add({ Pc = pc; Caps = caps })
-                | 10 ->
-                    let leftWord = pos > 0 && regexIsWordChar (regexReadCodeUnit text (pos - 1))
-                    let rightWord = pos < textLen && regexIsWordChar (regexReadCodeUnit text pos)
-                    let isBound = leftWord <> rightWord
-                    let wanted = opFlags = 0
-                    if isBound = wanted then go (pc + 1) pos caps
-                | 0
-                | 4 ->
-                    states.Add({ Pc = pc; Caps = caps })
-                | _ -> ()
-        go
-
-    let consumeStates (cur: ResizeArray<LinearRegexState>) (pos: int) =
-        let next = ResizeArray<LinearRegexState>()
-        let seenNext = Array.zeroCreate<bool> bcLen
-        let addNext = addState next seenNext
-        let mutable matchedCaps: int[] option = None
-        for st in cur do
-            if matchedCaps.IsNone then
-                let op = int bc.[st.Pc]
-                let inst = op / 4
-                let opFlags = op &&& 3
-                match inst with
-                | 7 ->
-                    let caps = Array.copy st.Caps
-                    if caps.Length > 1 then caps.[1] <- pos
-                    matchedCaps <- Some caps
-                | 0 when pos < textLen ->
-                    let ch = regexReadCodeUnit text pos
-                    let lit, width = regexDecodeUtf8 bc (st.Pc + 1)
-                    let left = if caseInsensitive then regexLowerAscii ch else ch
-                    let right = if caseInsensitive then regexLowerAscii lit else lit
-                    if left = right then addNext (st.Pc + 1 + width) (pos + 1) st.Caps
-                | 4 when pos < textLen ->
-                    let ch = regexReadCodeUnit text pos
-                    if ((flags &&& 8) <> 0) || ch <> 10 then addNext (st.Pc + 1) (pos + 1) st.Caps
-                | 8 when pos < textLen ->
-                    let count = ((int bc.[st.Pc + 1]) <<< 8) ||| int bc.[st.Pc + 2]
-                    let mutable found = false
-                    let mutable cp = regexReadCodeUnit text pos
-                    if caseInsensitive then cp <- regexLowerAscii cp
-                    let mutable ri = 0
-                    let rangeStart = st.Pc + 3
-                    while ri < count && not found do
-                        let mutable lo = int bc.[rangeStart + ri * 2]
-                        let mutable hi = int bc.[rangeStart + ri * 2 + 1]
-                        if caseInsensitive then
-                            lo <- regexLowerAscii lo
-                            hi <- regexLowerAscii hi
-                        if cp >= lo && cp <= hi then found <- true
-                        ri <- ri + 1
-                    let matched = if (opFlags &&& 1) <> 0 then not found else found
-                    if matched then addNext (rangeStart + count * 2) (pos + 1) st.Caps
-                | _ -> ()
-        matchedCaps, next
-
-    let runFromPos (pos0: int) =
-        let initCaps = Array.create numSlots -1
-        if initCaps.Length > 0 then initCaps.[0] <- pos0
-        let current = ResizeArray<LinearRegexState>()
-        let seen = Array.zeroCreate<bool> bcLen
-        let addCurrent = addState current seen
-        addCurrent 0 pos0 initCaps
-        let mutable pos = pos0
-        let mutable cur = current
-        let mutable result: int[] option = None
-        let mutable done_ = false
-        while not done_ do
-            let matched, next = consumeStates cur pos
-            match matched with
-            | Some caps ->
-                result <- Some caps
-                done_ <- true
-            | None when next.Count = 0 -> done_ <- true
-            | None ->
-                pos <- pos + 1
-                cur <- next
-        result
-
-    let mutable found: int[] option = None
-    let mutable pos = startPos
-    while found.IsNone && pos <= textLen do
-        found <- runFromPos pos
-        if found.IsNone then pos <- pos + 1
-    found
-
-let regexLinearExecCallback (reBits: int64) (strBits: int64) (fromPosBits: int64) : int64 =
-    try
-        let reVal = int32 reBits
-        let strVal = int32 strBits
-        let fromPos =
-            if Js.Value.Tagged.isSmi (int32 fromPosBits) then
-                Js.Value.Tagged.smiValue (int32 fromPosBits)
-            else 0
-        if not (Js.Value.Tagged.isHeap reVal) || Js.Value.Tagged.readHeapTagVal reVal <> Js.Value.Tagged.HeapTag.RegExp then
-            int64 Js.Value.Tagged.jsNull
-        elif not (Js.Value.Tagged.isHeap strVal) || Js.Value.Tagged.readHeapTagVal strVal <> Js.Value.Tagged.HeapTag.String then
-            int64 Js.Value.Tagged.jsNull
-        else
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx (int ContextOffsets.AllocPtr))
-            let reAbs = nativeint (Js.Value.Tagged.heapAbsolute reVal)
-            let text = domValueToString strBits
-            let flags = int (Marshal.ReadByte(reAbs + 1n))
-            match tryRunLinearRegex reAbs text (max 0 fromPos) with
-            | None ->
-                writeCtx (int ContextOffsets.AllocPtr) (Js.Runtime.Heap.get().FreePtr())
-                int64 Js.Value.Tagged.jsNull
-            | Some caps ->
-                if (flags &&& 1) <> 0 && caps.Length > 1 then
-                    Marshal.WriteInt32(reAbs + 4n, caps.[1])
-                let groupCount = ((int (Marshal.ReadByte(reAbs + 2n))) ||| ((int (Marshal.ReadByte(reAbs + 3n))) <<< 8))
-                let elems = Array.create (groupCount + 1) Js.Value.Tagged.jsUndefined
-                let heap = Js.Runtime.Heap.get()
-                for gi in 0 .. groupCount do
-                    let si = gi * 2
-                    let ei = si + 1
-                    if ei < caps.Length && caps.[si] >= 0 && caps.[ei] >= caps.[si] && caps.[ei] <= text.Length then
-                        let piece = text.Substring(caps.[si], caps.[ei] - caps.[si])
-                        elems.[gi] <- heap.AllocStringValue(piece).Bits
-                writeCtx (int ContextOffsets.AllocPtr) (heap.FreePtr())
-                let arrBits = allocRegexResultArray elems
-                int64 arrBits
-    with _ ->
-        int64 Js.Value.Tagged.jsNull
-
-let private domSetAttrByIdCallback (idVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
-    try
-        let id = domValueToString idVal
-        let name = domValueToString nameVal
-        let value = domValueToString valueVal
-        domDebug (sprintf "builtin bridge_setAttrById id=%s name=%s value=%s" id name value)
-        match domSetAttrByIdHandler with
-        | Some handler -> domBool (handler id name value)
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domGetElementByIdCallback (idVal: int64) : int64 =
-    try
-        let id = domValueToString idVal
-        let handle =
-            match domGetElementByIdHandler with
-            | Some handler -> handler id
-            | None -> 0
-        domDebug (sprintf "builtin bridge_getElementById id=%s -> %d" id handle)
-        domInt handle
-    with _ ->
-        domFailInt()
-
-let private domGetBodyCallback () : int64 =
-    try
-        let handle =
-            match domGetBodyHandler with
-            | Some handler -> handler ()
-            | None -> 0
-        domDebug (sprintf "builtin bridge_getBody -> %d" handle)
-        domInt handle
-    with _ ->
-        domFailInt()
-
-let private domCreateElementCallback (tagVal: int64) : int64 =
-    try
-        let tag = domValueToString tagVal
-        let handle =
-            match domCreateElementHandler with
-            | Some handler -> handler tag
-            | None -> 0
-        domDebug (sprintf "builtin bridge_createElement tag=%s -> %d" tag handle)
-        domInt handle
-    with _ ->
-        domFailInt()
-
-let private domCreateTextNodeCallback (textVal: int64) : int64 =
-    try
-        let text = domValueToString textVal
-        let handle =
-            match domCreateTextNodeHandler with
-            | Some handler -> handler text
-            | None -> 0
-        domDebug (sprintf "builtin bridge_createTextNode -> %d" handle)
-        domInt handle
-    with _ ->
-        domFailInt()
-
-let private domCreateCommentCallback (textVal: int64) : int64 =
-    try
-        let text = domValueToString textVal
-        let handle =
-            match domCreateCommentHandler with
-            | Some handler -> handler text
-            | None -> 0
-        domDebug (sprintf "builtin bridge_createComment -> %d" handle)
-        domInt handle
-    with _ ->
-        domFailInt()
-
-let private domCreateDocumentFragmentCallback () : int64 =
-    try
-        let handle =
-            match domCreateDocumentFragmentHandler with
-            | Some handler -> handler ()
-            | None -> 0
-        domDebug (sprintf "builtin bridge_createDocumentFragment -> %d" handle)
-        domInt handle
-    with _ ->
-        domFailInt()
-
-let private domCreateShadowRootCallback (hostVal: int64) (modeVal: int64) : int64 =
-    try
-        match domValueToInt32 hostVal with
-        | Some hostHandle ->
-            let mode = domValueToString modeVal
-            let handle =
-                match domCreateShadowRootHandler with
-                | Some handler -> handler hostHandle mode
-                | None -> 0
-            domDebug (sprintf "builtin bridge_createShadowRoot host=%d mode=%s -> %d" hostHandle mode handle)
-            domInt handle
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domAppendChildCallback (parentVal: int64) (childVal: int64) : int64 =
-    try
-        match domValueToInt32 parentVal, domValueToInt32 childVal with
-        | Some parentHandle, Some childHandle ->
-            let ok =
-                match domAppendChildHandler with
-                | Some handler -> handler parentHandle childHandle
-                | None -> false
-            domDebug (sprintf "builtin bridge_appendChild parent=%d child=%d ok=%b" parentHandle childHandle ok)
-            domBool ok
-        | _ -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domRemoveChildCallback (parentVal: int64) (childVal: int64) : int64 =
-    try
-        match domValueToInt32 parentVal, domValueToInt32 childVal with
-        | Some parentHandle, Some childHandle ->
-            let ok =
-                match domRemoveChildHandler with
-                | Some handler -> handler parentHandle childHandle
-                | None -> false
-            domDebug (sprintf "builtin bridge_removeChild parent=%d child=%d ok=%b" parentHandle childHandle ok)
-            domBool ok
-        | _ -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domInsertBeforeCallback (parentVal: int64) (newChildVal: int64) (refChildVal: int64) : int64 =
-    try
-        match domValueToInt32 parentVal, domValueToInt32 newChildVal, domValueToInt32 refChildVal with
-        | Some parentHandle, Some newChildHandle, Some refChildHandle ->
-            let ok =
-                match domInsertBeforeHandler with
-                | Some handler -> handler parentHandle newChildHandle refChildHandle
-                | None -> false
-            domDebug (sprintf "builtin bridge_insertBefore parent=%d new=%d ref=%d ok=%b" parentHandle newChildHandle refChildHandle ok)
-            domBool ok
-        | _ -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domReplaceChildCallback (parentVal: int64) (newChildVal: int64) (oldChildVal: int64) : int64 =
-    try
-        match domValueToInt32 parentVal, domValueToInt32 newChildVal, domValueToInt32 oldChildVal with
-        | Some parentHandle, Some newChildHandle, Some oldChildHandle ->
-            let ok =
-                match domReplaceChildHandler with
-                | Some handler -> handler parentHandle newChildHandle oldChildHandle
-                | None -> false
-            domDebug (sprintf "builtin bridge_replaceChild parent=%d new=%d old=%d ok=%b" parentHandle newChildHandle oldChildHandle ok)
-            domBool ok
-        | _ -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domContainsCallback (parentVal: int64) (childVal: int64) : int64 =
-    try
-        match domValueToInt32 parentVal, domValueToInt32 childVal with
-        | Some parentHandle, Some childHandle ->
-            let ok =
-                match domContainsHandler with
-                | Some handler -> handler parentHandle childHandle
-                | None -> false
-            domDebug (sprintf "builtin bridge_contains parent=%d child=%d ok=%b" parentHandle childHandle ok)
-            domBool ok
-        | _ -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domGetNextSiblingCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let sibHandle =
-                match domGetNextSiblingHandler with
-                | Some handler -> handler handle
-                | None -> 0
-            domDebug (sprintf "builtin bridge_nextSibling handle=%d -> %d" handle sibHandle)
-            domInt sibHandle
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domGetPreviousSiblingCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let sibHandle =
-                match domGetPreviousSiblingHandler with
-                | Some handler -> handler handle
-                | None -> 0
-            domDebug (sprintf "builtin bridge_previousSibling handle=%d -> %d" handle sibHandle)
-            domInt sibHandle
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domGetParentNodeCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let parentHandle =
-                match domGetParentNodeHandler with
-                | Some handler -> handler handle
-                | None -> 0
-            domDebug (sprintf "builtin bridge_parentNode handle=%d -> %d" handle parentHandle)
-            domInt parentHandle
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domGetFirstChildCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let childHandle =
-                match domGetFirstChildHandler with
-                | Some handler -> handler handle
-                | None -> 0
-            domDebug (sprintf "builtin bridge_firstChild handle=%d -> %d" handle childHandle)
-            domInt childHandle
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domGetLastChildCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let childHandle =
-                match domGetLastChildHandler with
-                | Some handler -> handler handle
-                | None -> 0
-            domDebug (sprintf "builtin bridge_lastChild handle=%d -> %d" handle childHandle)
-            domInt childHandle
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domIsElementCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let ok =
-                match domIsElementHandler with
-                | Some handler -> handler handle
-                | None -> false
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domGetNodeTypeCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let nodeType =
-                match domGetNodeTypeHandler with
-                | Some handler -> handler handle
-                | None -> 0
-            domInt nodeType
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domGetTagNameCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            match domGetTagNameHandler with
-            | Some handler ->
-                match handler handle with
-                | Some tag -> domString tag
-                | None -> domFailInt()
-            | None -> domFailInt()
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domSetAttributeCallback (handleVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let name = domValueToString nameVal
-            let value = domValueToString valueVal
-            let ok =
-                match domSetAttributeHandler with
-                | Some handler -> handler handle name value
-                | None -> false
-            domDebug (sprintf "builtin bridge_setAttribute handle=%d %s=%s ok=%b" handle name value ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domGetAttributeCallback (handleVal: int64) (nameVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let name = domValueToString nameVal
-            let value =
-                match domGetAttributeHandler with
-                | Some handler -> handler handle name
-                | None -> None
-            match value with
-            | Some text ->
-                domDebug (sprintf "builtin bridge_getAttribute handle=%d name=%s -> value" handle name)
-                domString text
-            | None ->
-                domDebug (sprintf "builtin bridge_getAttribute handle=%d name=%s -> null" handle name)
-                domFailInt()
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domHasAttributeCallback (handleVal: int64) (nameVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let name = domValueToString nameVal
-            let ok =
-                match domHasAttributeHandler with
-                | Some handler -> handler handle name
-                | None -> false
-            domDebug (sprintf "builtin bridge_hasAttribute handle=%d name=%s ok=%b" handle name ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domRemoveAttributeCallback (handleVal: int64) (nameVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let name = domValueToString nameVal
-            let ok =
-                match domRemoveAttributeHandler with
-                | Some handler -> handler handle name
-                | None -> false
-            domDebug (sprintf "builtin bridge_removeAttribute handle=%d name=%s ok=%b" handle name ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domAddClassCallback (handleVal: int64) (classVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let className = domValueToString classVal
-            let ok =
-                match domAddClassHandler with
-                | Some handler -> handler handle className
-                | None -> false
-            domDebug (sprintf "builtin bridge_addClass handle=%d class=%s ok=%b" handle className ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domHasClassCallback (handleVal: int64) (classVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let className = domValueToString classVal
-            let ok =
-                match domHasClassHandler with
-                | Some handler -> handler handle className
-                | None -> false
-            domDebug (sprintf "builtin bridge_hasClass handle=%d class=%s ok=%b" handle className ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domRemoveClassCallback (handleVal: int64) (classVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let className = domValueToString classVal
-            let ok =
-                match domRemoveClassHandler with
-                | Some handler -> handler handle className
-                | None -> false
-            domDebug (sprintf "builtin bridge_removeClass handle=%d class=%s ok=%b" handle className ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domToggleClassCallback (handleVal: int64) (classVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let className = domValueToString classVal
-            let added =
-                match domToggleClassHandler with
-                | Some handler -> handler handle className
-                | None -> false
-            domDebug (sprintf "builtin bridge_toggleClass handle=%d class=%s added=%b" handle className added)
-            domBool added
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domSetClassNameCallback (handleVal: int64) (classVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let className = domValueToString classVal
-            let ok =
-                match domSetClassNameHandler with
-                | Some handler -> handler handle className
-                | None -> false
-            domDebug (sprintf "builtin bridge_setClassName handle=%d class=%s ok=%b" handle className ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domGetClassNameCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let className =
-                match domGetClassNameHandler with
-                | Some handler -> handler handle
-                | None -> ""
-            domDebug (sprintf "builtin bridge_getClassName handle=%d" handle)
-            domString className
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domGetTextContentCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let text =
-                match domGetTextContentHandler with
-                | Some handler -> handler handle
-                | None -> ""
-            domDebug (sprintf "builtin bridge_getTextContent handle=%d" handle)
-            domString text
-        | None -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domSetStyleCallback (handleVal: int64) (nameVal: int64) (valueVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let name = domValueToString nameVal
-            let value = domValueToString valueVal
-            let ok =
-                match domSetStyleHandler with
-                | Some handler -> handler handle name value
-                | None -> false
-            domDebug (sprintf "builtin bridge_setStyle handle=%d %s=%s ok=%b" handle name value ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domSetTextContentCallback (handleVal: int64) (textVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let text = domValueToString textVal
-            let ok =
-                match domSetTextContentHandler with
-                | Some handler -> handler handle text
-                | None -> false
-            domDebug (sprintf "builtin bridge_setTextContent handle=%d ok=%b" handle ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domSetInnerHtmlCallback (handleVal: int64) (htmlVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let html = domValueToString htmlVal
-            let ok =
-                match domSetInnerHtmlHandler with
-                | Some handler -> handler handle html
-                | None -> false
-            domDebug (sprintf "builtin bridge_setInnerHTML handle=%d ok=%b" handle ok)
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-
-let private domQuerySelectorCallback (selectorVal: int64) : int64 =
-    try
-        let selector = domValueToString selectorVal
-        let handle =
-            match domQuerySelectorHandler with
-            | Some handler -> handler selector
-            | None -> 0
-        domDebug (sprintf "builtin bridge_querySelector selector=%s -> %d" selector handle)
-        domInt handle
-    with _ ->
-        domFailInt()
-
-let private domMatchesCallback (handleVal: int64) (selectorVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let selector = domValueToString selectorVal
-            let ok =
-                match domMatchesHandler with
-                | Some handler -> handler handle selector
-                | None -> false
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domQuerySelectorAllNthCallback (rootHandleVal: int64) (selectorVal: int64) (indexVal: int64) : int64 =
-    try
-        match domValueToInt32 rootHandleVal, domValueToInt32 indexVal with
-        | Some rootHandle, Some index ->
-            let selector = domValueToString selectorVal
-            let handle =
-                match domQuerySelectorAllNthHandler with
-                | Some handler -> handler rootHandle selector index
-                | None -> 0
-            domInt handle
-        | _ -> domFailInt()
-    with _ ->
-        domFailInt()
-
-let private domInsertAdjacentHtmlCallback (handleVal: int64) (positionVal: int64) (htmlVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let position = domValueToString positionVal
-            let html = domValueToString htmlVal
-            let ok =
-                match domInsertAdjacentHtmlHandler with
-                | Some handler -> handler handle position html
-                | None -> false
-            domBool ok
-        | None -> domFailBool()
-    with _ ->
-        domFailBool()
-
-let private domGetAttributeNamesCallback (handleVal: int64) : int64 =
-    try
-        match domValueToInt32 handleVal with
-        | Some handle ->
-            let names =
-                match domGetAttributeNamesHandler with
-                | Some handler -> handler handle
-                | None -> ""
-            domString names
-        | None -> domString ""
-    with _ ->
-        domString ""
 
 let private registerManagedCallbackBuiltin
     (kind: Js.Runtime.ManagedBoundary.ManagedCallbackKind)
@@ -4285,7 +3056,7 @@ let private registerManagedCallbackBuiltin
     eprintfn "  registered %s(%d params) @ 0x%X" name arity funcAddr
     funcAddr
 
-let registerManagedPrimitiveBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
+let private registerManagedPrimitiveBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
     registerManagedCallbackBuiltin Js.Runtime.ManagedBoundary.PrimitiveCallback jit name arity callbackPtr
 
 let private registerPrimitiveGeneratedBuiltin (jit: JitCompiler) (name: string) (arity: int) (code: byte[]) : int64 =
@@ -4310,7 +3081,7 @@ let private registerNativeUndefinedBuiltin (jit: JitCompiler) (name: string) (ar
 
 /// Register a JS-callable builtin whose managed callback returns an untagged
 /// int64. The generated stub tags that primitive as an Smi before returning to JS.
-let registerManagedPrimitiveSmiResultBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
+let private registerManagedPrimitiveSmiResultBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
     domNullaryDelegates <- callback :: domNullaryDelegates
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
     let buf = CodeBuffer()
@@ -4333,7 +3104,7 @@ let registerManagedPrimitiveSmiResultBuiltin0 (jit: JitCompiler) (name: string) 
 /// Register a JS-callable builtin that accepts one Smi, decodes it in generated
 /// code, and passes the untagged primitive integer to managed. Managed's return
 /// value is ignored and JS receives undefined.
-let registerManagedPrimitiveSmiArgUnitBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+let private registerManagedPrimitiveSmiArgUnitBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
     domUnaryDelegates <- callback :: domUnaryDelegates
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
     let buf = CodeBuffer()
@@ -4357,7 +3128,7 @@ let registerManagedPrimitiveSmiArgUnitBuiltin1 (jit: JitCompiler) (name: string)
 /// Register a JS-callable builtin that accepts two Smis, decodes them in generated
 /// code, and passes untagged primitive integers to managed. Managed's return
 /// value is ignored and JS receives undefined.
-let registerManagedPrimitiveSmiArgUnitBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+let private registerManagedPrimitiveSmiArgUnitBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
     domBinaryDelegates <- callback :: domBinaryDelegates
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
     let buf = CodeBuffer()
@@ -4382,7 +3153,7 @@ let registerManagedPrimitiveSmiArgUnitBuiltin2 (jit: JitCompiler) (name: string)
 
 /// Register a JS-callable builtin that accepts one Smi and returns one Smi,
 /// with both tag operations handled in generated code.
-let registerManagedPrimitiveSmiArgSmiResultBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+let private registerManagedPrimitiveSmiArgSmiResultBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
     domUnaryDelegates <- callback :: domUnaryDelegates
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
     let buf = CodeBuffer()
@@ -4406,7 +3177,7 @@ let registerManagedPrimitiveSmiArgSmiResultBuiltin1 (jit: JitCompiler) (name: st
 
 /// Register a JS-callable builtin that accepts two Smis and returns one Smi,
 /// with all tag operations handled in generated code.
-let registerManagedPrimitiveSmiArgSmiResultBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+let private registerManagedPrimitiveSmiArgSmiResultBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
     domBinaryDelegates <- callback :: domBinaryDelegates
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
     let buf = CodeBuffer()
@@ -4432,7 +3203,7 @@ let registerManagedPrimitiveSmiArgSmiResultBuiltin2 (jit: JitCompiler) (name: st
 
 /// Register a JS-callable builtin that accepts three Smis and returns one Smi,
 /// with all tag operations handled in generated code.
-let registerManagedPrimitiveSmiArgSmiResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
+let private registerManagedPrimitiveSmiArgSmiResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
     domTernaryDelegates <- callback :: domTernaryDelegates
     let callbackPtr = Marshal.GetFunctionPointerForDelegate(callback)
     let buf = CodeBuffer()
@@ -4458,449 +3229,77 @@ let registerManagedPrimitiveSmiArgSmiResultBuiltin3 (jit: JitCompiler) (name: st
     buf.Emit(X64.ret ())
     registerPrimitiveGeneratedBuiltin jit name 3 (buf.ToArray()) |> ignore
 
-let registerManagedPrimitiveBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
+/// Register an explicit primitive-int32 boundary. The JIT call ABI still carries
+/// these values as JS immediates, but the generated adapter owns the tag
+/// conversion; managed callbacks only see primitive integer payloads.
+let registerManagedPrimitiveI32ResultBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
+    registerManagedPrimitiveSmiResultBuiltin0 jit name callback
+
+let registerManagedPrimitiveI32ArgUnitBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+    registerManagedPrimitiveSmiArgUnitBuiltin1 jit name callback
+
+let registerManagedPrimitiveI32ArgUnitBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+    registerManagedPrimitiveSmiArgUnitBuiltin2 jit name callback
+
+let registerManagedPrimitiveI32ArgI32ResultBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+    registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit name callback
+
+let registerManagedPrimitiveI32ArgI32ResultBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+    registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit name callback
+
+let registerManagedPrimitiveI32ArgI32ResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
+    registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit name callback
+
+let private registerManagedPrimitiveBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
     domNullaryDelegates <- callback :: domNullaryDelegates
     registerManagedPrimitiveBuiltin jit name 0 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-let registerManagedPrimitiveBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+let private registerManagedPrimitiveBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
     domUnaryDelegates <- callback :: domUnaryDelegates
     registerManagedPrimitiveBuiltin jit name 1 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-let registerManagedPrimitiveBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+let private registerManagedPrimitiveBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
     domBinaryDelegates <- callback :: domBinaryDelegates
     registerManagedPrimitiveBuiltin jit name 2 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-let registerManagedPrimitiveBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
+let private registerManagedPrimitiveBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
     domTernaryDelegates <- callback :: domTernaryDelegates
     registerManagedPrimitiveBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
 
-let registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
-    registerManagedCallbackBuiltin Js.Runtime.ManagedBoundary.LegacyRawJsValueCompatibility jit name arity callbackPtr
+/// Register an explicit primitive-int64 boundary. Arguments and return values
+/// are untagged payloads such as handles, ids, timestamps, or IEEE754 bit
+/// patterns; they are not JS tagged values.
+let registerManagedPrimitiveI64ResultBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
+    registerManagedPrimitiveBuiltin0 jit name callback
 
-let registerDomBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
-    domNullaryDelegates <- callback :: domNullaryDelegates
-    registerDomBuiltin jit name 0 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-let registerDomBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
-    domUnaryDelegates <- callback :: domUnaryDelegates
-    registerDomBuiltin jit name 1 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-let registerDomBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
-    domBinaryDelegates <- callback :: domBinaryDelegates
-    registerDomBuiltin jit name 2 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-let registerDomBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
-    domTernaryDelegates <- callback :: domTernaryDelegates
-    registerDomBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
+let registerManagedPrimitiveI64ArgI64ResultBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+    registerManagedPrimitiveBuiltin1 jit name callback
 
-let registerDomBuiltin3WithAddress (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
-    domTernaryDelegates <- callback :: domTernaryDelegates
-    registerDomBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback))
+let registerManagedPrimitiveI64ArgI64ResultBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+    registerManagedPrimitiveBuiltin2 jit name callback
 
-let private tryResolveHeapObjectForBuiltin (bits: int32) : struct (nativeint * byte) option =
-    if not (Js.Value.Tagged.isHeap bits) || bits <= 0 then
-        None
-    else
-        let mutable curBits = bits
-        let mutable absPtr = nativeint (Js.Value.Tagged.heapAbsolute curBits)
-        let mutable heapTag = Marshal.ReadByte(absPtr)
-        let mutable hops = 0
-        while heapTag = 7uy && hops < 16 do
-            let fwd = Marshal.ReadInt32(absPtr + 4n)
-            if fwd <= 0 || (fwd &&& 7) <> 0 then
-                hops <- 16
-            else
-                curBits <- fwd
-                absPtr <- nativeint (Js.Value.Tagged.heapAbsolute curBits)
-                heapTag <- Marshal.ReadByte(absPtr)
-                hops <- hops + 1
-        if hops >= 16 || heapTag = 7uy then None
-        else Some (struct (absPtr, heapTag))
-
-let private tryDecodeArrayIndexForBuiltin (bits: int32) : int option =
-    if Js.Value.Tagged.isSmi bits then
-        Some (Js.Value.Tagged.smiValue bits)
-    else
-        match tryResolveHeapObjectForBuiltin bits with
-        | Some (struct (absPtr, heapTag)) when heapTag = Js.Value.Tagged.HeapTag.Number ->
-            let d = Js.Value.Tagged.readHeapNumber (int64 absPtr)
-            if Double.IsFinite(d) && d >= 0.0 && d = Math.Truncate(d) then Some (int d) else None
-        | _ ->
-            None
+let registerManagedPrimitiveI64ArgI64ResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
+    registerManagedPrimitiveBuiltin3 jit name callback
 
 let private formatBuiltinHotName (bits: int64) (count: int64) =
     if bits = 0L || count = 0L then
         "<empty>"
     else
-        let name =
-            match Js.Runtime.Builtins.tryDecodeTaggedString bits with
-            | Some s when s.Length <= 40 -> s
-            | Some s -> s.Substring(0, 40) + "..."
-            | None -> sprintf "0x%X" bits
-        sprintf "%s:%d" name count
+        sprintf "0x%X:%d" bits count
 
-let mutable private invokeArrGetManagedRef : (JitCompiler -> int64 -> int -> int64) option = None
-let mutable private invokeArrSetManagedRef : (JitCompiler -> int64 -> int -> int64 -> int64) option = None
-let mutable private invokeArrAllocManagedRef : (JitCompiler -> int -> int64) option = None
-let mutable private invokeFnApplyManagedRef : (JitCompiler -> int64 -> int64 -> int64 -> int64) option = None
-let mutable private invokeObjSetByValManagedRef : (JitCompiler -> int64 -> int64 -> int64 -> int64) option = None
-let mutable createGeneratorIteratorObjectRef : (int64 -> int64 -> int64 -> int64) option = None
-let mutable definePropertyDirectRef : (int64 -> int64 -> int64 -> int64) option = None
-let mutable invokeAccessorGetterManagedRef : (JitCompiler -> int64) option = None
-let mutable private rawArrGetBuiltinAddr : int64 option = None
-let mutable private rawArrSetBuiltinAddr : int64 option = None
-let mutable private rawArrLenBuiltinAddr : int64 option = None
-
-let private getArrayAbsAndLenForBuiltin (arrBits: int32) : nativeint * int =
-    match tryResolveHeapObjectForBuiltin arrBits with
-    | Some (struct (absPtr, heapTag)) when heapTag = Js.Value.Tagged.HeapTag.Array ->
-        let header = Marshal.ReadInt32(absPtr)
-        let len = (header >>> 16) &&& 0xFFFF
-        absPtr, len
-    | _ ->
-        0n, 0
-
-let private allocExtendedArrayForBuiltin (oldAbs: nativeint) (oldLen: int) (newIndex: int) (valueBits: int32) : unit =
-    let newLen = newIndex + 1
-    let newCap = max 8 (newLen * 2)
-    let newAbs = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
-    let header = int32 (4L ||| (0x42L <<< 8) ||| (int64 newLen <<< 16))
-    Marshal.WriteInt32(newAbs, header)
-    let oldCompanion =
-        if oldAbs <> 0n then Marshal.ReadInt32(oldAbs + 4n) else 0
-    Marshal.WriteInt32(newAbs + 4n, oldCompanion)
-    for i in 0 .. newCap - 1 do
-        Marshal.WriteInt32(newAbs + nativeint (8 + i * 4), Js.Value.Tagged.jsUndefined)
-    for i in 0 .. oldLen - 1 do
-        let v = Marshal.ReadInt32(oldAbs + nativeint (8 + i * 4))
-        Marshal.WriteInt32(newAbs + nativeint (8 + i * 4), v)
-    Marshal.WriteInt32(newAbs + nativeint (8 + newIndex * 4), valueBits)
-    let sizeBytes = ((8 + newCap * 4 + 7) / 8) * 8
-    let newAlloc = newAbs + nativeint sizeBytes
-    Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) newAlloc
-    Js.Runtime.Heap.syncWithJitAllocPtr newAlloc
-    if oldAbs <> 0n then
-        Marshal.WriteByte(oldAbs, 7uy)
-        let newOff = int32 (int64 newAbs - int64 Js.Value.Tagged.heapBase)
-        Marshal.WriteInt32(oldAbs + 4n, newOff)
-
-let registerArrayAccessBuiltins (jit: JitCompiler) =
-    if rawArrGetBuiltinAddr.IsNone then
-        rawArrGetBuiltinAddr <- Some (Js.Runtime.BuiltinRegistry.getAddress "arr_get")
-    if rawArrSetBuiltinAddr.IsNone then
-        rawArrSetBuiltinAddr <- Some (Js.Runtime.BuiltinRegistry.getAddress "arr_set")
-    if rawArrLenBuiltinAddr.IsNone then
-        rawArrLenBuiltinAddr <- Some (Js.Runtime.BuiltinRegistry.getAddress "arr_len_smi")
+let registerArrayAccessBuiltins (_jit: JitCompiler) =
     // Native arr_get/arr_set are compiled builtins. Do not override them with
     // managed callbacks; array element semantics must not cross the barrier.
     ()
 
 // ============================================================================
-// Float-to-String Managed Trampoline (ECMA-262 Number::toString)
+// Number formatting
 // ============================================================================
 
-/// Format a float64 as a JS number string per ECMA-262 §7.1.12.1
-let jsDoubleToString (d: float) : string =
-    if Double.IsNaN(d) then "NaN"
-    elif Double.IsPositiveInfinity(d) then "Infinity"
-    elif Double.IsNegativeInfinity(d) then "-Infinity"
-    elif d = 0.0 then "0"
-    else
-        let isNeg = d < 0.0
-        let absVal = abs d
-        // Get shortest round-trip representation from .NET (Grisu3/Ryu on .NET 5+)
-        let repr = absVal.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
-        // Parse .NET representation to extract digits and decimal position
-        let mutable digits = ""
-        let mutable n = 0 // decimal position (ECMA-262 'n')
-        let eIdx = repr.IndexOf('E')
-        if eIdx >= 0 then
-            let mantissa = repr.Substring(0, eIdx)
-            let expPart = repr.Substring(eIdx + 1)
-            let exp = Int32.Parse(expPart)
-            let dotIdx = mantissa.IndexOf('.')
-            if dotIdx >= 0 then
-                digits <- mantissa.Replace(".", "")
-                n <- dotIdx + exp
-            else
-                digits <- mantissa
-                n <- mantissa.Length + exp
-        else
-            let dotIdx = repr.IndexOf('.')
-            if dotIdx >= 0 then
-                digits <- repr.Replace(".", "")
-                n <- dotIdx
-            else
-                digits <- repr
-                n <- repr.Length
-        // Strip leading zeros (adjusting n)
-        let mutable startIdx = 0
-        while startIdx < digits.Length - 1 && digits.[startIdx] = '0' do
-            startIdx <- startIdx + 1
-        if startIdx > 0 then
-            digits <- digits.Substring(startIdx)
-            n <- n - startIdx
-        // Strip trailing zeros
-        let mutable endIdx = digits.Length
-        while endIdx > 1 && digits.[endIdx - 1] = '0' do
-            endIdx <- endIdx - 1
-        if endIdx < digits.Length then
-            digits <- digits.Substring(0, endIdx)
-        let k = digits.Length
-        // Apply ECMA-262 formatting rules
-        let result =
-            if k <= n && n <= 21 then
-                // Integer with trailing zeros
-                digits + String('0', n - k)
-            elif 0 < n && n < k then
-                // Decimal point within digits
-                digits.Substring(0, n) + "." + digits.Substring(n)
-            elif 0 < n && n <= 21 then
-                // n = k, just the digits (integer, no trailing zeros needed beyond k<=n case)
-                digits
-            elif -6 < n && n <= 0 then
-                // 0.000...digits
-                "0." + String('0', -n) + digits
-            elif k = 1 then
-                // Single digit with exponent
-                digits + "e" + (if n - 1 >= 0 then "+" else "") + string (n - 1)
-            else
-                // Multiple digits with exponent
-                string digits.[0] + "." + digits.Substring(1) + "e" + (if n - 1 >= 0 then "+" else "") + string (n - 1)
-        if isNeg then "-" + result else result
-
-/// Managed callback for float-to-string. Receives absolute pointer to a HeapNumber,
-/// returns absolute pointer to a JIT heap string allocated in the young-gen heap.
-/// The trampoline saves R12 (alloc ptr) to context before calling this, and reloads after.
-let private numToStrCallback (absFloatPtr: int64) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.numToStrCallback"
-    try
-        // Read float64 bits from offset 4 (after packed header)
-        let bits = Marshal.ReadInt64(nativeint absFloatPtr + 4n)
-        let d = BitConverter.Int64BitsToDouble(bits)
-        let s = jsDoubleToString d
-        // Allocate in young-gen heap via context's AllocPtr (synced from R12 by trampoline)
-        let allocPtr = Js.Runtime.Context.readCtx (int ContextOffsets.AllocPtr)
-        let numCodeUnits = s.Length
-        let headerSize = 4  // uniform header
-        let dataSize = numCodeUnits * 2  // UTF-16
-        let totalSize = headerSize + dataSize
-        let aligned = (totalSize + 7) &&& ~~~7
-        // Write string header: [tag:8=1][magic:8=0x42][length:16=numCodeUnits]
-        let header = 1 ||| 0x4200 ||| (numCodeUnits <<< 16)
-        Marshal.WriteInt32(allocPtr, header)
-        // Write UTF-16 code units at offset 4
-        for i = 0 to numCodeUnits - 1 do
-            Marshal.WriteInt16(allocPtr + nativeint (4 + i * 2), int16 s.[i])
-        // Bump alloc ptr in context (trampoline will reload R12 from this)
-        let newAllocPtr = allocPtr + nativeint aligned
-        Js.Runtime.Context.writeCtx (int ContextOffsets.AllocPtr) newAllocPtr
-        int64 allocPtr
-    with ex ->
-        eprintfn "[numToStr] ERROR: %s\n%s" ex.Message ex.StackTrace
-        // Fallback: return "NaN" allocated in permanent space
-        int64 (Js.Runtime.Heap.get().AllocPermanentString("NaN"))
-
-/// Keep delegate alive to prevent GC collection
-let mutable private numToStrDelegate: DomUnaryDelegate = null
-
-/// Address of the native trampoline for float-to-string
+// Number-to-string formatting is implemented by the JIT-compiled num_to_str
+// builtin. Keep the compatibility context slot empty so no managed heap reader
+// is reachable from runtime code.
 let mutable numToStrTrampolineAddr: int64 = 0L
 
-/// Create native trampoline for float-to-string.
-/// Adapts from JIT calling convention (arg on stack) to managed (arg in rdi).
-let initNumToStrTrampoline (jit: JitCompiler) =
-    if Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
-        // Modern paths use the JIT-compiled num_to_str builtin. Do not publish
-        // a managed raw-JS-value compatibility surface in strict mode.
-        numToStrTrampolineAddr <- 0L
-    else
-        Js.Runtime.ManagedBoundary.registerManagedCallbackSurface
-            "num_to_string"
-            Js.Runtime.ManagedBoundary.LegacyRawJsValueCompatibility
-            1
-        |> ignore
-        numToStrDelegate <- DomUnaryDelegate(numToStrCallback)
-        let callbackPtr = Marshal.GetFunctionPointerForDelegate(numToStrDelegate)
-        let buf = CodeBuffer()
-        // Entry: [rsp+0] = return address, [rsp+8] = arg1 (absFloatPtr)
-        buf.Emit(X64.push Reg.RBX)
-        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-        // Read arg from stack: [rbx+16] = arg1 (skip saved rbx + return addr)
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-        // Save alloc ptr (R12) to context so managed code can read/update it
-        let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        // Align stack for managed call
-        buf.Emit(andImm32 Reg.RSP -16)
-        // Call managed delegate
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-        buf.Emit(X64.callReg Reg.RAX)
-        // Reload alloc ptr from context (managed code may have bumped it)
-        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-        // Restore stack and return
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(X64.pop Reg.RBX)
-        buf.Emit(X64.ret ())
-        let addr = jit.WriteCode(buf.ToArray())
-        numToStrTrampolineAddr <- int64 addr
-
-// ============================================================================
-// JsCall-Convention Trampolines (for BridgeClass methods called as closures)
-// ============================================================================
-
-/// Helper module for reading JsCall-convention args from a stack frame pointer.
-/// Frame layout after `push rbx; mov rbx, rsp`:
-///   [frame+0]  = saved RBX
-///   [frame+8]  = return address
-///   [frame+16] = thisArg
-///   [frame+24] = argCount
-///   [frame+32] = user arg 0
-///   [frame+40] = user arg 1
-///   [frame+48] = user arg 2
-///   ...
-module MethodFrame =
-    let thisArg (frame: nativeint) : int64 =
-        Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.MethodFrame.thisArg"
-        Marshal.ReadInt64(frame + 16n)
-        |> int32
-        |> int64
-        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    let argCount (frame: nativeint) : int64 =
-        Marshal.ReadInt64(frame + 24n)
-    let closure (frame: nativeint) : int64 =
-        Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.MethodFrame.closure"
-        Marshal.ReadInt64(frame + 32n)
-        |> int32
-        |> int64
-        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    let arg (frame: nativeint) (i: int) : int64 =
-        Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.MethodFrame.arg"
-        Marshal.ReadInt64(frame + nativeint (32 + i * 8))
-        |> int32
-        |> int64
-        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-
-/// Convert a JIT compressed value (int64) to float64.
-/// Handles SMI, HeapNumber, true, false, null, undefined.
-let domValueToFloat64 (raw: int64) : float =
-    Js.Value.Tagged.toNumber (int32 raw)
-
-/// Convert an F# float to a JIT value (SMI for integers, HeapNumber otherwise).
-let domFloat (d: float) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.domFloat"
-    if not (System.Double.IsNaN d) && not (System.Double.IsInfinity d) &&
-       d = System.Math.Floor(d) && d >= -268435456.0 && d <= 268435455.0 then
-        domInt (int d)
-    else
-        // Sync heap from JIT context before allocating (JIT may have bumped R12 past heap.nextFree)
-        let heap = Js.Runtime.Heap.get()
-        let jitAllocPtr = Marshal.ReadInt64(Js.Runtime.Context.contextPtr)
-        if jitAllocPtr > 0L then
-            heap.SyncWithJitAllocPtr(nativeint jitAllocPtr)
-        let ptr = heap.AllocRaw(12)
-        let header = 0 ||| (0x42 <<< 8) ||| (2 <<< 16)
-        Marshal.WriteInt32(ptr, header)
-        Marshal.WriteInt64(ptr + 4n, System.BitConverter.DoubleToInt64Bits d)
-        // Sync context from heap so JIT's R12 picks up the new position
-        Marshal.WriteInt64(Js.Runtime.Context.contextPtr, int64 (heap.FreePtr()))
-        int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-
-/// Register a JsCall-convention trampoline for BridgeClass methods.
-/// The handler receives a frame pointer (nativeint) and reads this/args via MethodFrame.
-/// Does NOT register in BuiltinRegistry — only writes JIT code and returns the code address.
-let registerJsCallTrampoline (jit: JitCompiler) (name: string) (handler: nativeint -> int64) : int64 =
-    Js.Runtime.ManagedBoundary.registerManagedCallbackSurface
-        name
-        Js.Runtime.ManagedBoundary.LegacyRawJsValueCompatibility
-        -1
-    |> ignore
-    let del = MethodDelegate(fun frame ->
-        let traceManagedJsCall = System.Environment.GetEnvironmentVariable("JS_CALL_TRAMPOLINE_TRACE") = "1"
-        let fatalManagedJsCall = System.Environment.GetEnvironmentVariable("JS_CALL_TRAMPOLINE_FATAL") = "1"
-        if traceManagedJsCall || fatalManagedJsCall then
-            eprintfn "[js-call-trampoline] enter %s argc=%d" name (MethodFrame.argCount frame)
-        if fatalManagedJsCall then
-            failwithf "Managed JS-call trampoline reached: %s" name
-        handler frame)
-    methodDelegates <- del :: methodDelegates
-    let callbackPtr = Marshal.GetFunctionPointerForDelegate(del)
-    let buf = CodeBuffer()
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-    buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)                  // rdi = frame pointer
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(andImm32 Reg.RSP -16)                            // align stack
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-    buf.Emit(X64.callReg Reg.RAX)
-    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)   // pick up post-callback alloc ptr
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.ret ())
-    let addr = jit.WriteCode(buf.ToArray())
-    let funcAddr = int64 addr
-    eprintfn "  registered JsCall trampoline %s @ 0x%X" name funcAddr
-    funcAddr
-
-/// Register DOM bridge builtins as JIT builtins.
-let initDomBridge (jit: JitCompiler) =
-    if domBridgeInitialized then ()
-    else
-        domBridgeInitialized <- true
-        registerDomBuiltin3 jit "bridge_setAttrById" (DomTernaryDelegate(domSetAttrByIdCallback))
-        registerDomBuiltin1 jit "bridge_getElementById" (DomUnaryDelegate(domGetElementByIdCallback))
-        registerDomBuiltin0 jit "bridge_getBody" (DomNullaryDelegate(domGetBodyCallback))
-        registerDomBuiltin1 jit "bridge_createElement" (DomUnaryDelegate(domCreateElementCallback))
-        registerDomBuiltin1 jit "bridge_createTextNode" (DomUnaryDelegate(domCreateTextNodeCallback))
-        registerDomBuiltin1 jit "bridge_createComment" (DomUnaryDelegate(domCreateCommentCallback))
-        registerDomBuiltin0 jit "bridge_createDocumentFragment" (DomNullaryDelegate(domCreateDocumentFragmentCallback))
-        registerDomBuiltin2 jit "bridge_createShadowRoot" (DomBinaryDelegate(domCreateShadowRootCallback))
-        registerDomBuiltin2 jit "bridge_appendChild" (DomBinaryDelegate(domAppendChildCallback))
-        registerDomBuiltin2 jit "bridge_removeChild" (DomBinaryDelegate(domRemoveChildCallback))
-        registerDomBuiltin3 jit "bridge_insertBefore" (DomTernaryDelegate(domInsertBeforeCallback))
-        registerDomBuiltin3 jit "bridge_replaceChild" (DomTernaryDelegate(domReplaceChildCallback))
-        registerDomBuiltin2 jit "bridge_contains" (DomBinaryDelegate(domContainsCallback))
-        registerDomBuiltin1 jit "bridge_nextSibling" (DomUnaryDelegate(domGetNextSiblingCallback))
-        registerDomBuiltin1 jit "bridge_previousSibling" (DomUnaryDelegate(domGetPreviousSiblingCallback))
-        registerDomBuiltin1 jit "bridge_parentNode" (DomUnaryDelegate(domGetParentNodeCallback))
-        registerDomBuiltin1 jit "bridge_firstChild" (DomUnaryDelegate(domGetFirstChildCallback))
-        registerDomBuiltin1 jit "bridge_lastChild" (DomUnaryDelegate(domGetLastChildCallback))
-        registerDomBuiltin1 jit "bridge_isElement" (DomUnaryDelegate(domIsElementCallback))
-        registerDomBuiltin1 jit "bridge_getNodeType" (DomUnaryDelegate(domGetNodeTypeCallback))
-        registerDomBuiltin1 jit "bridge_getTagName" (DomUnaryDelegate(domGetTagNameCallback))
-        registerDomBuiltin3 jit "bridge_setAttribute" (DomTernaryDelegate(domSetAttributeCallback))
-        registerDomBuiltin2 jit "bridge_getAttribute" (DomBinaryDelegate(domGetAttributeCallback))
-        registerDomBuiltin2 jit "bridge_hasAttribute" (DomBinaryDelegate(domHasAttributeCallback))
-        registerDomBuiltin2 jit "bridge_removeAttribute" (DomBinaryDelegate(domRemoveAttributeCallback))
-        registerDomBuiltin2 jit "bridge_addClass" (DomBinaryDelegate(domAddClassCallback))
-        registerDomBuiltin2 jit "bridge_hasClass" (DomBinaryDelegate(domHasClassCallback))
-        registerDomBuiltin2 jit "bridge_removeClass" (DomBinaryDelegate(domRemoveClassCallback))
-        registerDomBuiltin2 jit "bridge_toggleClass" (DomBinaryDelegate(domToggleClassCallback))
-        registerDomBuiltin2 jit "bridge_setClassName" (DomBinaryDelegate(domSetClassNameCallback))
-        registerDomBuiltin1 jit "bridge_getClassName" (DomUnaryDelegate(domGetClassNameCallback))
-        registerDomBuiltin1 jit "bridge_getTextContent" (DomUnaryDelegate(domGetTextContentCallback))
-        registerDomBuiltin3 jit "bridge_setStyle" (DomTernaryDelegate(domSetStyleCallback))
-        registerDomBuiltin2 jit "bridge_setTextContent" (DomBinaryDelegate(domSetTextContentCallback))
-        registerDomBuiltin2 jit "bridge_setInnerHTML" (DomBinaryDelegate(domSetInnerHtmlCallback))
-        registerDomBuiltin1 jit "bridge_querySelector" (DomUnaryDelegate(domQuerySelectorCallback))
-        registerDomBuiltin2 jit "bridge_matches" (DomBinaryDelegate(domMatchesCallback))
-        registerDomBuiltin3 jit "bridge_querySelectorAllNth" (DomTernaryDelegate(domQuerySelectorAllNthCallback))
-        registerDomBuiltin3 jit "bridge_insertAdjacentHTML" (DomTernaryDelegate(domInsertAdjacentHtmlCallback))
-        registerDomBuiltin1 jit "bridge_getAttributeNames" (DomUnaryDelegate(domGetAttributeNamesCallback))
-        // Ordinary JS semantics stay native; managed fallback registrations are intentionally absent.
-let private dynCompileCacheEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_DYN_COMPILE_CACHE") with
-    | "0" -> false
-    | _ -> true
-
-let private getOrCompileDynamic (jit: JitCompiler) (compile: JitCompiler -> string -> CompiledFuncWithHeap) (source: string) =
-    if dynCompileCacheEnabled() then
-        match dynCompileCache.TryGetValue(source) with
-        | true, cached ->
-            eprintfn "[dyn_compile] cache hit srcLen=%d" source.Length
-            cached
-        | false, _ ->
-            let compiled = compile jit source
-            dynCompileCache.[source] <- compiled
-            eprintfn "[dyn_compile] cache miss srcLen=%d" source.Length
-            compiled
-    else
-        compile jit source
+let initNumToStrTrampoline (_jit: JitCompiler) =
+    numToStrTrampolineAddr <- 0L
 
 /// Compile Main + direct-call-reachable functions eagerly (deferred functions compiled separately)
 let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
@@ -5038,8 +3437,8 @@ let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source
 /// Baseline owns the outer async path and only transfers to CPS/OSR at real
 /// suspension points. Generators still require a full resumable state machine
 /// here and remain CPS-only until baseline has equivalent yield machinery.
-let private baselineV3AwaitOsrScaffoldEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") <> "0"
+let private baselineAwaitOsrScaffoldEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD") <> "0"
 
 let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
     let rec exprHasCpsOnlyFeature (expr: Js.Lang.Ast.Expr) =
@@ -5323,7 +3722,7 @@ let private programContainsTryNew (program: Js.Lang.Ast.Program) =
         | _ -> false
     List.exists stmtContainsTryNew program
 
-let private desugarThrowingConstructorsForBaselineV3 (program: Js.Lang.Ast.Program) =
+let private desugarThrowingConstructorsForBaseline (program: Js.Lang.Ast.Program) =
     let throwingNoArgCtors =
         program
         |> List.choose (function
@@ -5408,7 +3807,7 @@ let private desugarThrowingConstructorsForBaselineV3 (program: Js.Lang.Ast.Progr
 
     program |> List.map rewriteStmt
 
-let private desugarSimpleGeneratorsForBaselineV3 (program: Js.Lang.Ast.Program) =
+let private desugarSimpleGeneratorsForBaseline (program: Js.Lang.Ast.Program) =
     let isSimpleYieldStmt = function
         | Js.Lang.Ast.SExpr(Js.Lang.Ast.EYield value) -> Some value
         | Js.Lang.Ast.SBlock [ Js.Lang.Ast.SExpr(Js.Lang.Ast.EYield value) ] -> Some value
@@ -5563,7 +3962,7 @@ let private desugarSimpleGeneratorsForBaselineV3 (program: Js.Lang.Ast.Program) 
         let buildLoopIterator prefix cond loopBody =
             match splitYieldFirstLoopBody loopBody with
             | Some(yieldValue, postYield) ->
-                let yieldName = freshLocal "blv3GenYield" 0
+                let yieldName = freshLocal "baselineGenYield" 0
                 let nextBody =
                     Js.Lang.Ast.SIf(
                         cond,
@@ -5589,9 +3988,9 @@ let private desugarSimpleGeneratorsForBaselineV3 (program: Js.Lang.Ast.Program) 
             | Some(yieldValue, postYield) ->
                 let suffixYields = suffix |> List.map isSimpleYieldStmt
                 if suffixYields |> List.forall Option.isSome then
-                    let stateName = freshLocal "blv3GenState" 0
-                    let yieldName = freshLocal "blv3GenYield" 0
-                    let returnName = freshLocal "blv3GenReturnValue" 0
+                    let stateName = freshLocal "baselineGenState" 0
+                    let yieldName = freshLocal "baselineGenYield" 0
+                    let returnName = freshLocal "baselineGenReturnValue" 0
                     let stateCell = Js.Lang.Ast.EVar stateName
                     let stateValue = Js.Lang.Ast.EProperty(stateCell, "value")
                     let setState value =
@@ -5666,9 +4065,9 @@ let private desugarSimpleGeneratorsForBaselineV3 (program: Js.Lang.Ast.Program) 
                           assignTarget,
                           Js.Lang.Ast.EBinary(Js.Lang.Ast.Add, addLeft, Js.Lang.Ast.EYield yieldValue)))
               ] ->
-                let stateName = freshLocal "blv3GenState" 0
-                let inputName = freshLocal "blv3GenInput" 0
-                let returnName = freshLocal "blv3GenReturnValue" 0
+                let stateName = freshLocal "baselineGenState" 0
+                let inputName = freshLocal "baselineGenInput" 0
+                let returnName = freshLocal "baselineGenReturnValue" 0
                 let stateCell = Js.Lang.Ast.EVar stateName
                 let stateValue = Js.Lang.Ast.EProperty(stateCell, "value")
                 let setState value =
@@ -5720,9 +4119,9 @@ let private desugarSimpleGeneratorsForBaselineV3 (program: Js.Lang.Ast.Program) 
 
         let buildSequentialIterator () =
             let buildStateIterator prefix nextParameters branches =
-                let stateName = freshLocal "blv3GenState" 0
-                let returnName = freshLocal "blv3GenReturnValue" 0
-                let throwName = freshLocal "blv3GenThrowValue" 0
+                let stateName = freshLocal "baselineGenState" 0
+                let returnName = freshLocal "baselineGenReturnValue" 0
+                let throwName = freshLocal "baselineGenThrowValue" 0
                 let stateCell = Js.Lang.Ast.EVar stateName
                 let stateValue = Js.Lang.Ast.EProperty(stateCell, "value")
                 let nextBody =
@@ -5780,8 +4179,8 @@ let private desugarSimpleGeneratorsForBaselineV3 (program: Js.Lang.Ast.Program) 
             | [ Js.Lang.Ast.STry([ tryYieldStmt ], exnVar, [ catchYieldStmt ], None) ] ->
                 match isSimpleYieldStmt tryYieldStmt, isSimpleYieldStmt catchYieldStmt with
                 | Some firstYield, Some catchYield ->
-                    let stateName = freshLocal "blv3GenState" 0
-                    let throwName = freshLocal "blv3GenThrowValue" 0
+                    let stateName = freshLocal "baselineGenState" 0
+                    let throwName = freshLocal "baselineGenThrowValue" 0
                     let stateCell = Js.Lang.Ast.EVar stateName
                     let stateValue = Js.Lang.Ast.EProperty(stateCell, "value")
                     let setState value =
@@ -5843,7 +4242,7 @@ let private desugarSimpleGeneratorsForBaselineV3 (program: Js.Lang.Ast.Program) 
             | Js.Lang.Ast.SVar(captureName, Some(Js.Lang.Ast.EYield firstYield)) :: rest ->
                 let restYields = rest |> List.map isSimpleYieldStmt
                 if restYields |> List.forall Option.isSome then
-                    let inputName = freshLocal "blv3GenInput" 0
+                    let inputName = freshLocal "baselineGenInput" 0
                     let branches =
                         (0, [], firstYield, false)
                         :: (restYields
@@ -6008,7 +4407,7 @@ let private desugarSimpleGeneratorsForBaselineV3 (program: Js.Lang.Ast.Program) 
 
     program |> List.map rewriteStmt
 
-let private preserveFinalTryCompletionForBaselineV3 (program: Js.Lang.Ast.Program) =
+let private preserveFinalTryCompletionForBaseline (program: Js.Lang.Ast.Program) =
     let rec exprNames expr =
         let unionMany sets = sets |> List.fold Set.union Set.empty
         match expr with
@@ -6100,7 +4499,7 @@ let private preserveFinalTryCompletionForBaselineV3 (program: Js.Lang.Ast.Progra
     and stmtListNames stmts =
         stmts |> List.map stmtNames |> List.fold Set.union Set.empty
     let rec fresh reserved attempt =
-        let candidate = sprintf "blv3TryResult_%d" attempt
+        let candidate = sprintf "baselineTryResult_%d" attempt
         if Set.contains candidate reserved then fresh reserved (attempt + 1) else candidate
     let assignFinalExpr temp body =
         match List.rev body with
@@ -6197,7 +4596,6 @@ let private compileWithFunctionsCoreLegacy (allowGlobalConstFold: bool) (jit: Ji
     savedDeferredCfgFtIndices.Clear()
     savedDeferredBaselineFunctionsByName.Clear()
     savedDeferredBaselineFunctionsByFtIdx.Clear()
-    osrContinuationCache.Clear()
     deferredFunctionNames.Clear()
     lazyStubAddrByFtIdx.Clear()
     lazyCallCount <- 0
@@ -6235,10 +4633,8 @@ let private compileWithFunctionsCoreLegacy (allowGlobalConstFold: bool) (jit: Ji
     let largeSource = source.Length >= 500_000
     let directOptimizing = (not useBaselineJIT) && directOptimizingEntryEnabled ()
     let useBaselineForThisSource =
-        if baselineV3Enabled() then
-            useBaselineJIT
-        elif not (baselineLegacyAvailable ()) then
-            // Old BaselineJIT is a stub; fall through to optimizing path
+        if not (baselineLegacyAvailable ()) then
+            // The archived HL/CPS baseline is a stub; fall through to optimizing path.
             false
         else
             (not directOptimizing) || largeSource
@@ -6769,47 +5165,6 @@ let private compileBaselineJsIrDirect
         eprintfn "[compile-baseline-jsir-direct] total=%dms" sw.ElapsedMilliseconds
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
-let private compileBaselineAstDirect
-    (jit: JitCompiler)
-    (compileShapes: Js.Object.Shape.ShapeRegistry)
-    (entryKind: Js.Compile.BaselineJIT3.EntryKind)
-    (program: Js.Lang.Ast.Program)
-    : CompiledFuncWithHeap =
-    eprintfn "[ast-v3-wrapper] entry=%A baseline=%b" entryKind useBaselineJIT
-    syncShapeTable compileShapes
-    resetCompileWithFunctionsState ()
-    lazyCompilations <- lazyCompilations + 1
-    initTierUp jit
-    lazyJit <- Some jit
-    let sw = System.Diagnostics.Stopwatch.StartNew()
-    let builtins = getBuiltinRegistry()
-    let result =
-        match entryKind with
-        | Js.Compile.BaselineJIT3.Script ->
-            withB3CompileTimer "baseline-v3.script" (fun () ->
-                Js.Compile.BaselineJIT3.compileScriptAst jit builtins program)
-        | Js.Compile.BaselineJIT3.FunctionBody ->
-            withB3CompileTimer "baseline-v3.function-body" (fun () ->
-                Js.Compile.BaselineJIT3.compileScriptAst jit builtins program)
-        | Js.Compile.BaselineJIT3.Module ->
-            withB3CompileTimer "baseline-v3.module" (fun () ->
-                Js.Compile.BaselineJIT3.compileModuleAst jit builtins program)
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_DUMP_PATH") with
-    | null
-    | "" -> ()
-    | dumpPath ->
-        try
-            System.IO.File.WriteAllBytes(dumpPath, result.Code)
-        with _ ->
-            ()
-    let addr =
-        match result.AddrPatches with
-        | [] -> jit.WriteCode(result.Code)
-        | patches -> jit.WriteCodeWithPatches(result.Code, patches)
-    registerCodeBlock (int64 addr) result.Code.Length result.LabelOffsets
-    eprintfn "[compile-baseline-v3] total=%dms code=%d bytes base=0x%X" sw.ElapsedMilliseconds result.Code.Length addr
-    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
-
 let private baselineV4JsIrEnabled () =
     baselineV4Enabled()
 
@@ -6836,156 +5191,12 @@ let private measureCompileUnitTicks enabled (work: unit -> unit) =
         work()
         0L
 
-type private BaselineV4TierUpAstFunction = {
-    Name: string
-    NameOpt: string option
-    Parameters: string list
-    Body: Js.Lang.Ast.Stmt list
-    FunctionKind: Js.Compile.BaselineJIT3.TierUpFunctionKind
-}
-
-let private cleanBaselineV4TierUpParameter (name: string) =
-    if name.StartsWith("...", StringComparison.Ordinal) then name.Substring(3) else name
-
-let private collectBaselineV4TierUpFunctions (program: Js.Lang.Ast.Program) =
-    let functions = System.Collections.Generic.Queue<BaselineV4TierUpAstFunction>()
-    let enqueue nameOpt parameters body functionKind =
-        let name =
-            match nameOpt with
-            | Some name when not (String.IsNullOrWhiteSpace name) -> name
-            | _ -> ""
-        functions.Enqueue {
-            Name = name
-            NameOpt = nameOpt
-            Parameters = parameters |> List.map cleanBaselineV4TierUpParameter
-            Body = body
-            FunctionKind = functionKind
-        }
-    let rec visitExpr expr =
-        match expr with
-        | Js.Lang.Ast.EFunction(nameOpt, parameters, body) ->
-            enqueue nameOpt parameters body Js.Compile.BaselineJIT3.OrdinaryFunction
-            visitStmtList body
-        | Js.Lang.Ast.EArrowFunction(parameters, body) ->
-            enqueue None parameters body Js.Compile.BaselineJIT3.ArrowFunction
-            visitStmtList body
-        | Js.Lang.Ast.EAsyncFunction(nameOpt, parameters, body) ->
-            enqueue nameOpt parameters body Js.Compile.BaselineJIT3.AsyncFunction
-            visitStmtList body
-        | Js.Lang.Ast.EGeneratorFunction(nameOpt, parameters, body) ->
-            enqueue nameOpt parameters body Js.Compile.BaselineJIT3.GeneratorFunction
-            visitStmtList body
-        | Js.Lang.Ast.EBinary(_, a, b)
-        | Js.Lang.Ast.ECompoundAssign(_, a, b)
-        | Js.Lang.Ast.EAssign(a, b)
-        | Js.Lang.Ast.EIndex(a, b) ->
-            visitExpr a
-            visitExpr b
-        | Js.Lang.Ast.EUnary(_, inner)
-        | Js.Lang.Ast.EProperty(inner, _)
-        | Js.Lang.Ast.EAwait inner
-        | Js.Lang.Ast.EYield inner
-        | Js.Lang.Ast.EYieldStar inner
-        | Js.Lang.Ast.ESpread inner ->
-            visitExpr inner
-        | Js.Lang.Ast.ECall(fn, args)
-        | Js.Lang.Ast.ENew(fn, args) ->
-            visitExpr fn
-            args |> List.iter visitExpr
-        | Js.Lang.Ast.EObject props ->
-            props |> List.iter (fun (key, value) ->
-                match key with
-                | Js.Lang.Ast.PropExpr keyExpr -> visitExpr keyExpr
-                | _ -> ()
-                visitExpr value)
-        | Js.Lang.Ast.EArray items
-        | Js.Lang.Ast.EComma items ->
-            items |> List.iter visitExpr
-        | Js.Lang.Ast.ETernary(cond, thn, els) ->
-            visitExpr cond
-            visitExpr thn
-            visitExpr els
-        | Js.Lang.Ast.ETemplateLiteral(_, exprs) ->
-            exprs |> List.iter visitExpr
-        | Js.Lang.Ast.EBuiltinCall(_, args) ->
-            args |> List.iter visitExpr
-        | Js.Lang.Ast.ENumber _
-        | Js.Lang.Ast.EString _
-        | Js.Lang.Ast.EBool _
-        | Js.Lang.Ast.ENull
-        | Js.Lang.Ast.EUndefined
-        | Js.Lang.Ast.EThis
-        | Js.Lang.Ast.EVar _
-        | Js.Lang.Ast.ERegex _
-        | Js.Lang.Ast.EPrivateSymbol _ -> ()
-    and visitStmt stmt =
-        match stmt with
-        | Js.Lang.Ast.SFunction(name, parameters, body) ->
-            enqueue (Some name) parameters body Js.Compile.BaselineJIT3.OrdinaryFunction
-            visitStmtList body
-        | Js.Lang.Ast.SAsyncFunction(name, parameters, body) ->
-            enqueue (Some name) parameters body Js.Compile.BaselineJIT3.AsyncFunction
-            visitStmtList body
-        | Js.Lang.Ast.SGeneratorFunction(name, parameters, body) ->
-            enqueue (Some name) parameters body Js.Compile.BaselineJIT3.GeneratorFunction
-            visitStmtList body
-        | Js.Lang.Ast.SVar(_, init)
-        | Js.Lang.Ast.SLet(_, init) -> init |> Option.iter visitExpr
-        | Js.Lang.Ast.SConst(_, init)
-        | Js.Lang.Ast.SExpr init
-        | Js.Lang.Ast.SThrow init
-        | Js.Lang.Ast.SExportDefault init -> visitExpr init
-        | Js.Lang.Ast.SBlock body
-        | Js.Lang.Ast.SSeq body -> visitStmtList body
-        | Js.Lang.Ast.SWith(expr, body) ->
-            visitExpr expr
-            visitStmtList body
-        | Js.Lang.Ast.SIf(cond, thn, els) ->
-            visitExpr cond
-            visitStmt thn
-            els |> Option.iter visitStmt
-        | Js.Lang.Ast.SWhile(cond, body)
-        | Js.Lang.Ast.SDoWhile(body, cond) ->
-            visitExpr cond
-            visitStmt body
-        | Js.Lang.Ast.SFor(init, cond, step, body) ->
-            init |> Option.iter visitStmt
-            cond |> Option.iter visitExpr
-            step |> Option.iter visitExpr
-            visitStmt body
-        | Js.Lang.Ast.SForIn(_, obj, body)
-        | Js.Lang.Ast.SForOf(_, obj, body) ->
-            visitExpr obj
-            visitStmt body
-        | Js.Lang.Ast.SReturn value -> value |> Option.iter visitExpr
-        | Js.Lang.Ast.SLabel(_, body) -> visitStmt body
-        | Js.Lang.Ast.STry(body, _, catchBody, finallyBody) ->
-            visitStmtList body
-            visitStmtList catchBody
-            finallyBody |> Option.iter visitStmtList
-        | Js.Lang.Ast.SSwitch(expr, cases) ->
-            visitExpr expr
-            cases |> List.iter (fun c ->
-                c.Test |> Option.iter visitExpr
-                visitStmtList c.Body)
-        | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) -> visitStmt decl
-        | Js.Lang.Ast.SBreak _
-        | Js.Lang.Ast.SContinue _
-        | Js.Lang.Ast.SEmpty
-        | Js.Lang.Ast.SImport _
-        | Js.Lang.Ast.SExport _
-        | Js.Lang.Ast.SPrivateSymbolDecl _ -> ()
-    and visitStmtList stmts =
-        stmts |> List.iter visitStmt
-    visitStmtList program
-    functions
-
 let private compileBaselineV4
     (jit: JitCompiler)
     (compileShapes: Js.Object.Shape.ShapeRegistry)
     (program: Js.Lang.Ast.Program)
     : CompiledFuncWithHeap =
-    withB3CompileTimer "baseline-v4.script" (fun () ->
+    withBaselineCompileTimer "baseline-v4.script" (fun () ->
         let profileEnabled = baselineV4ProfileEnabled()
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let initTicks =
@@ -7002,32 +5213,15 @@ let private compileBaselineV4
                     Js.Compile.BaselineOsr.seedJsIrFrameSafepoints program
                 else
                     Js.Compile.BaselineOsr.clearJsIrFrameSafepoints())
-        let tierUpFunctions, tierCollectTicks =
-            measureCompileTicks profileEnabled (fun () -> collectBaselineV4TierUpFunctions program)
+        let tierCollectTicks = 0L
         let jsir, jsirTicks =
             measureCompileTicks profileEnabled (fun () -> Js.Compile.JsAstToJsIR.compileProgram program)
         let jsirNodes, nodeCountTicks =
             measureCompileTicks profileEnabled (fun () -> Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body)
         let lowerMs = sw.ElapsedMilliseconds
-        let registerTierUpInfo funcIdx (fn: Js.Compile.JsIR.FuncDef) hasClosure =
-            if tierUpFunctions.Count > 0 then
-                let astFn = tierUpFunctions.Dequeue()
-                let tierName =
-                    match astFn.NameOpt, fn.Name with
-                    | Some name, _ when not (String.IsNullOrWhiteSpace name) -> name
-                    | _, Some name when not (String.IsNullOrWhiteSpace name) -> name
-                    | _ -> sprintf "__blv4_ft_%d" funcIdx
-                Js.Compile.BaselineJIT3.registerExternalTierUpFunctionInfo funcIdx {
-                    Name = tierName
-                    NameOpt = if astFn.NameOpt.IsSome then astFn.NameOpt else fn.Name
-                    Parameters = astFn.Parameters
-                    Body = astFn.Body
-                    FunctionKind = astFn.FunctionKind
-                    HasClosure = hasClosure
-                }
         let result, b4CompileTicks =
             measureCompileTicks profileEnabled (fun () ->
-                Js.Compile.BaselineV4.compileProgramWithTierUpRegistration jit (Some registerTierUpInfo) (Some compileShapes) jsir)
+                Js.Compile.BaselineV4.compileProgramWithTierUpRegistration jit None (Some compileShapes) jsir)
         let syncShapeTicks =
             measureCompileUnitTicks profileEnabled (fun () ->
                 syncShapeTable compileShapes)
@@ -7088,25 +5282,17 @@ let private compileBaselineV4
                 eprintfn "%s" line
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr))
 
-let private compileBaselineAstDirectOrCps
+let private compileBaselineAstOrHl
     (allowGlobalConstFold: bool)
     (jit: JitCompiler)
     (compileShapes: Js.Object.Shape.ShapeRegistry)
-    (entryKind: Js.Compile.BaselineJIT3.EntryKind)
     (program: Js.Lang.Ast.Program)
     : CompiledFuncWithHeap =
-    try
-        if programContainsCpsOnlyFeatures program then
-            eprintfn "[baseline-v3] bailout=cps-only async/generator"
-            compileAstViaHlPath allowGlobalConstFold true jit compileShapes program
-        elif baselineV4JsIrEnabled () && entryKind = Js.Compile.BaselineJIT3.Script then
-            compileBaselineV4 jit compileShapes program
-        else
-            compileBaselineAstDirect jit compileShapes entryKind program
-    with
-    | :? Js.Compile.BaselineJIT3.BaselineV3NotYetImplemented as ex ->
-        eprintfn "[baseline-v3] bailout=%s" ex.Message
+    if programContainsCpsOnlyFeatures program then
+        eprintfn "[baseline-v4] bailout=cps-only async/generator"
         compileAstViaHlPath allowGlobalConstFold true jit compileShapes program
+    else
+        compileBaselineV4 jit compileShapes program
 
 let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let compile () =
@@ -7114,12 +5300,7 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
         let compileShapes = createCompileShapeRegistry ()
         let ast = parse source
         if useBaselineJIT && baselineCompilerEnabled() then
-            let baselineAst =
-                ast
-                |> desugarSimpleGeneratorsForBaselineV3
-                |> desugarThrowingConstructorsForBaselineV3
-                |> preserveFinalTryCompletionForBaselineV3
-            compileBaselineAstDirectOrCps allowGlobalConstFold jit compileShapes Js.Compile.BaselineJIT3.Script baselineAst
+            compileBaselineAstOrHl allowGlobalConstFold jit compileShapes ast
         else
             let jsIrProgOpt = compileProgramViaJsIrIfEnabled allowGlobalConstFold source ast
             if jsIrProgOpt.IsSome then
@@ -7143,764 +5324,25 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
                 else
                     compileWithFunctionsCoreLegacy allowGlobalConstFold jit source
     if useBaselineJIT && baselineCompilerEnabled() then
-        withB3CompileTimer (sprintf "%s.source len=%d" (if baselineV4Enabled() then "baseline-v4" else "baseline-v3") source.Length) compile
+        withBaselineCompileTimer (sprintf "baseline-v4.source len=%d" source.Length) compile
     else
         compile ()
 
-// Wire up the dynamic compilation function reference now that the core compiler is defined.
-do dynCompileFunc <- Some (compileWithFunctionsCore true)
-
-/// Read a .NET string from a tagged 32-bit JS string value
-let private readJsString (v: int32) : string =
-    let absPtr = Js.Value.Tagged.heapAbsolute v
-    Js.Runtime.Heap.readString (nativeint absPtr)
-
-/// Invoke a dynamically compiled function with proper context isolation.
-/// Saves/clears ExceptionHandlerChain and EntryRBP so that if the inner
-/// code throws, it takes the abort path instead of unwinding through the
-/// managed callback frame to the outer JIT code's exception handlers.
-let private invokeDynCompiled (func: CompiledFuncWithHeap) : int64 =
-    let savedChain = readCtx64 (int ContextOffsets.ExceptionHandlerChain)
-    let savedEntryRBP = readCtx64 (int ContextOffsets.EntryRBP)
-    let savedGcRootSpillBase = readCtx64 (int ContextOffsets.GcRootSpillBase)
-    let savedGcRootSpillCount = readCtx64 (int ContextOffsets.GcRootSpillCount)
-    writeCtx64 (int ContextOffsets.ExceptionHandlerChain) 0L
-    writeCtx64 (int ContextOffsets.EntryRBP) 0L
-    writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
-    writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
-    writeCtx64 (int ContextOffsets.ExceptionValue) 0L
-    let result = func.Invoke(contextPtr)
-    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-    writeCtx64 (int ContextOffsets.ExceptionHandlerChain) savedChain
-    writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
-    writeCtx64 (int ContextOffsets.GcRootSpillBase) savedGcRootSpillBase
-    writeCtx64 (int ContextOffsets.GcRootSpillCount) savedGcRootSpillCount
-    // If inner code threw (abort path sets ExceptionValue), clear it —
-    // dyn_compile is a builtin call, it returns a value, not an exception
-    let exnVal = readCtx64 (int ContextOffsets.ExceptionValue)
-    if exnVal <> 0L then
-        eprintfn "[dyn_compile] inner code threw (exnVal=0x%X), returning undefined" (uint64 exnVal)
-        writeCtx64 (int ContextOffsets.ExceptionValue) 0L
-        int64 Js.Value.Tagged.jsUndefined
-    else
-        result
-
-/// Dynamic compilation callback — called from JIT stub
-/// argsVal is a 32-bit tagged heap offset (the args array) zero-extended to int64.
-/// Reads string elements, builds "(function(p1,...){body})", compiles+runs, returns closure.
-let private dynCompileCallback (argsVal: int64) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.dynCompileCallback"
-    try
-        let mutable v = int32 argsVal
-        let tag = v &&& 7
-        if tag <> 0 || v = 0 then
-            int64 Js.Value.Tagged.jsUndefined
-        else
-        let mutable absPtr = nativeint (Js.Value.Tagged.heapAbsolute v)
-        let mutable heapTag = Marshal.ReadByte(absPtr)
-        // Follow GC forwarding pointers (heap tag 7) so dyn_compile sees the
-        // current to-space args object after collections.
-        while heapTag = 7uy do
-            let fwd = Marshal.ReadInt32(absPtr + 4n)
-            if fwd = 0 || (fwd &&& 7) <> 0 then
-                raise (System.Exception("dyn_compile forwarding pointer was not a heap offset"))
-            v <- fwd
-            absPtr <- nativeint (Js.Value.Tagged.heapAbsolute v)
-            heapTag <- Marshal.ReadByte(absPtr)
-        if heapTag <> 4uy then // HeapTag.Array = 4
-            if heapTag = 1uy then // Single string → body only
-                let body = readJsString v
-                let source = sprintf "(function() { %s })" body
-                eprintfn "[dyn_compile] compile single-string bodyLen=%d srcLen=%d" body.Length source.Length
-                eprintfn "[dyn_compile] body: %s" body
-                match dynCompileJit, dynCompileFunc with
-                | Some jit, Some compile ->
-                    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-                    let func = getOrCompileDynamic jit compile source
-                    Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-                    ensureShapeCapacity (int (readCtx64 (int ContextOffsets.ShapeCount)) + 512)
-                    let result = invokeDynCompiled func
-                    result
-                | _ -> int64 Js.Value.Tagged.jsUndefined
-            else
-                int64 Js.Value.Tagged.jsUndefined
-        else
-        // Array: header is 4 bytes [heapTag:16|length:16], elements at offset 8 (skip companion)
-        let header = Marshal.ReadInt32(absPtr)
-        let arrLen = (header >>> 16) &&& 0xFFFF
-        let strings = Array.zeroCreate arrLen
-        for i = 0 to arrLen - 1 do
-            let elemVal = Marshal.ReadInt32(absPtr + nativeint (8 + i * 4))
-            if elemVal &&& 7 = 0 && elemVal <> 0 then
-                let elemAbs = nativeint (Js.Value.Tagged.heapAbsolute elemVal)
-                let elemTag = Marshal.ReadByte(elemAbs)
-                if elemTag = 1uy then strings.[i] <- readJsString elemVal
-                else strings.[i] <- ""
-            else
-                strings.[i] <- ""
-        let paramNames =
-            if arrLen <= 1 then ""
-            else strings.[0..arrLen-2] |> String.concat ", "
-        let body = if arrLen > 0 then strings.[arrLen-1] else ""
-        let source = sprintf "(function(%s) { %s })" paramNames body
-        eprintfn "[dyn_compile] compile array argc=%d bodyLen=%d srcLen=%d" arrLen body.Length source.Length
-        eprintfn "[dyn_compile-source] %s" (source.Replace('\n', ' ').Replace('\r', ' '))
-        match dynCompileJit, dynCompileFunc with
-        | Some jit, Some compile ->
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-            let func = getOrCompileDynamic jit compile source
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-            ensureShapeCapacity (int (readCtx64 (int ContextOffsets.ShapeCount)) + 512)
-            let result = invokeDynCompiled func
-            result
-        | _ -> int64 Js.Value.Tagged.jsUndefined
-    with ex ->
-        eprintfn "[dyn_compile] EXCEPTION: %s" ex.Message
-        int64 Js.Value.Tagged.jsUndefined
-
-/// Initialize dynamic compilation infrastructure
-/// Creates the callback delegate, assembles a thin trampoline, registers builtin
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type BaselineV3OsrEnterDelegate = delegate of int64 -> int64
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type BaselineV3AwaitTraceDelegate = delegate of int64 * int64 -> int64
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type BaselineV3PromiseStateDelegate = delegate of int64 -> int64
-
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type BaselineV3OsrMicrotaskDelegate = delegate of int64 -> int64
-
-let mutable private baselineV3OsrEnterDelegate: BaselineV3OsrEnterDelegate = null
-let mutable private baselineV3AwaitTraceDelegate: BaselineV3AwaitTraceDelegate = null
-let mutable private baselineV3PromiseStateDelegate: BaselineV3PromiseStateDelegate = null
-let mutable private baselineV3PromiseCreateDelegate: BaselineV3PromiseStateDelegate = null
-let mutable private baselineV3OsrMicrotaskDelegate: BaselineV3OsrMicrotaskDelegate = null
-let mutable private baselineV3OsrJit: JitCompiler option = None
-let mutable private baselineV3OsrMicrotaskFuncIdx: int option = None
-let mutable private baselineV3OsrEnterCallbackRef : (int64 -> int64) = fun _ -> int64 Js.Value.Tagged.jsUndefined
-let mutable private baselineV3SetPromiseContinuationRef : (int64 -> int64 -> bool) = fun _ _ -> false
-let mutable private baselineV3ResolveRawPromiseRef : (int64 -> int64 -> bool) = fun _ _ -> false
-let mutable private baselineV3RejectRawPromiseRef : (int64 -> int64 -> bool) = fun _ _ -> false
-let mutable private baselineV3NotifyResolvedPromiseRef : (int64 -> int64 -> bool) = fun _ _ -> false
-let mutable private baselineV3NotifyRejectedPromiseRef : (int64 -> int64 -> bool) = fun _ _ -> false
-let mutable private baselineV3PromiseStateRef : (int64 -> int64) = fun _ -> int64 Js.Runtime.Promise.StateResolved
-let private baselineV3OsrThrowCompletionMarker = -424242
-
-let mutable private osrEnterCount = 0L
-
-let private baselineV3OsrInvokeScaffoldEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD") = "1"
-
-let private baselineV3OsrPromiseResumeScaffoldEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1"
-
-let private osrCaptureAtomFromSnapshot boxCache pointInfo snapshotBits awaitedValue plan atom =
-    Js.Compile.BaselineV3OsrSnapshot.captureAtomFromSnapshot
-        Js.Compile.BaselineV3OsrMaterialize.createClosureWithCaptures
-        boxCache
-        Js.Compile.BaselineV3OsrMaterialize.createBoxWithValue
-        pointInfo
-        snapshotBits
-        awaitedValue
-        plan
-        atom
-
-let private tryCompileRealBaselineV3AwaitContinuation (jit: JitCompiler) (awaitOutcome: BaselineV3OsrAwaitOutcome) (fnInfo: Js.Compile.BaselineJIT3.TierUpFunctionInfo) (pointInfo: Js.Compile.BaselineJIT3.OsrPointInfo) : BaselineV3OsrCompiledContinuation option =
-    let env : Js.Compile.BaselineV3OsrContinuation.ContinuationCompileEnv = {
-        CompileModuleToCps = compileModuleToCps
-        ConfigureIndirectCallSafety = configureIndirectCallSafety
-        PreseedIndices = fun () -> funcNameToFtIdx |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-        ReadHeapBase = fun () -> readCtx64 (int ContextOffsets.HeapBase)
-        PatchFuncTable = patchFuncTable
-        BuiltinRegistry = getBuiltinRegistry
-        ThrowCompletionMarker = baselineV3OsrThrowCompletionMarker
-    }
-    Js.Compile.BaselineV3OsrContinuation.tryCompileRealAwaitContinuation env jit awaitOutcome fnInfo pointInfo
-
-let private compileBaselineV3OsrContinuation (awaitOutcome: BaselineV3OsrAwaitOutcome) (ftIdx: int) (osrPointId: int) : BaselineV3OsrCompiledContinuation =
-    let resumeMode = resumeModeOfAwaitOutcome awaitOutcome
-    let key = (ftIdx, osrPointId, resumeMode)
-    let cacheEmptyContinuation () =
-        osrContinuationCache.[key] <- emptyCompiledContinuation
-        emptyCompiledContinuation
-    match osrContinuationCache.TryGetValue key with
-    | true, plan -> plan
-    | _ ->
-        match tierUpJit, tierUpCompileMiniModule, Js.Compile.BaselineJIT3.tryGetTierUpFunctionInfo ftIdx, Js.Compile.BaselineJIT3.tryGetOsrPointInfo osrPointId with
-        | Some jit, Some _, Some fnInfo, Some pointInfo ->
-            let metadataMatches =
-                fnInfo.Name = pointInfo.FunctionName
-                || fnInfo.NameOpt = Some pointInfo.FunctionName
-                || (fnInfo.Name = "<script>" && pointInfo.FunctionName = "<script>")
-            if not metadataMatches then
-                if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-                    eprintfn "[blv3-osr-compile] metadata mismatch ft=%d point=%d fn=%s pointFn=%s"
-                        ftIdx osrPointId fnInfo.Name pointInfo.FunctionName
-                cacheEmptyContinuation ()
-            else
-                match tryCompileRealBaselineV3AwaitContinuation jit awaitOutcome fnInfo pointInfo with
-                | Some realPlan ->
-                    osrContinuationCache.[key] <- realPlan
-                    if Js.Compile.BaselineV3OsrRuntime.traceEnabled() && realPlan.Address <> 0L then
-                        let captureSummary =
-                            (realPlan.CaptureAtoms, realPlan.CaptureLabels)
-                            ||> List.map2 (fun atom label -> sprintf "%s/%s" label (formatOsrCaptureAtom atom))
-                            |> String.concat ","
-                        eprintfn "[blv3-osr-real-compile] ft=%d point=%d fn=%s wrapper=0x%X inner=0x%X captures=[%s]"
-                            ftIdx osrPointId fnInfo.Name realPlan.Address (uint64 (defaultArg realPlan.InnerContinuationAddress 0L)) captureSummary
-                    realPlan
-                | None ->
-                    if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-                        eprintfn "[blv3-osr-real-compile] missing AwaitResume metadata ft=%d point=%d fn=%s" ftIdx osrPointId fnInfo.Name
-                    cacheEmptyContinuation ()
-        | _ ->
-            if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-                eprintfn "[blv3-osr-compile] missing metadata ft=%d point=%d" ftIdx osrPointId
-            cacheEmptyContinuation ()
-
-let private baselineV3AwaitOutcomeFromPromise hasPointInfo awaitedBits =
-    let awaitedState = baselineV3PromiseStateRef awaitedBits
-    if awaitedState = int64 Js.Runtime.Promise.StatePending then OsrAwaitPending awaitedBits
-    else
-        let awaitedValue = Js.Compile.BaselineV3OsrPromise.valueFromPromiseBitsOr awaitedBits awaitedBits
-        if awaitedState = int64 Js.Runtime.Promise.StateRejected && hasPointInfo then OsrAwaitRejected awaitedValue
-        else OsrAwaitFulfilled awaitedValue
-
-let private baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx resumeDecision awaitedBitsForResume continuationAddr =
-    if resumeDecision.SuspendPendingAwait && continuationAddr <> 0L then
-        match baselineV3OsrMicrotaskFuncIdx with
-        | Some contIdx ->
-            try
-                let closureBits = Js.Compile.BaselineV3OsrMaterialize.createFunctionValueWithCompanion contIdx snapshotBits
-                let ok = baselineV3SetPromiseContinuationRef awaitedBitsForResume closureBits
-                if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-                    eprintfn "[blv3-osr-resume-queue] point=%d ft=%d ok=%b awaited=0x%X closure=0x%X" pointId ftIdx ok (uint64 awaitedBitsForResume) (uint64 closureBits)
-                ok
-            with ex ->
-                eprintfn "[blv3-osr-resume-queue] ERROR ft=%d point=%d: %s" ftIdx pointId ex.Message
-                false
-        | None -> false
-    else false
-
-let private baselineV3AwaitedValueForContinuation completionKind awaitedOutcome =
-    let awaitedValue = valueOfAwaitOutcome awaitedOutcome
-    match awaitedOutcome, completionKind with
-    | OsrAwaitRejected _, Some Js.IR.FrameState.CompletionReturn ->
-        let markerBits = int64 (Js.Value.Tagged.mkSmi baselineV3OsrThrowCompletionMarker)
-        Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| markerBits; awaitedValue |]
-    | _ -> awaitedValue
-
-let private baselineV3MaterializeOsrContinuation snapshotBits pointInfoOpt awaitedValue awaitedValueForContinuation continuationPlan continuationAddr =
-    if continuationPlan.RealAwaitResume then
-        let innerAddr = defaultArg continuationPlan.InnerContinuationAddress continuationAddr
-        let innerFtIdx = Js.Runtime.FuncTable.register innerAddr
-        match pointInfoOpt with
-        | Some pointInfo ->
-            let boxCache = Collections.Generic.Dictionary<string, int64>()
-            let captures = continuationPlan.CaptureAtoms |> List.map (osrCaptureAtomFromSnapshot boxCache pointInfo snapshotBits awaitedValue continuationPlan) |> List.toArray
-            if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-                let pairs =
-                    continuationPlan.CaptureLabels
-                    |> List.zip (captures |> Array.toList)
-                    |> List.zip continuationPlan.CaptureAtoms
-                    |> List.map (fun (atom, (bits, label)) -> sprintf "%s/%s=0x%X" label (formatOsrCaptureAtom atom) (uint64 bits))
-                    |> String.concat ","
-                eprintfn "[blv3-osr-real-captures] %s awaitedValue=0x%X contAwaited=0x%X" pairs (uint64 awaitedValue) (uint64 awaitedValueForContinuation)
-            innerFtIdx, Js.Compile.BaselineV3OsrMaterialize.createClosureWithCaptures innerFtIdx captures
-        | None -> innerFtIdx, Js.Compile.BaselineV3OsrMaterialize.createClosureWithCaptures innerFtIdx [||]
-    else
-        let idx = Js.Runtime.FuncTable.register continuationAddr
-        idx, Js.Compile.BaselineV3OsrMaterialize.createFunctionValueWithCompanion idx snapshotBits
-
-let private baselineV3InvokeMaterializedOsrContinuation jit invokeApply awaitedOutcome awaitedValueForContinuation continuationPlan continuationAddr contFnBits =
-    if continuationPlan.RealAwaitResume then
-        let wrapperFtIdx = Js.Runtime.FuncTable.register continuationAddr
-        let wrapperFnBits = Js.Compile.BaselineV3OsrMaterialize.createFunctionValueFromIndex wrapperFtIdx
-        let outcomeTagBits = tagBitsOfAwaitOutcome awaitedOutcome
-        let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [| contFnBits; outcomeTagBits; awaitedValueForContinuation |]
-        invokeApply jit wrapperFnBits (int64 Js.Value.Tagged.jsUndefined) argsBits
-    else
-        let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [||]
-        invokeApply jit contFnBits (int64 Js.Value.Tagged.jsUndefined) argsBits
-
-let private baselineV3InvokeOsrContinuation snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr shouldInvokeContinuation =
-    if shouldInvokeContinuation && continuationAddr <> 0L then
-        match tierUpJit, invokeFnApplyManagedRef with
-        | Some jit, Some invokeApply ->
-            try
-                let awaitedValue = valueOfAwaitOutcome awaitedOutcome
-                let awaitedValueForContinuation = baselineV3AwaitedValueForContinuation completionKind awaitedOutcome
-                let contFtIdx, contFnBits =
-                    baselineV3MaterializeOsrContinuation snapshotBits pointInfoOpt awaitedValue awaitedValueForContinuation continuationPlan continuationAddr
-                let result =
-                    baselineV3InvokeMaterializedOsrContinuation jit invokeApply awaitedOutcome awaitedValueForContinuation continuationPlan continuationAddr contFnBits
-                if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-                    let resultInfo = Js.Compile.BaselineV3OsrRuntime.describeValueBits result
-                    eprintfn "[blv3-osr-invoke] ft=%d point=%d contFt=%d result=0x%X %s" ftIdx pointId contFtIdx (uint64 result) resultInfo
-                result
-            with ex ->
-                eprintfn "[blv3-osr-invoke] ERROR ft=%d point=%d: %s" ftIdx pointId ex.Message
-                snapshotBits
-        | _ -> snapshotBits
-    else
-        snapshotBits
-
-let private baselineV3InvokeOsrContinuationPreservingOuterChildren snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr resumeDecision =
-    let suppressedOuterChildren =
-        if resumeDecision.SuppressRejectedOuterChildren then
-            let outerPromiseBits = Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
-            Js.Compile.BaselineV3OsrPromise.detachChildren outerPromiseBits
-        else None
-    let resultBits =
-        baselineV3InvokeOsrContinuation snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr resumeDecision.InvokeContinuation
-    suppressedOuterChildren
-    |> Option.iter Js.Compile.BaselineV3OsrPromise.restoreChildren
-    resultBits
-
-let private baselineV3TraceOsrEnter snapshotBits pointId ftIdx continuationAddr continuationPlan resumeQueued resultBits =
-    if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-        let localsLen = Js.Compile.BaselineV3OsrRuntime.snapshotLocalsLength snapshotBits
-        let argsLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 6
-        let controlLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 7
-        let evalLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 8
-        let captureLen = Js.Compile.BaselineV3OsrRuntime.snapshotArrayLength snapshotBits 9
-        let evalSummary = Js.Compile.BaselineV3OsrRuntime.snapshotArraySummary 4 snapshotBits 8
-        let controlSummary = Js.Compile.BaselineV3OsrRuntime.snapshotArraySummary 4 snapshotBits 7
-        eprintfn "[blv3-osr-enter] count=%d point=%d ft=%d cont=0x%X real=%b snapshot=0x%X localsLen=%d argsLen=%d controlLen=%d control=[%s] evalLen=%d eval=[%s] captureLen=%d queued=%b cacheEntries=%d result=0x%X"
-            osrEnterCount pointId ftIdx continuationAddr continuationPlan.RealAwaitResume (uint64 snapshotBits) localsLen argsLen controlLen controlSummary evalLen evalSummary captureLen resumeQueued osrContinuationCache.Count (uint64 resultBits)
-
-let private baselineV3OsrEnterCallback (snapshotBits: int64) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.baselineV3OsrEnterCallback"
-    osrEnterCount <- osrEnterCount + 1L
-    let snapshotBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue snapshotBits
-    let pointId = Js.Compile.BaselineV3OsrRuntime.snapshotPointId snapshotBits
-    let ftIdx = Js.Compile.BaselineV3OsrRuntime.snapshotFtIdx snapshotBits
-    let pointInfoOpt = if pointId >= 0 then Js.Compile.BaselineJIT3.tryGetOsrPointInfo pointId else None
-    let completionKind =
-        pointInfoOpt
-        |> Option.bind (fun pointInfo -> (Js.Compile.BaselineV3OsrCompletion.completionState pointInfo.CanonicalControlStack).Kind)
-    let isThrowCompletionOsrPoint =
-        pointInfoOpt
-        |> Option.bind (fun pointInfo -> Js.Compile.BaselineV3OsrCompletion.tryThrowCompletionState pointInfo.CanonicalControlStack)
-        |> Option.isSome
-    let awaitedBitsForResume = Js.Compile.BaselineV3OsrRuntime.snapshotAwaitedBits snapshotBits
-    let awaitedOutcome = baselineV3AwaitOutcomeFromPromise pointInfoOpt.IsSome awaitedBitsForResume
-    let continuationPlan =
-        if ftIdx >= 0 && pointId >= 0 then compileBaselineV3OsrContinuation awaitedOutcome ftIdx pointId
-        else emptyCompiledContinuation
-    let continuationAddr = continuationPlan.Address
-    let promiseResumeEnabled = baselineV3OsrPromiseResumeScaffoldEnabled()
-    let resumeDecision =
-        decideBaselineV3OsrResume promiseResumeEnabled (baselineV3OsrInvokeScaffoldEnabled()) awaitedOutcome completionKind continuationPlan
-    let resumeQueued =
-        baselineV3TryQueuePendingAwaitResume snapshotBits pointId ftIdx resumeDecision awaitedBitsForResume continuationAddr
-    let resultBits =
-        baselineV3InvokeOsrContinuationPreservingOuterChildren snapshotBits pointId ftIdx pointInfoOpt completionKind awaitedOutcome continuationPlan continuationAddr resumeDecision
-    let resultBits =
-        if resumeDecision.SuspendPendingAwait then
-            Js.Compile.BaselineV3OsrRuntime.snapshotOuterPromiseBits snapshotBits
-        else resultBits
-    let resultBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue resultBits
-    Js.Compile.BaselineV3OsrSettlement.settleOuterPromiseFromOsrResult {
-        AwaitOutcome = awaitedOutcome
-        CompletionKind = completionKind
-        IsThrowCompletionOsrPoint = isThrowCompletionOsrPoint
-        ContinuationPlan = continuationPlan
-        PromiseResumeEnabled = promiseResumeEnabled
-        ThrowCompletionMarker = baselineV3OsrThrowCompletionMarker
-        ResolveRawPromise = baselineV3ResolveRawPromiseRef
-        RejectRawPromise = baselineV3RejectRawPromiseRef
-        NotifyResolvedPromise = baselineV3NotifyResolvedPromiseRef
-        NotifyRejectedPromise = baselineV3NotifyRejectedPromiseRef
-        SnapshotBits = snapshotBits
-        ResultBits = resultBits
-        PointId = pointId
-        FtIdx = ftIdx
-    }
-    baselineV3TraceOsrEnter snapshotBits pointId ftIdx continuationAddr continuationPlan resumeQueued resultBits
-    resultBits
-
-do baselineV3SetPromiseContinuationRef <- Js.Compile.BaselineV3OsrPromise.trySetContinuation
-
-let private baselineV3OsrMicrotaskCallback (closureBits: int64) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.baselineV3OsrMicrotaskCallback"
-    match Js.Compile.BaselineV3OsrRuntime.trySnapshotFromMicrotaskClosure closureBits with
-    | Some snapshotBits -> baselineV3OsrEnterCallbackRef snapshotBits
-    | None -> int64 Js.Value.Tagged.jsUndefined
-
-let private trySettleRawBaselineV3Promise settledState promiseBits settledBits =
-    Js.Compile.BaselineV3OsrPromise.settleRaw tierUpJit invokeFnApplyManagedRef settledState promiseBits settledBits
-
-let private tryNotifySettledRawBaselineV3Promise settledState promiseBits valueBits =
-    Js.Compile.BaselineV3OsrPromise.notifySettled tierUpJit invokeFnApplyManagedRef settledState promiseBits valueBits
-
-let private tryResolveRawBaselineV3Promise (promiseBits: int64) (valueBits: int64) : bool =
-    trySettleRawBaselineV3Promise Js.Runtime.Promise.StateResolved promiseBits valueBits
-
-let private tryRejectRawBaselineV3Promise (promiseBits: int64) (reasonBits: int64) : bool =
-    trySettleRawBaselineV3Promise Js.Runtime.Promise.StateRejected promiseBits reasonBits
-
-do baselineV3ResolveRawPromiseRef <- tryResolveRawBaselineV3Promise
-do baselineV3RejectRawPromiseRef <- tryRejectRawBaselineV3Promise
-do baselineV3NotifyResolvedPromiseRef <- tryNotifySettledRawBaselineV3Promise Js.Runtime.Promise.StateResolved
-do baselineV3NotifyRejectedPromiseRef <- tryNotifySettledRawBaselineV3Promise Js.Runtime.Promise.StateRejected
-
-let private baselineV3PromiseCreateCallback (_dummy: int64) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyManagedToJitUse "Compile.baselineV3PromiseCreateCallback"
-    match baselineV3OsrJit, invokeFnApplyManagedRef with
-    | Some jit, Some invokeApply ->
-        let ctorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        let argsBits = Js.Compile.BaselineV3OsrMaterialize.createArgsArray [||]
-        invokeApply jit ctorBits (int64 Js.Value.Tagged.jsUndefined) argsBits
-    | _ -> int64 Js.Value.Tagged.jsUndefined
-
-let private baselineV3PromiseStateCallback (promiseBits: int64) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.baselineV3PromiseStateCallback"
-    Js.Compile.BaselineV3OsrPromise.stateFromPromiseBitsOrResolved promiseBits
-
-let private baselineV3AwaitTraceCallback (stateBits: int64) (awaitedBits: int64) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.baselineV3AwaitTraceCallback"
-    if Js.Compile.BaselineV3OsrRuntime.traceEnabled() then
-        let desc =
-            try
-                let raw = int32 awaitedBits
-                if raw = int32 Js.Value.Tagged.jsUndefined then "undefined"
-                elif raw = int32 Js.Value.Tagged.jsNull then "null"
-                elif Js.Value.Tagged.isSmi raw then sprintf "smi(%d)" (raw >>> 3)
-                elif Js.Value.Tagged.isHeap raw then
-                    let tag = int (Js.Value.Tagged.readHeapTagVal raw)
-                    let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
-                    let header = Marshal.ReadInt32(ptr)
-                    let slots = header >>> 16
-                    let s0 = if slots > 0 then Marshal.ReadInt32(ptr + 8n) else -999
-                    let s6 = if slots > 6 then Marshal.ReadInt32(ptr + 32n) else -999
-                    sprintf "heapTag(%d) slots=%d slot0=0x%X slot6=0x%X marker=0x%X" tag slots s0 s6 Js.Runtime.Promise.PromiseMarkerVal
-                else sprintf "raw(%d)" raw
-            with _ -> sprintf "bits=0x%X" (uint64 awaitedBits)
-        eprintfn "[blv3-await-state] state=%d awaited=0x%X %s" stateBits (uint64 awaitedBits) desc
-    stateBits
-
-let initBaselineV3OsrEnter (jit: JitCompiler) =
-    baselineV3OsrJit <- Some jit
-    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-    let writeUnaryTrampoline (callbackPtr: nativeint) (argDisp: sbyte) =
-        let buf = CodeBuffer()
-        buf.Emit(X64.push Reg.RBX)
-        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX argDisp)
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(andImm32 Reg.RSP -16)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-        buf.Emit(X64.callReg Reg.RAX)
-        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(X64.pop Reg.RBX)
-        buf.Emit(X64.ret ())
-        int64 (jit.WriteCode(buf.ToArray()))
-
-    let writeBinaryTrampoline (callbackPtr: nativeint) =
-        let buf = CodeBuffer()
-        buf.Emit(X64.push Reg.RBX)
-        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-        buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 24y)
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(andImm32 Reg.RSP -16)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-        buf.Emit(X64.callReg Reg.RAX)
-        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(X64.pop Reg.RBX)
-        buf.Emit(X64.ret ())
-        int64 (jit.WriteCode(buf.ToArray()))
-
-    let registerLegacyRawSurface name arity =
-        Js.Runtime.ManagedBoundary.registerManagedCallbackSurface
-            name
-            Js.Runtime.ManagedBoundary.LegacyRawJsValueCompatibility
-            arity
-        |> ignore
-
-    if Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
-        baselineV3PromiseStateRef <- fun _ -> int64 Js.Runtime.Promise.StateResolved
-        baselineV3OsrEnterCallbackRef <- fun snapshotBits -> snapshotBits
-        baselineV3OsrMicrotaskFuncIdx <- None
-    else
-        baselineV3PromiseStateRef <- baselineV3PromiseStateCallback
-        baselineV3OsrEnterCallbackRef <- baselineV3OsrEnterCallback
-
-        registerLegacyRawSurface "BaselineV3OSR.enterSnapshot" 1
-        baselineV3OsrEnterDelegate <- BaselineV3OsrEnterDelegate(baselineV3OsrEnterCallback)
-        let funcAddr = writeUnaryTrampoline (Marshal.GetFunctionPointerForDelegate(baselineV3OsrEnterDelegate)) 16y
-        Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress "blv3_osr_enter_snapshot" funcAddr 1
-
-        registerLegacyRawSurface "BaselineV3OSR.traceAwaitState" 2
-        baselineV3AwaitTraceDelegate <- BaselineV3AwaitTraceDelegate(baselineV3AwaitTraceCallback)
-        let traceAddr = writeBinaryTrampoline (Marshal.GetFunctionPointerForDelegate(baselineV3AwaitTraceDelegate))
-        Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress "blv3_trace_await_state" traceAddr 2
-
-        registerLegacyRawSurface "BaselineV3OSR.promiseGetState" 1
-        baselineV3PromiseStateDelegate <- BaselineV3PromiseStateDelegate(baselineV3PromiseStateCallback)
-        let stateAddr = writeUnaryTrampoline (Marshal.GetFunctionPointerForDelegate(baselineV3PromiseStateDelegate)) 16y
-        Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress "blv3_promise_get_state_managed" stateAddr 1
-
-        registerLegacyRawSurface "BaselineV3OSR.promiseCreate" 1
-        baselineV3PromiseCreateDelegate <- BaselineV3PromiseStateDelegate(baselineV3PromiseCreateCallback)
-        let createAddr = writeUnaryTrampoline (Marshal.GetFunctionPointerForDelegate(baselineV3PromiseCreateDelegate)) 16y
-        Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress "blv3_promise_create_managed" createAddr 1
-
-        registerLegacyRawSurface "BaselineV3OSR.microtaskResume" 1
-        baselineV3OsrMicrotaskDelegate <- BaselineV3OsrMicrotaskDelegate(baselineV3OsrMicrotaskCallback)
-        let microAddr = writeUnaryTrampoline (Marshal.GetFunctionPointerForDelegate(baselineV3OsrMicrotaskDelegate)) 32y
-        baselineV3OsrMicrotaskFuncIdx <- Some (Js.Runtime.FuncTable.register microAddr)
-
-        Js.Compile.BaselineJIT3.clearBuiltinAddrCache()
-        eprintfn "  registered blv3_osr_enter_snapshot(1 params) @ 0x%X" funcAddr
-
 let initDynCompile (jit: JitCompiler) =
-    dynCompileJit <- Some jit
-    dynCompileCache <- System.Collections.Generic.Dictionary<string, CompiledFuncWithHeap>()
-    dynCompileNoopFactory <- None
-    if Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
-        registerNativeUndefinedBuiltin jit "dyn_compile" 1 |> ignore
-    else
-        if not (baselineV3Enabled()) then
-            match dynCompileFunc with
-            | Some compile ->
-                try
-                    dynCompileNoopFactory <- Some (getOrCompileDynamic jit compile "(function(){})")
-                    eprintfn "[dyn_compile] noop factory ready"
-                with ex ->
-                    eprintfn "[dyn_compile] noop factory init failed: %s" ex.Message
-            | None -> ()
-        dynCompileDelegate <- DynCompileDelegate(dynCompileCallback)
-        let callbackPtr = Marshal.GetFunctionPointerForDelegate(dynCompileDelegate)
-
-        // Assemble thin trampoline stub:
-        // Called as a 1-param builtin: [RSP+8] = argsArray (pushed by caller)
-        // Must sync R12 (allocPtr) to context before calling managed code,
-        // and reload R12 after (managed code may allocate).
-        let buf = CodeBuffer()
-        // Save callee-saved registers we use
-        buf.Emit(X64.push Reg.RBX)
-        // Save RSP for easy restore
-        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-        let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-        // Store R12 (allocPtr) to context: mov [R14 + allocPtrDisp], R12
-        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        // Load arg from [RBX+16] (RBX=RSP after push; [RBX]=saved RBX, [RBX+8]=retaddr, [RBX+16]=arg1)
-        // Note: can't use RSP directly as base register (x64 SIB encoding issue)
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-        // Force call-site alignment for managed callback entry regardless of caller state.
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(andImm32 Reg.RSP -16)
-        // Call managed callback
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-        buf.Emit(X64.callReg Reg.RAX)
-        // Result is in RAX
-        // Reload R12 from context: mov R12, [R14 + allocPtrDisp]
-        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-        // Restore RSP and RBX
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(X64.pop Reg.RBX)
-        // Return
-        buf.Emit(X64.ret ())
-        let code = buf.ToArray()
-        let addr = jit.WriteCode(code)
-        let funcAddr = int64 addr
-        Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress "dyn_compile" funcAddr 1
-        eprintfn "  registered dyn_compile(1 params) @ 0x%X" funcAddr
+    registerNativeUndefinedBuiltin jit "dyn_compile" 1 |> ignore
 
 // ============================================================================
 // Dynamic Import (import() expression support)
 // ============================================================================
 
-/// Delegate type for dynamic_import callback from JIT
-[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
-type DynImportDelegate = delegate of int64 -> int64
-
-/// Module fetcher callback — set by browser bridge to enable HTTP fetching
+/// Module fetcher callback retained for static module resolution setup;
+/// runtime import() is disabled until specifiers cross as primitive buffers.
 let mutable dynamicImportFetcher: (string -> string) option = None
 
-/// Module compile callback — set after compileModuleGraph is defined
-let mutable private dynImportCompileFunc: (JitCompiler -> Js.Compile.ModuleLoader.ResolvedModule list -> CompiledFuncWithHeap) option = None
+let clearModuleCache () = ()
 
-/// Prevent GC from collecting the delegate
-let mutable private dynImportDelegate: DynImportDelegate = null
-
-/// Cache of already-imported module namespace objects (URL → JS value).
-/// Ensures that `import('react')` called twice returns the same namespace.
-let private moduleCache = System.Collections.Generic.Dictionary<string, int64>()
-
-/// Clear module cache (called on navigation reset)
-let clearModuleCache () = moduleCache.Clear()
-
-/// Pinned buffer for saving ExceptionHandlerChain across dynamic import calls
-let private dynImportChainSaveBuf = Marshal.AllocHGlobal(8)
-do Marshal.WriteInt64(dynImportChainSaveBuf, 0L)
-
-/// Dynamic import callback — called from JIT trampoline
-/// Takes a URL string from JIT, fetches+compiles+executes the module graph,
-/// returns the module namespace object.
-let private dynImportCallback (urlVal: int64) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyRawJsValueUse "Compile.dynImportCallback"
-    try
-        let v = int32 urlVal
-        let tag = v &&& 7
-        if tag <> 0 || v = 0 then
-            eprintfn "[dynamic_import] arg is not a heap object (tag=%d)" tag
-            int64 Js.Value.Tagged.jsUndefined
-        else
-        let absPtr = nativeint (Js.Value.Tagged.heapAbsolute v)
-        let heapTag = Marshal.ReadByte(absPtr)
-        if heapTag <> 1uy then // not a string
-            eprintfn "[dynamic_import] arg is not a string (heapTag=%d)" heapTag
-            int64 Js.Value.Tagged.jsUndefined
-        else
-        let url = readJsString v
-        eprintfn "[dynamic_import] importing: %s" url
-        // Return cached namespace if already imported
-        match moduleCache.TryGetValue(url) with
-        | true, cached ->
-            eprintfn "[dynamic_import] returning cached module for %s" url
-            cached
-        | _ ->
-        match dynamicImportFetcher, dynCompileJit, dynImportCompileFunc with
-        | Some fetcher, Some jit, Some compileGraph ->
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-            let source = fetcher url
-            let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl url source fetcher
-            eprintfn "[dynamic_import] resolved %d modules:" modules.Length
-            for i in 0 .. modules.Length - 1 do
-                let m = modules.[i]
-                eprintfn "  [mod %d] %s" i m.Path
-                eprintfn "    exports: %s" (m.Exports |> Map.toList |> List.map fst |> String.concat ",")
-                eprintfn "    imports: %d  reExportStar: %d  reExportFrom: %d" m.Imports.Length m.ReExportStar.Length m.ReExportFrom.Length
-            let func = compileGraph jit modules
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-            ensureShapeCapacity (int (readCtx64 (int ContextOffsets.ShapeCount)) + 2048)
-            eprintfn "[dynamic_import] invoking compiled module..."
-            // Save and clear EntryRBP so module gets its own entry frame.
-            // Without this, abort path would unwind to the OUTER JIT activation,
-            // skipping the managed dynImportCallback frame entirely.
-            let savedEntryRBP = readCtx64 (int ContextOffsets.EntryRBP)
-            writeCtx64 (int ContextOffsets.EntryRBP) 0L
-            let result = func.Invoke(contextPtr)
-            // Restore EntryRBP
-            writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
-            eprintfn "[dynamic_import] invoke returned, result=0x%X" (uint64 result)
-            Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
-            // Check if module execution threw (abort path sets ExceptionValue)
-            let exnVal = readCtx64 (int ContextOffsets.ExceptionValue)
-            eprintfn "[dynamic_import] exnVal=0x%X chain=0x%X" (uint64 exnVal) (uint64 (readCtx64 (int ContextOffsets.ExceptionHandlerChain)))
-            if exnVal <> 0L then
-                eprintfn "[dynamic_import] module threw during execution (exnVal=0x%X)" (uint64 exnVal)
-                // Don't cache; trampoline will re-throw
-                result
-            else
-                moduleCache.[url] <- result
-                result
-        | _ ->
-            eprintfn "[dynamic_import] not configured (fetcher=%b jit=%b compile=%b)" dynamicImportFetcher.IsSome dynCompileJit.IsSome dynImportCompileFunc.IsSome
-            int64 Js.Value.Tagged.jsUndefined
-    with ex ->
-        eprintfn "[dynamic_import] EXCEPTION: %s" ex.Message
-        int64 Js.Value.Tagged.jsUndefined
-
-/// Initialize dynamic import infrastructure
 let initDynImport (jit: JitCompiler) =
-    if Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
-        registerNativeUndefinedBuiltin jit "dynamic_import" 1 |> ignore
-    else
-        dynImportDelegate <- DynImportDelegate(dynImportCallback)
-        let callbackPtr = Marshal.GetFunctionPointerForDelegate(dynImportDelegate)
-
-        // Trampoline: sync R12, save/clear ExceptionHandlerChain,
-        // call managed callback, restore chain, check for thrown exception.
-        // If module code threw (abort path), re-throw to caller's handler.
-        let buf = CodeBuffer()
-        buf.Emit(X64.push Reg.RBX)
-        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
-        let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
-        let exnChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
-        let exnValueDisp = int ContextOffsets.ExceptionValue - ContextSize
-        let chainSaveAddr = uint64 (int64 dynImportChainSaveBuf)
-        // Sync alloc ptr
-        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-        // Save ExceptionHandlerChain to pinned buffer (survives managed calls + JIT abort)
-        buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 exnChainDisp)
-        buf.Emit(X64.movImm64 Reg.RDX chainSaveAddr)
-        buf.Emit(movMemReg Reg.RDX Reg.RCX)
-        // Clear ExceptionHandlerChain so throws in module code take abort path
-        buf.Emit(X64.movImm64 Reg.RCX 0UL)
-        buf.Emit(movMemDisp32Reg Reg.R14 exnChainDisp Reg.RCX)
-        // Clear ExceptionValue so we can detect if module threw
-        buf.Emit(movMemDisp32Reg Reg.R14 exnValueDisp Reg.RCX)
-        // Load argument (specifier) from stack
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)
-        // Align stack for managed call
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(andImm32 Reg.RSP -16)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
-        buf.Emit(X64.callReg Reg.RAX)
-        // Reload alloc ptr
-        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-        // Restore ExceptionHandlerChain from pinned buffer
-        buf.Emit(X64.movImm64 Reg.RDX chainSaveAddr)
-        buf.Emit(movRegMem Reg.RCX Reg.RDX)
-        buf.Emit(movMemDisp32Reg Reg.R14 exnChainDisp Reg.RCX)
-        // Check if module code threw an exception (ExceptionValue != 0)
-        buf.Emit(X64.push Reg.RAX)  // save return value
-        buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 exnValueDisp)
-        buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
-        buf.Emit(X64.jneRel32 0)
-        let jneThrowPatch = buf.Position - 4
-        // No exception — normal return
-        buf.Emit(X64.pop Reg.RAX)
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(X64.pop Reg.RBX)
-        buf.Emit(X64.ret ())
-        // Exception path: re-throw to caller's handler via ThrowWithUnwind
-        let throwPos = buf.Position
-        buf.PatchInt32(jneThrowPatch, throwPos - (jneThrowPatch + 4))
-        buf.Emit(X64.pop Reg.RAX)  // discard saved return value
-        // RAX = exception value from context
-        buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
-        // Clear ExceptionValue (consumed)
-        buf.Emit(X64.push Reg.RCX)
-        buf.Emit(X64.movImm64 Reg.RCX 0UL)
-        buf.Emit(movMemDisp32Reg Reg.R14 exnValueDisp Reg.RCX)
-        buf.Emit(X64.pop Reg.RCX)
-        // Load handler chain (restored above)
-        buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 exnChainDisp)
-        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-        buf.Emit(X64.jeRel32 0)
-        let jeAbortPatch = buf.Position - 4
-        // Unwind to caller's catch handler
-        buf.Emit(movRegMemDisp8 Reg.R8 Reg.RDX 8y)    // handler address
-        buf.Emit(movRegMemDisp8 Reg.RBP Reg.RDX 16y)   // saved RBP
-        buf.Emit(movRegMem Reg.R9 Reg.RDX)              // prev handler
-        buf.Emit(movMemDisp32Reg Reg.R14 exnChainDisp Reg.R9)  // unlink handler
-        buf.Emit(movMemDisp32Reg Reg.R14 exnValueDisp Reg.RAX) // store exception value
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)         // RSP = handler frame
-        buf.Emit(jmpReg Reg.R8)                          // jump to catch handler
-        // Abort path (no handler) — return undefined, exception stays in context
-        let abortPos = buf.Position
-        buf.PatchInt32(jeAbortPatch, abortPos - (jeAbortPatch + 4))
-        buf.Emit(movMemDisp32Reg Reg.R14 exnValueDisp Reg.RAX) // keep exception in context
-        buf.Emit(X64.movImm64 Reg.RAX 3UL)              // return undefined
-        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
-        buf.Emit(X64.pop Reg.RBX)
-        buf.Emit(X64.ret ())
-        let code = buf.ToArray()
-        let addr = jit.WriteCode(code)
-        let funcAddr = int64 addr
-        Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress "dynamic_import" funcAddr 1
-        eprintfn "  registered dynamic_import(1 params) @ 0x%X" funcAddr
+    registerNativeUndefinedBuiltin jit "dynamic_import" 1 |> ignore
 
 // ============================================================================
 // TypeError Throw (property access on null/undefined)
@@ -8011,18 +5453,14 @@ let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithH
         let preview =
             if source.Length <= 180 then source
             else source.Substring(0, 180) + "..."
-        eprintfn "[compile-source] len=%d baselineV3=%s baselineV4=%s baselineGeneral=%s preview=%s"
+        eprintfn "[compile-source] len=%d baselineV4=%s preview=%s"
             source.Length
-            (string (baselineV3Enabled()))
             (string (baselineV4Enabled()))
-            (string (baselineV3GeneralEnabled()))
             (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
     let prev = useBaselineJIT
     useBaselineJIT <-
         if baselineV4Enabled() then
             true
-        elif baselineV3Enabled() then
-            prev || baselineV3GeneralEnabled()
         else
             not (directOptimizingEntryEnabled ())
     try
@@ -8060,13 +5498,7 @@ let compileUserWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncW
 let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
     let prev = useBaselineJIT
     let directOptimizing = directOptimizingEntryEnabled ()
-    let forceV3BuiltinAccess =
-        System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS") = "1"
-        && not (baselineV4Enabled())
-    let useBaselineBuiltinAccess =
-        baselineV4Enabled()
-        || forceV3BuiltinAccess
-        || (baselineV3Enabled() && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS") <> "0")
+    let useBaselineBuiltinAccess = baselineV4Enabled()
     useBaselineJIT <- useBaselineBuiltinAccess
     try
         let compile () =
@@ -8075,20 +5507,9 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
             let tParse = sw0.ElapsedMilliseconds
             if useBaselineJIT then
                 let compileShapes = createCompileShapeRegistry ()
-                if forceV3BuiltinAccess then
-                    eprintfn "[compileWithBuiltinAccess] parse=%dms baseline=v3" tParse
-                    compileBaselineAstDirectOrCps true jit compileShapes Js.Compile.BaselineJIT3.Script ast
-                else
-                    let jsIr =
-                        try
-                            ast |> Js.Compile.JsAstToJsIR.compileProgram
-                        with
-                        | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
-                            failwithf "baseline builtin-access compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
-                    let tIR = sw0.ElapsedMilliseconds
-                    eprintfn "[compileWithBuiltinAccess] parse=%dms JsIR=%dms" tParse (tIR - tParse)
-                    let largeSource = source.Length >= 500_000
-                    compileBaselineJsIrDirect jit compileShapes largeSource jsIr
+                let tIR = sw0.ElapsedMilliseconds
+                eprintfn "[compileWithBuiltinAccess] parse=%dms baselineV4=%dms" tParse (tIR - tParse)
+                compileBaselineAstOrHl true jit compileShapes ast
             else
                 let compileShapes = createCompileShapeRegistry ()
                 let prog =
@@ -8103,10 +5524,7 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
                 syncShapeTable compileShapes
                 let addr = compileProgramToMachineCode backend jit prog
                 Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
-        if useBaselineJIT && forceV3BuiltinAccess then
-            withB3CompileTimer (sprintf "baseline-v3.builtin-source len=%d" source.Length) compile
-        else
-            compile ()
+        compile ()
     finally
         useBaselineJIT <- prev
 
@@ -8121,41 +5539,12 @@ let private compilePageScriptCore (allowGlobalConstFold: bool) (jit: JitCompiler
             activeLazyJit <- Some jit
             let compileShapes = createCompileShapeRegistry ()
             let ast = parse source
-            if baselineV3Enabled() then
-                let preview =
-                    if source.Length <= 220 then source
-                    else source.Substring(0, 220) + "..."
-                eprintfn "[page-ast-v3] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-                compileBaselineAstDirectOrCps allowGlobalConstFold jit compileShapes Js.Compile.BaselineJIT3.Script ast
-            elif baselineV4JsIrEnabled () then
-                let preview =
-                    if source.Length <= 220 then source
-                    else source.Substring(0, 220) + "..."
-                eprintfn "[page-jsir-v4] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-                compileBaselineAstDirectOrCps allowGlobalConstFold jit compileShapes Js.Compile.BaselineJIT3.Script ast
-            elif not (baselineLegacyAvailable ()) then
-                let preview =
-                    if source.Length <= 220 then source
-                    else source.Substring(0, 220) + "..."
-                eprintfn "[page-ast-v3-fallback] legacy unavailable, using v3 for source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-                compileBaselineAstDirectOrCps allowGlobalConstFold jit compileShapes Js.Compile.BaselineJIT3.Script ast
-            else
-                let jsIr =
-                    try
-                        ast |> Js.Compile.JsAstToJsIR.compileProgram
-                    with
-                    | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
-                        failwithf "baseline page-script compile requires direct AST->JsIR lowering; unsupported construct: %s" ex.Message
-                let preview =
-                    if source.Length <= 220 then source
-                    else source.Substring(0, 220) + "..."
-                eprintfn "[page-jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-                let largeSource = source.Length >= 500_000
-                compileBaselineJsIrDirect jit compileShapes largeSource jsIr
-        if baselineV3Enabled() || (not (baselineLegacyAvailable ()) && not (baselineV4JsIrEnabled ())) then
-            withB3CompileTimer (sprintf "baseline-v3.page-source len=%d" source.Length) compile
-        else
-            compile ()
+            let preview =
+                if source.Length <= 220 then source
+                else source.Substring(0, 220) + "..."
+            eprintfn "[page-baseline-v4] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+            compileBaselineAstOrHl allowGlobalConstFold jit compileShapes ast
+        withBaselineCompileTimer (sprintf "baseline-v4.page-source len=%d" source.Length) compile
     finally
         useBaselineJIT <- prev
 
@@ -8283,9 +5672,6 @@ let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.Reso
         compileBaselineJsIrDirect jit compileShapes false jsIr
     finally
         useBaselineJIT <- prev
-
-// Wire up the dynamic import compilation function reference
-do dynImportCompileFunc <- Some compileModuleGraph
 
 // ============================================================================
 // IC Slow Path Compilation
@@ -8672,7 +6058,7 @@ let private emitAdapterRawCall (buf: CodeBuffer) (addr: int64) (argBytes: int) =
     emitReloadAllocPtrForAdapter buf
     buf.Emit(X64.movImm64 Reg.RAX (uint64 addr))
     buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.movsxd Reg.RAX)
     if argBytes > 0 then
         buf.Emit(X64.addImm32 Reg.RSP argBytes)
     emitPublishAllocPtrFromAdapter buf
@@ -8686,7 +6072,7 @@ let private emitAdapterRawCallAfterArgs (buf: CodeBuffer) (addr: int64) (argCoun
     emitReloadAllocPtrForAdapter buf
     buf.Emit(X64.movImm64 Reg.RAX (uint64 addr))
     buf.Emit(X64.callReg Reg.RAX)
-    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.movsxd Reg.RAX)
     if argCount > 0 then
         buf.Emit(X64.addImm32 Reg.RSP (argCount * 8))
     buf.Emit(X64.pop Reg.R13)
@@ -9879,8 +7265,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
     let entryRBPDisp = int ContextOffsets.EntryRBP - ContextSize
-    let allowTransientNonCallable =
-        System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
+    let allowTransientNonCallable = false
     let diagBadFnSentinel =
         System.Environment.GetEnvironmentVariable("JS_FN_APPLY_BADFN_SENTINEL") = "1"
     let diagOkSentinel =
@@ -10693,23 +8078,6 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
 
 /// Cached delegate for calling microtask closures from managed code
 let mutable private microtaskCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedFnApplyCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedClosureCaller0Delegate: CompiledFuncWithHeap option = None
-let mutable private managedClosureCaller1Delegate: CompiledFuncWithHeap option = None
-let mutable private managedClosureCaller2Delegate: CompiledFuncWithHeap option = None
-let mutable private managedMethodArrPushCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedMethodArrPopCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedMethodArrShiftCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedMethodArrUnshiftCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedMethodStrSplitCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedObjGetByNameCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedObjSetPropCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedObjSetByValCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedArrAllocCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedArrGetCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedArrSetCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedArrLenCallerDelegate: CompiledFuncWithHeap option = None
-let mutable private managedInvokeAccessorGetterDelegate: CompiledFuncWithHeap option = None
 let mutable private nativeMicrotaskCheckpointDelegate: CompiledFuncWithHeap option = None
 let mutable private nativeMicrotaskCheckpointBuiltinAddr: int64 option = None
 
@@ -10987,1260 +8355,9 @@ let private compileNativeMicrotaskCheckpoint (jit: JitCompiler) : unit =
 let initEventLoopBoundary (jit: JitCompiler) : unit =
     compileNativeMicrotaskCheckpoint jit
 
-let private compileManagedClosureCaller (jit: JitCompiler) (arity: int) : int64 =
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-    let fnDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let thisDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let arg0Disp = int ContextOffsets.AccessorSetterValue - ctxSize
-    let arg1Disp = int ContextOffsets.AccessorSetterFn - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-    let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 fnDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp)
-    if arity >= 1 then buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 arg0Disp)
-    if arity >= 2 then buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arg1Disp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-
-    buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
-    buf.Emit(andImm32 Reg.RAX 7)
-    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
-    let jnzSkipPos = buf.Position
-    buf.Emit(X64.jneRel32 0)
-    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
-    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
-    buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])
-    buf.Emit([| 0x75uy; 0x0Buy |])
-    buf.Emit(movReg32MemDisp8 Reg.RBX Reg.RSI 4y)
-    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
-    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
-    buf.Emit([| 0xEBuy; 0xF0uy |])
-    buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])
-    buf.Emit(andImm32 Reg.RSI -8)
-    buf.Emit(X64.movImm64 Reg.RAX funcTableBase)
-    buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)
-    buf.Emit(movRegMem Reg.RSI Reg.RSI)
-
-    let pushBytes = (arity + 3) * 8
-    buf.Emit(X64.movRegReg Reg.RAX Reg.R15)
-    buf.Emit(X64.subImm32 Reg.RAX pushBytes)
-    buf.Emit(andImm32 Reg.RAX 0xF)
-    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
-    let jzPadPos = buf.Position
-    buf.Emit(X64.jeRel32 0)
-    buf.Emit(X64.push Reg.RAX)
-    let noPadPos = buf.Position
-    buf.PatchInt32(jzPadPos + 2, noPadPos - (jzPadPos + 6))
-
-    // JS values are 32-bit tagged payloads in 64-bit stack slots. Ensure the
-    // high half is not stale when the callee reloads stack params as 64-bit.
-    buf.Emit(X64.truncate32 Reg.RBX)
-    buf.Emit(X64.truncate32 Reg.RCX)
-    if arity >= 1 then buf.Emit(X64.truncate32 Reg.RDX)
-    if arity >= 2 then buf.Emit(X64.truncate32 Reg.R8)
-    if arity >= 2 then buf.Emit(X64.push Reg.R8)
-    if arity >= 1 then buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (arity + 1)))
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(callReg Reg.RSI)
-    buf.Emit(X64.truncate32 Reg.RAX)
-
-    let skipPos = buf.Position
-    buf.PatchInt32(jnzSkipPos + 2, skipPos - (jnzSkipPos + 6))
-
-    // Do not rely on the callee preserving R15: JIT code uses its own internal
-    // convention. Restore this trampoline's post-save stack position from RBP.
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.subImm32 Reg.RSP 40)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.pop Reg.RBX)
-    // Callee may have advanced context[0]; reload authoritative alloc ptr.
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    let del = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr)
-    match arity with
-    | 0 -> managedClosureCaller0Delegate <- Some del
-    | 1 -> managedClosureCaller1Delegate <- Some del
-    | 2 -> managedClosureCaller2Delegate <- Some del
-    | _ -> failwithf "Unsupported managed closure caller arity: %d" arity
-    printfn "  compiled managed_closure_caller$arity=%d (%d bytes) @ 0x%X" arity code.Length funcAddr
-    funcAddr
-
-/// Managed-callable helper that reads fn/thisArg/argsArray from context and invokes fn_apply.
-/// Uses AccessorGetterFn=this function, AccessorThisObj=thisArg, AccessorSetterValue=argsArray.
-let private compileManagedFnApplyCaller (jit: JitCompiler) : int64 =
-    let fnApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "fn_apply"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let fnDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let thisDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let argsDisp = int ContextOffsets.AccessorSetterValue - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.RBX Reg.R14 fnDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 thisDisp)
-    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 argsDisp)
-
-    // Push builtin args for fn_apply: fn, thisArg, argsArray.
-    // SysV requires RSP to be 16-byte aligned before CALL.  Entry RSP is
-    // 8 mod 16 (post-CALL).  The 6 callee-saved pushes (48 bytes = 0 mod 16)
-    // leave RSP at 8 mod 16; the 3 arg pushes (24 bytes = 8 mod 16) bring it
-    // back to 0 mod 16 — exactly what SysV requires before the CALL.  An
-    // earlier "pad push" was added under the mistaken belief that the
-    // prologue ended 16-aligned; it actually misaligned RSP by 8 bytes,
-    // which crashed libcoreclr's caller-saved XMM-spill thunk under deeper
-    // recursive call chains (the MOVDQA at the helper expects RSP & 0xF = 0).
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    // Restore to the post-prologue stack shape directly from RBP instead of R15.
-    // The downstream JS call path is not a safe place to depend on R15 preservation.
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.subImm32 Reg.RSP 40)
-    // fn_apply may refresh the authoritative allocPtr in context while preserving
-    // the caller's callee-saved R12. Reload it here instead of writing stale R12 back.
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.pop Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedFnApplyCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    printfn "  compiled managed_fn_apply_caller (%d bytes) @ 0x%X" code.Length funcAddr
-    funcAddr
-
-let invokeFnApplyManaged (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) (argsArrayBits: int64) : int64 =
-    Js.Runtime.ManagedBoundary.recordLegacyManagedToJitUse "Compile.invokeFnApplyManaged"
-    let traceManagedToJit = System.Environment.GetEnvironmentVariable("JS_MANAGED_TO_JIT_TRACE") = "1"
-    let fatalManagedToJit = System.Environment.GetEnvironmentVariable("JS_MANAGED_TO_JIT_FATAL") = "1"
-    if traceManagedToJit || fatalManagedToJit then
-        eprintfn "[managed-to-jit] invokeFnApplyManaged fn=0x%X this=0x%X args=0x%X" (uint64 fnBits) (uint64 thisArgBits) (uint64 argsArrayBits)
-    if fatalManagedToJit then
-        failwith "Managed-to-JIT invokeFnApplyManaged reached"
-    let caller =
-        match managedFnApplyCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedFnApplyCaller jit |> ignore
-            managedFnApplyCallerDelegate.Value
-    let ftIdxNameHint (idx: int) =
-        match ftIdxToName.TryGetValue(idx) with
-        | true, n -> n
-        | _ ->
-            match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
-            | true, n -> n
-            | _ ->
-                match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
-                | true, n -> n
-                | _ ->
-                    match Js.Compile.BaselineJIT3.tryGetTierUpFunctionInfo idx with
-                    | Some info -> info.Name
-                    | None -> "<unknown>"
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_APPLY") = "1" then
-        let mutable traced = false
-        if Js.Value.Tagged.isHeap (int32 fnBits) then
-            let tag = int (Js.Value.Tagged.readHeapTagVal (int32 fnBits))
-            if tag = 3 then
-                let absPtr = nativeint (int64 (Js.Value.Tagged.heapBase) + fnBits)
-                let funcIdxSmi = Marshal.ReadInt32(absPtr + 4n)
-                let funcIdx = funcIdxSmi >>> 3
-                let companionBits = int64 (Marshal.ReadInt32(absPtr + 8n))
-                let nameBits = int64 (Marshal.ReadInt32(absPtr + 12n))
-                let codeAddr = Js.Runtime.FuncTable.lookup funcIdx
-                let codeLabel =
-                    match findFuncLabelForAddress codeAddr with
-                    | Some (label, _, _, _) -> label
-                    | None -> "<nolabel>"
-                let codeBytes =
-                    try
-                        [0..11]
-                        |> List.map (fun i -> Marshal.ReadByte(nativeint codeAddr + nativeint i) |> int |> sprintf "%02X")
-                        |> String.concat " "
-                    with _ ->
-                        "<byte-read-failed>"
-                let describeBits (bits: int64) =
-                    let raw = int32 bits
-                    if raw = int32 Js.Value.Tagged.jsUndefined then "undefined"
-                    elif raw = int32 Js.Value.Tagged.jsNull then "null"
-                    elif Js.Value.Tagged.isSmi raw then sprintf "smi(%d)" (raw >>> 3)
-                    elif Js.Value.Tagged.isHeap raw then
-                        let htag = int (Js.Value.Tagged.readHeapTagVal raw)
-                        if htag = 1 || htag = 2 then
-                            try
-                                sprintf "str(%s)" (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits raw))
-                            with _ -> sprintf "heap(tag=%d,bits=%d)" htag bits
-                        else
-                            sprintf "heap(tag=%d,bits=%d)" htag bits
-                    else sprintf "raw(%d)" bits
-                let describeArray (bits: int64) =
-                    let raw = int32 bits
-                    if Js.Value.Tagged.isHeap raw then
-                        try
-                            let abs = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
-                            let header = Marshal.ReadInt32(abs)
-                            let htag = header &&& 0xFF
-                            let len = (header >>> 16) &&& 0xFFFF
-                            sprintf "tag=%d len=%d header=0x%X" htag len header
-                        with _ -> "array-read-failed"
-                    else "nonheap"
-                eprintfn "[bre-apply] fn=%d funcIdx=%d name=%s label=%s code=0x%X bytes=%s this=%d args=%d argsMeta=%s companion=%s nameVal=%s"
-                    fnBits funcIdx (ftIdxNameHint funcIdx) codeLabel codeAddr codeBytes thisArgBits argsArrayBits
-                    (describeArray argsArrayBits) (describeBits companionBits) (describeBits nameBits)
-                traced <- true
-        if not traced then
-            eprintfn "[bre-apply] fn=%d nonclosure this=%d args=%d" fnBits thisArgBits argsArrayBits
-    let savedFn = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedThis = readCtx64 (int ContextOffsets.AccessorThisObj)
-    let savedArgs = readCtx64 (int ContextOffsets.AccessorSetterValue)
-    let savedEntryRBP = readCtx64 (int ContextOffsets.EntryRBP)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) fnBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) thisArgBits
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) argsArrayBits
-        writeCtx64 (int ContextOffsets.ExceptionValue) 0L
-        writeCtx64 (int ContextOffsets.EntryRBP) 0L
-        let result = caller.Invoke(contextPtr)
-        Js.Runtime.Heap.syncWithJitAllocPtr (readCtx (int ContextOffsets.AllocPtr))
-        let exnVal = readCtx64 (int ContextOffsets.ExceptionValue)
-        writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
-        if exnVal <> 0L then int64 Js.Value.Tagged.jsUndefined else result
-    finally
-        writeCtx64 (int ContextOffsets.EntryRBP) savedEntryRBP
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedFn
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArgs
-
-let invokeClosureCallManaged0 (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) : int64 =
-    let caller =
-        match managedClosureCaller0Delegate with
-        | Some d -> d
-        | None ->
-            compileManagedClosureCaller jit 0 |> ignore
-            managedClosureCaller0Delegate.Value
-    let savedFn = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedThis = readCtx64 (int ContextOffsets.AccessorThisObj)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) fnBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) thisArgBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedFn
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
-
-let invokeClosureCallManaged1 (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) (arg0Bits: int64) : int64 =
-    let caller =
-        match managedClosureCaller1Delegate with
-        | Some d -> d
-        | None ->
-            compileManagedClosureCaller jit 1 |> ignore
-            managedClosureCaller1Delegate.Value
-    let savedFn = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedThis = readCtx64 (int ContextOffsets.AccessorThisObj)
-    let savedArg0 = readCtx64 (int ContextOffsets.AccessorSetterValue)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) fnBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) thisArgBits
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) arg0Bits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedFn
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArg0
-
-let invokeClosureCallManaged2 (jit: JitCompiler) (fnBits: int64) (thisArgBits: int64) (arg0Bits: int64) (arg1Bits: int64) : int64 =
-    let caller =
-        match managedClosureCaller2Delegate with
-        | Some d -> d
-        | None ->
-            compileManagedClosureCaller jit 2 |> ignore
-            managedClosureCaller2Delegate.Value
-    let savedFn = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedThis = readCtx64 (int ContextOffsets.AccessorThisObj)
-    let savedArg0 = readCtx64 (int ContextOffsets.AccessorSetterValue)
-    let savedArg1 = readCtx64 (int ContextOffsets.AccessorSetterFn)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) fnBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) thisArgBits
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) arg0Bits
-        writeCtx64 (int ContextOffsets.AccessorSetterFn) arg1Bits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedFn
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedThis
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedArg0
-        writeCtx64 (int ContextOffsets.AccessorSetterFn) savedArg1
-
-let invokeAccessorGetterManaged (jit: JitCompiler) : int64 =
-    let caller =
-        match managedInvokeAccessorGetterDelegate with
-        | Some d -> d
-        | None ->
-            compileInvokeAccessorGetter jit |> ignore
-            let addr = Js.Runtime.BuiltinRegistry.getAddress "invoke_accessor_getter"
-            let d = Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint addr)
-            managedInvokeAccessorGetterDelegate <- Some d
-            d
-    caller.Invoke(contextPtr)
-
-do invokeAccessorGetterManagedRef <- Some invokeAccessorGetterManaged
-do invokeFnApplyManagedRef <- Some invokeFnApplyManaged
-
-let invokeBridgeAddClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
-    domAddClassCallback handleBits classBits
-
-let invokeBridgeHasClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
-    domHasClassCallback handleBits classBits
-
-let invokeBridgeRemoveClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
-    domRemoveClassCallback handleBits classBits
-
-let invokeBridgeToggleClassManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
-    domToggleClassCallback handleBits classBits
-
-let invokeBridgeSetStyleManaged (_jit: JitCompiler) (handleBits: int64) (nameBits: int64) (valueBits: int64) : int64 =
-    domSetStyleCallback handleBits nameBits valueBits
-
-let invokeBridgeGetClassNameManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
-    domGetClassNameCallback handleBits
-
-let invokeBridgeSetClassNameManaged (_jit: JitCompiler) (handleBits: int64) (classBits: int64) : int64 =
-    domSetClassNameCallback handleBits classBits
-
-let invokeBridgeGetTextContentManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
-    domGetTextContentCallback handleBits
-
-let invokeBridgeSetTextContentManaged (_jit: JitCompiler) (handleBits: int64) (textBits: int64) : int64 =
-    domSetTextContentCallback handleBits textBits
-
-let invokeBridgeFirstChildManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
-    domGetFirstChildCallback handleBits
-
-let invokeBridgeNextSiblingManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
-    domGetNextSiblingCallback handleBits
-
-let invokeBridgeIsElementManaged (_jit: JitCompiler) (handleBits: int64) : int64 =
-    domIsElementCallback handleBits
-
-/// Managed-callable helper that reads arr/value from context and invokes method_arr_push.
-/// Uses AccessorGetterFn=arr, AccessorThisObj=value.
-let private compileManagedMethodArrPushCaller (jit: JitCompiler) : int64 =
-    let pushAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_push"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let valueDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 valueDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 pushAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedMethodArrPushCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeMethodArrPushManaged (jit: JitCompiler) (arrBits: int64) (valueBits: int64) : int64 =
-    let caller =
-        match managedMethodArrPushCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedMethodArrPushCaller jit |> ignore
-            managedMethodArrPushCallerDelegate.Value
-    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedValue = readCtx64 (int ContextOffsets.AccessorThisObj)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) valueBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedValue
-
-/// Managed-callable helper that reads arr from context and invokes method_arr_pop.
-let private compileManagedMethodArrPopCaller (jit: JitCompiler) : int64 =
-    let popAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_pop"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 popAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedMethodArrPopCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeMethodArrPopManaged (jit: JitCompiler) (arrBits: int64) : int64 =
-    let caller =
-        match managedMethodArrPopCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedMethodArrPopCaller jit |> ignore
-            managedMethodArrPopCallerDelegate.Value
-    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
-
-/// Managed-callable helper that reads arr from context and invokes method_arr_shift.
-let private compileManagedMethodArrShiftCaller (jit: JitCompiler) : int64 =
-    let shiftAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_shift"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 shiftAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedMethodArrShiftCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeMethodArrShiftManaged (jit: JitCompiler) (arrBits: int64) : int64 =
-    let caller =
-        match managedMethodArrShiftCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedMethodArrShiftCaller jit |> ignore
-            managedMethodArrShiftCallerDelegate.Value
-    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
-
-/// Managed-callable helper that reads str/sep from context and invokes method_str_split.
-let private compileManagedMethodStrSplitCaller (jit: JitCompiler) : int64 =
-    let splitAddr = Js.Runtime.BuiltinRegistry.getAddress "method_str_split"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let strDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let sepDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 strDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 sepDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 splitAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedMethodStrSplitCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeMethodStrSplitManaged (jit: JitCompiler) (strBits: int64) (sepBits: int64) : int64 =
-    let caller =
-        match managedMethodStrSplitCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedMethodStrSplitCaller jit |> ignore
-            managedMethodStrSplitCallerDelegate.Value
-    let savedStr = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedSep = readCtx64 (int ContextOffsets.AccessorThisObj)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) strBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) sepBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedStr
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedSep
-
-/// Managed-callable helper that reads arr/value from context and invokes method_arr_unshift.
-let private compileManagedMethodArrUnshiftCaller (jit: JitCompiler) : int64 =
-    let unshiftAddr = Js.Runtime.BuiltinRegistry.getAddress "method_arr_unshift"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let valueDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 valueDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 unshiftAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedMethodArrUnshiftCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeMethodArrUnshiftManaged (jit: JitCompiler) (arrBits: int64) (valueBits: int64) : int64 =
-    let caller =
-        match managedMethodArrUnshiftCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedMethodArrUnshiftCaller jit |> ignore
-            managedMethodArrUnshiftCallerDelegate.Value
-    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedValue = readCtx64 (int ContextOffsets.AccessorThisObj)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) valueBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedValue
-
-let private compileManagedObjGetByNameCaller (jit: JitCompiler) : int64 =
-    let getAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_get_by_name"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let objDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let nameDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 objDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 nameDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 getAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedObjGetByNameCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeObjGetByNameManaged (jit: JitCompiler) (objBits: int64) (nameBits: int64) : int64 =
-    let caller =
-        match managedObjGetByNameCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedObjGetByNameCaller jit |> ignore
-            managedObjGetByNameCallerDelegate.Value
-    let savedObj = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedName = readCtx64 (int ContextOffsets.AccessorThisObj)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) objBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) nameBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedObj
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedName
-
-let mutable private managedObjGetByValCallerDelegate: CompiledFuncWithHeap option = None
-
-let private compileManagedObjGetByValCaller (jit: JitCompiler) : int64 =
-    let getAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_get_by_val"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let objDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let keyDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 objDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 keyDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 getAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedObjGetByValCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeObjGetByValManaged (jit: JitCompiler) (objBits: int64) (keyBits: int64) : int64 =
-    let caller =
-        match managedObjGetByValCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedObjGetByValCaller jit |> ignore
-            managedObjGetByValCallerDelegate.Value
-    let savedObj = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedKey = readCtx64 (int ContextOffsets.AccessorThisObj)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) objBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) keyBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedObj
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedKey
-
-let private compileManagedObjSetPropCaller (jit: JitCompiler) : int64 =
-    let setAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_set_prop"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let objDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let nameDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let valueDisp = int ContextOffsets.AccessorSetterValue - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 objDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 nameDisp)
-    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 valueDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 setAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedObjSetPropCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeObjSetPropManaged (jit: JitCompiler) (objBits: int64) (nameBits: int64) (valueBits: int64) : int64 =
-    let caller =
-        match managedObjSetPropCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedObjSetPropCaller jit |> ignore
-            managedObjSetPropCallerDelegate.Value
-    let savedObj = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedName = readCtx64 (int ContextOffsets.AccessorThisObj)
-    let savedValue = readCtx64 (int ContextOffsets.AccessorSetterValue)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) objBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) nameBits
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) valueBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedObj
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedName
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedValue
-
-let private compileManagedObjSetByValCaller (jit: JitCompiler) : int64 =
-    let setAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_set_by_val"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let objDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let keyDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let valueDisp = int ContextOffsets.AccessorSetterValue - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 objDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 keyDisp)
-    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 valueDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 setAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedObjSetByValCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeObjSetByValManaged (jit: JitCompiler) (objBits: int64) (keyBits: int64) (valueBits: int64) : int64 =
-    let caller =
-        match managedObjSetByValCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedObjSetByValCaller jit |> ignore
-            managedObjSetByValCallerDelegate.Value
-    let savedObj = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedKey = readCtx64 (int ContextOffsets.AccessorThisObj)
-    let savedValue = readCtx64 (int ContextOffsets.AccessorSetterValue)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) objBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) keyBits
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) valueBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedObj
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedKey
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedValue
-
-do invokeObjSetByValManagedRef <- Some invokeObjSetByValManaged
-
-let private compileManagedArrAllocCaller (jit: JitCompiler) : int64 =
-    let allocAddr = Js.Runtime.BuiltinRegistry.getAddress "arr_alloc"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let lenDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 lenDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 allocAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedArrAllocCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeArrAllocManaged (jit: JitCompiler) (length: int) : int64 =
-    let caller =
-        match managedArrAllocCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedArrAllocCaller jit |> ignore
-            managedArrAllocCallerDelegate.Value
-    let savedLen = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let lenBits = int64 (Js.Value.Tagged.mkSmi length)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) lenBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedLen
-
-let private compileManagedArrGetCaller (jit: JitCompiler) : int64 =
-    let getAddr =
-        match rawArrGetBuiltinAddr with
-        | Some addr -> addr
-        | None -> Js.Runtime.BuiltinRegistry.getAddress "arr_get"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let idxDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 idxDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 getAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedArrGetCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeArrGetManaged (jit: JitCompiler) (arrBits: int64) (index: int) : int64 =
-    let caller =
-        match managedArrGetCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedArrGetCaller jit |> ignore
-            managedArrGetCallerDelegate.Value
-    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedIdx = readCtx64 (int ContextOffsets.AccessorThisObj)
-    let idxBits = int64 (Js.Value.Tagged.mkSmi index)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) idxBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedIdx
-do invokeArrGetManagedRef <- Some invokeArrGetManaged
-do invokeArrAllocManagedRef <- Some invokeArrAllocManaged
-
-let private compileManagedArrSetCaller (jit: JitCompiler) : int64 =
-    let setAddr =
-        match rawArrSetBuiltinAddr with
-        | Some addr -> addr
-        | None -> Js.Runtime.BuiltinRegistry.getAddress "arr_set"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let arrDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let idxDisp = int ContextOffsets.AccessorThisObj - ctxSize
-    let valueDisp = int ContextOffsets.AccessorSetterValue - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 arrDisp)
-    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 idxDisp)
-    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 valueDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 setAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedArrSetCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeArrSetManaged (jit: JitCompiler) (arrBits: int64) (index: int) (valueBits: int64) : int64 =
-    let caller =
-        match managedArrSetCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedArrSetCaller jit |> ignore
-            managedArrSetCallerDelegate.Value
-    let savedArr = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    let savedIdx = readCtx64 (int ContextOffsets.AccessorThisObj)
-    let savedValue = readCtx64 (int ContextOffsets.AccessorSetterValue)
-    let idxBits = int64 (Js.Value.Tagged.mkSmi index)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) arrBits
-        writeCtx64 (int ContextOffsets.AccessorThisObj) idxBits
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) valueBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedArr
-        writeCtx64 (int ContextOffsets.AccessorThisObj) savedIdx
-        writeCtx64 (int ContextOffsets.AccessorSetterValue) savedValue
-do invokeArrSetManagedRef <- Some invokeArrSetManaged
-
-let private compileManagedArrLenCaller (jit: JitCompiler) : int64 =
-    let lengthAddr =
-        match rawArrLenBuiltinAddr with
-        | Some addr -> addr
-        | None -> Js.Runtime.BuiltinRegistry.getAddress "arr_len_smi"
-    let buf = CodeBuffer()
-    let ctxSize = ContextSize
-
-    buf.Emit(X64.push Reg.RBP)
-    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    buf.Emit(X64.push Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.R14)
-    buf.Emit(X64.push Reg.R15)
-
-    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
-    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-
-    let valueDisp = int ContextOffsets.AccessorGetterFn - ctxSize
-    let allocDisp = int ContextOffsets.AllocPtr - ctxSize
-
-    buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 valueDisp)
-
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
-    buf.Emit(X64.push Reg.RAX)
-    buf.Emit(X64.push Reg.R8)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 lengthAddr))
-    buf.Emit(X64.callReg Reg.RAX)
-
-    buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
-
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.pop Reg.R14)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.pop Reg.R12)
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.pop Reg.RBP)
-    buf.Emit(X64.ret ())
-
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
-    let funcAddr = int64 addr
-    managedArrLenCallerDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint funcAddr))
-    funcAddr
-
-let invokeArrLenManaged (jit: JitCompiler) (valueBits: int64) : int64 =
-    let caller =
-        match managedArrLenCallerDelegate with
-        | Some d -> d
-        | None ->
-            compileManagedArrLenCaller jit |> ignore
-            managedArrLenCallerDelegate.Value
-    let savedValue = readCtx64 (int ContextOffsets.AccessorGetterFn)
-    try
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) valueBits
-        caller.Invoke(contextPtr)
-    finally
-        writeCtx64 (int ContextOffsets.AccessorGetterFn) savedValue
-
 let resetProcessLocalRuntimeAdaptersForTesting () =
-    rawArrGetBuiltinAddr <- None
-    rawArrSetBuiltinAddr <- None
-    rawArrLenBuiltinAddr <- None
-    numToStrDelegate <- null
     numToStrTrampolineAddr <- 0L
-    dynCompileJit <- None
-    dynCompileDelegate <- null
-    dynCompileCache <- System.Collections.Generic.Dictionary<string, CompiledFuncWithHeap>()
-    dynCompileNoopFactory <- None
-    dynImportDelegate <- null
-    moduleCache.Clear()
-    baselineV3OsrEnterDelegate <- null
-    baselineV3AwaitTraceDelegate <- null
-    baselineV3PromiseStateDelegate <- null
-    baselineV3PromiseCreateDelegate <- null
-    baselineV3OsrMicrotaskDelegate <- null
-    baselineV3OsrJit <- None
-    baselineV3OsrMicrotaskFuncIdx <- None
-    osrEnterCount <- 0L
     microtaskCallerDelegate <- None
-    managedFnApplyCallerDelegate <- None
-    managedClosureCaller0Delegate <- None
-    managedClosureCaller1Delegate <- None
-    managedClosureCaller2Delegate <- None
-    managedMethodArrPushCallerDelegate <- None
-    managedMethodArrPopCallerDelegate <- None
-    managedMethodArrShiftCallerDelegate <- None
-    managedMethodArrUnshiftCallerDelegate <- None
-    managedMethodStrSplitCallerDelegate <- None
-    managedObjGetByNameCallerDelegate <- None
-    managedObjSetPropCallerDelegate <- None
-    managedObjSetByValCallerDelegate <- None
-    managedArrAllocCallerDelegate <- None
-    managedArrGetCallerDelegate <- None
-    managedArrSetCallerDelegate <- None
-    managedArrLenCallerDelegate <- None
-    managedInvokeAccessorGetterDelegate <- None
     nativeMicrotaskCheckpointDelegate <- None
     nativeMicrotaskCheckpointBuiltinAddr <- None
 
@@ -12434,10 +8551,9 @@ let initializeIC (jit: JitCompiler) =
     let proxyPrepareGetCallAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_prepare_get_call"
     let proxyPrepareSetCallAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_prepare_set_call"
     compileBatchBuiltins jit [
-        for b in createBaselineV3NamedAccessBuiltins objGetByNameAddr objSetPropAddr proxyPrepareGetCallAddr proxyPrepareSetCallAddr fnApplyAddr invokeAccessorGetterAddr invokeAccessorSetterAddr do
+        for b in createBaselineNamedAccessBuiltins objGetByNameAddr objSetPropAddr proxyPrepareGetCallAddr proxyPrepareSetCallAddr fnApplyAddr invokeAccessorGetterAddr invokeAccessorSetterAddr do
             yield (b, List.length b.Parameters)
     ]
-    compileManagedFnApplyCaller jit |> ignore
     initEventLoopBoundary jit
     // Compile to_primitive_string (walks prototype chain, returns toString closure or 0)
     let toPrimStrAddr = compileSingleBuiltin jit (createToPrimitiveStringBuiltin ctxAddr) 1
@@ -12446,6 +8562,8 @@ let initializeIC (jit: JitCompiler) =
     // Compile to_primitive_number (walks prototype chain, returns valueOf closure or 0)
     let toPrimNumAddr = compileSingleBuiltin jit (createToPrimitiveNumberBuiltin ctxAddr) 1
     Js.IR.LowCodeGen.setToPrimNum toPrimNumAddr
+    let jsAddSlowAddr = Js.Runtime.BuiltinRegistry.getAddress "js_add_slow"
+    compileSingleBuiltin jit (createJsAddSlowRuntimeBuiltin fnApplyAddr jsAddSlowAddr) 2 |> ignore
 
 // ============================================================================
 // Demo
@@ -12499,7 +8617,6 @@ let initHeapState () =
     // Migrate context to heap's context prefix (immediately before heap memory)
     // After this, contextPtr = heap.ContextBase = heapBase - 192
     migrateContextToHeap heap.ContextBase
-    Js.Object.JsObject.contextBaseAddr <- heap.ContextBase
     let allocPtr = heap.FreePtr()
     let heapBase = heap.HeapBase
     printfn "Heap initialized. AllocPtr = 0x%X, HeapBase = 0x%X, ContextBase = 0x%X" allocPtr heapBase heap.ContextBase
@@ -12511,6 +8628,9 @@ let initHeapState () =
     clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()
     Js.Runtime.Context.initNativeDynamicPropertyTable()
+    // Static registry shapes occupy reserved low table indexes. Seed them before
+    // runtime allocation so JIT-created shapes cannot overwrite base descriptors.
+    syncShapeTable Js.Object.Shape.registry
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
     // Initialize validity cells for proto IC caching
@@ -12534,7 +8654,6 @@ let initHeapState () =
 let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     // Point context at this heap's context prefix
     migrateContextToHeap heap.ContextBase
-    Js.Object.JsObject.contextBaseAddr <- heap.ContextBase
     let allocPtr = heap.FreePtr()
     let heapBase = heap.HeapBase
     writeCtx(int ContextOffsets.AllocPtr) allocPtr
@@ -12545,6 +8664,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()
     Js.Runtime.Context.initNativeDynamicPropertyTable()
+    syncShapeTable Js.Object.Shape.registry
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
     writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
@@ -12788,7 +8908,7 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
         System.Console.Out.Write(consStr)
         System.Console.Out.Flush()
     // Return raw JIT result (32-bit tagged value, zero-extended to int64)
-    // Callers use int32 truncation for JsValue.FromBits, or jitValueToAbsolute for pointers
+    // Callers either truncate raw tagged bits or convert heap offsets to absolute pointers.
     result
 
 let runWithHeap (func: CompiledFuncWithHeap) : int64 =

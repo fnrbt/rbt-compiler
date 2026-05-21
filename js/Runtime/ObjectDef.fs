@@ -7,14 +7,12 @@ module Js.Runtime.ObjectDef
 open System
 open System.Collections.Generic
 open System.Runtime.InteropServices
-open System.Text.RegularExpressions
 open Microsoft.FSharp.Quotations
 open Js.Value.Tagged
 open Js.Runtime.Context
 open Js.Runtime.Heap
 open Js.Runtime.JsEntityDef
 open Js.Compile
-open Js.Object.JsObject
 open Js.QuoteLang.TypedPtr
 open Js.QuoteLang.QuoteLang
 
@@ -35,8 +33,8 @@ module PropertyFlags =
     let method_ = create true false true
     let frozen = create false false false
 
-    let internal rawDescriptorBits (PropertyFlags bits) =
-        ((bits &&& 0x7F) ||| 0x80) <<< 16
+    let internal rawFlags (PropertyFlags bits) =
+        bits &&& 0x7F
 
 type PropertySpec = {
     Name: string
@@ -61,8 +59,6 @@ type ObjectSpec = {
     Properties: PropertySpec list
 }
 
-type JsMethod = int64 -> int64 array -> int64
-
 type NativeBuiltinMethodSpec =
     | NativeBuiltin0 of name: string * builtinName: string
     | NativeBuiltin1 of name: string * builtinName: string
@@ -82,12 +78,12 @@ type NativeMethodBody =
     | Quote2 of quotation: Expr<Val -> Val -> Val -> int64>
 
 let mutable private propertyNameValueCache = Collections.Generic.Dictionary<string, int64>()
-let mutable private createGeneratorIteratorObjectImpl : (int64 -> int64 -> int64 -> int64) option = None
-
-let createGeneratorIteratorObject (genStateBits: int64) (bodyBits: int64) (thisBits: int64) =
-    match createGeneratorIteratorObjectImpl with
-    | Some impl -> impl genStateBits bodyBits thisBits
-    | None -> int64 jsUndefined
+let mutable private activeObjectDefJit: Js.Asm.Jit.JitCompiler option = None
+let mutable private publishGlobalThunk: Compile.CompiledFuncWithHeap option = None
+let mutable private definePropertyThunk: Compile.CompiledFuncWithHeap option = None
+let mutable private setPropertyFlagsThunk: Compile.CompiledFuncWithHeap option = None
+let mutable private createObjectThunk: Compile.CompiledFuncWithHeap option = None
+let mutable private setPrototypeThunk: Compile.CompiledFuncWithHeap option = None
 
 let private syncHeapFromContext () =
     let jitAllocPtr = Marshal.ReadInt64(Context.contextPtr)
@@ -98,511 +94,212 @@ let private syncAllocPtrToContext () =
     let freePtr = Heap.get().FreePtr()
     Marshal.WriteInt64(Context.contextPtr, int64 freePtr)
 
-let private objectPtrFromVal (objBits: int64) =
-    nativeint (heapAbsolute (int32 objBits))
+let propertyNameValue (name: string) =
+    match propertyNameValueCache.TryGetValue name with
+    | true, bits -> bits
+    | _ ->
+        syncHeapFromContext ()
+        let bits = int64 (Heap.get().AllocPermanentStringValue(name).Bits)
+        syncAllocPtrToContext ()
+        propertyNameValueCache.[name] <- bits
+        bits
 
-let mutable private traceSetProtoCounter = 0
+let private setActiveObjectDefJit (jit: Js.Asm.Jit.JitCompiler) =
+    activeObjectDefJit <- Some jit
 
-let private resolveForwardedHeapPtr (ptr: nativeint) =
-    let mutable cur = ptr
-    let mutable headerTag = int64 (Marshal.ReadInt32(cur)) &&& 0xFFL
-    while headerTag = 7L do
-        let forwarded = int64 (Marshal.ReadInt32(cur + 4n))
-        cur <- nativeint (heapAbsolute (int32 forwarded))
-        headerTag <- int64 (Marshal.ReadInt32(cur)) &&& 0xFFL
-    cur
+let private requireActiveObjectDefJit () =
+    match activeObjectDefJit with
+    | Some jit -> jit
+    | None -> invalidOp "ObjectDef JIT-side installer used before runtime bootstrap initialized the JIT"
 
-let private actualTargetPtr (objBits: int64) =
-    let liveObjBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue objBits
-    let ptr = objectPtrFromVal liveObjBits |> resolveForwardedHeapPtr
-    let headerTag = int64 (Marshal.ReadInt32(ptr)) &&& 0xFFL
-    if headerTag = int64 HeapTag.Function || headerTag = int64 HeapTag.Array then
-        let companionRaw =
-            if headerTag = int64 HeapTag.Array then int64 (Marshal.ReadInt32(ptr + 4n))
-            else int64 (Marshal.ReadInt32(ptr + 8n))
-        if (companionRaw &&& Tag.Mask) = Tag.Heap && companionRaw <> 0L then
-            let compPtr = resolveForwardedHeapPtr (objectPtrFromVal companionRaw)
-            let compTag = int64 (Marshal.ReadInt32(compPtr)) &&& 0xFFL
-            if compTag = int64 HeapTag.Object then compPtr else ptr
-        else
-            ptr
-    else
-        ptr
+let private compileObjectDefThunk
+    (jit: Js.Asm.Jit.JitCompiler)
+    (label: string)
+    (quotation: Expr<Js.QuoteLang.JsHeap.Value>)
+    =
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
 
-let private isCallableBits (bits: int64) =
-    let liveBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
-    let raw = int32 liveBits
-    if Js.Value.Tagged.isHeap raw && raw <> 0 then
-        let ptr = objectPtrFromVal liveBits |> resolveForwardedHeapPtr
-        ptr <> 0n && (int64 (Marshal.ReadInt32(ptr)) &&& 0xFFL) = int64 HeapTag.Function
-    else
-        JsValue.FromBits(raw).IsFunction
+let private getPublishGlobalThunk (jit: Js.Asm.Jit.JitCompiler) =
+    match publishGlobalThunk with
+    | Some thunk -> thunk
+    | None ->
+        let quotation =
+            <@
+                let value = Js.QuoteLang.JsHeap.runtimeScratchRoot0()
+                let name = Js.QuoteLang.JsHeap.runtimeScratchRoot1()
+                Js.QuoteLang.JsHeap.setByValue (Js.QuoteLang.JsHeap.globalThis()) name value |> ignore
+                Js.QuoteLang.JsHeap.undefined()
+            @>
+        let thunk = compileObjectDefThunk jit "objectdef-publish-global" quotation
+        publishGlobalThunk <- Some thunk
+        thunk
 
-let private ensureWritableTargetPtr (objBits: int64) =
-    let liveObjBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue objBits
-    let ptr = objectPtrFromVal liveObjBits |> resolveForwardedHeapPtr
-    let headerTag = int64 (Marshal.ReadInt32(ptr)) &&& 0xFFL
-    if headerTag = int64 HeapTag.Function || headerTag = int64 HeapTag.Array then
-        let companionFieldOffset = if headerTag = int64 HeapTag.Array then 4n else 8n
-        let companionRaw = int64 (Marshal.ReadInt32(ptr + companionFieldOffset))
-        if (companionRaw &&& Tag.Mask) = Tag.Heap && companionRaw <> 0L then
-            let compPtr = resolveForwardedHeapPtr (objectPtrFromVal companionRaw)
-            let compTag = int64 (Marshal.ReadInt32(compPtr)) &&& 0xFFL
-            if compTag = int64 HeapTag.Object then
-                compPtr
-            else
-                syncHeapFromContext()
-                let compPtr = Heap.get().AllocObject(8)
-                let compOff = int32 (int64 compPtr - int64 Js.Value.Tagged.heapBase)
-                Marshal.WriteInt32(ptr + companionFieldOffset, compOff)
-                syncAllocPtrToContext()
-                compPtr
-        else
-            syncHeapFromContext()
-            let compPtr = Heap.get().AllocObject(8)
-            let compOff = int32 (int64 compPtr - int64 Js.Value.Tagged.heapBase)
-            Marshal.WriteInt32(ptr + companionFieldOffset, compOff)
-            syncAllocPtrToContext()
-            compPtr
-    else
-        ptr
+let private getDefinePropertyThunk (jit: Js.Asm.Jit.JitCompiler) =
+    match definePropertyThunk with
+    | Some thunk -> thunk
+    | None ->
+        let quotation =
+            <@
+                let target = Js.QuoteLang.JsHeap.runtimeScratchRoot0()
+                let name = Js.QuoteLang.JsHeap.runtimeScratchRoot1()
+                let value = Js.QuoteLang.JsHeap.runtimeScratchRoot2()
+                let flags = Js.QuoteLang.JsHeap.runtimeScratchInt3()
+                Js.QuoteLang.JsHeap.defineOwnDataByValue target name value |> ignore
+                Js.QuoteLang.JsHeap.setOwnPropertyFlagsByValue target name flags |> ignore
+                Js.QuoteLang.JsHeap.undefined()
+            @>
+        let thunk = compileObjectDefThunk jit "objectdef-define-property" quotation
+        definePropertyThunk <- Some thunk
+        thunk
 
-let private resolveForwardedPtr (ptr: nativeint) =
-    let mutable cur = ptr
-    let mutable headerTag = int64 (Marshal.ReadInt32(cur)) &&& 0xFFL
-    while headerTag = 7L do
-        let forwarded = int64 (Marshal.ReadInt32(cur + 4n))
-        cur <- nativeint (heapAbsolute (int32 forwarded))
-        headerTag <- int64 (Marshal.ReadInt32(cur)) &&& 0xFFL
-    cur
+let private getSetPropertyFlagsThunk (jit: Js.Asm.Jit.JitCompiler) =
+    match setPropertyFlagsThunk with
+    | Some thunk -> thunk
+    | None ->
+        let quotation =
+            <@
+                let target = Js.QuoteLang.JsHeap.runtimeScratchRoot0()
+                let name = Js.QuoteLang.JsHeap.runtimeScratchRoot1()
+                let flags = Js.QuoteLang.JsHeap.runtimeScratchInt3()
+                Js.QuoteLang.JsHeap.setOwnPropertyFlagsByValue target name flags |> ignore
+                Js.QuoteLang.JsHeap.undefined()
+            @>
+        let thunk = compileObjectDefThunk jit "objectdef-set-property-flags" quotation
+        setPropertyFlagsThunk <- Some thunk
+        thunk
 
-let hasOwnNamedProperty (objBits: int64) (propertyName: string) =
-    let objPtr = actualTargetPtr objBits
-    let ctx = Context.contextPtr
-    let hash = Js.Runtime.Builtins.hashPropertyName propertyName
-    let nameSymbol = Js.Runtime.NameSymbols.internName propertyName
-    let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeTableBase))
-    let maxPB = MaxPropsPerBlock
-    let shapeDescSize = int64 ShapeDescriptorSize
-    let shapeHeaderSize = nativeint (Marshal.SizeOf<ShapeHeader>())
-    let propDescSize = nativeint (Marshal.SizeOf<PropDescriptor>())
-    let blockAddr (tableIndex: int64) = nativeint (shapeTableBase + tableIndex * shapeDescSize)
-    let nextBlockAddrOf (blkAddr: nativeint) =
-        Marshal.ReadInt64(blkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize))
-    let propDescAddr (blkAddr: nativeint) (slotIndex: int) =
-        blkAddr + shapeHeaderSize + nativeint (slotIndex * int propDescSize)
-    let descriptorNameMatchesLocal (rawNameBits: int32) =
-        if rawNameBits <> 0
-           && Js.Value.Tagged.isHeap rawNameBits
-           && Js.Value.Tagged.readHeapTagVal rawNameBits = HeapTag.String then
-            try
-                let actualName =
-                    Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute rawNameBits))
-                actualName = propertyName
-            with _ ->
-                false
-        else
-            false
+let private getCreateObjectThunk (jit: Js.Asm.Jit.JitCompiler) =
+    match createObjectThunk with
+    | Some thunk -> thunk
+    | None ->
+        let quotation =
+            <@
+                let proto = Js.QuoteLang.JsHeap.runtimeScratchRoot0()
+                Js.QuoteLang.JsHeap.newObjectWithPrototype proto
+            @>
+        let thunk = compileObjectDefThunk jit "objectdef-create-object" quotation
+        createObjectThunk <- Some thunk
+        thunk
 
-    let curShapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
-    let curTableIdx = curShapeId >>> 8
-    let curBlockAddr = blockAddr curTableIdx
-    let curPropCount = Marshal.ReadInt32(curBlockAddr)
-    let traceHasOwn =
-        System.Environment.GetEnvironmentVariable("JS_TRACE_HASOWN") = "1"
-        && (propertyName = "a" || propertyName = "x")
-    if traceHasOwn then
-        let headerWord = Marshal.ReadInt32(objPtr)
-        let shapeWord = Marshal.ReadInt32(objPtr + 4n)
-        let slot0Word = Marshal.ReadInt32(objPtr + 8n)
-        let slot1Word = Marshal.ReadInt32(objPtr + 12n)
-        eprintfn "[hasOwn] obj=%d ptr=%d name=%s shape=0x%X props=%d"
-            objBits
-            (int64 objPtr - int64 Js.Value.Tagged.heapBase)
-            propertyName
-            curShapeId
-            curPropCount
-        eprintfn "[hasOwn-obj] header=0x%X shapeWord=0x%X slot0=0x%X slot1=0x%X"
-            headerWord
-            shapeWord
-            slot0Word
-            slot1Word
+let private getSetPrototypeThunk (jit: Js.Asm.Jit.JitCompiler) =
+    match setPrototypeThunk with
+    | Some thunk -> thunk
+    | None ->
+        let quotation =
+            <@
+                let target = Js.QuoteLang.JsHeap.runtimeScratchRoot0()
+                let proto = Js.QuoteLang.JsHeap.runtimeScratchRoot1()
+                Js.QuoteLang.JsHeap.setPrototype target proto |> ignore
+                Js.QuoteLang.JsHeap.undefined()
+            @>
+        let thunk = compileObjectDefThunk jit "objectdef-set-prototype" quotation
+        setPrototypeThunk <- Some thunk
+        thunk
 
-    let mutable found = false
-    let mutable blkAddr = curBlockAddr
-    let mutable bj = 0
-    let mutable i = 0
-    while i < curPropCount && not found do
-        if bj >= maxPB then
-            blkAddr <- nativeint (nextBlockAddrOf blkAddr)
-            bj <- 0
-        let pdAddr = propDescAddr blkAddr bj
-        let nameHash = Marshal.ReadInt64(pdAddr)
-        let rawNameBits = Marshal.ReadInt32(pdAddr + 12n)
-        let descSymbol = Marshal.ReadInt32(pdAddr + 16n)
-        let nameMatches = descriptorNameMatchesLocal rawNameBits
-        if traceHasOwn then
-            let rawNameText =
-                if rawNameBits <> 0
-                   && Js.Value.Tagged.isHeap rawNameBits
-                   && Js.Value.Tagged.readHeapTagVal rawNameBits = HeapTag.String then
-                    try
-                        Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute rawNameBits))
-                    with _ ->
-                        "<err>"
-                else
-                    "<non-string>"
-            eprintfn "[hasOwn-desc] i=%d expectHash=0x%X hash=0x%X rawName=%d rawNameText=%s slotAndFlags=0x%X nameMatch=%b"
-                i hash nameHash rawNameBits rawNameText (Marshal.ReadInt32(pdAddr + 8n)) nameMatches
-        if (descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
-           || nameHash = hash
-           || nameMatches then
-            let rawSlotAndFlags = Marshal.ReadInt32(pdAddr + 8n)
-            let slotIdx = rawSlotAndFlags &&& 0xFFFF
-            let slotVal = Marshal.ReadInt32(objPtr + nativeint (8 + slotIdx * 4))
-            let rawFlags = (rawSlotAndFlags >>> 16) &&& 0xFF
-            let effectiveFlags =
-                if (rawFlags &&& 0x80) <> 0 then rawFlags &&& 0x7F
-                else 7
-            let hasAccessor = (effectiveFlags &&& 0x18) <> 0
-            if traceHasOwn then
-                eprintfn "[hasOwn-match] slot=%d slotVal=%d rawFlags=0x%X effective=0x%X accessor=%b"
-                    slotIdx slotVal rawFlags effectiveFlags hasAccessor
-            found <- int64 slotVal <> 7L || hasAccessor
-        bj <- bj + 1
-        i <- i + 1
-    if traceHasOwn then
-        eprintfn "[hasOwn-result] name=%s found=%b" propertyName found
-    found
+let private clearRuntimeScratchRoots () =
+    writeCtx64 (int ContextOffsets.RuntimeScratchRoot0) 0L
+    writeCtx64 (int ContextOffsets.RuntimeScratchRoot1) 0L
+    writeCtx64 (int ContextOffsets.RuntimeScratchRoot2) 0L
+    writeCtx64 (int ContextOffsets.RuntimeScratchRoot3) 0L
 
-let private isValidPrototypeValueBits (protoBits: int64) =
-    let protoBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue protoBits
-    if protoBits = int64 jsNull then
-        true
-    else
-        let value = JsValue.FromBits(int32 protoBits)
-        value.IsObject || value.IsArray || value.IsFunction
+let private writeRuntimeScratchRoot (index: int) (value: int64) =
+    let offset =
+        match index with
+        | 0 -> ContextOffsets.RuntimeScratchRoot0
+        | 1 -> ContextOffsets.RuntimeScratchRoot1
+        | 2 -> ContextOffsets.RuntimeScratchRoot2
+        | 3 -> ContextOffsets.RuntimeScratchRoot3
+        | _ -> invalidArg "index" "ObjectDef runtime scratch root index must be in 0..3"
+    writeCtx64 (int offset) value
 
-let private setPrototypeNative (objBits: int64) (protoBits: int64) =
-    let protoBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue protoBits
-    if not (isValidPrototypeValueBits protoBits) then
-        ()
-    else
-        let rawPtr = objectPtrFromVal objBits |> resolveForwardedHeapPtr
-        let heapTag = int64 (Marshal.ReadInt32(rawPtr)) &&& 0xFFL
-        Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow protoBits
-        if heapTag = int64 HeapTag.Function then
-            // Temporary bring-up note:
-            // shared/source-compiled closures use +4 for funcIdx and +8 for
-            // non-object metadata until a companion object exists. Mutating the
-            // closure body as if it were a plain object corrupts the callable.
-            // Keep function prototype state in the shared companion shadow path.
-            let compPtr = ensureWritableTargetPtr objBits
-            ()
-        else
-            let objPtr = actualTargetPtr objBits
-            let ctx = Context.contextPtr
-            let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeTableBase))
-            let maxPB = MaxPropsPerBlock
-            let shapeDescSize = int64 ShapeDescriptorSize
-            let shapeHeaderSize = nativeint (Marshal.SizeOf<ShapeHeader>())
-            let propDescSize = nativeint (Marshal.SizeOf<PropDescriptor>())
-            let blockAddr (tableIndex: int64) = nativeint (shapeTableBase + tableIndex * shapeDescSize)
-            let propCountOf (blkAddr: nativeint) = Marshal.ReadInt32(blkAddr)
-            let flagsOf (blkAddr: nativeint) = Marshal.ReadInt32(blkAddr + 8n)
-            let nextBlockAddrOf (blkAddr: nativeint) =
-                Marshal.ReadInt64(blkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize))
-            let writeNextBlockAddr (blkAddr: nativeint) (nextAddr: int64) =
-                Marshal.WriteInt64(blkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize), nextAddr)
-            let propDescAddr (blkAddr: nativeint) (slotIndex: int) =
-                blkAddr + shapeHeaderSize + nativeint (slotIndex * int propDescSize)
+let private runObjectDefThunk (label: string) (thunk: Compile.CompiledFuncWithHeap) (roots: int64 array) =
+    if roots.Length > 4 then
+        invalidArg "roots" "ObjectDef thunks have four runtime scratch roots"
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots roots
+    try
+        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart roots.Length
+        clearRuntimeScratchRoots ()
+        for i = 0 to rooted.Length - 1 do
+            writeRuntimeScratchRoot i rooted[i]
+        let result = Compile.runWithHeapNamed label thunk
+        for i = 0 to rooted.Length - 1 do
+            let offset =
+                match i with
+                | 0 -> ContextOffsets.RuntimeScratchRoot0
+                | 1 -> ContextOffsets.RuntimeScratchRoot1
+                | 2 -> ContextOffsets.RuntimeScratchRoot2
+                | _ -> ContextOffsets.RuntimeScratchRoot3
+            Js.Runtime.Roots.writeTemporaryRoot (rootStart + i) (readCtx64 (int offset))
+        syncAllocPtrToContext ()
+        result
+    finally
+        clearRuntimeScratchRoots ()
+        Js.Runtime.Roots.popTemporaryRoots rootStart
 
-            let curShapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
-            let curTableIdx = curShapeId >>> 8
-            let curBlockAddr = blockAddr curTableIdx
-            let curPropCount = propCountOf curBlockAddr
-            let curFlags = flagsOf curBlockAddr
+let private definePropertyViaJit (targetBits: int64) (property: PropertySpec) =
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots [| targetBits; property.Value |]
+    try
+        let nameBits = propertyNameValue property.Name
+        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 2
+        let thunk = getDefinePropertyThunk (requireActiveObjectDefJit ())
+        runObjectDefThunk
+            (sprintf "objectdef-define-property:%s" property.Name)
+            thunk
+            [|
+                rooted[0]
+                nameBits
+                rooted[1]
+                int64 (PropertyFlags.rawFlags property.Flags)
+            |] |> ignore
+    finally
+        Js.Runtime.Roots.popTemporaryRoots rootStart
 
-            if curFlags &&& 1 = 1 then
-                Marshal.WriteInt32(objPtr + 8n, int32 protoBits)
-            else
-                let shapeCount = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeCount))
-                Marshal.WriteInt64(ctx + nativeint (int ContextOffsets.ShapeCount), shapeCount + 1L)
-                let newShapeId = (shapeCount <<< 8) ||| 2L
-                let newBlockAddr = blockAddr shapeCount
-                let newFlags = curFlags ||| 1
-                let newPropCount = curPropCount
-                Marshal.WriteInt32(newBlockAddr, newPropCount)
-                let rawSize = 8 + (newPropCount + 1) * 4
-                Marshal.WriteInt32(newBlockAddr + 4n, (rawSize + 7) &&& ~~~7)
-                Marshal.WriteInt32(newBlockAddr + 8n, newFlags)
-                Marshal.WriteInt32(newBlockAddr + 12n, 0)
+let private setPropertyRawFlagsViaJit (targetBits: int64) (propertyName: string) (rawFlags: int32) =
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots [| targetBits |]
+    try
+        let nameBits = propertyNameValue propertyName
+        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 1
+        let thunk = getSetPropertyFlagsThunk (requireActiveObjectDefJit ())
+        runObjectDefThunk
+            (sprintf "objectdef-set-property-flags:%s" propertyName)
+            thunk
+            [|
+                rooted[0]
+                nameBits
+                0L
+                int64 (rawFlags &&& 0x7F)
+            |] |> ignore
+    finally
+        Js.Runtime.Roots.popTemporaryRoots rootStart
 
-                let mutable srcBlkAddr = curBlockAddr
-                let mutable srcJ = 0
-                let mutable dstBlkAddr = newBlockAddr
-                let mutable dstJ = 0
-                let mutable ci = 0
-                while ci < curPropCount do
-                    if srcJ >= maxPB then
-                        srcBlkAddr <- nativeint (nextBlockAddrOf srcBlkAddr)
-                        srcJ <- 0
-                    if dstJ >= maxPB then
-                        let ovIdx = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeCount))
-                        Marshal.WriteInt64(ctx + nativeint (int ContextOffsets.ShapeCount), ovIdx + 1L)
-                        let ovBlkAddr = blockAddr ovIdx
-                        writeNextBlockAddr dstBlkAddr (int64 ovBlkAddr)
-                        Marshal.WriteInt32(ovBlkAddr, 0)
-                        Marshal.WriteInt32(ovBlkAddr + 4n, 0)
-                        Marshal.WriteInt32(ovBlkAddr + 8n, 0)
-                        Marshal.WriteInt32(ovBlkAddr + 12n, 0)
-                        dstBlkAddr <- ovBlkAddr
-                        dstJ <- 0
-                    let srcPdAddr = propDescAddr srcBlkAddr srcJ
-                    let dstPdAddr = propDescAddr dstBlkAddr dstJ
-                    Marshal.WriteInt64(dstPdAddr, Marshal.ReadInt64(srcPdAddr))
-                    let oldSlot = Marshal.ReadInt32(srcPdAddr + 8n) &&& 0xFFFF
-                    Marshal.WriteInt32(dstPdAddr + 8n, oldSlot + 1)
-                    Marshal.WriteInt32(dstPdAddr + 12n, Marshal.ReadInt32(srcPdAddr + 12n))
-                    Marshal.WriteInt32(dstPdAddr + 16n, Marshal.ReadInt32(srcPdAddr + 16n))
-                    srcJ <- srcJ + 1
-                    dstJ <- dstJ + 1
-                    ci <- ci + 1
-
-                Marshal.WriteInt32(objPtr + 4n, int32 newShapeId)
-                for si in curPropCount - 1 .. -1 .. 0 do
-                    let v = Marshal.ReadInt32(objPtr + nativeint (8 + si * 4))
-                    Marshal.WriteInt32(objPtr + nativeint (8 + (si + 1) * 4), v)
-                Marshal.WriteInt32(objPtr + 8n, int32 protoBits)
+let private createObjectViaJit (protoBits: int64) =
+    let thunk = getCreateObjectThunk (requireActiveObjectDefJit ())
+    runObjectDefThunk "objectdef-create-object" thunk [| protoBits |]
 
 let private setPrototypeBits (objBits: int64) (protoBits: int64) =
-    syncHeapFromContext ()
-    setPrototypeNative objBits protoBits
-    syncAllocPtrToContext ()
-
-let private setPropertyRawFlagsNative (objBits: int64) (propertyName: string) (rawFlags: int32) =
-    let objPtr = actualTargetPtr objBits
-    let ctx = Context.contextPtr
-    let hash = Js.Runtime.Builtins.hashPropertyName propertyName
-    let nameSymbol = Js.Runtime.NameSymbols.internName propertyName
-    let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeTableBase))
-    let maxPB = MaxPropsPerBlock
-    let shapeDescSize = int64 ShapeDescriptorSize
-    let shapeHeaderSize = nativeint (Marshal.SizeOf<ShapeHeader>())
-    let propDescSize = nativeint (Marshal.SizeOf<PropDescriptor>())
-    let blockAddr (tableIndex: int64) = nativeint (shapeTableBase + tableIndex * shapeDescSize)
-    let propCountOf (blkAddr: nativeint) = Marshal.ReadInt32(blkAddr)
-    let objectSizeOf (blkAddr: nativeint) = Marshal.ReadInt32(blkAddr + 4n)
-    let flagsOf (blkAddr: nativeint) = Marshal.ReadInt32(blkAddr + 8n)
-    let validityCellIdxOf (blkAddr: nativeint) = Marshal.ReadInt32(blkAddr + 12n)
-    let nextBlockAddrOf (blkAddr: nativeint) =
-        Marshal.ReadInt64(blkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize))
-    let writeNextBlockAddr (blkAddr: nativeint) (nextAddr: int64) =
-        Marshal.WriteInt64(blkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize), nextAddr)
-    let propDescAddr (blkAddr: nativeint) (slotIndex: int) =
-        blkAddr + shapeHeaderSize + nativeint (slotIndex * int propDescSize)
-    let descriptorNameMatchesLocal (rawNameBits: int32) =
-        if rawNameBits <> 0
-           && Js.Value.Tagged.isHeap rawNameBits
-           && Js.Value.Tagged.readHeapTagVal rawNameBits = HeapTag.String then
-            try
-                let actualName =
-                    Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute rawNameBits))
-                actualName = propertyName
-            with _ ->
-                false
-        else
-            false
-
-    let curShapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
-    let curTableIdx = curShapeId >>> 8
-    let curBlockAddr = blockAddr curTableIdx
-    let curPropCount = propCountOf curBlockAddr
-
-    let mutable found = false
-    let mutable srcBlk0 = curBlockAddr
-    let mutable srcJ0 = 0
-    let mutable i0 = 0
-    while i0 < curPropCount && not found do
-        if srcJ0 >= maxPB then
-            srcBlk0 <- nativeint (nextBlockAddrOf srcBlk0)
-            srcJ0 <- 0
-        let srcDesc0 = propDescAddr srcBlk0 srcJ0
-        let rawNameBits0 = Marshal.ReadInt32(srcDesc0 + 12n)
-        let nameHash0 = Marshal.ReadInt64(srcDesc0)
-        let descSymbol0 = Marshal.ReadInt32(srcDesc0 + 16n)
-        if (descSymbol0 <> Js.Runtime.NameSymbols.Invalid && descSymbol0 = nameSymbol)
-           || nameHash0 = hash
-           || descriptorNameMatchesLocal rawNameBits0 then
-            found <- true
-        srcJ0 <- srcJ0 + 1
-        i0 <- i0 + 1
-
-    if not found then
-        eprintfn "[objectdef] flag patch miss name=%s shape=0x%X props=%d" propertyName curShapeId curPropCount
-        let mutable dbgBlk = curBlockAddr
-        let mutable dbgJ = 0
-        let mutable dbgI = 0
-        while dbgI < curPropCount do
-            if dbgJ >= maxPB then
-                dbgBlk <- nativeint (nextBlockAddrOf dbgBlk)
-                dbgJ <- 0
-            let dbgDesc = propDescAddr dbgBlk dbgJ
-            eprintfn "[objectdef]   desc[%d] hash=0x%X slot=0x%X nameStr=0x%X"
-                dbgI (Marshal.ReadInt64(dbgDesc)) (Marshal.ReadInt32(dbgDesc + 8n)) (Marshal.ReadInt32(dbgDesc + 12n))
-            dbgJ <- dbgJ + 1
-            dbgI <- dbgI + 1
-        invalidArg "propertyName" (sprintf "Property '%s' not found on target object" propertyName)
-
-    let shapeCount = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeCount))
-    Marshal.WriteInt64(ctx + nativeint (int ContextOffsets.ShapeCount), shapeCount + 1L)
-    let newShapeId = (shapeCount <<< 8) ||| 2L
-    let newBlockAddr = blockAddr shapeCount
-
-    Marshal.WriteInt32(newBlockAddr, curPropCount)
-    Marshal.WriteInt32(newBlockAddr + 4n, objectSizeOf curBlockAddr)
-    Marshal.WriteInt32(newBlockAddr + 8n, flagsOf curBlockAddr)
-    Marshal.WriteInt32(newBlockAddr + 12n, 0)
-
-    let oldCellIdx = validityCellIdxOf curBlockAddr
-    if oldCellIdx > 0 then
-        let vcBase = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ValidityCellBase))
-        Marshal.WriteInt32(nativeint (vcBase + int64 oldCellIdx), 0)
-
-    let rawFlagBits = ((rawFlags &&& 0x7F) ||| 0x80) <<< 16
-    let mutable srcBlk = curBlockAddr
-    let mutable srcJ = 0
-    let mutable dstBlk = newBlockAddr
-    let mutable dstJ = 0
-    let mutable i = 0
-    while i < curPropCount do
-        if srcJ >= maxPB then
-            srcBlk <- nativeint (nextBlockAddrOf srcBlk)
-            srcJ <- 0
-        if dstJ >= maxPB then
-            let ovIdx = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeCount))
-            Marshal.WriteInt64(ctx + nativeint (int ContextOffsets.ShapeCount), ovIdx + 1L)
-            let ovBlkAddr = blockAddr ovIdx
-            writeNextBlockAddr dstBlk (int64 ovBlkAddr)
-            Marshal.WriteInt32(ovBlkAddr, 0)
-            Marshal.WriteInt32(ovBlkAddr + 4n, 0)
-            Marshal.WriteInt32(ovBlkAddr + 8n, 0)
-            Marshal.WriteInt32(ovBlkAddr + 12n, 0)
-            dstBlk <- ovBlkAddr
-            dstJ <- 0
-        let srcDesc = propDescAddr srcBlk srcJ
-        let dstDesc = propDescAddr dstBlk dstJ
-        Marshal.WriteInt64(dstDesc, Marshal.ReadInt64(srcDesc))
-        let rawSI = Marshal.ReadInt32(srcDesc + 8n)
-        let newSI =
-            let rawNameBits = Marshal.ReadInt32(srcDesc + 12n)
-            let nameHash = Marshal.ReadInt64(srcDesc)
-            let descSymbol = Marshal.ReadInt32(srcDesc + 16n)
-            if (descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
-               || nameHash = hash
-               || descriptorNameMatchesLocal rawNameBits then
-                (rawSI &&& 0xFFFF) ||| rawFlagBits
-            else
-                rawSI
-        Marshal.WriteInt32(dstDesc + 8n, newSI)
-        Marshal.WriteInt32(dstDesc + 12n, Marshal.ReadInt32(srcDesc + 12n))
-        Marshal.WriteInt32(dstDesc + 16n, Marshal.ReadInt32(srcDesc + 16n))
-        srcJ <- srcJ + 1
-        dstJ <- dstJ + 1
-        i <- i + 1
-
-    Marshal.WriteInt32(objPtr + 4n, int32 newShapeId)
-
-let private tryGetPropertyEffectiveFlagsNative (objBits: int64) (propertyName: string) =
-    let objPtr = actualTargetPtr objBits
-    let ctx = Context.contextPtr
-    let hash = Js.Runtime.Builtins.hashPropertyName propertyName
-    let nameSymbol = Js.Runtime.NameSymbols.internName propertyName
-    let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeTableBase))
-    let maxPB = MaxPropsPerBlock
-    let shapeDescSize = int64 ShapeDescriptorSize
-    let shapeHeaderSize = nativeint (Marshal.SizeOf<ShapeHeader>())
-    let propDescSize = nativeint (Marshal.SizeOf<PropDescriptor>())
-    let blockAddr (tableIndex: int64) = nativeint (shapeTableBase + tableIndex * shapeDescSize)
-    let propCountOf (blkAddr: nativeint) = Marshal.ReadInt32(blkAddr)
-    let nextBlockAddrOf (blkAddr: nativeint) =
-        Marshal.ReadInt64(blkAddr + shapeHeaderSize + nativeint (MaxPropsPerBlock * int propDescSize))
-    let propDescAddr (blkAddr: nativeint) (slotIndex: int) =
-        blkAddr + shapeHeaderSize + nativeint (slotIndex * int propDescSize)
-    let descriptorNameMatchesLocal (rawNameBits: int32) =
-        if rawNameBits <> 0
-           && Js.Value.Tagged.isHeap rawNameBits
-           && Js.Value.Tagged.readHeapTagVal rawNameBits = HeapTag.String then
-            try
-                let actualName =
-                    Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute rawNameBits))
-                actualName = propertyName
-            with _ ->
-                false
-        else
-            false
-    let curShapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
-    let curTableIdx = curShapeId >>> 8
-    let curBlockAddr = blockAddr curTableIdx
-    let curPropCount = propCountOf curBlockAddr
-    let mutable result = None
-    let mutable blk = curBlockAddr
-    let mutable j = 0
-    let mutable i = 0
-    while i < curPropCount && result.IsNone do
-        if j >= maxPB then
-            blk <- nativeint (nextBlockAddrOf blk)
-            j <- 0
-        let desc = propDescAddr blk j
-        let rawNameBits = Marshal.ReadInt32(desc + 12n)
-        let nameHash = Marshal.ReadInt64(desc)
-        let descSymbol = Marshal.ReadInt32(desc + 16n)
-        if (descSymbol <> Js.Runtime.NameSymbols.Invalid && descSymbol = nameSymbol)
-           || nameHash = hash
-           || descriptorNameMatchesLocal rawNameBits then
-            let rawSlotAndFlags = Marshal.ReadInt32(desc + 8n)
-            let rawFlags = (rawSlotAndFlags >>> 16) &&& 0xFF
-            let effectiveFlags =
-                if (rawFlags &&& 0x80) <> 0 then rawFlags &&& 0x7F
-                else 7
-            result <- Some effectiveFlags
-        j <- j + 1
-        i <- i + 1
-    result
-
-let private setPropertyFlagsNative (objBits: int64) (propertyName: string) (flags: PropertyFlags) =
-    let rawFlags = (PropertyFlags.rawDescriptorBits flags >>> 16) &&& 0x7F
-    setPropertyRawFlagsNative objBits propertyName rawFlags
+    let thunk = getSetPrototypeThunk (requireActiveObjectDefJit ())
+    runObjectDefThunk "objectdef-set-prototype" thunk [| objBits; protoBits |] |> ignore
 
 let private defineObjectInternal (spec: ObjectSpec) =
     syncHeapFromContext ()
-    let initialSlots =
-        spec.SlotCapacity
-        |> Option.defaultValue (max 8 (spec.Properties.Length + 2))
-    let ptr = Heap.get().AllocObject(initialSlots)
-    let bits = int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-    let protoRoot = spec.Prototype |> Option.defaultValue (int64 jsUndefined)
+    let protoRoot = spec.Prototype |> Option.defaultValue (int64 jsNull)
+    let bits = createObjectViaJit protoRoot
     let initialRoots =
         Array.append
-            [| bits; protoRoot |]
+            [| bits |]
             (spec.Properties |> List.map (fun p -> p.Value) |> List.toArray)
     let rootStart = Js.Runtime.Roots.pushTemporaryRoots initialRoots
     try
         let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart initialRoots.Length
         let liveBits = rooted[0]
-        let liveProto = rooted[1]
-        if liveProto <> int64 jsUndefined && liveProto <> int64 jsNull && liveProto <> 0L then
-            setPrototypeNative liveBits liveProto
         for i = 0 to spec.Properties.Length - 1 do
             let prop = spec.Properties[i]
             let liveTargetBits = Js.Runtime.Roots.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
-            let liveValueBits = Js.Runtime.Roots.readTemporaryRoots (rootStart + 2 + i) 1 |> fun xs -> xs[0]
-            LegacyManagedRuntime.setNamedPropertySafe liveTargetBits prop.Name liveValueBits
-            let currentTargetBits = Js.Runtime.Roots.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
-            try
-                setPropertyFlagsNative currentTargetBits prop.Name prop.Flags
-            with
-            | :? System.ArgumentException -> ()
+            let liveValueBits = Js.Runtime.Roots.readTemporaryRoots (rootStart + 1 + i) 1 |> fun xs -> xs[0]
+            definePropertyViaJit liveTargetBits { prop with Value = liveValueBits }
         syncAllocPtrToContext ()
         Js.Runtime.Roots.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
     finally
@@ -616,327 +313,29 @@ let definePrototypeRaw (spec: ObjectSpec) =
 
 let defineProperty (targetBits: int64) (property: PropertySpec) =
     syncHeapFromContext ()
-    let rootStart = Js.Runtime.Roots.pushTemporaryRoots [| targetBits; property.Value |]
-    try
-        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 2
-        let liveTargetBits = rooted[0]
-        let liveValueBits = rooted[1]
-        LegacyManagedRuntime.setNamedPropertySafe liveTargetBits property.Name liveValueBits
-        let currentTargetBits = Js.Runtime.Roots.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
-        try
-            setPropertyFlagsNative currentTargetBits property.Name property.Flags
-        with
-        | :? System.ArgumentException -> ()
-        syncAllocPtrToContext ()
-    finally
-        Js.Runtime.Roots.popTemporaryRoots rootStart
+    definePropertyViaJit targetBits property
+    syncAllocPtrToContext ()
 
-let defineProperties (targetBits: int64) (properties: PropertySpec list) =
-    for property in properties do
-        defineProperty targetBits property
-
-let private propertyKeyToInternalNameBits (keyBits: int64) =
+let private symbolKeyToInternalName (keyBits: int64) =
     let tag = keyBits &&& 7L
-    if tag = 6L then
-        let id = keyBits >>> 3
-        if id = 1L then int64 (Str.literal "@@1")
-        elif id = 2L then int64 (Str.literal "@@2")
-        elif id = 3L then int64 (Str.literal "@@3")
-        elif id = 4L then int64 (Str.literal "@@4")
-        else int64 (Str.literal "@@0")
+    if tag = Tag.Symbol then
+        match keyBits >>> 3 with
+        | 1L -> "@@1"
+        | 2L -> "@@2"
+        | 3L -> "@@3"
+        | 4L -> "@@4"
+        | _ -> "@@0"
+    elif tag = Tag.Heap && keyBits <> 0L then
+        sprintf "@@s%d" (abs keyBits)
     else
-        // Temporary baseline bring-up hardening:
-        // keyBits occasionally arrives as stale/invalid heap bits during heavy
-        // polyfill/property-definition traffic. Avoid direct heap-tag probing
-        // (`IsString` / `readHeapTagVal`) here and route through the normalized
-        // shared-runtime conversion path instead.
-        let liveKeyBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue keyBits
-        let symbolKeyBits =
-            Js.Runtime.LegacyManagedRuntime.tryGetHiddenSymbolKey liveKeyBits
-            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        if symbolKeyBits <> 0L
-           && symbolKeyBits <> int64 jsUndefined
-           && symbolKeyBits <> int64 jsNull then
-            symbolKeyBits
-        else
-            let keyText =
-                try
-                    Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 liveKeyBits))
-                with _ ->
-                    "undefined"
-            int64 (allocStringValue keyText).Bits
-
-let propertyKeyToInternalName (keyBits: int64) =
-    let nameBits = propertyKeyToInternalNameBits keyBits
-    Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 nameBits))
-
-let applyDefinePropertyDirect (targetBits: int64) (keyBits: int64) (descBits: int64) =
-    if targetBits <> int64 jsUndefined && targetBits <> int64 jsNull && targetBits <> 0L then
-        syncHeapFromContext ()
-        if System.Environment.GetEnvironmentVariable("JS_TRACE_DEFINE_PROPERTY_ENTER") = "1" then
-            eprintfn "[definePropertyDirect-enter] target=0x%X key=0x%X desc=0x%X"
-                targetBits keyBits descBits
-        let rootStart = Js.Runtime.Roots.pushTemporaryRoots [| targetBits; keyBits; descBits |]
-        try
-            let currentTargetBits () =
-                Js.Runtime.Roots.readTemporaryRoots rootStart 1
-                |> fun xs -> xs[0]
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let currentKeyBits () =
-                Js.Runtime.Roots.readTemporaryRoots (rootStart + 1) 1
-                |> fun xs -> xs[0]
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let currentDescBits () =
-                Js.Runtime.Roots.readTemporaryRoots (rootStart + 2) 1
-                |> fun xs -> xs[0]
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let normalizedKeyBits = propertyKeyToInternalNameBits (currentKeyBits ())
-            let name = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 normalizedKeyBits))
-            let definePropertyResilient (valueBits: int64) (flags: PropertyFlags) =
-                let liveTargetBits = currentTargetBits ()
-                try
-                    defineProperty liveTargetBits { Name = name; Value = valueBits; Flags = flags }
-                with
-                | :? System.ArgumentException ->
-                    Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveTargetBits name valueBits
-                | _ ->
-                    Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveTargetBits name valueBits
-            let liveDescBits = currentDescBits ()
-            let valueBits = Js.Runtime.LegacyManagedRuntime.getOwnNamedPropertyDirect liveDescBits "value" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let writableBits = Js.Runtime.LegacyManagedRuntime.getOwnNamedPropertyDirect liveDescBits "writable" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let enumerableBits = Js.Runtime.LegacyManagedRuntime.getOwnNamedPropertyDirect liveDescBits "enumerable" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let configurableBits = Js.Runtime.LegacyManagedRuntime.getOwnNamedPropertyDirect liveDescBits "configurable" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let getterBits = Js.Runtime.LegacyManagedRuntime.getOwnNamedPropertyDirect liveDescBits "get" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let setterBits = Js.Runtime.LegacyManagedRuntime.getOwnNamedPropertyDirect liveDescBits "set" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            if System.Environment.GetEnvironmentVariable("JS_TRACE_DEFINE_PROPERTY_ENTER") = "1" then
-                eprintfn "[definePropertyDirect-decoded] target=0x%X name=%s desc=0x%X value=0x%X writable=0x%X enumerable=0x%X configurable=0x%X get=0x%X set=0x%X"
-                    (currentTargetBits ()) name liveDescBits valueBits writableBits enumerableBits configurableBits getterBits setterBits
-            let flagValue bits =
-                bits <> 0L
-                && bits <> int64 jsUndefined
-                && bits <> int64 jsNull
-                && bits <> int64 jsFalse
-            let hasGetterValue = getterBits <> int64 jsUndefined && getterBits <> int64 jsNull
-            let hasSetterValue = setterBits <> int64 jsUndefined && setterBits <> int64 jsNull
-            let getterIsCallable = isCallableBits getterBits
-            let setterIsCallable = isCallableBits setterBits
-            let getterLooksCallable = getterIsCallable || (getterBits &&& 7L) = 0L
-            let setterLooksCallable = setterIsCallable || (setterBits &&& 7L) = 0L
-            if hasGetterValue && not getterLooksCallable then
-                let getterText =
-                    try JsValue.FromBits(int32 getterBits).ToString()
-                    with _ -> sprintf "bits=%d" getterBits
-                raise (System.Exception(sprintf "TypeError: Getter must be a function (prop=%s getter=%s bits=%d desc=%d)" name getterText getterBits liveDescBits))
-            if hasSetterValue && not setterLooksCallable then
-                let setterText =
-                    try JsValue.FromBits(int32 setterBits).ToString()
-                    with _ -> sprintf "bits=%d" setterBits
-                raise (System.Exception(sprintf "TypeError: Setter must be a function (prop=%s setter=%s bits=%d desc=%d)" name setterText setterBits liveDescBits))
-            let hasGetter = hasGetterValue && getterLooksCallable
-            let hasSetter = hasSetterValue && setterLooksCallable
-            let writable = flagValue writableBits
-            let enumerable = flagValue enumerableBits
-            let configurable = flagValue configurableBits
-            if hasGetter || hasSetter then
-                let baseValue =
-                    if hasGetter then getterBits
-                    elif hasSetter then setterBits
-                    else int64 jsUndefined
-                let liveTargetBits = currentTargetBits ()
-                Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveTargetBits name baseValue
-                definePropertyResilient baseValue (PropertyFlags.create false enumerable configurable)
-                let liveTargetBits = currentTargetBits ()
-                if hasGetter && hasSetter then
-                    Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveTargetBits ("__set_" + name) setterBits
-                if hasGetter then
-                    Js.Runtime.LegacyManagedRuntime.setHiddenAccessorGetter liveTargetBits name getterBits
-                if hasSetter then
-                    Js.Runtime.LegacyManagedRuntime.setHiddenAccessorSetter liveTargetBits name setterBits
-                let mutable rawFlags = 0
-                if writable then rawFlags <- rawFlags ||| 1
-                if enumerable then rawFlags <- rawFlags ||| 2
-                if configurable then rawFlags <- rawFlags ||| 4
-                if hasGetter then rawFlags <- rawFlags ||| 8
-                if hasSetter then rawFlags <- rawFlags ||| 16
-                try
-                    setPropertyRawFlagsNative (currentTargetBits ()) name rawFlags
-                with
-                | :? System.ArgumentException -> ()
-                | _ -> ()
-                let liveTargetBits = currentTargetBits ()
-                let liveAccessorValue = if hasGetter then getterBits else int64 jsUndefined
-                Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveTargetBits name liveAccessorValue
-            else
-                let liveTargetBits = currentTargetBits ()
-                Js.Runtime.LegacyManagedRuntime.clearHiddenAccessorPair liveTargetBits name
-                let flags = PropertyFlags.create writable enumerable configurable
-                Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveTargetBits name valueBits
-                if System.Environment.GetEnvironmentVariable("JS_TRACE_DEFINE_PROPERTY_DIRECT") = "1"
-                   && (name = "CLOSURE_FLAGS"
-                       || name = "yt"
-                       || name = "findLastIndex"
-                       || name = "parseInt"
-                       || name = "withResolvers"
-                       || name = "x") then
-                    eprintfn "[definePropertyDirect] target=%d key=%s desc=%d value=%d writable=%d enumerable=%d configurable=%d"
-                        liveTargetBits name liveDescBits valueBits writableBits enumerableBits configurableBits
-                    if Js.Value.Tagged.isHeap (int32 valueBits) then
-                        let tag = int (Js.Value.Tagged.readHeapTagVal (int32 valueBits))
-                        let ptr = objectPtrFromVal valueBits |> resolveForwardedHeapPtr
-                        let word1 = Marshal.ReadInt32(ptr + 4n)
-                        let word2 = Marshal.ReadInt32(ptr + 8n)
-                        let nameRead =
-                            try Js.Runtime.LegacyManagedRuntime.getNamedProperty valueBits "name"
-                            with _ -> int64 jsUndefined
-                        eprintfn "[definePropertyDirect-value] key=%s value=%d tag=%d word1=%d word2=%d name=%d"
-                            name valueBits tag word1 word2 nameRead
-                definePropertyResilient valueBits flags
-                if System.Environment.GetEnvironmentVariable("JS_TRACE_DEFINE_PROPERTY_ENTER") = "1" then
-                    let liveTargetBits = currentTargetBits ()
-                    let readBack = Js.Runtime.LegacyManagedRuntime.getNamedProperty liveTargetBits name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    eprintfn "[definePropertyDirect-readback] target=0x%X name=%s readBack=0x%X"
-                        liveTargetBits name readBack
-                if System.Environment.GetEnvironmentVariable("JS_TRACE_DEFINE_PROPERTY_DIRECT") = "1"
-                   && (name = "findLastIndex" || name = "parseInt" || name = "withResolvers" || name = "x") then
-                    let liveTargetBits = currentTargetBits ()
-                    let readBack = Js.Runtime.LegacyManagedRuntime.getNamedProperty liveTargetBits name
-                    eprintfn "[definePropertyDirect-post] target=%d key=%s readBack=%d"
-                        liveTargetBits name readBack
-        finally
-            Js.Runtime.Roots.popTemporaryRoots rootStart
-    targetBits
-
-let applyGetOwnPropertyDescriptorDirect (objectProtoBits: int64) (targetBits: int64) (keyBits: int64) =
-    if targetBits = int64 jsUndefined || targetBits = int64 jsNull || targetBits = 0L then
-        int64 jsUndefined
-    else
-        let name = propertyKeyToInternalName keyBits
-        let traceDesc =
-            System.Environment.GetEnvironmentVariable("JS_TRACE_DESC") = "1"
-            && (name = "a" || name = "x")
-        let own = hasOwnNamedProperty targetBits name
-        if traceDesc then
-            let objPtr = actualTargetPtr targetBits
-            let shapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
-            let directRead =
-                try Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits name
-                with _ -> int64 jsUndefined
-            eprintfn "[getOwnPropDesc] target=%d ptr=%d name=%s own=%b shape=0x%X direct=%d"
-                targetBits
-                (int64 objPtr - int64 Js.Value.Tagged.heapBase)
-                name
-                own
-                shapeId
-                directRead
-        if own then
-            let valueBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits name
-            let effectiveFlags = tryGetPropertyEffectiveFlagsNative targetBits name |> Option.defaultValue 7
-            let enumerableBits = if (effectiveFlags &&& 2) <> 0 then int64 jsTrue else int64 jsFalse
-            let configurableBits = if (effectiveFlags &&& 4) <> 0 then int64 jsTrue else int64 jsFalse
-            let writableBits = if (effectiveFlags &&& 1) <> 0 then int64 jsTrue else int64 jsFalse
-            let getterBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenAccessorGetter targetBits name
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let setterBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenAccessorSetter targetBits name
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let hasAccessor = getterBits <> int64 jsUndefined || setterBits <> int64 jsUndefined
-            let props =
-                let baseProps =
-                    [ { Name = "enumerable"; Value = enumerableBits; Flags = PropertyFlags.data }
-                      { Name = "configurable"; Value = configurableBits; Flags = PropertyFlags.data } ]
-                if hasAccessor then
-                    baseProps
-                    @ [ if getterBits <> int64 jsUndefined then
-                            { Name = "get"; Value = getterBits; Flags = PropertyFlags.data }
-                        if setterBits <> int64 jsUndefined then
-                            { Name = "set"; Value = setterBits; Flags = PropertyFlags.data } ]
-                else
-                    baseProps
-                    @ [ { Name = "value"; Value = valueBits; Flags = PropertyFlags.data }
-                        { Name = "writable"; Value = writableBits; Flags = PropertyFlags.data } ]
-            let descBits =
-                defineObjectRaw {
-                    DebugName = Some "getOwnPropertyDescriptorResult"
-                    Prototype = Some objectProtoBits
-                    SlotCapacity = Some 4
-                    Properties = props
-                }
-            descBits
-        else
-            int64 jsUndefined
-
-let definePropertyByKey (targetBits: int64) (keyBits: int64) (valueBits: int64) (flags: PropertyFlags) =
-    syncHeapFromContext ()
-    let rootStart = Js.Runtime.Roots.pushTemporaryRoots [| targetBits; keyBits; valueBits |]
-    try
-        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 3
-        let liveTargetBits = rooted[0]
-        let liveKeyBits = rooted[1]
-        let liveValueBits = rooted[2]
-        let nameBits = propertyKeyToInternalNameBits liveKeyBits
-        let name = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 nameBits))
-        LegacyManagedRuntime.setNamedPropertySafe liveTargetBits name liveValueBits
-        let currentTargetBits = Js.Runtime.Roots.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
-        setPropertyFlagsNative currentTargetBits name flags
-        syncAllocPtrToContext ()
-    finally
-        Js.Runtime.Roots.popTemporaryRoots rootStart
+        "@@0"
 
 let defineKeyedProperty (targetBits: int64) (property: KeyedPropertySpec) =
     match property.Key with
     | NamedKey name ->
         defineProperty targetBits { Name = name; Value = property.Value; Flags = property.Flags }
     | SymbolKey keyBits ->
-        definePropertyByKey targetBits keyBits property.Value property.Flags
-
-let private tryGetDirectPrototypeBits (objBits: int64) =
-    let rawPtr = objectPtrFromVal objBits |> resolveForwardedHeapPtr
-    let heapTag = int64 (Marshal.ReadInt32(rawPtr)) &&& 0xFFL
-    if heapTag = int64 HeapTag.Function then
-        let shadowBits =
-            Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow
-            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        if shadowBits <> 0L && shadowBits <> int64 jsUndefined && shadowBits <> int64 jsNull then Some shadowBits else None
-    else
-        let objPtr = actualTargetPtr objBits
-        let ctx = Context.contextPtr
-        let shapeTableBase = Marshal.ReadInt64(ctx + nativeint (int ContextOffsets.ShapeTableBase))
-        if shapeTableBase = 0L then
-            None
-        else
-            let shapeDescSize = int64 ShapeDescriptorSize
-            let shapeId = int64 (Marshal.ReadInt32(objPtr + 4n))
-            let tableIdx = shapeId >>> 8
-            let blkAddr = nativeint (shapeTableBase + tableIdx * shapeDescSize)
-            let flags = Marshal.ReadInt32(blkAddr + 8n)
-            if flags &&& 1 = 1 then
-                let protoBits = int64 (Marshal.ReadInt32(objPtr + 8n)) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                if protoBits <> 0L && protoBits <> int64 jsUndefined && protoBits <> int64 jsNull then Some protoBits else None
-            else
-                None
-
-let private hasPropertyByKey (objBits: int64) (keyBits: int64) =
-    let nameBits = propertyKeyToInternalNameBits keyBits
-    let name = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 nameBits))
-    let sharedProbe =
-        Js.Runtime.LegacyManagedRuntime.tryGetNamedPropertyNoAlloc objBits name
-        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    if sharedProbe <> 0L && sharedProbe <> int64 jsUndefined then
-        true
-    else
-        let mutable cur =
-            if objBits <> 0L then Some(Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue objBits) else None
-        let mutable found = false
-        let mutable guard = 0
-        while cur.IsSome && not found && guard < 1024 do
-            let currentBits = cur.Value
-            if hasOwnNamedProperty currentBits name then
-                found <- true
-            else
-                cur <- tryGetDirectPrototypeBits currentBits
-                guard <- guard + 1
-        found
+        defineProperty targetBits { Name = symbolKeyToInternalName keyBits; Value = property.Value; Flags = property.Flags }
 
 let private fullQuoteLangBrowserDomMode () =
     Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER") = "1"
@@ -944,39 +343,19 @@ let private fullQuoteLangBrowserDomMode () =
 let private suppressLegacyManagedCallbacks () =
     fullQuoteLangBrowserDomMode () || Js.Runtime.ManagedBoundary.strictBoundaryEnabled()
 
-let private legacyManagedNumberConstant (value: double) =
-    if suppressLegacyManagedCallbacks () then
-        int64 jsUndefined
-    else
-        Compile.domFloat value
+let private bootstrapNumberConstant (_value: double) =
+    // NumberRuntime installs the JS-visible values from QuoteLang before user
+    // code can observe them. Keep the bootstrap scaffold free of managed
+    // number allocation.
+    int64 jsUndefined
 
-let private defineLegacyManagedCallbackStub (jit: Js.Asm.Jit.JitCompiler) =
+let private defineUndefinedBuiltinFunctionValue (jit: Js.Asm.Jit.JitCompiler) =
     let stubAddr = Js.Runtime.BuiltinRegistry.getAddress "managed_legacy_stub"
     let codeAddr = Compile.compileJsBuiltinAdapter0 jit stubAddr
     int64 (BridgeClass.createFunction codeAddr)
 
-let defineMethodValue (jit: Js.Asm.Jit.JitCompiler) (name: string) (impl: JsMethod) =
-    if suppressLegacyManagedCallbacks () then
-        defineLegacyManagedCallbackStub jit
-    else
-        let handler (frame: nativeint) =
-            let thisBits = Compile.MethodFrame.thisArg frame
-            let argc = int (Compile.MethodFrame.argCount frame)
-            let args = Array.init argc (fun i -> Compile.MethodFrame.arg frame i)
-            impl thisBits args
-        let codeAddr = Compile.registerJsCallTrampoline jit name handler
-        int64 (BridgeClass.createFunction codeAddr)
-
-let defineMethodProperty
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    (name: string)
-    (flags: PropertyFlags)
-    (impl: JsMethod)
-    =
-    let methodBits = defineMethodValue jit name impl
-    defineProperty targetBits { Name = name; Value = methodBits; Flags = flags }
-    methodBits
+let defineJitNoopFunctionValue (jit: Js.Asm.Jit.JitCompiler) =
+    defineUndefinedBuiltinFunctionValue jit
 
 let private defineObjectGetOwnPropertyDescriptorMethod
     (jit: Js.Asm.Jit.JitCompiler)
@@ -1254,81 +633,19 @@ let defineQuotedMethodProperty2
     let builtinAddr = Compile.compileBuiltinNative jit builtin 3
     defineNativeMethodProperty2 jit targetBits name flags builtinAddr
 
-let private sourceMethodCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
-
-let clearSourceMethodCacheForTesting () =
+let clearCachesForTesting () =
     propertyNameValueCache.Clear()
-    sourceMethodCache.Clear()
+    activeObjectDefJit <- None
+    publishGlobalThunk <- None
 
-let private normalizeSourceMethodSource (source: string) =
-    Regex.Replace(source.Trim(), @"\s+", " ")
-
-let private sourceMethodSnippet (source: string) =
-    let s = source.Replace('\n', ' ').Replace('\r', ' ')
-    if s.Length > 96 then s.Substring(0, 96) + "..."
-    else s
-
-let private tryDefineBaselineV4SourceMethod (jit: Js.Asm.Jit.JitCompiler) (source: string) =
-    let normalized = normalizeSourceMethodSource source
-    if normalized = "(function() { this.defaultPrevented = true; })" then
-        Some (defineBuiltinMethodValue0 jit "event_prevent_default")
-    else
-        None
-
-let defineMethodValueFromSource (jit: Js.Asm.Jit.JitCompiler) (source: string) =
-    if baselineV4Enabled () then
-        match tryDefineBaselineV4SourceMethod jit source with
-        | Some bits -> bits
-        | None when Environment.GetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED") = "1" ->
-            failwithf "B4 unsupported source method: %s" (sourceMethodSnippet source)
-        | None -> defineLegacyManagedCallbackStub jit
-    else
-        let traceSourceBootstrap =
-            System.Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") = "1"
-            || System.Environment.GetEnvironmentVariable("JS_TRACE_SOURCE_METHOD_BITS") = "1"
-        let sourceSnippet = sourceMethodSnippet source
-        if traceSourceBootstrap then
-            eprintfn "[source-bootstrap] compile-start %s" sourceSnippet
-        let func =
-            match sourceMethodCache.TryGetValue source with
-            | true, cached -> cached
-            | _ ->
-                let compiled = Compile.compileSharedRuntimeWithFunctions jit source
-                sourceMethodCache.[source] <- compiled
-                compiled
-        if traceSourceBootstrap then
-            eprintfn "[source-bootstrap] compile-done %s" sourceSnippet
-        let bits = Compile.runWithHeap func
-        if traceSourceBootstrap then
-            eprintfn "[source-bootstrap] exec-done bits=0x%X %s" bits sourceSnippet
-        if System.Environment.GetEnvironmentVariable("JS_TRACE_SOURCE_METHOD_BITS") = "1" then
-            let raw = int32 bits
-            if Js.Value.Tagged.isHeap raw && int (Js.Value.Tagged.readHeapTagVal raw) = 3 then
-                let absPtr = nativeint (int64 Js.Value.Tagged.heapBase + bits)
-                let funcIdxSmi = System.Runtime.InteropServices.Marshal.ReadInt32(absPtr + 4n)
-                let funcIdx = funcIdxSmi >>> 3
-                let codeAddr = Js.Runtime.FuncTable.lookup funcIdx
-                printfn "  source_method bits=%d funcIdx=%d code=0x%X src=%s" bits funcIdx codeAddr sourceSnippet
-        bits
-
-let defineMethodPropertyFromSource
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    (name: string)
-    (flags: PropertyFlags)
-    (source: string)
-    =
-    let methodBits = defineMethodValueFromSource jit source
-    defineProperty targetBits { Name = name; Value = methodBits; Flags = flags }
-    methodBits
+let defineEventPreventDefaultMethodValue (jit: Js.Asm.Jit.JitCompiler) =
+    defineBuiltinMethodValue0 jit "event_prevent_default"
 
 let private propertyFlagsFromAttrs (attrs: Js.Runtime.JsEntityDef.PropertyAttrs) =
     PropertyFlags.create attrs.Writable attrs.Enumerable attrs.Configurable
 
 let private realizeValueDef (jit: Js.Asm.Jit.JitCompiler) = function
     | Js.Runtime.JsEntityDef.ValueDef.Constant bits -> bits
-    | Js.Runtime.JsEntityDef.ValueDef.RuntimeMethod(name, impl) -> defineMethodValue jit name impl
-    | Js.Runtime.JsEntityDef.ValueDef.ManagedServiceMethod(name, impl) -> defineMethodValue jit name impl
     | Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin(builtinName, arityHint) ->
         match arityHint with
         | Some 0 -> defineBuiltinFunctionValue0 jit builtinName
@@ -1351,30 +668,28 @@ let private memberKeyToKeyedSpec (key: Js.Runtime.JsEntityDef.MemberKey) (valueB
         Flags = flags
     }
 
+let private memberKeyToInternalName = function
+    | Js.Runtime.JsEntityDef.StringKey name -> name
+    | Js.Runtime.JsEntityDef.SymbolValueKey bits -> symbolKeyToInternalName bits
+
 let private defineAccessorByKey (targetBits: int64) (key: Js.Runtime.JsEntityDef.MemberKey) (getterBits: int64 option) (setterBits: int64 option) (attrs: Js.Runtime.JsEntityDef.PropertyAttrs) =
-    let keyBits =
-        match key with
-        | Js.Runtime.JsEntityDef.StringKey name -> int64 (Heap.allocStringValue name).Bits
-        | Js.Runtime.JsEntityDef.SymbolValueKey bits -> bits
-    let objectProtoBits = readCtx64 (int ContextOffsets.ObjectProtoAddr)
-    let descBits =
-        defineObjectRaw {
-            DebugName = Some "entityAccessorDesc"
-            Prototype = Some objectProtoBits
-            SlotCapacity = Some 4
-            Properties = []
-        }
-    let enumerableBits = if attrs.Enumerable then int64 jsTrue else int64 jsFalse
-    let configurableBits = if attrs.Configurable then int64 jsTrue else int64 jsFalse
-    defineProperty descBits { Name = "enumerable"; Value = enumerableBits; Flags = PropertyFlags.data }
-    defineProperty descBits { Name = "configurable"; Value = configurableBits; Flags = PropertyFlags.data }
-    match getterBits with
-    | Some bits -> defineProperty descBits { Name = "get"; Value = bits; Flags = PropertyFlags.data }
-    | None -> ()
-    match setterBits with
-    | Some bits -> defineProperty descBits { Name = "set"; Value = bits; Flags = PropertyFlags.data }
-    | None -> ()
-    ignore (applyDefinePropertyDirect targetBits keyBits descBits)
+    let name = memberKeyToInternalName key
+    let getterValue = getterBits |> Option.defaultValue (int64 jsUndefined)
+    let setterValue = setterBits |> Option.defaultValue (int64 jsUndefined)
+    let visibleValue = getterBits |> Option.defaultValue (int64 jsUndefined)
+    defineProperty
+        targetBits
+        { Name = name
+          Value = visibleValue
+          Flags = PropertyFlags.create false attrs.Enumerable attrs.Configurable }
+    defineProperty targetBits { Name = "__get_" + name; Value = getterValue; Flags = PropertyFlags.data }
+    defineProperty targetBits { Name = "__set_" + name; Value = setterValue; Flags = PropertyFlags.data }
+    let mutable rawFlags = 0
+    if attrs.Enumerable then rawFlags <- rawFlags ||| 2
+    if attrs.Configurable then rawFlags <- rawFlags ||| 4
+    if getterBits.IsSome then rawFlags <- rawFlags ||| 8
+    if setterBits.IsSome then rawFlags <- rawFlags ||| 16
+    setPropertyRawFlagsViaJit targetBits name rawFlags
 
 let private realizeMemberDef (jit: Js.Asm.Jit.JitCompiler) (targetBits: int64) (memberDef: Js.Runtime.JsEntityDef.MemberDef) =
     let valueBits = realizeValueDef jit memberDef.Value
@@ -1392,12 +707,6 @@ let private realizeEntityMember (jit: Js.Asm.Jit.JitCompiler) (targetBits: int64
     | Js.Runtime.JsEntityDef.AccessorMember accessorDef ->
         realizeAccessorDef jit targetBits accessorDef
 
-let private initializeHiddenSlots (targetBits: int64) (hiddenSlots: Js.Runtime.JsEntityDef.HiddenSlotInit list) =
-    for hiddenInit in hiddenSlots do
-        match hiddenInit.Value with
-        | Some bits -> Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits hiddenInit.Slot bits
-        | None -> ()
-
 let private realizePrototypeDef (jit: Js.Asm.Jit.JitCompiler) (protoDef: Js.Runtime.JsEntityDef.PrototypeDef) =
     let protoBits =
         definePrototypeRaw {
@@ -1406,7 +715,6 @@ let private realizePrototypeDef (jit: Js.Asm.Jit.JitCompiler) (protoDef: Js.Runt
             SlotCapacity = protoDef.SlotCapacity
             Properties = []
         }
-    initializeHiddenSlots protoBits protoDef.HiddenSlots
     for memberDef in protoDef.Members do
         realizeEntityMember jit protoBits memberDef
     protoBits
@@ -1414,319 +722,12 @@ let private realizePrototypeDef (jit: Js.Asm.Jit.JitCompiler) (protoDef: Js.Runt
 let private realizeClassDef (jit: Js.Asm.Jit.JitCompiler) (classDef: Js.Runtime.JsEntityDef.ClassDef) =
     let instanceProtoBits = realizePrototypeDef jit classDef.InstancePrototype
     let ctorBits = realizeValueDef jit classDef.Constructor
-    initializeHiddenSlots ctorBits classDef.HiddenSlots
     setPrototypeBits ctorBits (classDef.ConstructorPrototype())
     defineProperty ctorBits { Name = "prototype"; Value = instanceProtoBits; Flags = PropertyFlags.method_ }
     defineProperty instanceProtoBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
     for memberDef in classDef.StaticMembers do
         realizeEntityMember jit ctorBits memberDef
     ctorBits, instanceProtoBits
-
-/// Runtime-owned class/prototype handle.
-///
-/// Runtime classes are not page-visible by default. Many host/runtime objects need
-/// a stable prototype and instance factory without publishing either value on
-/// globalThis/window. Code that wants exposure must call publishRuntimeClassConstructor
-/// explicitly.
-type RuntimeClass = {
-    Name: string
-    PrototypeBits: int64
-    ConstructorBits: int64 option
-}
-
-/// Create a runtime-owned class/prototype. This does not publish anything to JS globals.
-let createRuntimeClass
-    (jit: Js.Asm.Jit.JitCompiler)
-    (name: string)
-    (prototypeOf: unit -> int64)
-    (slotCapacity: int option)
-    (members: Js.Runtime.JsEntityDef.EntityMember list)
-    : RuntimeClass =
-    let protoBits =
-        realizePrototypeDef jit {
-            DebugName = Some (name + ".prototype")
-            PrototypeOf = prototypeOf
-            SlotCapacity = slotCapacity
-            HiddenSlots = []
-            Members = members
-        }
-    {
-        Name = name
-        PrototypeBits = protoBits
-        ConstructorBits = None
-    }
-
-/// Create a runtime-owned class from a declarative class definition. This does not
-/// publish anything to JS globals.
-let createRuntimeClassFromDefinition
-    (jit: Js.Asm.Jit.JitCompiler)
-    (classDef: Js.Runtime.JsEntityDef.ClassDef)
-    : RuntimeClass =
-    let ctorBits, protoBits = realizeClassDef jit classDef
-    {
-        Name = classDef.Name
-        PrototypeBits = protoBits
-        ConstructorBits = Some ctorBits
-    }
-
-/// Allocate an instance of a runtime-owned class/prototype.
-/// The prototype does not need to be reachable from JS globals.
-let createRuntimeInstance
-    (runtimeClass: RuntimeClass)
-    (slotCapacity: int option)
-    (properties: PropertySpec list)
-    : int64 =
-    defineObjectRaw {
-        DebugName = Some (runtimeClass.Name + " instance")
-        Prototype = Some runtimeClass.PrototypeBits
-        SlotCapacity = slotCapacity
-        Properties = properties
-    }
-
-/// Allocate an instance and then initialize hidden slots.
-let createRuntimeInstanceWithHidden
-    (runtimeClass: RuntimeClass)
-    (slotCapacity: int option)
-    (properties: PropertySpec list)
-    (hiddenSlots: Js.Runtime.JsEntityDef.HiddenSlotInit list)
-    : int64 =
-    let objBits = createRuntimeInstance runtimeClass slotCapacity properties
-    initializeHiddenSlots objBits hiddenSlots
-    objBits
-
-type RuntimeConstructorInit = int64 -> int64 array -> PropertySpec list * Js.Runtime.JsEntityDef.HiddenSlotInit list
-
-/// Build a JS-callable factory function for a runtime-owned class.
-/// The function can be stored in a hidden slot or published deliberately by the
-/// caller. It returns the newly-created instance, so callers do not depend on
-/// fragile `new` behavior for native bridge functions.
-let createRuntimeFactoryFunction
-    (jit: Js.Asm.Jit.JitCompiler)
-    (runtimeClass: RuntimeClass)
-    (name: string)
-    (init: RuntimeConstructorInit)
-    : int64 =
-    defineMethodValue jit name (fun thisBits args ->
-        let properties, hiddenSlots = init thisBits args
-        createRuntimeInstanceWithHidden runtimeClass None properties hiddenSlots)
-
-let private defineDataPropertyConstructor1Value
-    (jit: Js.Asm.Jit.JitCompiler)
-    (name: string)
-    (propertyName: string)
-    : int64 =
-    let thisId = Js.IR.Ident.gen "thisArg"
-    let valueId = Js.IR.Ident.gen "value"
-    let body =
-        Js.IR.HighLang.Seq(
-            Js.IR.HighLang.JsPropSet(
-                Js.IR.HighLang.Var thisId,
-                propertyName,
-                Js.IR.HighLang.Var valueId),
-            Js.IR.HighLang.Var thisId)
-    let builtin: Js.Runtime.Builtins.Builtin = {
-        Name = name
-        Parameters = [ "thisArg"; "value" ]
-        Body = body
-        Mode = Some Js.QuoteLang.Compile.RuntimeGc
-    }
-    let builtinAddr = Compile.compileBuiltinNative jit builtin 2
-    int64 (BridgeClass.createFunction (defineNativeMethodCode1 jit builtinAddr))
-
-let private defineErrorToStringMethodProperty
-    (jit: Js.Asm.Jit.JitCompiler)
-    (errorProto: int64)
-    : int64 =
-    let thisId = Js.IR.Ident.gen "thisArg"
-    let nameId = Js.IR.Ident.gen "name"
-    let messageId = Js.IR.Ident.gen "message"
-    let nameTextId = Js.IR.Ident.gen "nameText"
-    let messageTextId = Js.IR.Ident.gen "messageText"
-    let colonMessageId = Js.IR.Ident.gen "colonMessage"
-    let hlUndefined = Js.IR.HighLang.Lit(Js.IR.HighLang.LInt(int64 jsUndefined))
-    let hlEmpty = Js.IR.HighLang.Lit(Js.IR.HighLang.LString "")
-    let eq64 left right =
-        Js.IR.HighLang.Op(
-            Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq),
-            [ left; right ])
-    let stringLength value =
-        Js.IR.HighLang.Builtin("js_string_length_value", [ value ])
-    let toString value =
-        Js.IR.HighLang.Builtin("to_string", [ value ])
-    let concat left right =
-        Js.IR.HighLang.Builtin("js_add_slow", [ left; right ])
-    let body =
-        Js.IR.HighLang.Let(
-            [ nameId ],
-            Js.IR.HighLang.JsPropGet(Js.IR.HighLang.Var thisId, "name"),
-            Js.IR.HighLang.Let(
-                [ messageId ],
-                Js.IR.HighLang.JsPropGet(Js.IR.HighLang.Var thisId, "message"),
-                Js.IR.HighLang.Let(
-                    [ nameTextId ],
-                    Js.IR.HighLang.If(
-                        eq64 (Js.IR.HighLang.Var nameId) hlUndefined,
-                        Js.IR.HighLang.Lit(Js.IR.HighLang.LString "Error"),
-                        toString (Js.IR.HighLang.Var nameId)),
-                    Js.IR.HighLang.Let(
-                        [ messageTextId ],
-                        Js.IR.HighLang.If(
-                            eq64 (Js.IR.HighLang.Var messageId) hlUndefined,
-                            hlEmpty,
-                            toString (Js.IR.HighLang.Var messageId)),
-                        Js.IR.HighLang.If(
-                            eq64 (stringLength (Js.IR.HighLang.Var nameTextId)) (Js.IR.HighLang.Lit(Js.IR.HighLang.LInt 0L)),
-                            Js.IR.HighLang.Var messageTextId,
-                            Js.IR.HighLang.If(
-                                eq64 (stringLength (Js.IR.HighLang.Var messageTextId)) (Js.IR.HighLang.Lit(Js.IR.HighLang.LInt 0L)),
-                                Js.IR.HighLang.Var nameTextId,
-                                Js.IR.HighLang.Let(
-                                    [ colonMessageId ],
-                                    concat (Js.IR.HighLang.Var nameTextId) (Js.IR.HighLang.Lit(Js.IR.HighLang.LString ": ")),
-                                    concat (Js.IR.HighLang.Var colonMessageId) (Js.IR.HighLang.Var messageTextId))))))))
-    let builtin: Js.Runtime.Builtins.Builtin = {
-        Name = "bootstrap_Error.prototype.toString"
-        Parameters = [ "thisArg" ]
-        Body = body
-        Mode = Some Js.QuoteLang.Compile.RuntimeGc
-    }
-    let builtinAddr = Compile.compileBuiltinNative jit builtin 1
-    defineNativeMethodProperty0 jit errorProto "toString" PropertyFlags.method_ builtinAddr
-
-let private defineIdentityMethodValue
-    (jit: Js.Asm.Jit.JitCompiler)
-    (name: string)
-    : int64 =
-    let thisId = Js.IR.Ident.gen "thisArg"
-    let builtin: Js.Runtime.Builtins.Builtin = {
-        Name = name
-        Parameters = [ "thisArg" ]
-        Body = Js.IR.HighLang.Var thisId
-        Mode = Some Js.QuoteLang.Compile.RuntimeGc
-    }
-    let builtinAddr = Compile.compileBuiltinNative jit builtin 1
-    int64 (BridgeClass.createFunction (defineNativeMethodCode0 jit builtinAddr))
-
-/// Publish a runtime class constructor deliberately. Runtime classes remain hidden
-/// until this is called. The constructor delegates instance creation to the
-/// runtime initializer and returns the created instance, keeping allocation and
-/// prototype identity in runtime-owned code.
-let publishRuntimeClassConstructor
-    (jit: Js.Asm.Jit.JitCompiler)
-    (globalName: string)
-    (runtimeClass: RuntimeClass)
-    (init: RuntimeConstructorInit)
-    : int64 =
-    let ctorBits =
-        defineMethodValue jit (globalName + ".$ctor") (fun thisBits args ->
-            let properties, hiddenSlots = init thisBits args
-            createRuntimeInstanceWithHidden runtimeClass None properties hiddenSlots)
-    defineProperty ctorBits { Name = "prototype"; Value = runtimeClass.PrototypeBits; Flags = PropertyFlags.method_ }
-    defineProperty runtimeClass.PrototypeBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
-    Js.Runtime.LegacyManagedRuntime.setGlobal globalName ctorBits
-    Js.Runtime.LegacyManagedRuntime.setGlobalProperty globalName ctorBits
-    ctorBits
-
-/// Publish a JIT-owned runtime class constructor that initializes one data
-/// property from the first constructor argument.
-let publishRuntimeClassDataPropertyConstructor1
-    (jit: Js.Asm.Jit.JitCompiler)
-    (globalName: string)
-    (runtimeClass: RuntimeClass)
-    (propertyName: string)
-    : int64 =
-    let ctorBits = defineDataPropertyConstructor1Value jit (globalName + ".$ctor") propertyName
-    defineProperty ctorBits { Name = "prototype"; Value = runtimeClass.PrototypeBits; Flags = PropertyFlags.method_ }
-    defineProperty runtimeClass.PrototypeBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
-    Js.Runtime.LegacyManagedRuntime.setGlobal globalName ctorBits
-    Js.Runtime.LegacyManagedRuntime.setGlobalProperty globalName ctorBits
-    ctorBits
-
-/// Publish an already-created constructor deliberately. This is useful for legacy
-/// declarative class definitions whose constructor bits already exist.
-let publishExistingRuntimeClassConstructor (globalName: string) (runtimeClass: RuntimeClass) : int64 =
-    match runtimeClass.ConstructorBits with
-    | Some ctorBits ->
-        Js.Runtime.LegacyManagedRuntime.setGlobal globalName ctorBits
-        Js.Runtime.LegacyManagedRuntime.setGlobalProperty globalName ctorBits
-        ctorBits
-    | None ->
-        invalidOp (sprintf "Runtime class '%s' has no constructor to publish" runtimeClass.Name)
-
-let applyObjectSetPrototypeOf (objBits: int64) (protoBits: int64) =
-    if objBits <> int64 jsUndefined && objBits <> int64 jsNull && objBits <> 0L then
-        let currentProtoBits =
-            let shadowBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            if shadowBits <> 0L && shadowBits <> int64 jsUndefined && shadowBits <> int64 jsNull then
-                shadowBits
-            else
-                tryGetDirectPrototypeBits objBits |> Option.defaultValue (int64 jsNull)
-        let hostHandleBits =
-            Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle
-            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        if currentProtoBits <> protoBits then
-            if hostHandleBits <> 0L && hostHandleBits <> int64 jsUndefined && hostHandleBits <> int64 jsNull then
-                Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow protoBits
-            else
-                setPrototypeBits objBits protoBits
-    objBits
-
-let applyObjectCreate (fallbackObjectProto: int64) (protoBits: int64) (propsBits: int64) =
-    let protoVal = JsValue.FromBits(int32 protoBits)
-    if protoBits <> int64 jsNull
-       && protoBits <> int64 jsUndefined
-       && not protoVal.IsObject
-       && not protoVal.IsFunction then
-        raise (System.Exception("TypeError: Object prototype may only be an Object or null"))
-    let objectProto =
-        let bits = readCtx64 (int ContextOffsets.ObjectProtoAddr)
-        if bits <> 0L && bits <> int64 jsUndefined then bits else fallbackObjectProto
-    let targetProto =
-        if protoBits = int64 jsUndefined then objectProto else protoBits
-    let rootStart =
-        Js.Runtime.Roots.pushTemporaryRoots
-            [| targetProto; propsBits; int64 jsUndefined |]
-    try
-        let objBits =
-            defineObjectInternal {
-                DebugName = None
-                Prototype = None
-                SlotCapacity = Some 8
-                Properties = []
-            }
-        Js.Runtime.Roots.writeTemporaryRoot (rootStart + 2) objBits
-        let liveTargetProto = Js.Runtime.Roots.readTemporaryRoots rootStart 1 |> fun xs -> xs[0]
-        let liveObjBits = Js.Runtime.Roots.readTemporaryRoots (rootStart + 2) 1 |> fun xs -> xs[0]
-        applyObjectSetPrototypeOf liveObjBits liveTargetProto |> ignore
-        let livePropsBits = Js.Runtime.Roots.readTemporaryRoots (rootStart + 1) 1 |> fun xs -> xs[0]
-        let propsVal = JsValue.FromBits(int32 livePropsBits)
-        if livePropsBits <> int64 jsUndefined && livePropsBits <> int64 jsNull && (propsVal.IsObject || propsVal.IsFunction) then
-            let keys = Js.Runtime.LegacyManagedRuntime.enumerateEnumerableKeys livePropsBits
-            for keyBits in keys do
-                let keyBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue keyBits
-                let keyStr = Js.Runtime.LegacyManagedRuntime.valueToString (JsValue.FromBits(int32 keyBits))
-                let descBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty livePropsBits keyStr
-                let valueBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty descBits "value"
-                let writableBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty descBits "writable"
-                let enumerableBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty descBits "enumerable"
-                let configurableBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty descBits "configurable"
-                let flagValue bits =
-                    bits <> 0L
-                    && bits <> int64 jsUndefined
-                    && bits <> int64 jsNull
-                    && bits <> int64 jsFalse
-                let flags =
-                    PropertyFlags.create
-                        (flagValue writableBits)
-                        (flagValue enumerableBits)
-                        (flagValue configurableBits)
-                let currentObjBits = Js.Runtime.Roots.readTemporaryRoots (rootStart + 2) 1 |> fun xs -> xs[0]
-                defineProperty currentObjBits { Name = keyStr; Value = valueBits; Flags = flags }
-        Js.Runtime.Roots.readTemporaryRoots (rootStart + 2) 1 |> fun xs -> xs[0]
-    finally
-        Js.Runtime.Roots.popTemporaryRoots rootStart
 
 let defineObjectAssignMethod
     (jit: Js.Asm.Jit.JitCompiler)
@@ -1826,7 +827,7 @@ let mutable private runtimeHostClockBaseTimestamp = Diagnostics.Stopwatch.GetTim
 
 let private registerRuntimeHostClockPrimitive (jit: Js.Asm.Jit.JitCompiler) =
     runtimeHostClockBaseTimestamp <- Diagnostics.Stopwatch.GetTimestamp()
-    Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "runtime_host_now_ms"
+    Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "runtime_host_now_ms"
         (Compile.DomNullaryDelegate(fun () ->
             (Diagnostics.Stopwatch.GetTimestamp() - runtimeHostClockBaseTimestamp) * 1000L
             / int64 Diagnostics.Stopwatch.Frequency))
@@ -1841,7 +842,7 @@ let installPerformanceRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     Compile.runWithHeapNamed "quotelang-performance-install" func |> ignore
 
 let private registerRuntimeHostDatePrimitive (jit: Js.Asm.Jit.JitCompiler) =
-    Compile.registerManagedPrimitiveBuiltin0 jit "runtime_host_date_now_ms"
+    Compile.registerManagedPrimitiveI64ResultBuiltin0 jit "runtime_host_date_now_ms"
         (Compile.DomNullaryDelegate(fun () ->
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
 
@@ -1895,7 +896,9 @@ let installMessageRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     Compile.runWithHeapNamed "quotelang-message-install" func |> ignore
 
 let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
+    setActiveObjectDefJit jit
     installCorePrototypeRuntimeGlobals jit
+    installErrorRuntimeGlobals jit
     installArrayRuntimeGlobals jit
     installStringRuntimeGlobals jit
     installCollectionRuntimeGlobals jit
@@ -1907,213 +910,20 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installPerformanceRuntimeGlobals jit
     installDateRuntimeGlobals jit
     installRegExpRuntimeGlobals jit
-    installErrorRuntimeGlobals jit
     installSymbolRuntimeGlobals jit
     installUriRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
 
-let private propertyFlagsMatch (targetBits: int64) (name: string) (flags: PropertyFlags) =
-    let expected = (PropertyFlags.rawDescriptorBits flags >>> 16) &&& 0x7F
-    tryGetPropertyEffectiveFlagsNative targetBits name = Some expected
-
-let private ensurePropertyValueAndFlags (targetBits: int64) (name: string) (valueBits: int64) (flags: PropertyFlags) =
-    let liveTarget = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue targetBits
-    let liveValue = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue valueBits
-    let current =
-        Js.Runtime.LegacyManagedRuntime.getOwnNamedPropertyDirect liveTarget name
-        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    if current = liveValue && propertyFlagsMatch liveTarget name flags then
-        ()
-    else
-        defineProperty liveTarget { Name = name; Value = liveValue; Flags = flags }
-
 let linkConstructorAndPrototype (ctorBits: int64) (protoBits: int64) =
-    // Force this write even when the companion property is already correct:
-    // function property reads consult the hidden FunctionPrototypeProperty slot
-    // before the companion object, so the hidden slot must be refreshed too.
     defineProperty ctorBits { Name = "prototype"; Value = protoBits; Flags = PropertyFlags.method_ }
-    ensurePropertyValueAndFlags protoBits "constructor" ctorBits PropertyFlags.method_
-
-let relinkCoreConstructorsToIntrinsicPrototypes () =
-    let tryRelink (ctorName: string) (protoBits: int64) =
-        let ctorBits =
-            let live = LegacyManagedRuntime.getGlobalProperty ctorName
-            if live <> int64 jsUndefined && live <> 0L then live
-            else LegacyManagedRuntime.tryGetGlobal ctorName |> Option.defaultValue 0L
-        match ctorBits with
-        | ctorBits when ctorBits <> 0L && protoBits <> 0L ->
-            let ctorVal = JsValue.FromBits(int32 ctorBits)
-            if ctorVal.IsFunction || ctorVal.IsObject then
-                linkConstructorAndPrototype ctorBits protoBits
-        | _ -> ()
-
-    tryRelink "Object" (readCtx64 (int ContextOffsets.ObjectProtoAddr))
-    tryRelink "Function" (readCtx64 (int ContextOffsets.FunctionProtoAddr))
-    tryRelink "Array" (readCtx64 (int ContextOffsets.ArrayProtoAddr))
-    tryRelink "String" (readCtx64 (int ContextOffsets.StringProtoAddr))
-    tryRelink "Number" (readCtx64 (int ContextOffsets.NumberProtoAddr))
-    tryRelink "Boolean" (readCtx64 (int ContextOffsets.BooleanProtoAddr))
-    tryRelink "RegExp" (readCtx64 (int ContextOffsets.RegExpProtoAddr))
-    let dateCtorBits =
-        let live = LegacyManagedRuntime.getGlobalProperty "Date"
-        if live <> int64 jsUndefined && live <> 0L then live
-        else LegacyManagedRuntime.tryGetGlobal "Date" |> Option.defaultValue 0L
-    if dateCtorBits <> 0L && dateCtorBits <> int64 jsUndefined then
-        let dateProtoBits =
-            LegacyManagedRuntime.getNamedProperty dateCtorBits "prototype"
-            |> LegacyManagedRuntime.normalizeForwardedHeapValue
-        if dateProtoBits <> 0L && dateProtoBits <> int64 jsUndefined then
-            tryRelink "Date" dateProtoBits
-
-let repairCoreConstructorStatics (jit: Js.Asm.Jit.JitCompiler) =
-    let isObjectLikeValueBitsLocal (bits: int64) =
-        let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
-        let value = JsValue.FromBits(int32 bits)
-        value.IsObject || value.IsArray || value.IsFunction
-    let setHiddenObjectFlagLocal
-        (objBits: int64)
-        (slot: Js.Runtime.LegacyManagedRuntime.HiddenSlot)
-        (flagBits: int64)
-        =
-        if isObjectLikeValueBitsLocal objBits then
-            LegacyManagedRuntime.setHiddenSlot objBits slot flagBits
-    let getHiddenObjectFlagLocal
-        (objBits: int64)
-        (slot: Js.Runtime.LegacyManagedRuntime.HiddenSlot)
-        =
-        if isObjectLikeValueBitsLocal objBits then
-            LegacyManagedRuntime.tryGetHiddenSlot objBits slot |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        else
-            int64 jsUndefined
-    let objectCtor =
-        let live = LegacyManagedRuntime.getGlobalProperty "Object" |> LegacyManagedRuntime.normalizeForwardedHeapValue
-        if live <> 0L && live <> int64 jsUndefined then live
-        else LegacyManagedRuntime.tryGetGlobal "Object" |> Option.defaultValue 0L |> LegacyManagedRuntime.normalizeForwardedHeapValue
-    let objectVal = JsValue.FromBits(int32 objectCtor)
-    if objectCtor <> 0L && objectCtor <> int64 jsUndefined && (objectVal.IsFunction || objectVal.IsObject) then
-        let ensureMethod name define =
-            let existing =
-                LegacyManagedRuntime.getNamedProperty objectCtor name
-                |> LegacyManagedRuntime.normalizeForwardedHeapValue
-            if existing = 0L || existing = int64 jsUndefined then
-                define ()
-        // The source-level fallback depends on `arguments`; b-v3 currently routes
-        // this path through the managed implementation to preserve varargs.
-        ignore (defineObjectAssignMethod jit objectCtor)
-        ignore (defineBuiltinFunctionProperty1 jit objectCtor "keys" PropertyFlags.method_ "obj_keys_enum")
-        ignore (defineBuiltinFunctionProperty1 jit objectCtor "values" PropertyFlags.method_ "obj_values")
-        ignore (defineBuiltinFunctionProperty1 jit objectCtor "entries" PropertyFlags.method_ "obj_entries")
-        ignore (defineNativeBuiltinMethodProperty3 jit objectCtor "defineProperty" PropertyFlags.method_ "js_object_define_property")
-        ignore (defineBuiltinFunctionProperty2 jit objectCtor "defineProperties" PropertyFlags.method_ "js_object_define_properties_static")
-        ignore (defineBuiltinFunctionProperty1 jit objectCtor "getPrototypeOf" PropertyFlags.method_ "js_object_get_prototype_static")
-        ignore (defineBuiltinFunctionProperty2 jit objectCtor "setPrototypeOf" PropertyFlags.method_ "js_object_set_prototype_static")
-        ignore (defineObjectGetOwnPropertyDescriptorMethod jit objectCtor)
-        ignore (defineBuiltinFunctionProperty1 jit objectCtor "getOwnPropertyNames" PropertyFlags.method_ "obj_keys")
-        ignore (defineBuiltinFunctionProperty2 jit objectCtor "create" PropertyFlags.method_ "js_object_create_static_native")
-        ignore (defineBuiltinFunctionProperty1 jit objectCtor "getOwnPropertySymbols" PropertyFlags.method_ "js_object_get_own_property_symbols")
-        ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "freeze" PropertyFlags.method_ "js_object_freeze")
-        ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "seal" PropertyFlags.method_ "js_object_seal")
-        ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "isFrozen" PropertyFlags.method_ "js_object_is_frozen")
-        ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "isSealed" PropertyFlags.method_ "js_object_is_sealed")
-        ensureMethod "fromEntries" (fun () ->
-            ignore (defineObjectFromEntriesMethod jit objectCtor))
-        ensureMethod "is" (fun () ->
-            ignore (defineBuiltinFunctionProperty2 jit objectCtor "is" PropertyFlags.method_ "js_same_value"))
-        ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "preventExtensions" PropertyFlags.method_ "js_object_prevent_extensions")
-        ignore (defineNativeBuiltinMethodProperty1 jit objectCtor "isExtensible" PropertyFlags.method_ "js_object_is_extensible")
-        ensureMethod "hasOwn" (fun () ->
-            ignore (defineObjectHasOwnMethod jit objectCtor))
-        installCorePrototypeRuntimeGlobals jit
-        // Keep the managed global root store aligned with the repaired live
-        // constructor. Navigation/test reset replays the store onto globalThis;
-        // without this, late-added statics can disappear after checkpoint reset.
-        LegacyManagedRuntime.setGlobal "Object" objectCtor
-        LegacyManagedRuntime.setGlobalPropertySafe "Object" objectCtor
-        let objectProtoBits = readCtx64 (int ContextOffsets.ObjectProtoAddr) |> LegacyManagedRuntime.normalizeForwardedHeapValue
-        if objectProtoBits <> 0L && objectProtoBits <> int64 jsUndefined then
-            ignore (defineObjectHasOwnPropertyMethod jit objectProtoBits)
-            let ensureProtoMethod name define =
-                let existing =
-                    LegacyManagedRuntime.getNamedProperty objectProtoBits name
-                    |> LegacyManagedRuntime.normalizeForwardedHeapValue
-                if existing = 0L || existing = int64 jsUndefined then
-                    define ()
-            ensureProtoMethod "toString" (fun () ->
-                installCorePrototypeRuntimeGlobals jit)
-    let relinkCtorStaticMethod liveName hiddenCtorName methodName =
-        match LegacyManagedRuntime.tryGetGlobal hiddenCtorName with
-        | Some ctorBits when ctorBits <> 0L && ctorBits <> int64 jsUndefined ->
-            let liveCtorBits =
-                let live = LegacyManagedRuntime.getGlobalProperty liveName |> LegacyManagedRuntime.normalizeForwardedHeapValue
-                if live <> 0L && live <> int64 jsUndefined then live else ctorBits
-            let hiddenMethodBits =
-                LegacyManagedRuntime.getNamedProperty ctorBits methodName
-                |> LegacyManagedRuntime.normalizeForwardedHeapValue
-            if hiddenMethodBits <> 0L && hiddenMethodBits <> int64 jsUndefined then
-                let liveMethodBits =
-                    LegacyManagedRuntime.getNamedProperty liveCtorBits methodName
-                    |> LegacyManagedRuntime.normalizeForwardedHeapValue
-                if liveMethodBits <> hiddenMethodBits then
-                    defineProperty liveCtorBits { Name = methodName; Value = hiddenMethodBits; Flags = PropertyFlags.method_ }
-        | _ -> ()
-    let relinkPrototypeMethod ctorName methodName methodHiddenName =
-        let ctorBits =
-            let live = LegacyManagedRuntime.getGlobalProperty ctorName |> LegacyManagedRuntime.normalizeForwardedHeapValue
-            if live <> 0L && live <> int64 jsUndefined then Some live
-            else LegacyManagedRuntime.tryGetGlobal ctorName
-        match ctorBits, LegacyManagedRuntime.tryGetGlobal methodHiddenName with
-        | Some ctorBits, Some methodBits
-            when ctorBits <> 0L
-                 && ctorBits <> int64 jsUndefined
-                 && methodBits <> 0L
-                 && methodBits <> int64 jsUndefined ->
-            let protoBits =
-                LegacyManagedRuntime.getNamedProperty ctorBits "prototype"
-                |> LegacyManagedRuntime.normalizeForwardedHeapValue
-            if isObjectLikeValueBitsLocal protoBits then
-                let current =
-                    LegacyManagedRuntime.getNamedProperty protoBits methodName
-                    |> LegacyManagedRuntime.normalizeForwardedHeapValue
-                if current <> methodBits then
-                    defineProperty protoBits { Name = methodName; Value = methodBits; Flags = PropertyFlags.method_ }
-        | _ -> ()
-    let relinkSymbolCtor () =
-        let liveCtorBits = LegacyManagedRuntime.tryGetGlobal "Symbol" |> Option.defaultValue 0L |> LegacyManagedRuntime.normalizeForwardedHeapValue
-        let hiddenCtorBits = readCtx64 (int ContextOffsets.SymbolCtorAddr) |> LegacyManagedRuntime.normalizeForwardedHeapValue
-        if liveCtorBits <> 0L
-           && liveCtorBits <> int64 jsUndefined
-           && hiddenCtorBits <> 0L
-           && hiddenCtorBits <> int64 jsUndefined
-           && liveCtorBits <> hiddenCtorBits then
-            LegacyManagedRuntime.setGlobalProperty "Symbol" hiddenCtorBits
-    relinkSymbolCtor ()
-    let relinkSymbolStaticMethod methodName hiddenBits =
-        let ctorBits = readCtx64 (int ContextOffsets.SymbolCtorAddr) |> LegacyManagedRuntime.normalizeForwardedHeapValue
-        let liveCtorBits = LegacyManagedRuntime.tryGetGlobal "Symbol" |> Option.defaultValue 0L |> LegacyManagedRuntime.normalizeForwardedHeapValue
-        let liveTarget =
-            if liveCtorBits <> 0L && liveCtorBits <> int64 jsUndefined then liveCtorBits else ctorBits
-        if liveTarget <> 0L
-           && liveTarget <> int64 jsUndefined
-           && hiddenBits <> 0L
-           && hiddenBits <> int64 jsUndefined then
-            let liveMethodBits = LegacyManagedRuntime.getNamedProperty liveTarget methodName |> LegacyManagedRuntime.normalizeForwardedHeapValue
-            if liveMethodBits <> hiddenBits then
-                defineProperty liveTarget { Name = methodName; Value = hiddenBits; Flags = PropertyFlags.method_ }
-    relinkSymbolStaticMethod "iterator" (readCtx64 (int ContextOffsets.SymbolIteratorValue))
-    relinkSymbolStaticMethod "toPrimitive" (readCtx64 (int ContextOffsets.SymbolToPrimitiveValue))
-    relinkSymbolStaticMethod "toStringTag" (readCtx64 (int ContextOffsets.SymbolToStringTagValue))
-    relinkSymbolStaticMethod "hasInstance" (readCtx64 (int ContextOffsets.SymbolHasInstanceValue))
-    let symbolCtorBits = readCtx64 (int ContextOffsets.SymbolCtorAddr) |> LegacyManagedRuntime.normalizeForwardedHeapValue
-    if symbolCtorBits <> 0L && symbolCtorBits <> int64 jsUndefined then
-        relinkSymbolStaticMethod "for" (LegacyManagedRuntime.getNamedProperty symbolCtorBits "for" |> LegacyManagedRuntime.normalizeForwardedHeapValue)
-        relinkSymbolStaticMethod "keyFor" (LegacyManagedRuntime.getNamedProperty symbolCtorBits "keyFor" |> LegacyManagedRuntime.normalizeForwardedHeapValue)
-    // WeakMap/WeakSet are published by the QuoteLang collection runtime. Do
-    // not relink their prototype methods to the legacy managed helper globals.
+    defineProperty protoBits { Name = "constructor"; Value = ctorBits; Flags = PropertyFlags.method_ }
 
 let publishGlobal (name: string) (valueBits: int64) =
-    LegacyManagedRuntime.setGlobal name valueBits
-    LegacyManagedRuntime.setGlobalProperty name valueBits
+    let jit = requireActiveObjectDefJit ()
+    let thunk = getPublishGlobalThunk jit
+    let nameBits = propertyNameValue name
+    runObjectDefThunk (sprintf "objectdef-publish-global:%s" name) thunk [| valueBits; nameBits |] |> ignore
 
 let publishContext (offset: int64) (valueBits: int64) =
     writeCtx64 (int offset) valueBits
@@ -2123,268 +933,6 @@ let stringValue (value: string) =
     let bits = int64 (Heap.allocStringValue value).Bits
     syncAllocPtrToContext ()
     bits
-
-let private isObjectLikeValueBits (bits: int64) =
-    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
-    let value = JsValue.FromBits(int32 bits)
-    value.IsObject || value.IsArray || value.IsFunction
-
-let private setHiddenObjectFlag
-    (objBits: int64)
-    (slot: Js.Runtime.LegacyManagedRuntime.HiddenSlot)
-    (flagBits: int64)
-    =
-    if isObjectLikeValueBits objBits then
-        Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits slot flagBits
-
-let private getHiddenObjectFlag (objBits: int64) (slot: Js.Runtime.LegacyManagedRuntime.HiddenSlot) =
-    if isObjectLikeValueBits objBits then
-        Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot objBits slot
-        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-    else
-        int64 jsUndefined
-
-let propertyNameValue (name: string) =
-    match propertyNameValueCache.TryGetValue name with
-    | true, bits -> bits
-    | _ ->
-        syncHeapFromContext ()
-        let bits = int64 (int32 (Heap.get().AllocPermanentString(name)))
-        syncAllocPtrToContext ()
-        propertyNameValueCache.[name] <- bits
-        bits
-
-let arrayValue (items: int64 array) =
-    let rootStart = Js.Runtime.Roots.pushTemporaryRoots items
-    syncHeapFromContext ()
-    try
-        let heap = Heap.get()
-        let len = items.Length
-        let ptr = heap.AllocRaw(8 + len * 4)
-        let rootedItems = Js.Runtime.Roots.readTemporaryRoots rootStart len
-        let header = 4 ||| (0x42 <<< 8) ||| (len <<< 16)
-        Marshal.WriteInt32(ptr, header)
-        Marshal.WriteInt32(ptr + 4n, mkSmi len)
-        let mutable i = 0
-        while i < len do
-            Marshal.WriteInt32(ptr + nativeint (8 + i * 4), int32 rootedItems.[i])
-            i <- i + 1
-        let bits = int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-        syncAllocPtrToContext ()
-        bits
-    finally
-        Js.Runtime.Roots.popTemporaryRoots rootStart
-
-let private objectEntryPairsArray (objBits: int64) (keys: int64 array) (readValue: int64 -> int64 -> int64) =
-    let mutable liveObjBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue objBits
-    let entries = ResizeArray<int64>()
-    let traceEntries = System.Environment.GetEnvironmentVariable("JS_TRACE_OBJECT_ENTRIES") = "1"
-    for keyBits0 in keys do
-        let keyBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue keyBits0
-        let preReadStart = Js.Runtime.Roots.pushTemporaryRoots [| liveObjBits; keyBits |]
-        let valueBits =
-            try
-                let rooted = Js.Runtime.Roots.readTemporaryRoots preReadStart 2
-                liveObjBits <- rooted[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                readValue liveObjBits rooted[1] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            finally
-                Js.Runtime.Roots.popTemporaryRoots preReadStart
-        let roots =
-            Array.concat [|
-                [| liveObjBits; keyBits; valueBits |]
-                entries.ToArray()
-            |]
-        let rootStart = Js.Runtime.Roots.pushTemporaryRoots roots
-        try
-            let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart roots.Length
-            let pairBits = arrayValue [| rooted[1]; rooted[2] |]
-            let refreshed = Js.Runtime.Roots.readTemporaryRoots rootStart roots.Length
-            liveObjBits <- refreshed[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            entries.Clear()
-            for i = 3 to refreshed.Length - 1 do
-                entries.Add(refreshed[i] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
-            entries.Add(pairBits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
-            if traceEntries then
-                let lastBits = entries.[entries.Count - 1] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                if lastBits = int64 jsUndefined then
-                    eprintfn "[object-entries-undefined-pair] key=%d value=%d count=%d target=%d"
-                        keyBits valueBits entries.Count liveObjBits
-        finally
-            Js.Runtime.Roots.popTemporaryRoots rootStart
-    if traceEntries then
-        let tail =
-            entries
-            |> Seq.skip (max 0 (entries.Count - 5))
-            |> Seq.mapi (fun i bits -> sprintf "%d:%d" (entries.Count - min entries.Count 5 + i) bits)
-            |> String.concat ","
-        eprintfn "[object-entries-final] target=%d keys=%d entries=%d tail=[%s]"
-            liveObjBits keys.Length entries.Count tail
-    arrayValue (entries.ToArray())
-
-let private objectValuesArray (objBits: int64) (keys: int64 array) (readValue: int64 -> int64 -> int64) =
-    let mutable liveObjBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue objBits
-    let values = ResizeArray<int64>()
-    for keyBits0 in keys do
-        let keyBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue keyBits0
-        let preReadStart = Js.Runtime.Roots.pushTemporaryRoots [| liveObjBits; keyBits |]
-        let valueBits =
-            try
-                let rooted = Js.Runtime.Roots.readTemporaryRoots preReadStart 2
-                liveObjBits <- rooted[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                readValue liveObjBits rooted[1] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            finally
-                Js.Runtime.Roots.popTemporaryRoots preReadStart
-        let roots =
-            Array.concat [|
-                [| liveObjBits; keyBits; valueBits |]
-                values.ToArray()
-            |]
-        let rootStart = Js.Runtime.Roots.pushTemporaryRoots roots
-        try
-            let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart roots.Length
-            liveObjBits <- rooted[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            values.Clear()
-            for i = 3 to rooted.Length - 1 do
-                values.Add(rooted[i] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
-            values.Add(rooted[2] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
-        finally
-            Js.Runtime.Roots.popTemporaryRoots rootStart
-    arrayValue (values.ToArray())
-
-let arrayPushValue (arrBits: int64) (valueBits: int64) =
-    let tracePush = System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_PUSH") = "1"
-    if tracePush then
-        eprintfn "[bre-push] arr=%d value=%d" arrBits valueBits
-    let rootStart =
-        Js.Runtime.Roots.pushTemporaryRoots
-            [| Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue arrBits
-               Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue valueBits |]
-    try
-        syncHeapFromContext ()
-        let heap = Heap.get()
-        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 2
-        let liveArrBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue rooted[0]
-        let mutable arrPtr = objectPtrFromVal liveArrBits |> resolveForwardedPtr
-        let headerTag = int64 (Marshal.ReadInt32(arrPtr)) &&& 0xFFL
-        if headerTag <> int64 HeapTag.Array then
-            invalidArg "arrBits" "arrayPushValue requires an array value"
-
-        let oldHeader = Marshal.ReadInt32(arrPtr)
-        let oldLen = (oldHeader >>> 16) &&& 0xFFFF
-        let newLen = oldLen + 1
-        let writePos = arrPtr + nativeint (8 + oldLen * 4)
-        let alignedEnd = nativeint ((int64 writePos + 4L + 7L) &&& -8L)
-        let cur = heap.FreePtr()
-        let allocEnd = heap.FromSpaceLimit()
-        let storedCapRaw = Marshal.ReadInt32(arrPtr + 4n)
-        let storedCap =
-            if Js.Value.Tagged.isSmi storedCapRaw then
-                Js.Value.Tagged.smiValue storedCapRaw
-            else
-                0
-        let cap = if storedCap > oldLen then storedCap else oldLen
-        let withinReservedCapacity = newLen <= cap
-        if tracePush then
-            eprintfn "[bre-push-detail] arr=%d ptr=0x%X header=0x%X oldLen=%d newLen=%d cap=%d write=0x%X cur=0x%X limit=0x%X inPlace=%b"
-                liveArrBits arrPtr oldHeader oldLen newLen cap writePos cur allocEnd (writePos >= cur || withinReservedCapacity)
-
-        if (writePos < cur && not withinReservedCapacity) || alignedEnd > allocEnd then
-            let newCap = if oldLen < 4 then 8 else oldLen * 2
-            let newPtr = heap.AllocRaw(8 + newCap * 4)
-            let refreshed = Js.Runtime.Roots.readTemporaryRoots rootStart 2
-            let refreshedArrBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue refreshed[0]
-            let refreshedValueBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue refreshed[1]
-            arrPtr <- objectPtrFromVal refreshedArrBits |> resolveForwardedPtr
-            let refreshedHeader = Marshal.ReadInt32(arrPtr)
-            let newHeader = (refreshedHeader &&& 0xFFFF) ||| (newLen <<< 16)
-            Marshal.WriteInt32(newPtr, newHeader)
-            Marshal.WriteInt32(newPtr + 4n, mkSmi newCap)
-            for i = 0 to oldLen - 1 do
-                let value = Marshal.ReadInt32(arrPtr + nativeint (8 + i * 4))
-                Marshal.WriteInt32(newPtr + nativeint (8 + i * 4), value)
-            Marshal.WriteInt32(newPtr + nativeint (8 + oldLen * 4), int32 refreshedValueBits)
-            Marshal.WriteInt32(arrPtr, 7)
-            let newOffset = int32 (int64 newPtr - int64 Js.Value.Tagged.heapBase)
-            Marshal.WriteInt32(arrPtr + 4n, newOffset)
-            let newEnd = newPtr + nativeint (8 + newCap * 4)
-            let newAlignedEnd = nativeint ((int64 newEnd + 7L) &&& -8L)
-            heap.SyncWithJitAllocPtr(newAlignedEnd)
-            if tracePush then
-                eprintfn "[bre-push-move] arr=%d oldPtr=0x%X newPtr=0x%X newOff=%d cap=%d"
-                    refreshedArrBits arrPtr newPtr newOffset newCap
-        else
-            let liveValueBits = Js.Runtime.Roots.readTemporaryRoots (rootStart + 1) 1 |> fun xs -> xs[0]
-            Marshal.WriteInt32(writePos, int32 liveValueBits)
-            Marshal.WriteInt32(arrPtr, (oldHeader &&& 0xFFFF) ||| (newLen <<< 16))
-            if not withinReservedCapacity then
-                heap.SyncWithJitAllocPtr(alignedEnd)
-            if tracePush then
-                eprintfn "[bre-push-inplace] arr=%d ptr=0x%X end=0x%X" liveArrBits arrPtr alignedEnd
-
-        syncAllocPtrToContext ()
-        int64 (mkSmi newLen)
-    finally
-        Js.Runtime.Roots.popTemporaryRoots rootStart
-
-let arrayPopValue (arrBits: int64) =
-    syncHeapFromContext ()
-    let arrPtr = objectPtrFromVal arrBits |> resolveForwardedPtr
-    let headerTag = int64 (Marshal.ReadInt32(arrPtr)) &&& 0xFFL
-    if headerTag <> int64 HeapTag.Array then
-        invalidArg "arrBits" "arrayPopValue requires an array value"
-    let oldHeader = Marshal.ReadInt32(arrPtr)
-    let oldLen = (oldHeader >>> 16) &&& 0xFFFF
-    if oldLen <= 0 then
-        int64 jsUndefined
-    else
-        let lastIndex = oldLen - 1
-        let valueBits = int64 (Marshal.ReadInt32(arrPtr + nativeint (8 + lastIndex * 4)))
-        Marshal.WriteInt32(arrPtr, (oldHeader &&& 0xFFFF) ||| (lastIndex <<< 16))
-        syncAllocPtrToContext ()
-        valueBits
-
-let arrayShiftValue (arrBits: int64) =
-    syncHeapFromContext ()
-    let arrPtr = objectPtrFromVal arrBits |> resolveForwardedPtr
-    let headerTag = int64 (Marshal.ReadInt32(arrPtr)) &&& 0xFFL
-    if headerTag <> int64 HeapTag.Array then
-        invalidArg "arrBits" "arrayShiftValue requires an array value"
-    let oldHeader = Marshal.ReadInt32(arrPtr)
-    let oldLen = (oldHeader >>> 16) &&& 0xFFFF
-    if oldLen <= 0 then
-        int64 jsUndefined
-    else
-        let firstBits = int64 (Marshal.ReadInt32(arrPtr + 8n))
-        for i = 0 to oldLen - 2 do
-            let nextValue = Marshal.ReadInt32(arrPtr + nativeint (12 + i * 4))
-            Marshal.WriteInt32(arrPtr + nativeint (8 + i * 4), nextValue)
-        Marshal.WriteInt32(arrPtr, (oldHeader &&& 0xFFFF) ||| ((oldLen - 1) <<< 16))
-        syncAllocPtrToContext ()
-        firstBits
-
-let arrayUnshiftValue (arrBits: int64) (valueBits: int64) =
-    // Reuse push growth/forwarding logic, then shift existing elements in-place.
-    let newLenBits = arrayPushValue arrBits (int64 jsUndefined)
-    syncHeapFromContext ()
-    let arrPtr = objectPtrFromVal arrBits |> resolveForwardedPtr
-    let oldHeader = Marshal.ReadInt32(arrPtr)
-    let newLen = (oldHeader >>> 16) &&& 0xFFFF
-    for i = newLen - 1 downto 1 do
-        let prevValue = Marshal.ReadInt32(arrPtr + nativeint (8 + (i - 1) * 4))
-        Marshal.WriteInt32(arrPtr + nativeint (8 + i * 4), prevValue)
-    Marshal.WriteInt32(arrPtr + 8n, int32 valueBits)
-    syncAllocPtrToContext ()
-    newLenBits
-
-let invokeMethod (jit: Js.Asm.Jit.JitCompiler) (fnBits: int64) (thisBits: int64) (args: int64 array) =
-    let traceManagedToJit = System.Environment.GetEnvironmentVariable("JS_MANAGED_TO_JIT_TRACE") = "1"
-    let fatalManagedToJit = System.Environment.GetEnvironmentVariable("JS_MANAGED_TO_JIT_FATAL") = "1"
-    if traceManagedToJit || fatalManagedToJit then
-        eprintfn "[managed-to-jit] invokeMethod fn=0x%X this=0x%X argc=%d" (uint64 fnBits) (uint64 thisBits) args.Length
-    if fatalManagedToJit then
-        failwith "Managed-to-JIT invokeMethod reached"
-    let argsArrayBits = arrayValue args
-    Compile.invokeFnApplyManaged jit fnBits thisBits argsArrayBits
 
 type PrototypeDefiner internal (jit: Js.Asm.Jit.JitCompiler, targetBits: int64) =
     member _.Jit = jit
@@ -2672,9 +1220,12 @@ type PrototypeTarget =
     | NumberPrototype
     | BooleanPrototype
     | RegExpPrototype
-    | GlobalBinding of string
+    | ObjectConstructor
+    | ArrayConstructor
 
 let private registeredPrototypes = Collections.Generic.Dictionary<PrototypeTarget, ResizeArray<PrototypeDirective>>()
+let mutable private bootstrapObjectConstructor = 0L
+let mutable private bootstrapArrayConstructor = 0L
 
 let private resolvePrototypeTarget = function
     | ObjectPrototype -> readCtx64 (int ContextOffsets.ObjectProtoAddr)
@@ -2684,13 +1235,8 @@ let private resolvePrototypeTarget = function
     | NumberPrototype -> readCtx64 (int ContextOffsets.NumberProtoAddr)
     | BooleanPrototype -> readCtx64 (int ContextOffsets.BooleanProtoAddr)
     | RegExpPrototype -> readCtx64 (int ContextOffsets.RegExpProtoAddr)
-    | GlobalBinding name ->
-        let live = LegacyManagedRuntime.getGlobalProperty name
-        if live <> int64 Js.Value.Tagged.jsUndefined && live <> 0L then live
-        else
-            match LegacyManagedRuntime.tryGetGlobal name with
-            | Some bits -> bits
-            | None -> live
+    | ObjectConstructor -> bootstrapObjectConstructor
+    | ArrayConstructor -> bootstrapArrayConstructor
 
 type PrototypeDslBuilder() =
     member _.Yield(()) : PrototypeDirective list = []
@@ -2733,32 +1279,15 @@ let definePrototype
         registeredPrototypes.[target] <- directives
 
 let installRegisteredPrototypes (jit: Js.Asm.Jit.JitCompiler) =
+    setActiveObjectDefJit jit
     for KeyValue(target, directives) in registeredPrototypes do
         let targetBits = resolvePrototypeTarget target
-        let targetVal = JsValue.FromBits(int32 targetBits)
-        if not targetVal.IsUndefined && targetBits <> 0L then
+        if targetBits <> 0L && targetBits <> int64 jsUndefined then
             for directive in directives do
                 definePrototypeOn jit targetBits directive |> ignore
 
-let private defineConstructorValueFromSource (jit: Js.Asm.Jit.JitCompiler) (source: string) =
-    let ctorBits = defineMethodValueFromSource jit source
-    let objectProtoBits = readCtx64 (int ContextOffsets.ObjectProtoAddr)
-    let protoBits =
-        defineObjectRaw {
-            DebugName = Some "SharedSourceConstructor.prototype"
-            Prototype = Some objectProtoBits
-            SlotCapacity = Some 8
-            Properties = []
-        }
-    // Shared-runtime constructor semantics:
-    // source-defined constructors need the same linked `.prototype` surface as
-    // managed/native constructors. Without this, inheritance helpers like
-    // `Child.prototype = Object.create(Parent.prototype)` see `undefined` for
-    // many source/runtime constructors on the baseline path.
-    linkConstructorAndPrototype ctorBits protoBits
-    ctorBits
-
 let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
+    setActiveObjectDefJit jit
     let dbg = System.Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") = "1"
     if dbg then eprintfn "[objectdef-bootstrap] start"
     let objectProto =
@@ -2769,20 +1298,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             Properties = []
         }
     publishContext ContextOffsets.ObjectProtoAddr objectProto
-    Js.Runtime.LegacyManagedRuntime.setCreateDefaultObjectHook (fun () ->
-        defineObjectRaw {
-            DebugName = Some "defaultObject"
-            Prototype = Some objectProto
-            SlotCapacity = Some 4
-            Properties = []
-        })
-    Js.Runtime.LegacyManagedRuntime.setCreateObjectWithPrototypeHook (fun protoBits ->
-        defineObjectRaw {
-            DebugName = Some "objectWithPrototype"
-            Prototype = Some protoBits
-            SlotCapacity = Some 4
-            Properties = []
-        })
     if dbg then eprintfn "[objectdef-bootstrap] after-object-proto"
 
     let functionProto =
@@ -2875,11 +1390,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let arrayOfFn =
         int64 (BridgeClass.createFunction (Compile.compileJsArrayOfAdapter jit))
     let objectClass =
-        Js.Runtime.JsEntityDef.classDefWithHidden
+        Js.Runtime.JsEntityDef.classDef
             "Object"
             (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin("js_object_constructor", Some 1))
             (fun () -> functionProto)
-            []
             (Js.Runtime.JsEntityDef.prototype (Some "Object.prototype") (fun () -> int64 jsNull) (Some 64) [])
             [
                 Js.Runtime.JsEntityDef.methodBuiltin1 "keys" "obj_keys_enum"
@@ -2902,16 +1416,9 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     // realizeClassDef keep its freshly allocated duplicate instance prototype
     // splits `Object.prototype` from `{}`'s actual prototype chain.
     linkConstructorAndPrototype objectCtor objectProto
+    bootstrapObjectConstructor <- objectCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-object-ctor"
     if dbg then eprintfn "[objectdef-bootstrap] after-object-link"
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_OBJECT_BOOTSTRAP") = "1" then
-        let rawPtr = objectPtrFromVal objectCtor |> resolveForwardedHeapPtr
-        let companionRaw = Marshal.ReadInt32(rawPtr + 8n)
-        let keysBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty objectCtor "keys"
-        let valuesBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty objectCtor "values"
-        let entriesBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty objectCtor "entries"
-        eprintfn "[object-bootstrap] ctor=%d companionRaw=%d keys=%d values=%d entries=%d"
-            objectCtor companionRaw keysBits valuesBits entriesBits
     publishGlobal "Object" objectCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-object-globals"
     if dbg then eprintfn "[objectdef-bootstrap] after-object-proto-methods"
@@ -2921,11 +1428,10 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     // shadow prototypes.
 
     let arrayClass =
-        Js.Runtime.JsEntityDef.classDefWithHidden
+        Js.Runtime.JsEntityDef.classDef
             "Array"
             (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_array_constructor_bootstrap")
             (fun () -> functionProto)
-            []
             arrayProtoDef
             [
                 Js.Runtime.JsEntityDef.methodBuiltin1 "isArray" "js_array_is_array_static"
@@ -2936,17 +1442,17 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                     Js.Runtime.JsEntityDef.PropertyAttrs.method_
             ]
     let arrayCtor, arrayProto = realizeClassDef jit arrayClass
+    bootstrapArrayConstructor <- arrayCtor
     publishContext ContextOffsets.ArrayProtoAddr arrayProto
     publishGlobal "Array" arrayCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-array-ctor"
 
     let defineTypedArrayCtor name =
         let typedArrayClass =
-            Js.Runtime.JsEntityDef.classDefWithHidden
+            Js.Runtime.JsEntityDef.classDef
                 name
                 (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_typed_array_constructor_bootstrap")
                 (fun () -> functionProto)
-                []
                 (Js.Runtime.JsEntityDef.prototype (Some (name + ".prototype")) (fun () -> arrayProto) (Some 32) [])
                 []
         let ctor, _ = realizeClassDef jit typedArrayClass
@@ -2957,27 +1463,25 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     defineTypedArrayCtor "Int32Array"
     // Temporary bring-up override:
     // the current shared QuoteLang array mutator builtins are still corrupting
-    // dense arrays under baseline runtime-exec (pop/shift/unshift observed
+    // dense arrays under baseline runtime-exec (pop/shift observed
     // returning/mutating the wrong slots). Keep semantics on the shared runtime
-    // surface by replacing the live Array.prototype entries with managed
-    // implementations that use the shared dense array get/set/length primitives.
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") <> "1"
-       && not (baselineV4Enabled ()) then
+    // surface by replacing the live Array.prototype entries with JIT builtins
+    // that use the shared dense array get/set/length primitives.
+    if not (baselineV4Enabled ()) then
         ignore (defineNativeBuiltinMethodProperty1 jit arrayProto "push" PropertyFlags.method_ "method_arr_push")
         ignore (defineNativeBuiltinMethodProperty0 jit arrayProto "pop" PropertyFlags.method_ "method_arr_pop")
         ignore (defineNativeBuiltinMethodProperty0 jit arrayProto "shift" PropertyFlags.method_ "method_arr_shift")
-        ignore (defineMethodPropertyFromSource jit arrayProto "unshift" PropertyFlags.method_ "(function(value) { var len = this.length; var i = len; while (i > 0) { i = i - 1; this[i + 1] = this[i]; } this[0] = value; this.length = len + 1; return len + 1; })")
     if dbg then eprintfn "[objectdef-bootstrap] after-array-overrides"
 
     let functionClass =
-        Js.Runtime.JsEntityDef.classDefWithHidden
+        Js.Runtime.JsEntityDef.classDef
             "Function"
             (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_function_constructor_bootstrap")
             (fun () -> functionProto)
-            []
             (Js.Runtime.JsEntityDef.prototype (Some "Function.prototype") (fun () -> objectProto) (Some 64) [])
             []
     let functionCtor, _ = realizeClassDef jit functionClass
+    linkConstructorAndPrototype functionCtor functionProto
     publishGlobal "Function" functionCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-function-ctor"
 
@@ -2989,6 +1493,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             (Js.Runtime.JsEntityDef.prototype (Some "String.prototype") (fun () -> objectProto) (Some 40) [])
             []
     let stringCtor, _ = realizeClassDef jit stringClass
+    linkConstructorAndPrototype stringCtor stringProto
     publishGlobal "String" stringCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-string-ctor"
 
@@ -2999,20 +1504,21 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             (fun () -> functionProto)
             (Js.Runtime.JsEntityDef.prototype (Some "Number.prototype") (fun () -> objectProto) (Some 24) [])
             [
-                Js.Runtime.JsEntityDef.data "NaN" (legacyManagedNumberConstant System.Double.NaN)
-                Js.Runtime.JsEntityDef.data "POSITIVE_INFINITY" (legacyManagedNumberConstant System.Double.PositiveInfinity)
-                Js.Runtime.JsEntityDef.data "NEGATIVE_INFINITY" (legacyManagedNumberConstant System.Double.NegativeInfinity)
-                Js.Runtime.JsEntityDef.data "MAX_VALUE" (legacyManagedNumberConstant System.Double.MaxValue)
-                Js.Runtime.JsEntityDef.data "MIN_VALUE" (legacyManagedNumberConstant System.Double.Epsilon)
-                Js.Runtime.JsEntityDef.data "MAX_SAFE_INTEGER" (legacyManagedNumberConstant 9007199254740991.0)
-                Js.Runtime.JsEntityDef.data "MIN_SAFE_INTEGER" (legacyManagedNumberConstant -9007199254740991.0)
-                Js.Runtime.JsEntityDef.data "EPSILON" (legacyManagedNumberConstant System.Double.Epsilon)
+                Js.Runtime.JsEntityDef.data "NaN" (bootstrapNumberConstant System.Double.NaN)
+                Js.Runtime.JsEntityDef.data "POSITIVE_INFINITY" (bootstrapNumberConstant System.Double.PositiveInfinity)
+                Js.Runtime.JsEntityDef.data "NEGATIVE_INFINITY" (bootstrapNumberConstant System.Double.NegativeInfinity)
+                Js.Runtime.JsEntityDef.data "MAX_VALUE" (bootstrapNumberConstant System.Double.MaxValue)
+                Js.Runtime.JsEntityDef.data "MIN_VALUE" (bootstrapNumberConstant System.Double.Epsilon)
+                Js.Runtime.JsEntityDef.data "MAX_SAFE_INTEGER" (bootstrapNumberConstant 9007199254740991.0)
+                Js.Runtime.JsEntityDef.data "MIN_SAFE_INTEGER" (bootstrapNumberConstant -9007199254740991.0)
+                Js.Runtime.JsEntityDef.data "EPSILON" (bootstrapNumberConstant System.Double.Epsilon)
                 Js.Runtime.JsEntityDef.methodBuiltin1 "isNaN" "number_isNaN"
                 Js.Runtime.JsEntityDef.methodBuiltin1 "isFinite" "number_isFinite"
                 Js.Runtime.JsEntityDef.methodBuiltin1 "isInteger" "number_isInteger"
                 Js.Runtime.JsEntityDef.methodBuiltin1 "isSafeInteger" "number_isSafeInteger"
             ]
     let numberCtor, _ = realizeClassDef jit numberClass
+    linkConstructorAndPrototype numberCtor numberProto
     publishGlobal "Number" numberCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-number-ctor"
 
@@ -3024,12 +1530,13 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             (Js.Runtime.JsEntityDef.prototype (Some "Boolean.prototype") (fun () -> objectProto) (Some 8) [])
             []
     let booleanCtor, _ = realizeClassDef jit booleanClass
+    linkConstructorAndPrototype booleanCtor booleanProto
     publishGlobal "Boolean" booleanCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-boolean-ctor"
 
     publishGlobal "regexCompileNative" (defineBuiltinFunctionValue2 jit "regex_compile")
     let regexpCtor = defineBuiltinFunctionValue2 jit "regex_compile"
-    defineProperty regexpCtor { Name = "prototype"; Value = regexpProto; Flags = PropertyFlags.data }
+    linkConstructorAndPrototype regexpCtor regexpProto
     publishGlobal "RegExp" regexpCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-regexp-ctor"
 
@@ -3063,8 +1570,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "strRepeatNative" (defineBuiltinFunctionValue2 jit "method_str_repeat")
     publishGlobal "strPadStartNative" (defineBuiltinFunctionValue3 jit "method_str_padStart")
     publishGlobal "strPadEndNative" (defineBuiltinFunctionValue3 jit "method_str_padEnd")
-    publishGlobal "proxyCreateNative" (defineBuiltinFunctionValue5 jit "proxy_create")
-    publishGlobal "proxySetDeleteTrapNative" (defineBuiltinFunctionValue2 jit "proxy_set_delete_trap")
     publishGlobal "compiledCountNative" (defineBuiltinFunctionValue0 jit "lazy_compiled_count")
     if dbg then eprintfn "[objectdef-bootstrap] after-runtime-helper-globals"
 
@@ -3078,240 +1583,17 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installJsonRuntimeGlobals jit
     if dbg then eprintfn "[objectdef-bootstrap] after-json"
 
-    let errorProto =
-        definePrototypeRaw {
-            DebugName = Some "Error.prototype"
-            Prototype = Some objectProto
-            SlotCapacity = Some 8
-            Properties = []
-        }
-    if dbg then eprintfn "[objectdef-bootstrap] errors after-error-proto"
-    let errorToStringBits =
-        defineErrorToStringMethodProperty jit errorProto
-    ignore errorToStringBits
-    if dbg then eprintfn "[objectdef-bootstrap] errors after-error-tostring"
-
-    let createErrorCtor (name: string) (protoBits: int64) =
-        defineMethodValue jit name (fun _ args ->
-            let msgBits =
-                if args.Length > 0 && args.[0] <> int64 jsUndefined then args.[0]
-                else stringValue ""
-            defineObjectRaw {
-                DebugName = Some (name + ".instance")
-                Prototype = Some protoBits
-                SlotCapacity = Some 8
-                Properties = [
-                    { Name = "name"; Value = int64 (allocStringValue name).Bits; Flags = PropertyFlags.data }
-                    { Name = "message"; Value = msgBits; Flags = PropertyFlags.data }
-                    { Name = "stack"; Value = int64 (allocStringValue "").Bits; Flags = PropertyFlags.data }
-                ]
-            })
-
-    let errorCtor = createErrorCtor "Error" errorProto
-    setPrototypeBits errorCtor functionProto
-    linkConstructorAndPrototype errorCtor errorProto
-    publishGlobal "Error" errorCtor
-    if dbg then eprintfn "[objectdef-bootstrap] errors after-error-ctor"
-
-    let publishDerivedError (name: string) =
+    let proxyCtor =
+        let ctorBits = defineBuiltinFunctionValue2 jit "js_proxy_constructor_placeholder"
         let protoBits =
-            definePrototypeRaw {
-                DebugName = Some (name + ".prototype")
-                Prototype = Some errorProto
+            defineObjectRaw {
+                DebugName = Some "Proxy.prototype.placeholder"
+                Prototype = Some objectProto
                 SlotCapacity = Some 8
                 Properties = []
             }
-        let ctorBits = createErrorCtor name protoBits
-        setPrototypeBits ctorBits functionProto
         linkConstructorAndPrototype ctorBits protoBits
-        publishGlobal name ctorBits
-        if dbg then eprintfn "[objectdef-bootstrap] errors published-%s" name
-        ctorBits, protoBits
-
-    let _typeErrorCtorBits, typeErrorProtoBits = publishDerivedError "TypeError"
-    let _rangeErrorCtorBits, _rangeErrorProtoBits = publishDerivedError "RangeError"
-    let _syntaxErrorCtorBits, _syntaxErrorProtoBits = publishDerivedError "SyntaxError"
-    let _referenceErrorCtorBits, referenceErrorProtoBits = publishDerivedError "ReferenceError"
-    let _uriErrorCtorBits, _uriErrorProtoBits = publishDerivedError "URIError"
-    let _evalErrorCtorBits, _evalErrorProtoBits = publishDerivedError "EvalError"
-    let typeErrorProtoRoot = Js.Runtime.Roots.allocPersistentRoot typeErrorProtoBits
-    let referenceErrorProtoRoot = Js.Runtime.Roots.allocPersistentRoot referenceErrorProtoBits
-    if dbg then eprintfn "[objectdef-bootstrap] errors after-derived"
-    for name in [ "Error"; "TypeError"; "RangeError"; "SyntaxError"; "ReferenceError"; "URIError"; "EvalError" ] do
-        let bits = LegacyManagedRuntime.getGlobalProperty name
-        if bits <> 0L && bits <> int64 jsUndefined then
-            publishGlobal name bits
-    for name in [ "Error"; "TypeError"; "RangeError"; "SyntaxError"; "ReferenceError"; "URIError"; "EvalError" ] do
-        let bits = resolvePrototypeTarget (GlobalBinding name)
-        if bits <> 0L then setPrototypeBits bits functionProto
-    if dbg then eprintfn "[objectdef-bootstrap] after-errors"
-
-    let iteratorResultObject (valueBits: int64) (doneBits: int64) =
-        let bits =
-            defineObjectRaw {
-            DebugName = Some "IteratorResult"
-            Prototype = Some objectProto
-            SlotCapacity = Some 4
-            Properties =
-                [ { Name = "value"; Value = valueBits; Flags = PropertyFlags.data }
-                  { Name = "done"; Value = doneBits; Flags = PropertyFlags.data } ]
-            }
-        if System.Environment.GetEnvironmentVariable("JS_TRACE_ARRAY_ITERATOR_RESULT") = "1" then
-            let ptr = objectPtrFromVal bits |> resolveForwardedPtr
-            let header = Marshal.ReadInt32(ptr)
-            let shape = Marshal.ReadInt32(ptr + 4n)
-            let valueRead = Js.Runtime.LegacyManagedRuntime.getNamedProperty bits "value"
-            let doneRead = Js.Runtime.LegacyManagedRuntime.getNamedProperty bits "done"
-            eprintfn "[iter-result] bits=0x%X header=0x%X shape=0x%X valueIn=0x%X doneIn=0x%X valueRead=0x%X doneRead=0x%X"
-                bits header shape valueBits doneBits valueRead doneRead
-        bits
-
-    let iteratorIdentityMethodBits =
-        defineIdentityMethodValue jit "iterator.@@1"
-
-    let generatorIteratorProto =
-        defineObjectRaw {
-            DebugName = Some "Generator.Iterator.prototype"
-            Prototype = Some objectProto
-            SlotCapacity = Some 4
-            Properties = []
-        }
-
-    let generatorIteratorNextBits =
-        defineMethodValue jit "Generator.iterator.next" (fun thisBits args ->
-            let iterBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue thisBits
-            if System.Environment.GetEnvironmentVariable("JS_TRACE_GEN_ITER") = "1" then
-                eprintfn "[gen-next] this=0x%X" iterBits
-            let genStateBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.GeneratorState
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let bodyBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.GeneratorBody
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let genThisBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.GeneratorThis
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            if System.Environment.GetEnvironmentVariable("JS_TRACE_GEN_ITER") = "1" then
-                eprintfn "[gen-next] state=0x%X body=0x%X thisArg=0x%X" genStateBits bodyBits genThisBits
-            let nextInputBits =
-                if args.Length > 0 then args[0] else int64 jsUndefined
-            let genPtr = objectPtrFromVal genStateBits |> resolveForwardedHeapPtr
-            let statusBits = int64 (Marshal.ReadInt32(genPtr + 8n))
-            if System.Environment.GetEnvironmentVariable("JS_TRACE_GEN_ITER") = "1" then
-                eprintfn "[gen-next] status=0x%X cont=0x%X" statusBits (int64 (Marshal.ReadInt32(genPtr + 12n)))
-            if statusBits <> int64 (mkSmi 0) then
-                iteratorResultObject (int64 jsUndefined) (int64 jsTrue)
-            else
-                let contBits =
-                    int64 (Marshal.ReadInt32(genPtr + 12n))
-                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                if contBits <> 0L then
-                    Marshal.WriteInt32(genPtr + 8n, mkSmi 1)
-                    Marshal.WriteInt32(genPtr + 12n, 0)
-                    let resultBits =
-                        Compile.invokeClosureCallManaged1 jit contBits (int64 jsUndefined) nextInputBits
-                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    if System.Environment.GetEnvironmentVariable("JS_TRACE_GEN_ITER") = "1" then
-                        eprintfn "[gen-next] resume result=0x%X" resultBits
-                    let liveGenPtr = objectPtrFromVal genStateBits |> resolveForwardedHeapPtr
-                    let doneBits =
-                        if int64 (Marshal.ReadInt32(liveGenPtr + 8n)) = int64 (mkSmi 0) then int64 jsFalse else int64 jsTrue
-                    iteratorResultObject resultBits doneBits
-                else
-                    Marshal.WriteInt32(genPtr + 8n, mkSmi 1)
-                    let resultBits =
-                        Compile.invokeClosureCallManaged2 jit bodyBits genThisBits (int64 jsUndefined) genStateBits
-                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    if System.Environment.GetEnvironmentVariable("JS_TRACE_GEN_ITER") = "1" then
-                        eprintfn "[gen-next] first result=0x%X" resultBits
-                    let liveGenPtr = objectPtrFromVal genStateBits |> resolveForwardedHeapPtr
-                    let doneBits =
-                        if int64 (Marshal.ReadInt32(liveGenPtr + 8n)) = int64 (mkSmi 0) then int64 jsFalse else int64 jsTrue
-                    iteratorResultObject resultBits doneBits)
-
-    let generatorIteratorReturnBits =
-        defineMethodValue jit "Generator.iterator.return" (fun thisBits args ->
-            let iterBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue thisBits
-            let genStateBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.GeneratorState
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let retValBits =
-                if args.Length > 0 then args[0] else int64 jsUndefined
-            let genPtr = objectPtrFromVal genStateBits |> resolveForwardedHeapPtr
-            Marshal.WriteInt32(genPtr + 8n, mkSmi 1)
-            Marshal.WriteInt32(genPtr + 12n, 0)
-            iteratorResultObject retValBits (int64 jsTrue))
-
-    let generatorIteratorThrowBits =
-        defineMethodValue jit "Generator.iterator.throw" (fun thisBits args ->
-            let iterBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue thisBits
-            let genStateBits =
-                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.GeneratorState
-                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let throwValBits =
-                if args.Length > 0 then args[0] else int64 jsUndefined
-            let genPtr = objectPtrFromVal genStateBits |> resolveForwardedHeapPtr
-            let statusBits = int64 (Marshal.ReadInt32(genPtr + 8n))
-            if statusBits <> int64 (mkSmi 0) then
-                iteratorResultObject (int64 jsUndefined) (int64 jsTrue)
-            else
-                let contBits =
-                    int64 (Marshal.ReadInt32(genPtr + 12n))
-                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                if contBits <> 0L then
-                    Marshal.WriteInt32(genPtr + 16n, int32 throwValBits)
-                    Marshal.WriteInt32(genPtr + 8n, mkSmi 1)
-                    Marshal.WriteInt32(genPtr + 12n, 0)
-                    let resultBits =
-                        Compile.invokeClosureCallManaged0 jit contBits (int64 jsUndefined)
-                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    let liveGenPtr = objectPtrFromVal genStateBits |> resolveForwardedHeapPtr
-                    let doneBits =
-                        if int64 (Marshal.ReadInt32(liveGenPtr + 8n)) = int64 (mkSmi 0) then int64 jsFalse else int64 jsTrue
-                    iteratorResultObject resultBits doneBits
-                else
-                    Marshal.WriteInt32(genPtr + 8n, mkSmi 1)
-                    Marshal.WriteInt32(genPtr + 12n, 0)
-                    iteratorResultObject (int64 jsUndefined) (int64 jsTrue))
-
-    defineProperty generatorIteratorProto { Name = "next"; Value = generatorIteratorNextBits; Flags = PropertyFlags.method_ }
-    defineProperty generatorIteratorProto { Name = "return"; Value = generatorIteratorReturnBits; Flags = PropertyFlags.method_ }
-    defineProperty generatorIteratorProto { Name = "throw"; Value = generatorIteratorThrowBits; Flags = PropertyFlags.method_ }
-    defineProperty generatorIteratorProto { Name = "@@1"; Value = iteratorIdentityMethodBits; Flags = PropertyFlags.method_ }
-
-    createGeneratorIteratorObjectImpl <-
-        Some (fun genStateBits bodyBits thisArgBits ->
-            let iterBits =
-                defineObjectRaw {
-                    DebugName = Some "Generator.Iterator"
-                    Prototype = Some generatorIteratorProto
-                    SlotCapacity = Some 4
-                    Properties = []
-                }
-            if System.Environment.GetEnvironmentVariable("JS_TRACE_GEN_ITER") = "1" then
-                eprintfn "[gen-create] iter=0x%X state=0x%X body=0x%X thisArg=0x%X"
-                    iterBits genStateBits bodyBits thisArgBits
-            Js.Runtime.LegacyManagedRuntime.setHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.GeneratorState genStateBits
-            Js.Runtime.LegacyManagedRuntime.setHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.GeneratorBody bodyBits
-            Js.Runtime.LegacyManagedRuntime.setHiddenSlot iterBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.GeneratorThis thisArgBits
-            iterBits)
-    Compile.createGeneratorIteratorObjectRef <- createGeneratorIteratorObjectImpl
-    Compile.definePropertyDirectRef <- Some applyDefinePropertyDirect
-
-    let proxyCtor =
-        if baselineV4Enabled () then
-            let ctorBits = defineBuiltinFunctionValue2 jit "js_proxy_constructor_placeholder"
-            let protoBits =
-                defineObjectRaw {
-                    DebugName = Some "Proxy.prototype.threaded-placeholder"
-                    Prototype = Some objectProto
-                    SlotCapacity = Some 8
-                    Properties = []
-                }
-            linkConstructorAndPrototype ctorBits protoBits
-            ctorBits
-        else
-            defineConstructorValueFromSource jit """((function() { var Proxy = function(target, handler) { if (target === undefined || target === null) throw new TypeError('Cannot create proxy with a non-object as target'); if (handler === undefined || handler === null) throw new TypeError('Cannot create proxy with a non-object as handler'); var getTrap = typeof handler.get === 'function' ? handler.get : function(t, p) { return t[p]; }; var setTrap = typeof handler.set === 'function' ? handler.set : function(t, p, v) { t[p] = v; return true; }; var hasTrap = typeof handler.has === 'function' ? handler.has : function(t, p) { return p in t; }; var proxy = proxyCreateNative(target, handler, getTrap, setTrap, hasTrap); if (typeof handler.deleteProperty === 'function') proxySetDeleteTrapNative(proxy, handler.deleteProperty); return proxy; }; return Proxy; })())"""
+        ctorBits
     setPrototypeBits proxyCtor functionProto
     publishGlobal "Proxy" proxyCtor
 
@@ -3351,47 +1633,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "objDeleteByNameOp" objDeleteFn
     publishGlobal "objDeleteByKeyOp" objDeleteFn
 
-    let typeErrorProtoBits = Js.Runtime.Roots.readPersistentRoot typeErrorProtoRoot
-    let typeErrorNullObj =
-        defineObjectRaw {
-            DebugName = Some "TypeErrorNullObject"
-            Prototype = Some typeErrorProtoBits
-            SlotCapacity = Some 4
-            Properties = [
-                { Name = "name"; Value = stringValue "TypeError"; Flags = PropertyFlags.data }
-                { Name = "message"; Value = stringValue "Cannot read properties of null"; Flags = PropertyFlags.data }
-            ]
-        }
-    publishGlobal "typeErrorNullObj" typeErrorNullObj
-    publishContext ContextOffsets.TypeErrorNullValue typeErrorNullObj
-    let typeErrorUndefinedObj =
-        defineObjectRaw {
-            DebugName = Some "TypeErrorUndefinedObject"
-            Prototype = Some typeErrorProtoBits
-            SlotCapacity = Some 4
-            Properties = [
-                { Name = "name"; Value = stringValue "TypeError"; Flags = PropertyFlags.data }
-                { Name = "message"; Value = stringValue "Cannot read properties of undefined"; Flags = PropertyFlags.data }
-            ]
-        }
-    publishGlobal "typeErrorUndefinedObj" typeErrorUndefinedObj
-    publishContext ContextOffsets.TypeErrorUndefinedValue typeErrorUndefinedObj
-
-    let referenceErrorProtoBits = Js.Runtime.Roots.readPersistentRoot referenceErrorProtoRoot
-    let referenceErrorObj =
-        defineObjectRaw {
-            DebugName = Some "ReferenceErrorObject"
-            Prototype = Some referenceErrorProtoBits
-            SlotCapacity = Some 4
-            Properties = [
-                { Name = "name"; Value = stringValue "ReferenceError"; Flags = PropertyFlags.data }
-                { Name = "message"; Value = stringValue "Unresolved binding"; Flags = PropertyFlags.data }
-            ]
-        }
-    publishGlobal "referenceErrorObj" referenceErrorObj
-    Js.Runtime.Roots.releasePersistentRoot typeErrorProtoRoot
-    Js.Runtime.Roots.releasePersistentRoot referenceErrorProtoRoot
-
     publishGlobal "forInKeysIter" (defineBuiltinFunctionValue1 jit "obj_keys_enum_proto")
 
     let esmCacheObj =
@@ -3410,11 +1651,12 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "globalThis" globalThisBits
     publishGlobal "self" globalThisBits
     publishGlobal "global" globalThisBits
-    publishGlobal "NaN" (legacyManagedNumberConstant Double.NaN)
-    publishGlobal "Infinity" (legacyManagedNumberConstant Double.PositiveInfinity)
+    publishGlobal "NaN" (bootstrapNumberConstant Double.NaN)
+    publishGlobal "Infinity" (bootstrapNumberConstant Double.PositiveInfinity)
 
 
 let installArrayPushOverride (jit: Js.Asm.Jit.JitCompiler) =
+    setActiveObjectDefJit jit
     let arrayProtoBits = readCtx64 (int ContextOffsets.ArrayProtoAddr)
     defineNativeBuiltinMethodProperty1
         jit
@@ -3429,12 +1671,14 @@ let mutable private corePrototypeOverridesRegistered = false
 let resetRegisteredPrototypesForTesting () =
     registeredPrototypes.Clear()
     corePrototypeOverridesRegistered <- false
+    bootstrapObjectConstructor <- 0L
+    bootstrapArrayConstructor <- 0L
 
 let registerCorePrototypeOverrides () =
     if not corePrototypeOverridesRegistered then
         corePrototypeOverridesRegistered <- true
 
-        definePrototype (GlobalBinding "Array") <|
+        definePrototype ArrayConstructor <|
             fun p ->
                 p.NativeBuiltinFunction1("isArray", "js_array_is_array_static")
                 p.NativeBuiltinMethod3("from", "js_array_from")
@@ -3468,7 +1712,7 @@ let registerCorePrototypeOverrides () =
             fun _p ->
                 ()
 
-        definePrototype (GlobalBinding "Object") <|
+        definePrototype ObjectConstructor <|
             fun p ->
                 p.NativeBuiltinFunction1("keys", "obj_keys_enum")
                 p.NativeBuiltinFunction1("values", "obj_values")
@@ -3491,11 +1735,6 @@ let registerCorePrototypeOverrides () =
                 p.NativeBuiltinMethod1("preventExtensions", "js_object_prevent_extensions")
                 p.NativeBuiltinMethod1("isExtensible", "js_object_is_extensible")
                 p.JsMethodCode("hasOwn", Compile.compileJsObjectHasOwnMethodAdapter)
-
-let reinstallRegisteredPrototypesAfterReset (jit: Js.Asm.Jit.JitCompiler) =
-    installRegisteredPrototypes jit
-    relinkCoreConstructorsToIntrinsicPrototypes()
-    installQuoteLangPrototypeRuntime jit
 
 let installSmokeObjects (methodBits: int64 option) =
     let extraProps =

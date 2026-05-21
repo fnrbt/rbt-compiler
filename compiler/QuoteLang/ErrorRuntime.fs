@@ -182,5 +182,41 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "EvalError")
                 evalErrorConstructor
                 errorPrototype
-        publish (JsHeap.nameLiteral "EvalError") (JsClass.classConstructor evalErrorClass)
+        publish (JsHeap.nameLiteral "EvalError") (JsClass.classConstructor evalErrorClass) |> ignore
+
+        let typeErrorPrototype =
+            typeErrorClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+        let referenceErrorPrototype =
+            referenceErrorClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        let typeErrorNullObj =
+            JsHeap.newObjectWithPrototype typeErrorPrototype
+            |> fun obj ->
+                initError
+                    obj
+                    (JsHeap.stringLiteral "TypeError")
+                    (JsHeap.stringLiteral "Cannot read properties of null")
+        let typeErrorUndefinedObj =
+            JsHeap.newObjectWithPrototype typeErrorPrototype
+            |> fun obj ->
+                initError
+                    obj
+                    (JsHeap.stringLiteral "TypeError")
+                    (JsHeap.stringLiteral "Cannot read properties of undefined")
+        let referenceErrorObj =
+            JsHeap.newObjectWithPrototype referenceErrorPrototype
+            |> fun obj ->
+                initError
+                    obj
+                    (JsHeap.stringLiteral "ReferenceError")
+                    (JsHeap.stringLiteral "Unresolved binding")
+
+        publish (JsHeap.nameLiteral "typeErrorNullObj") typeErrorNullObj |> ignore
+        publish (JsHeap.nameLiteral "typeErrorUndefinedObj") typeErrorUndefinedObj |> ignore
+        publish (JsHeap.nameLiteral "referenceErrorObj") referenceErrorObj |> ignore
+        JsHeap.publishErrorContext typeErrorNullObj typeErrorUndefinedObj
     @>

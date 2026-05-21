@@ -1,7 +1,8 @@
 /// GC-mode QuoteLang DOM surface.
 ///
 /// This module owns the JS-visible DOM object graph. Managed code receives
-/// only primitive host handles and text-slot code units through HostDom.
+/// only primitive host handles and immutable buffer-chain handles through
+/// HostDom.
 module Js.QuoteLang.BrowserDomRuntime
 
 open Microsoft.FSharp.Quotations
@@ -178,15 +179,20 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and currentDocumentFragmentPrototype () =
             prototypeForGlobal (JsHeap.nameLiteral "DocumentFragment")
 
-        and writeText (slot: int64) (value: JsHeap.Value) =
+        and textChain (value: JsHeap.Value) =
             let text = JsHeap.toString value
-            HostDom.beginText slot |> ignore
+            let builder = HostBuffer.beginBuilder()
             let len = JsHeap.stringLength text
+            let mutable ok = 1L
             let mutable i = 0L
-            while i < len do
-                HostDom.writeTextCodeUnit slot (JsHeap.stringCharCodeAt text i) |> ignore
+            while i < len && ok <> 0L do
+                ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt text i)
                 i <- i + 1L
-            slot
+            if ok = 0L then
+                HostBuffer.abortBuilder builder |> ignore
+                HostBuffer.none()
+            else
+                HostBuffer.commitBuilder builder
 
         and textFromChainAndRelease (chainId: int64) =
             if chainId <= 0L then
@@ -903,8 +909,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and windowMatchMedia (_thisArg: JsHeap.Value) (query: JsHeap.Value) =
-            writeText 1L query |> ignore
-            let matches = HostDom.matchMedia 1L <> 0L
+            let matches = HostDom.matchMedia (textChain query) <> 0L
             JsObjectDef.defineDefault<MediaQueryListBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "matches") (JsHeap.bool matches)
                 JsObjectDef.data (JsHeap.nameLiteral "media") (JsHeap.toString query)
@@ -1160,11 +1165,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                         let rootName = lowerText (textFromChainAndRelease (HostDom.tagNameChain rootHandle))
                         if stringValueEquals rootName name then
                             customElementUpgradeHandle rootHandle name ctor |> ignore
-                    writeText 1L name |> ignore
-                    let count = HostDom.querySelectorAllCount rootHandle 1L
+                    let count = HostDom.querySelectorAllCount rootHandle (textChain name)
                     let mutable i = 0L
                     while i < count do
-                        customElementUpgradeHandle (HostDom.querySelectorAllNth rootHandle 1L i) name ctor |> ignore
+                        customElementUpgradeHandle (HostDom.querySelectorAllNth rootHandle (textChain name) i) name ctor |> ignore
                         i <- i + 1L
             JsHeap.undefined()
 
@@ -1615,32 +1619,32 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.arrayPush arrayValue (objectForAnyHandle handle) |> ignore
             arrayValue
 
-        and querySelectorAllArray (root: HostDom.NodeHandle) (slot: int64) =
+        and querySelectorAllArray (root: HostDom.NodeHandle) (selector: JsHeap.Value) =
             let result = JsHeap.newArray 0L
-            let count = HostDom.querySelectorAllCount root slot
+            let count = HostDom.querySelectorAllCount root (textChain selector)
             let mutable i = 0L
             while i < count do
-                let handle = HostDom.querySelectorAllNth root slot i
+                let handle = HostDom.querySelectorAllNth root (textChain selector) i
                 pushHandleArrayItem result handle |> ignore
                 i <- i + 1L
             result
 
-        and classNameArray (root: HostDom.NodeHandle) (slot: int64) =
+        and classNameArray (root: HostDom.NodeHandle) (className: JsHeap.Value) =
             let result = JsHeap.newArray 0L
-            let count = HostDom.getElementsByClassNameCount root slot
+            let count = HostDom.getElementsByClassNameCount root (textChain className)
             let mutable i = 0L
             while i < count do
-                let handle = HostDom.getElementsByClassNameNth root slot i
+                let handle = HostDom.getElementsByClassNameNth root (textChain className) i
                 pushHandleArrayItem result handle |> ignore
                 i <- i + 1L
             result
 
-        and tagNameArray (root: HostDom.NodeHandle) (slot: int64) =
+        and tagNameArray (root: HostDom.NodeHandle) (tagName: JsHeap.Value) =
             let result = JsHeap.newArray 0L
-            let count = HostDom.getElementsByTagNameCount root slot
+            let count = HostDom.getElementsByTagNameCount root (textChain tagName)
             let mutable i = 0L
             while i < count do
-                let handle = HostDom.getElementsByTagNameNth root slot i
+                let handle = HostDom.getElementsByTagNameNth root (textChain tagName) i
                 pushHandleArrayItem result handle |> ignore
                 i <- i + 1L
             result
@@ -1680,8 +1684,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable i = 0L
             while i < count do
                 let name = textFromChainAndRelease (HostDom.attributeNameChain node i)
-                writeText 1L name |> ignore
-                let value = textFromChainAndRelease (HostDom.getAttributeChain node 1L)
+                let value = textFromChainAndRelease (HostDom.getAttributeChain node (textChain name))
                 let attr =
                     JsObjectDef.defineDefault<AttrBrand> [
                         JsObjectDef.data (JsHeap.nameLiteral "name") name
@@ -2607,16 +2610,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and hostAttributeText (handle: HostDom.NodeHandle) (attrName: JsHeap.Value) =
-            writeText 1L attrName |> ignore
-            if HostDom.hasAttribute handle 1L <> 0L then
-                writeText 1L attrName |> ignore
-                textFromChainAndRelease (HostDom.getAttributeChain handle 1L)
+            if HostDom.hasAttribute handle (textChain attrName) <> 0L then
+                textFromChainAndRelease (HostDom.getAttributeChain handle (textChain attrName))
             else
                 JsHeap.stringLiteral ""
 
         and hostHasAttribute (handle: HostDom.NodeHandle) (attrName: JsHeap.Value) =
-            writeText 1L attrName |> ignore
-            HostDom.hasAttribute handle 1L <> 0L
+            HostDom.hasAttribute handle (textChain attrName) <> 0L
 
         and formDataControlValue (handle: HostDom.NodeHandle) (isCheckedControl: bool) =
             if hostHasAttribute handle (JsHeap.stringLiteral "value") then
@@ -2866,24 +2866,19 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             handleOf (JsHeap.get thisArg (JsHeap.nameLiteral "documentElement"))
 
         and parsedDocumentQuerySelector (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
-            writeText 1L selector |> ignore
-            objectForAnyHandle (HostDom.querySelector (parsedDocumentRootHandle thisArg) 1L)
+            objectForAnyHandle (HostDom.querySelector (parsedDocumentRootHandle thisArg) (textChain selector))
 
         and parsedDocumentQuerySelectorAll (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
-            writeText 1L selector |> ignore
-            querySelectorAllArray (parsedDocumentRootHandle thisArg) 1L
+            querySelectorAllArray (parsedDocumentRootHandle thisArg) selector
 
         and parsedDocumentGetElementById (thisArg: JsHeap.Value) (id: JsHeap.Value) =
-            writeText 1L (JsHeap.concat (JsHeap.stringLiteral "#") (JsHeap.toString id)) |> ignore
-            objectForAnyHandle (HostDom.querySelector (parsedDocumentRootHandle thisArg) 1L)
+            objectForAnyHandle (HostDom.querySelector (parsedDocumentRootHandle thisArg) (textChain (JsHeap.concat (JsHeap.stringLiteral "#") (JsHeap.toString id))))
 
         and parsedDocumentGetElementsByTagName (thisArg: JsHeap.Value) (tagName: JsHeap.Value) =
-            writeText 1L tagName |> ignore
-            tagNameArray (parsedDocumentRootHandle thisArg) 1L
+            tagNameArray (parsedDocumentRootHandle thisArg) tagName
 
         and parsedDocumentGetElementsByClassName (thisArg: JsHeap.Value) (className: JsHeap.Value) =
-            writeText 1L className |> ignore
-            classNameArray (parsedDocumentRootHandle thisArg) 1L
+            classNameArray (parsedDocumentRootHandle thisArg) className
 
         and parsedDocumentCreateElement (_thisArg: JsHeap.Value) (name: JsHeap.Value) =
             documentCreateElement (documentObject()) name
@@ -2899,10 +2894,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and createParsedDocument (rootNode: JsHeap.Value) =
             let rootHandle = handleOf rootNode
-            writeText 1L (JsHeap.stringLiteral "head") |> ignore
-            let headNode = objectForAnyHandle (HostDom.querySelector rootHandle 1L)
-            writeText 1L (JsHeap.stringLiteral "body") |> ignore
-            let bodyNode = objectForAnyHandle (HostDom.querySelector rootHandle 1L)
+            let headNode = objectForAnyHandle (HostDom.querySelector rootHandle (textChain (JsHeap.stringLiteral "head")))
+            let bodyNode = objectForAnyHandle (HostDom.querySelector rootHandle (textChain (JsHeap.stringLiteral "body")))
             let children = JsHeap.newArray 0L
             if usable rootNode then
                 JsHeap.arrayPush children rootNode |> ignore
@@ -2956,8 +2949,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and domParserParseFromString (_thisArg: JsHeap.Value) (html: JsHeap.Value) (_mimeType: JsHeap.Value) =
-            writeText 1L html |> ignore
-            let rootHandle = HostDom.parseHtml 1L
+            let rootHandle = HostDom.parseHtml (textChain html)
             if HostDom.id rootHandle <= 0L then
                 documentObject()
             else
@@ -3211,82 +3203,62 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             textFromChainAndRelease (HostDom.textContentChain (handleOf thisArg))
 
         and nodeTextContentSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L value |> ignore
-            HostDom.setTextContent (handleOf thisArg) 1L |> ignore
+            HostDom.setTextContent (handleOf thisArg) (textChain value) |> ignore
             value
 
         and elementSetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
             let attrName = lowerText name
-            writeText 1L attrName |> ignore
-            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) 1L)
-            writeText 1L attrName |> ignore
-            writeText 2L value |> ignore
-            HostDom.setAttribute (handleOf thisArg) |> ignore
+            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
+            HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain value) |> ignore
             customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.toString value) |> ignore
             JsHeap.undefined()
 
         and elementGetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-            writeText 1L name |> ignore
-            nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) 1L)
+            nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain name))
 
         and elementGetAttributeNames (thisArg: JsHeap.Value) =
             attributeNamesArray (handleOf thisArg)
 
         and elementHasAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-            writeText 1L name |> ignore
-            JsHeap.bool (HostDom.hasAttribute (handleOf thisArg) 1L <> 0L)
+            JsHeap.bool (HostDom.hasAttribute (handleOf thisArg) (textChain name) <> 0L)
 
         and elementRemoveAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
             let attrName = lowerText name
-            writeText 1L attrName |> ignore
-            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) 1L)
-            writeText 1L attrName |> ignore
-            HostDom.removeAttribute (handleOf thisArg) 1L |> ignore
+            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
+            HostDom.removeAttribute (handleOf thisArg) (textChain attrName) |> ignore
             customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.null_()) |> ignore
             JsHeap.undefined()
 
         and elementSetStyle (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L name |> ignore
-            writeText 2L value |> ignore
-            HostDom.setStyle (handleOf thisArg) |> ignore
+            HostDom.setStyle (handleOf thisArg) (textChain name) (textChain value) |> ignore
             JsHeap.undefined()
 
         and elementIdGetter (thisArg: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "id") |> ignore
-            textFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) 1L)
+            textFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain (JsHeap.stringLiteral "id")))
 
         and elementIdSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "id") |> ignore
-            writeText 2L value |> ignore
-            HostDom.setAttribute (handleOf thisArg) |> ignore
+            HostDom.setAttribute (handleOf thisArg) (textChain (JsHeap.stringLiteral "id")) (textChain value) |> ignore
             value
 
         and elementClassNameGetter (thisArg: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "class") |> ignore
-            textFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) 1L)
+            textFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain (JsHeap.stringLiteral "class")))
 
         and elementClassNameSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "class") |> ignore
-            writeText 2L value |> ignore
-            HostDom.setAttribute (handleOf thisArg) |> ignore
+            HostDom.setAttribute (handleOf thisArg) (textChain (JsHeap.stringLiteral "class")) (textChain value) |> ignore
             value
 
         and reflectedStringAttributeGetter (thisArg: JsHeap.Value) (attrName: JsHeap.Value) =
-            writeText 1L attrName |> ignore
-            if HostDom.hasAttribute (handleOf thisArg) 1L <> 0L then
-                textFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) 1L)
+            if HostDom.hasAttribute (handleOf thisArg) (textChain attrName) <> 0L then
+                textFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
             else
                 JsHeap.stringLiteral ""
 
         and reflectedStringAttributeSetter (thisArg: JsHeap.Value) (attrName: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L attrName |> ignore
-            writeText 2L value |> ignore
-            HostDom.setAttribute (handleOf thisArg) |> ignore
+            HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain value) |> ignore
             value
 
         and reflectedBoolAttributeGetter (thisArg: JsHeap.Value) (attrName: JsHeap.Value) =
-            writeText 1L attrName |> ignore
-            JsHeap.bool (HostDom.hasAttribute (handleOf thisArg) 1L <> 0L)
+            JsHeap.bool (HostDom.hasAttribute (handleOf thisArg) (textChain attrName) <> 0L)
 
         and truthyForReflectedAttribute (value: JsHeap.Value) =
             let kind = JsHeap.kind value
@@ -3300,12 +3272,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 true
 
         and reflectedBoolAttributeSetter (thisArg: JsHeap.Value) (attrName: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L attrName |> ignore
             if truthyForReflectedAttribute value then
-                writeText 2L (JsHeap.stringLiteral "") |> ignore
-                HostDom.setAttribute (handleOf thisArg) |> ignore
+                HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain (JsHeap.stringLiteral "")) |> ignore
             else
-                HostDom.removeAttribute (handleOf thisArg) 1L |> ignore
+                HostDom.removeAttribute (handleOf thisArg) (textChain attrName) |> ignore
             value
 
         and elementSrcGetter (thisArg: JsHeap.Value) =
@@ -3489,30 +3459,25 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.get thisArg (JsHeap.nameLiteral "__qlClassListOwner")
 
         and ownerClassText (owner: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "class") |> ignore
-            textFromChainAndRelease (HostDom.getAttributeChain (handleOf owner) 1L)
+            textFromChainAndRelease (HostDom.getAttributeChain (handleOf owner) (textChain (JsHeap.stringLiteral "class")))
 
         and classListAdd (thisArg: JsHeap.Value) (token: JsHeap.Value) =
             let owner = classListOwner thisArg
-            writeText 1L token |> ignore
-            HostDom.addClass (handleOf owner) 1L |> ignore
+            HostDom.addClass (handleOf owner) (textChain token) |> ignore
             JsHeap.undefined()
 
         and classListRemove (thisArg: JsHeap.Value) (token: JsHeap.Value) =
             let owner = classListOwner thisArg
-            writeText 1L token |> ignore
-            HostDom.removeClass (handleOf owner) 1L |> ignore
+            HostDom.removeClass (handleOf owner) (textChain token) |> ignore
             JsHeap.undefined()
 
         and classListContains (thisArg: JsHeap.Value) (token: JsHeap.Value) =
             let owner = classListOwner thisArg
-            writeText 1L token |> ignore
-            JsHeap.bool (HostDom.hasClass (handleOf owner) 1L <> 0L)
+            JsHeap.bool (HostDom.hasClass (handleOf owner) (textChain token) <> 0L)
 
         and classListToggle (thisArg: JsHeap.Value) (token: JsHeap.Value) =
             let owner = classListOwner thisArg
-            writeText 1L token |> ignore
-            JsHeap.bool (HostDom.toggleClass (handleOf owner) 1L <> 0L)
+            JsHeap.bool (HostDom.toggleClass (handleOf owner) (textChain token) <> 0L)
 
         and classListToString (thisArg: JsHeap.Value) =
             ownerClassText (classListOwner thisArg)
@@ -3535,16 +3500,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.get thisArg (JsHeap.nameLiteral "__qlDatasetOwner")
 
         and datasetGetAttribute (owner: JsHeap.Value) (attrName: JsHeap.Value) =
-            writeText 1L attrName |> ignore
-            if HostDom.hasAttribute (handleOf owner) 1L <> 0L then
-                textFromChainAndRelease (HostDom.getAttributeChain (handleOf owner) 1L)
+            if HostDom.hasAttribute (handleOf owner) (textChain attrName) <> 0L then
+                textFromChainAndRelease (HostDom.getAttributeChain (handleOf owner) (textChain attrName))
             else
                 JsHeap.undefined()
 
         and datasetSetAttribute (owner: JsHeap.Value) (attrName: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L attrName |> ignore
-            writeText 2L value |> ignore
-            HostDom.setAttribute (handleOf owner) |> ignore
+            HostDom.setAttribute (handleOf owner) (textChain attrName) (textChain value) |> ignore
             value
 
         and datasetBootPhaseGetter (thisArg: JsHeap.Value) =
@@ -3611,13 +3573,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.get thisArg (JsHeap.nameLiteral "__qlStyleOwner")
 
         and styleGetNamed (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-            writeText 1L name |> ignore
-            textFromChainAndRelease (HostDom.getStylePropertyChain (handleOf (styleOwner thisArg)) 1L)
+            textFromChainAndRelease (HostDom.getStylePropertyChain (handleOf (styleOwner thisArg)) (textChain name))
 
         and styleSetNamed (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L name |> ignore
-            writeText 2L value |> ignore
-            HostDom.setStyle (handleOf (styleOwner thisArg)) |> ignore
+            HostDom.setStyle (handleOf (styleOwner thisArg)) (textChain name) (textChain value) |> ignore
             value
 
         and styleSetProperty (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
@@ -3633,13 +3592,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             old
 
         and styleCssTextGetter (thisArg: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "style") |> ignore
-            textFromChainAndRelease (HostDom.getAttributeChain (handleOf (styleOwner thisArg)) 1L)
+            textFromChainAndRelease (HostDom.getAttributeChain (handleOf (styleOwner thisArg)) (textChain (JsHeap.stringLiteral "style")))
 
         and styleCssTextSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "style") |> ignore
-            writeText 2L value |> ignore
-            HostDom.setAttribute (handleOf (styleOwner thisArg)) |> ignore
+            HostDom.setAttribute (handleOf (styleOwner thisArg)) (textChain (JsHeap.stringLiteral "style")) (textChain value) |> ignore
             value
 
         and styleBackgroundColorGetter (thisArg: JsHeap.Value) =
@@ -3727,44 +3683,35 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             textFromChainAndRelease (HostDom.outerHtmlChain (handleOf thisArg))
 
         and elementInnerHtmlSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            writeText 1L value |> ignore
-            HostDom.setInnerHtml (handleOf thisArg) 1L |> ignore
+            HostDom.setInnerHtml (handleOf thisArg) (textChain value) |> ignore
             value
 
         and elementInsertAdjacentHtml (thisArg: JsHeap.Value) (position: JsHeap.Value) (html: JsHeap.Value) =
-            writeText 1L position |> ignore
-            writeText 2L html |> ignore
-            HostDom.insertAdjacentHtml (handleOf thisArg) 1L 2L |> ignore
+            HostDom.insertAdjacentHtml (handleOf thisArg) (textChain position) (textChain html) |> ignore
             JsHeap.undefined()
 
         and elementQuerySelector (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
-            writeText 1L selector |> ignore
-            let handle = HostDom.querySelector (handleOf thisArg) 1L
+            let handle = HostDom.querySelector (handleOf thisArg) (textChain selector)
             objectForAnyHandle handle
 
         and elementQuerySelectorAll (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
-            writeText 1L selector |> ignore
-            querySelectorAllArray (handleOf thisArg) 1L
+            querySelectorAllArray (handleOf thisArg) selector
 
         and elementGetElementsByClassName (thisArg: JsHeap.Value) (className: JsHeap.Value) =
-            writeText 1L className |> ignore
-            classNameArray (handleOf thisArg) 1L
+            classNameArray (handleOf thisArg) className
 
         and elementGetElementsByTagName (thisArg: JsHeap.Value) (tagName: JsHeap.Value) =
-            writeText 1L tagName |> ignore
-            tagNameArray (handleOf thisArg) 1L
+            tagNameArray (handleOf thisArg) tagName
 
         and elementMatches (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
-            writeText 1L selector |> ignore
-            JsHeap.bool (HostDom.matches (handleOf thisArg) 1L <> 0L)
+            JsHeap.bool (HostDom.matches (handleOf thisArg) (textChain selector) <> 0L)
 
         and elementClosest (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
-            writeText 1L selector |> ignore
             let mutable current = handleOf thisArg
             let mutable result = JsHeap.null_()
             let mutable keepGoing = HostDom.id current > 0L
             while keepGoing do
-                if HostDom.matches current 1L <> 0L then
+                if HostDom.matches current (textChain selector) <> 0L then
                     result <- objectForAnyHandle current
                     keepGoing <- false
                 else
@@ -3855,8 +3802,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and canvasTextStyleSetter (thisArg: JsHeap.Value) (storage: JsHeap.Name) (style: int64) (value: JsHeap.Value) =
             let text = JsHeap.toString value
             JsHeap.set thisArg storage text |> ignore
-            writeText 31L text |> ignore
-            HostCanvas.setStyleText (canvasContextHandle thisArg) style 31L |> ignore
+            HostCanvas.setStyleText (canvasContextHandle thisArg) style (textChain text) |> ignore
             text
 
         and canvasNumericStyleSetter (thisArg: JsHeap.Value) (storage: JsHeap.Name) (style: int64) (value: JsHeap.Value) =
@@ -3970,8 +3916,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and documentCreateElement (_thisArg: JsHeap.Value) (name: JsHeap.Value) =
             let tagName = customElementName name
-            writeText 1L tagName |> ignore
-            let handle = HostDom.createElement 1L
+            let handle = HostDom.createElement (textChain tagName)
             let ctor = customElementCtorForName tagName
             let element = objectForHandle (customElementPrototypeForCtor ctor) handle
             if isFunction ctor then
@@ -3980,8 +3925,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and documentCreateElementNS (_thisArg: JsHeap.Value) (_namespace: JsHeap.Value) (name: JsHeap.Value) =
             let tagName = customElementName name
-            writeText 1L tagName |> ignore
-            let handle = HostDom.createElement 1L
+            let handle = HostDom.createElement (textChain tagName)
             let ctor = customElementCtorForName tagName
             let element = objectForHandle (customElementPrototypeForCtor ctor) handle
             if isFunction ctor then
@@ -3989,13 +3933,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             element
 
         and documentCreateTextNode (_thisArg: JsHeap.Value) (text: JsHeap.Value) =
-            writeText 1L text |> ignore
-            let handle = HostDom.createTextNode 1L
+            let handle = HostDom.createTextNode (textChain text)
             objectForHandle (currentTextPrototype()) handle
 
         and documentCreateComment (_thisArg: JsHeap.Value) (text: JsHeap.Value) =
-            writeText 1L text |> ignore
-            let handle = HostDom.createComment 1L
+            let handle = HostDom.createComment (textChain text)
             objectForHandle (currentCommentPrototype()) handle
 
         and documentCreateDocumentFragment (_thisArg: JsHeap.Value) =
@@ -4003,26 +3945,21 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             objectForHandle (currentDocumentFragmentPrototype()) handle
 
         and documentGetElementById (_thisArg: JsHeap.Value) (id: JsHeap.Value) =
-            writeText 1L id |> ignore
-            let handle = HostDom.getElementById 1L
+            let handle = HostDom.getElementById (textChain id)
             objectForAnyHandle handle
 
         and documentQuerySelector (_thisArg: JsHeap.Value) (selector: JsHeap.Value) =
-            writeText 1L selector |> ignore
-            let handle = HostDom.querySelector (HostDom.nodeHandle 0L) 1L
+            let handle = HostDom.querySelector (HostDom.nodeHandle 0L) (textChain selector)
             objectForAnyHandle handle
 
         and documentQuerySelectorAll (_thisArg: JsHeap.Value) (selector: JsHeap.Value) =
-            writeText 1L selector |> ignore
-            querySelectorAllArray (HostDom.nodeHandle 0L) 1L
+            querySelectorAllArray (HostDom.nodeHandle 0L) selector
 
         and documentGetElementsByClassName (_thisArg: JsHeap.Value) (className: JsHeap.Value) =
-            writeText 1L className |> ignore
-            classNameArray (HostDom.nodeHandle 0L) 1L
+            classNameArray (HostDom.nodeHandle 0L) className
 
         and documentGetElementsByTagName (_thisArg: JsHeap.Value) (tagName: JsHeap.Value) =
-            writeText 1L tagName |> ignore
-            tagNameArray (HostDom.nodeHandle 0L) 1L
+            tagNameArray (HostDom.nodeHandle 0L) tagName
 
         and documentUrlGetter (_thisArg: JsHeap.Value) =
             locationComponent 1L
@@ -4031,16 +3968,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "location")
 
         and documentTitleHandle () =
-            writeText 1L (JsHeap.stringLiteral "title") |> ignore
-            HostDom.querySelector (HostDom.nodeHandle 0L) 1L
+            HostDom.querySelector (HostDom.nodeHandle 0L) (textChain (JsHeap.stringLiteral "title"))
 
         and ensureDocumentTitleHandle () =
             let existing = documentTitleHandle()
             if HostDom.id existing > 0L then
                 existing
             else
-                writeText 1L (JsHeap.stringLiteral "title") |> ignore
-                let created = HostDom.createElement 1L
+                let created = HostDom.createElement (textChain (JsHeap.stringLiteral "title"))
                 let parent = HostDom.headHandle()
                 if HostDom.id parent > 0L then HostDom.appendChild parent created |> ignore
                 else HostDom.appendChild (HostDom.documentElementHandle()) created |> ignore
@@ -4053,8 +3988,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and documentTitleSetter (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             let handle = ensureDocumentTitleHandle()
-            writeText 1L value |> ignore
-            HostDom.setTextContent handle 1L |> ignore
+            HostDom.setTextContent handle (textChain value) |> ignore
             value
 
         and documentHeadGetter (_thisArg: JsHeap.Value) =
@@ -4079,24 +4013,19 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.stringLiteral "visible"
 
         and documentScriptsGetter (_thisArg: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "script") |> ignore
-            tagNameArray (HostDom.nodeHandle 0L) 1L
+            tagNameArray (HostDom.nodeHandle 0L) (JsHeap.stringLiteral "script")
 
         and documentFormsGetter (_thisArg: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "form") |> ignore
-            tagNameArray (HostDom.nodeHandle 0L) 1L
+            tagNameArray (HostDom.nodeHandle 0L) (JsHeap.stringLiteral "form")
 
         and documentImagesGetter (_thisArg: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "img") |> ignore
-            tagNameArray (HostDom.nodeHandle 0L) 1L
+            tagNameArray (HostDom.nodeHandle 0L) (JsHeap.stringLiteral "img")
 
         and documentLinksGetter (_thisArg: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "a") |> ignore
-            tagNameArray (HostDom.nodeHandle 0L) 1L
+            tagNameArray (HostDom.nodeHandle 0L) (JsHeap.stringLiteral "a")
 
         and documentAnchorsGetter (_thisArg: JsHeap.Value) =
-            writeText 1L (JsHeap.stringLiteral "a") |> ignore
-            tagNameArray (HostDom.nodeHandle 0L) 1L
+            tagNameArray (HostDom.nodeHandle 0L) (JsHeap.stringLiteral "a")
 
         and documentScrollingElementGetter (_thisArg: JsHeap.Value) =
             let docEl = HostDom.documentElementHandle()
@@ -4117,8 +4046,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and locationHrefSetter (thisArg: JsHeap.Value) (href: JsHeap.Value) =
             let text = JsHeap.toString href
             JsHeap.set thisArg (JsHeap.nameLiteral "__qlLocationHref") text |> ignore
-            writeText 1L text |> ignore
-            HostDom.navigate 1L 1L |> ignore
+            HostDom.navigate 1L (textChain text) |> ignore
             text
 
         and locationProtocolGetter (_thisArg: JsHeap.Value) =
@@ -4152,38 +4080,35 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and locationReplace (thisArg: JsHeap.Value) (href: JsHeap.Value) =
             let text = JsHeap.toString href
             JsHeap.set thisArg (JsHeap.nameLiteral "__qlLocationHref") text |> ignore
-            writeText 1L text |> ignore
-            HostDom.navigate 2L 1L |> ignore
+            HostDom.navigate 2L (textChain text) |> ignore
             JsHeap.undefined()
 
         and locationReload (_thisArg: JsHeap.Value) =
-            HostDom.navigate 3L 0L |> ignore
+            HostDom.navigate 3L (HostBuffer.none()) |> ignore
             JsHeap.undefined()
 
         and historyBack (_thisArg: JsHeap.Value) =
-            HostDom.history 3L -1L 0L |> ignore
+            HostDom.history 3L -1L (HostBuffer.none()) |> ignore
             JsHeap.undefined()
 
         and historyForward (_thisArg: JsHeap.Value) =
-            HostDom.history 3L 1L 0L |> ignore
+            HostDom.history 3L 1L (HostBuffer.none()) |> ignore
             JsHeap.undefined()
 
         and historyGo (_thisArg: JsHeap.Value) (delta: JsHeap.Value) =
-            HostDom.history 3L (numericInt delta) 0L |> ignore
+            HostDom.history 3L (numericInt delta) (HostBuffer.none()) |> ignore
             JsHeap.undefined()
 
         and historyPushState (thisArg: JsHeap.Value) (state: JsHeap.Value) (_title: JsHeap.Value) (url: JsHeap.Value) =
             JsHeap.set thisArg (JsHeap.nameLiteral "state") state |> ignore
             if usable url then
-                writeText 1L (JsHeap.toString url) |> ignore
-                HostDom.history 1L 0L 1L |> ignore
+                HostDom.history 1L 0L (textChain (JsHeap.toString url)) |> ignore
             JsHeap.undefined()
 
         and historyReplaceState (thisArg: JsHeap.Value) (state: JsHeap.Value) (_title: JsHeap.Value) (url: JsHeap.Value) =
             JsHeap.set thisArg (JsHeap.nameLiteral "state") state |> ignore
             if usable url then
-                writeText 1L (JsHeap.toString url) |> ignore
-                HostDom.history 2L 0L 1L |> ignore
+                HostDom.history 2L 0L (textChain (JsHeap.toString url)) |> ignore
             JsHeap.undefined()
 
         and domNodeForHostHandle (_thisArg: JsHeap.Value) (handleValue: JsHeap.Value) =

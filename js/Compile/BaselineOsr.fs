@@ -94,15 +94,15 @@ let seedJsIrFrameSafepoints (program: Program) =
         let byFn = Js.Compile.JsIRFrameState.collectFunctionSafepoints jsir
         for KeyValue(name, points) in byFn do
             jsirFrameSafepointsByFunction.[name] <- points
-        match Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") with
+        match Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") with
         | "1" ->
             for KeyValue(name, points) in byFn do
                 for p in points do
-                    eprintfn "[blv3-osr-jsir-frame] fn=%s %s" name (Js.Compile.JsIRFrameState.formatSafepoint p)
+                    eprintfn "[baseline-osr-jsir-frame] fn=%s %s" name (Js.Compile.JsIRFrameState.formatSafepoint p)
         | _ -> ()
     with ex ->
-        if Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-            eprintfn "[blv3-osr-jsir-frame] unavailable: %s" ex.Message
+        if Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
+            eprintfn "[baseline-osr-jsir-frame] unavailable: %s" ex.Message
 
 let registerOsrPoint kind functionName functionIndex locals captures parameters evalDepth isAsyncFunction =
     let id = nextOsrPointId
@@ -132,8 +132,8 @@ let registerOsrPoint kind functionName functionIndex locals captures parameters 
         IsAsyncFunction = isAsyncFunction
     }
     osrPoints.[id] <- info
-    if Environment.GetEnvironmentVariable("JS_BASELINE_V3_TRACE_OSR") = "1" then
-        eprintfn "[blv3-osr] point=%d kind=%A fn=%s ft=%A locals=%d captures=%d stackDepth=%d async=%b localNames=[%s] captureNames=[%s] params=[%s]"
+    if Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
+        eprintfn "[baseline-osr] point=%d kind=%A fn=%s ft=%A locals=%d captures=%d stackDepth=%d async=%b localNames=[%s] captureNames=[%s] params=[%s]"
             id kind info.FunctionName info.FunctionIndex info.Locals.Length info.Captures.Length info.EvalStackDepth info.IsAsyncFunction
             (String.concat "," info.Locals) (String.concat "," info.Captures) (String.concat "," info.Parameters)
     id

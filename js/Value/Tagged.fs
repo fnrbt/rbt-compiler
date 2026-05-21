@@ -292,9 +292,14 @@ type JsValue =
 // Construction helpers (JsValue)
 // ============================================================================
 
+let inline private makeJsValue (bits: int32) =
+    let mutable v = Unchecked.defaultof<JsValue>
+    v.Bits <- bits
+    v
+
 /// Create Smi from int32
 let inline ofInt32 (n: int32) : JsValue =
-    JsValue.FromBits(mkSmi n)
+    makeJsValue (mkSmi n)
 
 /// Create value from double (allocates HeapNumber if needed)
 let ofDouble (d: float) : JsValue =
@@ -303,30 +308,30 @@ let ofDouble (d: float) : JsValue =
         ofInt32 (int32 d)
     else
         // Need to allocate HeapNumber - return undefined for now
-        JsValue.FromBits(jsUndefined)
+        makeJsValue jsUndefined
 
 /// Create value from heap offset (32-bit)
 let inline ofHeapOffset (offset: int32) : JsValue =
-    JsValue.FromBits(mkHeap offset)
+    makeJsValue (mkHeap offset)
 
 /// Create value from absolute pointer (converts to heap offset)
 let inline ofPointer (ptr: nativeint) : JsValue =
-    JsValue.FromBits(int32 (int64 ptr - int64 heapBase))
+    makeJsValue (int32 (int64 ptr - int64 heapBase))
 
 /// Null value
-let inline Null() = JsValue.FromBits(jsNull)
+let inline Null() = makeJsValue jsNull
 
 /// Undefined value
-let inline Undefined() = JsValue.FromBits(jsUndefined)
+let inline Undefined() = makeJsValue jsUndefined
 
 /// True value
-let inline True() = JsValue.FromBits(jsTrue)
+let inline True() = makeJsValue jsTrue
 
 /// False value
-let inline False() = JsValue.FromBits(jsFalse)
+let inline False() = makeJsValue jsFalse
 
 /// Create boolean value
-let inline ofBool (b: bool) = JsValue.FromBits(mkBool b)
+let inline ofBool (b: bool) = makeJsValue (mkBool b)
 
 /// Create value from object pointer
 let inline ofObject (ptr: nativeint) : JsValue = ofPointer ptr
@@ -342,7 +347,7 @@ let inline ofFunction (ptr: nativeint) : JsValue = ofPointer ptr
 let ofFunctionId (funcId: int32) : JsValue =
     // For now, just encode the function ID as a Smi
     // TODO: Allocate proper function object on heap
-    JsValue.FromBits(mkSmi funcId)
+    makeJsValue (mkSmi funcId)
 
 // ============================================================================
 // JsValue extensions

@@ -21,8 +21,8 @@ extern nativeint private icArenaMmap(nativeint addr, unativeint length, int prot
 // Global Name Registry
 // ============================================================================
 
-// Global Name Registry removed — globals now live on globalThis and are
-// discovered dynamically from the globalStore (LegacyManagedRuntime).
+// Global Name Registry removed: globals are resolved through globalThis at
+// runtime, not discovered from a managed mirror.
 
 // ============================================================================
 // Special Values (tagged value representation)
@@ -342,9 +342,10 @@ let private resolveName (ctx: CompileCtx) (name: string) : Ident =
     | Some freshName -> freshName
     | None -> Id.src name
 
-/// Get current globals from prelude store
+/// Runtime globals are resolved through globalThis at execution time. The
+/// legacy managed global store is not a semantic source for constant folding.
 let private getPreludeGlobals () : Map<string, int64> =
-    Js.Runtime.LegacyManagedRuntime.getGlobalStore()
+    Map.empty
 
 let private makeCtx (shapes: ShapeRegistryAdapter) =
     { FreshCounter = ref 0

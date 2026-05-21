@@ -748,9 +748,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         reg
                 let resumeClosureAtom = lowerValue ctx (LVar resumeCont)
                 push ctx resumeBody (fun lowResumeBody ->
-                    let promiseGetStateBuiltin =
-                        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1" then "blv3_promise_get_state_managed"
-                        else "promise_get_state"
+                    let promiseGetStateBuiltin = "promise_get_state"
                     let pendingBody =
                         Low.LetPrim(fresh ctx, Low.LowBuiltin "promise_set_continuation", [Low.Vreg promiseReg; resumeClosureAtom],
                             Low.Return(Low.Vreg asyncPromiseReg))

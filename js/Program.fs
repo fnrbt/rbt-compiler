@@ -4,8 +4,6 @@ module Js.Program
 open System
 open System.Runtime.InteropServices
 open Js.Value.Tagged
-open Js.Object.Shape
-open Js.Object.JsObject
 open Js.Runtime.Heap
 open Js.Runtime.LegacyManagedRuntime
 open Js.Runtime.BuiltinRegistry
@@ -44,11 +42,6 @@ type private RuntimeImage =
     { AllocPtr: nativeint
       ShapeCount: int64
       ValidityCell: int64
-      GlobalStore: Map<string, int64>
-      HiddenCarriers: (int64 * int64)[]
-      AccessorGetters: (int64 * string * int64)[]
-      AccessorSetters: (int64 * string * int64)[]
-      WeakMapNativeStores: (int * (int64 * int64)[])[]
       ContextBytes: byte[]
       HeapBytesOffset: int64
       HeapBytes: byte[]
@@ -59,24 +52,16 @@ type private RuntimeImage =
 // from this immutable image while sharing compiled machine code/FuncTable state.
 let mutable private runtimeImage: RuntimeImage option = None
 
-// Cached compiled bridge prelude delegates — compiled once, re-executed on each navigation.
-// Split into sections for faster compilation (super-linear compile time).
-let mutable private cachedBridgePrelude: Js.Compile.Compile.CompiledFuncWithHeap list option = None
-let mutable private cachedBridgePreludeMode: string option = None
 let private pageSnippetCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
+let private programResultId = 1
+let private pendingProgramResultTexts = System.Collections.Generic.Dictionary<int, System.Text.StringBuilder>()
+let private programResultTexts = System.Collections.Generic.Dictionary<int, string>()
+let mutable private programResultPrimitiveBuiltinsRegistered = false
+let mutable private programValueStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
+let mutable private programGlobalStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
 
 let private withSerializedJsExecution (body: unit -> 'T) : 'T =
     body()
-
-let private browserDebugEnabled () =
-    match Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") with
-    | null
-    | ""
-    | "0"
-    | "false"
-    | "False"
-    | "FALSE" -> false
-    | _ -> true
 
 let private shouldTraceRunPageScriptTiming () =
     match Environment.GetEnvironmentVariable("JS_TRACE_RUNPAGESCRIPT_TIMING") with
@@ -91,7 +76,6 @@ let private shouldTraceRunPageScriptTiming () =
 let private baselineExecutionTimeoutMs () =
     let baselineActive =
         Js.Compile.Compile.useBaselineJIT
-        || Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1"
         || Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
     if not baselineActive then 0
     else
@@ -118,6 +102,53 @@ let private withBaselineExecutionTimeout (label: string) (body: unit -> 'T) : 'T
                 timeoutMs,
                 System.Threading.Timeout.Infinite)
         body()
+
+let private programResultBeginFromPrimitives (id: int) : int =
+    if id <= 0 then 0
+    else
+        pendingProgramResultTexts.[id] <- System.Text.StringBuilder()
+        programResultTexts.Remove(id) |> ignore
+        1
+
+let private appendProgramResultCodeUnit (id: int) (codeUnit: int) : unit =
+    match pendingProgramResultTexts.TryGetValue(id) with
+    | true, builder when codeUnit >= 0 && codeUnit <= 0xFFFF ->
+        builder.Append(char codeUnit) |> ignore
+    | _ -> ()
+
+let private programResultCommitFromPrimitives (id: int) (passed: int) : int =
+    if id <= 0 then 0
+    else
+        let text =
+            match pendingProgramResultTexts.TryGetValue(id) with
+            | true, builder ->
+                pendingProgramResultTexts.Remove(id) |> ignore
+                builder.ToString()
+            | false, _ -> ""
+        if passed <> 0 then
+            programResultTexts.[id] <- text
+        1
+
+let private readProgramResultText () =
+    match programResultTexts.TryGetValue(programResultId) with
+    | true, text ->
+        programResultTexts.Remove(programResultId) |> ignore
+        Some text
+    | false, _ -> None
+
+let private ensureProgramResultPrimitiveBuiltins (jit: JitCompiler) =
+    if not programResultPrimitiveBuiltinsRegistered then
+        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "program_result_begin"
+            (Js.Compile.Compile.DomUnaryDelegate(fun id ->
+                int64 (programResultBeginFromPrimitives (int id))))
+        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "program_result_code_unit"
+            (Js.Compile.Compile.DomBinaryDelegate(fun id codeUnit ->
+                appendProgramResultCodeUnit (int id) (int codeUnit)
+                1L))
+        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "program_result_commit"
+            (Js.Compile.Compile.DomBinaryDelegate(fun id passed ->
+                int64 (programResultCommitFromPrimitives (int id) (int passed))))
+        programResultPrimitiveBuiltinsRegistered <- true
 
 let private coreGlobalSyncNames =
     [ "Object"
@@ -167,37 +198,59 @@ let private managedBoundaryStrict () =
     | "TRUE" -> true
     | _ -> false
 
+let private envValueIsExplicitFalse (value: string) =
+    match value with
+    | "0"
+    | "false"
+    | "False"
+    | "FALSE"
+    | "off"
+    | "Off"
+    | "OFF" -> true
+    | _ -> false
+
+let private envValueIsExplicitTrue (value: string) =
+    match value with
+    | null
+    | ""
+    | "0"
+    | "false"
+    | "False"
+    | "FALSE"
+    | "off"
+    | "Off"
+    | "OFF" -> false
+    | _ -> true
+
+let private fullQuoteLangBrowserDomEnabled () =
+    if Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
+        true
+    else
+        let configured = Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER")
+        if envValueIsExplicitFalse configured then false
+        elif envValueIsExplicitTrue configured then true
+        else true
+
 let private syncCoreGlobalsToGlobalThis () =
-    if not (managedBoundaryStrict()) then
-        Js.Runtime.LegacyManagedRuntime.syncSelectedGlobalsToGlobalThis coreGlobalSyncNames
+    // Global publication is owned by runtime/QuoteLang installers writing
+    // shaped properties on globalThis. The old managed globalStore replay path
+    // is intentionally gone from normal runtime semantics.
+    ignore coreGlobalSyncNames
 
 let syncCoreRuntimeGlobalsToGlobalThis () =
     syncCoreGlobalsToGlobalThis ()
 
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.
 /// The clone gets fresh heap/shape bytes; compiled builtins and trampolines remain shared.
-let private cloneRuntimeImage (restoreManagedMirrors: bool) =
+let private cloneRuntimeImage (_restoreManagedMirrors: bool) =
     match runtimeImage with
     | None -> () // Runtime image is created by ensureJitInitialized.
     | Some image ->
         // These caches can contain compiled code with heap constants from the
         // previous mutable world. Builtin/JIT registrations remain shared.
-        cachedBridgePrelude <- None
-        cachedBridgePreludeMode <- None
         pageSnippetCache.Clear()
-        Js.Compile.BaselineJIT3.clearHeapLiteralCaches()
         Js.Compile.BaselineV4.invalidateAllICSlots()
-        Js.Runtime.ObjectDef.clearSourceMethodCacheForTesting()
-        if restoreManagedMirrors then
-            Js.Runtime.LegacyManagedRuntime.restoreHiddenCarriers image.HiddenCarriers
-            Js.Runtime.LegacyManagedRuntime.restoreAccessorGetters image.AccessorGetters
-            Js.Runtime.LegacyManagedRuntime.restoreAccessorSetters image.AccessorSetters
-            Js.Runtime.LegacyManagedRuntime.restoreWeakMapNativeStores image.WeakMapNativeStores
-        else
-            Js.Runtime.LegacyManagedRuntime.restoreHiddenCarriers [||]
-            Js.Runtime.LegacyManagedRuntime.restoreAccessorGetters [||]
-            Js.Runtime.LegacyManagedRuntime.restoreAccessorSetters [||]
-            Js.Runtime.LegacyManagedRuntime.restoreWeakMapNativeStores [||]
+        Js.Runtime.ObjectDef.clearCachesForTesting()
         let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
         Marshal.Copy(image.ContextBytes, 0, Js.Runtime.Context.contextPtr, image.ContextBytes.Length)
         Js.Runtime.Context.initNativeDynamicPropertyTable()
@@ -216,14 +269,12 @@ let private cloneRuntimeImage (restoreManagedMirrors: bool) =
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) image.ValidityCell
         Js.Runtime.Heap.get().SyncWithJitAllocPtr(image.AllocPtr)
         Js.Runtime.NameSymbols.resetForCurrentWorld()
-        if restoreManagedMirrors then
-            Js.Runtime.LegacyManagedRuntime.setGlobalStore image.GlobalStore
-            for name in coreGlobalSyncNames do
-                match Map.tryFind name image.GlobalStore with
-                | Some value -> Js.Runtime.LegacyManagedRuntime.setGlobal name value
-                | None -> ()
-        else
-            Js.Runtime.LegacyManagedRuntime.setGlobalStore Map.empty
+        // Managed side tables are not semantic mirrors of the cloned heap.
+        // Keep them empty on new worlds; remaining hidden-carrier users are
+        // page/runtime-local compatibility paths and must recreate their state.
+        Js.Runtime.LegacyManagedRuntime.clearGlobalStore()
+        Js.Runtime.LegacyManagedRuntime.clearWeakMapNativeStores()
+        Js.Runtime.LegacyManagedRuntime.clearHiddenCarriers()
 
 let newWorldFromRuntimeImage () =
     cloneRuntimeImage true
@@ -237,9 +288,12 @@ let resetForNavigation () =
 let resetEngineForTesting () =
     globalTestJit <- None
     runtimeImage <- None
-    cachedBridgePrelude <- None
-    cachedBridgePreludeMode <- None
     pageSnippetCache.Clear()
+    pendingProgramResultTexts.Clear()
+    programResultTexts.Clear()
+    programResultPrimitiveBuiltinsRegistered <- false
+    programValueStringThunk <- None
+    programGlobalStringThunk <- None
     match Js.Runtime.Heap.globalHeap with
     | Some heap -> heap.Reset()
     | None -> ()
@@ -249,13 +303,14 @@ let resetEngineForTesting () =
     Js.Runtime.BuiltinRegistry.resetForTesting()
     Js.Compile.Compile.resetLazyCompilationForTesting()
     Js.Compile.Compile.resetProcessLocalRuntimeAdaptersForTesting()
-    Js.Compile.BaselineJIT3.resetProcessLocalCachesForTesting()
     Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
     Js.Compile.Compile.clearPropNameStringCache()
     Js.Compile.JsToHL.clearPermanentStringCacheForTesting()
-    Js.Runtime.ObjectDef.clearSourceMethodCacheForTesting()
+    Js.Runtime.ObjectDef.clearCachesForTesting()
     Js.Runtime.ObjectDef.resetRegisteredPrototypesForTesting()
-    Js.Runtime.LegacyManagedRuntime.setGlobalStore Map.empty
+    Js.Runtime.LegacyManagedRuntime.clearGlobalStore()
+    Js.Runtime.LegacyManagedRuntime.clearHiddenCarriers()
+    Js.Runtime.LegacyManagedRuntime.clearWeakMapNativeStores()
 
 /// Initialize JIT and heap for tests
 let ensureJitInitialized() =
@@ -295,15 +350,13 @@ let ensureJitInitialized() =
         initHeapState()
         // Snapshot covers only the slow JIT-compile artifacts (compiled
         // builtins, IC slow path, GC trampoline, TypeError stub).  Heap,
-        // Context, shape table, validity cells, and all F# managed state
-        // (Shape.registry, GlobalStore, AccessorGetters, ...) are populated
+        // Context, shape table, validity cells, and compatibility state
+        // (Shape.registry, hidden carriers, ...) are populated
         // by the cheap prelude (~120 ms) re-running on a fresh heap below.
         // Browser-mode inline scripts can trigger many dynamic compiles in one process.
         // Keep a larger executable region to avoid JIT code-space exhaustion.
         let t0 = sw.ElapsedMilliseconds
-        let fullQuoteLangBrowserDom =
-            Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER") = "1"
-            || Js.Runtime.ManagedBoundary.strictBoundaryEnabled()
+        let fullQuoteLangBrowserDom = fullQuoteLangBrowserDomEnabled()
 
         // GC must be compiled before the builtin batch so allocPtr() sites inside
         // builtins emit the real slow path instead of a raw R12 read.
@@ -337,52 +390,19 @@ let ensureJitInitialized() =
         Js.Compile.Compile.initLazyCompilation jit
         // Initialize dynamic compilation (new Function("...") support)
         Js.Compile.Compile.initDynCompile jit
-        // Initialize BaselineJIT3 OSR enter hook (overrides placeholder builtin)
-        Js.Compile.Compile.initBaselineV3OsrEnter jit
         // Initialize dynamic import (import() expression support)
         Js.Compile.Compile.initDynImport jit
         // Full QuoteLang DOM uses browser_dom_* primitives and JIT-owned DOM
-        // objects; the old bridge_* builtins can decode JS values in managed
-        // callbacks and must stay out of that path.
-        if not fullQuoteLangBrowserDom then
-            Js.Compile.Compile.initDomBridge jit
-        // Register real Date.now() — overrides the placeholder from BuiltinRegistry
-        if not fullQuoteLangBrowserDom then
-            Js.Compile.Compile.registerDomBuiltin1 jit "date_now"
-                (Js.Compile.Compile.DomUnaryDelegate(fun _dummy ->
-                    let ms = float (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-                    Js.Compile.Compile.domFloat ms))
-        // Unicode normalization is a narrow subsystem query. Keep ordinary JS
-        // semantics native; this entry point only delegates Unicode data/algorithms.
-        if not fullQuoteLangBrowserDom then
-            Js.Compile.Compile.registerDomBuiltin2 jit "unicode_normalize"
-                (Js.Compile.Compile.DomBinaryDelegate(fun strBits formBits ->
-                    try
-                        let s = Js.Compile.Compile.domValueToString strBits
-                        let form =
-                            if formBits = int64 Js.Value.Tagged.jsUndefined then
-                                "NFC"
-                            else
-                                Js.Compile.Compile.domValueToString formBits
-                        let normForm =
-                            match form with
-                            | "" | "NFC" -> System.Text.NormalizationForm.FormC
-                            | "NFD" -> System.Text.NormalizationForm.FormD
-                            | "NFKC" -> System.Text.NormalizationForm.FormKC
-                            | "NFKD" -> System.Text.NormalizationForm.FormKD
-                            | _ -> raise (System.Exception("RangeError: invalid normalization form"))
-                        Js.Compile.Compile.domString (s.Normalize(normForm))
-                    with
-                    | ex when ex.Message.StartsWith("RangeError:", StringComparison.Ordinal) ->
-                        raise ex
-                    | _ ->
-                        Js.Compile.Compile.domString ""))
+        // objects; raw `bridge_*` managed callbacks are no longer installed
+        // by runtime startup.
+        // Date and Unicode globals are installed by JIT-owned runtime code.
+        // Host date input crosses only through `runtime_host_date_now_ms`.
         // Function.name still needs a native heap/prototype path.
         let t2 = sw.ElapsedMilliseconds
 
         // Initialize globalThis and bootstrap runtime-owned globals/prototypes.
-        // The prelude is cheap (~120 ms) and populates all the F# managed
-        // state (Shape.registry, GlobalStore, AccessorGetters, ...) — those
+        // The prelude is cheap (~120 ms) and populates compatibility state
+        // (Shape.registry, hidden carriers, ...) — those
         // would otherwise have to be pickled into the snapshot and replayed,
         // which is brittle.  So we always run it, snapshot or not.
         let gtBeforePrelude =
@@ -395,62 +415,9 @@ let ensureJitInitialized() =
             // The legacy override layer re-entered JS callbacks from managed code.
             Js.Runtime.ObjectDef.installArrayPushOverride jit
             syncCoreGlobalsToGlobalThis ()
-            Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
             Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
-            if not (managedBoundaryStrict()) then
-                Js.Runtime.LegacyManagedRuntime.syncMissingGlobalStoreToGlobalThis()
-            Js.Runtime.ObjectDef.repairCoreConstructorStatics jit
             gt
-        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_TRY_HASOWN") = "1" then
-            let functionProtoBits = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
-            Js.Runtime.ObjectDef.defineMethodProperty
-                jit
-                functionProtoBits
-                "rtCallProbe"
-                Js.Runtime.ObjectDef.PropertyFlags.method_
-                (fun fnBits _args ->
-                    if fnBits = 0L then int64 (Js.Value.Tagged.mkSmi -1)
-                    else int64 (Js.Value.Tagged.mkSmi 123))
-                |> ignore
-            let verifyFunc =
-                compileWithFunctions jit "'ho=' + ({a:1}).hasOwnProperty('a') + '/' + ({a:1}).hasOwnProperty('b') + ' call=' + Object.prototype.hasOwnProperty.call({x:1}, 'x') + ' apply=' + Object.prototype.hasOwnProperty.apply({x:1}, ['x']) + ' probe=' + Object.prototype.hasOwnProperty.rtCallProbe()"
-            let verifyVal = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap verifyFunc))
-            let verifyDesc =
-                if verifyVal.IsString then Js.Runtime.LegacyManagedRuntime.valueToString verifyVal
-                else sprintf "0x%X" (uint64 verifyVal.Bits)
-            eprintfn "[objectdef-hasown] %s" verifyDesc
-        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_TRY_ARRAY_PUSH") = "1" then
-            let arrayPushVerifyFunc =
-                compileWithFunctions jit "var q = []; var p1 = q.push(10); var p2 = q.push(20); var p3 = q.push(30); 'arr=' + q.length + '/' + q[0] + '/' + q[1] + '/' + q[2] + ' push=' + p1 + '/' + p2 + '/' + p3 + ' g=' + globalThis[0] + '/' + globalThis[1] + '/' + globalThis[2]"
-            let arrayPushVerifyVal = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap arrayPushVerifyFunc))
-            let arrayPushVerifyDesc =
-                if arrayPushVerifyVal.IsString then Js.Runtime.LegacyManagedRuntime.valueToString arrayPushVerifyVal
-                elif arrayPushVerifyVal.IsHeapObject then sprintf "heap(tag=%d,bits=0x%X)" (int (Js.Value.Tagged.readHeapTagVal arrayPushVerifyVal.Bits)) (uint64 arrayPushVerifyVal.Bits)
-                else sprintf "0x%X" (uint64 arrayPushVerifyVal.Bits)
-            eprintfn "[objectdef-array-push] %s" arrayPushVerifyDesc
-        if System.Environment.GetEnvironmentVariable("JS_OBJECTDEF_SMOKE") = "1" then
-            let hasOwnNativeBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "rt_has_own_native"
-                    (fun selfBits args ->
-                        if args.Length = 0 then
-                            int64 Js.Value.Tagged.jsFalse
-                        else
-                            let keyVal = Js.Value.Tagged.JsValue.FromBits(int32 args.[0])
-                            if keyVal.IsString then
-                                let key = Js.Runtime.LegacyManagedRuntime.valueToString keyVal
-                                if Js.Runtime.ObjectDef.hasOwnNamedProperty selfBits key then int64 Js.Value.Tagged.jsTrue
-                                else int64 Js.Value.Tagged.jsFalse
-                            else
-                                int64 Js.Value.Tagged.jsFalse)
-            let (_protoBits, _objBits) = Js.Runtime.ObjectDef.installSmokeObjects(Some hasOwnNativeBits)
-            let smokeProbeFunc =
-                compileWithFunctions jit "var o = globalThis.Object.getPrototypeOf ? null : null; 'smoke=' + (typeof Object) + '/' + (typeof globalThis)"
-            let smokeProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap smokeProbeFunc))
-            let smokeDesc =
-                if smokeProbe.IsString then Js.Runtime.LegacyManagedRuntime.valueToString smokeProbe
-                else sprintf "0x%X" (uint64 smokeProbe.Bits)
-            eprintfn "[objectdef-smoke] %s" smokeDesc
-        // Register globalStore as GC roots so prelude globals survive collection
+        // Publish native root-table context fields for temporary/persistent roots.
         Js.Runtime.Roots.registerGlobalStoreAsGcRoots()
         // Capture TypeErrorUndefined value for throw instrumentation
         let teUndefVal = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue)
@@ -483,11 +450,6 @@ let ensureJitInitialized() =
         let imageAllocPtr = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
         let imageShapeCount = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
         let imageValidityCell = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
-        let imageGlobalStore = Js.Runtime.LegacyManagedRuntime.getGlobalStore()
-        let imageHiddenCarriers = Js.Runtime.LegacyManagedRuntime.snapshotHiddenCarriers()
-        let imageAccessorGetters = Js.Runtime.LegacyManagedRuntime.snapshotAccessorGetters()
-        let imageAccessorSetters = Js.Runtime.LegacyManagedRuntime.snapshotAccessorSetters()
-        let imageWeakMapNativeStores = Js.Runtime.LegacyManagedRuntime.snapshotWeakMapNativeStores()
         let imageHeapBytesBase = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.YoungFromBase)
         let imageHeapBytesOffset = int64 imageHeapBytesBase - int64 Js.Value.Tagged.heapBase
         let imageHeapBytesLen = int (imageAllocPtr - imageHeapBytesBase)
@@ -506,52 +468,120 @@ let ensureJitInitialized() =
             { AllocPtr = imageAllocPtr
               ShapeCount = imageShapeCount
               ValidityCell = imageValidityCell
-              GlobalStore = imageGlobalStore
-              HiddenCarriers = imageHiddenCarriers
-              AccessorGetters = imageAccessorGetters
-              AccessorSetters = imageAccessorSetters
-              WeakMapNativeStores = imageWeakMapNativeStores
               ContextBytes = imageContextBytes
               HeapBytesOffset = imageHeapBytesOffset
               HeapBytes = imageHeapBytes
               ShapeBytes = imageShapeBytes
               ValidityBytes = imageValidityBytes }
         newWorldFromRuntimeImage()
-        if System.Environment.GetEnvironmentVariable("JS_TRACE_RESET_GLOBALS") = "1" then
-            let gt = Js.Runtime.LegacyManagedRuntime.getGlobalThis ()
-            let storeObject = Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Object"
-            let propObject = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Object"
-            let showBits (bits: int64) =
-                let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
-                if v.IsUndefined then "undefined"
-                elif v.IsFunction then sprintf "function(0x%X)" (uint64 bits)
-                elif v.IsObject then sprintf "object(0x%X)" (uint64 bits)
-                else sprintf "0x%X" (uint64 bits)
-            eprintfn "[new-world-globals] gt=0x%X store.Object=%s prop.Object=%s"
-                (uint64 gt)
-                (match storeObject with | Some bits -> showBits bits | None -> "<none>")
-                (showBits propObject)
-        let baselineV4Active =
-            System.Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
-        if System.Environment.GetEnvironmentVariable("JS_POST_NEW_WORLD_PROBE") = "1" then
-            let newWorldProbeDesc =
-                match System.Environment.GetEnvironmentVariable("JS_BASELINE_USE_JSIR") with
-                | "1" -> "<skipped under JSIR>"
-                | _ ->
-                    if baselineV4Active then
-                        "<skipped under baseline v4>"
-                    else
-                        let newWorldProbeFunc = compileWithFunctions jit "typeof Object + ':' + (typeof globalThis !== 'undefined' ? typeof globalThis.Object : 'no-global')"
-                        let newWorldProbe = Js.Value.Tagged.JsValue.FromBits(int32 (runWithHeap newWorldProbeFunc))
-                        if newWorldProbe.IsString then Js.Runtime.LegacyManagedRuntime.valueToString newWorldProbe
-                        else sprintf "0x%X" (uint64 newWorldProbe.Bits)
-            eprintfn "[post-new-world-probe] %s" newWorldProbeDesc
-
         globalTestJit <- Some jit
         jit
 
-/// Run JavaScript code and return the result as JsValue
-let run (code: string) : JsValue =
+let private jsValueFromRawBits (bits: int64) : JsValue =
+    let mutable value = Unchecked.defaultof<JsValue>
+    value.Bits <- int32 bits
+    value
+
+let private compileProgramThunk (jit: JitCompiler) (label: string) (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
+    ensureProgramResultPrimitiveBuiltins jit
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+
+let private emitProgramResultTextQuotation (valueExpr: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
+    <@
+        let text = Js.QuoteLang.JsHeap.toString (%valueExpr)
+        Js.QuoteLang.HostTestReport.beginProgramResult (int64 programResultId) |> ignore
+        let len = Js.QuoteLang.JsHeap.stringLength text
+        let mutable i = 0L
+        while i < len do
+            Js.QuoteLang.HostTestReport.writeProgramResultCodeUnit
+                (int64 programResultId)
+                (Js.QuoteLang.JsHeap.stringCharCodeAt text i)
+            |> ignore
+            i <- i + 1L
+        Js.QuoteLang.HostTestReport.commitProgramResult (int64 programResultId) 1L |> ignore
+        Js.QuoteLang.JsHeap.undefined()
+    @>
+
+let private getProgramValueStringThunk (jit: JitCompiler) =
+    match programValueStringThunk with
+    | Some thunk -> thunk
+    | None ->
+        let quotation =
+            emitProgramResultTextQuotation <@ Js.QuoteLang.JsHeap.runtimeScratchRoot0() @>
+        let thunk = compileProgramThunk jit "program-value-to-string" quotation
+        programValueStringThunk <- Some thunk
+        thunk
+
+let private getProgramGlobalStringThunk (jit: JitCompiler) =
+    match programGlobalStringThunk with
+    | Some thunk -> thunk
+    | None ->
+        let valueExpr =
+            <@
+                let globalObj = Js.QuoteLang.JsHeap.globalThis()
+                let name = Js.QuoteLang.JsHeap.runtimeScratchRoot1()
+                let globalValue = Js.QuoteLang.JsHeap.getByValue globalObj name
+                if Js.QuoteLang.JsHeap.kind globalValue = Js.QuoteLang.JsHeap.ValueKind.undefined then
+                    let windowValue = Js.QuoteLang.JsHeap.get globalObj (Js.QuoteLang.JsHeap.nameLiteral "window")
+                    let windowKind = Js.QuoteLang.JsHeap.kind windowValue
+                    if windowKind = Js.QuoteLang.JsHeap.ValueKind.object
+                       || windowKind = Js.QuoteLang.JsHeap.ValueKind.array
+                       || windowKind = Js.QuoteLang.JsHeap.ValueKind.function_ then
+                        Js.QuoteLang.JsHeap.getByValue windowValue name
+                    else
+                        globalValue
+                else
+                    globalValue
+            @>
+        let quotation = emitProgramResultTextQuotation valueExpr
+        let thunk = compileProgramThunk jit "program-global-to-string" quotation
+        programGlobalStringThunk <- Some thunk
+        thunk
+
+let private clearProgramRuntimeScratchRoots () =
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot0) 0L
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot1) 0L
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot2) 0L
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3) 0L
+
+let private runProgramStringThunk (label: string) (thunk: Js.Compile.Compile.CompiledFuncWithHeap) (roots: int64 array) =
+    if roots.Length > 4 then
+        invalidArg (nameof roots) "Program string thunks have four runtime scratch roots"
+    pendingProgramResultTexts.Remove(programResultId) |> ignore
+    programResultTexts.Remove(programResultId) |> ignore
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots roots
+    try
+        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart roots.Length
+        clearProgramRuntimeScratchRoots()
+        for i = 0 to rooted.Length - 1 do
+            let offset =
+                match i with
+                | 0 -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot0
+                | 1 -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot1
+                | 2 -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot2
+                | _ -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3
+            Js.Runtime.Context.writeCtx64 (int offset) rooted.[i]
+        Js.Compile.Compile.runWithHeapNamed label thunk |> ignore
+        readProgramResultText() |> Option.defaultValue ""
+    finally
+        clearProgramRuntimeScratchRoots()
+        Js.Runtime.Roots.popTemporaryRoots rootStart
+
+let private valueBitsToString (bits: int64) =
+    let jit = ensureJitInitialized()
+    let thunk = getProgramValueStringThunk jit
+    runProgramStringThunk "program-value-to-string" thunk [| bits |]
+
+let globalPropertyToString (name: string) =
+    let jit = ensureJitInitialized()
+    let nameBits = Js.Runtime.ObjectDef.propertyNameValue name
+    let thunk = getProgramGlobalStringThunk jit
+    runProgramStringThunk "program-global-to-string" thunk [| int64 jsUndefined; nameBits |]
+
+let private runBits (code: string) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     withBaselineExecutionTimeout (sprintf "run len=%d" code.Length) (fun () ->
@@ -565,11 +595,22 @@ let run (code: string) : JsValue =
     let throwCount = Js.IR.LowCodeGen.throwCallbackCount
     if abortFT > 0L || throwCount > 0 then
         eprintfn "[post-run] icAbortFallthroughs=%d throwCallbackCount=%d typeErrorDiagCount=%d" abortFT throwCount Js.IR.LowCodeGen.typeErrorDiagCount
-    JsValue.FromBits(int32 result)))
+    result))
+
+/// Run JavaScript code and return the legacy JsValue wrapper.
+let run (code: string) : JsValue =
+    jsValueFromRawBits (runBits code)
+
+/// Run JavaScript code and stringify the result inside GC-mode QuoteLang.
+let runToString (code: string) : string =
+    valueBitsToString (runBits code)
+
+let debugRawValueBitsToStringForTesting (bits: int64) : string =
+    valueBitsToString bits
 
 /// Run a JS module file (with import/export) and its dependency graph.
 /// Resolves relative imports from the filesystem.
-let runModule (entryPath: string) : JsValue =
+let private runModuleBits (entryPath: string) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     withBaselineExecutionTimeout (sprintf "module-file %s" entryPath) (fun () ->
@@ -578,10 +619,16 @@ let runModule (entryPath: string) : JsValue =
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-file %s" entryPath) func
-    JsValue.FromBits(int32 result)))
+    result))
+
+let runModule (entryPath: string) : JsValue =
+    jsValueFromRawBits (runModuleBits entryPath)
+
+let runModuleToString (entryPath: string) : string =
+    valueBitsToString (runModuleBits entryPath)
 
 /// Run a pre-resolved module graph (for browser-side URL-based modules).
-let private runModuleGraphCore (syncManagedCoreGlobals: bool) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
+let private runModuleGraphCoreBits (syncManagedCoreGlobals: bool) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     withBaselineExecutionTimeout (sprintf "module-graph count=%d" modules.Length) (fun () ->
@@ -591,13 +638,19 @@ let private runModuleGraphCore (syncManagedCoreGlobals: bool) (modules: Js.Compi
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph count=%d" modules.Length) func
-    JsValue.FromBits(int32 result)))
+    result))
+
+let private runModuleGraphCore (syncManagedCoreGlobals: bool) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
+    jsValueFromRawBits (runModuleGraphCoreBits syncManagedCoreGlobals modules)
 
 let runModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
     runModuleGraphCore true modules
 
 let runModuleGraphNoCoreGlobalSync (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
     runModuleGraphCore false modules
+
+let runModuleGraphToString (modules: Js.Compile.ModuleLoader.ResolvedModule list) : string =
+    valueBitsToString (runModuleGraphCoreBits true modules)
 
 let runModuleGraphForEffectsNoManagedRepair (modules: Js.Compile.ModuleLoader.ResolvedModule list) : unit =
     withSerializedJsExecution (fun () ->
@@ -609,7 +662,7 @@ let runModuleGraphForEffectsNoManagedRepair (modules: Js.Compile.ModuleLoader.Re
     Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph/effects count=%d" modules.Length) func |> ignore))
 
 /// Run a page script (no $builtin rewriting, safe for user code with $ variables).
-let private runPageScriptCore (syncManagedCoreGlobals: bool) (code: string) : JsValue =
+let private runPageScriptCoreBits (syncManagedCoreGlobals: bool) (code: string) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     withBaselineExecutionTimeout (sprintf "page-script len=%d" code.Length) (fun () ->
@@ -621,8 +674,6 @@ let private runPageScriptCore (syncManagedCoreGlobals: bool) (code: string) : Js
     if syncManagedCoreGlobals then
         syncCoreGlobalsToGlobalThis ()
     Js.Runtime.LegacyManagedRuntime.repairGlobalThisForwarding()
-    Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
-    Js.Compile.BaselineJIT3.clearHeapLiteralCaches()
     pageSnippetCache.Clear()
     let func =
         if code.Length <= 8192 then
@@ -646,13 +697,22 @@ let private runPageScriptCore (syncManagedCoreGlobals: bool) (code: string) : Js
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript] exec-done len=%d elapsed=%dms" code.Length ms
-    JsValue.FromBits(int32 result)))
+    result))
+
+let private runPageScriptCore (syncManagedCoreGlobals: bool) (code: string) : JsValue =
+    jsValueFromRawBits (runPageScriptCoreBits syncManagedCoreGlobals code)
 
 let runPageScript (code: string) : JsValue =
     runPageScriptCore true code
 
 let runPageScriptNoCoreGlobalSync (code: string) : JsValue =
     runPageScriptCore false code
+
+let runPageScriptToString (code: string) : string =
+    valueBitsToString (runPageScriptCoreBits true code)
+
+let runPageScriptNoCoreGlobalSyncToString (code: string) : string =
+    valueBitsToString (runPageScriptCoreBits false code)
 
 let runPageScriptForEffectsNoManagedRepair (code: string) : unit =
     withSerializedJsExecution (fun () ->
@@ -662,12 +722,10 @@ let runPageScriptForEffectsNoManagedRepair (code: string) : unit =
     let sw = if traceTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
     if traceTiming then
         eprintfn "[runPageScript/effects] compile-start len=%d" code.Length
-    Js.Compile.BaselineJIT3.clearHeapLiteralCaches()
     pageSnippetCache.Clear()
     let func =
         withTemporaryEnvVars
-            [ "JS_BASELINE_V3", Some "0"
-              "JS_BASELINE_V4", Some "1"
+            [ "JS_BASELINE_V4", Some "1"
               "JS_BASELINE_V4_FAIL_UNSUPPORTED", Some "1" ]
             (fun () -> Js.Compile.Compile.compilePageScriptNoGlobalConstFold jit code)
     if traceTiming then
@@ -682,220 +740,6 @@ let runPageScriptForEffectsNoManagedRepair (code: string) : unit =
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript/effects] exec-done len=%d elapsed=%dms" code.Length ms))
-
-/// Run the bridge prelude (compiled once, cached, re-executed for each new page world).
-/// Must call newWorldFromRuntimeImage() before this so page-owned heap state is fresh.
-/// Accepts a list of JS sections that are compiled independently for speed.
-let private runBridgePreludeCore (sections: string list) : JsValue =
-    let jit = ensureJitInitialized()
-    if Js.Runtime.LegacyManagedRuntime.hasGlobal "Object" then
-        Js.Runtime.LegacyManagedRuntime.syncGlobalStoreToGlobalThis()
-    let debugBrowser = browserDebugEnabled()
-    if debugBrowser then
-        let preProbe =
-            runPageScript """
-try {
-  "to=" + (typeof Object) +
-  " two=" + ((typeof window !== "undefined" && window) ? typeof window.Object : "no-window") +
-  " tgo=" + (typeof globalThis !== "undefined" ? typeof globalThis.Object : "no-global");
-} catch (e) {
-  "ERR:" + (e && e.message ? e.message : e);
-}
-"""
-        let preProbeDesc =
-            if preProbe.IsUndefined then "undefined"
-            elif preProbe.IsString then Js.Runtime.LegacyManagedRuntime.valueToString preProbe
-            else sprintf "bits=0x%X" (uint64 preProbe.Bits)
-        let preStoreObject = Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Object"
-        let preStoreDesc =
-            match preStoreObject with
-            | Some bits ->
-                let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
-                if v.IsFunction then "function"
-                elif v.IsObject then "object"
-                elif v.IsUndefined then "undefined"
-                else sprintf "bits=0x%X" (uint64 bits)
-            | None -> "<none>"
-        eprintfn "[bridge-prelude-run] pre-probe %s store.Object=%s" preProbeDesc preStoreDesc
-    let funcs =
-        let optimizingBridge =
-            System.Environment.GetEnvironmentVariable("BRIDGE_PRELUDE_OPTIMIZING") = "1"
-        let baselineBridge = not optimizingBridge
-        let mode = if baselineBridge then "baseline" else "optimizing"
-        match cachedBridgePrelude, cachedBridgePreludeMode with
-        | Some cached, Some cachedMode when cachedMode = mode -> cached
-        | None, _
-        | _, None ->
-            let sw = System.Diagnostics.Stopwatch.StartNew()
-            let totalChars = sections |> List.sumBy (fun s -> s.Length)
-            eprintfn "[bridge-prelude] compiling %d sections (%d chars, mode=%s)..." sections.Length totalChars mode
-            let savedBaseline = Js.Compile.Compile.useBaselineJIT
-            Js.Compile.Compile.useBaselineJIT <- baselineBridge
-            let compiled =
-                sections |> List.mapi (fun i section ->
-                    let sw2 = System.Diagnostics.Stopwatch.StartNew()
-                    let c = compilePageScript jit section
-                    eprintfn "[bridge-prelude] section %d/%d: %d chars in %dms" (i+1) sections.Length section.Length sw2.ElapsedMilliseconds
-                    c)
-            Js.Compile.Compile.useBaselineJIT <- savedBaseline
-            eprintfn "[bridge-prelude] all sections compiled in %dms" sw.ElapsedMilliseconds
-            cachedBridgePrelude <- Some compiled
-            cachedBridgePreludeMode <- Some mode
-            compiled
-        | Some _, _ ->
-            cachedBridgePrelude <- None
-            cachedBridgePreludeMode <- None
-            let sw = System.Diagnostics.Stopwatch.StartNew()
-            let totalChars = sections |> List.sumBy (fun s -> s.Length)
-            eprintfn "[bridge-prelude] recompiling %d sections (%d chars, mode=%s)..." sections.Length totalChars mode
-            let savedBaseline = Js.Compile.Compile.useBaselineJIT
-            Js.Compile.Compile.useBaselineJIT <- baselineBridge
-            let compiled =
-                sections |> List.mapi (fun i section ->
-                    let sw2 = System.Diagnostics.Stopwatch.StartNew()
-                    let c = compilePageScript jit section
-                    eprintfn "[bridge-prelude] section %d/%d: %d chars in %dms" (i+1) sections.Length section.Length sw2.ElapsedMilliseconds
-                    c)
-            Js.Compile.Compile.useBaselineJIT <- savedBaseline
-            eprintfn "[bridge-prelude] all sections compiled in %dms" sw.ElapsedMilliseconds
-            cachedBridgePrelude <- Some compiled
-            cachedBridgePreludeMode <- Some mode
-            compiled
-    // Ensure shape table has room for runtime shape allocation
-    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
-    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let mutable lastResult = 0L
-    for i, func in funcs |> List.indexed do
-        let twuBefore = if debugBrowser then Js.IR.LowCodeGen.getThrowWithUnwindCount() else 0L
-        let abortBefore = if debugBrowser then Js.IR.LowCodeGen.typeErrorAbortCount else 0
-        if debugBrowser then
-            eprintfn "[bridge-prelude-run] section %d/%d start" (i + 1) funcs.Length
-        lastResult <- runWithHeap func
-        let twuAfter = if debugBrowser then Js.IR.LowCodeGen.getThrowWithUnwindCount() else 0L
-        let abortAfter = if debugBrowser then Js.IR.LowCodeGen.typeErrorAbortCount else 0
-        if debugBrowser then
-            eprintfn "[bridge-prelude-run] section %d/%d done result=0x%X twuDelta=%d abortDelta=%d"
-                (i + 1) funcs.Length (uint64 lastResult) (twuAfter - twuBefore) (abortAfter - abortBefore)
-        if debugBrowser && twuAfter > twuBefore then
-            let lastValue = Js.IR.LowCodeGen.getThrowWithUnwindLastValue()
-            let lastIp = Js.IR.LowCodeGen.getThrowWithUnwindLastIP()
-            let lastSite = Js.IR.LowCodeGen.getThrowWithUnwindLastSiteId()
-            let lastChain = Js.IR.LowCodeGen.getThrowWithUnwindLastChain()
-            let tookAbort = Js.IR.LowCodeGen.getThrowWithUnwindTookAbort()
-            eprintfn "[bridge-prelude-run] section %d/%d twu lastValue=0x%X lastIP=0x%X lastSite=%d lastChain=0x%X tookAbort=%d"
-                (i + 1) funcs.Length (uint64 lastValue) (uint64 lastIp) lastSite (uint64 lastChain) tookAbort
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
-        eprintfn "[post-prelude-sync] syncSelectedGlobalsToGlobalThis start"
-    syncCoreGlobalsToGlobalThis ()
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
-        eprintfn "[post-prelude-sync] syncSelectedGlobalsToGlobalThis done"
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
-        eprintfn "[post-prelude-sync] relinkCoreConstructorsToIntrinsicPrototypes start"
-    Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
-    Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
-        eprintfn "[post-prelude-sync] relinkCoreConstructorsToIntrinsicPrototypes done"
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
-        eprintfn "[post-prelude-sync] syncMissingGlobalStoreToGlobalThis start"
-    if not (managedBoundaryStrict()) then
-        Js.Runtime.LegacyManagedRuntime.syncMissingGlobalStoreToGlobalThis()
-    Js.Runtime.ObjectDef.repairCoreConstructorStatics jit
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_POST_PRELUDE_SYNC") = "1" then
-        eprintfn "[post-prelude-sync] syncMissingGlobalStoreToGlobalThis done"
-        let postProbe =
-            runPageScript """
-try {
-  "to=" + (typeof Object) +
-  " tk=" + ((typeof Object !== "undefined" && Object) ? typeof Object.keys : "no-Object") +
-  " tv=" + ((typeof Object !== "undefined" && Object) ? typeof Object.values : "no-Object") +
-  " te=" + ((typeof Object !== "undefined" && Object) ? typeof Object.entries : "no-Object");
-} catch (e) {
-  "ERR:" + (e && e.message ? e.message : e);
-}
-"""
-        let postProbeDesc =
-            if postProbe.IsUndefined then "undefined"
-            elif postProbe.IsString then Js.Runtime.LegacyManagedRuntime.valueToString postProbe
-            else sprintf "bits=0x%X" (uint64 postProbe.Bits)
-        eprintfn "[post-prelude-sync] probe %s" postProbeDesc
-    JsValue.FromBits(int32 lastResult)
-
-let runBridgePrelude (sections: string list) : JsValue =
-    withSerializedJsExecution (fun () -> runBridgePreludeCore sections)
-
-let private safeTopLevelDisplay (v: JsValue) : string option =
-    let bits = v.Bits
-    if isUndefined bits then None
-    elif isNull bits then Some "null"
-    elif isBool bits then Some(if toBool bits then "true" else "false")
-    elif isSmi bits then Some(sprintf "%d" (toInt32 bits))
-    elif isHeap bits || isSymbolImmediate bits then
-        try
-            Some(Js.Runtime.LegacyManagedRuntime.valueToString v)
-        with _ ->
-            Some(sprintf "[heap %08X]" bits)
-    else Some(sprintf "[unknown %08X]" bits)
-
-/// Demo: NaN-boxing value representation
-let demoTaggedValues() =
-    printfn "=== Tagged Values Demo ==="
-
-    let testValue name (v: JsValue) =
-        printfn "  %s = %O (bits: %016X)" name v v.Bits
-
-    testValue "42.0" (ofDouble 42.0)
-    testValue "42" (ofInt32 42)
-    testValue "true" (True())
-    testValue "false" (False())
-    testValue "null" (Null())
-    testValue "undefined" (Undefined())
-
-    printfn ""
-
-/// Demo: Shapes and object property access
-let demoShapes() =
-    printfn "=== Shapes Demo ==="
-
-    // Initialize heap
-    initDefault()
-
-    let emptyShape = empty()
-    printfn "  Empty shape ID: %d, slots: %d" emptyShape.Id emptyShape.SlotCount
-
-    // Create an object
-    let obj1Ptr = allocObject()
-    let obj1 = JsObjectRef(obj1Ptr)
-    printfn "  Created object: %O" obj1
-
-    // Add property x
-    obj1.Set("x", ofInt32 10)
-    printfn "  After obj.x = 10: %O" obj1
-    printfn "    Shape ID: %d" obj1.ShapeId
-
-    // Add property y
-    obj1.Set("y", ofInt32 20)
-    printfn "  After obj.y = 20: %O" obj1
-    printfn "    Shape ID: %d" obj1.ShapeId
-
-    // Create another object with same properties
-    let obj2Ptr = allocObject()
-    let obj2 = JsObjectRef(obj2Ptr)
-    obj2.Set("x", ofInt32 100)
-    obj2.Set("y", ofInt32 200)
-    printfn "  Created obj2 with x, y: %O" obj2
-    printfn "    Shape ID: %d (same as obj1: %b)" obj2.ShapeId (obj2.ShapeId = obj1.ShapeId)
-
-    // Create object with different property order
-    let obj3Ptr = allocObject()
-    let obj3 = JsObjectRef(obj3Ptr)
-    obj3.Set("y", ofInt32 1)  // y first!
-    obj3.Set("x", ofInt32 2)
-    printfn "  Created obj3 with y, x (different order): %O" obj3
-    printfn "    Shape ID: %d (different from obj1: %b)" obj3.ShapeId (obj3.ShapeId <> obj1.ShapeId)
-
-    printfn ""
-
-/// Demo: Inline cache behavior
 
 /// Demo: Parser
 let demoParser() =
@@ -923,8 +767,7 @@ let runTest (name: string) (code: string) (expected: string option) =
     try
         if Environment.GetEnvironmentVariable("JS_RUNTEST_RESET_WORLD") = "1" then
             resetForNavigation()
-        let result = run code
-        let resultStr = safeTopLevelDisplay result |> Option.defaultValue "undefined"
+        let resultStr = runToString code
         match expected with
         | Some exp when resultStr = exp ->
             printfn "[PASS] -> %s" resultStr
@@ -954,8 +797,7 @@ let withEnvVars (vars: (string * string option) list) (f: unit -> 'T) : 'T =
             Environment.SetEnvironmentVariable(name, prev)
 
 let private baselineV4RegressionEnv =
-    [ "JS_BASELINE_V3", Some "1"
-      "JS_BASELINE_V4", Some "1"
+    [ "JS_BASELINE_V4", Some "1"
       "JS_BASELINE_USE_JSIR", Some "1"
       "JS_BASELINE_V4_FAIL_UNSUPPORTED", Some "1"
       "JS_RUNTEST_RESET_WORLD", Some "1" ]
@@ -3963,6 +3805,11 @@ let testLevel55() =
     test "for-in basic" "var o = {x:1,y:2}; var r = ''; for (var k in o) r += k; r" "xy"
     // hasOwnProperty
     test "hasOwn" "function F() { this.a = 1; } F.prototype.b = 2; var f = new F(); f.hasOwnProperty('a') + ',' + f.hasOwnProperty('b')" "true,false"
+    test "negative own prop" "var o = {}; o.x = -1; o.y = 2; String(o.x)" "-1"
+    test "own undefined shadows proto" "var p = {x: 9}; var o = Object.create(p); o.x = undefined; String(o.x)" "undefined"
+    test "global own undefined" "globalThis.__g_undef = 123; globalThis.__g_undef = undefined; String(__g_undef)" "undefined"
+    test "global delete no mirror" "globalThis.__g_del = 321; delete globalThis.__g_del; typeof __g_del" "undefined"
+    test "global has own undefined" "globalThis.__g_has = undefined; Object.prototype.hasOwnProperty.call(globalThis, '__g_has') + ':' + String(__g_has)" "true:undefined"
     // Dynamic property deletion
     test "delete prop" "var o = {a:1,b:2,c:3}; delete o.b; Object.keys(o).join(',')" "a,c"
     // Property existence check
@@ -3973,9 +3820,10 @@ let testLevel55() =
     test "arr-like" "var o = {0: 'a', 1: 'b', 2: 'c', length: 3}; var r = ''; for (var i = 0; i < o.length; i++) r += o[i]; r" "abc"
     // String as property key
     test "str key" "var o = {}; var k = 'hello world'; o[k] = 99; o['hello world']" "99"
-    // Dynamic string keys that are not present as source literals use the native side table.
+    // Dynamic string keys are ordinary shaped properties first; the side table is miss-only fallback.
     test "dyn side key" "var a = 'dyn'; var b = 'side'; var k = a + b; var o = {}; o[k] = 123; o[a + b]" "123"
     test "array side key" "var a = 'arr'; var b = 'side'; var k = a + b; var xs = []; xs[k] = 9; xs[a + b]" "9"
+    test "array dyn undefined own" "var a = 'arr'; var b = 'side'; var k = a + b; var xs = []; xs[k] = 9; xs.arrside = undefined; String(xs[a + b])" "undefined"
     if Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1" then
         test "b4 gc named local" "function f(){ var o = {}; o.v = 12; __forceMinorGC(); return o.v; } f()" "12"
         test "b4 gc dyn side local" "function f(){ var a = 'dyn'; var b = 'side'; var k = a + b; var o = {}; o[k] = 41; __forceMinorGC(); return o[a + b]; } f()" "41"
@@ -4127,6 +3975,9 @@ let testLevel59() =
     test "getter this" "var o = { x: 10, get doubled() { return this.x * 2; } }; o.doubled" "20"
     // Object.defineProperty
     test "defineProperty" "var o = {}; Object.defineProperty(o, 'x', {value: 42, enumerable: true}); o.x" "42"
+    test "defineProperty getter descriptor" "var f = function(){ return 7; }; var o = {}; Object.defineProperty(o, 'x', { get: f, enumerable: true }); var d = Object.getOwnPropertyDescriptor(o, 'x'); (d.get === f) + ',' + d.enumerable + ',' + o.x" "true,true,7"
+    test "defineProperty setter descriptor" "var v = 0; var s = function(x){ v = x; }; var o = {}; Object.defineProperty(o, 'x', { set: s }); var d = Object.getOwnPropertyDescriptor(o, 'x'); o.x = 5; (d.set === s) + ',' + String(d.get) + ',' + v" "true,undefined,5"
+    test "defineProperty accessor replace data" "var f = function(){ return 9; }; var o = {}; Object.defineProperty(o, 'x', { get: f, configurable: true }); Object.defineProperty(o, 'x', { value: 3, enumerable: true }); var d = Object.getOwnPropertyDescriptor(o, 'x'); d.value + ',' + d.writable + ',' + String(d.get)" "3,false,undefined"
     // defineProperty non-enum
     test "defineProperty noEnum" "var o = {a:1}; Object.defineProperty(o, 'b', {value: 2, enumerable: false}); Object.keys(o).join(',')" "a"
     // Getter on prototype via class
@@ -4378,37 +4229,6 @@ let private runBaselineV4Levels maxLevel =
             1
         | None -> 0)
 
-/// Demo: Show how shapes enable fast property access
-let demoShapePerformance() =
-    printfn "=== Shape-Based Property Access Demo ==="
-
-    initDefault()
-
-    // Create many objects with the same shape
-    let createPoint x y =
-        let ptr = allocObject()
-        setProperty ptr "x" (ofInt32 x) |> ignore
-        setProperty ptr "y" (ofInt32 y) |> ignore
-        ptr
-
-    // Create points
-    printfn "Creating 5 Point objects with same property order..."
-    let points = [| for i in 0..4 -> createPoint (i * 10) (i * 20) |]
-
-    // Check that all have the same shape
-    let shapes = points |> Array.map (fun p -> readShapeId p)
-    printfn "Shape IDs: %A" shapes
-    printfn "All same shape: %b" (shapes |> Array.distinct |> Array.length = 1)
-
-    // Access properties
-    printfn "\nProperty values:"
-    for i, p in Array.indexed points do
-        let x = getProperty p "x"
-        let y = getProperty p "y"
-        printfn "  points[%d] = { x: %O, y: %O }" i x y
-
-    printfn ""
-
 /// Test JIT compiler with simple programs
 let testJit() =
     printfn "\n=== JIT Compiler Tests ==="
@@ -4416,8 +4236,7 @@ let testJit() =
     let testJitExpect name code expected =
         printf "  JIT: %-35s " name
         try
-            let result = run code
-            let resultStr = valueToString result
+            let resultStr = runToString code
             if resultStr = expected then
                 printfn "[PASS] -> %s" resultStr
                 true
@@ -4504,8 +4323,7 @@ let replLoop () =
             ()
         else
             try
-                let result = run input
-                let display = Js.Runtime.LegacyManagedRuntime.valueToString result
+                let display = runToString input
                 printfn "=> %s" display
             with ex ->
                 printfn "Error: %s" ex.Message
@@ -4543,12 +4361,7 @@ let private mainInner (args: string[]) =
         if baselineV4Mode then
             withEnvVars baselineV4RegressionEnv (fun () -> runLevelByNumber level)
         elif Js.Compile.Compile.useBaselineJIT then
-            let prevBaselineV3 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", "1")
-            try
-                runLevelByNumber level
-            finally
-                System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", prevBaselineV3)
+            withEnvVars [ "JS_BASELINE_V4", Some "1" ] (fun () -> runLevelByNumber level)
         else
             runLevelByNumber level
     elif args.Length > 0 && args.[0] = "--baseline-v4-sweep" then
@@ -4587,9 +4400,7 @@ let private mainInner (args: string[]) =
         0
     elif args.Length > 1 && args.[0] = "--baseline-run" then
         Js.Compile.Compile.useBaselineJIT <- true
-        let prevBaselineV3 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3")
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", "1")
-        try
+        withEnvVars [ "JS_BASELINE_V4", Some "1" ] (fun () ->
             let filePath = args.[1]
             if not (System.IO.File.Exists filePath) then
                 eprintfn "Error: file not found: %s" filePath
@@ -4598,15 +4409,14 @@ let private mainInner (args: string[]) =
                 let code = System.IO.File.ReadAllText(filePath)
                 let isModule = Js.Lang.Ast.classifySource (Js.Lang.Parser.parse code) = Js.Lang.Ast.Module
                 try
-                    let result =
-                        if isModule then runModule (System.IO.Path.GetFullPath(filePath))
-                        else run code
+                    let display =
+                        if isModule then runModuleToString (System.IO.Path.GetFullPath(filePath))
+                        else runToString code
                     match Js.Runtime.Context.flushConsoleOutput() with
                     | Some output -> printf "%s" output
                     | None -> ()
-                    match safeTopLevelDisplay result with
-                    | Some display -> printfn "%s" display
-                    | None -> ()
+                    if display <> "undefined" then
+                        printfn "%s" display
                     0
                 with ex ->
                     match Js.Runtime.Context.flushConsoleOutput() with
@@ -4614,9 +4424,7 @@ let private mainInner (args: string[]) =
                     | None -> ()
                     eprintfn "Error: %s" ex.Message
                     eprintfn "  %s" (ex.StackTrace.Split('\n').[0])
-                    1
-        finally
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", prevBaselineV3)
+                    1)
     elif args.Length > 1 && args.[0] = "--run" then
         let filePath = args.[1]
         if not (System.IO.File.Exists filePath) then
@@ -4626,9 +4434,9 @@ let private mainInner (args: string[]) =
             let code = System.IO.File.ReadAllText(filePath)
             let isModule = Js.Lang.Ast.classifySource (Js.Lang.Parser.parse code) = Js.Lang.Ast.Module
             try
-                let result =
-                    if isModule then runModule (System.IO.Path.GetFullPath(filePath))
-                    else run code
+                let display =
+                    if isModule then runModuleToString (System.IO.Path.GetFullPath(filePath))
+                    else runToString code
                 // Flush console.log output buffer to stdout
                 if System.Environment.GetEnvironmentVariable("JS_DEBUG_CONSOLE_POS") = "1" then
                     let pos = System.Runtime.InteropServices.Marshal.ReadInt64(Js.Runtime.Context.contextPtr + nativeint (int Js.Runtime.Context.ContextOffsets.ConsoleOutputPos))
@@ -4636,9 +4444,8 @@ let private mainInner (args: string[]) =
                 match Js.Runtime.Context.flushConsoleOutput() with
                 | Some output -> printf "%s" output
                 | None -> ()
-                match safeTopLevelDisplay result with
-                | Some display -> printfn "%s" display
-                | None -> ()
+                if display <> "undefined" then
+                    printfn "%s" display
                 0
             with ex ->
                 // Flush any partial console output on error too

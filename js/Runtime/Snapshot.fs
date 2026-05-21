@@ -1,7 +1,15 @@
-/// Disk template of the post-init runtime state.  Persists the compiled-
-/// builtin JIT bytes + heap-image bytes + the builtin name→address registry
-/// so subsequent runs can skip the ~15s builtin/IC compile phase.  Intended
-/// for dev iteration; not yet hooked up for end-user cold-start savings.
+/// Disk snapshot of the expensive post-init compiled runtime code.  This
+/// persists compiled builtin/stub JIT bytes plus the builtin registry metadata
+/// needed to re-register those addresses, so subsequent runs can skip the slow
+/// builtin/IC/GC-stub compile phase.
+///
+/// This is intentionally orthogonal to Program.runtimeImage.  The disk snapshot
+/// does not contain JS heap objects, RuntimeContext bytes, shape-table bytes, or
+/// validity cells.  On load, ensureJitInitialized creates a fresh heap/context
+/// and reruns the cheap bootstrap/prelude so heap objects and their shape ids are
+/// rebuilt together.  The in-memory runtimeImage captured later is the mechanism
+/// that clones heap bytes together with matching context, shape-table, and
+/// validity-cell bytes for new page worlds.
 ///
 /// File layout (single binary file, little-endian):
 ///
@@ -21,41 +29,27 @@
 ///     used_size       : u64
 ///     bytes           : used_size bytes
 ///
-///   heap_base         : u64   = address heap memory was at on save
-///   heap_used_size    : u64
-///   heap_bytes        : heap_used_size bytes (the active young-space prefix
-///                        from FromSpaceBase to AllocPtr)
-///   context_size      : u32
-///   context_bytes     : context_size bytes (the Js.Runtime.Context struct)
-///   shape_count       : u64
-///   shape_table_size  : u64
-///   shape_table_bytes : shape_table_size bytes
-///   validity_size     : u32
-///   validity_bytes    : validity_size bytes
+///   compile-time addresses:
+///     ic_slow_get     : i64
+///     poly_ic_slow    : i64
+///     type_error      : i64
+///     gc_trampoline   : i64
 ///
 ///   builtin_count : u32
 ///   per builtin:
 ///     name_len    : u32
 ///     name        : name_len bytes (UTF-8)
-///     address     : u64
 ///     param_count : u32
 ///     is_managed  : u8
 ///     mode        : u8       = 0 legacy/conservative, 1 RuntimeGc, 2 LowLevelNoGc
+///     segment_idx : u32      = JIT segment index, or sentinel for managed/outside
+///     offset      : u64      = offset within segment
 ///
-/// LOAD STATUS: Save is implemented (this module).  Load is TODO and
-/// requires:
-///   1. mmap heap + JIT segments at the recorded fixed addresses (MAP_FIXED_
-///      NOREPLACE on Linux) — and surface failure if the addresses are
-///      taken by ASLR.
-///   2. Restore the runtime-image structures (GlobalStore, AccessorGetters,
-///      etc.) that are F#-side and not currently serialized — these will
-///      need pickling logic alongside the binary snapshot.
-///   3. Re-register builtinsByName from the manifest, bypassing the CPS-
-///      compile step that normally populates it.
-///   4. Wire `ensureJitInitialized` to short-circuit when a snapshot loads
-///      successfully (skip the 15s init).
-///
-/// See HANDOFF.md for the broader plan.
+/// If a future disk format snapshots heap bytes, it must snapshot the matching
+/// shape table, validity cells, name-symbol tables, permanent-space prefix, and
+/// any remaining side tables in the same image.  Heap bytes without matching
+/// shape descriptors are invalid because heap object headers contain shape ids
+/// whose meaning is relative to the active ShapeTableBase/ShapeCount.
 module Js.Runtime.Snapshot
 
 open System
@@ -82,7 +76,7 @@ let private VERSION = 2u
 ///
 /// What DOES NOT belong here (intentionally excluded so dev iteration is
 /// fast):
-///   - js/Compile/BaselineV4.fs / BaselineV3.fs / BaselineJIT*.fs — the
+///   - js/Compile/BaselineV4.fs / BaselineJIT*.fs — the
 ///     baseline JIT compiles per-script at runtime; its source has no
 ///     bearing on the snapshot's builtin bytes.
 ///   - js/Lang/*, js/Compile/Js*.fs — front-end (parser, AST lowering)
@@ -162,8 +156,8 @@ let private writeJit (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler) =
 
 // NOTE: This snapshot intentionally does NOT serialize heap content, the
 // Context struct, the shape table, or validity cells.  Those depend on
-// many F# in-memory data structures (Shape.registry transitions, GlobalStore,
-// AccessorGetters, etc.) that are expensive to pickle and easy to get
+// many F# in-memory data structures (Shape.registry transitions, accessor
+// side tables, hidden carriers, etc.) that are expensive to pickle and easy to get
 // subtly wrong across processes.  Instead, we save only the slow parts of
 // init (compiled-builtin JIT bytes + IC slow path + GC trampoline +
 // compile-time stub addresses) and let the load path re-run the cheap

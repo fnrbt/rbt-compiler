@@ -236,8 +236,8 @@ type RuntimeContext =
     val mutable NameMapBase: int64               // [536:8] Native name interning map base
     val mutable NameMapCapacity: int64           // [544:8] Native name interning map capacity
     val mutable CurrentNameSymbol: int64         // [552:8] Last named-property symbol operand
-    // Native dynamic-property side table for computed string keys that are not
-    // present in the interned source-name table.
+    // Native dynamic-property side table. Shape/prototype lookup is authoritative;
+    // this table is consulted only after an explicit miss.
     val mutable DynPropBucketsBase: int64         // [560:8] int64 bucket heads (1-based entry indexes)
     val mutable DynPropBucketCapacity: int64      // [568:8] power-of-two bucket count
     val mutable DynPropEntriesBase: int64         // [576:8] dense DynamicPropEntry array
@@ -252,6 +252,7 @@ type RuntimeContext =
     val mutable RuntimeScratchRoot1: int64        // [648:8] transient JIT runtime root
     val mutable RuntimeScratchRoot2: int64        // [656:8] transient JIT runtime root
     val mutable RuntimeScratchRoot3: int64        // [664:8] transient JIT runtime root
+    val mutable PropertyLookupFound: int64        // [672:8] last property lookup found bit
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
     let AllocPtr = 0L
@@ -357,6 +358,7 @@ module ContextOffsets =
     let RuntimeScratchRoot1 = 648L
     let RuntimeScratchRoot2 = 656L
     let RuntimeScratchRoot3 = 664L
+    let PropertyLookupFound = 672L
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
     let PreviousHandler = 0L   // Previous handler frame or 0
@@ -372,7 +374,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 672
+let ContextSize = 680
 
 [<Literal>]
 let NativeDynamicPropBucketCapacity = 1 <<< 22

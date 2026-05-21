@@ -161,8 +161,6 @@ let readSharedBuffer (handle: SharedBufferHandle) : byte[] option =
 type ManagedCallbackKind =
     | RingBufferMessage
     | PrimitiveCallback
-    | LegacyRawJsValueCompatibility
-    | LegacyManagedToJitCompatibility
 
 type ManagedCallbackRegistration = {
     Id: int
@@ -185,32 +183,13 @@ let strictBoundaryEnabled () =
 let traceBoundaryEnabled () =
     envEnabled "JS_MANAGED_BOUNDARY_TRACE" || envEnabled "JS_BOUNDARY_TRACE"
 
-let private isLegacy = function
-    | LegacyRawJsValueCompatibility
-    | LegacyManagedToJitCompatibility -> true
-    | _ -> false
-
 let registerManagedCallbackSurface (name: string) (kind: ManagedCallbackKind) (arity: int) =
-    if isLegacy kind && strictBoundaryEnabled() then
-        failwithf "Unsafe managed/JIT boundary callback registered: %s (%A)" name kind
     if traceBoundaryEnabled() then
         eprintfn "[managed-boundary] register %s kind=%A arity=%d" name kind arity
     let id = Interlocked.Increment(&nextCallbackId)
     let registration = { Id = id; Name = name; Kind = kind; Arity = arity }
     callbackRegistrations.[id] <- registration
     registration
-
-let recordLegacyRawJsValueUse (site: string) =
-    if strictBoundaryEnabled() then
-        failwithf "Unsafe raw JS value crossed managed boundary at %s" site
-    if traceBoundaryEnabled() then
-        eprintfn "[managed-boundary] legacy raw JS value at %s" site
-
-let recordLegacyManagedToJitUse (site: string) =
-    if strictBoundaryEnabled() then
-        failwithf "Unsafe managed-to-JIT re-entry at %s" site
-    if traceBoundaryEnabled() then
-        eprintfn "[managed-boundary] legacy managed-to-JIT at %s" site
 
 let registrationsSnapshot () =
     callbackRegistrations.Values |> Seq.toArray
