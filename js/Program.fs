@@ -3372,6 +3372,10 @@ let testLevel44() =
     // test "num toString" "(42).toString()" "42" // TODO: .toString() on number hangs
     test "str concat num" "'x' + 42" "x42"
     test "num concat str" "42 + 'x'" "42x"
+    test "String fractional number" "String(0.5)" "0.5"
+    test "String negative fractional number" "String(-0.5)" "-0.5"
+    test "fractional concat left" "1.5 + 'x'" "1.5x"
+    test "fractional concat right" "'x' + 1.5" "x1.5"
 
     // for-of with generators — generators poison subsequent tests so keep last
     test "for-of gen isarr" "function* g() { yield 1; } Array.isArray(g())" "false"

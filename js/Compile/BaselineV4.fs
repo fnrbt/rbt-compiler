@@ -2281,7 +2281,7 @@ let private compilePushUndefinedWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
-let private emitNormalizeRaxForThreadedWord (buf: CodeBuffer) =
+let private emitNormalizeRaxForThreadedWord (buf: CodeBuffer) callerRspIs8Mod16 =
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RBX)
@@ -2292,12 +2292,19 @@ let private emitNormalizeRaxForThreadedWord (buf: CodeBuffer) =
     emitPushValueStackRootFrame buf 0
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
+    // The helper saves four regs and pushes two raw-call args, so it preserves
+    // the caller's stack parity. Pad only when the embedding word reaches the
+    // helper at SysV post-call parity (8 mod 16).
+    if callerRspIs8Mod16 then
+        buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RAX)
     emitRawCall buf "normalize_heap_value"
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R13)
+    if callerRspIs8Mod16 then
+        buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.pop Reg.R15)
@@ -2308,7 +2315,7 @@ let private emitNormalizeRaxForThreadedWord (buf: CodeBuffer) =
 let private compilePushGlobalThisWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
-    emitNormalizeRaxForThreadedWord buf
+    emitNormalizeRaxForThreadedWord buf true
     buf.Emit(movMemDisp32Reg Reg.R14 globalThisDisp Reg.RAX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -2368,7 +2375,7 @@ let private compilePushGlobalThisCachedWord (jit: JitCompiler) depth =
     let buf = CodeBuffer()
     emitStackCachePushPrefix buf depth
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
-    emitNormalizeRaxForThreadedWord buf
+    emitNormalizeRaxForThreadedWord buf true
     buf.Emit(movMemDisp32Reg Reg.R14 globalThisDisp Reg.RAX)
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
@@ -2403,7 +2410,7 @@ let private compileLoadEnvSlotWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 8)
 
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP envFrameDisp)
-    emitNormalizeRaxForThreadedWord buf
+    emitNormalizeRaxForThreadedWord buf false
     buf.Emit(movMemDisp32Reg32 Reg.RBP envFrameDisp Reg.RAX)
     buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
 
@@ -2413,7 +2420,7 @@ let private compileLoadEnvSlotWord (jit: JitCompiler) =
     let donePatch = buf.Position - 4
     buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RDX 4)
-    emitNormalizeRaxForThreadedWord buf
+    emitNormalizeRaxForThreadedWord buf false
     buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
     buf.Emit(X64.subImm32 Reg.RBX 1)
     let backPatch = buf.Position
@@ -2423,7 +2430,7 @@ let private compileLoadEnvSlotWord (jit: JitCompiler) =
 
     buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.R15 4 8y)
-    emitNormalizeRaxForThreadedWord buf
+    emitNormalizeRaxForThreadedWord buf false
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.pop Reg.R15)
@@ -2443,7 +2450,7 @@ let private compileFunctionObjectWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 8)
 
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP envFrameDisp)
-    emitNormalizeRaxForThreadedWord buf
+    emitNormalizeRaxForThreadedWord buf false
     buf.Emit(movMemDisp32Reg32 Reg.RBP envFrameDisp Reg.RAX)
     buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
 
@@ -3769,6 +3776,7 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
@@ -3778,6 +3786,7 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 16y)
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -4311,6 +4320,7 @@ let private compileObjectSetWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RDI)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
@@ -4318,6 +4328,7 @@ let private compileObjectSetWord (jit: JitCompiler) =
     emitRawCall buf "obj_set_by_val"
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.R15)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -4331,6 +4342,7 @@ let private compileDeleteByValueKeyWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
@@ -4338,6 +4350,7 @@ let private compileDeleteByValueKeyWord (jit: JitCompiler) =
     emitRawCall buf "obj_set_by_val"
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsTrue))
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -4375,6 +4388,9 @@ let private compileCallWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitPushValueStackRootFrame buf 24
+    // Same four-argument raw-call shape as call-from-stack; the stream
+    // operand prologue is net neutral, so add the SysV pad before args.
+    buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RSI)
@@ -4383,6 +4399,7 @@ let private compileCallWord (jit: JitCompiler) =
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RSP 24)
     buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)

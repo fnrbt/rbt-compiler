@@ -3292,113 +3292,98 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        registerBuiltinGroup <@
-            let signedIntToAbsString (num: int64) =
-                let isNeg = num < 0L
-                let mutable n = if isNeg then -num else num
-                let mutable digitCount = 0L
-                let mutable tmp = n
-                if tmp = 0L then digitCount <- 1L
+        define "num_to_str" <@ fun (absPtr: int64) ->
+            let bits = Num.bits absPtr
+            let sign = (bits >>> 63) &&& 1L
+            let absBits = bits &&& 0x7FFFFFFFFFFFFFFFL
+            let exp = (absBits >>> 52) &&& 0x7FFL
+            let mantissa = absBits &&& 0x000FFFFFFFFFFFFFL
+            if exp = 0x7FFL then
+                if mantissa <> 0L then
+                    Str.open_ (Str.literal "NaN")
+                elif sign = 1L then
+                    Str.open_ (Str.literal "-Infinity")
                 else
-                    while tmp > 0L do
-                        digitCount <- digitCount + 1L
-                        tmp <- tmp / 10L
-                let strLen = if isNeg then digitCount + 1L else digitCount
-                let newStr = Str.create strLen
-                let mutable pos = strLen - 1L
-                if n = 0L then
-                    Str.set newStr pos 48L
-                else
-                    while n > 0L do
-                        Str.set newStr pos (n % 10L + 48L)
-                        n <- n / 10L
-                        pos <- pos - 1L
-                if isNeg then Str.set newStr 0L 45L
-                Str.finish newStr |> ignore
-                newStr
-
-            let unsignedFixedWidthToAbsString (num: int64) (width: int64) =
-                let newStr = Str.create width
-                let mutable n = num
-                let mutable pos = width - 1L
-                while pos >= 0L do
-                    Str.set newStr pos (n % 10L + 48L)
-                    n <- n / 10L
-                    pos <- pos - 1L
-                Str.finish newStr |> ignore
-                newStr
-
-            let trimTrailingZerosLen (s: int64) =
-                let mutable len = Str.length s
-                while len > 0L && Str.get s (len - 1L) = 48L do
-                    len <- len - 1L
-                len
-
-            let copyStringPart (dst: int64) (dstPos: int64) (src: int64) (len: int64) =
-                let mutable i = 0L
-                while i < len do
-                    Str.set dst (dstPos + i) (Str.get src i)
-                    i <- i + 1L
-                0L
-
-            let decimalToAbsString (sign: int64) (intPart: int64) (fracPart: int64) (fracWidth: int64) =
-                let intStr = signedIntToAbsString intPart
-                let fracStr = unsignedFixedWidthToAbsString fracPart fracWidth
-                let fracLen = trimTrailingZerosLen fracStr
-                if fracLen = 0L then
-                    if sign = 1L && intPart <> 0L then
-                        let intLen = Str.length intStr
-                        let out = Str.create (intLen + 1L)
-                        Str.set out 0L 45L
-                        copyStringPart out 1L intStr intLen |> ignore
-                        Str.finish out |> ignore
-                        out
+                    Str.open_ (Str.literal "Infinity")
+            elif absBits = 0L then
+                Str.open_ (Str.literal "0")
+            else
+                let signedInt = FloatI.toInt bits
+                if FloatI.fromInt signedInt = bits then
+                    let isNeg = signedInt < 0L
+                    let mutable n = if isNeg then -signedInt else signedInt
+                    let mutable digitCount = 0L
+                    let mutable tmp = n
+                    if tmp = 0L then digitCount <- 1L
                     else
-                        intStr
-                else
-                    let intLen = Str.length intStr
-                    let prefix = if sign = 1L then 1L else 0L
-                    let out = Str.create (prefix + intLen + 1L + fracLen)
-                    if sign = 1L then Str.set out 0L 45L
-                    copyStringPart out prefix intStr intLen |> ignore
-                    Str.set out (prefix + intLen) 46L
-                    copyStringPart out (prefix + intLen + 1L) fracStr fracLen |> ignore
-                    Str.finish out |> ignore
+                        while tmp > 0L do
+                            digitCount <- digitCount + 1L
+                            tmp <- tmp / 10L
+                    let strLen = if isNeg then digitCount + 1L else digitCount
+                    let out = Str.create strLen
+                    let mutable pos = strLen - 1L
+                    if n = 0L then
+                        Str.set out pos 48L
+                    else
+                        while n > 0L do
+                            Str.set out pos (n % 10L + 48L)
+                            n <- n / 10L
+                            pos <- pos - 1L
+                    if isNeg then Str.set out 0L 45L
+                    let total = 4L + strLen * 2L
+                    let aligned = (total + 7L) &&& -8L
+                    allocPtrSet (out + aligned) |> ignore
                     out
-
-            let num_to_str (absPtr: int64) =
-                let bits = Num.bits absPtr
-                let sign = (bits >>> 63) &&& 1L
-                let absBits = bits &&& 0x7FFFFFFFFFFFFFFFL
-                let exp = (absBits >>> 52) &&& 0x7FFL
-                let mantissa = absBits &&& 0x000FFFFFFFFFFFFFL
-                if exp = 0x7FFL then
-                    if mantissa <> 0L then
-                        Str.open_ (Str.literal "NaN")
-                    elif sign = 1L then
-                        Str.open_ (Str.literal "-Infinity")
-                    else
-                        Str.open_ (Str.literal "Infinity")
-                elif absBits = 0L then
-                    Str.open_ (Str.literal "0")
                 else
-                    let signedInt = FloatI.toInt bits
-                    if FloatI.fromInt signedInt = bits then
-                        signedIntToAbsString signedInt
+                    let absInt = FloatI.toInt absBits
+                    let fracBits = FloatI.sub absBits (FloatI.fromInt absInt)
+                    let scale = 1000000L
+                    let scaled = FloatI.mul fracBits (FloatI.fromInt scale)
+                    let rounded = FloatI.add scaled 0x3FE0000000000000L
+                    let fracRounded = FloatI.toInt rounded
+                    let carry = fracRounded / scale
+                    let intPart = absInt + carry
+                    let fracPart = fracRounded - carry * scale
+                    let mutable intDigits = 0L
+                    let mutable intTmp = intPart
+                    if intTmp = 0L then intDigits <- 1L
                     else
-                        let absInt = FloatI.toInt absBits
-                        let fracBits = FloatI.sub absBits (FloatI.fromInt absInt)
-                        let scale = 1000000L
-                        let scaled = FloatI.mul fracBits (FloatI.fromInt scale)
-                        let rounded = FloatI.add scaled 0x3FE0000000000000L
-                        let mutable fracInt = FloatI.toInt rounded
-                        let mutable intPart = absInt
-                        if fracInt >= scale then
-                            intPart <- intPart + 1L
-                            fracInt <- fracInt - scale
-                        decimalToAbsString sign intPart fracInt 6L
-
-            num_to_str
+                        while intTmp > 0L do
+                            intDigits <- intDigits + 1L
+                            intTmp <- intTmp / 10L
+                    let mutable fracTrim = fracPart
+                    let mutable fracLen = 6L
+                    while fracLen > 0L && fracTrim % 10L = 0L do
+                        fracTrim <- fracTrim / 10L
+                        fracLen <- fracLen - 1L
+                    let prefix = if sign = 1L && (intPart <> 0L || fracPart <> 0L) then 1L else 0L
+                    let strLen =
+                        if fracLen = 0L then prefix + intDigits
+                        else prefix + intDigits + 1L + fracLen
+                    let out = Str.create strLen
+                    if prefix = 1L then Str.set out 0L 45L
+                    let mutable n = intPart
+                    let mutable intPos = prefix + intDigits - 1L
+                    if n = 0L then
+                        Str.set out prefix 48L
+                    else
+                        while n > 0L do
+                            Str.set out intPos (n % 10L + 48L)
+                            n <- n / 10L
+                            intPos <- intPos - 1L
+                    if fracLen <> 0L then
+                        let dotPos = prefix + intDigits
+                        Str.set out dotPos 46L
+                        let mutable f = fracTrim
+                        let mutable fracPos = fracLen - 1L
+                        while fracPos <> -1L do
+                            Str.set out (dotPos + 1L + fracPos) (f % 10L + 48L)
+                            f <- f / 10L
+                            fracPos <- fracPos - 1L
+                    let total = 4L + strLen * 2L
+                    let aligned = (total + 7L) &&& -8L
+                    allocPtrSet (out + aligned) |> ignore
+                    out
         @>
 
         // String.fromCharCode: create 1-char string from Smi char code
