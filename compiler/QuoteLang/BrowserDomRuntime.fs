@@ -60,6 +60,8 @@ type XMLSerializerBrand = XMLSerializerBrand
 type ParsedDocumentBrand = ParsedDocumentBrand
 type ConsoleBrand = ConsoleBrand
 type StorageBrand = StorageBrand
+type CacheStorageBrand = CacheStorageBrand
+type CacheBrand = CacheBrand
 type CryptoBrand = CryptoBrand
 type TextEncoderBrand = TextEncoderBrand
 type TextDecoderBrand = TextDecoderBrand
@@ -136,9 +138,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and createDomState () =
             JsObjectDef.defineDefault<DomStateBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "objectCache") (JsHeap.newArray 262144L)
+                JsObjectDef.data (JsHeap.nameLiteral "objectCache") (JsHeap.newArray 16384L)
                 JsObjectDef.data (JsHeap.nameLiteral "customElementDefinitions") (JsHeap.newObject())
                 JsObjectDef.data (JsHeap.nameLiteral "customElementNames") (JsHeap.newArray 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "customElementConstructionStack") (JsHeap.newArray 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "customElementConstructionDepth") (JsHeap.int 0L)
             ]
             |> JsObjectDef.value
 
@@ -764,6 +768,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             ]
             |> JsObjectDef.value
 
+        and abortSignalCtor (thisArg: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "AbortSignal")
+            JsObjectDef.ofValue<AbortSignalBrand> self
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "aborted") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "reason") (JsHeap.undefined())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "onabort") (JsHeap.null_())
+            |> JsObjectDef.value
+
         and abortControllerCtor (thisArg: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "AbortController")
             JsHeap.set self (JsHeap.nameLiteral "signal") (createAbortSignal false (JsHeap.undefined())) |> ignore
@@ -781,6 +793,20 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and abortSignalTimeout (_thisArg: JsHeap.Value) (_milliseconds: JsHeap.Value) =
             createAbortSignal false (JsHeap.undefined())
+
+        and abortSignalAny (_thisArg: JsHeap.Value) (signals: JsHeap.Value) =
+            let mutable aborted = false
+            let mutable reason = JsHeap.undefined()
+            if JsHeap.kind signals = JsHeap.ValueKind.array then
+                let len = JsHeap.arrayLength signals
+                let mutable i = 0L
+                while i < len && not aborted do
+                    let signal = JsHeap.arrayGet signals i
+                    if usable signal && JsHeap.kind (JsHeap.get signal (JsHeap.nameLiteral "aborted")) = JsHeap.ValueKind.true_ then
+                        aborted <- true
+                        reason <- JsHeap.get signal (JsHeap.nameLiteral "reason")
+                    i <- i + 1L
+            createAbortSignal aborted reason
 
         and storageData (thisArg: JsHeap.Value) =
             JsHeap.get thisArg (JsHeap.nameLiteral "__qlStorageData")
@@ -851,6 +877,164 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.functionValue storageLengthGetter (JsHeap.nameLiteral "Storage.length.get"))
                 true
                 true
+            |> JsObjectDef.value
+
+        and cacheStorageEntries (thisArg: JsHeap.Value) =
+            let key = JsHeap.nameLiteral "__qlCacheStorageEntries"
+            let existing = JsHeap.get thisArg key
+            if usable existing then
+                existing
+            else
+                let entries = JsHeap.newObject()
+                JsHeap.set thisArg key entries |> ignore
+                entries
+
+        and cacheEntries (thisArg: JsHeap.Value) =
+            let key = JsHeap.nameLiteral "__qlCacheEntries"
+            let existing = JsHeap.get thisArg key
+            if usable existing then
+                existing
+            else
+                let entries = JsHeap.newObject()
+                JsHeap.set thisArg key entries |> ignore
+                entries
+
+        and cacheRequestKey (request: JsHeap.Value) =
+            if isObjectLike request then
+                let url = JsHeap.get request (JsHeap.nameLiteral "url")
+                if usable url then JsHeap.toString url else JsHeap.toString request
+            else
+                JsHeap.toString request
+
+        and cacheMatchValue (thisArg: JsHeap.Value) (request: JsHeap.Value) =
+            let key = cacheRequestKey request
+            let value = JsHeap.getOwnValueByKey (cacheEntries thisArg) key
+            if usable value then value else JsHeap.undefined()
+
+        and cacheMatch (thisArg: JsHeap.Value) (request: JsHeap.Value) (_options: JsHeap.Value) =
+            promiseResolveValue (cacheMatchValue thisArg request)
+
+        and cacheMatchAll (thisArg: JsHeap.Value) (request: JsHeap.Value) (_options: JsHeap.Value) =
+            let result = JsHeap.newArray 0L
+            let value = cacheMatchValue thisArg request
+            if usable value then
+                JsHeap.arrayPush result value |> ignore
+            promiseResolveValue result
+
+        and cachePut (thisArg: JsHeap.Value) (request: JsHeap.Value) (response: JsHeap.Value) =
+            JsHeap.setByValue (cacheEntries thisArg) (cacheRequestKey request) response |> ignore
+            promiseResolveValue (JsHeap.undefined())
+
+        and cacheDelete (thisArg: JsHeap.Value) (request: JsHeap.Value) (_options: JsHeap.Value) =
+            let entries = cacheEntries thisArg
+            let key = cacheRequestKey request
+            let existing = JsHeap.getOwnValueByKey entries key
+            let had = usable existing
+            if had then
+                JsHeap.setByValue entries key (JsHeap.undefined()) |> ignore
+            promiseResolveValue (JsHeap.bool had)
+
+        and cacheKeys (thisArg: JsHeap.Value) (_request: JsHeap.Value) (_options: JsHeap.Value) =
+            let entries = cacheEntries thisArg
+            let keys = JsHeap.ownEnumerableStringKeys entries
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength keys
+            let mutable i = 0L
+            while i < len do
+                let key = JsHeap.arrayGetIndex keys i
+                if usable (JsHeap.getOwnValueByKey entries key) then
+                    JsHeap.arrayPush result key |> ignore
+                i <- i + 1L
+            promiseResolveValue result
+
+        and cacheAdd (_thisArg: JsHeap.Value) (_request: JsHeap.Value) =
+            promiseResolveValue (JsHeap.undefined())
+
+        and cacheAddAll (_thisArg: JsHeap.Value) (_requests: JsHeap.Value) =
+            promiseResolveValue (JsHeap.undefined())
+
+        and createCacheObject (nameValue: JsHeap.Value) =
+            JsObjectDef.defineDefault<CacheBrand> [
+                JsObjectDef.property (JsHeap.nameLiteral "__qlCacheName") (JsHeap.toString nameValue) false false false
+                JsObjectDef.property (JsHeap.nameLiteral "__qlCacheEntries") (JsHeap.newObject()) false false false
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "match") (JsHeap.nameLiteral "Cache.match") cacheMatch
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "matchAll") (JsHeap.nameLiteral "Cache.matchAll") cacheMatchAll
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "put") (JsHeap.nameLiteral "Cache.put") cachePut
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "Cache.delete") cacheDelete
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "Cache.keys") cacheKeys
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "add") (JsHeap.nameLiteral "Cache.add") cacheAdd
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "addAll") (JsHeap.nameLiteral "Cache.addAll") cacheAddAll
+            ]
+            |> JsObjectDef.value
+
+        and cacheStorageMatch (thisArg: JsHeap.Value) (request: JsHeap.Value) (options: JsHeap.Value) =
+            let entries = cacheStorageEntries thisArg
+            let optionsObj = if usable options then options else JsHeap.newObject()
+            let cacheName = JsHeap.get optionsObj (JsHeap.nameLiteral "cacheName")
+            let mutable found = JsHeap.undefined()
+            if usable cacheName then
+                let cache = JsHeap.getOwnValueByKey entries (JsHeap.toString cacheName)
+                if usable cache then
+                    found <- cacheMatchValue cache request
+            else
+                let names = JsHeap.ownEnumerableStringKeys entries
+                let len = JsHeap.arrayLength names
+                let mutable i = 0L
+                while i < len && not (usable found) do
+                    let cache = JsHeap.getOwnValueByKey entries (JsHeap.arrayGetIndex names i)
+                    if usable cache then
+                        found <- cacheMatchValue cache request
+                    i <- i + 1L
+            promiseResolveValue found
+
+        and cacheStorageOpen (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            let entries = cacheStorageEntries thisArg
+            let name = JsHeap.toString nameValue
+            let existing = JsHeap.getOwnValueByKey entries name
+            let cache =
+                if usable existing then
+                    existing
+                else
+                    let created = createCacheObject name
+                    JsHeap.setByValue entries name created |> ignore
+                    created
+            promiseResolveValue cache
+
+        and cacheStorageDelete (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            let entries = cacheStorageEntries thisArg
+            let name = JsHeap.toString nameValue
+            let existing = JsHeap.getOwnValueByKey entries name
+            let had = usable existing
+            if had then
+                JsHeap.setByValue entries name (JsHeap.undefined()) |> ignore
+            promiseResolveValue (JsHeap.bool had)
+
+        and cacheStorageHas (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+            let cache = JsHeap.getOwnValueByKey (cacheStorageEntries thisArg) (JsHeap.toString nameValue)
+            promiseResolveValue (JsHeap.bool (usable cache))
+
+        and cacheStorageKeys (thisArg: JsHeap.Value) =
+            let entries = cacheStorageEntries thisArg
+            let keys = JsHeap.ownEnumerableStringKeys entries
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength keys
+            let mutable i = 0L
+            while i < len do
+                let key = JsHeap.arrayGetIndex keys i
+                if usable (JsHeap.getOwnValueByKey entries key) then
+                    JsHeap.arrayPush result key |> ignore
+                i <- i + 1L
+            promiseResolveValue result
+
+        and createCacheStorageObject () =
+            JsObjectDef.defineDefault<CacheStorageBrand> [
+                JsObjectDef.property (JsHeap.nameLiteral "__qlCacheStorageEntries") (JsHeap.newObject()) false false false
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "match") (JsHeap.nameLiteral "CacheStorage.match") cacheStorageMatch
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "open") (JsHeap.nameLiteral "CacheStorage.open") cacheStorageOpen
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "CacheStorage.delete") cacheStorageDelete
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "CacheStorage.has") cacheStorageHas
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "CacheStorage.keys") cacheStorageKeys
+            ]
             |> JsObjectDef.value
 
         and createConsoleObject () =
@@ -924,7 +1108,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and windowGetComputedStyle (_thisArg: JsHeap.Value) (element: JsHeap.Value) =
-            if usable element then styleObjectForOwner element else styleObjectForOwner (JsHeap.undefined())
+            if usable element then computedStyleObjectForOwner element else computedStyleObjectForOwner (JsHeap.undefined())
 
         and fontsLoad (_thisArg: JsHeap.Value) (_query: JsHeap.Value) =
             promiseResolveValue (JsHeap.newArray 0L)
@@ -1025,6 +1209,51 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.set state (JsHeap.nameLiteral "customElementNames") created |> ignore
                 created
 
+        and customElementConstructionStack () =
+            let state = domState()
+            let existing = JsHeap.get state (JsHeap.nameLiteral "customElementConstructionStack")
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.set state (JsHeap.nameLiteral "customElementConstructionStack") created |> ignore
+                created
+
+        and customElementConstructionDepth () =
+            let value = JsHeap.get (domState()) (JsHeap.nameLiteral "customElementConstructionDepth")
+            if JsHeap.kind value = JsHeap.ValueKind.number then
+                let depth = JsHeap.intValue value
+                if depth > 0L then depth else 0L
+            else
+                0L
+
+        and customElementSetConstructionDepth (depth: int64) =
+            JsHeap.set
+                (domState())
+                (JsHeap.nameLiteral "customElementConstructionDepth")
+                (JsHeap.int (if depth > 0L then depth else 0L))
+            |> ignore
+
+        and customElementPushConstruction (element: JsHeap.Value) =
+            let depth = customElementConstructionDepth()
+            JsHeap.arraySet (customElementConstructionStack()) depth element |> ignore
+            customElementSetConstructionDepth (depth + 1L)
+
+        and customElementPopConstruction () =
+            let depth = customElementConstructionDepth()
+            if depth > 0L then
+                let nextDepth = depth - 1L
+                JsHeap.arraySet (customElementConstructionStack()) nextDepth (JsHeap.undefined()) |> ignore
+                customElementSetConstructionDepth nextDepth
+
+        and customElementConstructingElement () =
+            let depth = customElementConstructionDepth()
+            if depth > 0L then
+                let value = JsHeap.arrayGetIndex (customElementConstructionStack()) (depth - 1L)
+                if isObjectLike value then value else JsHeap.undefined()
+            else
+                JsHeap.undefined()
+
         and customElementName (value: JsHeap.Value) =
             lowerText value
 
@@ -1055,6 +1284,20 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let ctor = JsHeap.getByValue (customElementDefinitions()) (customElementRegisteredName name)
             if isFunction ctor then ctor else JsHeap.undefined()
 
+        and customElementNameForCtor (ctor: JsHeap.Value) =
+            let names = customElementNames()
+            let definitions = customElementDefinitions()
+            let length = JsHeap.arrayLength names
+            let mutable i = 0L
+            let mutable found = JsHeap.stringLiteral ""
+            while i < length && JsHeap.stringLength found = 0L do
+                let name = JsHeap.arrayGetIndex names i
+                let candidate = JsHeap.getByValue definitions (customElementRegisteredName name)
+                if isFunction candidate && candidate = ctor then
+                    found <- name
+                i <- i + 1L
+            found
+
         and customElementPrototypeForCtor (ctor: JsHeap.Value) =
             if isFunction ctor then
                 let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
@@ -1064,10 +1307,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and setObjectPrototypeIfPossible (obj: JsHeap.Value) (prototype: JsHeap.Value) =
             if isObjectLike obj && isObjectLike prototype then
-                let objectCtor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Object")
-                let setPrototypeOf = JsHeap.get objectCtor (JsHeap.nameLiteral "setPrototypeOf")
-                if isFunction setPrototypeOf then
-                    JsHeap.call2 setPrototypeOf objectCtor obj prototype |> ignore
+                JsHeap.setPrototype obj prototype |> ignore
             obj
 
         and customElementTagName (element: JsHeap.Value) =
@@ -1083,6 +1323,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and customElementMarkUpgraded (element: JsHeap.Value) =
             JsObjectDef.ofValue<ElementBrand> element
             |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlCustomElementUpgraded") (JsHeap.bool true) false false false
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__CE_state") (JsHeap.int 1L) false false false
             |> JsObjectDef.value
             |> ignore
 
@@ -1142,12 +1383,47 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                         JsHeap.call3 callback element name oldValue newValue |> ignore
             JsHeap.undefined()
 
+        and customElementInvokeExistingAttributeCallbacks (element: JsHeap.Value) (ctor: JsHeap.Value) =
+            if customElementIsUpgraded element && isFunction ctor then
+                let handle = handleOf element
+                let callback = JsHeap.get element (JsHeap.nameLiteral "attributeChangedCallback")
+                if HostDom.id handle > 0L && isFunction callback then
+                    let names = JsHeap.newArray 0L
+                    let values = JsHeap.newArray 0L
+                    let count = HostDom.attributeCount handle
+                    let mutable i = 0L
+                    while i < count do
+                        let name = textFromChainAndRelease (HostDom.attributeNameChain handle i)
+                        if customElementObservedContains ctor name then
+                            let value = nullableTextFromChainAndRelease (HostDom.getAttributeChain handle (textChain name))
+                            JsHeap.arrayPush names name |> ignore
+                            JsHeap.arrayPush values value |> ignore
+                        i <- i + 1L
+                    let length = JsHeap.arrayLength names
+                    let mutable j = 0L
+                    while j < length do
+                        JsHeap.call3 callback element (JsHeap.arrayGetIndex names j) (JsHeap.null_()) (JsHeap.arrayGetIndex values j) |> ignore
+                        j <- j + 1L
+            JsHeap.undefined()
+
+        and customElementIsConnected (element: JsHeap.Value) =
+            let handle = handleOf element
+            let documentElementHandle = HostDom.documentElementHandle()
+            let raw = HostDom.id handle
+            let documentElementRaw = HostDom.id documentElementHandle
+            raw > 0L && documentElementRaw > 0L && (raw = documentElementRaw || HostDom.contains documentElementHandle handle <> 0L)
+
         and customElementUpgradeElement (element: JsHeap.Value) (name: JsHeap.Value) (ctor: JsHeap.Value) =
             if isObjectLike element && isFunction ctor && not (customElementIsUpgraded element) then
                 let prototype = customElementPrototypeForCtor ctor
                 setObjectPrototypeIfPossible element prototype |> ignore
                 customElementMarkUpgraded element
+                customElementPushConstruction element
                 JsHeap.call0 ctor element |> ignore
+                customElementPopConstruction()
+                customElementInvokeExistingAttributeCallbacks element ctor |> ignore
+                if customElementIsConnected element then
+                    customElementConnected element |> ignore
             element
 
         and customElementUpgradeHandle (handle: HostDom.NodeHandle) (name: JsHeap.Value) (ctor: JsHeap.Value) =
@@ -1231,7 +1507,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if raw <= 0L then
                 JsHeap.null_()
             else
-                let slot = raw &&& 0x3FFFFL
+                let slot = raw &&& 0x3FFFL
                 let existing = JsHeap.arrayGetIndex (objectCache()) slot
                 if isObjectLike existing && HostDom.id (handleOf existing) = raw then
                     existing
@@ -1517,6 +1793,21 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                                 true
                                 true
                             |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "localName")
+                                (JsHeap.functionValue elementLocalNameGetter (JsHeap.nameLiteral "Element.localName.get"))
+                                true
+                                true
+                            |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "namespaceURI")
+                                (JsHeap.functionValue elementNamespaceUriGetter (JsHeap.nameLiteral "Element.namespaceURI.get"))
+                                true
+                                true
+                            |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "prefix")
+                                (JsHeap.functionValue elementPrefixGetter (JsHeap.nameLiteral "Element.prefix.get"))
+                                true
+                                true
+                            |> JsObjectDef.defineGetter
                                 (JsHeap.nameLiteral "children")
                                 (JsHeap.functionValue elementChildrenGetter (JsHeap.nameLiteral "Element.children.get"))
                                 true
@@ -1596,6 +1887,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                                 (JsHeap.nameLiteral "innerHTML")
                                 (JsHeap.functionValue elementInnerHtmlGetter (JsHeap.nameLiteral "Element.innerHTML.get"))
                                 (JsHeap.functionValue elementInnerHtmlSetter (JsHeap.nameLiteral "Element.innerHTML.set"))
+                                true
+                                true
+                            |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "content")
+                                (JsHeap.functionValue templateContentGetter (JsHeap.nameLiteral "HTMLTemplateElement.content.get"))
                                 true
                                 true
                             |> JsObjectDef.defineGetter
@@ -2055,6 +2351,31 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             stringValueEquals tagName (JsHeap.stringLiteral "audio")
             || stringValueEquals tagName (JsHeap.stringLiteral "video")
 
+        and isTemplateElement (value: JsHeap.Value) =
+            let handle = handleOf value
+            HostDom.id handle > 0L
+            && stringValueEquals (tagNameLowerFromHandle handle) (JsHeap.stringLiteral "template")
+
+        and templateContentFragment (templateElement: JsHeap.Value) =
+            let slot = JsHeap.nameLiteral "__qlTemplateContent"
+            let existing = JsHeap.get templateElement slot
+            if usable existing then
+                existing
+            else
+                let handle = HostDom.createDocumentFragment()
+                let fragment = objectForHandle (currentDocumentFragmentPrototype()) handle
+                JsObjectDef.ofValue<ElementBrand> templateElement
+                |> JsObjectDef.defineProperty slot fragment false false false
+                |> JsObjectDef.value
+                |> ignore
+                fragment
+
+        and templateContentGetter (thisArg: JsHeap.Value) =
+            if isTemplateElement thisArg then
+                templateContentFragment thisArg
+            else
+                JsHeap.undefined()
+
         and handleIsScriptElement (handle: HostDom.NodeHandle) =
             tagNameIsScript (tagNameLowerFromHandle handle)
 
@@ -2127,35 +2448,127 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set thisArg (JsHeap.nameLiteral "__qlMutationObserverRecords") (JsHeap.newArray 0L) |> ignore
             if JsHeap.kind records = JsHeap.ValueKind.array then records else JsHeap.newArray 0L
 
-        and intersectionObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) (_options: JsHeap.Value) =
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlIntersectionObserverCallback") callback |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlIntersectionObserverTargets") (JsHeap.newArray 0L) |> ignore
-            thisArg
+        and intersectionObserverThresholds (options: JsHeap.Value) =
+            let thresholds = JsHeap.newArray 0L
+            let threshold =
+                if isObjectLike options then
+                    JsHeap.get options (JsHeap.nameLiteral "threshold")
+                else
+                    JsHeap.undefined()
+            let thresholdKind = JsHeap.kind threshold
+            if thresholdKind = JsHeap.ValueKind.array then
+                let len = JsHeap.arrayLength threshold
+                let mutable i = 0L
+                while i < len do
+                    let item = JsHeap.arrayGetIndex threshold i
+                    if JsHeap.kind item = JsHeap.ValueKind.number then
+                        JsHeap.arrayPush thresholds item |> ignore
+                    i <- i + 1L
+            elif thresholdKind = JsHeap.ValueKind.number then
+                JsHeap.arrayPush thresholds threshold |> ignore
+            if JsHeap.arrayLength thresholds = 0L then
+                JsHeap.arrayPush thresholds (JsHeap.int 0L) |> ignore
+            thresholds
+
+        and intersectionObserverRoot (options: JsHeap.Value) =
+            if isObjectLike options then
+                let root = JsHeap.get options (JsHeap.nameLiteral "root")
+                if isObjectLike root then root else JsHeap.null_()
+            else
+                JsHeap.null_()
+
+        and intersectionObserverRootMargin (options: JsHeap.Value) =
+            if isObjectLike options then
+                let rootMargin = JsHeap.get options (JsHeap.nameLiteral "rootMargin")
+                if JsHeap.kind rootMargin = JsHeap.ValueKind.string then rootMargin else JsHeap.stringLiteral "0px"
+            else
+                JsHeap.stringLiteral "0px"
+
+        and intersectionObserverEntryValue
+            (target: JsHeap.Value)
+            (rootBounds: JsHeap.Value)
+            (boundingClientRect: JsHeap.Value)
+            (intersectionRect: JsHeap.Value)
+            (isIntersecting: JsHeap.Value)
+            (intersectionRatio: JsHeap.Value)
+            (time: JsHeap.Value)
+            =
+            let entry = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "IntersectionObserverEntry"))
+            JsObjectDef.ofValue<IntersectionObserverEntryBrand> entry
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "time") time
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "target") target
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "rootBounds") rootBounds
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "boundingClientRect") boundingClientRect
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "intersectionRect") intersectionRect
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "isIntersecting") isIntersecting
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "intersectionRatio") intersectionRatio
+            |> JsObjectDef.value
+
+        and intersectionObserverEntryCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "IntersectionObserverEntry")
+            let getInit name fallback =
+                if isObjectLike init then
+                    let value = JsHeap.get init name
+                    if usable value then value else fallback
+                else
+                    fallback
+            let intersectionRect = getInit (JsHeap.nameLiteral "intersectionRect") (JsHeap.null_())
+            let ratio =
+                let value = getInit (JsHeap.nameLiteral "intersectionRatio") (JsHeap.undefined())
+                if JsHeap.kind value = JsHeap.ValueKind.number then value
+                elif usable intersectionRect then JsHeap.int 1L
+                else JsHeap.int 0L
+            JsObjectDef.ofValue<IntersectionObserverEntryBrand> self
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "time") (getInit (JsHeap.nameLiteral "time") (JsHeap.int 0L))
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "target") (getInit (JsHeap.nameLiteral "target") (JsHeap.undefined()))
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "rootBounds") (getInit (JsHeap.nameLiteral "rootBounds") (JsHeap.null_()))
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "boundingClientRect") (getInit (JsHeap.nameLiteral "boundingClientRect") (JsHeap.newObject()))
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "intersectionRect") intersectionRect
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "isIntersecting") (JsHeap.bool (usable intersectionRect))
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "intersectionRatio") ratio
+            |> JsObjectDef.value
+
+        and intersectionObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) (options: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "IntersectionObserver")
+            JsHeap.set self (JsHeap.nameLiteral "__qlIntersectionObserverCallback") callback |> ignore
+            JsHeap.set self (JsHeap.nameLiteral "__qlIntersectionObserverTargets") (JsHeap.newArray 0L) |> ignore
+            JsHeap.set self (JsHeap.nameLiteral "root") (intersectionObserverRoot options) |> ignore
+            JsHeap.set self (JsHeap.nameLiteral "rootMargin") (intersectionObserverRootMargin options) |> ignore
+            JsHeap.set self (JsHeap.nameLiteral "thresholds") (intersectionObserverThresholds options) |> ignore
+            self
 
         and intersectionObserverObserve (thisArg: JsHeap.Value) (target: JsHeap.Value) =
             let targets = JsHeap.get thisArg (JsHeap.nameLiteral "__qlIntersectionObserverTargets")
             if JsHeap.kind targets = JsHeap.ValueKind.array then
-                JsHeap.arrayPush targets target |> ignore
+                let mutable seen = false
+                let mutable i = 0L
+                while i < JsHeap.arrayLength targets do
+                    if JsHeap.arrayGetIndex targets i = target then
+                        seen <- true
+                    i <- i + 1L
+                if not seen then
+                    JsHeap.arrayPush targets target |> ignore
             let callback = JsHeap.get thisArg (JsHeap.nameLiteral "__qlIntersectionObserverCallback")
             if JsHeap.kind callback = JsHeap.ValueKind.function_ then
                 let rect = elementGetBoundingClientRect target
                 let entry =
-                    JsObjectDef.defineDefault<IntersectionObserverEntryBrand> [
-                        JsObjectDef.data (JsHeap.nameLiteral "target") target
-                        JsObjectDef.data (JsHeap.nameLiteral "isIntersecting") (JsHeap.bool true)
-                        JsObjectDef.data (JsHeap.nameLiteral "intersectionRatio") (JsHeap.int 1L)
-                        JsObjectDef.data (JsHeap.nameLiteral "boundingClientRect") rect
-                        JsObjectDef.data (JsHeap.nameLiteral "intersectionRect") rect
-                        JsObjectDef.data (JsHeap.nameLiteral "rootBounds") (JsHeap.null_())
-                        JsObjectDef.data (JsHeap.nameLiteral "time") (JsHeap.int 0L)
-                    ]
-                    |> JsObjectDef.value
+                    intersectionObserverEntryValue
+                        target
+                        (JsHeap.null_())
+                        rect
+                        rect
+                        (JsHeap.bool true)
+                        (JsHeap.int 1L)
+                        (JsHeap.int 0L)
                 let entries = JsHeap.newArray 0L
                 JsHeap.arrayPush entries entry |> ignore
                 JsHeap.call2 callback (JsHeap.undefined()) entries thisArg |> ignore
             JsHeap.undefined()
 
-        and intersectionObserverUnobserve (_thisArg: JsHeap.Value) (_target: JsHeap.Value) =
+        and intersectionObserverUnobserve (thisArg: JsHeap.Value) (target: JsHeap.Value) =
+            let targets = JsHeap.get thisArg (JsHeap.nameLiteral "__qlIntersectionObserverTargets")
+            if JsHeap.kind targets = JsHeap.ValueKind.array then
+                JsHeap.set thisArg (JsHeap.nameLiteral "__qlIntersectionObserverTargets") (removeArrayItem targets target) |> ignore
             JsHeap.undefined()
 
         and intersectionObserverDisconnect (thisArg: JsHeap.Value) =
@@ -3200,7 +3613,26 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             thisArg
 
         and elementCtor (thisArg: JsHeap.Value) =
-            thisArg
+            let constructingElement = customElementConstructingElement()
+            if isObjectLike constructingElement then
+                constructingElement
+            elif isObjectLike thisArg then
+                let handle = handleOf thisArg
+                if HostDom.id handle > 0L then
+                    thisArg
+                else
+                    let ctor = JsHeap.get thisArg (JsHeap.nameLiteral "constructor")
+                    let name = customElementNameForCtor ctor
+                    if isFunction ctor && JsHeap.stringLength name > 0L then
+                        let prototype = customElementPrototypeForCtor ctor
+                        let element = objectForHandle prototype (HostDom.createElement (textChain name))
+                        setObjectPrototypeIfPossible element prototype |> ignore
+                        customElementMarkUpgraded element
+                        element
+                    else
+                        thisArg
+            else
+                thisArg
 
         and textCtor (thisArg: JsHeap.Value) =
             thisArg
@@ -3480,6 +3912,20 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementTagNameGetter (thisArg: JsHeap.Value) =
             textFromChainAndRelease (HostDom.tagNameChain (handleOf thisArg))
 
+        and elementLocalNameGetter (thisArg: JsHeap.Value) =
+            let handle = handleOf thisArg
+            if HostDom.id handle > 0L && HostDom.nodeType handle = 1L then
+                lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+            else
+                JsHeap.undefined()
+
+        and elementNamespaceUriGetter (thisArg: JsHeap.Value) =
+            let stored = JsHeap.get thisArg (JsHeap.nameLiteral "__qlNamespaceURI")
+            if JsHeap.kind stored <> JsHeap.ValueKind.undefined then stored else JsHeap.stringLiteral "http://www.w3.org/1999/xhtml"
+
+        and elementPrefixGetter (_thisArg: JsHeap.Value) =
+            JsHeap.null_()
+
         and elementChildrenGetter (thisArg: JsHeap.Value) =
             childrenArray (handleOf thisArg)
 
@@ -3661,14 +4107,30 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementAttributesGetter (thisArg: JsHeap.Value) =
             attributeObjectsArray (handleOf thisArg)
 
+        and styleStorage (thisArg: JsHeap.Value) =
+            let target = JsHeap.proxyTarget thisArg
+            if usable target then target else thisArg
+
         and styleOwner (thisArg: JsHeap.Value) =
-            JsHeap.get thisArg (JsHeap.nameLiteral "__qlStyleOwner")
+            JsHeap.get (styleStorage thisArg) (JsHeap.nameLiteral "__qlStyleOwner")
+
+        and styleIsComputed (thisArg: JsHeap.Value) =
+            JsHeap.kind (JsHeap.get (styleStorage thisArg) (JsHeap.nameLiteral "__qlComputedStyle")) = JsHeap.ValueKind.true_
+
+        and stylePropertyChain (thisArg: JsHeap.Value) (name: JsHeap.Value) =
+            let owner = styleOwner thisArg
+            let handle = if usable owner then handleOf owner else HostDom.nodeHandle 0L
+            if styleIsComputed thisArg then
+                HostDom.getComputedStylePropertyChain handle (textChain name)
+            else
+                HostDom.getStylePropertyChain handle (textChain name)
 
         and styleGetNamed (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-            textFromChainAndRelease (HostDom.getStylePropertyChain (handleOf (styleOwner thisArg)) (textChain name))
+            textFromChainAndRelease (stylePropertyChain thisArg name)
 
         and styleSetNamed (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-            HostDom.setStyle (handleOf (styleOwner thisArg)) (textChain name) (textChain value) |> ignore
+            if not (styleIsComputed thisArg) then
+                HostDom.setStyle (handleOf (styleOwner thisArg)) (textChain name) (textChain value) |> ignore
             value
 
         and styleSetProperty (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
@@ -3684,98 +4146,111 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             old
 
         and styleCssTextGetter (thisArg: JsHeap.Value) =
-            textFromChainAndRelease (HostDom.getAttributeChain (handleOf (styleOwner thisArg)) (textChain (JsHeap.stringLiteral "style")))
+            if styleIsComputed thisArg then
+                JsHeap.stringLiteral ""
+            else
+                textFromChainAndRelease (HostDom.getAttributeChain (handleOf (styleOwner thisArg)) (textChain (JsHeap.stringLiteral "style")))
 
         and styleCssTextSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            HostDom.setAttribute (handleOf (styleOwner thisArg)) (textChain (JsHeap.stringLiteral "style")) (textChain value) |> ignore
+            if not (styleIsComputed thisArg) then
+                HostDom.setAttribute (handleOf (styleOwner thisArg)) (textChain (JsHeap.stringLiteral "style")) (textChain value) |> ignore
             value
 
-        and styleBackgroundColorGetter (thisArg: JsHeap.Value) =
-            styleGetNamed thisArg (JsHeap.stringLiteral "background-color")
+        and styleShouldSkipCssFallback (key: JsHeap.Value) =
+            truthyForReflectedAttribute (JsHeap.strictEquals key (JsHeap.stringLiteral "then"))
 
-        and styleBackgroundColorSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            styleSetNamed thisArg (JsHeap.stringLiteral "background-color") value
+        and styleIsCssTextKey (key: JsHeap.Value) =
+            truthyForReflectedAttribute (JsHeap.strictEquals key (JsHeap.stringLiteral "cssText"))
 
-        and styleColorGetter (thisArg: JsHeap.Value) =
-            styleGetNamed thisArg (JsHeap.stringLiteral "color")
+        and styleDirectMethodValue (target: JsHeap.Value) (key: JsHeap.Value) =
+            if truthyForReflectedAttribute (JsHeap.strictEquals key (JsHeap.stringLiteral "setProperty")) then
+                JsHeap.get target (JsHeap.nameLiteral "setProperty")
+            elif truthyForReflectedAttribute (JsHeap.strictEquals key (JsHeap.stringLiteral "getPropertyValue")) then
+                JsHeap.get target (JsHeap.nameLiteral "getPropertyValue")
+            elif truthyForReflectedAttribute (JsHeap.strictEquals key (JsHeap.stringLiteral "removeProperty")) then
+                JsHeap.get target (JsHeap.nameLiteral "removeProperty")
+            else
+                JsHeap.undefined()
 
-        and styleColorSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            styleSetNamed thisArg (JsHeap.stringLiteral "color") value
+        and styleProxyGet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) (_receiver: JsHeap.Value) =
+            if styleIsCssTextKey prop then
+                styleCssTextGetter target
+            else
+                let methodValue = styleDirectMethodValue target prop
+                let direct = if usable methodValue then methodValue else JsHeap.getByValue target prop
+                if usable direct then
+                    direct
+                elif JsHeap.kind prop = JsHeap.ValueKind.string && not (styleShouldSkipCssFallback prop) then
+                    styleGetNamed target prop
+                else
+                    JsHeap.undefined()
 
-        and styleDisplayGetter (thisArg: JsHeap.Value) =
-            styleGetNamed thisArg (JsHeap.stringLiteral "display")
+        and styleProxySet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) (value: JsHeap.Value) (_receiver: JsHeap.Value) =
+            if styleIsCssTextKey prop then
+                styleCssTextSetter target value |> ignore
+            else
+                let direct = JsHeap.getByValue target prop
+                if usable direct || styleShouldSkipCssFallback prop || JsHeap.kind prop <> JsHeap.ValueKind.string then
+                    JsHeap.setByValue target prop value |> ignore
+                else
+                    styleSetNamed target prop value |> ignore
+            JsHeap.bool true
 
-        and styleDisplaySetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            styleSetNamed thisArg (JsHeap.stringLiteral "display") value
+        and styleProxyHas (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) =
+            if styleIsCssTextKey prop then
+                JsHeap.bool true
+            else
+                let direct = JsHeap.getByValue target prop
+                JsHeap.bool (usable direct || (JsHeap.kind prop = JsHeap.ValueKind.string && not (styleShouldSkipCssFallback prop)))
 
-        and styleWidthGetter (thisArg: JsHeap.Value) =
-            styleGetNamed thisArg (JsHeap.stringLiteral "width")
-
-        and styleWidthSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            styleSetNamed thisArg (JsHeap.stringLiteral "width") value
-
-        and styleHeightGetter (thisArg: JsHeap.Value) =
-            styleGetNamed thisArg (JsHeap.stringLiteral "height")
-
-        and styleHeightSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            styleSetNamed thisArg (JsHeap.stringLiteral "height") value
+        and styleObjectForOwnerInternal (owner: JsHeap.Value) (computed: bool) =
+            let target =
+                JsObjectDef.defineDefault<CSSStyleDeclarationBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "__qlStyleOwner") owner
+                    JsObjectDef.data (JsHeap.nameLiteral "__qlComputedStyle") (JsHeap.bool computed)
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "setProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.setProperty") styleSetProperty
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "getPropertyValue") (JsHeap.nameLiteral "CSSStyleDeclaration.getPropertyValue") styleGetPropertyValue
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "removeProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.removeProperty") styleRemoveProperty
+                ]
+                |> JsObjectDef.value
+            let handler =
+                JsObjectDef.defineDefault<CSSStyleDeclarationBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "__qlStyleOwner") owner
+                    JsObjectDef.data (JsHeap.nameLiteral "__qlComputedStyle") (JsHeap.bool computed)
+                ]
+                |> JsObjectDef.value
+            JsHeap.proxyCreate
+                target
+                handler
+                (JsHeap.functionValue styleProxyGet (JsHeap.nameLiteral "CSSStyleDeclaration.[[Get]]"))
+                (JsHeap.functionValue styleProxySet (JsHeap.nameLiteral "CSSStyleDeclaration.[[Set]]"))
+                (JsHeap.functionValue styleProxyHas (JsHeap.nameLiteral "CSSStyleDeclaration.[[HasProperty]]"))
 
         and styleObjectForOwner (owner: JsHeap.Value) =
-            JsObjectDef.defineDefault<CSSStyleDeclarationBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "__qlStyleOwner") owner
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "setProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.setProperty") styleSetProperty
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "getPropertyValue") (JsHeap.nameLiteral "CSSStyleDeclaration.getPropertyValue") styleGetPropertyValue
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "removeProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.removeProperty") styleRemoveProperty
-            ]
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "cssText")
-                (JsHeap.functionValue styleCssTextGetter (JsHeap.nameLiteral "CSSStyleDeclaration.cssText.get"))
-                (JsHeap.functionValue styleCssTextSetter (JsHeap.nameLiteral "CSSStyleDeclaration.cssText.set"))
-                true
-                true
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "backgroundColor")
-                (JsHeap.functionValue styleBackgroundColorGetter (JsHeap.nameLiteral "CSSStyleDeclaration.backgroundColor.get"))
-                (JsHeap.functionValue styleBackgroundColorSetter (JsHeap.nameLiteral "CSSStyleDeclaration.backgroundColor.set"))
-                true
-                true
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "color")
-                (JsHeap.functionValue styleColorGetter (JsHeap.nameLiteral "CSSStyleDeclaration.color.get"))
-                (JsHeap.functionValue styleColorSetter (JsHeap.nameLiteral "CSSStyleDeclaration.color.set"))
-                true
-                true
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "display")
-                (JsHeap.functionValue styleDisplayGetter (JsHeap.nameLiteral "CSSStyleDeclaration.display.get"))
-                (JsHeap.functionValue styleDisplaySetter (JsHeap.nameLiteral "CSSStyleDeclaration.display.set"))
-                true
-                true
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "width")
-                (JsHeap.functionValue styleWidthGetter (JsHeap.nameLiteral "CSSStyleDeclaration.width.get"))
-                (JsHeap.functionValue styleWidthSetter (JsHeap.nameLiteral "CSSStyleDeclaration.width.set"))
-                true
-                true
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "height")
-                (JsHeap.functionValue styleHeightGetter (JsHeap.nameLiteral "CSSStyleDeclaration.height.get"))
-                (JsHeap.functionValue styleHeightSetter (JsHeap.nameLiteral "CSSStyleDeclaration.height.set"))
-                true
-                true
-            |> JsObjectDef.value
+            styleObjectForOwnerInternal owner false
+
+        and computedStyleObjectForOwner (owner: JsHeap.Value) =
+            styleObjectForOwnerInternal owner true
 
         and elementStyleGetter (thisArg: JsHeap.Value) =
             styleObjectForOwner thisArg
 
         and elementInnerHtmlGetter (thisArg: JsHeap.Value) =
-            textFromChainAndRelease (HostDom.innerHtmlChain (handleOf thisArg))
+            if isTemplateElement thisArg then
+                textFromChainAndRelease (HostDom.innerHtmlChain (handleOf (templateContentFragment thisArg)))
+            else
+                textFromChainAndRelease (HostDom.innerHtmlChain (handleOf thisArg))
 
         and elementOuterHtmlGetter (thisArg: JsHeap.Value) =
             textFromChainAndRelease (HostDom.outerHtmlChain (handleOf thisArg))
 
         and elementInnerHtmlSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            HostDom.setInnerHtml (handleOf thisArg) (textChain value) |> ignore
+            let target =
+                if isTemplateElement thisArg then
+                    templateContentFragment thisArg
+                else
+                    thisArg
+            HostDom.setInnerHtml (handleOf target) (textChain value) |> ignore
             value
 
         and elementInsertAdjacentHtml (thisArg: JsHeap.Value) (position: JsHeap.Value) (html: JsHeap.Value) =
@@ -4020,6 +4495,15 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let handle = HostDom.createElement (textChain tagName)
             let ctor = customElementCtorForName tagName
             let element = objectForHandle (customElementPrototypeForCtor ctor) handle
+            JsObjectDef.ofValue<ElementBrand> element
+            |> JsObjectDef.defineProperty
+                (JsHeap.nameLiteral "__qlNamespaceURI")
+                (if isUndefinedOrNull _namespace then JsHeap.null_() else JsHeap.toString _namespace)
+                false
+                false
+                false
+            |> JsObjectDef.value
+            |> ignore
             if isFunction ctor then
                 customElementUpgradeElement element tagName ctor |> ignore
             element
@@ -4035,6 +4519,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and documentCreateDocumentFragment (_thisArg: JsHeap.Value) =
             let handle = HostDom.createDocumentFragment()
             objectForHandle (currentDocumentFragmentPrototype()) handle
+
+        and documentImportNode (_thisArg: JsHeap.Value) (node: JsHeap.Value) (deep: JsHeap.Value) =
+            nodeCloneNode node deep
 
         and documentGetElementById (_thisArg: JsHeap.Value) (id: JsHeap.Value) =
             let handle = HostDom.getElementById (textChain id)
@@ -4085,6 +4572,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and documentHeadGetter (_thisArg: JsHeap.Value) =
             objectForAnyHandle (HostDom.headHandle())
+
+        and documentBodyGetter (_thisArg: JsHeap.Value) =
+            objectForAnyHandle (HostDom.bodyHandle())
+
+        and documentDocumentElementGetter (_thisArg: JsHeap.Value) =
+            objectForAnyHandle (HostDom.documentElementHandle())
 
         and documentCurrentScriptGetter (_thisArg: JsHeap.Value) =
             objectForAnyHandle (HostDom.currentScriptHandle())
@@ -4390,6 +4883,28 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "takeRecords")
             (JsHeap.nameLiteral "IntersectionObserver.takeRecords")
             intersectionObserverTakeRecords
+        |> JsObjectDef.value
+        |> ignore
+
+        let intersectionObserverEntryClass =
+            JsClass.defineClass<IntersectionObserverEntryBrand, _>
+                (JsHeap.nameLiteral "IntersectionObserverEntry")
+                intersectionObserverEntryCtor
+                objectPrototype
+
+        let intersectionObserverEntryPrototypeValue =
+            intersectionObserverEntryClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<IntersectionObserverEntryBrand> intersectionObserverEntryPrototypeValue
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "time") (JsHeap.int 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "target") (JsHeap.undefined())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "rootBounds") (JsHeap.null_())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "boundingClientRect") (JsHeap.undefined())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "intersectionRect") (JsHeap.undefined())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "isIntersecting") (JsHeap.bool false)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "intersectionRatio") (JsHeap.int 0L)
         |> JsObjectDef.value
         |> ignore
 
@@ -4731,12 +5246,36 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.value
         |> ignore
 
-        let abortSignalObject =
-            JsObjectDef.defineDefault<AbortSignalBrand> [
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "abort") (JsHeap.nameLiteral "AbortSignal.abort") abortSignalAbort
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "timeout") (JsHeap.nameLiteral "AbortSignal.timeout") abortSignalTimeout
-            ]
-            |> JsObjectDef.value
+        let abortSignalClass =
+            JsClass.defineClass<AbortSignalBrand, _> (JsHeap.nameLiteral "AbortSignal") abortSignalCtor eventTargetPrototypeValue
+            |> JsClass.defineNamedStaticMethod (JsHeap.nameLiteral "abort") (JsHeap.nameLiteral "AbortSignal.abort") abortSignalAbort
+            |> JsClass.defineNamedStaticMethod (JsHeap.nameLiteral "timeout") (JsHeap.nameLiteral "AbortSignal.timeout") abortSignalTimeout
+            |> JsClass.defineNamedStaticMethod (JsHeap.nameLiteral "any") (JsHeap.nameLiteral "AbortSignal.any") abortSignalAny
+
+        let abortSignalPrototypeValue =
+            abortSignalClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<AbortSignalBrand> abortSignalPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "throwIfAborted")
+            (JsHeap.nameLiteral "AbortSignal.throwIfAborted")
+            abortSignalThrowIfAborted
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "addEventListener")
+            (JsHeap.nameLiteral "AbortSignal.addEventListener")
+            noop2
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "removeEventListener")
+            (JsHeap.nameLiteral "AbortSignal.removeEventListener")
+            noop2
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "dispatchEvent")
+            (JsHeap.nameLiteral "AbortSignal.dispatchEvent")
+            returnFalse0
+        |> JsObjectDef.value
+        |> ignore
 
         let canvas2dClass =
             JsClass.defineClass<CanvasRenderingContext2DBrand, _> (JsHeap.nameLiteral "CanvasRenderingContext2D") canvas2dCtor objectPrototype
@@ -5174,6 +5713,21 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             true
             true
         |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "localName")
+            (JsHeap.functionValue elementLocalNameGetter (JsHeap.nameLiteral "Element.localName.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "namespaceURI")
+            (JsHeap.functionValue elementNamespaceUriGetter (JsHeap.nameLiteral "Element.namespaceURI.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "prefix")
+            (JsHeap.functionValue elementPrefixGetter (JsHeap.nameLiteral "Element.prefix.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "children")
             (JsHeap.functionValue elementChildrenGetter (JsHeap.nameLiteral "Element.children.get"))
             true
@@ -5253,6 +5807,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "innerHTML")
             (JsHeap.functionValue elementInnerHtmlGetter (JsHeap.nameLiteral "Element.innerHTML.get"))
             (JsHeap.functionValue elementInnerHtmlSetter (JsHeap.nameLiteral "Element.innerHTML.set"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "content")
+            (JsHeap.functionValue templateContentGetter (JsHeap.nameLiteral "HTMLTemplateElement.content.get"))
             true
             true
         |> JsObjectDef.defineGetter
@@ -5353,6 +5912,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "Document.createDocumentFragment")
             documentCreateDocumentFragment
         |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "importNode")
+            (JsHeap.nameLiteral "Document.importNode")
+            documentImportNode
+        |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "getElementById")
             (JsHeap.nameLiteral "Document.getElementById")
             documentGetElementById
@@ -5400,6 +5963,16 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "head")
             (JsHeap.functionValue documentHeadGetter (JsHeap.nameLiteral "Document.head.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "body")
+            (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "documentElement")
+            (JsHeap.functionValue documentDocumentElementGetter (JsHeap.nameLiteral "Document.documentElement.get"))
             true
             true
         |> JsObjectDef.defineGetter
@@ -5492,6 +6065,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "Document.createDocumentFragment")
             documentCreateDocumentFragment
         |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "importNode")
+            (JsHeap.nameLiteral "Document.importNode")
+            documentImportNode
+        |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "getElementById")
             (JsHeap.nameLiteral "Document.getElementById")
             documentGetElementById
@@ -5591,14 +6168,6 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue documentScrollingElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get"))
             true
             true
-        |> JsObjectDef.defineData
-            (JsHeap.nameLiteral "body")
-            (let bodyHandle = HostDom.bodyHandle()
-             objectForHandle elementPrototypeValue bodyHandle)
-        |> JsObjectDef.defineData
-            (JsHeap.nameLiteral "documentElement")
-            (let documentElementHandle = HostDom.documentElementHandle()
-             objectForHandle elementPrototypeValue documentElementHandle)
         |> JsObjectDef.defineData (JsHeap.nameLiteral "defaultView") globalObj
         |> JsObjectDef.defineData (JsHeap.nameLiteral "activeElement") (JsHeap.null_())
         |> JsObjectDef.value
@@ -5665,6 +6234,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "CustomElementRegistry") (JsClass.classConstructor customElementRegistryClass) |> ignore
         publish (JsHeap.nameLiteral "customElements") customElementsObject |> ignore
         publish (JsHeap.nameLiteral "IntersectionObserver") (JsClass.classConstructor intersectionObserverClass) |> ignore
+        publish (JsHeap.nameLiteral "IntersectionObserverEntry") (JsClass.classConstructor intersectionObserverEntryClass) |> ignore
         publish (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass) |> ignore
         publish (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass) |> ignore
         publish (JsHeap.nameLiteral "URLSearchParams") (JsClass.classConstructor urlSearchParamsClass) |> ignore
@@ -5678,7 +6248,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "TextEncoder") (JsClass.classConstructor textEncoderClass) |> ignore
         publish (JsHeap.nameLiteral "TextDecoder") (JsClass.classConstructor textDecoderClass) |> ignore
         publish (JsHeap.nameLiteral "AbortController") (JsClass.classConstructor abortControllerClass) |> ignore
-        publish (JsHeap.nameLiteral "AbortSignal") abortSignalObject |> ignore
+        publish (JsHeap.nameLiteral "AbortSignal") (JsClass.classConstructor abortSignalClass) |> ignore
         publish (JsHeap.nameLiteral "postMessage") (JsHeap.functionValue windowPostMessage (JsHeap.nameLiteral "Window.postMessage")) |> ignore
         publish (JsHeap.nameLiteral "Node") (JsClass.classConstructor nodeClass) |> ignore
         publish (JsHeap.nameLiteral "Element") (JsClass.classConstructor elementClass) |> ignore
@@ -5826,16 +6396,25 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.arrayPush languagesObj (JsHeap.stringLiteral "en") |> ignore
         let navigatorObj =
             JsObjectDef.defineDefault<NavigatorBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "userAgent") (JsHeap.stringLiteral "BrowserBridge/0.1")
-                JsObjectDef.data (JsHeap.nameLiteral "platform") (JsHeap.stringLiteral "BridgeOS")
+                JsObjectDef.data (JsHeap.nameLiteral "userAgent") (JsHeap.stringLiteral "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                JsObjectDef.data (JsHeap.nameLiteral "appVersion") (JsHeap.stringLiteral "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+                JsObjectDef.data (JsHeap.nameLiteral "platform") (JsHeap.stringLiteral "Linux x86_64")
+                JsObjectDef.data (JsHeap.nameLiteral "vendor") (JsHeap.stringLiteral "Google Inc.")
                 JsObjectDef.data (JsHeap.nameLiteral "language") (JsHeap.stringLiteral "en-US")
                 JsObjectDef.data (JsHeap.nameLiteral "languages") languagesObj
+                JsObjectDef.data (JsHeap.nameLiteral "cookieEnabled") (JsHeap.bool true)
+                JsObjectDef.data (JsHeap.nameLiteral "onLine") (JsHeap.bool true)
+                JsObjectDef.data (JsHeap.nameLiteral "hardwareConcurrency") (JsHeap.int 8L)
+                JsObjectDef.data (JsHeap.nameLiteral "deviceMemory") (JsHeap.int 8L)
+                JsObjectDef.data (JsHeap.nameLiteral "maxTouchPoints") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "webdriver") (JsHeap.bool false)
             ]
             |> JsObjectDef.value
         publish (JsHeap.nameLiteral "navigator") navigatorObj |> ignore
 
         publish (JsHeap.nameLiteral "localStorage") (createStorageObject()) |> ignore
         publish (JsHeap.nameLiteral "sessionStorage") (createStorageObject()) |> ignore
+        publish (JsHeap.nameLiteral "caches") (createCacheStorageObject()) |> ignore
         publish (JsHeap.nameLiteral "console") (createConsoleObject()) |> ignore
         publish (JsHeap.nameLiteral "alert") (JsHeap.functionValue noop1 (JsHeap.nameLiteral "window.alert")) |> ignore
         publish (JsHeap.nameLiteral "confirm") (JsHeap.functionValue returnTrue0 (JsHeap.nameLiteral "window.confirm")) |> ignore

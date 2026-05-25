@@ -120,6 +120,9 @@ type private ThreadedEmitter = {
     IsAsyncFunction: bool
     OnFunctionCompiled: (int -> FuncDef -> bool -> unit) option
     ShapeRegistry: Js.Object.Shape.ShapeRegistry option
+    SyncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option
+    DeferFunctionBodies: bool
+    LazyStubBatch: ResizeArray<string * int> option
     mutable StackBytes: int
     StackSizePatches: ResizeArray<int>
     LocalRootTablePatches: ResizeArray<int>
@@ -163,6 +166,41 @@ and private FunctionLayout = {
     NeedsEnv: bool
 }
 
+type CompileOptions = {
+    OnFunctionCompiled: (int -> FuncDef -> bool -> unit) option
+    ShapeRegistry: Js.Object.Shape.ShapeRegistry option
+    SyncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option
+    DeferFunctionBodies: bool
+}
+
+let defaultCompileOptions = {
+    OnFunctionCompiled = None
+    ShapeRegistry = None
+    SyncShapeTable = None
+    DeferFunctionBodies = false
+}
+
+type private PendingLazyFunction = {
+    LazyJit: JitCompiler
+    Fn: FuncDef
+    LazyLayout: FunctionLayout
+    LazyOnFunctionCompiled: (int -> FuncDef -> bool -> unit) option
+    LazyShapeRegistry: Js.Object.Shape.ShapeRegistry option
+    LazySyncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option
+    LazyDeferFunctionBodies: bool
+}
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private BaselineV4LazyCompileDelegate = delegate of int32 * nativeint -> unit
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private BaselineV4GcTrampolineFunc = delegate of int64 * int64 -> int64
+
+let private pendingLazyFunctions = Dictionary<int, PendingLazyFunction>()
+let mutable private baselineV4LazyCompileDelegate: BaselineV4LazyCompileDelegate = null
+let mutable private baselineV4LazyCompileHandle: System.Runtime.InteropServices.GCHandle option = None
+let mutable private installLazyStubsImpl: JitCompiler -> ResizeArray<string * int> -> unit = fun _ _ -> ()
+
 let private builtinAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private binaryWordAddrCache = System.Collections.Generic.Dictionary<string * bool * bool, int64>()
 let private unaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
@@ -189,11 +227,16 @@ let private baselineV4StackCacheEnabled () =
 let private globalICEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_GLOBAL_IC") = "1"
 
-/// Ordinary named-property monomorphic IC.  Keep this opt-in while runtime
-/// setup and minor-GC forwarding can still leave cached object/property reads
-/// observing stale heap offsets across page worlds.
+/// Ordinary named-property monomorphic IC. Keep an opt-out while validating
+/// less common object/prototype mutation paths, but use the IC by default for
+/// page code; slow-path misses still preserve canonical lookup semantics.
 let private baselineV4MonoICEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_MONOIC") = "1"
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_MONOIC") with
+    | "0" -> false
+    | "false"
+    | "False"
+    | "FALSE" -> false
+    | _ -> true
 
 let private baselineV4ProfileNodeStatsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE_NODES") = "1"
@@ -441,7 +484,10 @@ let private currentNameSymbolDisp = int32 (Js.Runtime.Context.ContextOffsets.Cur
 let private validityCellBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ValidityCellBase - int64 contextSize)
 let private objectProtoDisp = int32 (Js.Runtime.Context.ContextOffsets.ObjectProtoAddr - int64 contextSize)
 let private shapeTableBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ShapeTableBase - int64 contextSize)
+let private currentBaselineFtIdxDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx - int64 contextSize)
+let private runtimeScratchRoot3Disp = int32 (Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3 - int64 contextSize)
 let private nameEntryStringBitsOffset = Js.Runtime.NameSymbols.StringBitsOffset
+let private nameEntryHashOffset = Js.Runtime.NameSymbols.HashOffset
 
 // Shape descriptor layout (mirrored from Js.Runtime.Context).
 //   ShapeHeader (16 bytes):
@@ -580,6 +626,10 @@ let private emitThreadedCall (emitter: ThreadedEmitter) (target: int64) =
     emitFlushStackCache emitter
     emitThreadedCallNoLiveCache emitter target
 
+let private emitStoreCurrentBaselineFtIdxInline (emitter: ThreadedEmitter) (ftIdx: int) =
+    emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 (int64 ftIdx)))
+    emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 currentBaselineFtIdxDisp Reg.RAX)
+
 let private withStackCacheSuppressed (emitter: ThreadedEmitter) (work: unit -> unit) =
     emitFlushStackCache emitter
     emitter.StackCacheSuppression <- emitter.StackCacheSuppression + 1
@@ -685,19 +735,8 @@ let private allocateObjectLiteralStaticDescriptor (shape: Js.Object.Shape.Shape)
 let private tryCreateStaticObjectLiteralDescriptor (shapeRegistry: Js.Object.Shape.ShapeRegistry option) props =
     match shapeRegistry, tryStaticObjectLiteralNames props with
     | Some registry, Some names ->
-        let slotsByName = Dictionary<string, int>(StringComparer.Ordinal)
-        let slotIndices = ResizeArray<int>()
-        let mutable shape = registry.ProtoBaseShape
-        for name in names do
-            let mutable existingSlot = 0
-            if slotsByName.TryGetValue(name, &existingSlot) then
-                slotIndices.Add existingSlot
-            else
-                shape <- registry.Transition(shape, name)
-                let slot = shape.PropertyMap.[name]
-                slotsByName.[name] <- slot
-                slotIndices.Add slot
-        Some(allocateObjectLiteralStaticDescriptor shape (List.ofSeq slotIndices))
+        let shape, slotIndices = registry.GetOrCreateStaticShapeWithProto(names)
+        Some(allocateObjectLiteralStaticDescriptor shape slotIndices)
     | _ -> None
 
 let private envFrameDisp = -40
@@ -1027,6 +1066,7 @@ let rec private stmtVarDecls (stmt: Stmt) =
 
 let private localNamesOfFunc (fn: FuncDef) =
     seq {
+        match fn.SelfBinding with Some name -> yield name | None -> ()
         yield! fn.Parameters
         match fn.RestParameter with Some name -> yield name | None -> ()
         for stmt in fn.Body do yield! stmtDecls stmt
@@ -1373,6 +1413,241 @@ let private hoistedFunctionDecls (body: Stmt list) =
         child.DeclName |> Option.map (fun name -> name, child.Fn, childIndex))
     |> Seq.toList
 
+let private newNameHashSet () =
+    HashSet<string>(StringComparer.Ordinal)
+
+let private hashSetToNameSet (items: HashSet<string>) : Set<string> =
+    items |> Set.ofSeq
+
+let rec private collectLayoutExprInfo
+    (childFns: ResizeArray<FuncDef>)
+    (refs: HashSet<string>)
+    (expr: Expr)
+    =
+    match expr with
+    | EVar name ->
+        refs.Add name |> ignore
+    | EObject props ->
+        for key, value in props do
+            match key with
+            | Computed keyExpr -> collectLayoutExprInfo childFns refs keyExpr
+            | _ -> ()
+            collectLayoutExprInfo childFns refs value
+    | EArray items
+    | ESequence items ->
+        for item in items do collectLayoutExprInfo childFns refs item
+    | EFunction fn ->
+        childFns.Add fn
+    | ERead(baseExpr, Computed key, _)
+    | EDelete(baseExpr, Computed key) ->
+        collectLayoutExprInfo childFns refs baseExpr
+        collectLayoutExprInfo childFns refs key
+    | ERead(baseExpr, _, _)
+    | EDelete(baseExpr, _) ->
+        collectLayoutExprInfo childFns refs baseExpr
+    | EWrite(baseExpr, Computed key, value, _) ->
+        collectLayoutExprInfo childFns refs baseExpr
+        collectLayoutExprInfo childFns refs key
+        collectLayoutExprInfo childFns refs value
+    | EWrite(baseExpr, _, value, _) ->
+        collectLayoutExprInfo childFns refs baseExpr
+        collectLayoutExprInfo childFns refs value
+    | ECall(ERead(baseExpr, Computed key, false), Some _, args, Method, _) ->
+        collectLayoutExprInfo childFns refs baseExpr
+        collectLayoutExprInfo childFns refs key
+        for arg in args do collectLayoutExprInfo childFns refs arg
+    | ECall(ERead(baseExpr, _, false), Some _, args, Method, _) ->
+        collectLayoutExprInfo childFns refs baseExpr
+        for arg in args do collectLayoutExprInfo childFns refs arg
+    | ECall(target, thisArg, args, _, _) ->
+        collectLayoutExprInfo childFns refs target
+        match thisArg with
+        | Some thisExpr -> collectLayoutExprInfo childFns refs thisExpr
+        | None -> ()
+        for arg in args do collectLayoutExprInfo childFns refs arg
+    | EBuiltinCall(_, args) ->
+        for arg in args do collectLayoutExprInfo childFns refs arg
+    | EAwait inner
+    | EYield(Some inner)
+    | EUnary(_, inner)
+    | ETypeOf inner ->
+        collectLayoutExprInfo childFns refs inner
+    | EBinary(_, a, b)
+    | EAssign(a, b)
+    | EInstanceOf(a, b)
+    | EIn(a, b) ->
+        collectLayoutExprInfo childFns refs a
+        collectLayoutExprInfo childFns refs b
+    | EConditional(cond, thn, els) ->
+        collectLayoutExprInfo childFns refs cond
+        collectLayoutExprInfo childFns refs thn
+        collectLayoutExprInfo childFns refs els
+    | ELiteral _
+    | EThis
+    | EGlobalThis
+    | EYield None -> ()
+
+and private collectLayoutStmtInfo
+    (childFns: ResizeArray<FuncDef>)
+    (refs: HashSet<string>)
+    (stmt: Stmt)
+    =
+    match stmt with
+    | SExpr expr
+    | SThrow expr
+    | SExportDefault expr ->
+        collectLayoutExprInfo childFns refs expr
+    | SReturn value ->
+        match value with
+        | Some expr -> collectLayoutExprInfo childFns refs expr
+        | None -> ()
+    | SBlock body
+    | SLabel(_, body) ->
+        for stmt in body do collectLayoutStmtInfo childFns refs stmt
+    | SWith(expr, body) ->
+        collectLayoutExprInfo childFns refs expr
+        for stmt in body do collectLayoutStmtInfo childFns refs stmt
+    | SVarDecl decls ->
+        for decl in decls do
+            match decl.Value with
+            | Some expr -> collectLayoutExprInfo childFns refs expr
+            | None -> ()
+    | SFunctionDecl(_, fn) ->
+        childFns.Add fn
+    | SIf(cond, thn, els) ->
+        collectLayoutExprInfo childFns refs cond
+        for stmt in thn do collectLayoutStmtInfo childFns refs stmt
+        match els with
+        | Some body -> for stmt in body do collectLayoutStmtInfo childFns refs stmt
+        | None -> ()
+    | STry(body, catchClause, finallyBody) ->
+        for stmt in body do collectLayoutStmtInfo childFns refs stmt
+        match catchClause with
+        | Some c -> for stmt in c.Body do collectLayoutStmtInfo childFns refs stmt
+        | None -> ()
+        match finallyBody with
+        | Some body -> for stmt in body do collectLayoutStmtInfo childFns refs stmt
+        | None -> ()
+    | SSwitch(expr, cases) ->
+        collectLayoutExprInfo childFns refs expr
+        for case in cases do
+            match case.Test with
+            | Some test -> collectLayoutExprInfo childFns refs test
+            | None -> ()
+            for stmt in case.Body do collectLayoutStmtInfo childFns refs stmt
+    | SLoop(_, init, cond, step, body) ->
+        match init with
+        | Some stmt -> collectLayoutStmtInfo childFns refs stmt
+        | None -> ()
+        match cond with
+        | Some expr -> collectLayoutExprInfo childFns refs expr
+        | None -> ()
+        match step with
+        | Some expr -> collectLayoutExprInfo childFns refs expr
+        | None -> ()
+        for stmt in body do collectLayoutStmtInfo childFns refs stmt
+    | SBreak _
+    | SContinue _
+    | SExportNamed _ -> ()
+
+let private collectLayoutBodyInfo (body: Stmt list) =
+    let childFns = ResizeArray<FuncDef>()
+    let refs = newNameHashSet()
+    for stmt in body do
+        collectLayoutStmtInfo childFns refs stmt
+    childFns.ToArray(), hashSetToNameSet refs
+
+let rec private collectDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
+    match stmt with
+    | SVarDecl vars ->
+        for decl in vars do decls.Add decl.Name |> ignore
+    | SFunctionDecl(name, _) ->
+        decls.Add name |> ignore
+    | SBlock body
+    | SLabel(_, body)
+    | SWith(_, body) ->
+        for stmt in body do collectDeclsInto decls stmt
+    | SIf(_, thn, els) ->
+        for stmt in thn do collectDeclsInto decls stmt
+        match els with
+        | Some body -> for stmt in body do collectDeclsInto decls stmt
+        | None -> ()
+    | STry(body, catchClause, finallyBody) ->
+        for stmt in body do collectDeclsInto decls stmt
+        match catchClause with
+        | Some c ->
+            match c.Binding with
+            | Some name -> decls.Add name |> ignore
+            | None -> ()
+            for stmt in c.Body do collectDeclsInto decls stmt
+        | None -> ()
+        match finallyBody with
+        | Some body -> for stmt in body do collectDeclsInto decls stmt
+        | None -> ()
+    | SSwitch(_, cases) ->
+        for case in cases do
+            for stmt in case.Body do collectDeclsInto decls stmt
+    | SLoop(_, init, _, _, body) ->
+        match init with
+        | Some stmt -> collectDeclsInto decls stmt
+        | None -> ()
+        for stmt in body do collectDeclsInto decls stmt
+    | _ -> ()
+
+let rec private collectVarDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
+    match stmt with
+    | SVarDecl vars ->
+        for decl in vars do
+            if decl.Kind = Var then decls.Add decl.Name |> ignore
+    | SBlock body
+    | SLabel(_, body)
+    | SWith(_, body) ->
+        for stmt in body do collectVarDeclsInto decls stmt
+    | SIf(_, thn, els) ->
+        for stmt in thn do collectVarDeclsInto decls stmt
+        match els with
+        | Some body -> for stmt in body do collectVarDeclsInto decls stmt
+        | None -> ()
+    | STry(body, catchClause, finallyBody) ->
+        for stmt in body do collectVarDeclsInto decls stmt
+        match catchClause with
+        | Some c -> for stmt in c.Body do collectVarDeclsInto decls stmt
+        | None -> ()
+        match finallyBody with
+        | Some body -> for stmt in body do collectVarDeclsInto decls stmt
+        | None -> ()
+    | SSwitch(_, cases) ->
+        for case in cases do
+            for stmt in case.Body do collectVarDeclsInto decls stmt
+    | SLoop(_, init, _, _, body) ->
+        match init with
+        | Some stmt -> collectVarDeclsInto decls stmt
+        | None -> ()
+        for stmt in body do collectVarDeclsInto decls stmt
+    | _ -> ()
+
+let private collectBodyDecls (body: Stmt list) =
+    let decls = newNameHashSet()
+    for stmt in body do collectDeclsInto decls stmt
+    hashSetToNameSet decls
+
+let private collectBodyVarDecls (body: Stmt list) =
+    let decls = newNameHashSet()
+    for stmt in body do collectVarDeclsInto decls stmt
+    hashSetToNameSet decls
+
+let private localNamesOfFuncFast (fn: FuncDef) =
+    let locals = newNameHashSet()
+    match fn.SelfBinding with
+    | Some name -> locals.Add name |> ignore
+    | None -> ()
+    for name in fn.Parameters do locals.Add name |> ignore
+    match fn.RestParameter with
+    | Some name -> locals.Add name |> ignore
+    | None -> ()
+    for stmt in fn.Body do collectDeclsInto locals stmt
+    hashSetToNameSet locals
+
 type private RawFunctionLayout = {
     Id: int
     Fn: FuncDef option
@@ -1388,22 +1663,28 @@ let private analyzeFunctionTree (nextId: int ref) (locals: Set<string>) (body: S
         let id = nextId.Value
         nextId.Value <- nextId.Value + 1
         let childFns, directRefs =
-            if not hasParent && not (List.exists stmtHasChildFunction body) then
-                [||], Set.empty
-            else
-                let childFns = body |> Seq.collect stmtChildren |> Seq.toArray
-                childFns, body |> Seq.collect stmtRefs |> Set.ofSeq
-        let children = childFns |> Array.map (fun fn -> analyze true (Some fn) (localNamesOfFunc fn) fn.Body)
-        let childUpward = children |> Seq.fold (fun acc child -> Set.union acc child.UpwardRefs) Set.empty
-        let capturedLocals = Set.intersect locals childUpward
-        let upwardRefs = Set.union (Set.difference directRefs locals) (Set.difference childUpward locals)
+            let childFns, directRefs = collectLayoutBodyInfo body
+            if not hasParent && childFns.Length = 0 then [||], Set.empty else childFns, directRefs
+        let children = childFns |> Array.map (fun fn -> analyze true (Some fn) (localNamesOfFuncFast fn) fn.Body)
+        let localLookup = HashSet<string>(locals, StringComparer.Ordinal)
+        let childUpward = newNameHashSet()
+        let capturedLocals = newNameHashSet()
+        for child in children do
+            for name in child.UpwardRefs do
+                childUpward.Add name |> ignore
+                if localLookup.Contains name then capturedLocals.Add name |> ignore
+        let upwardRefs = newNameHashSet()
+        for name in directRefs do
+            if not (localLookup.Contains name) then upwardRefs.Add name |> ignore
+        for name in childUpward do
+            if not (localLookup.Contains name) then upwardRefs.Add name |> ignore
         {
             Id = id
             Fn = fnOpt
             Locals = locals
             DirectRefs = directRefs
-            UpwardRefs = upwardRefs
-            CapturedLocals = capturedLocals
+            UpwardRefs = hashSetToNameSet upwardRefs
+            CapturedLocals = hashSetToNameSet capturedLocals
             Children = children
         }
     analyze false None locals body
@@ -1457,10 +1738,10 @@ let private buildFunctionLayouts rootRaw =
 
 let private analyzeProgram (program: Program) =
     let nextId = ref 0
-    let rootDecls = program.Body |> Seq.collect stmtDecls |> Set.ofSeq
+    let rootDecls = collectBodyDecls program.Body
     let rootGlobalVars =
         match program.Kind with
-        | Script -> program.Body |> Seq.collect stmtVarDecls |> Set.ofSeq
+        | Script -> collectBodyVarDecls program.Body
         | Module -> Set.empty
     let rootLocals = Set.difference rootDecls rootGlobalVars
     let raw = analyzeFunctionTree nextId rootLocals program.Body
@@ -1468,11 +1749,13 @@ let private analyzeProgram (program: Program) =
 
 let rec private exprValueStackSlots (expr: Expr) =
     let cumulativeMax initial items =
-        items
-        |> List.mapi (fun i item -> initial + i + exprValueStackSlots item)
-        |> function
-            | [] -> initial
-            | values -> List.max values
+        let mutable maxSlots = initial
+        let mutable i = 0
+        for item in items do
+            let slots = initial + i + exprValueStackSlots item
+            if slots > maxSlots then maxSlots <- slots
+            i <- i + 1
+        maxSlots
     match expr with
     | ELiteral _
     | EVar _
@@ -1482,26 +1765,31 @@ let rec private exprValueStackSlots (expr: Expr) =
     | ESequence items ->
         match items with
         | [] -> 1
-        | _ -> items |> List.map exprValueStackSlots |> List.max
+        | _ ->
+            let mutable maxSlots = 1
+            for item in items do
+                let slots = exprValueStackSlots item
+                if slots > maxSlots then maxSlots <- slots
+            maxSlots
     | EObject props ->
         match tryStaticObjectLiteralNames props with
         | Some _ ->
-            props
-            |> List.mapi (fun i (_, value) -> i + exprValueStackSlots value)
-            |> function
-                | [] -> 1
-                | values -> max 1 (List.max values)
+            let mutable maxSlots = 1
+            let mutable i = 0
+            for _, value in props do
+                let slots = i + exprValueStackSlots value
+                if slots > maxSlots then maxSlots <- slots
+                i <- i + 1
+            maxSlots
         | None ->
-            let propMax =
-                props
-                |> List.map (fun (key, value) ->
+            let mutable maxSlots = 1
+            for key, value in props do
+                let slots =
                     match key with
                     | Computed keyExpr -> max (2 + exprValueStackSlots keyExpr) (3 + exprValueStackSlots value)
-                    | _ -> 2 + exprValueStackSlots value)
-                |> function
-                    | [] -> 1
-                    | values -> List.max values
-            max 1 propMax
+                    | _ -> 2 + exprValueStackSlots value
+                if slots > maxSlots then maxSlots <- slots
+            maxSlots
     | EArray items ->
         max 1 (cumulativeMax 0 items)
     | ERead(baseExpr, Computed key, _) ->
@@ -1556,12 +1844,14 @@ and private stmtValueStackSlots (stmt: Stmt) =
     | SReturn value ->
         value |> Option.map exprValueStackSlots |> Option.defaultValue 1
     | SVarDecl decls ->
-        decls
-        |> List.choose (fun decl -> decl.Value)
-        |> List.map exprValueStackSlots
-        |> function
-            | [] -> 1
-            | values -> List.max values
+        let mutable maxSlots = 1
+        for decl in decls do
+            match decl.Value with
+            | Some expr ->
+                let slots = exprValueStackSlots expr
+                if slots > maxSlots then maxSlots <- slots
+            | None -> ()
+        maxSlots
     | SBlock body
     | SLabel(_, body) ->
         stmtListValueStackSlots body
@@ -1576,33 +1866,29 @@ and private stmtValueStackSlots (stmt: Stmt) =
                 (catchClause |> Option.map (fun c -> max 1 (stmtListValueStackSlots c.Body)) |> Option.defaultValue 1)
                 (finallyBody |> Option.map stmtListValueStackSlots |> Option.defaultValue 1))
     | SSwitch(expr, cases) ->
-        let caseMax =
-            cases
-            |> List.map (fun c ->
-                max
-                    (c.Test |> Option.map (fun test -> 1 + exprValueStackSlots test) |> Option.defaultValue 1)
-                    (stmtListValueStackSlots c.Body))
-            |> function
-                | [] -> 1
-                | values -> List.max values
+        let mutable caseMax = 1
+        for c in cases do
+            let testSlots = c.Test |> Option.map (fun test -> 1 + exprValueStackSlots test) |> Option.defaultValue 1
+            let bodySlots = stmtListValueStackSlots c.Body
+            let slots = max testSlots bodySlots
+            if slots > caseMax then caseMax <- slots
         max (exprValueStackSlots expr) caseMax
     | SLoop(_, init, cond, step, body) ->
-        [ init |> Option.map stmtValueStackSlots |> Option.defaultValue 1
-          cond |> Option.map exprValueStackSlots |> Option.defaultValue 1
-          step |> Option.map exprValueStackSlots |> Option.defaultValue 1
-          stmtListValueStackSlots body ]
-        |> List.max
+        let initSlots = init |> Option.map stmtValueStackSlots |> Option.defaultValue 1
+        let condSlots = cond |> Option.map exprValueStackSlots |> Option.defaultValue 1
+        let stepSlots = step |> Option.map exprValueStackSlots |> Option.defaultValue 1
+        max initSlots (max condSlots (max stepSlots (stmtListValueStackSlots body)))
     | SFunctionDecl _
     | SBreak _
     | SContinue _
     | SExportNamed _ -> 1
 
 and private stmtListValueStackSlots (stmts: Stmt list) =
-    stmts
-    |> List.map stmtValueStackSlots
-    |> function
-        | [] -> 1
-        | values -> List.max values
+    let mutable maxSlots = 1
+    for stmt in stmts do
+        let slots = stmtValueStackSlots stmt
+        if slots > maxSlots then maxSlots <- slots
+    maxSlots
 
 let private taggedLiteralBits = function
     | LUndefined -> Some(int64 Js.Value.Tagged.jsUndefined)
@@ -1613,6 +1899,9 @@ let private taggedLiteralBits = function
     | _ -> None
 
 let private getNameSymbol (value: string) =
+    // Keep the diagnostics hash table warm even when this name is used by a
+    // non-IC property path.
+    Js.Runtime.StructuredClone.registerPropertyName value
     Js.Runtime.NameSymbols.internName value
 
 let private getPropertyNameOffset (value: string) =
@@ -1623,6 +1912,26 @@ let private getInternedStringBits (value: string) =
 
 let private getPropertyNameHash (value: string) =
     Js.Runtime.Builtins.hashPropertyName value
+
+let private emitTypeErrorDiagFromICSlot (buf: CodeBuffer) (reason: int64) =
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 8L)))
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)))
+    buf.Emit(X64.movImm64 Reg.RCX (uint64 reason))
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)))
+    buf.Emit(movMemReg Reg.RDX Reg.RDI)
+
+let private emitTypeErrorDiagFromNameEntry (buf: CodeBuffer) (reason: int64) =
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.R11 (sbyte nameEntryHashOffset))
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 8L)))
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)))
+    buf.Emit(X64.movImm64 Reg.RCX (uint64 reason))
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)))
+    buf.Emit(movMemReg Reg.RDX Reg.RDI)
 
 /// Per-name IC slot table.  Reads and writes for the same property name share
 /// a single slot — reads populate it via ic_slow_get, writes can then use it
@@ -1901,7 +2210,15 @@ let private baselineV4TraceExecKindMatches kind =
 
 let private tracePositionCallback (ftIdx: int64) (site: int64) (kind: int64) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx) ftIdx
-    Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition (int ftIdx) (int site) (traceKindName kind)
+    let kindName = traceKindName kind
+    Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition (int ftIdx) (int site) kindName
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_EXEC_RUNTIME") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" ->
+        eprintfn "[b4-trace-run] ft=%d site=%d kind=%s" ftIdx site kindName
+    | _ -> ()
     0L
 
 let private getTracePositionCallbackPtr () =
@@ -2002,6 +2319,58 @@ let private emitTracePositionInlineDetail (emitter: ThreadedEmitter) kind detail
 
 let private emitTracePositionInline (emitter: ThreadedEmitter) kind =
     emitTracePositionInlineDetail emitter kind None
+
+let private baselineV4TraceMethodNameMatches (name: string) =
+    let raw = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_METHOD_NAME")
+    if System.String.IsNullOrWhiteSpace raw then false
+    else
+        raw.Split([|','; ' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+        |> Array.exists (fun part ->
+            let part = part.Trim()
+            part = "*" || System.String.Equals(part, name, System.StringComparison.Ordinal))
+
+let private baselineV4TraceMethodRuntimeEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_METHOD_RUNTIME") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" -> true
+    | _ -> false
+
+let private tryStaticPropertyName = function
+    | Named name
+    | Computed(ELiteral(LString name)) -> Some name
+    | _ -> None
+
+let private emitTraceMethodCallIfNeeded (emitter: ThreadedEmitter) (key: PropertyKey) (baseExpr: Expr) (argCount: int) =
+    match tryStaticPropertyName key with
+    | Some methodName when baselineV4TraceMethodNameMatches methodName ->
+        let site = emitter.NextTraceSite
+        emitter.NextTraceSite <- site + 1
+        let ftIdx = emitter.FunctionIndex |> Option.defaultValue -1
+        if baselineV4TraceExecMapEnabled () && baselineV4TraceExecMapSiteMatches site then
+            eprintfn
+                "[b4-trace-method-site] ft=%d name=%s site=%d method=%s offset=%d argc=%d receiver=%s"
+                ftIdx
+                emitter.FunctionName
+                site
+                methodName
+                emitter.Buffer.Position
+                argCount
+                (previewTraceDetail (sprintf "%A" baseExpr))
+        if baselineV4TraceMethodRuntimeEnabled () && baselineV4TraceExecCodeSiteMatches site then
+            let callbackPtr = getTracePositionCallbackPtr ()
+            emitter.Buffer.Emit(X64.push Reg.RBX)
+            emitter.Buffer.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+            emitter.Buffer.Emit(andImm32 Reg.RSP -16)
+            emitter.Buffer.Emit(X64.movImm64 Reg.RDI (uint64 (int64 ftIdx)))
+            emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (int64 site)))
+            emitter.Buffer.Emit(X64.movImm64 Reg.RDX 20UL)
+            emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+            emitter.Buffer.Emit(X64.callReg Reg.RAX)
+            emitter.Buffer.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+            emitter.Buffer.Emit(X64.pop Reg.RBX)
+    | _ -> ()
 
 let private compileBuiltinCall1RaxWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -2248,6 +2617,66 @@ let private compileActivationStub (jit: JitCompiler) (ftIdx: int) (actualAddr: i
     buf.Emit(X64.movImm64 Reg.RAX (uint64 actualAddr))
     buf.Emit(jmpReg Reg.RAX)
     int64 (jit.WriteCode(buf.ToArray()))
+
+let private refreshLazyJsCallFrameHeapPointers (framePtr: nativeint) =
+    if framePtr <> nativeint 0 then
+        let heapBase =
+            nativeint (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.HeapBase))
+        let refreshSlot (slotPtr: nativeint) =
+            let mutable v = Marshal.ReadInt64(slotPtr)
+            if v <> 0L && (v &&& 7L) = 0L then
+                let mutable abs = heapBase + nativeint v
+                let mutable keepGoing = true
+                while keepGoing do
+                    let tag = Marshal.ReadByte(abs)
+                    if tag = 7uy then
+                        let moved = int64 (Marshal.ReadInt32(abs + 4n))
+                        Marshal.WriteInt64(slotPtr, moved)
+                        v <- moved
+                        abs <- heapBase + nativeint moved
+                    else
+                        keepGoing <- false
+
+        // JsCall frame at framePtr:
+        // [0] retaddr, [8] thisArg, [16] argCount, [24] env/arg0, [32] arg1...
+        refreshSlot (framePtr + 8n)
+        let argCount = Marshal.ReadInt64(framePtr + 16n)
+        for i in 0L .. argCount - 1L do
+            refreshSlot (framePtr + 24n + nativeint (i * 8L))
+
+let private forceMinorGcInLazyCallbackForTesting (framePtr: nativeint) =
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_LAZY_FORCE_GC_IN_CALLBACK") = "1" then
+        let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()
+        if gcAddr <> 0L then
+            let frameRootSlots = ResizeArray<nativeint>()
+            if framePtr <> nativeint 0 then
+                frameRootSlots.Add(framePtr + 8n)
+                let argCount = Marshal.ReadInt64(framePtr + 16n)
+                if argCount > 0L && argCount < 4096L then
+                    for i in 0L .. argCount - 1L do
+                        frameRootSlots.Add(framePtr + 24n + nativeint (i * 8L))
+            let roots =
+                frameRootSlots
+                |> Seq.map Marshal.ReadInt64
+                |> Seq.toArray
+            let rootStart =
+                if roots.Length = 0 then -1
+                else Js.Runtime.Roots.pushTemporaryRoots roots
+            try
+                Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.GcRootSpillBase) 0L
+                Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.GcRootSpillCount) 0L
+                let del = Marshal.GetDelegateForFunctionPointer<BaselineV4GcTrampolineFunc>(nativeint gcAddr)
+                del.Invoke(0L, 0L) |> ignore
+                Js.Runtime.Heap.get().SyncWithNativeYoungState(
+                    Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.YoungFromBase),
+                    Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr))
+                if rootStart >= 0 then
+                    let updated = Js.Runtime.Roots.readTemporaryRoots rootStart roots.Length
+                    for i = 0 to updated.Length - 1 do
+                        Marshal.WriteInt64(frameRootSlots.[i], updated.[i])
+            finally
+                if rootStart >= 0 then
+                    Js.Runtime.Roots.popTemporaryRoots rootStart
 
 let private compilePushI64Word (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -2767,6 +3196,7 @@ let private compileNamedReadWord (jit: JitCompiler) =
     let throwPos = buf.Position
     patchRel32 buf jeUndefinedPatch throwPos
     patchRel32 buf jeNullPatch throwPos
+    emitTypeErrorDiagFromNameEntry buf 4L
     buf.Emit(X64.push Reg.RDI)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 typeErrorThrowAddr))
     buf.Emit(X64.callReg Reg.RAX)
@@ -2958,6 +3388,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let throwPos = buf.Position
     patchRel32 buf jeUndefinedPatch throwPos
     patchRel32 buf jeNullPatch throwPos
+    emitTypeErrorDiagFromICSlot buf 1L
     buf.Emit(X64.push Reg.RDI)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 typeErrorThrowAddr))
     buf.Emit(X64.callReg Reg.RAX)
@@ -3004,6 +3435,7 @@ let private compileMethodNamedReadWord (jit: JitCompiler) =
     let throwPos = buf.Position
     patchRel32 buf jeUndefinedPatch throwPos
     patchRel32 buf jeNullPatch throwPos
+    emitTypeErrorDiagFromNameEntry buf 5L
     buf.Emit(X64.push Reg.RDI)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 typeErrorThrowAddr))
     buf.Emit(X64.callReg Reg.RAX)
@@ -3181,6 +3613,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let throwPos = buf.Position
     patchRel32 buf jeUndefinedPatch throwPos
     patchRel32 buf jeNullPatch throwPos
+    emitTypeErrorDiagFromICSlot buf 2L
     buf.Emit(X64.push Reg.RDI)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 typeErrorThrowAddr))
     buf.Emit(X64.callReg Reg.RAX)
@@ -3251,6 +3684,7 @@ let private emitReferenceErrorIfMissingGlobal (buf: CodeBuffer) =
     buf.Emit(X64.shlImm Reg.RAX 4)
     buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(movMemDisp32Reg Reg.R14 runtimeScratchRoot3Disp Reg.RDI)
     buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R14 globalThisDisp)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 0 2 "js_in"
@@ -3274,6 +3708,8 @@ let private emitReferenceErrorIfMissingGlobal (buf: CodeBuffer) =
 
     let bindingExistsPos = buf.Position
     patchRel32 buf jneBindingExistsPatch bindingExistsPos
+    buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 runtimeScratchRoot3Disp Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
 
     let valueFoundPos = buf.Position
@@ -3687,6 +4123,38 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     for p in slowPatches do patchRel32 buf p slowPos
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+
+    let genericGetPatches = System.Collections.Generic.List<int>()
+    let jumpGenericGetIfNotEqual () =
+        buf.Emit(X64.jneRel32 0)
+        genericGetPatches.Add(buf.Position - 4)
+    let jumpGenericGetIfEqual () =
+        buf.Emit(X64.jeRel32 0)
+        genericGetPatches.Add(buf.Position - 4)
+
+    // String-key dynamic reads should share the named-read path so Proxy
+    // accessors/traps are invoked for obj["dash-case"] just like obj.camelCase.
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    jumpGenericGetIfNotEqual ()
+    buf.Emit(X64.testRegReg Reg.RSI Reg.RSI)
+    jumpGenericGetIfEqual ()
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RSI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    buf.Emit(andImm32 Reg.RCX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    jumpGenericGetIfNotEqual ()
+
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 16 2 "baseline_named_get"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.jmpRel32 0)
+    let namedGetDonePatch = buf.Position - 4
+
+    let genericGetPos = buf.Position
+    for p in genericGetPatches do patchRel32 buf p genericGetPos
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
@@ -3696,6 +4164,10 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitInvokeAccessorGetterIfNeeded buf 16
+
+    let getDonePos = buf.Position
+    patchRel32 buf namedGetDonePatch getDonePos
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -3711,6 +4183,36 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
 
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
+
+    let genericMethodGetPatches = System.Collections.Generic.List<int>()
+    let jumpGenericMethodGetIfNotEqual () =
+        buf.Emit(X64.jneRel32 0)
+        genericMethodGetPatches.Add(buf.Position - 4)
+    let jumpGenericMethodGetIfEqual () =
+        buf.Emit(X64.jeRel32 0)
+        genericMethodGetPatches.Add(buf.Position - 4)
+
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    jumpGenericMethodGetIfNotEqual ()
+    buf.Emit(X64.testRegReg Reg.RSI Reg.RSI)
+    jumpGenericMethodGetIfEqual ()
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RSI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    buf.Emit(andImm32 Reg.RCX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    jumpGenericMethodGetIfNotEqual ()
+
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 2 "baseline_named_get"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.jmpRel32 0)
+    let namedMethodGetDonePatch = buf.Position - 4
+
+    let genericMethodGetPos = buf.Position
+    for p in genericMethodGetPatches do patchRel32 buf p genericMethodGetPos
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.push Reg.R13)
     buf.Emit(X64.push Reg.RSI)
@@ -3720,6 +4222,10 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.RSP 16)
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitInvokeAccessorGetterIfNeeded buf 0
+
+    let methodGetDonePos = buf.Position
+    patchRel32 buf namedMethodGetDonePatch methodGetDonePos
     emitResultWithReceiver ()
     int64 (jit.WriteCode(buf.ToArray()))
 
@@ -3775,6 +4281,40 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
+
+    let genericSetPatches = System.Collections.Generic.List<int>()
+    let jumpGenericSetIfNotEqual () =
+        buf.Emit(X64.jneRel32 0)
+        genericSetPatches.Add(buf.Position - 4)
+    let jumpGenericSetIfEqual () =
+        buf.Emit(X64.jeRel32 0)
+        genericSetPatches.Add(buf.Position - 4)
+
+    // String-key dynamic writes should share the named-set path so Proxy
+    // traps/accessor setters are invoked for obj["dash-case"] writes.
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    jumpGenericSetIfNotEqual ()
+    buf.Emit(X64.testRegReg Reg.RSI Reg.RSI)
+    jumpGenericSetIfEqual ()
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RSI)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+    buf.Emit(andImm32 Reg.RCX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    jumpGenericSetIfNotEqual ()
+
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 24 3 "baseline_named_set"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 16y)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    let genericSetPos = buf.Position
+    for p in genericSetPatches do patchRel32 buf p genericSetPos
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
@@ -4129,7 +4669,6 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
 
 let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let prototypeName = getInternedStringBits "prototype"
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
     buf.Emit(X64.addImm32 Reg.R10 4)
@@ -4195,40 +4734,14 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.R13 Reg.R11)
     buf.Emit(X64.addImm32 Reg.R13 16)
 
-    // proto = ctor.prototype
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -24y)
-    buf.Emit(X64.movImm64 Reg.RSI (uint64 prototypeName))
+    // Construct through the shared runtime path so bound functions and
+    // Reflect.construct use the same receiver/prototype semantics.
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -24y) // ctor
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)  // argsArray
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
+    emitRootedRawBuiltinCall buf 0 3 "js_construct_apply"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(movMemDisp8Reg Reg.R13 -16y Reg.RAX)
-
-    // newThis = obj_create(proto)
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 1 "obj_create"
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(movMemDisp8Reg Reg.R13 -16y Reg.RAX)
-
-    // ctorResult = fn_apply(ctor, newThis, argsArray)
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -24y)
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -16y)
-    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 -8y)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 3 "fn_apply"
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(movMemDisp8Reg Reg.R13 -8y Reg.RAX)
-
-    // Return ctorResult when it is object-like, otherwise return newThis.
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 1 "is_ctor_result"
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.cmpImm32 Reg.RAX (int32 Js.Value.Tagged.jsTrue))
-    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 -16y)
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.R13 -8y)
-    buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-    buf.Emit(X64.cmove Reg.RAX Reg.RCX)
     buf.Emit(X64.subImm32 Reg.R13 24)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -6412,16 +6925,45 @@ and private childLayoutForFunction (emitter: ThreadedEmitter) (fn: FuncDef) fall
             emitter.Layout.Children.Length
             emitStack
 
-and private compileFunctionBody
+and private registerDeferredFunctionBody
+    (jit: JitCompiler)
+    (onFunctionCompiled: (int -> FuncDef -> bool -> unit) option)
+    (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
+    (syncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option)
+    (lazyStubBatch: ResizeArray<string * int> option)
+    (deferFunctionBodies: bool)
+    (funcIdx: int)
+    (fn: FuncDef)
+    (layout: FunctionLayout) =
+    let functionName = fn.Name |> Option.defaultValue (sprintf "<b4-lazy-%d>" layout.Id)
+    pendingLazyFunctions.[funcIdx] <- {
+        LazyJit = jit
+        Fn = fn
+        LazyLayout = layout
+        LazyOnFunctionCompiled = onFunctionCompiled
+        LazyShapeRegistry = shapeRegistry
+        LazySyncShapeTable = syncShapeTable
+        LazyDeferFunctionBodies = deferFunctionBodies
+    }
+    match lazyStubBatch with
+    | Some batch -> batch.Add((functionName, funcIdx))
+    | None ->
+        let batch = ResizeArray<string * int>()
+        batch.Add((functionName, funcIdx))
+        installLazyStubsImpl jit batch
+
+and private compileFunctionBodyIntoSlot
     (jit: JitCompiler)
     (onFunctionCompiled: (int -> FuncDef -> bool -> unit) option)
     (profile: CompileProfileAccumulator option)
     (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
+    (syncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option)
+    (lazyStubBatch: ResizeArray<string * int> option)
+    (deferFunctionBodies: bool)
+    (funcIdx: int)
     (fn: FuncDef)
     (layout: FunctionLayout)
     (activationLazy: bool) =
-    let funcIdx = Js.Runtime.FuncTable.allocSlot()
-    onFunctionCompiled |> Option.iter (fun callback -> callback funcIdx fn layout.NeedsEnv)
     let profileEnabled = profile.IsSome
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
     let emitter = {
@@ -6436,6 +6978,9 @@ and private compileFunctionBody
         IsAsyncFunction = fn.Kind = Async
         OnFunctionCompiled = onFunctionCompiled
         ShapeRegistry = shapeRegistry
+        SyncShapeTable = syncShapeTable
+        DeferFunctionBodies = deferFunctionBodies
+        LazyStubBatch = lazyStubBatch
         StackBytes = 0
         StackSizePatches = ResizeArray()
         LocalRootTablePatches = ResizeArray()
@@ -6479,6 +7024,7 @@ and private compileFunctionBody
     emitter.Buffer.Emit(X64.push Reg.R13)
     emitter.Buffer.Emit(X64.push Reg.R14)
     emitter.Buffer.Emit(X64.push Reg.R15)
+    emitStoreCurrentBaselineFtIdxInline emitter funcIdx
     emitReserveStackFrame emitter
     emitInitializeRootMetadata emitter
     emitter.Buffer.Emit(X64.movRegReg Reg.R13 Reg.RSP)
@@ -6489,6 +7035,11 @@ and private compileFunctionBody
     emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP envFrameDisp Reg.RAX)
     emitAllocateEnvInline emitter
     emitInitializeStackLocalsInline emitter
+
+    fn.SelfBinding
+    |> Option.iter (fun name ->
+        emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 32y)
+        emitStoreRaxToBinding emitter name)
 
     fn.Parameters
     |> List.iteri (fun i name ->
@@ -6510,14 +7061,16 @@ and private compileFunctionBody
     let hoistedDecls =
         if emitter.Layout.Children.Length = 0 then [] else hoistedFunctionDecls fn.Body
     if not (List.isEmpty hoistedDecls) then
-        let escapingFunctionRefs = collectEscapingFunctionRefs fn.Body
+        let escapingFunctionRefs =
+            if emitter.DeferFunctionBodies then Set.empty
+            else collectEscapingFunctionRefs fn.Body
         for name, hoistedFn, childIndex in hoistedDecls do
             emitFunctionObjectWithLayout
                 jit
                 emitter
                 hoistedFn
                 (childLayoutForFunction emitter hoistedFn childIndex)
-                (Set.contains name escapingFunctionRefs)
+                (emitter.DeferFunctionBodies || Set.contains name escapingFunctionRefs)
             emitStoreLocalAndDropInline jit emitter name
 
     for stmt in fn.Body do
@@ -6552,6 +7105,46 @@ and private compileFunctionBody
         Js.Runtime.FuncTable.patch funcIdx addr
     funcIdx
 
+and private compileFunctionBody
+    (jit: JitCompiler)
+    (onFunctionCompiled: (int -> FuncDef -> bool -> unit) option)
+    (profile: CompileProfileAccumulator option)
+    (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
+    (syncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option)
+    (lazyStubBatch: ResizeArray<string * int> option)
+    (deferFunctionBodies: bool)
+    (fn: FuncDef)
+    (layout: FunctionLayout)
+    (activationLazy: bool) =
+    let funcIdx = Js.Runtime.FuncTable.allocSlot()
+    onFunctionCompiled |> Option.iter (fun callback -> callback funcIdx fn layout.NeedsEnv)
+    if deferFunctionBodies && activationLazy then
+        registerDeferredFunctionBody
+            jit
+            onFunctionCompiled
+            shapeRegistry
+            syncShapeTable
+            lazyStubBatch
+            deferFunctionBodies
+            funcIdx
+            fn
+            layout
+    else
+        compileFunctionBodyIntoSlot
+            jit
+            onFunctionCompiled
+            profile
+            shapeRegistry
+            syncShapeTable
+            lazyStubBatch
+            deferFunctionBodies
+            funcIdx
+            fn
+            layout
+            activationLazy
+        |> ignore
+    funcIdx
+
 and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (childLayout: FunctionLayout) (activationLazy: bool) =
     let funcIdx =
         compileFunctionBody
@@ -6559,6 +7152,9 @@ and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEm
             emitter.OnFunctionCompiled
             emitter.Profile
             emitter.ShapeRegistry
+            emitter.SyncShapeTable
+            emitter.LazyStubBatch
+            emitter.DeferFunctionBodies
             fn
             childLayout
             activationLazy
@@ -6712,6 +7308,7 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         emitThreadedCall emitter (getForceMinorGcWord jit)
     | ECall(ERead(baseExpr, key, false), Some _, args, Method, _isOptional) ->
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
+        emitTraceMethodCallIfNeeded emitter key baseExpr args.Length
         match key with
         | Named name when baselineV4MonoICEnabled () ->
             let icSlotAddr = getOrAllocNamedICSlot name
@@ -7205,10 +7802,9 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         emitExpr jit emitter expr
         emitDropInline emitter
 
-let compileProgramWithTierUpRegistration
+let compileProgramWithOptions
     (jit: JitCompiler)
-    (onFunctionCompiled: (int -> FuncDef -> bool -> unit) option)
-    (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
+    (options: CompileOptions)
     (program: Program)
     : CompileResult =
     let profileEnabled = baselineV4ProfileEnabled()
@@ -7225,6 +7821,7 @@ let compileProgramWithTierUpRegistration
             }
         else
             None
+    let lazyStubBatch = ResizeArray<string * int>()
     let layout, analyzeTicks = measureTicks profileEnabled (fun () -> analyzeProgram program)
     let valueStackSlots, stackSlotsTicks =
         measureTicks profileEnabled (fun () -> stmtListValueStackSlots program.Body)
@@ -7238,8 +7835,11 @@ let compileProgramWithTierUpRegistration
         FunctionIndex = None
         Parameters = []
         IsAsyncFunction = false
-        OnFunctionCompiled = onFunctionCompiled
-        ShapeRegistry = shapeRegistry
+        OnFunctionCompiled = options.OnFunctionCompiled
+        ShapeRegistry = options.ShapeRegistry
+        SyncShapeTable = options.SyncShapeTable
+        DeferFunctionBodies = options.DeferFunctionBodies
+        LazyStubBatch = Some lazyStubBatch
         StackBytes = 0
         StackSizePatches = ResizeArray()
         LocalRootTablePatches = ResizeArray()
@@ -7275,6 +7875,7 @@ let compileProgramWithTierUpRegistration
             emitter.Buffer.Emit(X64.push Reg.R15)
             emitter.Buffer.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
             emitter.Buffer.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
+            emitStoreCurrentBaselineFtIdxInline emitter -1
             emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.R14 entryRBPDisp)
             emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX 0)
             emitter.Buffer.Emit(X64.cmove Reg.RAX Reg.RBP)
@@ -7292,14 +7893,16 @@ let compileProgramWithTierUpRegistration
             let hoistedDecls =
                 if emitter.Layout.Children.Length = 0 then [] else hoistedFunctionDecls program.Body
             if not (List.isEmpty hoistedDecls) then
-                let escapingFunctionRefs = collectEscapingFunctionRefs program.Body
+                let escapingFunctionRefs =
+                    if emitter.DeferFunctionBodies then Set.empty
+                    else collectEscapingFunctionRefs program.Body
                 for name, hoistedFn, childIndex in hoistedDecls do
                     emitFunctionObjectWithLayout
                         jit
                         emitter
                         hoistedFn
                         (childLayoutForFunction emitter hoistedFn childIndex)
-                        (Set.contains name escapingFunctionRefs)
+                        (emitter.DeferFunctionBodies || Set.contains name escapingFunctionRefs)
                     emitStoreLocalInline emitter name
                     if program.Kind = Script then emitGlobalNamedStore jit emitter name
                     else emitGlobalNamedStoreIfNeeded jit emitter name
@@ -7358,6 +7961,7 @@ let compileProgramWithTierUpRegistration
                     | None -> []
             }
         | None -> emptyCompileProfile
+    installLazyStubsImpl jit lazyStubBatch
     {
         Code = code
         AddrPatches = patches
@@ -7365,6 +7969,169 @@ let compileProgramWithTierUpRegistration
         UnsupportedCount = emitter.UnsupportedCount
         Profile = profile
     }
+
+let private baselineV4LazyTraceEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_LAZY_TRACE") = "1"
+
+type BaselineV4LazyCompileMetrics = {
+    Count: int64
+    Ticks: int64
+}
+
+let mutable private baselineV4LazyCompileCount = 0L
+let mutable private baselineV4LazyCompileTicks = 0L
+
+let readBaselineV4LazyCompileMetrics () =
+    { Count = System.Threading.Interlocked.Read(&baselineV4LazyCompileCount)
+      Ticks = System.Threading.Interlocked.Read(&baselineV4LazyCompileTicks) }
+
+let lazyCompileTicksToMs ticks =
+    ticks * 1000L / Stopwatch.Frequency
+
+let private baselineV4LazyCompile (ftIdx: int32) (framePtr: nativeint) =
+    let idx = int ftIdx
+    try
+        match pendingLazyFunctions.TryGetValue idx with
+        | false, _ -> ()
+        | true, pending ->
+            Js.Runtime.Heap.syncWithJitAllocPtr
+                (Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr))
+            let startShapeCounter =
+                pending.LazyShapeRegistry
+                |> Option.map (fun registry ->
+                    let currentShapeCount =
+                        Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+                    registry.SyncCounter(currentShapeCount)
+                    registry.NextCounter)
+
+            let childLazyStubs = ResizeArray<string * int>()
+            let sw = Stopwatch.StartNew()
+            compileFunctionBodyIntoSlot
+                pending.LazyJit
+                pending.LazyOnFunctionCompiled
+                None
+                pending.LazyShapeRegistry
+                pending.LazySyncShapeTable
+                (Some childLazyStubs)
+                pending.LazyDeferFunctionBodies
+                idx
+                pending.Fn
+                pending.LazyLayout
+                false
+            |> ignore
+
+            match pending.LazyShapeRegistry, pending.LazySyncShapeTable, startShapeCounter with
+            | Some registry, Some sync, Some start when registry.NextCounter <> start -> sync registry
+            | _ -> ()
+            installLazyStubsImpl pending.LazyJit childLazyStubs
+            pendingLazyFunctions.Remove idx |> ignore
+            let activationCounterAddr = Js.Runtime.FuncTable.activationCountAddress()
+            Marshal.WriteInt64(activationCounterAddr, Marshal.ReadInt64(activationCounterAddr) + 1L)
+            let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
+            Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) newAllocPtr
+            forceMinorGcInLazyCallbackForTesting framePtr
+            let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
+            Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) newAllocPtr
+            refreshLazyJsCallFrameHeapPointers framePtr
+            System.Threading.Interlocked.Increment(&baselineV4LazyCompileCount) |> ignore
+            System.Threading.Interlocked.Add(&baselineV4LazyCompileTicks, sw.ElapsedTicks) |> ignore
+            if baselineV4LazyTraceEnabled() then
+                let name = pending.Fn.Name |> Option.defaultValue (sprintf "<b4-lazy-%d>" pending.LazyLayout.Id)
+                eprintfn
+                    "[baseline-v4-lazy] compiled ftIdx=%d name=%s elapsed=%dms childStubs=%d"
+                    idx
+                    name
+                    sw.ElapsedMilliseconds
+                    childLazyStubs.Count
+    with ex ->
+        eprintfn "[baseline-v4-lazy] fatal ftIdx=%d: %s" idx (ex.ToString())
+        System.Environment.FailFast(sprintf "BaselineV4 lazy compile failed for ftIdx=%d" idx, ex)
+
+let private ensureBaselineV4LazyCompileDelegate () =
+    if obj.ReferenceEquals(baselineV4LazyCompileDelegate, null) then
+        baselineV4LazyCompileDelegate <- BaselineV4LazyCompileDelegate(baselineV4LazyCompile)
+        baselineV4LazyCompileHandle <-
+            Some(System.Runtime.InteropServices.GCHandle.Alloc(baselineV4LazyCompileDelegate))
+    baselineV4LazyCompileDelegate
+
+let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: ResizeArray<string * int>) =
+    let entries =
+        deferrableIndices
+        |> Seq.distinctBy snd
+        |> Seq.filter (fun (_, ftIdx) -> pendingLazyFunctions.ContainsKey ftIdx)
+        |> Seq.sortBy snd
+        |> Seq.toList
+    if not entries.IsEmpty then
+        let buf = CodeBuffer()
+        let stubPositions = Dictionary<int, int>()
+        for _, ftIdx in entries do
+            let stubPos = buf.Position
+            stubPositions.[ftIdx] <- stubPos
+            buf.Emit([| 0xBFuy |])
+            buf.Emit(BitConverter.GetBytes(int32 ftIdx))
+            buf.Emit(X64.jmpRel32 0)
+
+        let sharedBodyPos = buf.Position
+        for _, ftIdx in entries do
+            let stubJmpPos = stubPositions.[ftIdx] + 5
+            let rel = sharedBodyPos - (stubJmpPos + 5)
+            buf.PatchInt32(stubJmpPos + 1, int32 rel)
+
+        buf.Emit(X64.push Reg.RBX)
+        buf.Emit(X64.push Reg.RBP)
+        buf.Emit(X64.push Reg.R12)
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.R14)
+        buf.Emit(X64.push Reg.R15)
+        buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+        buf.Emit([| 0x41uy; 0x89uy; modrm 0b11 (Reg.low3 Reg.RDI) (Reg.low3 Reg.R15) |])
+        buf.Emit(X64.movRegReg Reg.RAX Reg.RSP)
+        buf.Emit(andImm32 Reg.RAX 15)
+        buf.Emit(subRegReg Reg.RSP Reg.RAX)
+        buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+        buf.Emit(X64.addImm32 Reg.RSI 48)
+        let callbackPtr = Marshal.GetFunctionPointerForDelegate(ensureBaselineV4LazyCompileDelegate())
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 callbackPtr))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+        buf.Emit([| 0x44uy; 0x89uy; modrm 0b11 (Reg.low3 Reg.R15) (Reg.low3 Reg.RAX) |])
+        buf.Emit(X64.pop Reg.R15)
+        buf.Emit(X64.pop Reg.R14)
+        buf.Emit(X64.pop Reg.R13)
+        buf.Emit(X64.pop Reg.R12)
+        buf.Emit(X64.pop Reg.RBP)
+        buf.Emit(X64.pop Reg.RBX)
+        buf.Emit(X64.shlImm Reg.RAX 3)
+        buf.Emit(X64.movImm64 Reg.RCX (uint64 (Js.Runtime.FuncTable.baseAddress())))
+        buf.Emit(X64.addRegReg Reg.RAX Reg.RCX)
+        buf.Emit(movRegMem Reg.RAX Reg.RAX)
+        buf.Emit(jmpReg Reg.RAX)
+
+        let codeBase = jit.WriteCode(buf.ToArray())
+        for _, ftIdx in entries do
+            let stubAddr = int64 codeBase + int64 stubPositions.[ftIdx]
+            Js.Runtime.FuncTable.patch ftIdx stubAddr
+        if baselineV4LazyTraceEnabled() then
+            eprintfn
+                "[baseline-v4-lazy] installed stubs=%d bytes=%d base=0x%X"
+                entries.Length
+                buf.Position
+                codeBase
+
+do installLazyStubsImpl <- compileBaselineV4LazyStubs
+
+let compileProgramWithTierUpRegistration
+    (jit: JitCompiler)
+    (onFunctionCompiled: (int -> FuncDef -> bool -> unit) option)
+    (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
+    (program: Program)
+    : CompileResult =
+    compileProgramWithOptions
+        jit
+        { defaultCompileOptions with
+            OnFunctionCompiled = onFunctionCompiled
+            ShapeRegistry = shapeRegistry }
+        program
 
 let compileProgram (jit: JitCompiler) (program: Program) : CompileResult =
     compileProgramWithTierUpRegistration jit None None program

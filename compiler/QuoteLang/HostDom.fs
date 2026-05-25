@@ -60,6 +60,7 @@ let attributeNameChain (_node: NodeHandle) (_index: int64) : int64 = failwith "Q
 let innerHtmlChain (_node: NodeHandle) : int64 = failwith "QuoteLang marker"
 let outerHtmlChain (_node: NodeHandle) : int64 = failwith "QuoteLang marker"
 let getStylePropertyChain (_node: NodeHandle) (_name: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
+let getComputedStylePropertyChain (_node: NodeHandle) (_name: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
 let hasClass (_node: NodeHandle) (_className: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
 let addClass (_node: NodeHandle) (_className: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
 let removeClass (_node: NodeHandle) (_className: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"

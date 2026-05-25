@@ -361,11 +361,22 @@ let private dataPropertyFlagsExpr writable enumerable configurable =
         ])
 
 let private defineDataPropertyWithFlagsExpr target name value flags =
+    match flags with
+    | HL.Lit(HL.LInt 7L) ->
+        HL.Seq(
+            HL.Builtin("obj_define_own_data_by_name", [target; name; value]),
+            value)
+    | _ ->
+        HL.Seq(
+            HL.Builtin("obj_define_own_data_by_name", [target; name; value]),
+            HL.Seq(
+                HL.Builtin("obj_set_prop_flags", [target; name; flags]),
+                value))
+
+let private defineBootstrapDataPropertyExpr target name value =
     HL.Seq(
         HL.Builtin("obj_define_own_data_by_name", [target; name; value]),
-        HL.Seq(
-            HL.Builtin("obj_set_prop_flags", [target; name; flags]),
-            value))
+        value)
 
 let private definePropertyValueExpr
     (target: HL.Expr)
@@ -393,7 +404,7 @@ let private defineDataPropertyExpr target name value =
 
 let private defineMethodPropertyExpr target name value =
     HL.Seq(
-        defineDataPropertyExpr target name value,
+        defineBootstrapDataPropertyExpr target name value,
         HL.Seq(
             HL.Builtin("obj_set_prop_flags", [target; name; intLit 5L]),
             target))
@@ -1610,6 +1621,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (valueImp, _, env') = compileExpr env valueExpr
         (HL.Builtin("to_string", [valueImp]), TInt64, env')
 
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "objectToStringTag" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("obj_tostring_tag", [valueImp]), TInt64, env')
+
     | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "JsHeap" mi && mi.Name = "concat" ->
         let (leftImp, _, env') = compileExpr env leftExpr
         let (rightImp, _, env'') = compileExpr env' rightExpr
@@ -1618,7 +1633,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "JsHeap" mi && mi.Name = "strictEquals" ->
         let (leftImp, _, env') = compileExpr env leftExpr
         let (rightImp, _, env'') = compileExpr env' rightExpr
-        (HL.Builtin("strict_eq_slow", [leftImp; rightImp]), TInt64, env'')
+        (HL.Builtin("strictEqual", [leftImp; rightImp]), TInt64, env'')
 
     | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "JsHeap" mi && mi.Name = "sameValue" ->
         let (leftImp, _, env') = compileExpr env leftExpr
@@ -1848,6 +1863,18 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (prototypeImp, _, env') = compileExpr env prototypeExpr
         (HL.Builtin("obj_create", [prototypeImp]), TInt64, env')
 
+    | Call(None, mi, [targetExpr; handlerExpr; getTrapExpr; setTrapExpr; hasTrapExpr]) when isModuleCall "JsHeap" mi && mi.Name = "proxyCreate" ->
+        let (targetImp, _, env') = compileExpr env targetExpr
+        let (handlerImp, _, env'') = compileExpr env' handlerExpr
+        let (getTrapImp, _, env''') = compileExpr env'' getTrapExpr
+        let (setTrapImp, _, env'''') = compileExpr env''' setTrapExpr
+        let (hasTrapImp, _, env''''') = compileExpr env'''' hasTrapExpr
+        (HL.Builtin("proxy_create", [targetImp; handlerImp; getTrapImp; setTrapImp; hasTrapImp]), TInt64, env''''')
+
+    | Call(None, mi, [objExpr]) when isModuleCall "JsHeap" mi && mi.Name = "proxyTarget" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        (HL.Builtin("proxy_get_target", [objImp]), TInt64, env')
+
     | Call(None, mi, [objExpr]) when isModuleCall "JsHeap" mi && mi.Name = "prototypeOf" ->
         let (objImp, _, env') = compileExpr env objExpr
         (HL.Builtin("obj_get_prototype", [objImp]), TInt64, env')
@@ -1948,6 +1975,16 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arrayImp, _, env') = compileExpr env arrayExpr
         let (indexImp, _, env'') = compileExpr env' indexExpr
         (HL.Builtin("js_array_get_index", [arrayImp; indexImp]), TInt64, env'')
+
+    | Call(None, mi, [arrayExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayHasIndex" ->
+        let (arrayImp, _, env') = compileExpr env arrayExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("arr_has_index", [arrayImp; mkSmiExpr indexImp]), TInt64, env'')
+
+    | Call(None, mi, [arrayExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arraySetHole" ->
+        let (arrayImp, _, env') = compileExpr env arrayExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("arr_set", [arrayImp; mkSmiExpr indexImp; HL.Lit(HL.LInt 7L)]), TInt64, env'')
 
     | Call(None, mi, [arrayExpr; indexExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arraySet" ->
         let (arrayImp, _, env') = compileExpr env arrayExpr
@@ -2322,6 +2359,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (nodeImp, _, env') = compileExpr env nodeExpr
         let (nameChainImp, _, env'') = compileExpr env' nameChainExpr
         (HL.Builtin("browser_dom_get_style_property_chain", [mkSmiExpr nodeImp; mkSmiExpr nameChainImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; nameChainExpr]) when isModuleCall "HostDom" mi && mi.Name = "getComputedStylePropertyChain" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (nameChainImp, _, env'') = compileExpr env' nameChainExpr
+        (HL.Builtin("browser_dom_get_computed_style_property_chain", [mkSmiExpr nodeImp; mkSmiExpr nameChainImp]) |> decodeSmiExpr, TInt64, env'')
 
     | Call(None, mi, [nodeExpr; classChainExpr]) when isModuleCall "HostDom" mi && mi.Name = "hasClass" ->
         let (nodeImp, _, env') = compileExpr env nodeExpr
