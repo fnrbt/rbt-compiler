@@ -13,6 +13,7 @@ module JsObjectDef = Js.QuoteLang.JsObjectDef
 
 type PromiseBrand = PromiseBrand
 type PromiseReactionBrand = PromiseReactionBrand
+type PromiseCapabilityBrand = PromiseCapabilityBrand
 type PromiseSettledResultBrand = PromiseSettledResultBrand
 type PromiseRejectionEventBrand = PromiseRejectionEventBrand
 
@@ -337,6 +338,25 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     rejectPromise promise (JsHeap.takeException()) |> ignore
             promise
 
+        and promiseWithResolvers (_thisArg: JsHeap.Value) =
+            let promise = makePromise 0L (JsHeap.undefined())
+            let resolveCallback (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+                resolvePromise promise value |> ignore
+                JsHeap.undefined()
+            let rejectCallback (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
+                rejectPromise promise reason |> ignore
+                JsHeap.undefined()
+            JsObjectDef.defineDefault<PromiseCapabilityBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "promise") promise
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "resolve")
+                    (JsHeap.functionValue resolveCallback (JsHeap.nameLiteral "Promise.withResolvers.resolve"))
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "reject")
+                    (JsHeap.functionValue rejectCallback (JsHeap.nameLiteral "Promise.withResolvers.reject"))
+            ]
+            |> JsObjectDef.value
+
         and promiseResolve (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             if isPromise value then value else makePromise 1L value
 
@@ -517,6 +537,10 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "any")
                 (JsHeap.nameLiteral "Promise.any")
                 promiseAny
+            |> JsClass.defineNamedStaticMethod
+                (JsHeap.nameLiteral "withResolvers")
+                (JsHeap.nameLiteral "Promise.withResolvers")
+                promiseWithResolvers
 
         let promisePrototype =
             promiseClass

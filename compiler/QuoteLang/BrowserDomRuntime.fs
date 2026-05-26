@@ -2951,6 +2951,44 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet animation JsHeap.HiddenSlot.animationFinishToken (JsHeap.int next) |> ignore
             next
 
+        and resetAnimationFinishedPromise (animation: JsHeap.Value) =
+            JsHeap.hiddenSet animation JsHeap.HiddenSlot.animationFinishedResolve (JsHeap.undefined()) |> ignore
+            let promiseCtor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Promise")
+            let promise =
+                if isFunction promiseCtor then
+                    let withResolvers = JsHeap.get promiseCtor (JsHeap.nameLiteral "withResolvers")
+                    if isFunction withResolvers then
+                        let capability = JsHeap.call0 withResolvers promiseCtor
+                        let created = JsHeap.get capability (JsHeap.nameLiteral "promise")
+                        let resolve = JsHeap.get capability (JsHeap.nameLiteral "resolve")
+                        if isFunction resolve then
+                            JsHeap.hiddenSet animation JsHeap.HiddenSlot.animationFinishedResolve resolve |> ignore
+                        if isObjectLike created then created else promiseResolveValue animation
+                    else
+                        promiseResolveValue animation
+                else
+                    promiseResolveValue animation
+            JsHeap.hiddenSet animation JsHeap.HiddenSlot.animationFinishedPromise promise |> ignore
+            JsHeap.defineOwnData animation (JsHeap.nameLiteral "finished") promise |> ignore
+            promise
+
+        and ensureAnimationFinishedPromiseForPlay (animation: JsHeap.Value) =
+            let state = JsHeap.get animation (JsHeap.nameLiteral "playState")
+            let existing = JsHeap.hiddenGet animation JsHeap.HiddenSlot.animationFinishedPromise
+            if not (isObjectLike existing)
+               || state = JsHeap.stringLiteral "idle"
+               || state = JsHeap.stringLiteral "finished" then
+                let promise = resetAnimationFinishedPromise animation
+                JsHeap.set animation (JsHeap.nameLiteral "finished") promise |> ignore
+            JsHeap.undefined()
+
+        and resolveAnimationFinishedPromise (animation: JsHeap.Value) =
+            let resolve = JsHeap.hiddenGet animation JsHeap.HiddenSlot.animationFinishedResolve
+            if isFunction resolve then
+                JsHeap.call1 resolve (JsHeap.undefined()) animation |> ignore
+                JsHeap.hiddenSet animation JsHeap.HiddenSlot.animationFinishedResolve (JsHeap.undefined()) |> ignore
+            JsHeap.undefined()
+
         and queueAnimationFinish (animation: JsHeap.Value) =
             let token = bumpAnimationFinishToken animation
             let delay = animationFinishDueMs animation
@@ -3225,6 +3263,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and animationPlay (thisArg: JsHeap.Value) =
+            ensureAnimationFinishedPromiseForPlay thisArg |> ignore
             animationRegister thisArg |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "running") |> ignore
             queueAnimationFinish thisArg
@@ -3236,6 +3275,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and animationCancel (thisArg: JsHeap.Value) =
             bumpAnimationFinishToken thisArg |> ignore
             animationUnregister thisArg |> ignore
+            resolveAnimationFinishedPromise thisArg |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "idle") |> ignore
             dispatchSimpleEvent thisArg (JsHeap.stringLiteral "cancel") |> ignore
             JsHeap.undefined()
@@ -3244,6 +3284,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             bumpAnimationFinishToken thisArg |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "finished") |> ignore
             animationUnregister thisArg |> ignore
+            resolveAnimationFinishedPromise thisArg |> ignore
             dispatchSimpleEvent thisArg (JsHeap.stringLiteral "finish") |> ignore
             JsHeap.undefined()
 
@@ -3304,7 +3345,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
             |> ignore
             JsHeap.defineOwnData animation (JsHeap.nameLiteral "ready") (promiseResolveValue animation) |> ignore
-            JsHeap.defineOwnData animation (JsHeap.nameLiteral "finished") (promiseResolveValue animation) |> ignore
+            let finishedPromise = resetAnimationFinishedPromise animation
+            JsHeap.set animation (JsHeap.nameLiteral "finished") finishedPromise |> ignore
             animation
 
         and createAnimationObject (effect: JsHeap.Value) (timeline: JsHeap.Value) =

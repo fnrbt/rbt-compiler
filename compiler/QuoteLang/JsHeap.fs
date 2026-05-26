@@ -207,6 +207,8 @@ module HiddenSlot =
     let shadowRoot = 90L
     let shadowHost = 91L
     let shadowMode = 92L
+    let animationFinishedPromise = 93L
+    let animationFinishedResolve = 94L
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"
 let hiddenSet (_obj: Value) (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
