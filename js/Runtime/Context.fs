@@ -749,6 +749,10 @@ type NamedICData =
     val mutable NameMagic: int32
     val mutable PropHash: int64
 
+module ICGuardSentinel =
+    [<Literal>]
+    let StringPrimitivePrototype = 0x53545201L
+
 /// IC state constants
 module ICState =
     let Uninitialized = 0

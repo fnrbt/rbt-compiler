@@ -372,6 +372,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let companionObjSize1 = (8L + companionSlots1 * 4L + 7L) &&& ~~~7L
     let icSlowCounterAddr = builtinPerfAddr 0
     let perfEnabledAddr = builtinPerfEnabledAddr
+    let stringPrimitiveProtoGuardId = ICGuardSentinel.StringPrimitivePrototype
 
     let maxPB = int64 MaxPropsPerBlock  // max properties per block before link
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
@@ -402,6 +403,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             // protoOff = -1 means use earlyResult directly
             // protoOff = -2 means fall through to own-property scan below
             let mutable protoOff = -2L
+            let mutable protoCacheGuardId = 0L
             let mutable earlyResult = 3L
 
             if objTag <> 0L then
@@ -473,6 +475,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         earlyResult <- (strLen <<< 3) ||| 1L
                         protoOff <- -1L
                     else
+                        protoCacheGuardId <- stringPrimitiveProtoGuardId
                         protoOff <- stringProtoOffset
                 elif tag = 0L then
                     protoOff <- numberProtoOffset  // HeapNumber
@@ -543,6 +546,21 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 chainResult <- 0x7L
                             else
                                 chainResult <- pFound
+                                if icAddrOk <> 0L && protoCacheGuardId <> 0L then
+                                    let mutable cellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
+                                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                                    let cellVal =
+                                        if cellIdx > 0L then int64 (load32i(vcBase + cellIdx))
+                                        else 0L
+                                    if cellVal <= 0L then
+                                        cellIdx <- load64i(ctxAddr + nextValidityCellOffset)
+                                        store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
+                                        store32i(vcBase + cellIdx) 1 |> ignore
+                                        store32i(curDescAddr + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
+                                    store64i(icDataAddr + icShapeIdOffset) protoCacheGuardId |> ignore
+                                    store32i(icDataAddr + icByteOffsetOffset) (int32 pFound) |> ignore
+                                    store32i(icDataAddr + icProtoValidityOffset) (int32 cellIdx) |> ignore
+                                    store32i(icDataAddr + icReceiverProtoOffset) 0 |> ignore
                             chainWalking <- 0L
                         else
                             // Check if this proto has __proto__ (HAS_PROTO flag)
