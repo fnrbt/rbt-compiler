@@ -1,8 +1,7 @@
 /// GC-mode QuoteLang URI global functions.
 ///
-/// The ObjectDef bootstrap path installed these from managed callbacks or a
-/// JavaScript source snippet. This module keeps the JS-visible URI semantics
-/// on the JIT heap and uses only opaque JsHeap string operations.
+/// The JS-visible URI semantics live on the JIT heap and use only opaque
+/// JsHeap string operations.
 module Js.QuoteLang.UriRuntime
 
 open Microsoft.FSharp.Quotations

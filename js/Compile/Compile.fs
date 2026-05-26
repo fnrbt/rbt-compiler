@@ -8283,7 +8283,7 @@ let initHeapState () =
     writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
     // Float-to-string trampoline (may be 0 if not yet initialized; set by Program.fs after initNumToStrTrampoline)
     writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
-    Js.Runtime.Roots.registerGlobalStoreAsGcRoots()
+    Js.Runtime.Roots.publishNativeRootTableToContext()
 
 /// Initialize heap state for a specific tab's heap and shape table.
 /// Used by JsTabContext to set up a new tab's context without affecting global state.
@@ -8314,7 +8314,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
     writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
     writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
-    Js.Runtime.Roots.registerGlobalStoreAsGcRoots()
+    Js.Runtime.Roots.publishNativeRootTableToContext()
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code
 /// Convert JIT result to absolute address for heap pointers.

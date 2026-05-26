@@ -23,4 +23,4 @@ let initGlobalThis () : int64 =
         int64 offset
 
 let clearNativeRootTableForNewWorld () =
-    Roots.resetGlobalRootsFromStore Map.empty |> ignore
+    Roots.clearNativeRootTableForNewWorld ()

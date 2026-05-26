@@ -413,7 +413,7 @@ module CatchFrameOffsets =
 
 // ============================================================================
 // Global Pinned Context Buffer
-// Single RuntimeContext buffer shared by JIT code and managed runtime
+// Single RuntimeContext buffer shared by JIT code and host runtime services.
 // ============================================================================
 
 /// Size of RuntimeContext struct in bytes

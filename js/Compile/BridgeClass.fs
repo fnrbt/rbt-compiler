@@ -1,4 +1,4 @@
-/// Helpers for the remaining managed bootstrap-created function closures.
+/// Helpers for process-local native function closures.
 /// The class/prototype wrapper surface that used to live here has been removed;
 /// runtime object/class construction should go through QuoteLang/JIT-owned
 /// definitions instead.
@@ -9,8 +9,8 @@ open System.Runtime.InteropServices
 open Js.Value.Tagged
 open Js.Runtime
 
-/// Sync the heap's managed FreePtr from the context's AllocPtr.
-/// The JIT bumps R12 (AllocPtr) directly without updating the managed Heap object.
+/// Sync the host Heap object's FreePtr from the context's AllocPtr.
+/// The JIT bumps R12 (AllocPtr) directly without updating the host Heap object.
 /// Must be called BEFORE any F# heap allocation inside a JIT builtin handler.
 let syncHeapFromContext () : unit =
     let jitAllocPtr = Marshal.ReadInt64(Context.contextPtr)

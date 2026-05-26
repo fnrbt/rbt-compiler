@@ -1,8 +1,8 @@
 /// GC-mode QuoteLang String prototype methods.
 ///
-/// This is intentionally written over opaque JsHeap string operations. The
-/// managed side compiles and enters the installer, but it does not decode JS
-/// values or string heap layout for these methods.
+/// This is intentionally written over opaque JsHeap string operations. The host
+/// compiles and enters the installer without decoding JS values or string heap
+/// layout for these methods.
 module Js.QuoteLang.StringRuntime
 
 open Microsoft.FSharp.Quotations

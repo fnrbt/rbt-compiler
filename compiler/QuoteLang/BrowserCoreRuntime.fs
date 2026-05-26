@@ -1,8 +1,7 @@
-/// GC-mode QuoteLang core repairs for managed bootstrap surfaces.
+/// GC-mode QuoteLang core browser globals.
 ///
-/// Managed bootstrap still creates part of the core object graph while the
-/// transition is underway. This module owns values that require JS heap
-/// allocation so full browser mode can keep that allocation on the JIT side.
+/// This module owns values that require JS heap allocation so full browser mode
+/// keeps the JS-visible core surface on the JIT side.
 module Js.QuoteLang.BrowserCoreRuntime
 
 open Microsoft.FSharp.Quotations

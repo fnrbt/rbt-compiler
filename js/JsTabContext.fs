@@ -89,7 +89,7 @@ type JsTabContext(heapSize: int) =
         // Callback-bearing Array methods must execute on the JIT side.
         Js.Runtime.ObjectDef.installArrayPushOverride jit
         Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
-        Js.Runtime.Roots.registerGlobalStoreAsGcRoots()
+        Js.Runtime.Roots.publishNativeRootTableToContext()
         Js.Compile.Compile.dumpShapeTableSnapshot "post-bootstrap"
         // Save checkpoint
         let heapObj = Js.Runtime.Heap.get()

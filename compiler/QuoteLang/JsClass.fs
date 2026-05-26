@@ -1,8 +1,8 @@
-/// No-managed-involvement class/prototype helpers for QuoteLang runtime code.
+/// QuoteLang class/prototype helpers for runtime code.
 ///
 /// These are marker functions. QuoteLang lowering maps them to JIT-side object
-/// and property operations. The managed runtime does not construct prototypes,
-/// install methods, or inspect JS values for this path.
+/// and property operations. The host does not construct prototypes, install
+/// methods, or inspect JS values for this path.
 module Js.QuoteLang.JsClass
 
 open Js.QuoteLang.JsHeap

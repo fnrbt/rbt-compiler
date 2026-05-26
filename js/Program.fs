@@ -366,8 +366,7 @@ let private captureRuntimeImageFromCurrentWorld () =
 
 let private syncCoreGlobalsToGlobalThis () =
     // Global publication is owned by runtime/QuoteLang installers writing
-    // shaped properties on globalThis. The old managed globalStore replay path
-    // is intentionally gone from normal runtime semantics.
+    // shaped properties on globalThis. There is no side replay path.
     ignore coreGlobalSyncNames
 
 let syncCoreRuntimeGlobalsToGlobalThis () =
@@ -401,11 +400,11 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) Js.Compile.Compile.numToStrTrampolineAddr
-    Js.Runtime.Roots.registerGlobalStoreAsGcRoots()
+    Js.Runtime.Roots.publishNativeRootTableToContext()
 
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.
 /// The clone gets fresh heap/shape bytes; compiled builtins and trampolines remain shared.
-let private cloneRuntimeImage (_restoreManagedMirrors: bool) =
+let private cloneRuntimeImage () =
     match runtimeImage with
     | None -> () // Runtime image is created by ensureJitInitialized.
     | Some image ->
@@ -446,10 +445,7 @@ let private cloneRuntimeImage (_restoreManagedMirrors: bool) =
         Js.Runtime.RuntimeWorld.clearNativeRootTableForNewWorld()
 
 let newWorldFromRuntimeImage () =
-    cloneRuntimeImage true
-
-let newWorldFromRuntimeImageNoManagedMirrors () =
-    cloneRuntimeImage false
+    cloneRuntimeImage ()
 
 let resetForNavigation () =
     newWorldFromRuntimeImage ()
@@ -620,7 +616,7 @@ let ensureJitInitialized() =
             Js.Compile.Compile.initDynImport jit
         else
             // Runtime-extension snapshots skip the core QuoteLang prelude, so
-            // refresh process-local managed callback stubs used by the restored
+            // Refresh process-local primitive callback stubs used by the restored
             // runtime heap and patch the snapshot entry points to jump to them.
             Js.Runtime.ObjectDef.registerProcessLocalRuntimePrimitives jit
         // Full QuoteLang DOM uses browser_dom_* primitives and JIT-owned DOM
@@ -647,7 +643,7 @@ let ensureJitInitialized() =
             syncCoreGlobalsToGlobalThis ()
             Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
         // Publish native root-table context fields for temporary/persistent roots.
-        Js.Runtime.Roots.registerGlobalStoreAsGcRoots()
+        Js.Runtime.Roots.publishNativeRootTableToContext()
         if not useLoadedRuntimeExtension then
             // Capture TypeErrorUndefined value for throw instrumentation
             let teUndefVal = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue)
@@ -953,20 +949,20 @@ let runModuleToString (entryPath: string) : string =
     valueBitsToString (runModuleBits entryPath)
 
 /// Run a pre-resolved module graph (for browser-side URL-based modules).
-let private runModuleGraphCoreBits (syncManagedCoreGlobals: bool) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : int64 =
+let private runModuleGraphCoreBits (syncCoreGlobals: bool) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     withBaselineExecutionTimeout (sprintf "module-graph count=%d" modules.Length) (fun () ->
     let func = Js.Compile.Compile.compileModuleGraph jit modules
-    if syncManagedCoreGlobals then
+    if syncCoreGlobals then
         syncCoreGlobalsToGlobalThis ()
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph count=%d" modules.Length) func
     result))
 
-let private runModuleGraphCore (syncManagedCoreGlobals: bool) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
-    jsValueFromRawBits (runModuleGraphCoreBits syncManagedCoreGlobals modules)
+let private runModuleGraphCore (syncCoreGlobals: bool) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
+    jsValueFromRawBits (runModuleGraphCoreBits syncCoreGlobals modules)
 
 let runModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
     runModuleGraphCore true modules
@@ -977,7 +973,7 @@ let runModuleGraphNoCoreGlobalSync (modules: Js.Compile.ModuleLoader.ResolvedMod
 let runModuleGraphToString (modules: Js.Compile.ModuleLoader.ResolvedModule list) : string =
     valueBitsToString (runModuleGraphCoreBits true modules)
 
-let runModuleGraphForEffectsNoManagedRepair (modules: Js.Compile.ModuleLoader.ResolvedModule list) : unit =
+let runModuleGraphForEffects (modules: Js.Compile.ModuleLoader.ResolvedModule list) : unit =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     withBaselineExecutionTimeout (sprintf "module-graph/effects count=%d" modules.Length) (fun () ->
@@ -987,7 +983,7 @@ let runModuleGraphForEffectsNoManagedRepair (modules: Js.Compile.ModuleLoader.Re
     Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph/effects count=%d" modules.Length) func |> ignore))
 
 /// Run a page script (no $builtin rewriting, safe for user code with $ variables).
-let private runPageScriptCoreBits (syncManagedCoreGlobals: bool) (code: string) : int64 =
+let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     withBaselineExecutionTimeout (sprintf "page-script len=%d" code.Length) (fun () ->
@@ -995,7 +991,7 @@ let private runPageScriptCoreBits (syncManagedCoreGlobals: bool) (code: string) 
     let sw = if traceTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
     if traceTiming then
         eprintfn "[runPageScript] compile-start len=%d" code.Length
-    if syncManagedCoreGlobals then
+    if syncCoreGlobals then
         syncCoreGlobalsToGlobalThis ()
     pageSnippetCache.Clear()
     let func =
@@ -1022,8 +1018,8 @@ let private runPageScriptCoreBits (syncManagedCoreGlobals: bool) (code: string) 
         eprintfn "[runPageScript] exec-done len=%d elapsed=%dms" code.Length ms
     result))
 
-let private runPageScriptCore (syncManagedCoreGlobals: bool) (code: string) : JsValue =
-    jsValueFromRawBits (runPageScriptCoreBits syncManagedCoreGlobals code)
+let private runPageScriptCore (syncCoreGlobals: bool) (code: string) : JsValue =
+    jsValueFromRawBits (runPageScriptCoreBits syncCoreGlobals code)
 
 let runPageScript (code: string) : JsValue =
     runPageScriptCore true code
@@ -1037,7 +1033,7 @@ let runPageScriptToString (code: string) : string =
 let runPageScriptNoCoreGlobalSyncToString (code: string) : string =
     valueBitsToString (runPageScriptCoreBits false code)
 
-let runPageScriptForEffectsNoManagedRepairTimed (code: string) : PageScriptExecutionTiming =
+let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     withBaselineExecutionTimeout (sprintf "page-script/effects len=%d" code.Length) (fun () ->
@@ -1090,8 +1086,8 @@ let runPageScriptForEffectsNoManagedRepairTimed (code: string) : PageScriptExecu
         ShapeTransitionsAfterExec = transitionsAfterExec
     }))
 
-let runPageScriptForEffectsNoManagedRepair (code: string) : unit =
-    runPageScriptForEffectsNoManagedRepairTimed code |> ignore
+let runPageScriptForEffects (code: string) : unit =
+    runPageScriptForEffectsTimed code |> ignore
 
 /// Demo: Parser
 let demoParser() =

@@ -1,8 +1,7 @@
-/// No-managed-involvement object/prototype definition helpers for QuoteLang.
+/// QuoteLang object/prototype definition helpers.
 ///
-/// This is the replacement direction for the managed ObjectDef realization
-/// path. These marker functions describe and realize objects inside compiled
-/// QuoteLang; managed code does not allocate JS objects, install properties, or
+/// These marker functions describe and realize objects inside compiled
+/// QuoteLang; the host does not allocate JS objects, install properties, or
 /// inspect JS values for this API.
 module Js.QuoteLang.JsObjectDef
 

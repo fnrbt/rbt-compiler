@@ -50,7 +50,7 @@ let private ensureGlobalRootCapacity (neededCount: int) =
         globalRootTable <- newPtr
         writeGlobalRootContext ()
 
-let allocGlobalRootSlot (value: int64) =
+let private allocNativeRootSlot (value: int64) =
     lock globalRootTableLock (fun () ->
         ensureGlobalRootCapacity (globalRootCount + 1)
         let slot = globalRootCount
@@ -60,27 +60,17 @@ let allocGlobalRootSlot (value: int64) =
         writeGlobalRootContext ()
         slot)
 
-let resetGlobalRootsFromStore (store: Map<string, int64>) =
+let clearNativeRootTableForNewWorld () =
     lock globalRootTableLock (fun () ->
-        let count = nativeScratchRootCount + store.Count
-        ensureGlobalRootCapacity count
+        ensureGlobalRootCapacity nativeScratchRootCount
         globalRootCount <- nativeScratchRootCount
         pinnedRootFloor <- nativeScratchRootCount
         persistentRootActiveCount <- 0
         persistentRootFreeSlots.Clear()
         persistentRootFreeSet.Clear()
         clearNativeScratchRootsUnsafe ()
-        let mutable slots = Map.empty
-        for KeyValue(name, value) in store do
-            ensureGlobalRootCapacity (globalRootCount + 1)
-            let slot = globalRootCount
-            writeGlobalRootValueByIndex slot value
-            globalRootCount <- globalRootCount + 1
-            pinnedRootFloor <- max pinnedRootFloor globalRootCount
-            slots <- Map.add name slot slots
         pinnedRootFloor <- globalRootCount
-        writeGlobalRootContext ()
-        slots)
+        writeGlobalRootContext ())
 
 let pushTemporaryRoots (values: int64 array) =
     lock globalRootTableLock (fun () ->
@@ -121,7 +111,7 @@ let allocPersistentRoot (value: int64) =
             persistentRootActiveCount <- persistentRootActiveCount + 1
             slot
         else
-            let slot = allocGlobalRootSlot value
+            let slot = allocNativeRootSlot value
             persistentRootActiveCount <- persistentRootActiveCount + 1
             slot)
 
@@ -145,5 +135,5 @@ let releasePersistentRoot (slot: int) =
 let getPersistentRootActiveCount () =
     lock globalRootTableLock (fun () -> persistentRootActiveCount)
 
-let registerGlobalStoreAsGcRoots () =
+let publishNativeRootTableToContext () =
     writeGlobalRootContext ()

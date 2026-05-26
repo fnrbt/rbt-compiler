@@ -21,7 +21,7 @@ extern nativeint private icArenaMmap(nativeint addr, unativeint length, int prot
 // ============================================================================
 
 // Global Name Registry removed: globals are resolved through globalThis at
-// runtime, not discovered from a managed mirror.
+// runtime, not discovered from a host-side mirror.
 
 // ============================================================================
 // Special Values (tagged value representation)
@@ -341,8 +341,8 @@ let private resolveName (ctx: CompileCtx) (name: string) : Ident =
     | Some freshName -> freshName
     | None -> Id.src name
 
-/// Runtime globals are resolved through globalThis at execution time. Managed
-/// host-side global mirrors are not a semantic source for constant folding.
+/// Runtime globals are resolved through globalThis at execution time. Host-side
+/// global mirrors are not a semantic source for constant folding.
 let private getPreludeGlobals () : Map<string, int64> =
     Map.empty
 
