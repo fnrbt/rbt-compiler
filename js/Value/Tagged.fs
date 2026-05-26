@@ -254,7 +254,7 @@ let toInt32 (v: int32) : int32 =
     int32 (toNumber v)
 
 // ============================================================================
-// Legacy JsValue struct (for gradual migration)
+// Raw JsValue compatibility wrapper
 // ============================================================================
 
 /// A JavaScript value encoded in ValueBits (Smi or heap pointer, 32-bit)

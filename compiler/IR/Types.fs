@@ -119,7 +119,7 @@ type Builtin = string
 ///
 /// NoSafepoint means the call cannot allocate or run GC, so the codegen does
 /// not need to publish a temporary root frame for the call. MaySafepoint is the
-/// conservative default for legacy/unannotated builtins.
+/// conservative default for unannotated builtins.
 type BuiltinCallEffect =
     | NoSafepoint
     | MaySafepoint

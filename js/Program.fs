@@ -604,7 +604,7 @@ let ensureJitInitialized() =
             Js.Compile.Compile.initTypeErrorThrow jit
             // Initialize IC slow path (needed for dynamic property access)
             Js.Compile.Compile.initializeIC jit
-        // Legacy float-to-string managed trampoline reads/writes JIT heap state.
+        // Compatibility float-to-string managed trampoline reads/writes JIT heap state.
         // The full QuoteLang browser runtime must stay on JIT-side formatting
         // until the replacement primitive-buffer formatter is installed.
         if not fullQuoteLangBrowserDom && not useLoadedRuntimeExtension then
@@ -640,8 +640,8 @@ let ensureJitInitialized() =
             Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
             Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
             Js.Runtime.ObjectDef.installRegisteredPrototypes jit
-            // Callback-bearing Array methods must execute on the JIT side.
-            // The legacy override layer re-entered JS callbacks from managed code.
+            // Callback-bearing Array methods must execute on the JIT side;
+            // managed callback re-entry for these methods is gone.
             Js.Runtime.ObjectDef.installArrayPushOverride jit
             syncCoreGlobalsToGlobalThis ()
             Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
@@ -878,7 +878,7 @@ let private runBits (code: string) : int64 =
         eprintfn "[post-run] icAbortFallthroughs=%d throwCallbackCount=%d typeErrorDiagCount=%d" abortFT throwCount Js.IR.LowCodeGen.typeErrorDiagCount
     result))
 
-/// Run JavaScript code and return the legacy JsValue wrapper.
+/// Run JavaScript code and return the raw JsValue compatibility wrapper.
 let run (code: string) : JsValue =
     jsValueFromRawBits (runBits code)
 

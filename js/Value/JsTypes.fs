@@ -176,7 +176,7 @@ let jsSmi (n: int32) : JsVal = Smi n
 let jsHeap (ptr: int64) : JsVal = Heap ptr
 
 // ============================================================================
-// Legacy Opaque Heap Pointer Types (for backward compatibility)
+// Opaque Heap Pointer Types (compatibility)
 // ============================================================================
 
 /// Opaque heap pointer - can't inspect directly
@@ -195,7 +195,7 @@ type JsString = private JsString of int64
 type JsFunction = private JsFunction of int64
 
 // ============================================================================
-// Legacy Operations (for backward compatibility)
+// Intrinsic Operations (compatibility)
 // ============================================================================
 
 /// Get array length

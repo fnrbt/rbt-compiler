@@ -341,8 +341,8 @@ let private resolveName (ctx: CompileCtx) (name: string) : Ident =
     | Some freshName -> freshName
     | None -> Id.src name
 
-/// Runtime globals are resolved through globalThis at execution time. The
-/// legacy managed global store is not a semantic source for constant folding.
+/// Runtime globals are resolved through globalThis at execution time. Managed
+/// host-side global mirrors are not a semantic source for constant folding.
 let private getPreludeGlobals () : Map<string, int64> =
     Map.empty
 
@@ -3363,7 +3363,7 @@ let compileProgramToIRWithRegistryWithOptions
 let compileProgramToIRWithRegistry (shapeRegistry: Js.Object.Shape.ShapeRegistry) (program: Program) : HL.Module =
     compileProgramToIRWithRegistryWithOptions true false shapeRegistry program
 
-/// Compile JS program (Stmt list) to HL.Expr (legacy, for simple expressions)
+/// Compile JS program (Stmt list) to HL.Expr for expression-only compatibility callers.
 let compileProgram (program: Program) : HL.Expr =
     privateSymbolIdents.Clear()
     let ctx = makeCtx (ShapeRegistryAdapter(Js.Object.Shape.ShapeRegistry()))
@@ -3390,7 +3390,7 @@ let compileProgram (program: Program) : HL.Expr =
     HL.Let([ctx.GlobalThisIdent], HL.Builtin("load_global_this", []),
         HL.Let([ctx.ThisIdent], HL.Builtin("load_global_this", []), compileWithReturn program))
 
-/// Compile to expression (legacy API)
+/// Compile to expression-only compatibility API.
 let compileToExpr (program: Program) : HL.Expr =
     compileProgram program
 
