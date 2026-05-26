@@ -11,6 +11,13 @@ type NodeHandle = private NodeHandle of int64
 let nodeHandle (_id: int64) : NodeHandle = failwith "QuoteLang marker"
 let id (_handle: NodeHandle) : int64 = failwith "QuoteLang marker"
 
+let nodeForHandleCallback () : JsHeap.Value = failwith "QuoteLang marker"
+let setNodeForHandleCallback (_callback: JsHeap.Value) : JsHeap.Value = failwith "QuoteLang marker"
+let hostHandleOfCallback () : JsHeap.Value = failwith "QuoteLang marker"
+let setHostHandleOfCallback (_callback: JsHeap.Value) : JsHeap.Value = failwith "QuoteLang marker"
+let scriptDidLoadCallback () : JsHeap.Value = failwith "QuoteLang marker"
+let setScriptDidLoadCallback (_callback: JsHeap.Value) : JsHeap.Value = failwith "QuoteLang marker"
+
 let bodyHandle () : NodeHandle = failwith "QuoteLang marker"
 let headHandle () : NodeHandle = failwith "QuoteLang marker"
 let documentElementHandle () : NodeHandle = failwith "QuoteLang marker"

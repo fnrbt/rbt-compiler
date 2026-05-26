@@ -274,6 +274,9 @@ type RuntimeContext =
     val mutable RuntimeScratchRoot4: int64         // [800:8] transient JIT runtime root
     val mutable RuntimeScratchRoot5: int64         // [808:8] transient JIT runtime root
     val mutable RuntimeScratchRoot6: int64         // [816:8] transient JIT runtime root
+    val mutable DomNodeForHandleFunction: int64    // [824:8] bridge-private DOM handle wrapper
+    val mutable DomHostHandleOfFunction: int64     // [832:8] bridge-private DOM host-handle getter
+    val mutable DomScriptDidLoadHandler: int64     // [840:8] bridge-private script load callback
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
     let AllocPtr = 0L
@@ -398,6 +401,9 @@ module ContextOffsets =
     let RuntimeScratchRoot4 = Js.IR.RuntimeContextLayout.RuntimeScratchRoot4
     let RuntimeScratchRoot5 = Js.IR.RuntimeContextLayout.RuntimeScratchRoot5
     let RuntimeScratchRoot6 = Js.IR.RuntimeContextLayout.RuntimeScratchRoot6
+    let DomNodeForHandleFunction = Js.IR.RuntimeContextLayout.DomNodeForHandleFunction
+    let DomHostHandleOfFunction = Js.IR.RuntimeContextLayout.DomHostHandleOfFunction
+    let DomScriptDidLoadHandler = Js.IR.RuntimeContextLayout.DomScriptDidLoadHandler
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
     let PreviousHandler = 0L   // Previous handler frame or 0

@@ -7,6 +7,7 @@ module Js.QuoteLang.BrowserNetworkRuntime
 
 open Microsoft.FSharp.Quotations
 module HostBuffer = Js.QuoteLang.HostBuffer
+module HostDom = Js.QuoteLang.HostDom
 module HostEvent = Js.QuoteLang.HostEvent
 module HostFetch = Js.QuoteLang.HostFetch
 module HostWebSocket = Js.QuoteLang.HostWebSocket
@@ -1540,7 +1541,7 @@ let ringEventDispatchQuotation : Expr<JsHeap.Value> =
             init
 
         and wrapHandle (handle: int64) =
-            let modernWrap = globalGet (JsHeap.nameLiteral "__qlDomNodeForHandle")
+            let modernWrap = HostDom.nodeForHandleCallback()
             if isFunction modernWrap then
                 JsHeap.call1 modernWrap (JsHeap.globalThis()) (JsHeap.int handle)
             else
@@ -1615,7 +1616,7 @@ let ringEventDispatchQuotation : Expr<JsHeap.Value> =
                     dispatch target (makeEvent (JsHeap.nameLiteral "Event") (JsHeap.stringLiteral "focus") (eventInit false false)) |> ignore
                 else
                     let document = globalGet (JsHeap.nameLiteral "document")
-                    let hostHandleOf = globalGet (JsHeap.nameLiteral "__qlDomHostHandleOf")
+                    let hostHandleOf = HostDom.hostHandleOfCallback()
                     if usable document && isFunction hostHandleOf then
                         let active = JsHeap.get document (JsHeap.nameLiteral "activeElement")
                         let activeHandle = JsHeap.call1 hostHandleOf (JsHeap.globalThis()) active

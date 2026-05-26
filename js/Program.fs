@@ -52,6 +52,7 @@ let private programResultTexts = System.Collections.Generic.Dictionary<int, stri
 let mutable private programResultPrimitiveBuiltinsRegistered = false
 let mutable private programValueStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
 let mutable private programGlobalStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
+let mutable private programDomScriptDidLoadThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
 
 let private withSerializedJsExecution (body: unit -> 'T) : 'T =
     body()
@@ -755,6 +756,25 @@ let private getProgramGlobalStringThunk (jit: JitCompiler) =
         programGlobalStringThunk <- Some thunk
         thunk
 
+let private getProgramDomScriptDidLoadThunk (jit: JitCompiler) =
+    match programDomScriptDidLoadThunk with
+    | Some thunk -> thunk
+    | None ->
+        let quotation =
+            <@
+                let handler = Js.QuoteLang.HostDom.scriptDidLoadCallback()
+                if Js.QuoteLang.JsHeap.kind handler = Js.QuoteLang.JsHeap.ValueKind.function_ then
+                    Js.QuoteLang.JsHeap.call1
+                        handler
+                        (Js.QuoteLang.JsHeap.globalThis())
+                        (Js.QuoteLang.JsHeap.runtimeScratchRoot0())
+                else
+                    Js.QuoteLang.JsHeap.undefined()
+            @>
+        let thunk = compileProgramThunk jit "dom-script-did-load" quotation
+        programDomScriptDidLoadThunk <- Some thunk
+        thunk
+
 let private clearProgramRuntimeScratchRoots () =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot0) 0L
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot1) 0L
@@ -787,6 +807,26 @@ let private runProgramStringThunk (label: string) (thunk: Js.Compile.Compile.Com
         clearProgramRuntimeScratchRoots()
         Js.Runtime.Roots.popTemporaryRoots rootStart
 
+let private runProgramEffectThunk (label: string) (thunk: Js.Compile.Compile.CompiledFuncWithHeap) (roots: int64 array) =
+    if roots.Length > 4 then
+        invalidArg (nameof roots) "Program effect thunks have four caller-visible runtime scratch roots"
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots roots
+    try
+        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart roots.Length
+        clearProgramRuntimeScratchRoots()
+        for i = 0 to rooted.Length - 1 do
+            let offset =
+                match i with
+                | 0 -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot0
+                | 1 -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot1
+                | 2 -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot2
+                | _ -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3
+            Js.Runtime.Context.writeCtx64 (int offset) rooted.[i]
+        Js.Compile.Compile.runWithHeapNamed label thunk |> ignore
+    finally
+        clearProgramRuntimeScratchRoots()
+        Js.Runtime.Roots.popTemporaryRoots rootStart
+
 let private valueBitsToString (bits: int64) =
     let jit = ensureJitInitialized()
     let thunk = getProgramValueStringThunk jit
@@ -797,6 +837,13 @@ let globalPropertyToString (name: string) =
     let nameBits = Js.Runtime.ObjectDef.propertyNameValue name
     let thunk = getProgramGlobalStringThunk jit
     runProgramStringThunk "program-global-to-string" thunk [| int64 jsUndefined; nameBits |]
+
+let runDomScriptDidLoadForEffects (scriptHandle: int) : unit =
+    withSerializedJsExecution (fun () ->
+    let jit = ensureJitInitialized()
+    withBaselineExecutionTimeout (sprintf "dom-script-did-load handle=%d" scriptHandle) (fun () ->
+    let thunk = getProgramDomScriptDidLoadThunk jit
+    runProgramEffectThunk "dom-script-did-load" thunk [| int64 (mkSmi (int32 scriptHandle)) |]))
 
 let runHiddenShapeSelfTestForTesting () =
     let jit = ensureJitInitialized()

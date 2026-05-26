@@ -2534,6 +2534,27 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [handleExpr]) when isModuleCall "HostDom" mi && mi.Name = "id" ->
         compileExpr env handleExpr
 
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "nodeForHandleCallback" ->
+        (HL.Builtin("browser_dom_node_for_handle_get", []), TInt64, env)
+
+    | Call(None, mi, [callbackExpr]) when isModuleCall "HostDom" mi && mi.Name = "setNodeForHandleCallback" ->
+        let (callbackImp, _, env') = compileExpr env callbackExpr
+        (HL.Builtin("browser_dom_node_for_handle_set", [callbackImp]), TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "hostHandleOfCallback" ->
+        (HL.Builtin("browser_dom_host_handle_of_get", []), TInt64, env)
+
+    | Call(None, mi, [callbackExpr]) when isModuleCall "HostDom" mi && mi.Name = "setHostHandleOfCallback" ->
+        let (callbackImp, _, env') = compileExpr env callbackExpr
+        (HL.Builtin("browser_dom_host_handle_of_set", [callbackImp]), TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "scriptDidLoadCallback" ->
+        (HL.Builtin("browser_dom_script_did_load_get", []), TInt64, env)
+
+    | Call(None, mi, [callbackExpr]) when isModuleCall "HostDom" mi && mi.Name = "setScriptDidLoadCallback" ->
+        let (callbackImp, _, env') = compileExpr env callbackExpr
+        (HL.Builtin("browser_dom_script_did_load_set", [callbackImp]), TInt64, env')
+
     | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "bodyHandle" ->
         (HL.Builtin("browser_dom_body_handle", []) |> decodeSmiExpr, TInt64, env)
 

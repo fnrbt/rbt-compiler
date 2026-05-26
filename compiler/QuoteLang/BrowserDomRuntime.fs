@@ -5550,26 +5550,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         let objectProtoCandidate = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
         let objectPrototype = if usable objectProtoCandidate then objectProtoCandidate else JsHeap.null_()
 
-        JsObjectDef.ofValue<DomStateBrand> globalObj
-        |> JsObjectDef.defineProperty
-            (JsHeap.nameLiteral "__qlDomNodeForHandle")
+        HostDom.setNodeForHandleCallback
             (JsHeap.functionValue domNodeForHostHandle (JsHeap.nameLiteral "DOM.nodeForHostHandle"))
-            false
-            false
-            false
-        |> JsObjectDef.defineProperty
-            (JsHeap.nameLiteral "__qlDomHostHandleOf")
+        |> ignore
+        HostDom.setHostHandleOfCallback
             (JsHeap.functionValue domHostHandleOf (JsHeap.nameLiteral "DOM.hostHandleOf"))
-            false
-            false
-            false
-        |> JsObjectDef.defineProperty
-            (JsHeap.nameLiteral "__qlDomScriptDidLoad")
+        |> ignore
+        HostDom.setScriptDidLoadCallback
             (JsHeap.functionValue domScriptDidLoad (JsHeap.nameLiteral "DOM.scriptDidLoad"))
-            false
-            false
-            false
-        |> JsObjectDef.value
         |> ignore
 
         let eventTargetClass =

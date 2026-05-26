@@ -562,6 +562,33 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             3
         @>
 
+        define "browser_dom_node_for_handle_get" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.DomNodeForHandleFunction)
+        @>
+
+        define "browser_dom_node_for_handle_set" <@ fun (handler: Val) ->
+            store64i (contextBase() + ContextOffsets.DomNodeForHandleFunction) (int64 handler) |> ignore
+            3
+        @>
+
+        define "browser_dom_host_handle_of_get" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.DomHostHandleOfFunction)
+        @>
+
+        define "browser_dom_host_handle_of_set" <@ fun (handler: Val) ->
+            store64i (contextBase() + ContextOffsets.DomHostHandleOfFunction) (int64 handler) |> ignore
+            3
+        @>
+
+        define "browser_dom_script_did_load_get" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.DomScriptDidLoadHandler)
+        @>
+
+        define "browser_dom_script_did_load_set" <@ fun (handler: Val) ->
+            store64i (contextBase() + ContextOffsets.DomScriptDidLoadHandler) (int64 handler) |> ignore
+            3
+        @>
+
         define "js_has_exception" <@ fun () ->
             if load64i (contextBase() + ContextOffsets.ExceptionValue) <> 0L then 1L else 0L
         @>
