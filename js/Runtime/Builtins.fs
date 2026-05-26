@@ -741,6 +741,107 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "ic_slow_get" quot.Raw
 
+/// Populate the shared BaselineV4 named IC after the semantic setter path has
+/// run. Only own, writable data properties are cacheable here; accessors,
+/// proxies, inherited properties, and deleted slots remain on the semantic path.
+let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
+    let icDataSlotSize = int64 (Marshal.SizeOf<NamedICData>())
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let maxPB = int64 MaxPropsPerBlock
+    let proxyShapeFlag = 2L
+    let accessorFlagsMask = 0x18L
+    let flagsPresentMask = 0x80L
+    let writableFlag = 0x1L
+    let deletedSentinel = 7L
+    let quot = <@
+        fun (obj: int64) (icDataAddr: int64) ->
+            let ctx = ptr<RuntimeContext> ctxAddr
+            let icDataBase = (ctx .*-> fun c -> c.ICDataBase) |> deref
+            let icSlotCount = (ctx .*-> fun c -> c.ICSlotCount) |> deref
+            let icDataEnd = icDataBase + icSlotCount * icDataSlotSize
+            let icAddrOk =
+                icDataBase <> 0L &&
+                icDataAddr >= icDataBase &&
+                icDataAddr + icDataSlotSize <= icDataEnd
+            if not icAddrOk then
+                0L
+            else
+                let normalizeHeapBits (bits: int64) =
+                    if bits = 0L || (bits &&& 7L) <> 0L then bits
+                    else
+                        let mutable live = bits
+                        let mutable hdr = heapPtr<JsObjectHeader> live
+                        let mutable tag = int64 (JsObject.packed hdr &&& 0xFF)
+                        while tag = 7L do
+                            live <- int64 (JsObject.shapeId hdr)
+                            hdr <- heapPtr<JsObjectHeader> live
+                            tag <- int64 (JsObject.packed hdr &&& 0xFF)
+                        live
+
+                let liveObj = normalizeHeapBits obj
+                if liveObj = 0L || (liveObj &&& 7L) <> 0L then
+                    0L
+                else
+                    let objHdr = heapPtr<JsObjectHeader> liveObj
+                    let objTag = int64 (JsObject.packed objHdr &&& 0xFF)
+                    if objTag <> 2L then
+                        0L
+                    else
+                        let shapeId = int64 (JsObject.shapeId objHdr)
+                        let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
+                        let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
+                        let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
+                        if (shapeFlags &&& proxyShapeFlag) <> 0L then
+                            0L
+                        else
+                            let icData = ptr<NamedICData> icDataAddr
+                            let propHash = (icData .*-> fun ic -> ic.PropHash) |> deref
+                            let propCount = int64 ((Shape.propCountPtr shapeHdr) |> deref)
+                            let mutable blk = shapeHdr
+                            let mutable bj = 0L
+                            let mutable pi = 0L
+                            let mutable found = 0L
+                            let mutable cacheableSlot = -1L
+                            while pi < propCount && found = 0L do
+                                if bj >= maxPB then
+                                    let nextBlk = (Shape.nextBlockPtr blk) |> deref
+                                    if nextBlk = 0L then
+                                        pi <- propCount
+                                    else
+                                        blk <- Shape.header nextBlk
+                                        bj <- 0L
+                                else
+                                    let desc = Shape.propPtr blk bj
+                                    if ((ShapeProp.nameHashPtr desc) |> deref) = propHash then
+                                        found <- 1L
+                                        let rawSlot = int64 ((ShapeProp.slotIndexPtr desc) |> deref)
+                                        let slotIndex = rawSlot &&& 0xFFFFL
+                                        let rawFlags = (rawSlot >>> 16) &&& 0xFFL
+                                        let hasAccessor = (rawFlags &&& accessorFlagsMask) <> 0L
+                                        let writable =
+                                            (rawFlags &&& flagsPresentMask) = 0L ||
+                                            (rawFlags &&& writableFlag) <> 0L
+                                        let slot = JsObject.slotPtr objHdr slotIndex
+                                        let slotValue = int64 (((slot .*-> fun s -> s.Value) |> deref))
+                                        if slotValue <> deletedSentinel && not hasAccessor && writable then
+                                            cacheableSlot <- slotIndex
+                                    bj <- bj + 1L
+                                    pi <- pi + 1L
+
+                            if cacheableSlot < 0L then
+                                0L
+                            else
+                                let payload = icData .*-> fun ic -> ic.Payload
+                                let entry0 = payload .*-> fun p -> p.Entry0
+                                (entry0 .*-> fun e -> e.ShapeId) *<- shapeId
+                                (entry0 .*-> fun e -> e.ByteOffset) *<- int32 (Offsets.ObjectSlots + cacheableSlot * Sizes.ObjectSlot)
+                                (entry0 .*-> fun e -> e.ProtoValidity) *<- 0
+                                let receiverProtoGuard = (payload .*-> fun p -> p.Entry1) .*-> fun e -> e.ShapeId
+                                receiverProtoGuard *<- 0L
+                                1L
+    @>
+    defineLowLevelBuiltin "ic_populate_own_data" quot.Raw
+
 /// Create the polymorphic IC slow path builtin
 /// Supports multiple shape entries with FIFO eviction when full
 /// Parameters: obj, propHash, icDataAddr

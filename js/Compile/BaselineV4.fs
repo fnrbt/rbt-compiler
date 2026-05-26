@@ -3998,8 +3998,8 @@ let private compileNamedWriteWord (jit: JitCompiler) =
 ///   - obj's shape matches the cached shape (slot+8)
 ///   - ProtoValidity (slot+20) == 0 (own property)
 /// On hit, stores the value directly into obj[ByteOffset].  On miss, falls
-/// through to baseline_named_set; we do NOT update the IC slot here (reads handle
-/// population).  Call-stream layout:
+/// through to baseline_named_set, then populate the IC only if the semantic
+/// setter left an own writable data property on the receiver.  Call-stream layout:
 ///   <symbol_idx: 4 bytes>
 ///   <ic_slot_addr: 8 bytes>
 let private compileNamedWriteICWord (jit: JitCompiler) =
@@ -4068,9 +4068,23 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
     buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
 
+    // Keep the IC arena address across raw runtime calls. It is not a JS heap
+    // value, so it should not be part of the GC root frame.
+    buf.Emit(X64.subImm32 Reg.RSP 16)
+    buf.Emit(movMemReg Reg.RSP Reg.R9)
+
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 16 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+
+    // The setter path is authoritative. After it returns, cache only the
+    // resulting own-data slot, if one exists for this receiver/name pair.
+    buf.Emit(movRegMem Reg.R9 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(X64.movRegReg Reg.RSI Reg.R9)
+    emitRootedRawBuiltinCall buf 16 2 "ic_populate_own_data"
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 8y)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)

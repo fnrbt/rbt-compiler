@@ -738,6 +738,15 @@ type PolyICData =
     val mutable Entry3: PolyICEntry    // [56:16]
     // Total: 72 bytes
 
+/// Per-name IC slot: the normal PolyICData payload plus stable metadata used
+/// by BaselineV4 named access words.
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type NamedICData =
+    val mutable Payload: PolyICData
+    val mutable NameStr: int32
+    val mutable NameMagic: int32
+    val mutable PropHash: int64
+
 /// IC state constants
 module ICState =
     let Uninitialized = 0
