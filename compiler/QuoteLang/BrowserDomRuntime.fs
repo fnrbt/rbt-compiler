@@ -398,78 +398,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 value
 
-        and base64Char (value: int64) =
-            let code =
-                if value < 26L then 65L + value
-                elif value < 52L then 97L + value - 26L
-                elif value < 62L then 48L + value - 52L
-                elif value = 62L then 43L
-                else 47L
-            JsHeap.stringFromCodeUnit code
-
-        and base64Value (code: int64) =
-            if code >= 65L && code <= 90L then code - 65L
-            elif code >= 97L && code <= 122L then code - 97L + 26L
-            elif code >= 48L && code <= 57L then code - 48L + 52L
-            elif code = 43L then 62L
-            elif code = 47L then 63L
-            else -1L
-
         and windowAtob (_thisArg: JsHeap.Value) (inputValue: JsHeap.Value) =
             let input = JsHeap.toString inputValue
-            let len = JsHeap.stringLength input
-            let mutable out = JsHeap.stringLiteral ""
-            let mutable i = 0L
-            let mutable donePadding = false
-            while i < len && not donePadding do
-                let mutable group = 0L
-                let mutable valid = 0L
-                let mutable padding = 0L
-                while i < len && valid < 4L && not donePadding do
-                    let code = JsHeap.stringCharCodeAt input i
-                    if code = 61L then
-                        group <- group <<< 6
-                        valid <- valid + 1L
-                        padding <- padding + 1L
-                    else
-                        let v = base64Value code
-                        if v >= 0L then
-                            group <- (group <<< 6) ||| v
-                            valid <- valid + 1L
-                    i <- i + 1L
-                if valid >= 2L then
-                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit ((group >>> 16) &&& 255L))
-                if valid >= 3L && padding < 2L then
-                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit ((group >>> 8) &&& 255L))
-                if valid >= 4L && padding < 1L then
-                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit (group &&& 255L))
-                if padding > 0L then
-                    donePadding <- true
-            out
+            JsHeap.base64DecodeLatin1 input
 
         and windowBtoa (_thisArg: JsHeap.Value) (inputValue: JsHeap.Value) =
             let input = JsHeap.toString inputValue
-            let len = JsHeap.stringLength input
-            let mutable out = JsHeap.stringLiteral ""
-            let mutable i = 0L
-            while i < len do
-                let b0 = JsHeap.stringCharCodeAt input i &&& 255L
-                let has1 = i + 1L < len
-                let has2 = i + 2L < len
-                let b1 = if has1 then JsHeap.stringCharCodeAt input (i + 1L) &&& 255L else 0L
-                let b2 = if has2 then JsHeap.stringCharCodeAt input (i + 2L) &&& 255L else 0L
-                out <- JsHeap.concat out (base64Char (b0 >>> 2))
-                out <- JsHeap.concat out (base64Char (((b0 &&& 3L) <<< 4) ||| (b1 >>> 4)))
-                if has1 then
-                    out <- JsHeap.concat out (base64Char (((b1 &&& 15L) <<< 2) ||| (b2 >>> 6)))
-                else
-                    out <- JsHeap.concat out (JsHeap.stringLiteral "=")
-                if has2 then
-                    out <- JsHeap.concat out (base64Char (b2 &&& 63L))
-                else
-                    out <- JsHeap.concat out (JsHeap.stringLiteral "=")
-                i <- i + 3L
-            out
+            JsHeap.base64EncodeLatin1 input
 
         and createByteArray (_capacity: int64) =
             JsHeap.newArray 0L

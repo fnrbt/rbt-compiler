@@ -3467,6 +3467,140 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.char (int64 (decodeSmi code))
         @>
 
+        define "js_base64_encode_latin1" <@ fun (input: Val) ->
+            let s = Str.open_ input
+            let len = Str.length s
+            if len <= 0L then
+                Str.literal ""
+            else
+                let outLen = ((len + 2L) / 3L) * 4L
+                let out = Str.create outLen
+                let mutable i = 0L
+                let mutable wi = 0L
+                while i < len do
+                    let b0 = Str.get s i &&& 255L
+                    let has1 = i + 1L < len
+                    let has2 = i + 2L < len
+                    let b1 = if has1 then Str.get s (i + 1L) &&& 255L else 0L
+                    let b2 = if has2 then Str.get s (i + 2L) &&& 255L else 0L
+
+                    let c0v = b0 >>> 2
+                    let mutable c0 = 47L
+                    if c0v < 26L then c0 <- 65L + c0v
+                    elif c0v < 52L then c0 <- 97L + c0v - 26L
+                    elif c0v < 62L then c0 <- 48L + c0v - 52L
+                    elif c0v = 62L then c0 <- 43L
+                    Str.set out wi c0
+                    wi <- wi + 1L
+
+                    let c1v = ((b0 &&& 3L) <<< 4) ||| (b1 >>> 4)
+                    let mutable c1 = 47L
+                    if c1v < 26L then c1 <- 65L + c1v
+                    elif c1v < 52L then c1 <- 97L + c1v - 26L
+                    elif c1v < 62L then c1 <- 48L + c1v - 52L
+                    elif c1v = 62L then c1 <- 43L
+                    Str.set out wi c1
+                    wi <- wi + 1L
+
+                    if has1 then
+                        let c2v = ((b1 &&& 15L) <<< 2) ||| (b2 >>> 6)
+                        let mutable c2 = 47L
+                        if c2v < 26L then c2 <- 65L + c2v
+                        elif c2v < 52L then c2 <- 97L + c2v - 26L
+                        elif c2v < 62L then c2 <- 48L + c2v - 52L
+                        elif c2v = 62L then c2 <- 43L
+                        Str.set out wi c2
+                    else
+                        Str.set out wi 61L
+                    wi <- wi + 1L
+
+                    if has2 then
+                        let c3v = b2 &&& 63L
+                        let mutable c3 = 47L
+                        if c3v < 26L then c3 <- 65L + c3v
+                        elif c3v < 52L then c3 <- 97L + c3v - 26L
+                        elif c3v < 62L then c3 <- 48L + c3v - 52L
+                        elif c3v = 62L then c3 <- 43L
+                        Str.set out wi c3
+                    else
+                        Str.set out wi 61L
+                    wi <- wi + 1L
+                    i <- i + 3L
+                Str.finish out
+        @>
+
+        define "js_base64_decode_latin1" <@ fun (input: Val) ->
+            let s = Str.open_ input
+            let len = Str.length s
+            let mutable outLen = 0L
+            let mutable i = 0L
+            let mutable donePadding = false
+            while i < len && not donePadding do
+                let mutable group = 0L
+                let mutable valid = 0L
+                let mutable padding = 0L
+                while i < len && valid < 4L && not donePadding do
+                    let code = Str.get s i
+                    if code = 61L then
+                        group <- group <<< 6
+                        valid <- valid + 1L
+                        padding <- padding + 1L
+                    else
+                        let mutable v = -1L
+                        if code >= 65L && code <= 90L then v <- code - 65L
+                        elif code >= 97L && code <= 122L then v <- code - 97L + 26L
+                        elif code >= 48L && code <= 57L then v <- code - 48L + 52L
+                        elif code = 43L then v <- 62L
+                        elif code = 47L then v <- 63L
+                        if v >= 0L then
+                            group <- (group <<< 6) ||| v
+                            valid <- valid + 1L
+                    i <- i + 1L
+                if valid >= 2L then outLen <- outLen + 1L
+                if valid >= 3L && padding < 2L then outLen <- outLen + 1L
+                if valid >= 4L && padding < 1L then outLen <- outLen + 1L
+                if padding > 0L then donePadding <- true
+            if outLen <= 0L then
+                Str.literal ""
+            else
+                let out = Str.create outLen
+                let mutable wi = 0L
+                i <- 0L
+                donePadding <- false
+                while i < len && not donePadding do
+                    let mutable group = 0L
+                    let mutable valid = 0L
+                    let mutable padding = 0L
+                    while i < len && valid < 4L && not donePadding do
+                        let code = Str.get s i
+                        if code = 61L then
+                            group <- group <<< 6
+                            valid <- valid + 1L
+                            padding <- padding + 1L
+                        else
+                            let mutable v = -1L
+                            if code >= 65L && code <= 90L then v <- code - 65L
+                            elif code >= 97L && code <= 122L then v <- code - 97L + 26L
+                            elif code >= 48L && code <= 57L then v <- code - 48L + 52L
+                            elif code = 43L then v <- 62L
+                            elif code = 47L then v <- 63L
+                            if v >= 0L then
+                                group <- (group <<< 6) ||| v
+                                valid <- valid + 1L
+                        i <- i + 1L
+                    if valid >= 2L then
+                        Str.set out wi ((group >>> 16) &&& 255L)
+                        wi <- wi + 1L
+                    if valid >= 3L && padding < 2L then
+                        Str.set out wi ((group >>> 8) &&& 255L)
+                        wi <- wi + 1L
+                    if valid >= 4L && padding < 1L then
+                        Str.set out wi (group &&& 255L)
+                        wi <- wi + 1L
+                    if padding > 0L then donePadding <- true
+                Str.finish out
+        @>
+
         // Convert any value to string representation.
         // Keep this runtime-path free of managed calls.
         define "to_string" <@ fun (value: Val) ->

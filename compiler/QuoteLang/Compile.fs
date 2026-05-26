@@ -1931,6 +1931,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (rightImp, _, env'') = compileExpr env' rightExpr
         (HL.Builtin("js_add_slow", [leftImp; rightImp]), TInt64, env'')
 
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "base64EncodeLatin1" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("js_base64_encode_latin1", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "base64DecodeLatin1" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("js_base64_decode_latin1", [valueImp]), TInt64, env')
+
     | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "JsHeap" mi && mi.Name = "strictEquals" ->
         let (leftImp, _, env') = compileExpr env leftExpr
         let (rightImp, _, env'') = compileExpr env' rightExpr
