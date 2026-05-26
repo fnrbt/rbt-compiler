@@ -188,6 +188,12 @@ type JsNumberHeader =
 type JsNumberValue =
     val mutable Bits: int64
 
+/// Forwarding header written into relocated heap objects during GC/reallocation.
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type JsForwardingHeader =
+    val mutable Tag: int32
+    val mutable Forwarded: int32
+
 /// Native shape header: [propCount:4][objectSize:4][flags:4][validityCellIdx:4]
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type NativeShapeHeader =
@@ -523,6 +529,14 @@ module JsNumber =
     let inline setBits (hdr: Ptr<JsNumberHeader>) (b: int64) : unit =
         let vp = valuePtr hdr
         (vp .*-> fun v -> v.Bits) *<- b
+
+module JsForwarding =
+    /// Get typed forwarding header pointer from raw address.
+    let inline header (p: int64) : Ptr<JsForwardingHeader> = ptr p
+
+    /// Read forwarded compressed heap value.
+    let inline forwarded (hdr: Ptr<JsForwardingHeader>) : int32 =
+        (hdr .*-> fun h -> h.Forwarded) |> deref
 
 /// Native shape table accessors.
 module Shape =

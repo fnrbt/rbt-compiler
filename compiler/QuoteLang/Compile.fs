@@ -3645,6 +3645,26 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsNumberHeader>))))])
         (HL.Store(W64, bitsAddr, bitsImp), TInt64, env'')
 
+    // JsForwarding.header: int64 -> Ptr<JsForwardingHeader>
+    | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsForwarding" ->
+        requireTypedPointerMemory "JsForwarding.header"
+        let (addrImp, _, env') = compileExpr env addrExpr
+        (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsForwardingHeader>), env')
+
+    // JsForwarding.forwarded: Ptr<JsForwardingHeader> -> int32
+    | Call(None, mi, [hdrExpr]) when mi.Name = "forwarded" && mi.DeclaringType.Name = "JsForwarding" ->
+        requireTypedPointerMemory "JsForwarding.forwarded"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsForwardingHeader>
+        let field =
+            match findField layout "Forwarded" with
+            | Some field -> field
+            | None -> failwith "JsForwardingHeader.Forwarded field missing"
+        let fieldAddr =
+            if field.Offset = 0 then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 field.Offset))])
+        (HL.Load(W32, fieldAddr), TInt32, env')
+
     // ========================================================================
     // Let expressions (for struct temporaries from deref)
     // ========================================================================

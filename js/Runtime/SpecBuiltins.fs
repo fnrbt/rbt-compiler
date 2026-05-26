@@ -85,6 +85,7 @@ module HeapTagI64 =
     let Function = 3L
     let Array = 4L
     let Symbol = 5L
+    let Forwarded = 7L
 
 // ============================================================================
 // IEEE 754 Float64 Bit Manipulation
@@ -190,8 +191,10 @@ let register () =
                 elif tag = int32 Tag.Heap && v <> 0 then
                     let mutable abs = toAbsolute v
                     let mutable objTag0 = int64 (JsString.tag (JsString.header abs))
-                    while objTag0 = 7L do
-                        abs <- toAbsolute (load32i (abs + 4L))
+                    while objTag0 = HeapTagI64.Forwarded do
+                        let fwdHdr = JsForwarding.header abs
+                        let fwd = JsForwarding.forwarded fwdHdr
+                        abs <- toAbsolute fwd
                         objTag0 <- int64 (JsString.tag (JsString.header abs))
                     if objTag0 = HeapTagI64.Number then
                         JsNumber.bits (JsNumber.header abs)
@@ -207,8 +210,10 @@ let register () =
                     // Convert offset to absolute for heap access
                     let mutable absA = toAbsolute a
                     let mutable objTag0 = int64 (JsString.tag (JsString.header absA))
-                    while objTag0 = 7L do
-                        absA <- toAbsolute (load32i (absA + 4L))
+                    while objTag0 = HeapTagI64.Forwarded do
+                        let fwdHdr = JsForwarding.header absA
+                        let fwd = JsForwarding.forwarded fwdHdr
+                        absA <- toAbsolute fwd
                         objTag0 <- int64 (JsString.tag (JsString.header absA))
                     // Use JsString.tag to read heap type (all heap objects have same tag layout)
                     let objTag = int64 (JsString.tag (JsString.header absA))
@@ -250,12 +255,16 @@ let register () =
                     let mutable absA = toAbsolute a
                     let mutable absB = toAbsolute b
                     let mutable objTagA0 = int64 (JsString.tag (JsString.header absA))
-                    while objTagA0 = 7L do
-                        absA <- toAbsolute (load32i (absA + 4L))
+                    while objTagA0 = HeapTagI64.Forwarded do
+                        let fwdHdr = JsForwarding.header absA
+                        let fwd = JsForwarding.forwarded fwdHdr
+                        absA <- toAbsolute fwd
                         objTagA0 <- int64 (JsString.tag (JsString.header absA))
                     let mutable objTagB0 = int64 (JsString.tag (JsString.header absB))
-                    while objTagB0 = 7L do
-                        absB <- toAbsolute (load32i (absB + 4L))
+                    while objTagB0 = HeapTagI64.Forwarded do
+                        let fwdHdr = JsForwarding.header absB
+                        let fwd = JsForwarding.forwarded fwdHdr
+                        absB <- toAbsolute fwd
                         objTagB0 <- int64 (JsString.tag (JsString.header absB))
                     let hdrA = JsString.header absA
                     let hdrB = JsString.header absB
@@ -321,8 +330,10 @@ let register () =
                 // Convert offset to absolute for heap access
                 let mutable absX = toAbsolute x
                 let mutable objTag0 = int64 (JsString.tag (JsString.header absX))
-                while objTag0 = 7L do
-                    absX <- toAbsolute (load32i (absX + 4L))
+                while objTag0 = HeapTagI64.Forwarded do
+                    let fwdHdr = JsForwarding.header absX
+                    let fwd = JsForwarding.forwarded fwdHdr
+                    absX <- toAbsolute fwd
                     objTag0 <- int64 (JsString.tag (JsString.header absX))
                 // Heap object - check header tag via accessor
                 let objTag = int64 (JsString.tag (JsString.header absX))
@@ -420,18 +431,84 @@ let register () =
     // Abstract Relational Comparison (ECMAScript 7.2.14) - Simplified
     // https://tc39.es/ecma262/#sec-abstract-relational-comparison
     //
-    // For now: only handles Smi < Smi (most common case)
-    // TODO: Handle HeapNumber comparisons
+    // Handles primitive numeric values and string-string lexicographic order.
+    // TODO: Return an internal undefined/NaN relational result so <= and >= do
+    // not have to approximate by inverting < for unsupported coercions.
     // =========================================================================
     registerBuiltin
         <@ jsLessThan @>
         <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
-            let tagB = b &&& 7
-            if tagA = 1 && tagB = 1 then
-                if decodeSmi a < decodeSmi b then int32 Tag.True else int32 Tag.False
+            let nanBits = 0x7FF8000000000000L
+            let tagA = a &&& int32 Tag.Mask
+            let tagB = b &&& int32 Tag.Mask
+            let mutable absA = 0L
+            let mutable absB = 0L
+            let mutable objTagA = -1L
+            let mutable objTagB = -1L
+            let mutable bitsA = nanBits
+            let mutable bitsB = nanBits
+            if tagA = int32 Tag.Smi then
+                bitsA <- FloatI.fromInt (int64 (decodeSmi a))
+            elif tagA = int32 Tag.Heap && a <> 0 then
+                absA <- toAbsolute a
+                objTagA <- int64 (JsString.tag (JsString.header absA))
+                while objTagA = HeapTagI64.Forwarded do
+                    let fwdHdr = JsForwarding.header absA
+                    let fwd = JsForwarding.forwarded fwdHdr
+                    absA <- toAbsolute fwd
+                    objTagA <- int64 (JsString.tag (JsString.header absA))
+                if objTagA = HeapTagI64.Number then
+                    bitsA <- JsNumber.bits (JsNumber.header absA)
+            elif a = int32 Tag.True then
+                bitsA <- FloatI.fromInt 1L
+            elif a = int32 Tag.False || a = int32 Tag.Null then
+                bitsA <- FloatI.fromInt 0L
+            if tagB = int32 Tag.Smi then
+                bitsB <- FloatI.fromInt (int64 (decodeSmi b))
+            elif tagB = int32 Tag.Heap && b <> 0 then
+                absB <- toAbsolute b
+                objTagB <- int64 (JsString.tag (JsString.header absB))
+                while objTagB = HeapTagI64.Forwarded do
+                    let fwdHdr = JsForwarding.header absB
+                    let fwd = JsForwarding.forwarded fwdHdr
+                    absB <- toAbsolute fwd
+                    objTagB <- int64 (JsString.tag (JsString.header absB))
+                if objTagB = HeapTagI64.Number then
+                    bitsB <- JsNumber.bits (JsNumber.header absB)
+            elif b = int32 Tag.True then
+                bitsB <- FloatI.fromInt 1L
+            elif b = int32 Tag.False || b = int32 Tag.Null then
+                bitsB <- FloatI.fromInt 0L
+            if objTagA = HeapTagI64.String && objTagB = HeapTagI64.String then
+                let lenA = Str.length absA
+                let lenB = Str.length absB
+                let mutable i = 0L
+                let mutable result = int32 Tag.False
+                let mutable decided = 0L
+                let minLen = if lenA < lenB then lenA else lenB
+                while decided = 0L && i < minLen do
+                    let ca = Str.get absA i
+                    let cb = Str.get absB i
+                    if ca < cb then
+                        result <- int32 Tag.True
+                        decided <- 1L
+                    elif ca > cb then
+                        result <- int32 Tag.False
+                        decided <- 1L
+                    else
+                        i <- i + 1L
+                if decided = 0L && lenA < lenB then int32 Tag.True else result
             else
-                if a < b then int32 Tag.True else int32 Tag.False
+                let expA = (bitsA >>> 52) &&& 0x7FFL
+                let manA = bitsA &&& Float64.MantissaMask
+                let expB = (bitsB >>> 52) &&& 0x7FFL
+                let manB = bitsB &&& Float64.MantissaMask
+                if (expA = 0x7FFL && manA <> 0L) || (expB = 0x7FFL && manB <> 0L) then
+                    int32 Tag.False
+                elif FloatI.cmp bitsA bitsB < 0L then
+                    int32 Tag.True
+                else
+                    int32 Tag.False
         @>
 
     // =========================================================================
