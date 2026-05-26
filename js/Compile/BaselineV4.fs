@@ -3252,6 +3252,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
     let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
+    let lengthSymbol = getNameSymbol "length"
     if icSlowGetAddr = 0L then
         failwith "BaselineV4 IC: ic_slow_get not yet compiled"
 
@@ -3289,6 +3290,37 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
     buf.Emit(X64.movRegReg Reg.RDX Reg.RCX)
     buf.Emit(andImm32 Reg.RDX 0xFF)
+
+    // Arrays and strings do not use ordinary object shapes, but `length` is a
+    // dominant hot read on large bundles. Keep all other receivers on the
+    // existing semantic lookup path.
+    buf.Emit(X64.cmpImm32 Reg.RAX lengthSymbol)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotLengthFastPath = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RDX 4)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotArrayLengthFastPath = buf.Position - 4
+    buf.Emit(X64.shrImm Reg.RCX 16)
+    buf.Emit(X64.shlImm Reg.RCX 3)
+    buf.Emit(X64.orImm32 Reg.RCX 1)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RCX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    let notArrayLengthFastPath = buf.Position
+    patchRel32 buf jneNotArrayLengthFastPath notArrayLengthFastPath
+    buf.Emit(X64.cmpImm32 Reg.RDX 1)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotStringLengthFastPath = buf.Position - 4
+    buf.Emit(X64.shrImm Reg.RCX 16)
+    buf.Emit(X64.shlImm Reg.RCX 3)
+    buf.Emit(X64.orImm32 Reg.RCX 1)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RCX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    let notLengthFastPath = buf.Position
+    patchRel32 buf jneNotLengthFastPath notLengthFastPath
+    patchRel32 buf jneNotStringLengthFastPath notLengthFastPath
+
     buf.Emit(X64.cmpImm32 Reg.RDX 2)
     buf.Emit(X64.jneRel32 0)
     let jneNonOrdinaryHeapPatch = buf.Position - 4
@@ -7372,6 +7404,11 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         | Named _ ->
             emitThreadedCall emitter (getSemanticNamedReadWord jit)
             emitI32 emitter (propertyKeyOperand key)
+        | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
+            let icSlotAddr = allocNamedReadICSlot name
+            emitThreadedCall emitter (getSemanticNamedReadICWord jit)
+            emitI32 emitter (getNameSymbol name)
+            emitI64 emitter icSlotAddr
         | Computed(ELiteral(LString name)) ->
             emitThreadedCall emitter (getSemanticNamedReadWord jit)
             emitI32 emitter (getNameSymbol name)

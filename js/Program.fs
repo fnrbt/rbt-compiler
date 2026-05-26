@@ -3076,6 +3076,9 @@ let testLevel35() =
     // .length on function return values (uses runtime_length)
     test "fn().length arr" "function f() { return [1,2,3]; } f().length" "3"
     test "fn().length str" "function f() { return 'hello'; } f().length" "5"
+    test "computed length arr" "var a = [1,2,3]; a['length']" "3"
+    test "computed length str" "var s = 'hello'; s['length']" "5"
+    test "object length property" "var o = { length: 7 }; o.length + o['length']" "14"
 
     // Object.keys().length on dynamic objects
     test "obj_keys len dynamic" "function kl(o) { return Object.keys(o).length; } kl({a:1, b:2, c:3})" "3"
