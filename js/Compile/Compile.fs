@@ -919,6 +919,34 @@ let private sanitizeDebugText (text: string) =
 let private truncateDebugText maxLength (text: string) =
     if text.Length <= maxLength then text else text.Substring(0, maxLength) + "..."
 
+let private baselineV4FunctionBodyTraceTargets =
+    lazy
+        (match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY_FT") with
+         | null | "" -> Set.empty
+         | spec ->
+            spec.Split(',', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
+            |> Array.fold
+                (fun targets entry ->
+                    match entry.Split('-', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries) with
+                    | [| one |] ->
+                        match Int32.TryParse one with
+                        | true, value -> Set.add value targets
+                        | false, _ -> targets
+                    | [| first; last |] ->
+                        match Int32.TryParse first, Int32.TryParse last with
+                        | (true, lo), (true, hi) ->
+                            let lo, hi = min lo hi, max lo hi
+                            [lo .. hi] |> List.fold (fun acc value -> Set.add value acc) targets
+                        | _ -> targets
+                    | _ -> targets)
+                Set.empty)
+
+let private traceBaselineV4FunctionBodyForFt (ftIdx: int) =
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY") = "1" then
+        true
+    else
+        baselineV4FunctionBodyTraceTargets.Value |> Set.contains ftIdx
+
 let private formatBaselineV4FunctionDebug (ftIdx: int) (fn: Js.Compile.JsIR.FuncDef) (needsEnv: bool) =
     let baseName = fn.Name |> Option.defaultValue (sprintf "<anonymous@ft%d>" ftIdx)
     let paramPreview =
@@ -926,8 +954,6 @@ let private formatBaselineV4FunctionDebug (ftIdx: int) (fn: Js.Compile.JsIR.Func
          | Some rest -> fn.Parameters @ [ "..." + rest ]
          | None -> fn.Parameters)
         |> String.concat ","
-    let includeFirstStmt =
-        System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY") = "1"
     let detail =
         sprintf
             "%s params=[%s] body=%d kind=%A strict=%b env=%b"
@@ -938,7 +964,7 @@ let private formatBaselineV4FunctionDebug (ftIdx: int) (fn: Js.Compile.JsIR.Func
             fn.IsStrict
             needsEnv
     let detail =
-        if includeFirstStmt then
+        if traceBaselineV4FunctionBodyForFt ftIdx then
             let firstStmt =
                 match fn.Body with
                 | first :: _ -> first |> sprintf "%A" |> sanitizeDebugText |> truncateDebugText 260
@@ -980,6 +1006,14 @@ let private describeFuncTableSlot (ftIdx: int64) =
                     match persistentFtIdxToName.TryGetValue idx with
                     | true, name -> name
                     | _ -> "<unmapped>"
+
+let private describeTypeErrorPropertyHash (propHash: int64) =
+    if propHash = 0L then
+        "<none>"
+    else
+        match Js.Runtime.StructuredClone.tryGetPropertyName propHash with
+        | Some name -> name
+        | None -> sprintf "hash=0x%X" (uint64 propHash)
 
 let private patchLazyStubTarget (ftIdx: int) (absAddr: int64) =
     match lazyStubAddrByFtIdx.TryGetValue(ftIdx) with
@@ -8472,6 +8506,25 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             lastAbort <- abortNow
             eprintfn "[jit-exec] still running after %dms: %s (active ft=%d %s scope=%d stmt=%d kind=%s; obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, Reflect +%d, construct +%d, prototype +%d, call +%d, apply +%d, setPrototypeOf +%d, create +%d, defineProperty +%d, defineProperties +%d, assign +%d, next +%d, value +%d, hot=[%s | %s | %s | %s], twu +%d, abort +%d)"
                 sw.ElapsedMilliseconds label activeFtIdx activeFtDesc activeScopeId activeStmtIdx activeStmtKind dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dGetReflect dGetConstruct dGetPrototype dGetCall dGetApply dGetSetPrototypeOf dGetCreate dGetDefineProperty dGetDefineProperties dGetAssign dGetNext dGetValue hot0 hot1 hot2 hot3 dTwu dAbort
+            if dAbort <> 0L then
+                let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+                let propName = describeTypeErrorPropertyHash propHash
+                let retAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
+                let reason = Js.IR.LowCodeGen.getTypeErrorReason()
+                let aux = Js.IR.LowCodeGen.getTypeErrorAux()
+                let throwFtIdx = Js.IR.LowCodeGen.getTypeErrorFtIdx()
+                eprintfn "[jit-typeerror] after %dms: %s activeFt=%d throwFt=%d prop='%s' propHash=0x%X reason=%d aux=0x%X retAddr=0x%X abortDelta=%d abortTotal=%d"
+                    sw.ElapsedMilliseconds
+                    label
+                    activeFtIdx
+                    throwFtIdx
+                    propName
+                    (uint64 propHash)
+                    reason
+                    (uint64 aux)
+                    (uint64 retAddr)
+                    dAbort
+                    abortNow
     if jitException <> null then
         eprintfn "[JIT-CRASH] JIT thread crashed, result defaulted to 0"
     let result = result
