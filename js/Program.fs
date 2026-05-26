@@ -675,11 +675,6 @@ let ensureJitInitialized() =
         globalTestJit <- Some jit
         jit
 
-let private jsValueFromRawBits (bits: int64) : JsValue =
-    let mutable value = Unchecked.defaultof<JsValue>
-    value.Bits <- int32 bits
-    value
-
 let private compileProgramThunk (jit: JitCompiler) (label: string) (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
     ensureProgramResultPrimitiveBuiltins jit
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -914,10 +909,6 @@ let private runBits (code: string) : int64 =
         eprintfn "[post-run] icAbortFallthroughs=%d throwWithUnwind=%d typeErrors=%d typeErrorAborts=%d" abortFT throws typeErrors typeErrorAborts
     result))
 
-/// Run JavaScript code and return the raw JsValue compatibility wrapper.
-let run (code: string) : JsValue =
-    jsValueFromRawBits (runBits code)
-
 /// Run JavaScript code and stringify the result inside GC-mode QuoteLang.
 let runToString (code: string) : string =
     valueBitsToString (runBits code)
@@ -935,9 +926,6 @@ let private runModuleBits (entryPath: string) : int64 =
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-file %s" entryPath) func
     result))
 
-let runModule (entryPath: string) : JsValue =
-    jsValueFromRawBits (runModuleBits entryPath)
-
 let runModuleToString (entryPath: string) : string =
     valueBitsToString (runModuleBits entryPath)
 
@@ -953,15 +941,6 @@ let private runModuleGraphCoreBits (syncCoreGlobals: bool) (modules: Js.Compile.
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph count=%d" modules.Length) func
     result))
-
-let private runModuleGraphCore (syncCoreGlobals: bool) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
-    jsValueFromRawBits (runModuleGraphCoreBits syncCoreGlobals modules)
-
-let runModuleGraph (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
-    runModuleGraphCore true modules
-
-let runModuleGraphNoCoreGlobalSync (modules: Js.Compile.ModuleLoader.ResolvedModule list) : JsValue =
-    runModuleGraphCore false modules
 
 let runModuleGraphToString (modules: Js.Compile.ModuleLoader.ResolvedModule list) : string =
     valueBitsToString (runModuleGraphCoreBits true modules)
@@ -1010,15 +989,6 @@ let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript] exec-done len=%d elapsed=%dms" code.Length ms
     result))
-
-let private runPageScriptCore (syncCoreGlobals: bool) (code: string) : JsValue =
-    jsValueFromRawBits (runPageScriptCoreBits syncCoreGlobals code)
-
-let runPageScript (code: string) : JsValue =
-    runPageScriptCore true code
-
-let runPageScriptNoCoreGlobalSync (code: string) : JsValue =
-    runPageScriptCore false code
 
 let runPageScriptToString (code: string) : string =
     valueBitsToString (runPageScriptCoreBits true code)
