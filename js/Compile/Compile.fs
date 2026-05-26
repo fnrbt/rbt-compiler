@@ -892,7 +892,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
 /// Maps function name -> FuncTable index (for escaping functions)
 let private funcNameToFtIdx = System.Collections.Generic.Dictionary<string, int>()
 
-/// Reverse mapping: FuncTable index -> function name (for lazy compilation callback)
+/// Reverse mapping for the current compilation: FuncTable index -> function name.
 let private ftIdxToName = System.Collections.Generic.Dictionary<int, string>()
 
 type private FuncTableDebugInfo = {
@@ -901,6 +901,12 @@ type private FuncTableDebugInfo = {
 }
 
 let private ftIdxToDebugInfo = System.Collections.Generic.Dictionary<int, FuncTableDebugInfo>()
+
+/// Diagnostic FuncTable descriptions span page-script compilations. Runtime
+/// callbacks from an earlier script can still be active after later snippets
+/// compile, so event-loop samplers must not depend on current-source maps.
+let private persistentFtIdxToName = System.Collections.Generic.Dictionary<int, string>()
+let private persistentFtIdxToDebugInfo = System.Collections.Generic.Dictionary<int, FuncTableDebugInfo>()
 
 /// Last patched absolute address for each FuncTable slot.
 let private ftIdxToPatchedAddr = System.Collections.Generic.Dictionary<int, int64>()
@@ -942,9 +948,15 @@ let private formatBaselineV4FunctionDebug (ftIdx: int) (fn: Js.Compile.JsIR.Func
             detail
     baseName, detail
 
-let private recordFuncTableDebugInfo (ftIdx: int) (name: string) (detail: string) =
+let private recordFuncTableName (ftIdx: int) (name: string) =
     ftIdxToName.[ftIdx] <- name
-    ftIdxToDebugInfo.[ftIdx] <- { Name = name; Detail = detail }
+    persistentFtIdxToName.[ftIdx] <- name
+
+let private recordFuncTableDebugInfo (ftIdx: int) (name: string) (detail: string) =
+    let info = { Name = name; Detail = detail }
+    recordFuncTableName ftIdx name
+    ftIdxToDebugInfo.[ftIdx] <- info
+    persistentFtIdxToDebugInfo.[ftIdx] <- info
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_MAP") = "1" then
         eprintfn "[b4-ft-map] ft=%d %s" ftIdx detail
 
@@ -959,9 +971,15 @@ let private describeFuncTableSlot (ftIdx: int64) =
         match ftIdxToDebugInfo.TryGetValue idx with
         | true, info -> info.Detail
         | _ ->
-            match ftIdxToName.TryGetValue idx with
-            | true, name -> name
-            | _ -> "<unmapped>"
+            match persistentFtIdxToDebugInfo.TryGetValue idx with
+            | true, info -> info.Detail
+            | _ ->
+                match ftIdxToName.TryGetValue idx with
+                | true, name -> name
+                | _ ->
+                    match persistentFtIdxToName.TryGetValue idx with
+                    | true, name -> name
+                    | _ -> "<unmapped>"
 
 let private patchLazyStubTarget (ftIdx: int) (absAddr: int64) =
     match lazyStubAddrByFtIdx.TryGetValue(ftIdx) with
@@ -4306,7 +4324,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
             eprintfn "[runtime-ft]   ftIdx=%d name=%s" idx name
     for (name, idx) in ftIndexList do
         funcNameToFtIdx.[name] <- idx
-        ftIdxToName.[idx] <- name
+        recordFuncTableName idx name
 
     lazyCompilations <- lazyCompilations + 1
 
@@ -4639,6 +4657,8 @@ let private resetCompileWithFunctionsState () =
 
 let resetLazyCompilationForTesting () =
     resetCompileWithFunctionsState ()
+    persistentFtIdxToName.Clear()
+    persistentFtIdxToDebugInfo.Clear()
     lazyJit <- None
     activeLazyJit <- None
     if lazyCompileCounterAddr <> 0n then
