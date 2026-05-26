@@ -2886,14 +2886,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (millisecondsImp, _, env') = compileExpr env millisecondsExpr
         (HL.Seq(HL.Builtin("browser_host_wait_ms", [mkSmiExpr millisecondsImp]), intLit 0L), TInt64, env')
 
-    | Call(None, mi, [timerIdExpr; deadlineMsExpr]) when isModuleCall "HostTimer" mi && mi.Name = "armTimer" ->
+    | Call(None, mi, [timerIdExpr; deadlineMsExpr; kindExpr]) when isModuleCall "HostTimer" mi && mi.Name = "armTimer" ->
         let (timerIdImp, _, env') = compileExpr env timerIdExpr
         let (deadlineMsImp, _, env'') = compileExpr env' deadlineMsExpr
-        (HL.Builtin("browser_host_timer_arm", [mkSmiExpr timerIdImp; mkSmiExpr deadlineMsImp]) |> decodeSmiExpr, TInt64, env'')
+        let (kindImp, _, env''') = compileExpr env'' kindExpr
+        (HL.Builtin("browser_host_timer_arm", [mkSmiExpr timerIdImp; mkSmiExpr deadlineMsImp; mkSmiExpr kindImp]) |> decodeSmiExpr, TInt64, env''')
 
     | Call(None, mi, [timerIdExpr]) when isModuleCall "HostTimer" mi && mi.Name = "clearTimer" ->
         let (timerIdImp, _, env') = compileExpr env timerIdExpr
         (HL.Builtin("browser_host_timer_clear", [mkSmiExpr timerIdImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [preferredKindExpr]) when isModuleCall "HostTimer" mi && mi.Name = "takeDueTimer" ->
+        let (preferredKindImp, _, env') = compileExpr env preferredKindExpr
+        (HL.Builtin("browser_host_timer_take_due", [mkSmiExpr preferredKindImp]) |> decodeSmiExpr, TInt64, env')
 
     | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "microtaskCheckpoint" ->
         (HL.Builtin("microtask_checkpoint", []), TInt64, env)
