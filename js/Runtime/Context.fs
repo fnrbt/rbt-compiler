@@ -758,7 +758,7 @@ module ICState =
 let PolyICDataSize = Marshal.SizeOf<PolyICData>()
 
 /// Native IC arena stride.  Each slot stores the 72-byte PolyICData payload
-/// followed by B4 per-name metadata used by threaded IC words.
+/// followed by B4 property metadata used by threaded IC words.
 [<Literal>]
 let ICDataSlotSize = 88
 

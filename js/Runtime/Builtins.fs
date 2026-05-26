@@ -741,9 +741,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "ic_slow_get" quot.Raw
 
-/// Populate the shared BaselineV4 named IC after the semantic setter path has
-/// run. Only own, writable data properties are cacheable here; accessors,
-/// proxies, inherited properties, and deleted slots remain on the semantic path.
+/// Populate a BaselineV4 named IC slot after the semantic setter path has run.
+/// Only own, writable data properties are cacheable here; accessors, proxies,
+/// inherited properties, and deleted slots remain on the semantic path.
 let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
     let icDataSlotSize = int64 (Marshal.SizeOf<NamedICData>())
     let shapeDescSize = int64 ShapeDescriptorSize

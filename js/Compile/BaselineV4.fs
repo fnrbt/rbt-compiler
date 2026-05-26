@@ -1935,39 +1935,53 @@ let private emitTypeErrorDiagFromNameEntry (buf: CodeBuffer) (reason: int64) =
     buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)))
     buf.Emit(movMemReg Reg.RDX Reg.RDI)
 
-/// Per-name IC slot table.  Reads and writes for the same property name share
-/// a single slot — reads populate it via ic_slow_get, writes can then use it
-/// for the inline shape+offset write fast path.  Misses the case where the
-/// same property is accessed on different shapes (we'd thrash), but works
-/// well for monomorphic OO code.
-let private namedICSlotByName =
+/// Global binding ICs are keyed by name because every site reads from the same
+/// global object. Ordinary property ICs are allocated per emitted site below;
+/// sharing one slot for all `obj.x` sites makes unrelated receiver shapes evict
+/// each other.
+let private globalICSlotByName =
     System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 
-/// Get or allocate the shared per-name IC slot.  Pre-loads the IC slot with
-/// metadata in the arena tail; the 72-byte PolyICData payload stays available
-/// for normal cache entries and can be invalidated by GC without losing the
-/// stable property identity.
-let private getOrAllocNamedICSlot (name: string) : int64 =
+let private allNamedICSlots = ResizeArray<int64>()
+
+let private writeNamedICMetadata (name: string) (addr: int64) =
+    let propHash = Js.Runtime.Builtins.hashPropertyName name
+    let nameStr = getPropertyNameOffset name
+    Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameStrOffset, int32 nameStr)
+    Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameMagicOffset, 0x344E4943)
+    Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
+
+let private allocNamedICSlot (name: string) : int64 =
+    let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+    writeNamedICMetadata name addr
+    allNamedICSlots.Add addr
+    addr
+
+/// Get or allocate the shared global-binding IC slot. Pre-loads metadata in
+/// the arena tail; the 72-byte PolyICData payload stays available for cache
+/// entries and can be invalidated without losing the stable property identity.
+let private getOrAllocGlobalICSlot (name: string) : int64 =
     let writeMetadata (addr: int64) =
-        let propHash = Js.Runtime.Builtins.hashPropertyName name
-        let nameStr = getPropertyNameOffset name
-        Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameStrOffset, int32 nameStr)
-        Marshal.WriteInt32(nativeint addr + nativeint Js.Runtime.Context.ICDataNameMagicOffset, 0x344E4943)
-        Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
-    match namedICSlotByName.TryGetValue name with
+        writeNamedICMetadata name addr
+    match globalICSlotByName.TryGetValue name with
     | true, addr ->
         writeMetadata addr
         addr
     | _ ->
         let addr = int64 (Js.Compile.JsToHL.allocICSlot())
         writeMetadata addr
-        namedICSlotByName.[name] <- addr
+        allNamedICSlots.Add addr
+        globalICSlotByName.[name] <- addr
         addr
 
-/// Read-only alias for the read IC site emitter; kept under its original
-/// name so existing call-site code reads naturally.
+/// Allocate one named property IC slot for this emitted read/write/method
+/// site. The runtime payload remains monomorphic, but the monomorphism is now
+/// local to the call site instead of global to the property name.
 let private allocNamedReadICSlot (name: string) : int64 =
-    getOrAllocNamedICSlot name
+    allocNamedICSlot name
+
+let private allocNamedWriteICSlot (name: string) : int64 =
+    allocNamedICSlot name
 
 /// Invalidate all monomorphic IC slots — called when the world is reset
 /// (JS_RUNTEST_RESET_WORLD, navigation) since shape IDs get re-used and a
@@ -1976,8 +1990,8 @@ let private allocNamedReadICSlot (name: string) : int64 =
 /// 0xDEADBEEF sentinel and clears ProtoValidity while preserving the arena-tail
 /// metadata used to recover the property key on slow path.
 let invalidateAllICSlots () =
-    for kv in namedICSlotByName do
-        let addr = nativeint kv.Value
+    for slotAddr in allNamedICSlots do
+        let addr = nativeint slotAddr
         Marshal.WriteInt64(addr + 8n, 0xDEADBEEFL)
         Marshal.WriteInt32(addr + 20n, 0)
 
@@ -1990,7 +2004,8 @@ let resetProcessLocalCachesForTesting () =
     unaryCachedWordAddrCache.Clear()
     stackCacheWordAddrCache.Clear()
     rootDispTableCache.Clear()
-    namedICSlotByName.Clear()
+    globalICSlotByName.Clear()
+    allNamedICSlots.Clear()
     wordPushI64Addr <- 0L
     wordPushI32Addr <- 0L
     wordPushUndefinedAddr <- 0L
@@ -3479,8 +3494,8 @@ let private compileMethodNamedReadWord (jit: JitCompiler) =
     emitResultWithReceiver ()
     int64 (jit.WriteCode(buf.ToArray()))
 
-/// IC-aware method-named-read word.  Looks up obj.method using the shared
-/// per-name IC slot.  Output convention: replaces the obj at the top of the
+/// IC-aware method-named-read word.  Looks up obj.method using the emitted
+/// site's IC slot.  Output convention: replaces the obj at the top of the
 /// value stack with [closure, obj] (so the call site has the closure and
 /// receiver in standard order).
 ///
@@ -3992,8 +4007,8 @@ let private compileNamedWriteWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
-/// IC-aware named-write word.  Reuses the shared per-name IC slot populated by
-/// reads (via ic_slow_get).  Fast path requires:
+/// IC-aware named-write word. Uses the emitted site's IC slot. Fast path
+/// requires:
 ///   - obj is a heap object
 ///   - obj's shape matches the cached shape (slot+8)
 ///   - ProtoValidity (slot+20) == 0 (own property)
@@ -6378,7 +6393,7 @@ let private emitLoadNameInline jit emitter name =
         // a non-accessor-triggering populate path lands).  Gated by env var:
         // JS_BASELINE_V4_GLOBAL_IC=1 enables the IC word.
         if globalICEnabled() then
-            let icSlotAddr = getOrAllocNamedICSlot name
+            let icSlotAddr = getOrAllocGlobalICSlot name
             emitThreadedCall emitter (getGlobalBindingReadICWord jit)
             emitI32 emitter (getNameSymbol name)
             emitI64 emitter icSlotAddr
@@ -6659,7 +6674,7 @@ let private emitPopActiveExceptionHandlersInline emitter =
 
 let private emitGlobalNamedStore jit emitter name =
     if globalICEnabled() then
-        let icSlotAddr = getOrAllocNamedICSlot name
+        let icSlotAddr = getOrAllocGlobalICSlot name
         emitThreadedCall emitter (getSemanticGlobalNamedWriteICWord jit)
         emitI32 emitter (getNameSymbol name)
         emitI64 emitter icSlotAddr
@@ -7361,12 +7376,12 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
         match key with
         | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
-            let icSlotAddr = getOrAllocNamedICSlot name
+            let icSlotAddr = allocNamedWriteICSlot name
             emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
             emitI32 emitter (getNameSymbol name)
             emitI64 emitter icSlotAddr
         | Named name when baselineV4MonoICEnabled () ->
-            let icSlotAddr = getOrAllocNamedICSlot name
+            let icSlotAddr = allocNamedWriteICSlot name
             emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
             emitI32 emitter (propertyKeyOperand key)
             emitI64 emitter icSlotAddr
@@ -7393,12 +7408,12 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         emitTraceMethodCallIfNeeded emitter key baseExpr args.Length
         match key with
         | Named name when baselineV4MonoICEnabled () ->
-            let icSlotAddr = getOrAllocNamedICSlot name
+            let icSlotAddr = allocNamedReadICSlot name
             emitMethodNamedReadICInline emitter (propertyKeyOperand key) icSlotAddr
         | Named _ ->
             emitMethodNamedReadInline emitter (propertyKeyOperand key)
         | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
-            let icSlotAddr = getOrAllocNamedICSlot name
+            let icSlotAddr = allocNamedReadICSlot name
             emitMethodNamedReadICInline emitter (getNameSymbol name) icSlotAddr
         | Computed(ELiteral(LString name)) ->
             emitMethodNamedReadInline emitter (getNameSymbol name)
@@ -7417,7 +7432,7 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             withStackCacheSuppressed emitter (fun () -> emitFunctionExpressionObject jit emitter fn false)
         | ERead(EGlobalThis, Named name, false) ->
             if globalICEnabled() then
-                let icSlotAddr = getOrAllocNamedICSlot name
+                let icSlotAddr = getOrAllocGlobalICSlot name
                 emitThreadedCall emitter (getGlobalBindingReadICWord jit)
                 emitI32 emitter (getNameSymbol name)
                 emitI64 emitter icSlotAddr
@@ -7658,7 +7673,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
                 let sourceTemp = sprintf "$b4$forOfSource%d" suffix
                 emitStoreTopToTempInline emitter sourceTemp
                 if globalICEnabled() then
-                    let icSlotAddr = getOrAllocNamedICSlot "forOfIter"
+                    let icSlotAddr = getOrAllocGlobalICSlot "forOfIter"
                     emitThreadedCall emitter (getGlobalBindingReadICWord jit)
                     emitI32 emitter (getNameSymbol "forOfIter")
                     emitI64 emitter icSlotAddr
