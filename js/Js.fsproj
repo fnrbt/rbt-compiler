@@ -62,9 +62,7 @@
     <Compile Include="Compile\BaselineOsr.fs" />
     <Compile Include="Compile\JsIRToHL.fs" />
     <Compile Include="Compile\JsToHL.fs" />
-    <Compile Include="Compile\BaselineJIT2.fs" />
     <Compile Include="Compile\BaselineV4.fs" />
-    <Compile Include="Compile\BaselineJIT.fs" />
     <Compile Include="Compile\Compile.fs" />
     <Compile Include="Compile\BridgeClass.fs" />
     <Compile Include="Runtime\ObjectDef.fs" />

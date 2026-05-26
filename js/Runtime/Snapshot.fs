@@ -47,7 +47,7 @@
 ///     name        : name_len bytes (UTF-8)
 ///     param_count : u32
 ///     is_managed  : u8
-///     mode        : u8       = 0 legacy/conservative, 1 RuntimeGc, 2 LowLevelNoGc
+///     mode        : u8       = 0 Conservative, 1 RuntimeGc, 2 LowLevelNoGc
 ///     segment_idx : u32      = JIT segment index, or sentinel for managed/outside
 ///     offset      : u64      = offset within segment
 ///
@@ -107,8 +107,8 @@ type private ExternalCallTargetSnapshot =
 ///
 /// What DOES NOT belong here (intentionally excluded so dev iteration is
 /// fast):
-///   - js/Compile/BaselineV4.fs / BaselineJIT*.fs — the
-///     baseline JIT compiles per-script at runtime; its source has no
+///   - js/Compile/BaselineV4.fs — the
+///     baseline compiler compiles per-script at runtime; its source has no
 ///     bearing on the snapshot's builtin bytes.
 ///   - js/Lang/*, js/Compile/Js*.fs — front-end (parser, AST lowering)
 ///     for user JS, not for builtin compilation.

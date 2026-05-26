@@ -345,10 +345,10 @@ let getAddressByMethod (mi: MethodInfo) : int64 =
     | false, _ -> failwithf "Unknown builtin method: %s.%s" mi.DeclaringType.Name mi.Name
 
 // ============================================================================
-// Legacy API - Name-based (for backward compatibility)
+// Name-based compatibility API
 // ============================================================================
 
-/// Define a builtin by name (legacy API)
+/// Define a builtin by name.
 let private define (name: string) (quotation: Expr<_>) =
     let (parameters, body) = extractParams quotation.Raw
     let hlBody = QLang.compileTypedQuotationOnCompilerStack name body
@@ -603,7 +603,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Strict equality builtin (reference equality only for now)
         // =========================================================================
 
-        // Strict equality (===) reference check only (legacy, used by some IR paths)
+        // Strict equality (===) reference check only; used by older IR paths.
         define "strict_eq" <@ fun (a: Val) (b: Val) ->
             if a = b then 1 else 0
         @>
@@ -6392,11 +6392,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Object method builtins
         // =========================================================================
 
-        // Boundary cleanup stub for old managed method surfaces that are not
-        // available in full QuoteLang browser mode. The function is JIT-native;
-        // using it avoids registering raw managed callbacks that can inspect JIT
-        // heap values.
-        define "managed_legacy_stub" <@ fun () ->
+        // Boundary cleanup stub for JS-visible placeholders that intentionally
+        // have no implementation in the JIT runtime. The function is JIT-native,
+        // avoiding managed callbacks that can inspect JIT heap values.
+        define "jit_noop_stub" <@ fun () ->
             3
         @>
 
@@ -6898,7 +6897,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // closure_create_nocaptures: allocate a function closure with no captures.
-        // Layout matches BaselineJIT inline closure allocation:
+        // Layout matches BaselineV4 inline closure allocation:
         // [header:4][funcIdxSmi:4][companionSmi:4][nameVal:4]
         define "closure_create_nocaptures" <@ fun (funcIdxSmi: Val) (companionSmi: Val) (nameVal: Val) ->
             let objAddr0 = allocPtr()
@@ -8955,7 +8954,7 @@ let registerByAddress (name: string) (address: int64) (paramCount: int) =
 let registerManagedCallbackByAddress (name: string) (address: int64) (paramCount: int) =
     registerManagedCallbackByAddressWithMode None name address paramCount
 
-/// Get address of a builtin by name (legacy API)
+/// Get address of a builtin by name.
 let getAddress (name: string) : int64 =
     match Map.tryFind name builtinsByName with
     | Some b -> b.Address
@@ -8970,11 +8969,11 @@ let isManaged (name: string) : bool =
     | Some b -> b.IsManaged
     | None -> false
 
-/// Try to get a builtin by name (legacy API)
+/// Try to get a builtin by name.
 let tryGet (name: string) : CompiledBuiltin option =
     Map.tryFind name builtinsByName
 
-/// Check if a name is a builtin (legacy API)
+/// Check if a name is a builtin.
 let isBuiltin (name: string) : bool =
     Map.containsKey name builtinsByName
 

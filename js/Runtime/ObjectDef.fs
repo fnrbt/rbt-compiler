@@ -374,25 +374,19 @@ let defineKeyedProperty (targetBits: int64) (property: KeyedPropertySpec) =
     | SymbolKey keyBits ->
         defineProperty targetBits { Name = symbolKeyToInternalName keyBits; Value = property.Value; Flags = property.Flags }
 
-let private fullQuoteLangBrowserDomMode () =
-    Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER") = "1"
-
-let private suppressLegacyManagedCallbacks () =
-    fullQuoteLangBrowserDomMode () || Js.Runtime.ManagedBoundary.strictBoundaryEnabled()
-
 let private bootstrapNumberConstant (_value: double) =
     // NumberRuntime installs the JS-visible values from QuoteLang before user
     // code can observe them. Keep the bootstrap scaffold free of managed
     // number allocation.
     int64 jsUndefined
 
-let private defineUndefinedBuiltinFunctionValue (jit: Js.Asm.Jit.JitCompiler) =
-    let stubAddr = Js.Runtime.BuiltinRegistry.getAddress "managed_legacy_stub"
+let private defineJitNoopBuiltinFunctionValue (jit: Js.Asm.Jit.JitCompiler) =
+    let stubAddr = Js.Runtime.BuiltinRegistry.getAddress "jit_noop_stub"
     let codeAddr = Compile.compileJsBuiltinAdapter0 jit stubAddr
     int64 (BridgeClass.createFunction codeAddr)
 
 let defineJitNoopFunctionValue (jit: Js.Asm.Jit.JitCompiler) =
-    defineUndefinedBuiltinFunctionValue jit
+    defineJitNoopBuiltinFunctionValue jit
 
 let private defineObjectGetOwnPropertyDescriptorMethod
     (jit: Js.Asm.Jit.JitCompiler)
