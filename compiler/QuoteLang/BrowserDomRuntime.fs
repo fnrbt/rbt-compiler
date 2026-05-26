@@ -48,7 +48,9 @@ type CustomElementRegistryBrand = CustomElementRegistryBrand
 type IntersectionObserverBrand = IntersectionObserverBrand
 type IntersectionObserverEntryBrand = IntersectionObserverEntryBrand
 type AnimationBrand = AnimationBrand
+type AnimationEffectBrand = AnimationEffectBrand
 type AnimationTimelineBrand = AnimationTimelineBrand
+type DocumentTimelineBrand = DocumentTimelineBrand
 type KeyframeEffectBrand = KeyframeEffectBrand
 type MediaSourceBrand = MediaSourceBrand
 type SourceBufferBrand = SourceBufferBrand
@@ -2937,7 +2939,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if isObjectLike existing then
                 existing
             else
-                let timeline = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "AnimationTimeline"))
+                let timeline = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "DocumentTimeline"))
                 let initialized = initAnimationTimelineObject timeline
                 JsHeap.hiddenSet state JsHeap.HiddenSlot.animationTimeline initialized |> ignore
                 initialized
@@ -2947,6 +2949,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and animationTimelineCtor (thisArg: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "AnimationTimeline")
+            initAnimationTimelineObject self
+
+        and documentTimelineCtor (thisArg: JsHeap.Value) (_options: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "DocumentTimeline")
             initAnimationTimelineObject self
 
         and timingDuration (options: JsHeap.Value) =
@@ -3007,6 +3013,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and keyframeEffectUpdateTiming (thisArg: JsHeap.Value) (timing: JsHeap.Value) =
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.keyframeEffectTiming (createAnimationTimingObject timing) |> ignore
             JsHeap.undefined()
+
+        and animationEffectCtor (thisArg: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "AnimationEffect")
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.keyframeEffectTiming (createAnimationTimingObject (JsHeap.undefined())) |> ignore
+            self
 
         and initKeyframeEffectObject
             (effect: JsHeap.Value)
@@ -5600,8 +5611,38 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.value
         |> ignore
 
+        let documentTimelineClass =
+            JsClass.defineClass<DocumentTimelineBrand, _>
+                (JsHeap.nameLiteral "DocumentTimeline")
+                documentTimelineCtor
+                animationTimelinePrototypeValue
+
+        let animationEffectClass =
+            JsClass.defineClass<AnimationEffectBrand, _> (JsHeap.nameLiteral "AnimationEffect") animationEffectCtor objectPrototype
+
+        let animationEffectPrototypeValue =
+            animationEffectClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<AnimationEffectBrand> animationEffectPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getTiming")
+            (JsHeap.nameLiteral "AnimationEffect.getTiming")
+            keyframeEffectGetTiming
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getComputedTiming")
+            (JsHeap.nameLiteral "AnimationEffect.getComputedTiming")
+            keyframeEffectGetComputedTiming
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "updateTiming")
+            (JsHeap.nameLiteral "AnimationEffect.updateTiming")
+            keyframeEffectUpdateTiming
+        |> JsObjectDef.value
+        |> ignore
+
         let keyframeEffectClass =
-            JsClass.defineClass<KeyframeEffectBrand, _> (JsHeap.nameLiteral "KeyframeEffect") keyframeEffectCtor objectPrototype
+            JsClass.defineClass<KeyframeEffectBrand, _> (JsHeap.nameLiteral "KeyframeEffect") keyframeEffectCtor animationEffectPrototypeValue
 
         let keyframeEffectPrototypeValue =
             keyframeEffectClass
@@ -7072,7 +7113,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "IntersectionObserver") (JsClass.classConstructor intersectionObserverClass) |> ignore
         publish (JsHeap.nameLiteral "IntersectionObserverEntry") (JsClass.classConstructor intersectionObserverEntryClass) |> ignore
         publish (JsHeap.nameLiteral "Animation") (JsClass.classConstructor animationClass) |> ignore
+        publish (JsHeap.nameLiteral "AnimationEffect") (JsClass.classConstructor animationEffectClass) |> ignore
         publish (JsHeap.nameLiteral "AnimationTimeline") (JsClass.classConstructor animationTimelineClass) |> ignore
+        publish (JsHeap.nameLiteral "DocumentTimeline") (JsClass.classConstructor documentTimelineClass) |> ignore
         publish (JsHeap.nameLiteral "KeyframeEffect") (JsClass.classConstructor keyframeEffectClass) |> ignore
         publish (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass) |> ignore
         publish (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass) |> ignore
