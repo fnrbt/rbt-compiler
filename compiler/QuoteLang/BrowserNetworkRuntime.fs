@@ -216,30 +216,56 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         and requestCtor (arrowThis: JsHeap.Value) (input: JsHeap.Value) (init: JsHeap.Value) =
             let self = arrowThis
             let initObj = if usable init then init else JsHeap.newObject()
-            let inputUrl = JsHeap.get input (JsHeap.nameLiteral "url")
-            let source = isObjectLike input && usable inputUrl
-            let url = if source then JsHeap.toString inputUrl else JsHeap.toString input
+            let internalUrl =
+                if isObjectLike input then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestUrl else JsHeap.undefined()
+            let hasInternalRequest = usable internalUrl
+            let inputUrl =
+                if hasInternalRequest then JsHeap.undefined()
+                elif isObjectLike input then JsHeap.get input (JsHeap.nameLiteral "url")
+                else JsHeap.undefined()
+            let source = isObjectLike input && (hasInternalRequest || usable inputUrl)
+            let url =
+                if hasInternalRequest then internalUrl
+                elif source then JsHeap.toString inputUrl
+                else JsHeap.toString input
             let initMethod = JsHeap.get initObj (JsHeap.nameLiteral "method")
-            let sourceMethod = if source then JsHeap.get input (JsHeap.nameLiteral "method") else JsHeap.undefined()
+            let sourceMethod =
+                if hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestMethod
+                elif source then JsHeap.get input (JsHeap.nameLiteral "method")
+                else JsHeap.undefined()
             let methodText =
                 if usable initMethod then JsHeap.toString initMethod
                 elif usable sourceMethod then JsHeap.toString sourceMethod
                 else JsHeap.stringLiteral "GET"
             let initHeaders = JsHeap.get initObj (JsHeap.nameLiteral "headers")
-            let sourceHeaders = if source then JsHeap.get input (JsHeap.nameLiteral "headers") else JsHeap.undefined()
+            let sourceHeaders =
+                if hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestHeaders
+                elif source then JsHeap.get input (JsHeap.nameLiteral "headers")
+                else JsHeap.undefined()
             let headerInit = if usable initHeaders then initHeaders else sourceHeaders
             let headers =
                 if usable headerInit && isFunction (JsHeap.get headerInit (JsHeap.nameLiteral "get")) then headerInit
                 else makeHeaders headerInit
             let initBody = JsHeap.get initObj (JsHeap.nameLiteral "body")
-            let sourceBody = if source then JsHeap.get input (JsHeap.nameLiteral "body") else JsHeap.null_()
+            let sourceBody =
+                if hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestBody
+                elif source then JsHeap.get input (JsHeap.nameLiteral "body")
+                else JsHeap.null_()
             let body = if usable initBody then initBody else sourceBody
             let initCredentials = JsHeap.get initObj (JsHeap.nameLiteral "credentials")
-            let sourceCredentials = if source then JsHeap.get input (JsHeap.nameLiteral "credentials") else JsHeap.undefined()
+            let sourceCredentials =
+                if hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestCredentials
+                elif source then JsHeap.get input (JsHeap.nameLiteral "credentials")
+                else JsHeap.undefined()
             let credentials =
                 if usable initCredentials then initCredentials
                 elif usable sourceCredentials then sourceCredentials
                 else JsHeap.stringLiteral "same-origin"
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.requestUrl url |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.requestMethod methodText |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.requestHeaders headers |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.requestBody body |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.requestCredentials credentials |> ignore
             JsHeap.set self (JsHeap.nameLiteral "url") url |> ignore
             JsHeap.set self (JsHeap.nameLiteral "method") methodText |> ignore
             JsHeap.set self (JsHeap.nameLiteral "headers") headers |> ignore
@@ -467,19 +493,38 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and startFetchEntry (input: JsHeap.Value) (init: JsHeap.Value) (entry: JsHeap.Value) =
             let initObj = if usable init then init else JsHeap.newObject()
-            let inputUrl = JsHeap.get input (JsHeap.nameLiteral "url")
-            let source = isObjectLike input && usable inputUrl
-            let url = if source then JsHeap.toString inputUrl else JsHeap.toString input
+            let internalUrl =
+                if isObjectLike input then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestUrl else JsHeap.undefined()
+            let hasInternalRequest = usable internalUrl
+            let inputUrl =
+                if hasInternalRequest then JsHeap.undefined()
+                elif isObjectLike input then JsHeap.get input (JsHeap.nameLiteral "url")
+                else JsHeap.undefined()
+            let source = isObjectLike input && (hasInternalRequest || usable inputUrl)
+            let url =
+                if hasInternalRequest then internalUrl
+                elif source then JsHeap.toString inputUrl
+                else JsHeap.toString input
             let initMethod = JsHeap.get initObj (JsHeap.nameLiteral "method")
-            let sourceMethod = if source then JsHeap.get input (JsHeap.nameLiteral "method") else JsHeap.undefined()
+            let sourceMethod =
+                if hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestMethod
+                elif source then JsHeap.get input (JsHeap.nameLiteral "method")
+                else JsHeap.undefined()
             let methodText =
                 if usable initMethod then JsHeap.toString initMethod
                 elif usable sourceMethod then JsHeap.toString sourceMethod
                 else JsHeap.stringLiteral "GET"
             let headerInit0 = JsHeap.get initObj (JsHeap.nameLiteral "headers")
-            let headerInit = if usable headerInit0 then headerInit0 elif source then JsHeap.get input (JsHeap.nameLiteral "headers") else JsHeap.undefined()
+            let headerInit =
+                if usable headerInit0 then headerInit0
+                elif hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestHeaders
+                elif source then JsHeap.get input (JsHeap.nameLiteral "headers")
+                else JsHeap.undefined()
             let body0 = JsHeap.get initObj (JsHeap.nameLiteral "body")
-            let sourceBody = if source then JsHeap.get input (JsHeap.nameLiteral "body") else JsHeap.null_()
+            let sourceBody =
+                if hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestBody
+                elif source then JsHeap.get input (JsHeap.nameLiteral "body")
+                else JsHeap.null_()
             let bodyText = if usable body0 then body0 else sourceBody
             let id = nextFetchId()
             JsHeap.set entry (JsHeap.nameLiteral "url") url |> ignore
@@ -945,19 +990,38 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
 
         and startFetchEntry (input: JsHeap.Value) (init: JsHeap.Value) (entry: JsHeap.Value) =
             let initObj = if usable init then init else JsHeap.newObject()
-            let inputUrl = JsHeap.get input (JsHeap.nameLiteral "url")
-            let source = isObjectLike input && usable inputUrl
-            let url = if source then JsHeap.toString inputUrl else JsHeap.toString input
+            let internalUrl =
+                if isObjectLike input then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestUrl else JsHeap.undefined()
+            let hasInternalRequest = usable internalUrl
+            let inputUrl =
+                if hasInternalRequest then JsHeap.undefined()
+                elif isObjectLike input then JsHeap.get input (JsHeap.nameLiteral "url")
+                else JsHeap.undefined()
+            let source = isObjectLike input && (hasInternalRequest || usable inputUrl)
+            let url =
+                if hasInternalRequest then internalUrl
+                elif source then JsHeap.toString inputUrl
+                else JsHeap.toString input
             let initMethod = JsHeap.get initObj (JsHeap.nameLiteral "method")
-            let sourceMethod = if source then JsHeap.get input (JsHeap.nameLiteral "method") else JsHeap.undefined()
+            let sourceMethod =
+                if hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestMethod
+                elif source then JsHeap.get input (JsHeap.nameLiteral "method")
+                else JsHeap.undefined()
             let methodText =
                 if usable initMethod then JsHeap.toString initMethod
                 elif usable sourceMethod then JsHeap.toString sourceMethod
                 else JsHeap.stringLiteral "GET"
             let headerInit0 = JsHeap.get initObj (JsHeap.nameLiteral "headers")
-            let headerInit = if usable headerInit0 then headerInit0 elif source then JsHeap.get input (JsHeap.nameLiteral "headers") else JsHeap.undefined()
+            let headerInit =
+                if usable headerInit0 then headerInit0
+                elif hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestHeaders
+                elif source then JsHeap.get input (JsHeap.nameLiteral "headers")
+                else JsHeap.undefined()
             let body0 = JsHeap.get initObj (JsHeap.nameLiteral "body")
-            let sourceBody = if source then JsHeap.get input (JsHeap.nameLiteral "body") else JsHeap.null_()
+            let sourceBody =
+                if hasInternalRequest then JsHeap.hiddenGet input JsHeap.HiddenSlot.requestBody
+                elif source then JsHeap.get input (JsHeap.nameLiteral "body")
+                else JsHeap.null_()
             let bodyText = if usable body0 then body0 else sourceBody
             let id = nextFetchId()
             JsHeap.set entry (JsHeap.nameLiteral "url") url |> ignore
