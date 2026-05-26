@@ -212,6 +212,7 @@ let internalGet (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker
 let internalSet (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
 let defineOwnData (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
 let defineOwnDataByValue (_obj: Value) (_key: Value) (_value: Value) : Value = failwith "QuoteLang marker"
+let deleteOwn (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
 let setAccessorSetter (_obj: Value) (_key: Value) (_setter: Value) : Value = failwith "QuoteLang marker"
 let setOwnPropertyFlagsByValue (_obj: Value) (_key: Value) (_flags: int64) : Value = failwith "QuoteLang marker"
 let setGlobal (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"

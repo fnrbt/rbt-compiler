@@ -2262,6 +2262,16 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                     defineDataPropertyExpr objRef keyRef valueRef))
         (bindExpr "__js_define_own_obj" objImp body, TInt64, env''')
 
+    | Call(None, mi, [objExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "deleteOwn" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (nameImp, _, env'') = compileExpr env' nameExpr
+        let body objRef =
+            bindExpr "__js_delete_own_name" nameImp (fun nameRef ->
+                HL.Seq(
+                    HL.Builtin("obj_set_prop_flags", [objRef; nameRef; intLit 7L]),
+                    HL.Builtin("objSetNamedObjectPropExisting", [objRef; nameRef; intLit 7L])))
+        (bindExpr "__js_delete_own_obj" objImp body, TInt64, env'')
+
     | Call(None, mi, [objExpr; keyExpr; setterExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setAccessorSetter" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (keyImp, _, env'') = compileExpr env' keyExpr
