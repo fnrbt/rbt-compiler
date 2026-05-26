@@ -251,16 +251,11 @@ let private baselineV4ProfileNodeInclusiveEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE_NODE_INCLUSIVE") = "1"
 
 let private baselineV4CallSiteDiagEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_SITE"),
-          System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_SITE_MAP") with
-    | "1", _
-    | "true", _
-    | "True", _
-    | "TRUE", _
-    | _, "1"
-    | _, "true"
-    | _, "True"
-    | _, "TRUE" -> true
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_SITE") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" -> true
     | _ -> false
 
 let private baselineV4TraceCallSiteMapEnabled () =
@@ -270,6 +265,9 @@ let private baselineV4TraceCallSiteMapEnabled () =
     | "True"
     | "TRUE" -> true
     | _ -> false
+
+let private baselineV4CallSiteMetadataEnabled () =
+    baselineV4CallSiteDiagEnabled () || baselineV4TraceCallSiteMapEnabled ()
 
 let private baselineV4ProfileNodeSort () =
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE_NODE_SORT") with
@@ -583,6 +581,7 @@ let mutable private wordSemanticNamedWriteAddr = 0L
 let mutable private wordSemanticGlobalNamedWriteAddr = 0L
 let mutable private wordSemanticGlobalNamedWriteICAddr = 0L
 let mutable private wordSemanticCallAddr = 0L
+let mutable private wordRecordCallSiteAddr = 0L
 let mutable private wordCallFromStackAddr = 0L
 let mutable private wordCallNoThisFromStackAddr = 0L
 let mutable private wordConstructNoThisFromStackAddr = 0L
@@ -2089,6 +2088,7 @@ let resetProcessLocalCachesForTesting () =
     wordSemanticGlobalNamedWriteAddr <- 0L
     wordSemanticGlobalNamedWriteICAddr <- 0L
     wordSemanticCallAddr <- 0L
+    wordRecordCallSiteAddr <- 0L
     wordCallFromStackAddr <- 0L
     wordCallNoThisFromStackAddr <- 0L
     wordConstructNoThisFromStackAddr <- 0L
@@ -4692,22 +4692,25 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
+let private compileRecordCallSiteWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.pop Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.R9 Reg.R10 0)
+    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.movImm64 Reg.RAX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
+    buf.Emit(movMemReg Reg.RAX Reg.R9)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
 let private compileCallFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     rejectRemovedBaselineV4RawCallTraceFlag ()
-    let callSiteDiag = baselineV4CallSiteDiagEnabled()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
-    if callSiteDiag then
-        buf.Emit(mov32RegMemDisp32 Reg.R9 Reg.R10 4)
-        buf.Emit(X64.addImm32 Reg.R10 8)
-    else
-        buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(andImm32 Reg.R8 0xFFFF)
-    if callSiteDiag then
-        buf.Emit(X64.movImm64 Reg.RAX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
-        buf.Emit(movMemReg Reg.RAX Reg.R9)
 
     // Convert top N values into the call argument array in place:
     // before: [fn][this][arg0]...[argN-1]
@@ -4797,19 +4800,11 @@ let private compileCallFromStackWord (jit: JitCompiler) =
 let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     rejectRemovedBaselineV4RawCallTraceFlag ()
-    let callSiteDiag = baselineV4CallSiteDiagEnabled()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
-    if callSiteDiag then
-        buf.Emit(mov32RegMemDisp32 Reg.R9 Reg.R10 4)
-        buf.Emit(X64.addImm32 Reg.R10 8)
-    else
-        buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(andImm32 Reg.R8 0xFFFF)
-    if callSiteDiag then
-        buf.Emit(X64.movImm64 Reg.RAX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
-        buf.Emit(movMemReg Reg.RAX Reg.R9)
 
     // Convert top N values into [undefined this][argsArray] above the callee:
     // before: [fn][arg0]...[argN-1]
@@ -4896,19 +4891,11 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
 
 let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let callSiteDiag = baselineV4CallSiteDiagEnabled()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
-    if callSiteDiag then
-        buf.Emit(mov32RegMemDisp32 Reg.R9 Reg.R10 4)
-        buf.Emit(X64.addImm32 Reg.R10 8)
-    else
-        buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(andImm32 Reg.R8 0xFFFF)
-    if callSiteDiag then
-        buf.Emit(X64.movImm64 Reg.RAX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
-        buf.Emit(movMemReg Reg.RAX Reg.R9)
 
     // Convert top N values into [newThis/proto/result][argsArray] above the ctor:
     // before: [ctor][arg0]...[argN-1]
@@ -6078,6 +6065,10 @@ let private getSemanticCallWord jit =
     if wordSemanticCallAddr = 0L then wordSemanticCallAddr <- compileCallWord jit
     wordSemanticCallAddr
 
+let private getRecordCallSiteWord jit =
+    if wordRecordCallSiteAddr = 0L then wordRecordCallSiteAddr <- compileRecordCallSiteWord jit
+    wordRecordCallSiteAddr
+
 let private getCallFromStackWord jit =
     if wordCallFromStackAddr = 0L then wordCallFromStackAddr <- compileCallFromStackWord jit
     wordCallFromStackAddr
@@ -6560,20 +6551,32 @@ let private emitCreateArrayFromStackInline emitter count =
     emitI32 emitter count
 
 let private emitCallFromStackInline emitter count kind target =
+    let callSite =
+        if baselineV4CallSiteMetadataEnabled () then
+            allocateCallSite emitter kind target count + 1
+        else
+            0
+    if callSite <> 0 && baselineV4CallSiteDiagEnabled () then
+        emitThreadedCall emitter (getRecordCallSiteWord emitter.Jit)
+        emitI32 emitter callSite
     emitThreadedCall emitter (getCallFromStackWord emitter.Jit)
     emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
-    if baselineV4CallSiteDiagEnabled () then
-        emitI32 emitter (allocateCallSite emitter kind target count + 1)
 
 let private emitCallNoThisFromStackInline emitter count kind target =
+    let callSite =
+        if baselineV4CallSiteMetadataEnabled () then
+            allocateCallSite emitter kind target count + 1
+        else
+            0
+    if callSite <> 0 && baselineV4CallSiteDiagEnabled () then
+        emitThreadedCall emitter (getRecordCallSiteWord emitter.Jit)
+        emitI32 emitter callSite
     let word =
         match kind with
         | Construct -> getConstructNoThisFromStackWord emitter.Jit
         | _ -> getCallNoThisFromStackWord emitter.Jit
     emitThreadedCall emitter word
     emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
-    if baselineV4CallSiteDiagEnabled () then
-        emitI32 emitter (allocateCallSite emitter kind target count + 1)
 
 let private emitObjectLiteralStaticInline emitter descriptorAddr =
     emitThreadedCall emitter (getObjectLiteralStaticWord emitter.Jit)
