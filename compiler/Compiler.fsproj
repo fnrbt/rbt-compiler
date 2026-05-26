@@ -48,6 +48,7 @@
     <Compile Include="QuoteLang\HostBuffer.fs" />
     <Compile Include="QuoteLang\HostFetch.fs" />
     <Compile Include="QuoteLang\HostWebSocket.fs" />
+    <Compile Include="QuoteLang\HostWebRtc.fs" />
     <Compile Include="QuoteLang\HostEvent.fs" />
     <Compile Include="QuoteLang\HostDom.fs" />
     <Compile Include="QuoteLang\HostCanvas.fs" />
@@ -78,6 +79,7 @@
     <Compile Include="QuoteLang\BrowserCoreRuntime.fs" />
     <Compile Include="QuoteLang\BrowserDomRuntime.fs" />
     <Compile Include="QuoteLang\BrowserNetworkRuntime.fs" />
+    <Compile Include="QuoteLang\BrowserWebRtcRuntime.fs" />
     <Compile Include="QuoteLang\BrowserTimerRuntime.fs" />
     <Compile Include="QuoteLang\BrowserPromiseRuntime.fs" />
     <Compile Include="QuoteLang\BrowserMessageRuntime.fs" />

@@ -278,6 +278,7 @@ type RuntimeContext =
     val mutable DomHostHandleOfFunction: int64     // [832:8] bridge-private DOM host-handle getter
     val mutable DomScriptDidLoadHandler: int64     // [840:8] bridge-private script load callback
     val mutable TimerRunForFunction: int64         // [848:8] bridge-private event-loop runner
+    val mutable WebRtcDispatchHandler: int64       // [856:8] bridge-private function value for WebRTC event dispatch
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
     let AllocPtr = 0L
@@ -406,6 +407,7 @@ module ContextOffsets =
     let DomHostHandleOfFunction = Js.IR.RuntimeContextLayout.DomHostHandleOfFunction
     let DomScriptDidLoadHandler = Js.IR.RuntimeContextLayout.DomScriptDidLoadHandler
     let TimerRunForFunction = Js.IR.RuntimeContextLayout.TimerRunForFunction
+    let WebRtcDispatchHandler = 856L
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
     let PreviousHandler = 0L   // Previous handler frame or 0

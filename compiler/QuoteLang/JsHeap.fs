@@ -221,6 +221,14 @@ module HiddenSlot =
     let domDocumentElement = 102L
     let domHead = 103L
     let domBody = 104L
+    let webRtcRegistry = 105L
+    let webRtcNextId = 106L
+    let webRtcPcId = 107L
+    let webRtcListeners = 108L
+    let webRtcDataChannels = 109L
+    let webRtcDcOwner = 110L
+    let webRtcDcId = 111L
+    let webRtcDcLabel = 112L
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"
 let hiddenSet (_obj: Value) (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"

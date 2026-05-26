@@ -2506,6 +2506,78 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Builtin("browser_ws_dispatch_set", [handlerImp]), TInt64, env')
 
     // ========================================================================
+    // HostWebRtc module: primitive WebRTC IPC handles
+    // ========================================================================
+
+    | Call(None, mi, [idExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "pcId" ->
+        compileExpr env idExpr
+
+    | Call(None, mi, [pcExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "id" ->
+        compileExpr env pcExpr
+
+    | Call(None, mi, [iceServersExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "createPeerConnection" ->
+        let (chainImp, _, env') = compileExpr env iceServersExpr
+        (HL.Builtin("browser_rtc_create_peer_connection", [mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [pcExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "createOffer" ->
+        let (pcImp, _, env') = compileExpr env pcExpr
+        (HL.Builtin("browser_rtc_create_offer", [mkSmiExpr pcImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [pcExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "createAnswer" ->
+        let (pcImp, _, env') = compileExpr env pcExpr
+        (HL.Builtin("browser_rtc_create_answer", [mkSmiExpr pcImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [pcExpr; typeExpr; sdpExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "setLocalDescription" ->
+        let (pcImp, _, env') = compileExpr env pcExpr
+        let (typeImp, _, env'') = compileExpr env' typeExpr
+        let (sdpImp, _, env''') = compileExpr env'' sdpExpr
+        (HL.Builtin("browser_rtc_set_local_desc", [mkSmiExpr pcImp; mkSmiExpr typeImp; mkSmiExpr sdpImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [pcExpr; typeExpr; sdpExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "setRemoteDescription" ->
+        let (pcImp, _, env') = compileExpr env pcExpr
+        let (typeImp, _, env'') = compileExpr env' typeExpr
+        let (sdpImp, _, env''') = compileExpr env'' sdpExpr
+        (HL.Builtin("browser_rtc_set_remote_desc", [mkSmiExpr pcImp; mkSmiExpr typeImp; mkSmiExpr sdpImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [pcExpr; candidateExpr; sdpMidExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "addIceCandidate" ->
+        let (pcImp, _, env') = compileExpr env pcExpr
+        let (candImp, _, env'') = compileExpr env' candidateExpr
+        let (midImp, _, env''') = compileExpr env'' sdpMidExpr
+        (HL.Builtin("browser_rtc_add_ice_candidate", [mkSmiExpr pcImp; mkSmiExpr candImp; mkSmiExpr midImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [pcExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "closePeerConnection" ->
+        let (pcImp, _, env') = compileExpr env pcExpr
+        (HL.Builtin("browser_rtc_close", [mkSmiExpr pcImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [pcExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "enableMedia" ->
+        let (pcImp, _, env') = compileExpr env pcExpr
+        (HL.Builtin("browser_rtc_enable_media", [mkSmiExpr pcImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [idExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "dcId" ->
+        compileExpr env idExpr
+
+    | Call(None, mi, [dcExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "dcIdValue" ->
+        compileExpr env dcExpr
+
+    | Call(None, mi, [pcExpr; labelExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "createDataChannel" ->
+        let (pcImp, _, env') = compileExpr env pcExpr
+        let (labImp, _, env'') = compileExpr env' labelExpr
+        (HL.Builtin("browser_rtc_create_dc", [mkSmiExpr pcImp; mkSmiExpr labImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [pcExpr; dcExpr; dataExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "sendDataChannel" ->
+        let (pcImp, _, env') = compileExpr env pcExpr
+        let (dcImp, _, env'') = compileExpr env' dcExpr
+        let (dataImp, _, env''') = compileExpr env'' dataExpr
+        (HL.Builtin("browser_rtc_dc_send", [mkSmiExpr pcImp; mkSmiExpr dcImp; mkSmiExpr dataImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, []) when isModuleCall "HostWebRtc" mi && mi.Name = "dispatchHandler" ->
+        (HL.Builtin("browser_rtc_dispatch_get", []), TInt64, env)
+
+    | Call(None, mi, [handlerExpr]) when isModuleCall "HostWebRtc" mi && mi.Name = "setDispatchHandler" ->
+        let (handlerImp, _, env') = compileExpr env handlerExpr
+        (HL.Builtin("browser_rtc_dispatch_set", [handlerImp]), TInt64, env')
+
+    // ========================================================================
     // HostEvent module: primitive current ring-event payload reads
     // ========================================================================
 

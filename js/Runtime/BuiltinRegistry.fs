@@ -562,6 +562,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             3
         @>
 
+        define "browser_rtc_dispatch_get" <@ fun () ->
+            load64i (contextBase() + ContextOffsets.WebRtcDispatchHandler)
+        @>
+
+        define "browser_rtc_dispatch_set" <@ fun (handler: Val) ->
+            store64i (contextBase() + ContextOffsets.WebRtcDispatchHandler) (int64 handler) |> ignore
+            3
+        @>
+
         define "browser_timer_run_for_get" <@ fun () ->
             load64i (contextBase() + ContextOffsets.TimerRunForFunction)
         @>
