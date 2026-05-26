@@ -399,7 +399,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) Js.Compile.Compile.numToStrTrampolineAddr
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) 0L
     Js.Runtime.Roots.publishNativeRootTableToContext()
 
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.
@@ -601,12 +601,6 @@ let ensureJitInitialized() =
             Js.Compile.Compile.initTypeErrorThrow jit
             // Initialize IC slow path (needed for dynamic property access)
             Js.Compile.Compile.initializeIC jit
-        // Compatibility float-to-string managed trampoline reads/writes JIT heap state.
-        // The full QuoteLang browser runtime must stay on JIT-side formatting
-        // until the replacement primitive-buffer formatter is installed.
-        if not fullQuoteLangBrowserDom && not useLoadedRuntimeExtension then
-            Js.Compile.Compile.initNumToStrTrampoline jit
-            Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) Js.Compile.Compile.numToStrTrampolineAddr
         if not useLoadedRuntimeExtension then
             // Initialize lazy compilation (stubs + compiledCountNative builtin)
             Js.Compile.Compile.initLazyCompilation jit
@@ -644,10 +638,6 @@ let ensureJitInitialized() =
             Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
         // Publish native root-table context fields for temporary/persistent roots.
         Js.Runtime.Roots.publishNativeRootTableToContext()
-        if not useLoadedRuntimeExtension then
-            // Capture TypeErrorUndefined value for throw instrumentation
-            let teUndefVal = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue)
-            Js.IR.LowCodeGen.setTypeErrorUndefValue teUndefVal
         let t3 = sw.ElapsedMilliseconds
 
         eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
@@ -682,9 +672,6 @@ let ensureJitInitialized() =
         if not loadedRuntimeExtensionApplied then
             captureRuntimeImageFromCurrentWorld()
         newWorldFromRuntimeImage()
-        let teUndefVal = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue)
-        if teUndefVal <> 0L then
-            Js.IR.LowCodeGen.setTypeErrorUndefValue teUndefVal
         globalTestJit <- Some jit
         jit
 
@@ -914,11 +901,17 @@ let private runBits (code: string) : int64 =
     // Ensure shape table has room for runtime shape allocation
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
+    let abortFtBefore = Js.IR.LowCodeGen.getIcAbortFallthroughCount()
+    let typeErrorBefore = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw()
+    let typeErrorAbortBefore = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw()
+    let throwBefore = Js.IR.LowCodeGen.getThrowWithUnwindCount()
     let result = Js.Compile.Compile.runWithHeapNamed (sprintf "builtin-access len=%d" code.Length) func
-    let abortFT = Js.IR.LowCodeGen.getIcAbortFallthroughCount()
-    let throwCount = Js.IR.LowCodeGen.throwCallbackCount
-    if abortFT > 0L || throwCount > 0 then
-        eprintfn "[post-run] icAbortFallthroughs=%d throwCallbackCount=%d typeErrorDiagCount=%d" abortFT throwCount Js.IR.LowCodeGen.typeErrorDiagCount
+    let abortFT = Js.IR.LowCodeGen.getIcAbortFallthroughCount() - abortFtBefore
+    let typeErrors = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw() - typeErrorBefore
+    let typeErrorAborts = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw() - typeErrorAbortBefore
+    let throws = Js.IR.LowCodeGen.getThrowWithUnwindCount() - throwBefore
+    if abortFT > 0L || typeErrors > 0L || typeErrorAborts > 0L || throws > 0L then
+        eprintfn "[post-run] icAbortFallthroughs=%d throwWithUnwind=%d typeErrors=%d typeErrorAborts=%d" abortFT throws typeErrors typeErrorAborts
     result))
 
 /// Run JavaScript code and return the raw JsValue compatibility wrapper.

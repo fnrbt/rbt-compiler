@@ -203,8 +203,8 @@ type RuntimeContext =
     val mutable ProxyReceiver: int64           // [320:8] Proxy receiver (the proxy itself)
     // Unicode Character Database (pinned pointer to ucd.dat bytes)
     val mutable UcdBaseAddr: int64             // [328:8] Base address of pinned UCD blob
-    // Managed float-to-string helper entry
-    val mutable NumToStrFuncPtr: int64         // [336:8] Native entry for number-to-string helper
+    // Retired compatibility slot; number formatting is JIT-owned.
+    val mutable NumToStrFuncPtr: int64         // [336:8] Reserved
     // UCD trie table offsets (relative to UcdBaseAddr)
     val mutable UcdCoreOff: int64              // [344:8] CORE table offset
     val mutable UcdBprpOff: int64              // [352:8] BPRP table offset
@@ -333,7 +333,7 @@ module ContextOffsets =
     let ProxyReceiver = 320L
     // Unicode Character Database (pinned pointer to ucd.dat bytes)
     let UcdBaseAddr = 328L
-    // Float-to-string managed trampoline address
+    // Retired compatibility slot. Number formatting is JIT-owned.
     let NumToStrFuncPtr = 336L
     // UCD trie table offsets (relative to UcdBaseAddr)
     let UcdCoreOff = 344L   // CORE table offset (GeneralCategory in low 5 bits)

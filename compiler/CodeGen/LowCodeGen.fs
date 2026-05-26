@@ -254,8 +254,9 @@ let setTypeErrorThrow (addr: int64) = typeErrorThrowAddr <- addr
 /// Get the TypeError throw stub address
 let getTypeErrorThrow () = typeErrorThrowAddr
 
-/// Diagnostic: pinned buffer where typeErrorThrow writes its return address
-/// Layout: [0:8] return address, [8:8] property hash, [16:8] reason code, [24:8] aux value
+/// Diagnostic: pinned buffer where typeErrorThrow writes its throw metadata.
+/// Layout: [0:8] return address, [8:8] property hash, [16:8] reason code,
+/// [24:8] aux value, [32:8] active baseline function table index.
 /// Use StableAlloc so the buffer's address survives snapshot reload (the
 /// address is baked as an int64 immediate in compiled-builtin JIT bytes).
 let typeErrorDiagBuf = Js.Asm.Memory.StableAlloc.alloc 40
@@ -274,74 +275,17 @@ let getTypeErrorReason () = Marshal.ReadInt64(typeErrorDiagBuf + 16n)
 let getTypeErrorAux () = Marshal.ReadInt64(typeErrorDiagBuf + 24n)
 let getTypeErrorFtIdx () = Marshal.ReadInt64(typeErrorDiagBuf + 32n)
 
-/// Managed callback for TypeError diagnostics — called from the throw trampoline
-/// Parameter: pointer to diagBuf (contains retAddr at +0, propHash at +8)
-type TypeErrorDiagCallback = delegate of int64 -> unit
-let mutable typeErrorDiagCount = 0
-/// Pinned counter for raw JIT increment (no managed call needed)
+/// Pinned counter for raw JIT increment from the TypeError throw stub.
 let private typeErrorDiagCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
 do Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
 let typeErrorDiagCountPtr = typeErrorDiagCountBuf
 let getTypeErrorDiagCountRaw () = Marshal.ReadInt64(typeErrorDiagCountBuf)
-let private diagCallbackImpl (diagBufAddr: int64) =
-    typeErrorDiagCount <- typeErrorDiagCount + 1
-    let retAddr = Marshal.ReadInt64(nativeint diagBufAddr)
-    let propHash = Marshal.ReadInt64(nativeint diagBufAddr + 8n)
-    let reason = Marshal.ReadInt64(nativeint diagBufAddr + 16n)
-    let aux = Marshal.ReadInt64(nativeint diagBufAddr + 24n)
-    eprintfn "[TypeError#%d] retAddr=0x%X propHash=0x%X reason=%d aux=0x%X" typeErrorDiagCount (uint64 retAddr) (uint64 propHash) reason (uint64 aux)
-let private diagCallback = TypeErrorDiagCallback(diagCallbackImpl)
-let private diagCallbackHandle = System.Runtime.InteropServices.GCHandle.Alloc(diagCallback)
-let typeErrorDiagCallbackAddr =
-    Marshal.GetFunctionPointerForDelegate(diagCallback) |> int64
 
-/// Managed callback for uncaught TypeError abort — throws a .NET exception
-/// Called from typeErrorThrow trampoline when no JS catch handler is found
-type TypeErrorAbortCallback = delegate of int64 -> unit
-let mutable typeErrorAbortIsFatal = false  // TODO: make true once all TypeError sources fixed
-let mutable findLabelForAddressHook : (int64 -> (string * int64 * int * int) option) option = None
-let mutable findFuncLabelForAddressHook : (int64 -> (string * int64 * int * int) option) option = None
-
-let mutable typeErrorAbortCount = 0
+/// Pinned counter for uncaught TypeError aborts from the TypeError throw stub.
 let private typeErrorAbortCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
 do Marshal.WriteInt64(typeErrorAbortCountBuf, 0L)
+let typeErrorAbortCountPtr = typeErrorAbortCountBuf
 let getTypeErrorAbortCountRaw () = Marshal.ReadInt64(typeErrorAbortCountBuf)
-let private abortCallbackImpl (_dummy: int64) =
-    try
-        let rawCount = Marshal.ReadInt64(typeErrorAbortCountBuf) + 1L
-        Marshal.WriteInt64(typeErrorAbortCountBuf, rawCount)
-        typeErrorAbortCount <- typeErrorAbortCount + 1
-        let retAddr = Marshal.ReadInt64(typeErrorDiagBuf)
-        let propHash = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
-        if typeErrorAbortIsFatal then
-            raise (System.InvalidOperationException(
-                sprintf "Uncaught TypeError: Cannot read properties of null/undefined (retAddr=0x%X, propHash=0x%X)" (uint64 retAddr) (uint64 propHash)))
-        else
-            eprintfn "[TypeError-ABORT] retAddr=0x%X propHash=0x%X count=%d (non-fatal)" (uint64 retAddr) (uint64 propHash) rawCount
-    with ex ->
-        eprintfn "[TypeError-ABORT] diagnostics callback failed: %s" ex.Message
-let private abortCallback = TypeErrorAbortCallback(abortCallbackImpl)
-let private abortCallbackHandle = System.Runtime.InteropServices.GCHandle.Alloc(abortCallback)
-let typeErrorAbortCallbackAddr =
-    Marshal.GetFunctionPointerForDelegate(abortCallback) |> int64
-
-/// Throw callback — fires on EVERY ThrowWithUnwind (not just TypeError trampoline)
-/// Parameters: exnValue (RDI), retAddr (RSI)
-type ThrowCallback = delegate of int64 * int64 -> unit
-let mutable throwCallbackCount = 0
-let mutable private typeErrorUndefValueForCheck : int64 = 0L
-let setTypeErrorUndefValue (v: int64) = typeErrorUndefValueForCheck <- v
-let mutable private throwPhase = 0  // 0=init, 1=userCode
-let setThrowPhase (p: int) = throwPhase <- p
-let private throwCallbackImpl (exnValue: int64) (sourceId: int64) =
-    throwCallbackCount <- throwCallbackCount + 1
-    if throwCallbackCount <= 200 then
-        let isTE = exnValue = typeErrorUndefValueForCheck && typeErrorUndefValueForCheck <> 0L
-        eprintfn "[THROW#%d] value=0x%X srcId=0x%X isPreallocTE=%b" throwCallbackCount (uint64 exnValue) (uint64 sourceId) isTE
-let private throwCallback = ThrowCallback(throwCallbackImpl)
-let private throwCallbackHandle = System.Runtime.InteropServices.GCHandle.Alloc(throwCallback)
-let throwCallbackAddr =
-    Marshal.GetFunctionPointerForDelegate(throwCallback) |> int64
 
 /// Counter for IC abort fallthroughs (pinned memory for JIT access)
 let private icAbortFallthroughCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
@@ -365,8 +309,6 @@ let private smiLit (n: int) : Atom =
     Lit (int64 ((n <<< 3) ||| 1))
 
 let resetTypeErrorDiagnostics () =
-    typeErrorDiagCount <- 0
-    typeErrorAbortCount <- 0
     Marshal.WriteInt64(typeErrorDiagBuf, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 16n, 0L)
@@ -1054,33 +996,6 @@ let genJsPrologue (declaredParams: int) (needsArguments: bool) : S * int =
 
     // Return prologue and stack offset after params
     (prologue, localParamsBase - declaredParams * 8)
-
-/// Generate a call from JIT code to a managed trampoline.
-/// Saves all allocatable registers, syncs R12 to context, pushes the arg
-/// (must be last on stack for trampoline's [rbx+16] convention), calls it,
-/// reloads R12, and restores registers. Result in RAX (untouched by pops).
-let private genManagedCall (ctx: AllocCtx) (arg: LowIR.Atom) (ctxFieldOffset: int) : S =
-    seqList [
-        // Save allocatable regs (R8-R11, RSI, RDI, R13)
-        yield! allocatableRegs |> List.map (fun r -> Instr(X64.push r))
-        // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
-        loadContextField Reg.RCX 0
-        Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
-        Instr(X64.jleRel32 3)
-        Instr(X64.movRegReg allocPtrReg Reg.RCX)
-        storeContextField 0 allocPtrReg
-        // Push arg LAST so trampoline reads it at [rbx+16]
-        loadAtomTo ctx arg Reg.RDI
-        Instr(X64.push Reg.RDI)
-        // Load trampoline addr and call
-        loadContextField Reg.RAX ctxFieldOffset
-        Instr(X64.callReg Reg.RAX)
-        // Result in RAX — clean up arg
-        Instr(X64.addImm32 Reg.RSP 8)
-        // Restore allocatable regs (RAX is untouched by these pops)
-        yield! allocatableRegs |> List.rev |> List.map (fun r -> Instr(X64.pop r))
-        loadContextField allocPtrReg 0              // reload R12 (alloc ptr may have changed)
-    ]
 
 /// Compile Low IR to machine code
 /// Generate primop code (helper for compile)

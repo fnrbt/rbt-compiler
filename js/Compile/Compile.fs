@@ -3000,18 +3000,6 @@ let registerArrayAccessBuiltins (_jit: JitCompiler) =
     // managed callbacks; array element semantics must not cross the barrier.
     ()
 
-// ============================================================================
-// Number formatting
-// ============================================================================
-
-// Number-to-string formatting is implemented by the JIT-compiled num_to_str
-// builtin. Keep the compatibility context slot empty so no managed heap reader
-// is reachable from runtime code.
-let mutable numToStrTrampolineAddr: int64 = 0L
-
-let initNumToStrTrampoline (_jit: JitCompiler) =
-    numToStrTrampolineAddr <- 0L
-
 /// Compile Main + direct-call-reachable functions eagerly (deferred functions compiled separately)
 let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     runWithLargeStack (fun () ->
@@ -4964,18 +4952,16 @@ let initTypeErrorThrow (jit: JitCompiler) =
     // RAX already has the error value
     buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)          // RSP = handler frame
     buf.Emit(jmpReg Reg.R8)                           // jump to catch handler
-    // Abort path: no handler found.
-    // In non-fatal mode, do not bounce back into managed code here: very large bundles
-    // like YouTube's player can hit this path often enough that reverse P/Invoke
-    // diagnostics become the failure instead of the underlying JS/runtime bug.
+    // Abort path: no handler found. Keep diagnostics in pinned memory; do not
+    // bounce back into managed code from page JS just to report an uncaught throw.
     let abortPos = buf.Position
     buf.PatchInt32(patchOffset, abortPos - (patchOffset + 4))
-    if Js.IR.LowCodeGen.typeErrorAbortIsFatal then
-        // Call managed abort function that throws .NET exception (unwinds to managed caller)
-        buf.Emit(X64.movImm64 Reg.RDI 0UL)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.IR.LowCodeGen.typeErrorAbortCallbackAddr))
-        buf.Emit(X64.callReg Reg.RAX)
-    // Non-fatal path: restore and return directly.
+    let abortCountAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorAbortCountPtr)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RCX abortCountAddr)
+    buf.Emit([| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
+    buf.Emit(X64.pop Reg.RCX)
+    // Restore and return directly.
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
@@ -4984,8 +4970,6 @@ let initTypeErrorThrow (jit: JitCompiler) =
     let addr = jit.WriteCode(code)
     let funcAddr = int64 addr
     Js.IR.LowCodeGen.setTypeErrorThrow funcAddr
-    Js.IR.LowCodeGen.findLabelForAddressHook <- Some findLabelForAddress
-    Js.IR.LowCodeGen.findFuncLabelForAddressHook <- Some findFuncLabelForAddress
     if builtinRegistrationTraceEnabled() then
         eprintfn "  registered typeErrorThrow @ 0x%X (throw-from-trampoline)" funcAddr
 
@@ -7947,7 +7931,6 @@ let initEventLoopBoundary (jit: JitCompiler) : unit =
     compileNativeMicrotaskCheckpoint jit
 
 let resetProcessLocalRuntimeAdaptersForTesting () =
-    numToStrTrampolineAddr <- 0L
     microtaskCallerDelegate <- None
     nativeMicrotaskCheckpointDelegate <- None
     nativeMicrotaskCheckpointBuiltinAddr <- None
@@ -8282,8 +8265,7 @@ let initHeapState () =
     writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
     writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
     writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
-    // Float-to-string trampoline (may be 0 if not yet initialized; set by Program.fs after initNumToStrTrampoline)
-    writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
+    writeCtx64 (int ContextOffsets.NumToStrFuncPtr) 0L
     Js.Runtime.Roots.publishNativeRootTableToContext()
 
 /// Initialize heap state for a specific tab's heap and shape table.
@@ -8314,7 +8296,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
     writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
     writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
-    writeCtx64 (int ContextOffsets.NumToStrFuncPtr) numToStrTrampolineAddr
+    writeCtx64 (int ContextOffsets.NumToStrFuncPtr) 0L
     Js.Runtime.Roots.publishNativeRootTableToContext()
 
 /// Convert a JIT return value (32-bit offset-based) to absolute address for managed code

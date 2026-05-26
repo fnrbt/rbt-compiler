@@ -2888,6 +2888,23 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 0L
 
+        and animationFillMode (animation: JsHeap.Value) =
+            let effect = JsHeap.get animation (JsHeap.nameLiteral "effect")
+            if isObjectLike effect then
+                let timing = keyframeEffectStoredTiming effect
+                let fill = JsHeap.get timing (JsHeap.nameLiteral "fill")
+                if usable fill then fill else JsHeap.stringLiteral "auto"
+            else
+                JsHeap.stringLiteral "auto"
+
+        and animationHasForwardFill (animation: JsHeap.Value) =
+            let fill = animationFillMode animation
+            stringValueEquals fill (JsHeap.stringLiteral "forwards") || stringValueEquals fill (JsHeap.stringLiteral "both")
+
+        and animationHasBackwardFill (animation: JsHeap.Value) =
+            let fill = animationFillMode animation
+            stringValueEquals fill (JsHeap.stringLiteral "backwards") || stringValueEquals fill (JsHeap.stringLiteral "both")
+
         and animationCurrentKeyframe (animation: JsHeap.Value) =
             let effect = JsHeap.get animation (JsHeap.nameLiteral "effect")
             if not (isObjectLike effect) then
@@ -3078,14 +3095,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and createAnimationTimingObject (options: JsHeap.Value) =
             JsObjectDef.defineDefault<KeyframeEffectBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "delay") (JsHeap.int 0L)
-                JsObjectDef.data (JsHeap.nameLiteral "endDelay") (JsHeap.int 0L)
-                JsObjectDef.data (JsHeap.nameLiteral "fill") (JsHeap.stringLiteral "auto")
-                JsObjectDef.data (JsHeap.nameLiteral "iterationStart") (JsHeap.int 0L)
-                JsObjectDef.data (JsHeap.nameLiteral "iterations") (JsHeap.int 1L)
+                JsObjectDef.data (JsHeap.nameLiteral "delay") (timingField options (JsHeap.int 0L) (JsHeap.nameLiteral "delay"))
+                JsObjectDef.data (JsHeap.nameLiteral "endDelay") (timingField options (JsHeap.int 0L) (JsHeap.nameLiteral "endDelay"))
+                JsObjectDef.data (JsHeap.nameLiteral "fill") (timingField options (JsHeap.stringLiteral "auto") (JsHeap.nameLiteral "fill"))
+                JsObjectDef.data (JsHeap.nameLiteral "iterationStart") (timingField options (JsHeap.int 0L) (JsHeap.nameLiteral "iterationStart"))
+                JsObjectDef.data (JsHeap.nameLiteral "iterations") (timingField options (JsHeap.int 1L) (JsHeap.nameLiteral "iterations"))
                 JsObjectDef.data (JsHeap.nameLiteral "duration") (timingDuration options)
-                JsObjectDef.data (JsHeap.nameLiteral "direction") (JsHeap.stringLiteral "normal")
-                JsObjectDef.data (JsHeap.nameLiteral "easing") (JsHeap.stringLiteral "linear")
+                JsObjectDef.data (JsHeap.nameLiteral "direction") (timingField options (JsHeap.stringLiteral "normal") (JsHeap.nameLiteral "direction"))
+                JsObjectDef.data (JsHeap.nameLiteral "easing") (timingField options (JsHeap.stringLiteral "linear") (JsHeap.nameLiteral "easing"))
             ]
             |> JsObjectDef.value
 
@@ -3257,6 +3274,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set thisArg (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "pending") (JsHeap.bool false) |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "running") |> ignore
+            if animationHasBackwardFill thisArg then
+                applyAnimationKeyframeStyles thisArg |> ignore
             queueAnimationFinish thisArg
 
         and animationPause (thisArg: JsHeap.Value) =
@@ -3280,6 +3299,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set thisArg (JsHeap.nameLiteral "currentTime") (JsHeap.int (animationEffectActiveDurationMs (JsHeap.get thisArg (JsHeap.nameLiteral "effect")))) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "pending") (JsHeap.bool false) |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "finished") |> ignore
+            if animationHasForwardFill thisArg then
+                applyAnimationKeyframeStyles thisArg |> ignore
             animationUnregister thisArg |> ignore
             resolveAnimationFinishedPromise thisArg |> ignore
             dispatchSimpleEvent thisArg (JsHeap.stringLiteral "finish") |> ignore
