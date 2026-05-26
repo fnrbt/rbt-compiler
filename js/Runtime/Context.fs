@@ -49,7 +49,7 @@ type ShapeHeader =
     val mutable ValidityCellIdx: int32 // [12:4] Byte offset into validity cell array (0 = none)
     // PropDescriptor[] follows immediately after
 
-/// Maximum properties per shape (for fixed-size allocation, legacy)
+/// Maximum properties per shape for fixed-size allocation.
 let MaxPropsPerShape = 32
 
 /// Size of each shape block in bytes.
@@ -706,7 +706,7 @@ let writeCtx32 (offset: int) (value: int32) = Marshal.WriteInt32(contextPtr + na
 // Inline Cache Data Structures
 // ============================================================================
 
-/// IC data layout struct (16 bytes) - monomorphic (legacy)
+/// Monomorphic IC data layout struct (16 bytes).
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type ICData =
     val mutable CachedShapeId: int64   // [0:8]

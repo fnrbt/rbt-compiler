@@ -6362,7 +6362,7 @@ let createToPrimitiveNumberBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "to_primitive_number" quot.Raw
 
-/// JS `+` slow path with JIT-side ToPrimitive before the legacy primitive
+/// JS `+` slow path with JIT-side ToPrimitive before the primitive
 /// add/stringification builtin. Baseline-v4 reaches this directly for any
 /// non-Smi operand.
 let createJsAddSlowRuntimeBuiltin (fnApplyAddr: int64) (jsAddSlowAddr: int64) : Builtin =
@@ -6627,7 +6627,7 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
 
 /// Object.getOwnPropertySymbols: return array of own symbol property keys for an object.
 /// Parameters: obj (heap offset)
-/// Returns: array containing heap Symbol values and legacy well-known symbol immediates.
+/// Returns: array containing heap Symbol values and encoded well-known symbol immediates.
 let createObjSymbolKeysBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let propCountOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))

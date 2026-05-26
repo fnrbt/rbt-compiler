@@ -62,8 +62,8 @@ let inline tailAfterArrPtr<'Header, 'Elem, 'Tail
 /// Field pointer (usage: p |> fieldPtr (fun x -> x.Field))
 let inline fieldPtr (f: 'T -> 'F) (Ptr p: Ptr<'T>) : Ptr<'F> = Ptr 0L
 
-/// Legacy byte offset helper. New QuoteLang code should use fieldPtr, elemPtr,
-/// and typed arrays; the compiler rejects this outside legacy raw mode.
+/// Raw byte offset helper. New QuoteLang code should use fieldPtr, elemPtr,
+/// and typed arrays; the compiler rejects this outside raw memory mode.
 let inline ptrAdd (offset: int64) (Ptr p: Ptr<'T>) : Ptr<'T> = Ptr 0L
 
 /// Array base pointer
@@ -89,8 +89,8 @@ let inline arr<'T> (base': int64) (len: int64) : Arr<'T> = Arr(base', len)
 /// Mark an old-to-young write for a typed heap object field/slot store.
 let inline writeBarrier<'T when 'T : struct> (_target: Ptr<'T>) (_value: int64) : unit = ()
 
-/// Legacy raw address escape hatch. New QuoteLang code should keep values in
-/// Ptr<'T>/Arr<'T>; the compiler rejects this outside legacy raw mode.
+/// Raw address escape hatch. New QuoteLang code should keep values in
+/// Ptr<'T>/Arr<'T>; the compiler rejects this outside raw memory mode.
 let inline raw (Ptr p: Ptr<'a>) : int64 = p
 
 /// Cast pointer to different type (unsafe but sometimes needed)
@@ -108,7 +108,7 @@ let inline ( .*-> ) (p: Ptr<'T>) (f: 'T -> 'F) : Ptr<'F> = fieldPtr f p
 /// arr .@. i - element pointer
 let inline ( .@. ) (a: Arr<'T>) (i: int64) : Ptr<'T> = elemPtr a i
 
-/// Legacy byte offset helper. Prefer Arr<'T> .@. i or field pointers.
+/// Raw byte offset helper. Prefer Arr<'T> .@. i or field pointers.
 let inline ( .+. ) (p: Ptr<'T>) (offset: int64) : Ptr<'T> = ptrAdd offset p
 
 /// p *<- v - store through pointer
@@ -379,13 +379,13 @@ module Sizes =
     let TrieLeaf = 128L         // 32 * 4 bytes (compressed values)
     let TailBuffer = 128L       // Same as TrieLeaf
 
-/// Offset constants for heap object field access (legacy - prefer accessor modules below)
+/// Offset constants for heap object field access. Prefer accessor modules below.
 module Offsets =
     // String layout: [packed:4 = tag:8|magic:8|length:16][chars...]
     let StringLength = 0L      // Length is packed in header word (bits 16-31)
     let StringData = 4L        // Offset to string data (UTF-16 code units)
 
-    // Object layout: [packed][shapeId][slots...]. Legacy code should prefer JsObject.slotPtr.
+    // Object layout: [packed][shapeId][slots...]. Prefer JsObject.slotPtr.
     let ObjectSlots = 8L       // Offset to first slot
 
     // Array layout: [packed:4 = tag:8|magic:8|length:16][companion:4][elements...]

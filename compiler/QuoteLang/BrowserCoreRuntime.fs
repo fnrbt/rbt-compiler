@@ -1,4 +1,4 @@
-/// GC-mode QuoteLang core repairs for legacy bootstrap surfaces.
+/// GC-mode QuoteLang core repairs for managed bootstrap surfaces.
 ///
 /// Managed bootstrap still creates part of the core object graph while the
 /// transition is underway. This module owns values that require JS heap

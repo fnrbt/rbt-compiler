@@ -58,7 +58,7 @@ type TrackedType =
 type MemoryAccessMode =
     | GcManagedOnly
     | TypedPointers
-    | LegacyRawMemory
+    | RawMemory
 
 type AllocationMode =
     | NoGcAllocation
@@ -75,7 +75,7 @@ type BuiltinMode =
 
 let gcSafeOptions = { MemoryAccess = GcManagedOnly; Allocation = GcAllocation }
 let typedUnsafeOptions = { MemoryAccess = TypedPointers; Allocation = NoGcAllocation }
-let legacyRawOptions = { MemoryAccess = LegacyRawMemory; Allocation = NoGcAllocation }
+let rawMemoryOptions = { MemoryAccess = RawMemory; Allocation = NoGcAllocation }
 
 let optionsForBuiltinMode = function
     | RuntimeGc -> gcSafeOptions
@@ -85,7 +85,7 @@ let private activeOptions = new System.Threading.AsyncLocal<CompileOptions>()
 
 let private currentOptions () =
     let options = activeOptions.Value
-    if obj.ReferenceEquals(options, null) then legacyRawOptions else options
+    if obj.ReferenceEquals(options, null) then rawMemoryOptions else options
 
 let private withOptions (options: CompileOptions) (compile: unit -> 'T) =
     let previous = activeOptions.Value
@@ -126,9 +126,9 @@ let private withCompilerStack (name: string) (compile: unit -> 'T) =
             error.Throw()
         result
 
-let private requireLegacyRawMemory (name: string) =
+let private requireRawMemory (name: string) =
     match (currentOptions()).MemoryAccess with
-    | LegacyRawMemory -> ()
+    | RawMemory -> ()
     | GcManagedOnly
     | TypedPointers ->
         failwithf "QuoteLang raw memory marker '%s' is not available in this mode; use typed pointer/array accessors instead" name
@@ -136,24 +136,24 @@ let private requireLegacyRawMemory (name: string) =
 let private requireTypedPointerMemory (name: string) =
     match (currentOptions()).MemoryAccess with
     | TypedPointers
-    | LegacyRawMemory -> ()
+    | RawMemory -> ()
     | GcManagedOnly ->
         failwithf "QuoteLang typed pointer marker '%s' requires typed-unsafe mode" name
 
 let private requireTypedPointerNoByteArithmetic (name: string) =
     match (currentOptions()).MemoryAccess with
-    | LegacyRawMemory -> ()
+    | RawMemory -> ()
     | TypedPointers ->
         failwithf "QuoteLang pointer byte arithmetic marker '%s' is not available in typed-unsafe mode; use fieldPtr/elemPtr/typed arrays" name
     | GcManagedOnly ->
         failwithf "QuoteLang pointer marker '%s' requires typed-unsafe mode" name
 
-let private requireLegacyAllocation (name: string) =
+let private requireGcOrRawAllocation (name: string) =
     match (currentOptions()).MemoryAccess, (currentOptions()).Allocation with
-    | LegacyRawMemory, _
+    | RawMemory, _
     | _, GcAllocation -> ()
     | _ ->
-        failwithf "QuoteLang allocation marker '%s' requires GC allocation mode" name
+        failwithf "QuoteLang allocation marker '%s' requires GC allocation mode or raw memory mode" name
 
 /// Type/id environment for quotation-local variables.
 ///
@@ -970,7 +970,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // fromPtr<T>(ptr) - reinterpret pointer as struct
     | Call(None, mi, [ptrExpr]) when mi.Name = "fromPtr" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let structType = mi.GetGenericArguments().[0]
         let layout = getStructLayout structType
@@ -979,7 +979,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // fromPtrArray<T>(ptr, len) - reinterpret pointer as array
     | Call(None, mi, [ptrExpr; _lenExpr]) when mi.Name = "fromPtrArray" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
@@ -987,49 +987,49 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // toPtr(value) - extract pointer from typed reference
     | Call(None, mi, [valueExpr]) when mi.Name = "toPtr" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (valueImp, _, env') = compileExpr env valueExpr
         (valueImp, TPtr, env')
 
     // load8/load16/load32/load64 (nativeint address)
     | Call(None, mi, [ptrExpr]) when mi.Name = "load8" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W8, ptrImp), TInt64, env')
 
     | Call(None, mi, [ptrExpr]) when mi.Name = "load16" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W16, ptrImp), TInt64, env')
 
     | Call(None, mi, [ptrExpr]) when mi.Name = "load32" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W32, ptrImp), TInt64, env')
 
     | Call(None, mi, [ptrExpr]) when mi.Name = "load64" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (HL.Load(W64, ptrImp), TInt64, env')
 
     // load8i/load32i/load64i (int64 address)
     | Call(None, mi, [addrExpr]) when mi.Name = "load8i" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W8, addrImp), TInt64, env')
 
     | Call(None, mi, [addrExpr]) when mi.Name = "load16i" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W16, addrImp), TInt64, env')
 
     | Call(None, mi, [addrExpr]) when mi.Name = "load32i" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W32, addrImp), TInt64, env')
 
     | Call(None, mi, [addrExpr]) when mi.Name = "load64i" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         (HL.Load(W64, addrImp), TInt64, env')
 
@@ -1041,50 +1041,50 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // store8/store16/store32/store64
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store8" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W8, ptrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store16" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W16, ptrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store32" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W32, ptrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [ptrExpr; valueExpr]) when mi.Name = "store64" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W64, ptrImp, valueImp), TInt64, env'')
 
     // store8i/store16i/store32i/store64i (int64 address)
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store8i" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W8, addrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store16i" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W16, addrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store32i" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W32, addrImp, valueImp), TInt64, env'')
 
     | Call(None, mi, [addrExpr; valueExpr]) when mi.Name = "store64i" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (addrImp, _, env') = compileExpr env addrExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
         (HL.Store(W64, addrImp, valueImp), TInt64, env'')
@@ -1138,23 +1138,23 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // allocPtr() - get current heap allocation pointer
     | Call(None, mi, []) when mi.Name = "allocPtr" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         (HL.Builtin("AllocPtr", []), TInt64, env)
 
     // allocPtrSet(value) - set heap allocation pointer, return old value
     | Call(None, mi, [valueExpr]) when mi.Name = "allocPtrSet" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (valueImp, _, env') = compileExpr env valueExpr
         (HL.Builtin("AllocPtrSet", [valueImp]), TInt64, env')
 
     // heapBase() - get heap base register (R14)
     | Call(None, mi, []) when mi.Name = "heapBase" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         (HL.Builtin("HeapBase", []), TInt64, env)
 
     // contextBase() - get context pointer register (R13)
     | Call(None, mi, []) when mi.Name = "contextBase" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         (HL.Builtin("CtxPtr", []), TInt64, env)
 
     // Static property/module value access (e.g., Sizes.TrieLeaf)
@@ -1838,7 +1838,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // raw(ptr) - extract raw address from typed pointer
     | Call(None, mi, [ptrExpr]) when mi.Name = "raw" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (ptrImp, TInt64, env')
 
@@ -3329,21 +3329,21 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // jsVal: int64 -> JsVal (discriminate by 3 low tag bits)
     | Call(None, mi, [arg]) when mi.Name = "jsVal" && mi.DeclaringType.Name = "JsTypes" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         // The discriminator returns the raw value - pattern matching extracts the DU case
         (argImp, TJsVal, env')
 
     // heapVal: int64 -> HeapVal (discriminate by header tag byte)
     | Call(None, mi, [arg]) when mi.Name = "heapVal" && mi.DeclaringType.Name = "JsTypes" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         // The discriminator returns the raw pointer - pattern matching extracts the DU case
         (argImp, THeapVal, env')
 
     // toRaw: JsVal -> int64 (convert DU back to raw)
     | Call(None, mi, [arg]) when mi.Name = "toRaw" && mi.DeclaringType.Name = "JsTypes" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         (argImp, TInt64, env')
 
@@ -3751,13 +3751,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // toAbsolute: (offset: int32) -> int64 = offset + heapBase
     // Offsets are logically 32-bit even if a spilled vreg carries stale high bits.
     | Call(None, mi, [arg]) when mi.Name = "toAbsolute" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         (HL.Op(IAdd W64, [zext32To64 argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
     // toOffset: (absPtr: int64) -> int32 = absPtr - heapBase
     | Call(None, mi, [arg]) when mi.Name = "toOffset" ->
-        requireLegacyRawMemory mi.Name
+        requireRawMemory mi.Name
         let (argImp, _, env') = compileExpr env arg
         let retTy = typeToTracked mi.ReturnType
         (HL.Op(ISub W64, [argImp; HL.Builtin("HeapBase", [])]), retTy, env')
@@ -4497,7 +4497,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 /// Converts: match jsVal x with | Null -> e1 | Undefined -> e2 | Bool b -> e3 | Smi n -> e4 | Heap p -> e5
 /// To: let tag = x &&& 7 in if tag = 2 then e1 elif tag = 3 then e2 elif (tag &&& 6) = 4 then e3 elif tag = 1 then e4 else e5
 and compileJsValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
-    requireLegacyRawMemory "jsVal match"
+    requireRawMemory "jsVal match"
     // First, extract the target variable from the match
     let targetVar =
         match extractMatchTarget expr with
@@ -4601,7 +4601,7 @@ and extractVarFromUnion (expr: Expr) (caseName: string) : string =
 /// Converts: match heapVal p with | Number n -> e1 | String(len, s) -> e2 | ...
 /// To: let tag = load8(p) in if tag = 0 then e1 elif tag = 1 then e2 ...
 and compileHeapValMatch (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEnv =
-    requireLegacyRawMemory "heapVal match"
+    requireRawMemory "heapVal match"
     // Extract the target pointer variable
     let targetVar =
         match extractMatchTarget expr with
@@ -4853,7 +4853,7 @@ let compileStmtWithCtxWithOptions (options: CompileOptions) (ctx: CompileCtx) (e
     withOptions options (fun () -> compileStmtWithCtx ctx expr)
 
 let compileTypedQuotationOnCompilerStack (name: string) (expr: Expr) : HL.Expr =
-    withCompilerStack name (fun () -> compileTypedQuotationWithOptions legacyRawOptions expr)
+    withCompilerStack name (fun () -> compileTypedQuotationWithOptions rawMemoryOptions expr)
 
 let compileBuiltinQuotationOnCompilerStack (mode: BuiltinMode) (name: string) (expr: Expr) : HL.Expr =
     withCompilerStack name (fun () -> compileTypedQuotationWithOptions (optionsForBuiltinMode mode) expr)
@@ -4871,13 +4871,13 @@ let compileTypedUnsafeQuotation (expr: Expr) : HL.Expr =
     compileTypedQuotationWithOptions typedUnsafeOptions expr
 
 /// Top-level: compile typed quotation to imperative statement.
-/// Existing runtime builtins still use the legacy raw mode until they are
+/// Existing runtime builtins still use the raw mode until they are
 /// converted to typed accessors.
 let compileTypedQuotation (expr: Expr) : HL.Expr =
-    compileTypedQuotationWithOptions legacyRawOptions expr
+    compileTypedQuotationWithOptions rawMemoryOptions expr
 
-let compileLegacyRawQuotation (expr: Expr) : HL.Expr =
+let compileRawQuotation (expr: Expr) : HL.Expr =
     let lowered = lowerRestrictedLocalHelpers expr
-    withOptions legacyRawOptions (fun () ->
+    withOptions rawMemoryOptions (fun () ->
         let (result, _, _) = compileExpr emptyTypeEnv lowered
         result)

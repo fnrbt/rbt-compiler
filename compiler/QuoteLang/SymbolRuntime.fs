@@ -2,7 +2,7 @@
 ///
 /// Symbol construction, registry state, well-known values, and prototype
 /// methods are ordinary JIT-owned heap code. Managed bootstrap may still build
-/// the legacy scaffold during transition, but the modern surface installed by
+/// an early scaffold during transition, but the modern surface installed by
 /// this module does not inspect JS value tags or heap layout from managed code.
 module Js.QuoteLang.SymbolRuntime
 
