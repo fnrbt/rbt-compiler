@@ -2868,6 +2868,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and animationTargetAnimations (target: JsHeap.Value) =
             hiddenArraySlot target JsHeap.HiddenSlot.animationTargetAnimations
 
+        and animationFinishQueue () =
+            hiddenArraySlot (ensureGlobalAliases()) JsHeap.HiddenSlot.animationFinishQueue
+
         and animationEffectTarget (animation: JsHeap.Value) =
             let effect = JsHeap.get animation (JsHeap.nameLiteral "effect")
             if isObjectLike effect then
@@ -2912,6 +2915,82 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and animationTimelineCurrentTimeGetter (_thisArg: JsHeap.Value) =
             JsHeap.int (HostTimer.nowMs())
+
+        and scheduleAnimationFinishDrain (delayMs: int64) =
+            let source = ensureGlobalAliases()
+            let setTimeoutFn = JsHeap.get source (JsHeap.nameLiteral "setTimeout")
+            let delay = if delayMs > 0L then delayMs else 0L
+            if JsHeap.kind setTimeoutFn = JsHeap.ValueKind.function_ then
+                JsHeap.call2
+                    setTimeoutFn
+                    source
+                    (JsHeap.functionValue drainAnimationFinishQueue (JsHeap.nameLiteral "Animation.drainFinishQueue"))
+                    (JsHeap.int delay)
+                |> ignore
+            else
+                HostTimer.enqueueMicrotask
+                    (JsHeap.functionValue drainAnimationFinishQueue (JsHeap.nameLiteral "Animation.drainFinishQueue"))
+                |> ignore
+            JsHeap.undefined()
+
+        and animationFinishDueMs (animation: JsHeap.Value) =
+            let effect = JsHeap.get animation (JsHeap.nameLiteral "effect")
+            if isObjectLike effect then
+                let timing = keyframeEffectGetTiming effect
+                let duration = JsHeap.get timing (JsHeap.nameLiteral "duration")
+                let delay = JsHeap.get timing (JsHeap.nameLiteral "delay")
+                let endDelay = JsHeap.get timing (JsHeap.nameLiteral "endDelay")
+                let ms = numericInt duration + numericInt delay + numericInt endDelay
+                if ms > 0L then ms else 0L
+            else
+                0L
+
+        and bumpAnimationFinishToken (animation: JsHeap.Value) =
+            let current = numericInt (JsHeap.hiddenGet animation JsHeap.HiddenSlot.animationFinishToken)
+            let next = current + 1L
+            JsHeap.hiddenSet animation JsHeap.HiddenSlot.animationFinishToken (JsHeap.int next) |> ignore
+            next
+
+        and queueAnimationFinish (animation: JsHeap.Value) =
+            let token = bumpAnimationFinishToken animation
+            let delay = animationFinishDueMs animation
+            let due = HostTimer.nowMs() + delay
+            let job =
+                JsObjectDef.defineDefault<AnimationBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "animation") animation
+                    JsObjectDef.data (JsHeap.nameLiteral "token") (JsHeap.int token)
+                    JsObjectDef.data (JsHeap.nameLiteral "due") (JsHeap.int due)
+                ]
+                |> JsObjectDef.value
+            JsHeap.arrayPush (animationFinishQueue()) job |> ignore
+            scheduleAnimationFinishDrain delay
+
+        and drainAnimationFinishQueue (_thisArg: JsHeap.Value) =
+            let now = HostTimer.nowMs()
+            let queue = animationFinishQueue()
+            let remaining = JsHeap.newArray 0L
+            let mutable nextDue = 0L
+            let len = JsHeap.arrayLength queue
+            JsHeap.hiddenSet (ensureGlobalAliases()) JsHeap.HiddenSlot.animationFinishQueue remaining |> ignore
+            let mutable i = 0L
+            while i < len do
+                let job = JsHeap.arrayGetIndex queue i
+                let animation = JsHeap.get job (JsHeap.nameLiteral "animation")
+                let token = JsHeap.get job (JsHeap.nameLiteral "token")
+                let due = numericInt (JsHeap.get job (JsHeap.nameLiteral "due"))
+                if due <= now then
+                    if isObjectLike animation
+                       && JsHeap.strictEquals token (JsHeap.hiddenGet animation JsHeap.HiddenSlot.animationFinishToken) = JsHeap.bool true
+                       && JsHeap.strictEquals (JsHeap.get animation (JsHeap.nameLiteral "playState")) (JsHeap.stringLiteral "running") = JsHeap.bool true then
+                        animationFinish animation |> ignore
+                else
+                    JsHeap.arrayPush remaining job |> ignore
+                    if nextDue = 0L || due < nextDue then
+                        nextDue <- due
+                i <- i + 1L
+            if nextDue > 0L then
+                scheduleAnimationFinishDrain (nextDue - now) |> ignore
+            JsHeap.undefined()
 
         and initAnimationTimelineObject (timeline: JsHeap.Value) =
             let initialized =
@@ -3076,18 +3155,22 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and animationPlay (thisArg: JsHeap.Value) =
             animationRegister thisArg |> ignore
-            animationSetPlayState thisArg (JsHeap.stringLiteral "running")
+            animationSetPlayState thisArg (JsHeap.stringLiteral "running") |> ignore
+            queueAnimationFinish thisArg
 
         and animationPause (thisArg: JsHeap.Value) =
+            bumpAnimationFinishToken thisArg |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "paused")
 
         and animationCancel (thisArg: JsHeap.Value) =
+            bumpAnimationFinishToken thisArg |> ignore
             animationUnregister thisArg |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "idle") |> ignore
             dispatchSimpleEvent thisArg (JsHeap.stringLiteral "cancel") |> ignore
             JsHeap.undefined()
 
         and animationFinish (thisArg: JsHeap.Value) =
+            bumpAnimationFinishToken thisArg |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "finished") |> ignore
             animationUnregister thisArg |> ignore
             dispatchSimpleEvent thisArg (JsHeap.stringLiteral "finish") |> ignore
