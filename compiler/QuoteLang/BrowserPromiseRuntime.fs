@@ -51,33 +51,33 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and reactionQueue () =
             let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__qlPromiseReactionQueue")
+            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseReactionQueue
             if usable existing then
                 existing
             else
                 let queue = JsHeap.newArray 0L
-                JsHeap.set globalObj (JsHeap.nameLiteral "__qlPromiseReactionQueue") queue |> ignore
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue queue |> ignore
                 queue
 
         and unhandledQueue () =
             let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__qlPromiseUnhandledQueue")
+            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseUnhandledQueue
             if usable existing then
                 existing
             else
                 let queue = JsHeap.newArray 0L
-                JsHeap.set globalObj (JsHeap.nameLiteral "__qlPromiseUnhandledQueue") queue |> ignore
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseUnhandledQueue queue |> ignore
                 queue
 
         and stateOf (promise: JsHeap.Value) =
-            let state = JsHeap.get promise (JsHeap.nameLiteral "__qlPromiseState")
+            let state = JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseState
             if JsHeap.kind state = JsHeap.ValueKind.number then JsHeap.intValue state else -1L
 
         and valueOf (promise: JsHeap.Value) =
-            JsHeap.get promise (JsHeap.nameLiteral "__qlPromiseValue")
+            JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseValue
 
         and handlersOf (promise: JsHeap.Value) =
-            let handlers = JsHeap.get promise (JsHeap.nameLiteral "__qlPromiseHandlers")
+            let handlers = JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseHandlers
             if usable handlers then handlers else JsHeap.newArray 0L
 
         and isPromise (value: JsHeap.Value) =
@@ -90,10 +90,10 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             if usable prototype then prototype else JsHeap.null_()
 
         and initPromise (target: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
-            JsHeap.set target (JsHeap.nameLiteral "__qlPromiseState") (JsHeap.int state) |> ignore
-            JsHeap.set target (JsHeap.nameLiteral "__qlPromiseValue") value |> ignore
-            JsHeap.set target (JsHeap.nameLiteral "__qlPromiseHandlers") (JsHeap.newArray 0L) |> ignore
-            JsHeap.set target (JsHeap.nameLiteral "__qlPromiseHandled") (JsHeap.bool false) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseState (JsHeap.int state) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseValue value |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseHandlers (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseHandled (JsHeap.bool false) |> ignore
             target
 
         and makePromise (state: int64) (value: JsHeap.Value) =
@@ -101,11 +101,11 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and markPromiseHandled (promise: JsHeap.Value) =
             if isPromise promise then
-                JsHeap.set promise (JsHeap.nameLiteral "__qlPromiseHandled") (JsHeap.bool true) |> ignore
+                JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandled (JsHeap.bool true) |> ignore
             JsHeap.undefined()
 
         and promiseHandled (promise: JsHeap.Value) =
-            JsHeap.get promise (JsHeap.nameLiteral "__qlPromiseHandled") = JsHeap.bool true
+            JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseHandled = JsHeap.bool true
 
         and unhandledEventPreventDefault (thisArg: JsHeap.Value) =
             JsHeap.set thisArg (JsHeap.nameLiteral "defaultPrevented") (JsHeap.bool true) |> ignore
@@ -138,7 +138,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let globalObj = ensureGlobalAliases()
             let queue = unhandledQueue()
             let len = JsHeap.arrayLength queue
-            JsHeap.set globalObj (JsHeap.nameLiteral "__qlPromiseUnhandledQueue") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseUnhandledQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
                 dispatchUnhandledRejection (JsHeap.arrayGetIndex queue i) |> ignore
@@ -185,7 +185,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let globalObj = ensureGlobalAliases()
             let queue = reactionQueue()
             let len = JsHeap.arrayLength queue
-            JsHeap.set globalObj (JsHeap.nameLiteral "__qlPromiseReactionQueue") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
                 runReaction (JsHeap.arrayGetIndex queue i) |> ignore
@@ -196,7 +196,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let state = stateOf promise
             let value = valueOf promise
             let handlers = handlersOf promise
-            JsHeap.set promise (JsHeap.nameLiteral "__qlPromiseHandlers") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandlers (JsHeap.newArray 0L) |> ignore
             let len = JsHeap.arrayLength handlers
             let mutable i = 0L
             while i < len do
@@ -206,8 +206,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and settlePromise (promise: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
             if stateOf promise = 0L then
-                JsHeap.set promise (JsHeap.nameLiteral "__qlPromiseState") (JsHeap.int state) |> ignore
-                JsHeap.set promise (JsHeap.nameLiteral "__qlPromiseValue") value |> ignore
+                JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseState (JsHeap.int state) |> ignore
+                JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseValue value |> ignore
                 drainHandlers promise |> ignore
                 if state = 2L then
                     scheduleUnhandledRejection promise |> ignore

@@ -32,6 +32,33 @@ let inline modify (Ptr p: Ptr<'T>) (f: 'T -> 'T) : unit = ()
 /// Array element pointer
 let inline elemPtr (Arr(b,_): Arr<'T>) (i: int64) : Ptr<'T> = Ptr 0L
 
+/// Tail array immediately following a struct header. The compiler derives the
+/// base from the header struct layout; callers never spell byte offsets.
+let inline tailArr<'Header, 'Elem when 'Header : struct and 'Elem : struct>
+    (_hdr: Ptr<'Header>)
+    (_len: int64)
+    : Arr<'Elem> =
+    Arr(0L, 0L)
+
+/// Pointer to an element in a struct tail array.
+let inline tailPtr<'Header, 'Elem when 'Header : struct and 'Elem : struct>
+    (_hdr: Ptr<'Header>)
+    (_index: int64)
+    : Ptr<'Elem> =
+    Ptr 0L
+
+/// Pointer to a typed struct immediately after a struct header plus a typed
+/// tail array. The compiler derives both struct sizes; callers provide counts,
+/// not byte offsets.
+let inline tailAfterArrPtr<'Header, 'Elem, 'Tail
+    when 'Header : struct
+    and 'Elem : struct
+    and 'Tail : struct>
+    (_hdr: Ptr<'Header>)
+    (_count: int64)
+    : Ptr<'Tail> =
+    Ptr 0L
+
 /// Field pointer (usage: p |> fieldPtr (fun x -> x.Field))
 let inline fieldPtr (f: 'T -> 'F) (Ptr p: Ptr<'T>) : Ptr<'F> = Ptr 0L
 
@@ -52,8 +79,15 @@ let inline arrLen (Arr(_,len): Arr<'T>) : int64 = len
 /// Create typed pointer from raw address
 let inline ptr<'T> (addr: int64) : Ptr<'T> = Ptr addr
 
+/// Convert a compressed heap value to a typed heap pointer. The compiler owns
+/// the heap-base calculation so runtime code does not do address arithmetic.
+let inline heapPtr<'T when 'T : struct> (_bits: int64) : Ptr<'T> = Ptr 0L
+
 /// Create typed array from base + length
 let inline arr<'T> (base': int64) (len: int64) : Arr<'T> = Arr(base', len)
+
+/// Mark an old-to-young write for a typed heap object field/slot store.
+let inline writeBarrier<'T when 'T : struct> (_target: Ptr<'T>) (_value: int64) : unit = ()
 
 /// Legacy raw address escape hatch. New QuoteLang code should keep values in
 /// Ptr<'T>/Arr<'T>; the compiler rejects this outside legacy raw mode.
@@ -114,15 +148,25 @@ type JsArrayHeader =
 type JsArrayElem =
     val mutable Value: int32
 
-/// JS Object header: [shape:4]
+/// JS Object header: [packed:4 = tag:8|magic:8|gcSlotCount:16][shape:4]
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsObjectHeader =
+    val mutable Packed: int32
     val mutable ShapeId: int32
 
 /// JS Object slot (compressed pointer)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsObjectSlot =
     val mutable Value: int32
+
+/// JS Function header: [packed:4 = tag:8|magic:8|gcSlotCount:16]
+/// followed by [funcIdx][companion][name][captures...].
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type JsFunctionHeader =
+    val mutable Packed: int32
+    val mutable FuncIdx: int32
+    val mutable Companion: int32
+    val mutable Name: int32
 
 /// JS String header: [packed:4 = tag:8|magic:8|length:16]
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
@@ -191,6 +235,89 @@ type RuntimeObjectHeader =
 type RuntimeSlot =
     val mutable Value: int64
 
+/// Engine-private hidden slot shape entry. Hidden shapes are stored out of the
+/// JS heap; storage objects keep only the compact hidden shape id.
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type HiddenShapeEntry =
+    val mutable ParentShapeId: int64
+    val mutable SlotId: int64
+    val mutable DenseIndex: int64
+    val mutable SlotCount: int64
+
+/// Transition entry keyed by (parent hidden shape, hidden slot id).
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type HiddenShapeTransitionEntry =
+    val mutable Hash: int64
+    val mutable ParentShapeId: int64
+    val mutable SlotId: int64
+    val mutable ChildShapeId: int64
+    val mutable Next: int64
+
+/// Hidden-shape transition bucket head. Heads are 1-based transition indexes.
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type HiddenShapeBucket =
+    val mutable Head: int64
+
+/// Monomorphic cache entry for a hidden-slot get call site.
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type HiddenSlotICEntry =
+    val mutable CachedShapeId: int64
+    val mutable SlotId: int64
+    val mutable DenseIndex: int64
+
+module HiddenShapeLayout =
+    [<Literal>]
+    let EmptyShapeId = 2L
+
+    [<Literal>]
+    let ShapeIdTag = 2L
+
+    [<Literal>]
+    let ShapeIdShift = 8
+
+    [<Literal>]
+    let EntryCapacity = 1 <<< 20
+
+    [<Literal>]
+    let TransitionEntryCapacity = 1 <<< 20
+
+    [<Literal>]
+    let TransitionBucketCapacity = 1 <<< 18
+
+    [<Literal>]
+    let TransitionBucketMask = TransitionBucketCapacity - 1
+
+module HiddenSlotICLayout =
+    [<Literal>]
+    let EntryCapacity = 1 <<< 16
+
+/// Pointer to a hidden shape entry by compact hidden shape id.
+let inline hiddenShapeEntry (_shapeId: int64) : Ptr<HiddenShapeEntry> = Ptr 0L
+
+/// Pointer to a hidden shape transition entry by zero-based transition index.
+let inline hiddenShapeTransitionEntry (_entryIndex: int64) : Ptr<HiddenShapeTransitionEntry> = Ptr 0L
+
+/// Pointer to the transition bucket for a precomputed transition hash.
+let inline hiddenShapeTransitionBucket (_hash: int64) : Ptr<HiddenShapeBucket> = Ptr 0L
+
+/// Pointer to the used hidden shape count in runtime context.
+let inline hiddenShapeCountPtr () : Ptr<int64> = Ptr 0L
+
+/// Pointer to the used hidden shape transition count in runtime context.
+let inline hiddenShapeTransitionCountPtr () : Ptr<int64> = Ptr 0L
+
+/// Compile-time hidden shape entry capacity.
+let inline hiddenShapeEntryCapacity () : int64 = 0L
+
+/// Compile-time hidden shape transition entry capacity.
+let inline hiddenShapeTransitionEntryCapacity () : int64 = 0L
+
+/// Pointer to a hidden-slot inline cache entry by call-site index.
+let inline hiddenSlotICEntry (_entryIndex: int64) : Ptr<HiddenSlotICEntry> = Ptr 0L
+
+/// Compile-time hidden-slot inline cache entry capacity.
+let inline hiddenSlotICEntryCapacity () : int64 = 0L
+
 // ============================================================================
 // Large Array / Trie Structures
 // ============================================================================
@@ -227,7 +354,7 @@ let inline sizeOf<'T when 'T : struct> () : int64 = int64 (Marshal.SizeOf<'T>())
 module Sizes =
     let ArrayHeader = 8L   // sizeOf<JsArrayHeader>()
     let ArrayElem = 4L     // sizeOf<JsArrayElem>()
-    let ObjectHeader = 4L  // sizeOf<JsObjectHeader>()
+    let ObjectHeader = 8L  // sizeOf<JsObjectHeader>()
     let ObjectSlot = 4L    // sizeOf<JsObjectSlot>()
     let StringHeader = 4L  // sizeOf<JsStringHeader>() - packed header only
     let StringChar = 2L    // sizeOf<JsStringChar>()
@@ -242,6 +369,10 @@ module Sizes =
     let ArgumentsHeader = 16L  // sizeOf<ArgumentsHeader>()
     let ArgumentsElem = 8L     // sizeOf<ArgumentsElem>()
     let RuntimeSlot = 8L       // sizeOf<RuntimeSlot>()
+    let HiddenShapeEntry = 32L // sizeOf<HiddenShapeEntry>()
+    let HiddenShapeTransitionEntry = 40L // sizeOf<HiddenShapeTransitionEntry>()
+    let HiddenShapeBucket = 8L // sizeOf<HiddenShapeBucket>()
+    let HiddenSlotICEntry = 24L // sizeOf<HiddenSlotICEntry>()
     // Large array / trie
     let LargeArrayHeader = 32L  // 4+4+4+4+8+8
     let TrieNode = 256L         // 32 * 8 bytes (child pointers)
@@ -254,8 +385,8 @@ module Offsets =
     let StringLength = 0L      // Length is packed in header word (bits 16-31)
     let StringData = 4L        // Offset to string data (UTF-16 code units)
 
-    // Object layout: [shapeId:4][slots...]
-    let ObjectSlots = 4L       // Offset to first slot
+    // Object layout: [packed][shapeId][slots...]. Legacy code should prefer JsObject.slotPtr.
+    let ObjectSlots = 8L       // Offset to first slot
 
     // Array layout: [packed:4 = tag:8|magic:8|length:16][companion:4][elements...]
     let ArrayLength = 0L       // Length is packed in header word (bits 16-31)
@@ -269,18 +400,54 @@ module Offsets =
 // These provide clean APIs for accessing heap object fields and data
 // ============================================================================
 
-/// JS Object accessors: [shapeId:4][slot0:4][slot1:4]...
+/// JS Object accessors: [packed][shapeId][slot0][slot1]...
 module JsObject =
     /// Get typed header pointer from raw address
     let inline header (p: int64) : Ptr<JsObjectHeader> = ptr p
 
     /// Get slots array from header (n = number of slots)
     let inline slots (hdr: Ptr<JsObjectHeader>) (n: int64) : Arr<JsObjectSlot> =
-        arr (raw hdr + Sizes.ObjectHeader) n
+        tailArr<JsObjectHeader, JsObjectSlot> hdr n
 
     /// Get shapeId from header
     let inline shapeId (hdr: Ptr<JsObjectHeader>) : int32 =
         (hdr .*-> fun h -> h.ShapeId) |> deref
+
+    /// Get packed heap header.
+    let inline packed (hdr: Ptr<JsObjectHeader>) : int32 =
+        (hdr .*-> fun h -> h.Packed) |> deref
+
+    /// Number of 32-bit GC slots after the heap header word.
+    let inline gcSlotCount (hdr: Ptr<JsObjectHeader>) : int64 =
+        (int64 (packed hdr) &&& 0xFFFFFFFFL) >>> 16
+
+    /// Number of object value slots after the shape id.
+    let inline valueSlotCount (hdr: Ptr<JsObjectHeader>) : int64 =
+        let slots = gcSlotCount hdr
+        if slots > 0L then slots - 1L else 0L
+
+    /// Public property slots. The last value slot is engine-private hidden storage.
+    let inline publicSlotCapacity (hdr: Ptr<JsObjectHeader>) : int64 =
+        let valueSlots = valueSlotCount hdr
+        if valueSlots > 0L then valueSlots - 1L else 0L
+
+    /// Engine-private hidden-storage reference slot.
+    let inline hiddenStorageSlot (hdr: Ptr<JsObjectHeader>) : Ptr<JsObjectSlot> =
+        tailPtr<JsObjectHeader, JsObjectSlot> hdr (publicSlotCapacity hdr)
+
+    /// Get pointer to object public slot i.
+    let inline slotPtr (hdr: Ptr<JsObjectHeader>) (i: int64) : Ptr<JsObjectSlot> =
+        tailPtr<JsObjectHeader, JsObjectSlot> hdr i
+
+/// JS Function accessors: [packed][funcIdx][companion][name][captures...].
+module JsFunction =
+    let inline header (p: int64) : Ptr<JsFunctionHeader> = ptr p
+
+    let inline packed (hdr: Ptr<JsFunctionHeader>) : int32 =
+        (hdr .*-> fun h -> h.Packed) |> deref
+
+    let inline companionSlot (hdr: Ptr<JsFunctionHeader>) : Ptr<int32> =
+        hdr .*-> fun h -> h.Companion
 
 /// JS Array accessors: [packed:4 = tag:8|magic:8|length:16][companion:4][elem0:4]...
 module JsArray =
@@ -291,11 +458,11 @@ module JsArray =
     let inline elems (hdr: Ptr<JsArrayHeader>) : Arr<JsArrayElem> =
         let packed = (hdr .*-> fun h -> h.Packed) |> deref
         let len = int64 (packed >>> 16)
-        arr (raw hdr + Sizes.ArrayHeader) len
+        tailArr<JsArrayHeader, JsArrayElem> hdr len
 
     /// Get elements array with explicit length
     let inline elemsN (hdr: Ptr<JsArrayHeader>) (n: int64) : Arr<JsArrayElem> =
-        arr (raw hdr + Sizes.ArrayHeader) n
+        tailArr<JsArrayHeader, JsArrayElem> hdr n
 
     /// Get tag from packed header (low 8 bits)
     let inline tag (hdr: Ptr<JsArrayHeader>) : int32 =
@@ -322,11 +489,11 @@ module JsString =
     let inline chars (hdr: Ptr<JsStringHeader>) : Arr<JsStringChar> =
         let packed = (hdr .*-> fun h -> h.Packed) |> deref
         let len = int64 (packed >>> 16)
-        arr (raw hdr + Sizes.StringHeader) len
+        tailArr<JsStringHeader, JsStringChar> hdr len
 
     /// Get chars array with explicit length
     let inline charsN (hdr: Ptr<JsStringHeader>) (n: int64) : Arr<JsStringChar> =
-        arr (raw hdr + Sizes.StringHeader) n
+        tailArr<JsStringHeader, JsStringChar> hdr n
 
     /// Get tag from packed header (low 8 bits)
     let inline tag (hdr: Ptr<JsStringHeader>) : int32 =
@@ -345,7 +512,7 @@ module JsNumber =
 
     /// Get value pointer from header
     let inline valuePtr (hdr: Ptr<JsNumberHeader>) : Ptr<JsNumberValue> =
-        ptr (raw hdr + Sizes.NumberHeader)
+        tailPtr<JsNumberHeader, JsNumberValue> hdr 0L
 
     /// Get float64 bits from header
     let inline bits (hdr: Ptr<JsNumberHeader>) : int64 =
@@ -365,12 +532,13 @@ module Shape =
     let inline flagsPtr (hdr: Ptr<NativeShapeHeader>) = hdr .*-> fun h -> h.Flags
     let inline validityCellIdxPtr (hdr: Ptr<NativeShapeHeader>) = hdr .*-> fun h -> h.ValidityCellIdx
     let inline props (hdr: Ptr<NativeShapeHeader>) : Arr<NativePropDescriptor> =
-        arr (raw hdr + Sizes.ShapeHeader) (int64 Sizes.ShapePropsPerBlock)
+        tailArr<NativeShapeHeader, NativePropDescriptor> hdr (int64 Sizes.ShapePropsPerBlock)
     let inline propPtr (hdr: Ptr<NativeShapeHeader>) (i: int64) : Ptr<NativePropDescriptor> =
         props hdr .@. i
     let inline nextBlockPtr (hdr: Ptr<NativeShapeHeader>) : Ptr<int64> =
-        let linkAddr = raw hdr + Sizes.ShapeHeader + int64 Sizes.ShapePropsPerBlock * Sizes.ShapePropDesc
-        (ptr<NativeShapeOverflowLink> linkAddr) .*-> fun link -> link.NextBlockAddr
+        (tailAfterArrPtr<NativeShapeHeader, NativePropDescriptor, NativeShapeOverflowLink>
+            hdr
+            (int64 Sizes.ShapePropsPerBlock)) .*-> fun link -> link.NextBlockAddr
 
 module ShapeProp =
     let inline nameHashPtr (desc: Ptr<NativePropDescriptor>) = desc .*-> fun d -> d.NameHash

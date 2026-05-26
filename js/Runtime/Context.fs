@@ -253,6 +253,27 @@ type RuntimeContext =
     val mutable RuntimeScratchRoot2: int64        // [656:8] transient JIT runtime root
     val mutable RuntimeScratchRoot3: int64        // [664:8] transient JIT runtime root
     val mutable PropertyLookupFound: int64        // [672:8] last property lookup found bit
+    // Native shape transition side table. Shape descriptors can use their full
+    // block for properties/overflow links, so transitions must live separately.
+    val mutable ShapeTransitionBucketsBase: int64 // [680:8] int64 bucket heads (1-based entry indexes)
+    val mutable ShapeTransitionBucketCapacity: int64 // [688:8] power-of-two bucket count
+    val mutable ShapeTransitionEntriesBase: int64 // [696:8] dense ShapeTransitionEntry array
+    val mutable ShapeTransitionEntryCapacity: int64 // [704:8] entry capacity
+    val mutable ShapeTransitionCount: int64       // [712:8] used entry count
+    val mutable TypedArraySetFn: int64            // [720:8] shared TypedArray.prototype.set function
+    val mutable TypedArraySubarrayFn: int64       // [728:8] shared TypedArray.prototype.subarray function
+    val mutable TypedArraySliceFn: int64          // [736:8] shared TypedArray.prototype.slice function
+    // Hidden-shape tables for object-attached engine-private hidden slots.
+    val mutable HiddenShapeTransitionBucketsBase: int64 // [744:8] hidden-shape transition bucket heads
+    val mutable HiddenShapeTransitionCount: int64  // [752:8] used hidden-shape transition count
+    val mutable HiddenShapeEntriesBase: int64      // [760:8] hidden shape entries, then transitions
+    val mutable HiddenShapeEntryCapacity: int64    // [768:8] hidden shape entry capacity
+    val mutable HiddenShapeCount: int64            // [776:8] used hidden shape count
+    val mutable HiddenSlotICEntriesBase: int64     // [784:8] hidden-slot monomorphic IC entries
+    val mutable HiddenSlotICEntryCapacity: int64   // [792:8] hidden-slot monomorphic IC capacity
+    val mutable RuntimeScratchRoot4: int64         // [800:8] transient JIT runtime root
+    val mutable RuntimeScratchRoot5: int64         // [808:8] transient JIT runtime root
+    val mutable RuntimeScratchRoot6: int64         // [816:8] transient JIT runtime root
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
     let AllocPtr = 0L
@@ -359,6 +380,24 @@ module ContextOffsets =
     let RuntimeScratchRoot2 = 656L
     let RuntimeScratchRoot3 = 664L
     let PropertyLookupFound = 672L
+    let ShapeTransitionBucketsBase = Js.IR.RuntimeContextLayout.ShapeTransitionBucketsBase
+    let ShapeTransitionBucketCapacity = Js.IR.RuntimeContextLayout.ShapeTransitionBucketCapacity
+    let ShapeTransitionEntriesBase = Js.IR.RuntimeContextLayout.ShapeTransitionEntriesBase
+    let ShapeTransitionEntryCapacity = Js.IR.RuntimeContextLayout.ShapeTransitionEntryCapacity
+    let ShapeTransitionCount = Js.IR.RuntimeContextLayout.ShapeTransitionCount
+    let TypedArraySetFn = Js.IR.RuntimeContextLayout.TypedArraySetFn
+    let TypedArraySubarrayFn = Js.IR.RuntimeContextLayout.TypedArraySubarrayFn
+    let TypedArraySliceFn = Js.IR.RuntimeContextLayout.TypedArraySliceFn
+    let HiddenShapeTransitionBucketsBase = Js.IR.RuntimeContextLayout.HiddenShapeTransitionBucketsBase
+    let HiddenShapeTransitionCount = Js.IR.RuntimeContextLayout.HiddenShapeTransitionCount
+    let HiddenShapeEntriesBase = Js.IR.RuntimeContextLayout.HiddenShapeEntriesBase
+    let HiddenShapeEntryCapacity = Js.IR.RuntimeContextLayout.HiddenShapeEntryCapacity
+    let HiddenShapeCount = Js.IR.RuntimeContextLayout.HiddenShapeCount
+    let HiddenSlotICEntriesBase = Js.IR.RuntimeContextLayout.HiddenSlotICEntriesBase
+    let HiddenSlotICEntryCapacity = Js.IR.RuntimeContextLayout.HiddenSlotICEntryCapacity
+    let RuntimeScratchRoot4 = Js.IR.RuntimeContextLayout.RuntimeScratchRoot4
+    let RuntimeScratchRoot5 = Js.IR.RuntimeContextLayout.RuntimeScratchRoot5
+    let RuntimeScratchRoot6 = Js.IR.RuntimeContextLayout.RuntimeScratchRoot6
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
     let PreviousHandler = 0L   // Previous handler frame or 0
@@ -374,7 +413,7 @@ module CatchFrameOffsets =
 /// Size of RuntimeContext struct in bytes
 /// This must match the actual struct layout.
 [<Literal>]
-let ContextSize = 680
+let ContextSize = Js.IR.RuntimeContextLayout.ContextSize
 
 [<Literal>]
 let NativeDynamicPropBucketCapacity = 1 <<< 22
@@ -387,6 +426,42 @@ let NativeDynamicPropBucketSize = 8
 
 [<Literal>]
 let NativeDynamicPropEntrySize = 40
+
+[<Literal>]
+let NativeShapeTransitionBucketCapacity = 1 <<< 20
+
+[<Literal>]
+let NativeShapeTransitionEntryCapacity = 1 <<< 22
+
+[<Literal>]
+let NativeShapeTransitionBucketSize = 8
+
+[<Literal>]
+let NativeShapeTransitionEntrySize = 32
+
+[<Literal>]
+let NativeHiddenShapeTransitionBucketCapacity = HiddenShapeLayout.TransitionBucketCapacity
+
+[<Literal>]
+let NativeHiddenShapeEntryCapacity = HiddenShapeLayout.EntryCapacity
+
+[<Literal>]
+let NativeHiddenShapeTransitionEntryCapacity = HiddenShapeLayout.TransitionEntryCapacity
+
+[<Literal>]
+let NativeHiddenShapeTransitionBucketSize = 8
+
+[<Literal>]
+let NativeHiddenShapeEntrySize = 32
+
+[<Literal>]
+let NativeHiddenShapeTransitionEntrySize = 40
+
+[<Literal>]
+let NativeHiddenSlotICEntryCapacity = HiddenSlotICLayout.EntryCapacity
+
+[<Literal>]
+let NativeHiddenSlotICEntrySize = 24
 
 module private NativeVirtualMemory =
     [<Literal>]
@@ -455,6 +530,11 @@ let migrateContextToHeap (heapContextBase: nativeint) =
 
 let mutable private nativeDynPropBuckets = 0n
 let mutable private nativeDynPropEntries = 0n
+let mutable private nativeShapeTransitionBuckets = 0n
+let mutable private nativeShapeTransitionEntries = 0n
+let mutable private nativeHiddenShapeTransitionBuckets = 0n
+let mutable private nativeHiddenShapeEntries = 0n
+let mutable private nativeHiddenSlotICEntries = 0n
 
 let initNativeDynamicPropertyTable () =
     if nativeDynPropBuckets = 0n then
@@ -476,6 +556,69 @@ let initNativeDynamicPropertyTable () =
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropEntriesBase), int64 nativeDynPropEntries)
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropEntryCapacity), int64 NativeDynamicPropEntryCapacity)
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropCount), 0L)
+
+let initNativeHiddenShapeTable () =
+    if nativeHiddenShapeTransitionBuckets = 0n then
+        nativeHiddenShapeTransitionBuckets <-
+            NativeVirtualMemory.allocateZeroed
+                (int64 NativeHiddenShapeTransitionBucketCapacity * int64 NativeHiddenShapeTransitionBucketSize)
+    else
+        NativeVirtualMemory.clear
+            nativeHiddenShapeTransitionBuckets
+            (int64 NativeHiddenShapeTransitionBucketCapacity * int64 NativeHiddenShapeTransitionBucketSize)
+
+    if nativeHiddenShapeEntries = 0n then
+        let shapeBytes = int64 NativeHiddenShapeEntryCapacity * int64 NativeHiddenShapeEntrySize
+        let transitionBytes =
+            int64 NativeHiddenShapeTransitionEntryCapacity * int64 NativeHiddenShapeTransitionEntrySize
+        nativeHiddenShapeEntries <-
+            NativeVirtualMemory.allocateZeroed
+                (shapeBytes + transitionBytes)
+
+    if nativeHiddenSlotICEntries = 0n then
+        nativeHiddenSlotICEntries <-
+            NativeVirtualMemory.allocateZeroed
+                (int64 NativeHiddenSlotICEntryCapacity * int64 NativeHiddenSlotICEntrySize)
+    else
+        NativeVirtualMemory.clear
+            nativeHiddenSlotICEntries
+            (int64 NativeHiddenSlotICEntryCapacity * int64 NativeHiddenSlotICEntrySize)
+
+    let mutable emptyShape = Unchecked.defaultof<HiddenShapeEntry>
+    emptyShape.ParentShapeId <- 0L
+    emptyShape.SlotId <- 0L
+    emptyShape.DenseIndex <- -1L
+    emptyShape.SlotCount <- 0L
+    Marshal.StructureToPtr(emptyShape, nativeHiddenShapeEntries, false)
+
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.HiddenShapeTransitionBucketsBase), int64 nativeHiddenShapeTransitionBuckets)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.HiddenShapeTransitionCount), 0L)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.HiddenShapeEntriesBase), int64 nativeHiddenShapeEntries)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.HiddenShapeEntryCapacity), int64 NativeHiddenShapeEntryCapacity)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.HiddenShapeCount), 1L)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.HiddenSlotICEntriesBase), int64 nativeHiddenSlotICEntries)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.HiddenSlotICEntryCapacity), int64 NativeHiddenSlotICEntryCapacity)
+
+let initNativeShapeTransitionTable () =
+    if nativeShapeTransitionBuckets = 0n then
+        nativeShapeTransitionBuckets <-
+            NativeVirtualMemory.allocateZeroed
+                (int64 NativeShapeTransitionBucketCapacity * int64 NativeShapeTransitionBucketSize)
+    else
+        NativeVirtualMemory.clear
+            nativeShapeTransitionBuckets
+            (int64 NativeShapeTransitionBucketCapacity * int64 NativeShapeTransitionBucketSize)
+
+    if nativeShapeTransitionEntries = 0n then
+        nativeShapeTransitionEntries <-
+            NativeVirtualMemory.allocateZeroed
+                (int64 NativeShapeTransitionEntryCapacity * int64 NativeShapeTransitionEntrySize)
+
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionBucketsBase), int64 nativeShapeTransitionBuckets)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionBucketCapacity), int64 NativeShapeTransitionBucketCapacity)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionEntriesBase), int64 nativeShapeTransitionEntries)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionEntryCapacity), int64 NativeShapeTransitionEntryCapacity)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionCount), 0L)
 
 // Validity cell array for proto IC caching (growable)
 // Cell 0 (byte offset 0) is always 0 (sentinel for "no cell")

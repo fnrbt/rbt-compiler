@@ -105,6 +105,12 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.arraySet pair 1L right |> ignore
             pair
 
+        and pairEntryKey (entry: JsHeap.Value) =
+            if isArray entry then JsHeap.arrayGetIndex entry 0L else JsHeap.getByValue entry (JsHeap.int 0L)
+
+        and pairEntryValue (entry: JsHeap.Value) =
+            if isArray entry then JsHeap.arrayGetIndex entry 1L else JsHeap.getByValue entry (JsHeap.int 1L)
+
         and iteratorIdentity (thisArg: JsHeap.Value) =
             thisArg
 
@@ -124,32 +130,32 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             iterator
 
         and iteratorIndexOf (iterator: JsHeap.Value) =
-            let indexValue = JsHeap.get iterator (JsHeap.nameLiteral "__qlIteratorIndex")
+            let indexValue = JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorIndex
             if JsHeap.kind indexValue = JsHeap.ValueKind.number then JsHeap.intValue indexValue else 0L
 
         and setIteratorIndex (iterator: JsHeap.Value) (index: int64) =
-            JsHeap.set iterator (JsHeap.nameLiteral "__qlIteratorIndex") (JsHeap.int index) |> ignore
+            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int index) |> ignore
 
         and iteratorSourceOf (iterator: JsHeap.Value) =
-            JsHeap.get iterator (JsHeap.nameLiteral "__qlIteratorSource")
+            JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorSource
 
         and initIterator (source: JsHeap.Value) (nextFn: JsHeap.Value) =
             let iterator = JsHeap.newObject()
-            JsHeap.defineOwnData iterator (JsHeap.nameLiteral "__qlIteratorSource") source |> ignore
-            JsHeap.defineOwnData iterator (JsHeap.nameLiteral "__qlIteratorIndex") (JsHeap.int 0L) |> ignore
+            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorSource source |> ignore
+            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int 0L) |> ignore
             attachIteratorMethods iterator nextFn
 
         and mapKeysOf (map: JsHeap.Value) =
-            let keys = JsHeap.get map (JsHeap.nameLiteral "__qlMapKeys")
+            let keys = JsHeap.hiddenGet map JsHeap.HiddenSlot.mapKeys
             if usable keys then keys else JsHeap.newArray 0L
 
         and mapValuesOf (map: JsHeap.Value) =
-            let values = JsHeap.get map (JsHeap.nameLiteral "__qlMapValues")
+            let values = JsHeap.hiddenGet map JsHeap.HiddenSlot.mapValues
             if usable values then values else JsHeap.newArray 0L
 
         and initMapStorage (target: JsHeap.Value) =
-            JsHeap.set target (JsHeap.nameLiteral "__qlMapKeys") (JsHeap.newArray 0L) |> ignore
-            JsHeap.set target (JsHeap.nameLiteral "__qlMapValues") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.mapKeys (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.mapValues (JsHeap.newArray 0L) |> ignore
             setSize target 0L
             target
 
@@ -196,8 +202,8 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.bool false
 
         and mapClear (thisArg: JsHeap.Value) =
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlMapKeys") (JsHeap.newArray 0L) |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlMapValues") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapKeys (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapValues (JsHeap.newArray 0L) |> ignore
             setSize thisArg 0L
             JsHeap.undefined()
 
@@ -205,8 +211,8 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             if usable entry then
                 mapSet
                     target
-                    (JsHeap.getByValue entry (JsHeap.int 0L))
-                    (JsHeap.getByValue entry (JsHeap.int 1L))
+                    (pairEntryKey entry)
+                    (pairEntryValue entry)
                 |> ignore
             JsHeap.undefined()
 
@@ -311,11 +317,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.functionValue mapValuesNext (JsHeap.nameLiteral "Map.values.next"))
 
         and setItemsOf (set: JsHeap.Value) =
-            let items = JsHeap.get set (JsHeap.nameLiteral "__qlSetItems")
+            let items = JsHeap.hiddenGet set JsHeap.HiddenSlot.setItems
             if usable items then items else JsHeap.newArray 0L
 
         and initSetStorage (target: JsHeap.Value) =
-            JsHeap.set target (JsHeap.nameLiteral "__qlSetItems") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.setItems (JsHeap.newArray 0L) |> ignore
             setSize target 0L
             target
 
@@ -351,7 +357,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.bool false
 
         and setClear (thisArg: JsHeap.Value) =
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlSetItems") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setItems (JsHeap.newArray 0L) |> ignore
             setSize thisArg 0L
             JsHeap.undefined()
 
@@ -432,16 +438,16 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.functionValue setEntriesNext (JsHeap.nameLiteral "Set.entries.next"))
 
         and weakMapKeysOf (map: JsHeap.Value) =
-            let keys = JsHeap.get map (JsHeap.nameLiteral "__qlWeakMapKeys")
+            let keys = JsHeap.hiddenGet map JsHeap.HiddenSlot.weakMapKeys
             if usable keys then keys else JsHeap.newArray 0L
 
         and weakMapValuesOf (map: JsHeap.Value) =
-            let values = JsHeap.get map (JsHeap.nameLiteral "__qlWeakMapValues")
+            let values = JsHeap.hiddenGet map JsHeap.HiddenSlot.weakMapValues
             if usable values then values else JsHeap.newArray 0L
 
         and initWeakMapStorage (target: JsHeap.Value) =
-            JsHeap.set target (JsHeap.nameLiteral "__qlWeakMapKeys") (JsHeap.newArray 0L) |> ignore
-            JsHeap.set target (JsHeap.nameLiteral "__qlWeakMapValues") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.weakMapKeys (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.weakMapValues (JsHeap.newArray 0L) |> ignore
             target
 
         and weakMapFindIndex (target: JsHeap.Value) (key: JsHeap.Value) =
@@ -489,8 +495,8 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             if usable entry then
                 weakMapSet
                     target
-                    (JsHeap.getByValue entry (JsHeap.int 0L))
-                    (JsHeap.getByValue entry (JsHeap.int 1L))
+                    (pairEntryKey entry)
+                    (pairEntryValue entry)
                 |> ignore
             JsHeap.undefined()
 
@@ -526,11 +532,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             thisArg
 
         and weakSetItemsOf (set: JsHeap.Value) =
-            let items = JsHeap.get set (JsHeap.nameLiteral "__qlWeakSetItems")
+            let items = JsHeap.hiddenGet set JsHeap.HiddenSlot.weakSetItems
             if usable items then items else JsHeap.newArray 0L
 
         and initWeakSetStorage (target: JsHeap.Value) =
-            JsHeap.set target (JsHeap.nameLiteral "__qlWeakSetItems") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.weakSetItems (JsHeap.newArray 0L) |> ignore
             target
 
         and weakSetFindIndex (target: JsHeap.Value) (value: JsHeap.Value) =

@@ -1,0 +1,58 @@
+module Js.IR.RuntimeContextLayout
+
+[<Literal>]
+let ContextSize = 824
+
+[<Literal>]
+let ShapeTransitionBucketsBase = 680L
+
+[<Literal>]
+let ShapeTransitionBucketCapacity = 688L
+
+[<Literal>]
+let ShapeTransitionEntriesBase = 696L
+
+[<Literal>]
+let ShapeTransitionEntryCapacity = 704L
+
+[<Literal>]
+let ShapeTransitionCount = 712L
+
+[<Literal>]
+let TypedArraySetFn = 720L
+
+[<Literal>]
+let TypedArraySubarrayFn = 728L
+
+[<Literal>]
+let TypedArraySliceFn = 736L
+
+[<Literal>]
+let HiddenShapeTransitionBucketsBase = 744L
+
+[<Literal>]
+let HiddenShapeTransitionCount = 752L
+
+[<Literal>]
+let HiddenShapeEntriesBase = 760L
+
+[<Literal>]
+let HiddenShapeEntryCapacity = 768L
+
+[<Literal>]
+let HiddenShapeCount = 776L
+
+[<Literal>]
+let HiddenSlotICEntriesBase = 784L
+
+[<Literal>]
+let HiddenSlotICEntryCapacity = 792L
+
+[<Literal>]
+let RuntimeScratchRoot4 = 800L
+
+[<Literal>]
+let RuntimeScratchRoot5 = 808L
+
+[<Literal>]
+let RuntimeScratchRoot6 = 816L

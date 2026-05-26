@@ -70,24 +70,19 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             usable value && JsHeap.prototypeOf value = datePrototype()
 
         and setDateMs (target: JsHeap.Value) (ms: int64) =
-            JsObjectDef.ofValue<DateBrand> target
-            |> JsObjectDef.defineProperty
-                (JsHeap.nameLiteral "__dateMs")
-                (numberFromMs ms)
-                true
-                false
-                false
-            |> JsObjectDef.value
+            let result = JsObjectDef.ofValue<DateBrand> target |> JsObjectDef.value
+            JsHeap.hiddenSet result JsHeap.HiddenSlot.dateMs (numberFromMs ms) |> ignore
+            result
 
         and dateMs (thisArg: JsHeap.Value) =
-            let stored = JsHeap.get thisArg (JsHeap.nameLiteral "__dateMs")
+            let stored = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.dateMs
             if JsHeap.kind stored = JsHeap.ValueKind.number then
                 Float.toInt (JsHeap.float64Bits stored)
             else
                 0L
 
         and dateMsValue (thisArg: JsHeap.Value) =
-            let stored = JsHeap.get thisArg (JsHeap.nameLiteral "__dateMs")
+            let stored = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.dateMs
             if JsHeap.kind stored = JsHeap.ValueKind.number then stored else numberFromMs 0L
 
         and floorDiv (a: int64) (b: int64) =

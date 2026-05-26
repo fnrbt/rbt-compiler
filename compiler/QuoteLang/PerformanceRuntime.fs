@@ -34,7 +34,7 @@ let performanceGlobalsQuotation : Expr<JsHeap.Value> =
         and performanceStartMs () =
             let perf = performanceObject()
             if usable perf then
-                intOrZero (JsHeap.get perf (JsHeap.nameLiteral "__qlPerformanceStartMs"))
+                intOrZero (JsHeap.hiddenGet perf JsHeap.HiddenSlot.performanceStartMs)
             else
                 0L
 
@@ -57,12 +57,6 @@ let performanceGlobalsQuotation : Expr<JsHeap.Value> =
 
         let performanceObj =
             JsObjectDef.createDefault<PerformanceBrand>()
-            |> JsObjectDef.defineProperty
-                (JsHeap.nameLiteral "__qlPerformanceStartMs")
-                (JsHeap.int startMs)
-                false
-                false
-                false
             |> JsObjectDef.defineData (JsHeap.nameLiteral "timing") timingObj
             |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "now") (JsHeap.nameLiteral "performance.now") performanceNow
             |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "mark") (JsHeap.nameLiteral "performance.mark") noop0
@@ -73,6 +67,7 @@ let performanceGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getEntriesByName") (JsHeap.nameLiteral "performance.getEntriesByName") emptyEntries
             |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getEntriesByType") (JsHeap.nameLiteral "performance.getEntriesByType") emptyEntries
             |> JsObjectDef.value
+        JsHeap.hiddenSet performanceObj JsHeap.HiddenSlot.performanceStartMs (JsHeap.int startMs) |> ignore
 
         publishValue (JsHeap.globalThis()) (JsHeap.nameLiteral "performance") performanceObj |> ignore
         JsHeap.undefined()

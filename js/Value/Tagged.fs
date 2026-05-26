@@ -142,6 +142,10 @@ let initHeapBase (base_: nativeint) =
 /// Convert a 32-bit heap offset to an absolute address using the heap base
 let inline heapAbsolute (v: int32) : int64 = int64 heapBase + int64 v
 
+/// Convert an absolute heap address to a compressed heap offset.
+let inline heapOffsetOfAbsolute (ptr: nativeint) : int32 =
+    int32 (int64 ptr - int64 heapBase)
+
 // ============================================================================
 // Heap Object Tags (first byte of heap object header)
 // ============================================================================

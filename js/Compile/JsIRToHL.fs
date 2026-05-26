@@ -101,26 +101,15 @@ and private lowerCall ctx target thisArg args kind =
     match kind, target, thisArg with
     | CallKind.Construct, _, _ ->
         let ctorTmp = gen "ctor"
-        let newObjTmp = gen "newobj"
-        let protoTmp = gen "proto"
-        let ctorResultTmp = gen "ctorResult"
+        let argsTmp = gen "ctorArgs"
         let ctorExpr = lowerExpr ctx target
         HL.Let(
             [ctorTmp],
             ctorExpr,
             HL.Let(
-                [protoTmp],
-                HL.JsPropGet(HL.Var ctorTmp, "prototype"),
-                HL.Let(
-                    [newObjTmp],
-                    HL.Builtin("obj_create", [HL.Var protoTmp]),
-                    HL.Let(
-                        [ctorResultTmp],
-                        HL.Call(HL.Var ctorTmp, HL.Var newObjTmp :: argExprs),
-                        HL.If(
-                            HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq), [HL.Builtin("is_ctor_result", [HL.Var ctorResultTmp]); HL.Const 5L]),
-                            HL.Var ctorResultTmp,
-                            HL.Var newObjTmp)))))
+                [argsTmp],
+                HL.JsNewArray argExprs,
+                HL.Builtin("js_construct_apply", [ HL.Var ctorTmp; HL.Var argsTmp; HL.Lit HL.LUndefined ])))
     | _ ->
         let calleeId = gen "callee"
         let thisId = gen "thisArg"

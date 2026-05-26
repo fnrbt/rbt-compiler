@@ -26,6 +26,11 @@ module LowerToLowIR = Js.IR.LowerToLowIR
 module QLang = Js.QuoteLang.Compile
 module FloatI = Js.QuoteLang.Float
 
+let private builtinRegistrationTraceEnabled () =
+    match Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN_REGISTRATION") with
+    | "1" | "true" | "True" | "TRUE" -> true
+    | _ -> false
+
 // ============================================================================
 // Registry State
 // ============================================================================
@@ -989,10 +994,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let a = Arr.create rawLen
             let cap = if rawLen = 0L then 4L else rawLen
             store32i (a + 4L) (mkSmi (int32 cap)) |> ignore
-            // Initialize element slots to undefined so Array(n) has holes, not garbage.
+            // Initialize element slots to the array-hole sentinel. Reads map it to
+            // undefined, while iteration helpers can still distinguish holes from
+            // explicit undefined elements.
             let mutable i = 0L
             while i < rawLen do
-                Arr.set a i 3
+                Arr.set a i 7
                 i <- i + 1L
             Arr.finish a
         @>
@@ -1015,10 +1022,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let a = Arr.create rawLen
             let cap = if rawLen = 0L then 4L else rawLen
             store32i (a + 4L) (mkSmi (int32 cap)) |> ignore
-            // Initialize element slots to undefined so callers can safely read before writes.
+            // Initialize element slots to the array-hole sentinel. Reads map it to
+            // undefined, while iteration helpers can still distinguish holes from
+            // explicit undefined elements.
             let mutable i = 0L
             while i < rawLen do
-                Arr.set a i 3
+                Arr.set a i 7
                 i <- i + 1L
             Arr.finish a
         @>
@@ -1032,7 +1041,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             store32i (a + 4L) (mkSmi (int32 rawCap)) |> ignore
             let mutable i = 0L
             while i < rawCap do
-                Arr.set a i 3
+                Arr.set a i 7
                 i <- i + 1L
             let result = Arr.finish a
             Arr.setLength a 0L
@@ -1070,7 +1079,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let len = Arr.length a
                 if index < len then
                     let mutable value = int32 (load32i (a + 8L + index * 4L))
-                    if value &&& 7 = 0 && value <> 0 then
+                    if value = 7 then
+                        value <- 3
+                    elif value &&& 7 = 0 && value <> 0 then
                         let mutable absValue = toAbsolute value
                         let mutable heapTag = load8i absValue
                         while heapTag = 7L do
@@ -1080,6 +1091,25 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     value
                 else
                     3
+        @>
+
+        // Own-index presence for sparse arrays. Holes/deleted elements use slot
+        // value 7; explicit JS undefined is slot value 3 and is present.
+        define "arr_has_index" <@ fun (arr: Val) (idx: int32) ->
+            let index =
+                let tag = idx &&& 7
+                if tag = 1 then int64 (decodeSmi idx)
+                else -1L
+            if index < 0L then
+                0L
+            else
+                let a = Arr.open_ arr
+                let len = Arr.length a
+                if index < len then
+                    let value = int64 (load32i (a + 8L + index * 4L))
+                    if value <> 7L then 1L else 0L
+                else
+                    0L
         @>
 
         let allocEndOffset = Js.Runtime.Context.ContextOffsets.AllocEnd
@@ -1121,7 +1151,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let len = Arr.length a
                 if i < len then
                     // In-bounds write: safe, slot is already allocated
-                    store32i (a + 8L + i * 4L) value |> ignore
+                    Arr.set a i value
                 else
                     // Extension write: check for collision like method_arr_push
                     let writePos = a + 8L + i * 4L
@@ -1149,9 +1179,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         while ci < len do
                             store32i (newArr + 8L + ci * 4L) (load32i (oldArr + 8L + ci * 4L)) |> ignore
                             ci <- ci + 1L
-                        // Zero gap between old length and new index (undefined sentinel = 3)
+                        // Zero gap between old length and new index with holes.
                         while ci < i do
-                            store32i (newArr + 8L + ci * 4L) 3 |> ignore
+                            store32i (newArr + 8L + ci * 4L) 7 |> ignore
                             ci <- ci + 1L
                         store32i (newArr + 8L + i * 4L) valueNow |> ignore
                         Arr.setLength newArr newLen
@@ -1163,12 +1193,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         store32i (oldArr + 4L) newOffset |> ignore
                     else
                         // No collision: write in place
-                        // Zero gap between old length and new index (undefined sentinel = 3)
+                        // Zero gap between old length and new index with holes.
                         let mutable zi = len
                         while zi < i do
-                            store32i (a + 8L + zi * 4L) 3 |> ignore
+                            store32i (a + 8L + zi * 4L) 7 |> ignore
                             zi <- zi + 1L
-                        store32i (a + 8L + i * 4L) value |> ignore
+                        Arr.set a i value
                         Arr.setLength a (i + 1L)
                         Arr.finish a |> ignore
             value
@@ -1209,7 +1239,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if i >= 0L then
                 let len = Arr.length a
                 if i < len then
-                    store32i (a + 8L + i * 4L) value |> ignore
+                    Arr.set a i value
                 else
                     let writePos = a + 8L + i * 4L
                     let cur = allocPtr()
@@ -1232,7 +1262,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i (newArr + 8L + ci * 4L) (load32i (oldArr + 8L + ci * 4L)) |> ignore
                             ci <- ci + 1L
                         while ci < i do
-                            store32i (newArr + 8L + ci * 4L) 3 |> ignore
+                            store32i (newArr + 8L + ci * 4L) 7 |> ignore
                             ci <- ci + 1L
                         store32i (newArr + 8L + i * 4L) valueNow |> ignore
                         Arr.setLength newArr newLen
@@ -1245,10 +1275,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else
                         let mutable zi = len
                         while zi < i do
-                            store32i (a + 8L + zi * 4L) 3 |> ignore
+                            store32i (a + 8L + zi * 4L) 7 |> ignore
                             zi <- zi + 1L
                         let valueNow = int32 (load64i (ctx + ctxValueOff))
-                        store32i (a + 8L + i * 4L) valueNow |> ignore
+                        Arr.set a i valueNow
                         Arr.setLength a (i + 1L)
                         Arr.finish a |> ignore
             int64 value
@@ -1363,7 +1393,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newLen = oldLen - 1L
                 let value = Arr.get a newLen
                 Arr.setLength a newLen
-                value
+                if value = 7 then 3 else value
             else
                 3  // undefined
         @>
@@ -1552,7 +1582,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let value = Arr.get a newLen
                 let oldLow = (int64 (load32i a)) &&& 0xFFFFL
                 store32i a (int32 (oldLow ||| (newLen <<< 16))) |> ignore
-                value
+                if value = 7 then 3 else value
             else
                 3  // undefined
         @>
@@ -1566,7 +1596,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 for i = 0 to int oldLen - 2 do
                     Arr.set a (int64 i) (Arr.get a (int64 i + 1L))
                 Arr.setLength a (oldLen - 1L)
-                first
+                if first = 7 then 3 else first
             else
                 3  // undefined
         @>
@@ -2202,6 +2232,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Num.create 0x7FF8000000000000L  // NaN
         @>
 
+        define "method_str_toString" <@ fun (str: Val) ->
+            let s = Str.open_ str
+            Str.sub s 0L (Str.length s)
+        @>
+
         // codePointAt(idx): same as charCodeAt for ASCII (single-byte encoding)
         define "method_str_codePointAt" <@ fun (str: Val) (idx: int32) ->
             let s = Str.open_ str
@@ -2391,7 +2426,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "method_str_startsWith" <@ fun (str: Val) (prefix: int32) ->
             let s = Str.open_ str
             let p = Str.open_ prefix
-            if Str.find s p 0L = 0L then 5 else 4
+            let len = Str.length s
+            let prefixLen = Str.length p
+            let mutable ok = if prefixLen <= len then 1L else 0L
+            let mutable i = 0L
+            while ok <> 0L && i < prefixLen do
+                if Str.get s i <> Str.get p i then
+                    ok <- 0L
+                i <- i + 1L
+            if ok <> 0L then 5 else 4
         @>
 
         define "method_str_endsWith" <@ fun (str: Val) (suffix: int32) ->
@@ -2399,8 +2442,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let sf = Str.open_ suffix
             let len = Str.length s
             let suffixLen = Str.length sf
-            let offset = len - suffixLen
-            if Str.find s sf offset = offset then 5 else 4
+            let start = len - suffixLen
+            let mutable ok = if suffixLen <= len then 1L else 0L
+            let mutable i = 0L
+            while ok <> 0L && i < suffixLen do
+                if Str.get s (start + i) <> Str.get sf i then
+                    ok <- 0L
+                i <- i + 1L
+            if ok <> 0L then 5 else 4
         @>
 
         define "method_str_includes" <@ fun (str: Val) (search: Val) ->
@@ -4073,6 +4122,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable bpos = 16L   // write cursor (skip header)
             let mutable ppos = 0L    // parse cursor in pattern
             let mutable groupCount = 0L
+            let mutable compileFailed = 0L
+            let bytecodeLimit = 65000L
 
             // Emit helpers
             let mutable _dummy = 0L  // side-effect variable for stores
@@ -4084,41 +4135,62 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // Approach: single-pass, handle alternation/concat/quantifiers/atoms inline.
             // Use a fixup stack for alternation patches.
 
-            // Use dedicated native regex scratch, not heap-adjacent fake scratch.
-            // This avoids writes past regexpAddr under small heaps and keeps the
-            // compiler workspace out of the GC-managed heap.
-            let scratchNeeded = 2048L
-            let fixupBase = if scratchBase <> 0L && scratchSize >= scratchNeeded then scratchBase else regexpAddr + 65536L
+            // Use the dedicated native regex scratch as segmented stacks.
+            // Older tiny fixed regions could overlap on large XRegExp/Unicode
+            // patterns and corrupt the bytecode write cursor.
+            let fixupCapacity = 65536L
+            let groupCapacity = 16384L
+            let altCapacity = 16384L
+            let fixupBaseIdxCapacity = 16384L
+            let scratchNeeded = (fixupCapacity + groupCapacity + groupCapacity + altCapacity + fixupBaseIdxCapacity) * 4L
+            if scratchBase = 0L || scratchSize < scratchNeeded then
+                compileFailed <- 1L
+            let fixupBase = scratchBase
             let mutable fixupTop = 0L
 
             // Group start stack: tracks bpos where each '(' group begins (for quantifiers on groups)
-            let groupStartBase = fixupBase + 1024L
+            let groupStartBase = fixupBase + fixupCapacity * 4L
             let mutable groupStartTop = 0L
             // Group type stack: tracks which group number each '(' has (0 = non-capturing)
-            let groupTypeBase = groupStartBase + 256L
+            let groupTypeBase = groupStartBase + groupCapacity * 4L
             let mutable groupTypeTop = 0L
             // Alternation start stack: tracks where current alternative began
             // Push when entering group, pop when leaving
-            let altStartBase = groupTypeBase + 256L
+            let altStartBase = groupTypeBase + groupCapacity * 4L
             let mutable altStartTop = 0L
             // Push initial alternation start (beginning of pattern bytecode)
-            store32i (altStartBase + altStartTop * 4L) 16 |> ignore
-            altStartTop <- altStartTop + 1L
+            if compileFailed = 0L then
+                store32i (altStartBase + altStartTop * 4L) 16 |> ignore
+                altStartTop <- altStartTop + 1L
             // Fixup base index stack: tracks fixupTop at group entry (for scoped patching)
-            let fixupBaseIdxBase = altStartBase + 256L
+            let fixupBaseIdxBase = altStartBase + altCapacity * 4L
             let mutable fixupBaseIdxTop = 0L
             // Push initial fixup base index (0)
-            store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) 0 |> ignore
-            fixupBaseIdxTop <- fixupBaseIdxTop + 1L
+            if compileFailed = 0L then
+                store32i (fixupBaseIdxBase + fixupBaseIdxTop * 4L) 0 |> ignore
+                fixupBaseIdxTop <- fixupBaseIdxTop + 1L
 
             // Phase 1: Emit bytecode for the pattern
-            let mutable parsing = 1L
+            let mutable parsing = if compileFailed = 0L then 1L else 0L
             let mutable atomStart = 16L  // tracks bytecode pos before current atom
             while parsing = 1L do
-                if ppos >= patLen then
+                if compileFailed <> 0L then
+                    parsing <- 0L
+                elif bpos < 16L || bpos >= bytecodeLimit then
+                    compileFailed <- 1L
+                    parsing <- 0L
+                elif fixupTop >= fixupCapacity
+                    || groupStartTop >= groupCapacity
+                    || groupTypeTop >= groupCapacity
+                    || altStartTop >= altCapacity
+                    || fixupBaseIdxTop >= fixupBaseIdxCapacity then
+                    compileFailed <- 1L
+                    parsing <- 0L
+                elif ppos >= patLen then
                     parsing <- 0L
                 else
                     atomStart <- bpos
+                    let mutable allowQuantifier = 1L
                     let c = Str.get patStr ppos
                     if c = 46L then  // '.'
                         store8i (regexpAddr + bpos) (4L * 4L) |> ignore  // ANY = inst 4, shifted <<2
@@ -4133,6 +4205,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         bpos <- bpos + 1L
                         ppos <- ppos + 1L
                     elif c = 124L then  // '|' alternation
+                        allowQuantifier <- 0L
                         ppos <- ppos + 1L
                         // Get alternation start (where this alternative's bytecode began)
                         let altStart = int64 (load32i (altStartBase + (altStartTop - 1L) * 4L))
@@ -4201,6 +4274,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         // Update alternation start to current position (start of second alternative)
                         store32i (altStartBase + (altStartTop - 1L) * 4L) (int32 bpos) |> ignore
                     elif c = 40L then  // '(' group
+                        allowQuantifier <- 0L
                         ppos <- ppos + 1L
                         // Push group start position (bpos before emitting anything for this group)
                         store32i (groupStartBase + groupStartTop * 4L) (int32 bpos) |> ignore
@@ -4768,7 +4842,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         ppos <- ppos + 1L
 
                     // Handle quantifiers after atom
-                    if parsing = 1L && ppos < patLen then
+                    if parsing = 1L && allowQuantifier = 1L && ppos < patLen then
                         let q = Str.get patStr ppos
                         if q = 42L || q = 43L || q = 63L then  // * + ?
                             ppos <- ppos + 1L
@@ -4879,7 +4953,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         store8i (regexpAddr + atomStart + 2L) (afterPc &&& 0xFFL) |> ignore
                                         store8i (regexpAddr + atomStart + 3L) (bodyPc / 256L) |> ignore
                                         store8i (regexpAddr + atomStart + 4L) (bodyPc &&& 0xFFL) |> ignore
-                        elif q = 123L then  // '{' counted repetition
+                        elif q = 123L && ppos + 1L < patLen && Str.get patStr (ppos + 1L) >= 48L && Str.get patStr (ppos + 1L) <= 57L then  // '{' counted repetition
                             ppos <- ppos + 1L  // skip '{'
                             // Parse minimum count
                             let mutable minCount = 0L
@@ -4959,20 +5033,34 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         store8i (regexpAddr + splitPos + 4L) (bodyPc &&& 0xFFL) |> ignore
                                     ci2 <- ci2 + 1L
 
-            // Emit MATCH instruction
-            store8i (regexpAddr + bpos) (7L * 4L) |> ignore  // MATCH
+            if compileFailed <> 0L || bpos < 16L || bpos >= bytecodeLimit then
+                // Fail closed with a valid regex object. CHR U+10FFFF cannot
+                // match this UTF-16-code-unit VM, but keeps callers safe.
+                bpos <- 16L
+                groupCount <- 0L
+                store8i (regexpAddr + bpos) (0L * 4L) |> ignore  // CHR
+                store8i (regexpAddr + bpos + 1L) 0xF4L |> ignore
+                store8i (regexpAddr + bpos + 2L) 0x8FL |> ignore
+                store8i (regexpAddr + bpos + 3L) 0xBFL |> ignore
+                store8i (regexpAddr + bpos + 4L) 0xBFL |> ignore
+                bpos <- bpos + 5L
+                store8i (regexpAddr + bpos) (7L * 4L) |> ignore  // MATCH
+                bpos <- bpos + 1L
+            else
+                // Emit MATCH instruction
+                store8i (regexpAddr + bpos) (7L * 4L) |> ignore  // MATCH
 
-            // Patch alternation GOTOs to point to MATCH (before incrementing bpos past it)
-            let mutable pi = 0L
-            while pi < fixupTop do
-                let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
-                // Patch the GOTO target (u16 big-endian at gotoAddr+1)
-                let gotoDest = bpos - 16L  // relative PC pointing to MATCH instruction
-                store8i (regexpAddr + gotoAddr + 1L) (gotoDest / 256L) |> ignore
-                store8i (regexpAddr + gotoAddr + 2L) (gotoDest &&& 0xFFL) |> ignore
-                pi <- pi + 1L
+                // Patch alternation GOTOs to point to MATCH (before incrementing bpos past it)
+                let mutable pi = 0L
+                while pi < fixupTop do
+                    let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
+                    // Patch the GOTO target (u16 big-endian at gotoAddr+1)
+                    let gotoDest = bpos - 16L  // relative PC pointing to MATCH instruction
+                    store8i (regexpAddr + gotoAddr + 1L) (gotoDest / 256L) |> ignore
+                    store8i (regexpAddr + gotoAddr + 2L) (gotoDest &&& 0xFFL) |> ignore
+                    pi <- pi + 1L
 
-            bpos <- bpos + 1L
+                bpos <- bpos + 1L
 
             // The managed linear regex fast path is retired from the modern
             // runtime boundary. Keep regex execution inside JIT-compiled code.
@@ -6312,9 +6400,82 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             3
         @>
 
-        // Object.prototype.toString: return "[object Object]" string literal
+        // Object.prototype.toString: return "[object Type]" string literal
         define "method_obj_toString" <@ fun (obj: Val) ->
-            Str.literal "[object Object]"
+            let normalizeHeapBitsLocal (bits: Val) =
+                if (bits &&& 7) <> 0 || bits = 0 then
+                    bits
+                else
+                    let mutable abs = toAbsolute bits
+                    let mutable heapTag = load8i abs
+                    while heapTag = 7L do
+                        let fwd = load32i (abs + 4L)
+                        abs <- toAbsolute fwd
+                        heapTag <- load8i abs
+                    int32 (abs - heapBase())
+            let heapTagOf (bits: Val) =
+                if (bits &&& 7) <> 0 || bits = 0 then
+                    -1L
+                else
+                    let mutable abs = toAbsolute bits
+                    let mutable heapTag = load8i abs
+                    while heapTag = 7L do
+                        let fwd = load32i (abs + 4L)
+                        abs <- toAbsolute fwd
+                    heapTag <- load8i abs
+                    heapTag
+            let objSlot (abs: int64) (idx: int64) =
+                normalizeHeapBitsLocal (load32i (abs + 8L + idx * 4L))
+            let typedArrayTag (abs: int64) =
+                let elemBytesBits = load32i (abs + 8L + 5L * 4L)
+                if (elemBytesBits &&& 7) <> 1 then
+                    0
+                else
+                    let elemBytes = elemBytesBits >>> 3
+                    if elemBytes <> 1 && elemBytes <> 2 && elemBytes <> 4 && elemBytes <> 8 then
+                        0
+                    else
+                        let tagBits = objSlot abs 7L
+                        if heapTagOf tagBits = 1L then tagBits else 0
+            let objectTag (abs: int64) =
+                let typedTag = typedArrayTag abs
+                if typedTag <> 0 then
+                    typedTag
+                else
+                    let dataBits = objSlot abs 2L
+                    let bufferTagBits = objSlot abs 3L
+                    if heapTagOf dataBits = 4L && heapTagOf bufferTagBits = 1L then
+                        bufferTagBits
+                    else
+                        let viewBufferBits = objSlot abs 1L
+                        let viewByteLengthBits = load32i (abs + 8L + 3L * 4L)
+                        let viewTagBits = objSlot abs 4L
+                        if heapTagOf viewBufferBits = 2L && (viewByteLengthBits &&& 7) = 1 && heapTagOf viewTagBits = 1L then
+                            viewTagBits
+                        else
+                            Str.literal "[object Object]"
+            let tag = obj &&& 7
+            if tag = 1 then Str.literal "[object Number]"
+            elif tag = 2 then Str.literal "[object Null]"
+            elif tag = 3 then Str.literal "[object Undefined]"
+            elif tag = 4 then Str.literal "[object Boolean]"
+            elif tag = 5 then Str.literal "[object Boolean]"
+            elif tag = 6 then Str.literal "[object Symbol]"
+            elif tag = 0 && obj <> 0 then
+                let mutable abs = toAbsolute obj
+                let mutable heapTag = load8i abs
+                while heapTag = 7L do
+                    let fwd = load32i (abs + 4L)
+                    abs <- toAbsolute fwd
+                    heapTag <- load8i abs
+                if heapTag = 0L then Str.literal "[object Number]"
+                elif heapTag = 1L then Str.literal "[object String]"
+                elif heapTag = 2L then objectTag abs
+                elif heapTag = 3L then Str.literal "[object Function]"
+                elif heapTag = 4L then Str.literal "[object Array]"
+                elif heapTag = 6L then Str.literal "[object RegExp]"
+                else Str.literal "[object Object]"
+            else Str.literal "[object Undefined]"
         @>
 
         // =========================================================================
@@ -6444,6 +6605,56 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // __obj_tostring_tag: returns "[object Type]" based on runtime type
         // Used by Object.prototype.toString.call(x) pattern
         define "obj_tostring_tag" <@ fun (value: Val) ->
+            let normalizeHeapBitsLocal (bits: Val) =
+                if (bits &&& 7) <> 0 || bits = 0 then
+                    bits
+                else
+                    let mutable abs = toAbsolute bits
+                    let mutable heapTag = load8i abs
+                    while heapTag = 7L do
+                        let fwd = load32i (abs + 4L)
+                        abs <- toAbsolute fwd
+                        heapTag <- load8i abs
+                    int32 (abs - heapBase())
+            let heapTagOf (bits: Val) =
+                if (bits &&& 7) <> 0 || bits = 0 then
+                    -1L
+                else
+                    let mutable abs = toAbsolute bits
+                    let mutable heapTag = load8i abs
+                    while heapTag = 7L do
+                        let fwd = load32i (abs + 4L)
+                        abs <- toAbsolute fwd
+                        heapTag <- load8i abs
+                    heapTag
+            let objSlot (abs: int64) (idx: int64) =
+                normalizeHeapBitsLocal (load32i (abs + 8L + idx * 4L))
+            let typedArrayTag (abs: int64) =
+                let elemBytesBits = load32i (abs + 8L + 5L * 4L)
+                if (elemBytesBits &&& 7) <> 1 then
+                    0
+                else
+                    let elemBytes = elemBytesBits >>> 3
+                    if elemBytes <> 1 && elemBytes <> 2 && elemBytes <> 4 && elemBytes <> 8 then
+                        0
+                    else
+                        let tagBits = objSlot abs 7L
+                        if heapTagOf tagBits = 1L then tagBits else 0
+            let arrayBufferTag (abs: int64) =
+                let dataBits = objSlot abs 2L
+                let tagBits = objSlot abs 3L
+                if heapTagOf dataBits = 4L && heapTagOf tagBits = 1L then
+                    tagBits
+                else
+                    0
+            let dataViewTag (abs: int64) =
+                let bufferBits = objSlot abs 1L
+                let byteLengthBits = load32i (abs + 8L + 3L * 4L)
+                let tagBits = objSlot abs 4L
+                if heapTagOf bufferBits = 2L && (byteLengthBits &&& 7) = 1 && heapTagOf tagBits = 1L then
+                    tagBits
+                else
+                    0
             let tag = value &&& 7
             if tag = 1 then Str.literal "[object Number]"      // Smi
             elif tag = 2 then Str.literal "[object Null]"       // null
@@ -6455,7 +6666,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let heapTag = load8i (toAbsolute value)
                 if heapTag = 0L then Str.literal "[object Number]"    // HeapNumber
                 elif heapTag = 1L then Str.literal "[object String]"  // String
-                elif heapTag = 2L then Str.literal "[object Object]"  // Object
+                elif heapTag = 2L then
+                    let abs = toAbsolute value
+                    let typedTag = typedArrayTag abs
+                    if typedTag <> 0 then
+                        typedTag
+                    else
+                        let bufferTag = arrayBufferTag abs
+                        if bufferTag <> 0 then
+                            bufferTag
+                        else
+                            let viewTag = dataViewTag abs
+                            if viewTag <> 0 then viewTag else Str.literal "[object Object]"
                 elif heapTag = 3L then Str.literal "[object Function]" // Function
                 elif heapTag = 4L then Str.literal "[object Array]"   // Array
                 elif heapTag = 6L then Str.literal "[object RegExp]"  // RegExp
@@ -7279,14 +7501,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let shapeTableOffset2 = Js.Runtime.Context.ContextOffsets.ShapeTableBase
         let shapeCountOffset2 = Js.Runtime.Context.ContextOffsets.ShapeCount
         let validityCellBaseOffset2 = Js.Runtime.Context.ContextOffsets.ValidityCellBase
+        let emptyShapeId2 = int32 (Js.Object.Shape.registry.EmptyShape.Id)
         let propCountFieldOffset2 = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
+        let objectSizeFieldOffset2 = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
         let flagsFieldOffset2 = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+        let validityCellIdxFieldOffset2 = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
         let shapeDescSize2 = int64 ShapeDescriptorSize
         let shapeHeaderSize2 = int64 (Marshal.SizeOf<ShapeHeader>())
         let propDescSize2 = int64 (Marshal.SizeOf<PropDescriptor>())
         let descNameHashOffset2 = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
         let descSlotIndexOffset2 = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
         let descNameStrOffset2 = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
+        let descNameSymbolOffset2 = int64 (Marshal.OffsetOf<PropDescriptor>("NameSymbol"))
         let maxPB2 = int64 MaxPropsPerBlock
         let protoHash2 = hashPropertyName "__proto__"
         define "obj_get_prototype" <@ fun (obj: Val) ->
@@ -7302,8 +7528,35 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else
                         int32 (load64i(contextBase() + objectProtoOffset2))
                 elif heapTag = 3L then
-                    // Functions use companion/prototype metadata, not slot 0.
-                    int32 (load64i(contextBase() + functionProtoOffset2))
+                    let companionRaw = load32i(absObj + 8L)
+                    let mutable storedProto = 0
+                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                        let mutable compAbs = toAbsolute companionRaw
+                        let mutable compTag = load8i compAbs
+                        while compTag = 7L do
+                            let fwd = load32i(compAbs + 4L)
+                            compAbs <- toAbsolute fwd
+                            compTag <- load8i compAbs
+                        if compTag = 2L then
+                            let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                            let shapeId = int64 (load32i(compAbs + 4L))
+                            let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                            let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                            let mutable blk = descAddr
+                            let mutable bj = 0L
+                            let mutable pi = 0L
+                            while pi < propCount && storedProto = 0 do
+                                if bj >= maxPB2 then
+                                    blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                                    bj <- 0L
+                                let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                                if load64i(pd + descNameHashOffset2) = protoHash2 then
+                                    let si = (int64 (load32i(pd + descSlotIndexOffset2))) &&& 0xFFFFL
+                                    storedProto <- load32i(compAbs + 8L + si * 4L)
+                                else
+                                    bj <- bj + 1L
+                                    pi <- pi + 1L
+                    if storedProto <> 0 then storedProto else int32 (load64i(contextBase() + functionProtoOffset2))
                 elif heapTag = 4L then
                     // Arrays store length/companion inline, not slot 0.
                     int32 (load64i(contextBase() + arrayProtoOffset2))
@@ -7324,9 +7577,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 3  // undefined
         @>
 
-        // obj_set_prototype: write [[Prototype]] slot for plain heap objects.
-        // For now this is the native/private primitive behind Object.setPrototypeOf
-        // on ordinary objects; arrays/functions still use their existing runtime path.
+        // obj_set_prototype: write [[Prototype]] for ordinary objects and function constructors.
+        // Function constructors store their constructor [[Prototype]] in the function companion
+        // side table so it does not collide with the public `.prototype` instance object.
         define "obj_set_prototype" <@ fun (obj: Val) (proto: Val) ->
             let tag = obj &&& 7
             if tag = 0 && obj <> 0 then
@@ -7361,7 +7614,35 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else
                         int32 (load64i(contextBase() + objectProtoOffset2))
                 elif heapTag = 3L then
-                    int32 (load64i(contextBase() + functionProtoOffset2))
+                    let companionRaw = load32i(absObj + 8L)
+                    let mutable storedProto = 0
+                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                        let mutable compAbs = toAbsolute companionRaw
+                        let mutable compTag = load8i compAbs
+                        while compTag = 7L do
+                            let fwd = load32i(compAbs + 4L)
+                            compAbs <- toAbsolute fwd
+                            compTag <- load8i compAbs
+                        if compTag = 2L then
+                            let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                            let shapeId = int64 (load32i(compAbs + 4L))
+                            let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                            let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                            let mutable blk = descAddr
+                            let mutable bj = 0L
+                            let mutable pi = 0L
+                            while pi < propCount && storedProto = 0 do
+                                if bj >= maxPB2 then
+                                    blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                                    bj <- 0L
+                                let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                                if load64i(pd + descNameHashOffset2) = protoHash2 then
+                                    let si = (int64 (load32i(pd + descSlotIndexOffset2))) &&& 0xFFFFL
+                                    storedProto <- load32i(compAbs + 8L + si * 4L)
+                                else
+                                    bj <- bj + 1L
+                                    pi <- pi + 1L
+                    if storedProto <> 0 then storedProto else int32 (load64i(contextBase() + functionProtoOffset2))
                 elif heapTag = 4L then
                     int32 (load64i(contextBase() + arrayProtoOffset2))
                 elif heapTag = 1L then
@@ -7393,6 +7674,85 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 2L then
                     store32i (absObj + 8L) proto |> ignore
                     obj
+                elif heapTag = 3L then
+                    let mutable companionRaw = load32i(absObj + 8L)
+                    let mutable companionAbs = 0L
+                    let mutable companionOk = 0L
+                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                        companionAbs <- toAbsolute companionRaw
+                        let mutable companionTag = load8i companionAbs
+                        while companionTag = 7L do
+                            companionRaw <- load32i(companionAbs + 4L)
+                            store32i(absObj + 8L) companionRaw |> ignore
+                            companionAbs <- toAbsolute companionRaw
+                            companionTag <- load8i companionAbs
+                        if companionTag = 2L then companionOk <- 1L
+                    if companionOk = 0L then
+                        companionAbs <- allocPtr()
+                        let companionEnd = companionAbs + 512L
+                        store32i companionAbs (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
+                        store32i(companionAbs + 4L) emptyShapeId2 |> ignore
+                        let mutable zi = 8L
+                        while zi < 512L do
+                            store64i(companionAbs + zi) 0L |> ignore
+                            zi <- zi + 8L
+                        companionRaw <- toOffset companionAbs
+                        store32i(absObj + 8L) companionRaw |> ignore
+                        allocPtrSet companionEnd |> ignore
+                    let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                    let curShapeId = int64 (load32i(companionAbs + 4L))
+                    let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
+                    let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset2))
+                    let mutable foundSlot = -1L
+                    let mutable blk = curDescAddr
+                    let mutable bj = 0L
+                    let mutable pi = 0L
+                    while pi < curPropCount && foundSlot < 0L do
+                        if bj >= maxPB2 then
+                            blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                            bj <- 0L
+                        let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                        if load64i(pd + descNameHashOffset2) = protoHash2 then
+                            foundSlot <- (int64 (load32i(pd + descSlotIndexOffset2))) &&& 0xFFFFL
+                        else
+                            bj <- bj + 1L
+                            pi <- pi + 1L
+                    if foundSlot >= 0L then
+                        store32i(companionAbs + 8L + foundSlot * 4L) proto |> ignore
+                    else
+                        let curFlags = int64 (load32i(curDescAddr + flagsFieldOffset2))
+                        let hasProtoSlot = curFlags &&& 1L
+                        let newSlotIdx = curPropCount + hasProtoSlot
+                        let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
+                        store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
+                        let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                        let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize2
+                        let newPropCount = curPropCount + 1L
+                        store32i(newDescAddr + propCountFieldOffset2) (int32 newPropCount) |> ignore
+                        let rawSize = 8L + (newPropCount + hasProtoSlot) * 4L
+                        store32i(newDescAddr + objectSizeFieldOffset2) (int32 ((rawSize + 7L) &&& ~~~7L)) |> ignore
+                        store32i(newDescAddr + flagsFieldOffset2) (int32 curFlags) |> ignore
+                        store32i(newDescAddr + validityCellIdxFieldOffset2) 0 |> ignore
+                        let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset2))
+                        if oldCellIdx > 0L then
+                            store32i(load64i(contextBase() + validityCellBaseOffset2) + oldCellIdx) 0 |> ignore
+                        let mutable ci = 0L
+                        while ci < curPropCount do
+                            let srcD = curDescAddr + shapeHeaderSize2 + ci * propDescSize2
+                            let dstD = newDescAddr + shapeHeaderSize2 + ci * propDescSize2
+                            store64i(dstD + descNameHashOffset2) (load64i(srcD + descNameHashOffset2)) |> ignore
+                            store32i(dstD + descSlotIndexOffset2) (load32i(srcD + descSlotIndexOffset2)) |> ignore
+                            store32i(dstD + descNameStrOffset2) (load32i(srcD + descNameStrOffset2)) |> ignore
+                            store32i(dstD + descNameSymbolOffset2) (load32i(srcD + descNameSymbolOffset2)) |> ignore
+                            ci <- ci + 1L
+                        let newPropDesc = newDescAddr + shapeHeaderSize2 + curPropCount * propDescSize2
+                        store64i(newPropDesc + descNameHashOffset2) protoHash2 |> ignore
+                        store32i(newPropDesc + descSlotIndexOffset2) (int32 newSlotIdx) |> ignore
+                        store32i(newPropDesc + descNameStrOffset2) (Str.literal "__proto__") |> ignore
+                        store32i(newPropDesc + descNameSymbolOffset2) 0 |> ignore
+                        store32i(companionAbs + 4L) (int32 newShapeId) |> ignore
+                        store32i(companionAbs + 8L + newSlotIdx * 4L) proto |> ignore
+                    obj
                 else
                     obj
             else
@@ -7417,7 +7777,35 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else
                         int32 (load64i(contextBase() + objectProtoOffset2))
                 elif heapTag = 3L then
-                    int32 (load64i(contextBase() + functionProtoOffset2))
+                    let companionRaw = load32i(absObj + 8L)
+                    let mutable storedProto = 0
+                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                        let mutable compAbs = toAbsolute companionRaw
+                        let mutable compTag = load8i compAbs
+                        while compTag = 7L do
+                            let fwd = load32i(compAbs + 4L)
+                            compAbs <- toAbsolute fwd
+                            compTag <- load8i compAbs
+                        if compTag = 2L then
+                            let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                            let shapeId = int64 (load32i(compAbs + 4L))
+                            let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                            let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                            let mutable blk = descAddr
+                            let mutable bj = 0L
+                            let mutable pi = 0L
+                            while pi < propCount && storedProto = 0 do
+                                if bj >= maxPB2 then
+                                    blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                                    bj <- 0L
+                                let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                                if load64i(pd + descNameHashOffset2) = protoHash2 then
+                                    let si = (int64 (load32i(pd + descSlotIndexOffset2))) &&& 0xFFFFL
+                                    storedProto <- load32i(compAbs + 8L + si * 4L)
+                                else
+                                    bj <- bj + 1L
+                                    pi <- pi + 1L
+                    if storedProto <> 0 then storedProto else int32 (load64i(contextBase() + functionProtoOffset2))
                 elif heapTag = 4L then
                     int32 (load64i(contextBase() + arrayProtoOffset2))
                 elif heapTag = 1L then
@@ -7449,6 +7837,85 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if heapTag = 2L then
                     store32i (absObj + 8L) proto |> ignore
                     obj
+                elif heapTag = 3L then
+                    let mutable companionRaw = load32i(absObj + 8L)
+                    let mutable companionAbs = 0L
+                    let mutable companionOk = 0L
+                    if companionRaw <> 0 && (companionRaw &&& 7) = 0 then
+                        companionAbs <- toAbsolute companionRaw
+                        let mutable companionTag = load8i companionAbs
+                        while companionTag = 7L do
+                            companionRaw <- load32i(companionAbs + 4L)
+                            store32i(absObj + 8L) companionRaw |> ignore
+                            companionAbs <- toAbsolute companionRaw
+                            companionTag <- load8i companionAbs
+                        if companionTag = 2L then companionOk <- 1L
+                    if companionOk = 0L then
+                        companionAbs <- allocPtr()
+                        let companionEnd = companionAbs + 512L
+                        store32i companionAbs (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
+                        store32i(companionAbs + 4L) emptyShapeId2 |> ignore
+                        let mutable zi = 8L
+                        while zi < 512L do
+                            store64i(companionAbs + zi) 0L |> ignore
+                            zi <- zi + 8L
+                        companionRaw <- toOffset companionAbs
+                        store32i(absObj + 8L) companionRaw |> ignore
+                        allocPtrSet companionEnd |> ignore
+                    let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                    let curShapeId = int64 (load32i(companionAbs + 4L))
+                    let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
+                    let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset2))
+                    let mutable foundSlot = -1L
+                    let mutable blk = curDescAddr
+                    let mutable bj = 0L
+                    let mutable pi = 0L
+                    while pi < curPropCount && foundSlot < 0L do
+                        if bj >= maxPB2 then
+                            blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                            bj <- 0L
+                        let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                        if load64i(pd + descNameHashOffset2) = protoHash2 then
+                            foundSlot <- (int64 (load32i(pd + descSlotIndexOffset2))) &&& 0xFFFFL
+                        else
+                            bj <- bj + 1L
+                            pi <- pi + 1L
+                    if foundSlot >= 0L then
+                        store32i(companionAbs + 8L + foundSlot * 4L) proto |> ignore
+                    else
+                        let curFlags = int64 (load32i(curDescAddr + flagsFieldOffset2))
+                        let hasProtoSlot = curFlags &&& 1L
+                        let newSlotIdx = curPropCount + hasProtoSlot
+                        let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
+                        store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
+                        let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                        let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize2
+                        let newPropCount = curPropCount + 1L
+                        store32i(newDescAddr + propCountFieldOffset2) (int32 newPropCount) |> ignore
+                        let rawSize = 8L + (newPropCount + hasProtoSlot) * 4L
+                        store32i(newDescAddr + objectSizeFieldOffset2) (int32 ((rawSize + 7L) &&& ~~~7L)) |> ignore
+                        store32i(newDescAddr + flagsFieldOffset2) (int32 curFlags) |> ignore
+                        store32i(newDescAddr + validityCellIdxFieldOffset2) 0 |> ignore
+                        let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset2))
+                        if oldCellIdx > 0L then
+                            store32i(load64i(contextBase() + validityCellBaseOffset2) + oldCellIdx) 0 |> ignore
+                        let mutable ci = 0L
+                        while ci < curPropCount do
+                            let srcD = curDescAddr + shapeHeaderSize2 + ci * propDescSize2
+                            let dstD = newDescAddr + shapeHeaderSize2 + ci * propDescSize2
+                            store64i(dstD + descNameHashOffset2) (load64i(srcD + descNameHashOffset2)) |> ignore
+                            store32i(dstD + descSlotIndexOffset2) (load32i(srcD + descSlotIndexOffset2)) |> ignore
+                            store32i(dstD + descNameStrOffset2) (load32i(srcD + descNameStrOffset2)) |> ignore
+                            store32i(dstD + descNameSymbolOffset2) (load32i(srcD + descNameSymbolOffset2)) |> ignore
+                            ci <- ci + 1L
+                        let newPropDesc = newDescAddr + shapeHeaderSize2 + curPropCount * propDescSize2
+                        store64i(newPropDesc + descNameHashOffset2) protoHash2 |> ignore
+                        store32i(newPropDesc + descSlotIndexOffset2) (int32 newSlotIdx) |> ignore
+                        store32i(newPropDesc + descNameStrOffset2) (Str.literal "__proto__") |> ignore
+                        store32i(newPropDesc + descNameSymbolOffset2) 0 |> ignore
+                        store32i(companionAbs + 4L) (int32 newShapeId) |> ignore
+                        store32i(companionAbs + 8L + newSlotIdx * 4L) proto |> ignore
+                    obj
                 else
                     obj
             else
@@ -7465,7 +7932,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let fwd = load32i(absObj + 4L)
                         absObj <- toAbsolute fwd
                         hdrTag <- int64 (load32i absObj) &&& 0xFFL
-                    if hdrTag = 2L then absObj else 0L
+                    if hdrTag = 3L then
+                        let companionRaw = load32i(absObj + 8L)
+                        if (companionRaw &&& 7) = 0 && companionRaw <> 0 then
+                            let mutable companionAbs = toAbsolute companionRaw
+                            let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                            while companionTag = 7L do
+                                let fwd = load32i(companionAbs + 4L)
+                                companionAbs <- toAbsolute fwd
+                                companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                            if companionTag = 2L then companionAbs else 0L
+                        else
+                            0L
+                    elif hdrTag = 2L then absObj
+                    else 0L
                 else
                     0L
 
@@ -7492,7 +7972,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 else
                     -1L
 
-            let js_object_prevent_extensions (_this: Val) (obj: Val) =
+            let js_object_prevent_extensions (obj: Val) =
                 let absPtr = resolveOrdinaryObject obj
                 if absPtr <> 0L then
                     let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
@@ -7541,7 +8021,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 else
                     obj
 
-            let js_object_is_extensible (_this: Val) (obj: Val) =
+            let js_object_is_extensible (obj: Val) =
                 let absObj = resolveOrdinaryObject obj
                 if absObj <> 0L then
                     let curHdr = Shape.header (objectShapeHeaderAddr absObj)
@@ -7583,7 +8063,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let rawSI = int64 (load32i(desc + descSlotIndexOffset2))
                             let si = rawSI &&& 0xFFFFL
                             let slotVal = int64 (load32i(absObj + 8L + si * 4L))
-                            if slotVal <> 7L then
+                            let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                            let effFlags = if (rawFlags &&& 0x80L) <> 0L then rawFlags &&& 0x7FL else 7L
+                            let hasAccessor = (effFlags &&& 0x18L) <> 0L
+                            if slotVal <> 7L || hasAccessor then
                                 found <- 5L
                         bj <- bj + 1L
                         j <- j + 1L
@@ -7739,7 +8222,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let flags = int64 (load32i(shapeHeaderAddrFor absPtr + flagsFieldOffset2))
                     if (flags &&& 4L) <> 0L then 5 else 4
 
-            let js_object_freeze (_this: Val) (obj: Val) =
+            let js_object_freeze (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj
                 if absPtr <> 0L then
                     let curHdrAddr = shapeHeaderAddrFor absPtr
@@ -7749,7 +8232,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             copyWithPatchedProps absPtr curHdrAddr 1L
                 obj
 
-            let js_object_seal (_this: Val) (obj: Val) =
+            let js_object_seal (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj
                 if absPtr <> 0L then
                     let curHdrAddr = shapeHeaderAddrFor absPtr
@@ -7759,14 +8242,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             copyWithPatchedProps absPtr curHdrAddr 0L
                 obj
 
-            let js_object_is_frozen (_this: Val) (obj: Val) =
+            let js_object_is_frozen (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj
                 if absPtr <> 0L then
                     checkFrozenLike absPtr 0L
                 else
                     5
 
-            let js_object_is_sealed (_this: Val) (obj: Val) =
+            let js_object_is_sealed (obj: Val) =
                 let absPtr = resolveFreezeSealTarget obj
                 if absPtr <> 0L then
                     checkFrozenLike absPtr 1L
@@ -8457,7 +8940,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 let private registerByAddressWithManagedFlag (isManaged: bool) (mode: QLang.BuiltinMode option) (name: string) (address: int64) (paramCount: int) =
     let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None; IsManaged = isManaged; Mode = mode }
     builtinsByName <- Map.add name builtin builtinsByName
-    printfn "  registered %s(%d params) @ 0x%X" name paramCount address
+    if builtinRegistrationTraceEnabled() then
+        printfn "  registered %s(%d params) @ 0x%X" name paramCount address
 
 let registerByAddressWithMode (mode: QLang.BuiltinMode option) (name: string) (address: int64) (paramCount: int) =
     registerByAddressWithManagedFlag false mode name address paramCount

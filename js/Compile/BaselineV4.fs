@@ -512,9 +512,11 @@ let private descNameSymbolOffset = 16
 ///   [icSlot+8]  shape ID (i32)
 ///   [icSlot+16] byte offset within obj (i32)
 ///   [icSlot+20] proto validity cell index (i32; 0 = own property)
+///   [icSlot+24] receiver prototype guard for inherited property hits (i32)
 let private icSlotShapeIdOffset = 8y
 let private icSlotByteOffsetOffset = 16y
 let private icSlotProtoValidityOffset = 20y
+let private icSlotReceiverProtoOffset = 24y
 /// GETTER flag in PropDescriptor.SlotIndex high byte (bits 16-23).
 /// Bit 3 (value 8) = accessor / getter property.
 let private propFlagGetterBit = 0x08
@@ -2211,7 +2213,7 @@ let private baselineV4TraceExecKindMatches kind =
 let private tracePositionCallback (ftIdx: int64) (site: int64) (kind: int64) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx) ftIdx
     let kindName = traceKindName kind
-    Js.Runtime.LegacyManagedRuntime.setActiveBaselineExecPosition (int ftIdx) (int site) kindName
+    Js.Runtime.ExecutionDiagnostics.setActiveBaselineExecPosition (int ftIdx) (int site) kindName
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_EXEC_RUNTIME") with
     | "1"
     | "true"
@@ -3287,6 +3289,14 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     // the cell is non-zero, the cached value at slot+16 is still good. ---
     let inheritedPos = buf.Position
     patchRel32 buf jneNotOwnPatch inheritedPos
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotReceiverProtoOffset))
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeMissingProtoGuardPatch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 8)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jneRel32 0)
+    let jneProtoGuardPatch = buf.Position - 4
     buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 validityCellBaseDisp)
     buf.Emit(movReg32MemSib Reg.R11 Reg.R11 Reg.RDX)      // R11 = validityCellBase[RDX]
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
@@ -3297,12 +3307,18 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
 
-    // --- Non-object slow path: primitives/functions/arrays use the canonical
-    // name-aware heap accessor.  Ordinary object misses still go through
-    // ic_slow_get below so the IC can be populated.
+    // --- Non-object slow path: primitives/arrays use the canonical name-aware
+    // heap accessor. Function receivers have their own direct helper below;
+    // ordinary object misses still go through ic_slow_get so the IC can be
+    // populated.
+    let nonOrdinaryHeapDispatchPos = buf.Position
+    patchRel32 buf jneNonOrdinaryHeapPatch nonOrdinaryHeapDispatchPos
+    buf.Emit(X64.cmpImm32 Reg.RDX 3)
+    buf.Emit(X64.jeRel32 0)
+    let jeFunctionHeapPatch = buf.Position - 4
+
     let namedSlowPos = buf.Position
     patchRel32 buf jneNonHeapPatch namedSlowPos
-    patchRel32 buf jneNonOrdinaryHeapPatch namedSlowPos
 
     // Non-ordinary receivers use the name-aware accessor because function
     // companion properties, arrays, and primitive prototypes need string-key
@@ -3318,11 +3334,29 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let namedSlowDoneJump = buf.Position
     buf.Emit(X64.jmpRel32 0)
 
+    // Function receivers are common in Closure/Kevlar startup. Use the
+    // function-specific lookup helper directly, preserving companion and
+    // Function.prototype semantics without the generic obj_get_by_name wrapper.
+    let functionSlowPos = buf.Position
+    patchRel32 buf jeFunctionHeapPatch functionSlowPos
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 8 2 "objGetFunctionByName"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let functionSlowDoneJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
     // --- Ordinary object slow path: shape mismatch / invalid validity cell.
     // Call ic_slow_get(obj, propHash, ic_slot_addr).  The builtin updates
     // the slot.
     let icSlowPos = buf.Position
     patchRel32 buf jneShapeMissPatch icSlowPos
+    patchRel32 buf jeMissingProtoGuardPatch icSlowPos
+    patchRel32 buf jneProtoGuardPatch icSlowPos
     patchRel32 buf jeInvalidCellPatch icSlowPos
 
     // Set CurrentNameSymbol (some downstream builtins use it as a fast-find hint).
@@ -3355,6 +3389,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
 
     let afterSlowLookupPos = buf.Position
     patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
+    patchRel32 buf (functionSlowDoneJump + 1) afterSlowLookupPos
 
     // ic_slow_get returns 0x7 (Reserved2 tag) when it found an accessor; the
     // getter function + thisObj have been stashed in context state.  Invoke
@@ -3525,6 +3560,14 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     // --- Inherited-property hit via validity cell. ---
     let inheritedPos = buf.Position
     patchRel32 buf jneNotOwnPatch inheritedPos
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotReceiverProtoOffset))
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeMissingProtoGuardPatch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 8)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jneRel32 0)
+    let jneProtoGuardPatch = buf.Position - 4
     buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 validityCellBaseDisp)
     buf.Emit(movReg32MemSib Reg.R11 Reg.R11 Reg.RDX)
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
@@ -3533,12 +3576,18 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R9 16)
     emitResultWithReceiver ()
 
-    // --- Non-object slow path: primitives/functions/arrays use the canonical
-    // name-aware heap accessor.  Ordinary object misses still go through
-    // ic_slow_get below so the IC can be populated.
+    // --- Non-object slow path: primitives/arrays use the canonical name-aware
+    // heap accessor. Function receivers have their own direct helper below;
+    // ordinary object misses still go through ic_slow_get so the IC can be
+    // populated.
+    let nonOrdinaryHeapDispatchPos = buf.Position
+    patchRel32 buf jneNonOrdinaryHeapPatch nonOrdinaryHeapDispatchPos
+    buf.Emit(X64.cmpImm32 Reg.RDX 3)
+    buf.Emit(X64.jeRel32 0)
+    let jeFunctionHeapPatch = buf.Position - 4
+
     let namedSlowPos = buf.Position
     patchRel32 buf jneNonHeapPatch namedSlowPos
-    patchRel32 buf jneNonOrdinaryHeapPatch namedSlowPos
 
     // Non-ordinary receivers use the name-aware accessor because function
     // companion properties, arrays, and primitive prototypes need string-key
@@ -3554,9 +3603,27 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let namedSlowDoneJump = buf.Position
     buf.Emit(X64.jmpRel32 0)
 
+    // Function receivers are common in Closure/Kevlar startup. Use the
+    // function-specific lookup helper directly, preserving companion and
+    // Function.prototype semantics without the generic obj_get_by_name wrapper.
+    let functionSlowPos = buf.Position
+    patchRel32 buf jeFunctionHeapPatch functionSlowPos
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
+    buf.Emit(X64.shlImm Reg.RAX 4)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 0 2 "objGetFunctionByName"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    let functionSlowDoneJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
     // --- Ordinary object slow path: call ic_slow_get to look up + populate IC. ---
     let icSlowPos = buf.Position
     patchRel32 buf jneShapeMissPatch icSlowPos
+    patchRel32 buf jeMissingProtoGuardPatch icSlowPos
+    patchRel32 buf jneProtoGuardPatch icSlowPos
     patchRel32 buf jeInvalidCellPatch icSlowPos
 
     // Set CurrentNameSymbol for downstream builtins.
@@ -3586,6 +3653,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
 
     let afterSlowLookupPos = buf.Position
     patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos
+    patchRel32 buf (functionSlowDoneJump + 1) afterSlowLookupPos
 
     // Accessor sentinel handling.
     buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
@@ -4755,10 +4823,10 @@ let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 8)
     buf.Emit(X64.push Reg.R10)
 
-    // objectSize = align8(8 + shapeSlotCount * 4)
+    // objectSize = align8(object prefix + public slots + hidden-storage ref)
     buf.Emit(mov32RegMemDisp32 Reg.R9 Reg.R8 4)
     buf.Emit(X64.shlImm Reg.R9 2)
-    buf.Emit(X64.addImm32 Reg.R9 15)
+    buf.Emit(X64.addImm32 Reg.R9 Js.Object.JsObject.objectSizeOverheadBeforeAlign)
     buf.Emit(andImm32 Reg.R9 -8)
 
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)

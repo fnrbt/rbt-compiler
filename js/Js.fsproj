@@ -25,15 +25,17 @@
     <Compile Include="Runtime\FuncTable.fs" />
     <Compile Include="Runtime\Heap.fs" />
     <Compile Include="Runtime\NameSymbols.fs" />
+    <Compile Include="Runtime\RuntimeImageData.fs" />
     <Compile Include="Runtime\BuiltinRegistry.fs" />
     <Compile Include="Runtime\SpecBuiltins.fs" />
     <Compile Include="Runtime\Builtins.fs" />
     <Compile Include="Runtime\Gc.fs" />
     <Compile Include="Runtime\Roots.fs" />
 
-    <!-- Managed/JIT boundary and legacy managed runtime helpers -->
+    <!-- Managed/JIT boundary and runtime lifecycle helpers -->
     <Compile Include="Runtime\ManagedBoundary.fs" />
-    <Compile Include="Runtime\LegacyManagedRuntime.fs" />
+    <Compile Include="Runtime\ExecutionDiagnostics.fs" />
+    <Compile Include="Runtime\RuntimeWorld.fs" />
     <Compile Include="Runtime\HostInterop.fs" />
     <Compile Include="Runtime\HostObjectRegistry.fs" />
     <Compile Include="Runtime\HostInteropRegistry.fs" />

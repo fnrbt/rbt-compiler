@@ -44,6 +44,7 @@ type ShapeRegistry() =
     let heapTagObject = 2L  // HeapTag.Object value
     let mutable nextCounter = 1L  // Counter for unique shape IDs (0 = empty shape)
     let shapes = Dictionary<int64, Shape>()
+    let staticProtoShapes = Dictionary<string, Shape>(StringComparer.Ordinal)
 
     /// The empty shape (root of all transition trees)
     /// ID = (0 << 8) | 2 = 2, so readHeapTag returns HeapTag.Object
@@ -234,6 +235,7 @@ type ShapeRegistry() =
     /// Used by resetForNavigation to prevent shape table accumulation.
     member _.ResetCounter(targetCount: int64) =
         nextCounter <- targetCount
+        staticProtoShapes.Clear()
         // Remove all shapes whose counter (top bits of ID) >= targetCount
         let toRemove = ResizeArray<int64>()
         for kvp in shapes do
@@ -255,6 +257,7 @@ type ShapeRegistry() =
     /// nextCounter unchanged. The native shape table remains authoritative for
     /// any already-synced/live runtime shapes that used these ids.
     member _.ForgetShapesFrom(targetCount: int64) =
+        staticProtoShapes.Clear()
         let toRemove = ResizeArray<int64>()
         for kvp in shapes do
             let counter = kvp.Key >>> 8
@@ -340,6 +343,51 @@ type ShapeRegistry() =
         for name in propertyNames do
             current <- this.Transition(current, name)
         current
+
+    /// Create/reuse a single final shape for a static object literal with a
+    /// prototype slot. This avoids materializing every prefix transition for
+    /// large immutable literal layouts; only the final shape is used by the
+    /// object-literal fast path.
+    member _.GetOrCreateStaticShapeWithProto(propertyNames: string list) : Shape * int list =
+        let slotsByName = Dictionary<string, int>(StringComparer.Ordinal)
+        let slotIndices = ResizeArray<int>()
+        let uniqueNames = ResizeArray<string>()
+        let propertyMap = Dictionary<string, int>(StringComparer.Ordinal)
+        let mutable nextSlot = protoBaseShape.SlotCount
+        for name in propertyNames do
+            match slotsByName.TryGetValue name with
+            | true, slot ->
+                slotIndices.Add slot
+            | false, _ ->
+                let slot = nextSlot
+                nextSlot <- nextSlot + 1
+                slotsByName.[name] <- slot
+                propertyMap.[name] <- slot
+                uniqueNames.Add name
+                slotIndices.Add slot
+        if uniqueNames.Count = 0 then
+            protoBaseShape, List.ofSeq slotIndices
+        else
+            let key = String.Join("\u001F", uniqueNames)
+            match staticProtoShapes.TryGetValue key with
+            | true, shape -> shape, List.ofSeq slotIndices
+            | false, _ ->
+                let shapeId = (nextCounter <<< 8) ||| heapTagObject
+                nextCounter <- nextCounter + 1L
+                let shape = {
+                    Id = shapeId
+                    Parent = Some protoBaseShape
+                    PropertyName = None
+                    PropertyIndex = -1
+                    Transitions = Dictionary()
+                    PropertyMap = propertyMap
+                    SlotCount = nextSlot
+                    HasProto = true
+                    IsProxy = false
+                }
+                shapes.[shape.Id] <- shape
+                staticProtoShapes.[key] <- shape
+                shape, List.ofSeq slotIndices
 
     /// Get all registered shapes
     member _.AllShapes() : Shape list =

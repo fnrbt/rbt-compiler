@@ -70,11 +70,12 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and timerState () =
-            let existing = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserTimerState")
+            let globalObj = ensureGlobalAliases()
+            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.browserTimerState
             if usable existing then existing
             else
                 let state = makeTimerState()
-                publish (JsHeap.nameLiteral "__browserTimerState") state |> ignore
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.browserTimerState state |> ignore
                 state
 
         and callbacks () =
@@ -252,62 +253,64 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.undefined()
 
-        and drainMicrotasksUntilEmpty () =
-            let mutable total = 0L
-            let mutable drained = HostTimer.microtaskCheckpoint()
-            while drained > 0L do
-                total <- total + drained
-                drained <- HostTimer.microtaskCheckpoint()
-            total
+        and drainMicrotasksOnce () =
+            HostTimer.microtaskCheckpoint()
 
         and runFor (arrowThis: JsHeap.Value) (maxMsValue: JsHeap.Value) =
             let maxMs = numberOrZero maxMsValue
             let endTime = HostTimer.nowMs() + maxMs
+            let maxTasks = 1024L
             let mutable ran = 0L
             let mutable keepGoing = true
-            while keepGoing do
-                let drainedBeforeTimers = drainMicrotasksUntilEmpty()
+            while keepGoing && ran < maxTasks do
+                let drainedBeforeTimers = drainMicrotasksOnce()
                 if drainedBeforeTimers > 0L then
                     ran <- ran + drainedBeforeTimers
-                let now = HostTimer.nowMs()
-                let nextIdValue = JsHeap.get (timerState()) (JsHeap.nameLiteral "nextId")
-                let nextId = if JsHeap.kind nextIdValue = JsHeap.ValueKind.number then JsHeap.intValue nextIdValue else 1L
-                let mutable nextDelay = -1L
-                let mutable didRun = false
-                let mutable id = 1L
-                while id < nextId do
-                    let cb = getById (callbacks()) id
-                    if isFunction cb then
-                        let time = numberOrZero (getById (times()) id)
-                        let wait = time - now
-                        if wait <= 0L then
-                            callRecord id |> ignore
-                            let drainedMicrotasks = drainMicrotasksUntilEmpty()
-                            if drainedMicrotasks > 0L then
-                                ran <- ran + drainedMicrotasks
-                            ran <- ran + 1L
-                            didRun <- true
-                        elif nextDelay < 0L || wait < nextDelay then
-                            nextDelay <- wait
-                    id <- id + 1L
-                if didRun then
-                    ()
+                if ran >= maxTasks then
+                    keepGoing <- false
                 else
-                    let drainedAfterScan = drainMicrotasksUntilEmpty()
-                    if drainedAfterScan > 0L then
-                        ran <- ran + drainedAfterScan
-                    else
-                        let now2 = HostTimer.nowMs()
-                        if now2 >= endTime || nextDelay < 0L then
+                    let now = HostTimer.nowMs()
+                    let nextIdValue = JsHeap.get (timerState()) (JsHeap.nameLiteral "nextId")
+                    let nextId = if JsHeap.kind nextIdValue = JsHeap.ValueKind.number then JsHeap.intValue nextIdValue else 1L
+                    let mutable nextDelay = -1L
+                    let mutable didRun = false
+                    let mutable id = 1L
+                    while id < nextId && ran < maxTasks do
+                        let cb = getById (callbacks()) id
+                        if isFunction cb then
+                            let time = numberOrZero (getById (times()) id)
+                            let wait = time - now
+                            if wait <= 0L then
+                                callRecord id |> ignore
+                                let drainedMicrotasks = drainMicrotasksOnce()
+                                if drainedMicrotasks > 0L then
+                                    ran <- ran + drainedMicrotasks
+                                ran <- ran + 1L
+                                didRun <- true
+                            elif nextDelay < 0L || wait < nextDelay then
+                                nextDelay <- wait
+                        id <- id + 1L
+                    if ran >= maxTasks then
+                        keepGoing <- false
+                    elif didRun then
+                        if HostTimer.nowMs() >= endTime then
                             keepGoing <- false
+                    else
+                        let drainedAfterScan = drainMicrotasksOnce()
+                        if drainedAfterScan > 0L then
+                            ran <- ran + drainedAfterScan
                         else
-                            let mutable waitFor = nextDelay
-                            let remaining = endTime - now2
-                            if waitFor > remaining then waitFor <- remaining
-                            if waitFor > 0L then
-                                HostTimer.waitMs waitFor |> ignore
-                            else
+                            let now2 = HostTimer.nowMs()
+                            if now2 >= endTime || nextDelay < 0L then
                                 keepGoing <- false
+                            else
+                                let mutable waitFor = nextDelay
+                                let remaining = endTime - now2
+                                if waitFor > remaining then waitFor <- remaining
+                                if waitFor > 0L then
+                                    HostTimer.waitMs waitFor |> ignore
+                                else
+                                    keepGoing <- false
             JsHeap.int ran
 
         ensureGlobalAliases() |> ignore
@@ -328,7 +331,8 @@ let timerTickQuotation : Expr<JsHeap.Value> =
     <@
         let runFor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserRuntimeRunFor")
         if JsHeap.kind runFor = JsHeap.ValueKind.function_ then
-            JsHeap.call1 runFor (JsHeap.undefined()) (JsHeap.int 5L)
+            // Frame/control pumps call this repeatedly; do not sleep for future timers here.
+            JsHeap.call1 runFor (JsHeap.undefined()) (JsHeap.int 0L)
         else
             JsHeap.int 0L
     @>

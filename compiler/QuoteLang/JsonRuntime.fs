@@ -65,20 +65,33 @@ let objectQuotation : Expr<JsHeap.Value> =
         and appendCodeUnit (text: JsHeap.Value) (code: int64) =
             JsHeap.concat text (JsHeap.stringFromCodeUnit code)
 
+        and appendSlice (text: JsHeap.Value) (source: JsHeap.Value) (start: int64) (finish: int64) =
+            if finish > start then
+                JsHeap.concat text (JsHeap.stringSlice source start (finish - start))
+            else
+                text
+
         and parseString (source: JsHeap.Value) (len: int64) (pos: int64) =
             if pos >= len || JsHeap.stringCharCodeAt source pos <> 34L then
                 errorResult pos
             else
-                let mutable i = pos + 1L
+                let start = pos + 1L
+                let mutable i = start
                 let mutable out = JsHeap.stringLiteral ""
+                let mutable segmentStart = start
+                let mutable sawEscape = false
                 let mutable ok = true
                 let mutable done_ = false
                 while ok && not done_ && i < len do
                     let code = JsHeap.stringCharCodeAt source i
                     if code = 34L then
+                        if sawEscape then
+                            out <- appendSlice out source segmentStart i
                         done_ <- true
                         i <- i + 1L
                     elif code = 92L then
+                        sawEscape <- true
+                        out <- appendSlice out source segmentStart i
                         if i + 1L >= len then
                             ok <- false
                         else
@@ -123,13 +136,16 @@ let objectQuotation : Expr<JsHeap.Value> =
                                     ok <- false
                             else
                                 ok <- false
+                        segmentStart <- i
                     elif code < 32L then
                         ok <- false
                     else
-                        out <- appendCodeUnit out code
                         i <- i + 1L
                 if ok && done_ then
-                    okResult out i
+                    if sawEscape then
+                        okResult out i
+                    else
+                        okResult (JsHeap.stringSlice source start ((i - 1L) - start)) i
                 else
                     errorResult i
 

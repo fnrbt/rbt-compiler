@@ -82,6 +82,7 @@ let mutable private activeObjectDefJit: Js.Asm.Jit.JitCompiler option = None
 let mutable private publishGlobalThunk: Compile.CompiledFuncWithHeap option = None
 let mutable private definePropertyThunk: Compile.CompiledFuncWithHeap option = None
 let mutable private setPropertyFlagsThunk: Compile.CompiledFuncWithHeap option = None
+let mutable private setAccessorSetterThunk: Compile.CompiledFuncWithHeap option = None
 let mutable private createObjectThunk: Compile.CompiledFuncWithHeap option = None
 let mutable private setPrototypeThunk: Compile.CompiledFuncWithHeap option = None
 
@@ -171,6 +172,22 @@ let private getSetPropertyFlagsThunk (jit: Js.Asm.Jit.JitCompiler) =
         setPropertyFlagsThunk <- Some thunk
         thunk
 
+let private getSetAccessorSetterThunk (jit: Js.Asm.Jit.JitCompiler) =
+    match setAccessorSetterThunk with
+    | Some thunk -> thunk
+    | None ->
+        let quotation =
+            <@
+                let target = Js.QuoteLang.JsHeap.runtimeScratchRoot0()
+                let name = Js.QuoteLang.JsHeap.runtimeScratchRoot1()
+                let setter = Js.QuoteLang.JsHeap.runtimeScratchRoot2()
+                Js.QuoteLang.JsHeap.setAccessorSetter target name setter |> ignore
+                Js.QuoteLang.JsHeap.undefined()
+            @>
+        let thunk = compileObjectDefThunk jit "objectdef-set-accessor-setter" quotation
+        setAccessorSetterThunk <- Some thunk
+        thunk
+
 let private getCreateObjectThunk (jit: Js.Asm.Jit.JitCompiler) =
     match createObjectThunk with
     | Some thunk -> thunk
@@ -204,6 +221,9 @@ let private clearRuntimeScratchRoots () =
     writeCtx64 (int ContextOffsets.RuntimeScratchRoot1) 0L
     writeCtx64 (int ContextOffsets.RuntimeScratchRoot2) 0L
     writeCtx64 (int ContextOffsets.RuntimeScratchRoot3) 0L
+    writeCtx64 (int ContextOffsets.RuntimeScratchRoot4) 0L
+    writeCtx64 (int ContextOffsets.RuntimeScratchRoot5) 0L
+    writeCtx64 (int ContextOffsets.RuntimeScratchRoot6) 0L
 
 let private writeRuntimeScratchRoot (index: int) (value: int64) =
     let offset =
@@ -271,6 +291,23 @@ let private setPropertyRawFlagsViaJit (targetBits: int64) (propertyName: string)
                 nameBits
                 0L
                 int64 (rawFlags &&& 0x7F)
+            |] |> ignore
+    finally
+        Js.Runtime.Roots.popTemporaryRoots rootStart
+
+let private setAccessorSetterViaJit (targetBits: int64) (propertyName: string) (setterBits: int64) =
+    let rootStart = Js.Runtime.Roots.pushTemporaryRoots [| targetBits; setterBits |]
+    try
+        let nameBits = propertyNameValue propertyName
+        let rooted = Js.Runtime.Roots.readTemporaryRoots rootStart 2
+        let thunk = getSetAccessorSetterThunk (requireActiveObjectDefJit ())
+        runObjectDefThunk
+            (sprintf "objectdef-set-accessor-setter:%s" propertyName)
+            thunk
+            [|
+                rooted[0]
+                nameBits
+                rooted[1]
             |] |> ignore
     finally
         Js.Runtime.Roots.popTemporaryRoots rootStart
@@ -414,6 +451,18 @@ let private defineNativeFunctionCode0 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr
 
 let private defineNativeFunctionCode1 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
     Compile.compileJsBuiltinAdapter1 jit builtinAddr
+
+let private defineNativeFunctionCode1ReturnArg0 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
+    Compile.compileJsBuiltinAdapter1ReturnArg0 jit builtinAddr
+
+let private compileObjectFreezeStaticAdapter (jit: Js.Asm.Jit.JitCompiler) =
+    defineNativeFunctionCode1ReturnArg0 jit (Js.Runtime.BuiltinRegistry.getAddress "js_object_freeze")
+
+let private compileObjectSealStaticAdapter (jit: Js.Asm.Jit.JitCompiler) =
+    defineNativeFunctionCode1ReturnArg0 jit (Js.Runtime.BuiltinRegistry.getAddress "js_object_seal")
+
+let private compileObjectPreventExtensionsStaticAdapter (jit: Js.Asm.Jit.JitCompiler) =
+    defineNativeFunctionCode1ReturnArg0 jit (Js.Runtime.BuiltinRegistry.getAddress "js_object_prevent_extensions")
 
 let private defineNativeFunctionCode2 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
     Compile.compileJsBuiltinAdapter2 jit builtinAddr
@@ -633,10 +682,18 @@ let defineQuotedMethodProperty2
     let builtinAddr = Compile.compileBuiltinNative jit builtin 3
     defineNativeMethodProperty2 jit targetBits name flags builtinAddr
 
-let clearCachesForTesting () =
+let clearPerWorldCaches () =
     propertyNameValueCache.Clear()
-    activeObjectDefJit <- None
     publishGlobalThunk <- None
+    definePropertyThunk <- None
+    setPropertyFlagsThunk <- None
+    setAccessorSetterThunk <- None
+    createObjectThunk <- None
+    setPrototypeThunk <- None
+
+let clearCachesForTesting () =
+    clearPerWorldCaches()
+    activeObjectDefJit <- None
 
 let defineEventPreventDefaultMethodValue (jit: Js.Asm.Jit.JitCompiler) =
     defineBuiltinMethodValue0 jit "event_prevent_default"
@@ -674,16 +731,14 @@ let private memberKeyToInternalName = function
 
 let private defineAccessorByKey (targetBits: int64) (key: Js.Runtime.JsEntityDef.MemberKey) (getterBits: int64 option) (setterBits: int64 option) (attrs: Js.Runtime.JsEntityDef.PropertyAttrs) =
     let name = memberKeyToInternalName key
-    let getterValue = getterBits |> Option.defaultValue (int64 jsUndefined)
-    let setterValue = setterBits |> Option.defaultValue (int64 jsUndefined)
     let visibleValue = getterBits |> Option.defaultValue (int64 jsUndefined)
     defineProperty
         targetBits
         { Name = name
           Value = visibleValue
           Flags = PropertyFlags.create false attrs.Enumerable attrs.Configurable }
-    defineProperty targetBits { Name = "__get_" + name; Value = getterValue; Flags = PropertyFlags.data }
-    defineProperty targetBits { Name = "__set_" + name; Value = setterValue; Flags = PropertyFlags.data }
+    setterBits
+    |> Option.iter (setAccessorSetterViaJit targetBits name)
     let mutable rawFlags = 0
     if attrs.Enumerable then rawFlags <- rawFlags ||| 2
     if attrs.Configurable then rawFlags <- rawFlags ||| 4
@@ -845,6 +900,11 @@ let private registerRuntimeHostDatePrimitive (jit: Js.Asm.Jit.JitCompiler) =
     Compile.registerManagedPrimitiveI64ResultBuiltin0 jit "runtime_host_date_now_ms"
         (Compile.DomNullaryDelegate(fun () ->
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
+
+let registerProcessLocalRuntimePrimitives (jit: Js.Asm.Jit.JitCompiler) =
+    setActiveObjectDefJit jit
+    registerRuntimeHostClockPrimitive jit
+    registerRuntimeHostDatePrimitive jit
 
 let installDateRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     registerRuntimeHostDatePrimitive jit
@@ -1327,8 +1387,6 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 (fun () -> objectProto)
                 (Some 64)
                 [
-                    Js.Runtime.JsEntityDef.methodBuiltin0 "toString" "to_string"
-                    Js.Runtime.JsEntityDef.methodBuiltin0 "valueOf" "to_string"
                     Js.Runtime.JsEntityDef.methodBuiltin1 "normalize" "unicode_normalize"
                     Js.Runtime.JsEntityDef.methodBuiltin1 "at" "method_str_at"
                     Js.Runtime.JsEntityDef.methodBuiltin1 "charAt" "method_str_charAt"
@@ -1353,6 +1411,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                     Js.Runtime.JsEntityDef.methodBuiltin2 "padEnd" "method_str_padEnd"
                 ])
     publishContext ContextOffsets.StringProtoAddr stringProto
+    ignore (defineNativeBuiltinMethodProperty0 jit stringProto "toString" PropertyFlags.method_ "method_str_toString")
+    ignore (defineNativeBuiltinMethodProperty0 jit stringProto "valueOf" PropertyFlags.method_ "method_str_toString")
     if dbg then eprintfn "[objectdef-bootstrap] after-string-proto"
 
     let numberProto =
@@ -1447,20 +1507,75 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "Array" arrayCtor
     if dbg then eprintfn "[objectdef-bootstrap] after-array-ctor"
 
-    let defineTypedArrayCtor name =
+    let mutable typedArraySetMethod = 0L
+    let mutable typedArraySubarrayMethod = 0L
+    let mutable typedArraySliceMethod = 0L
+    let defineTypedArrayCtor name builtinName =
         let typedArrayClass =
             Js.Runtime.JsEntityDef.classDef
                 name
-                (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltinArgc1 "js_typed_array_constructor_bootstrap")
+                (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin(builtinName, Some 3))
                 (fun () -> functionProto)
                 (Js.Runtime.JsEntityDef.prototype (Some (name + ".prototype")) (fun () -> arrayProto) (Some 32) [])
                 []
-        let ctor, _ = realizeClassDef jit typedArrayClass
+        let ctor, proto = realizeClassDef jit typedArrayClass
+        if typedArraySetMethod = 0L then
+            typedArraySetMethod <- defineNativeBuiltinMethodProperty2 jit proto "set" PropertyFlags.method_ "js_typed_array_set"
+            publishContext ContextOffsets.TypedArraySetFn typedArraySetMethod
+        else
+            let liveSetMethod = readCtx64 (int ContextOffsets.TypedArraySetFn)
+            defineProperty proto { Name = "set"; Value = liveSetMethod; Flags = PropertyFlags.method_ }
+        if typedArraySubarrayMethod = 0L then
+            typedArraySubarrayMethod <- defineNativeBuiltinMethodProperty2 jit proto "subarray" PropertyFlags.method_ "js_typed_array_subarray"
+            publishContext ContextOffsets.TypedArraySubarrayFn typedArraySubarrayMethod
+        else
+            defineProperty proto { Name = "subarray"; Value = typedArraySubarrayMethod; Flags = PropertyFlags.method_ }
+        if typedArraySliceMethod = 0L then
+            typedArraySliceMethod <- defineNativeBuiltinMethodProperty2 jit proto "slice" PropertyFlags.method_ "js_typed_array_slice"
+            publishContext ContextOffsets.TypedArraySliceFn typedArraySliceMethod
+        else
+            defineProperty proto { Name = "slice"; Value = typedArraySliceMethod; Flags = PropertyFlags.method_ }
         publishGlobal name ctor
 
-    defineTypedArrayCtor "Uint8Array"
-    defineTypedArrayCtor "Uint16Array"
-    defineTypedArrayCtor "Int32Array"
+    let arrayBufferClass =
+        Js.Runtime.JsEntityDef.classDef
+            "ArrayBuffer"
+            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin("js_array_buffer_constructor", Some 1))
+            (fun () -> functionProto)
+            (Js.Runtime.JsEntityDef.prototype (Some "ArrayBuffer.prototype") (fun () -> objectProto) (Some 16) [])
+            [
+                Js.Runtime.JsEntityDef.methodBuiltin1 "isView" "js_array_buffer_is_view"
+            ]
+    let arrayBufferCtor, _ = realizeClassDef jit arrayBufferClass
+    publishGlobal "ArrayBuffer" arrayBufferCtor
+
+    defineTypedArrayCtor "Uint8Array" "js_uint8_array_constructor"
+    defineTypedArrayCtor "Uint16Array" "js_uint16_array_constructor"
+    defineTypedArrayCtor "Int32Array" "js_int32_array_constructor"
+    defineTypedArrayCtor "Uint32Array" "js_uint32_array_constructor"
+    defineTypedArrayCtor "Int8Array" "js_int8_array_constructor"
+    defineTypedArrayCtor "Uint8ClampedArray" "js_uint8_clamped_array_constructor"
+    defineTypedArrayCtor "Int16Array" "js_int16_array_constructor"
+    defineTypedArrayCtor "Float32Array" "js_float32_array_constructor"
+    defineTypedArrayCtor "Float64Array" "js_float64_array_constructor"
+
+    let dataViewClass =
+        Js.Runtime.JsEntityDef.classDef
+            "DataView"
+            (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin("js_dataview_constructor", Some 3))
+            (fun () -> functionProto)
+            (Js.Runtime.JsEntityDef.prototype (Some "DataView.prototype") (fun () -> objectProto) (Some 32) [])
+            []
+    let dataViewCtor, dataViewProto = realizeClassDef jit dataViewClass
+    ignore (defineNativeBuiltinMethodProperty1 jit dataViewProto "getUint8" PropertyFlags.method_ "js_dataview_get_uint8")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getUint16" PropertyFlags.method_ "js_dataview_get_uint16")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getUint32" PropertyFlags.method_ "js_dataview_get_uint32")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "setUint8" PropertyFlags.method_ "js_dataview_set_uint8")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setUint32" PropertyFlags.method_ "js_dataview_set_uint32")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setFloat32" PropertyFlags.method_ "js_dataview_set_float32")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setFloat64" PropertyFlags.method_ "js_dataview_set_float64")
+    publishGlobal "DataView" dataViewCtor
+
     // Temporary bring-up override:
     // the current shared QuoteLang array mutator builtins are still corrupting
     // dense arrays under baseline runtime-exec (pop/shift observed
@@ -1468,7 +1583,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     // surface by replacing the live Array.prototype entries with JIT builtins
     // that use the shared dense array get/set/length primitives.
     if not (baselineV4Enabled ()) then
-        ignore (defineNativeBuiltinMethodProperty1 jit arrayProto "push" PropertyFlags.method_ "method_arr_push")
+        ignore (defineNativeBuiltinMethodPropertyPushVarArgs jit arrayProto "push" PropertyFlags.method_ "method_arr_push")
         ignore (defineNativeBuiltinMethodProperty0 jit arrayProto "pop" PropertyFlags.method_ "method_arr_pop")
         ignore (defineNativeBuiltinMethodProperty0 jit arrayProto "shift" PropertyFlags.method_ "method_arr_shift")
     if dbg then eprintfn "[objectdef-bootstrap] after-array-overrides"
@@ -1555,6 +1670,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "regexTestNative" (defineBuiltinFunctionValue2 jit "regex_test")
     publishGlobal "strSearchRegexNative" (defineBuiltinFunctionValue2 jit "str_search_re")
     publishGlobal "strMatchRegexNative" (defineBuiltinFunctionValue2 jit "str_match_re")
+    publishGlobal "__toStringNative" (defineBuiltinFunctionValue1 jit "to_string")
     publishGlobal "strCharAtNative" (defineBuiltinFunctionValue2 jit "method_str_charAt")
     publishGlobal "strCharCodeAtNative" (defineBuiltinFunctionValue2 jit "method_str_charCodeAt")
     publishGlobal "strSubstringNative" (defineBuiltinFunctionValue3 jit "method_str_substring")
@@ -1658,7 +1774,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
 let installArrayPushOverride (jit: Js.Asm.Jit.JitCompiler) =
     setActiveObjectDefJit jit
     let arrayProtoBits = readCtx64 (int ContextOffsets.ArrayProtoAddr)
-    defineNativeBuiltinMethodProperty1
+    defineNativeBuiltinMethodPropertyPushVarArgs
         jit
         arrayProtoBits
         "push"
@@ -1690,7 +1806,7 @@ let registerCorePrototypeOverrides () =
                 // source-method or JS-call trampoline wrappers. Temporary bring-up
                 // note: the old trampoline path was still double-invoking mutators
                 // under baseline runtime-exec.
-                p.ArrayNativeBuiltinMethod1("push", "method_arr_push")
+                p.ArrayNativeBuiltinMethodPushVarArgs("push", "method_arr_push")
                 p.ArrayNativeBuiltinMethod0("pop", "method_arr_pop")
                 p.ArrayNativeBuiltinMethod0("shift", "method_arr_shift")
 
@@ -1706,6 +1822,8 @@ let registerCorePrototypeOverrides () =
 
         definePrototype StringPrototype <|
             fun p ->
+                p.NativeBuiltinMethod0("toString", "method_str_toString")
+                p.NativeBuiltinMethod0("valueOf", "method_str_toString")
                 p.NativeBuiltinMethod1("normalize", "unicode_normalize")
 
         definePrototype BooleanPrototype <|
@@ -1726,14 +1844,14 @@ let registerCorePrototypeOverrides () =
                 p.JsMethodCode("getOwnPropertyDescriptor", Compile.compileJsObjectGetOwnPropertyDescriptorMethodAdapter)
                 p.NativeBuiltinFunction1("getOwnPropertySymbols", "js_object_get_own_property_symbols")
                 p.NativeBuiltinFunction1("getOwnPropertyNames", "obj_keys")
-                p.NativeBuiltinMethod1("freeze", "js_object_freeze")
-                p.NativeBuiltinMethod1("seal", "js_object_seal")
-                p.NativeBuiltinMethod1("isFrozen", "js_object_is_frozen")
-                p.NativeBuiltinMethod1("isSealed", "js_object_is_sealed")
+                p.JsMethodCode("freeze", compileObjectFreezeStaticAdapter)
+                p.JsMethodCode("seal", compileObjectSealStaticAdapter)
+                p.NativeBuiltinFunction1("isFrozen", "js_object_is_frozen")
+                p.NativeBuiltinFunction1("isSealed", "js_object_is_sealed")
                 p.JsMethodCode("fromEntries", Compile.compileJsObjectFromEntriesMethodAdapter)
                 p.NativeBuiltinFunction2("is", "js_same_value")
-                p.NativeBuiltinMethod1("preventExtensions", "js_object_prevent_extensions")
-                p.NativeBuiltinMethod1("isExtensible", "js_object_is_extensible")
+                p.JsMethodCode("preventExtensions", compileObjectPreventExtensionsStaticAdapter)
+                p.NativeBuiltinFunction1("isExtensible", "js_object_is_extensible")
                 p.JsMethodCode("hasOwn", Compile.compileJsObjectHasOwnMethodAdapter)
 
 let installSmokeObjects (methodBits: int64 option) =

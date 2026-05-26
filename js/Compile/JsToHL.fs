@@ -8,7 +8,6 @@ open Js.Lang.Ast
 open System.Runtime.InteropServices
 open Js.Runtime.Context
 module Builtins = Js.Runtime.Builtins
-module LegacyManagedRuntime = Js.Runtime.LegacyManagedRuntime
 open Js.IR.Types
 open Js.IR.Ident
 module Id = Js.IR.Ident
@@ -1770,27 +1769,20 @@ and private compileDirectWindowDefineProperty (ctx: CompileCtx) (obj: Expr) (key
     let objTmp = fresh ctx "dp_obj"
     let keyTmp = fresh ctx "dp_key"
     let mainKeyStrTmp = fresh ctx "dp_keystr"
-    let getterPrefixTmp = fresh ctx "dp_getprefix"
-    let setterPrefixTmp = fresh ctx "dp_setprefix"
     let (getterExpr, getterPre) = compileOpt (findProp "get") (HL.Lit HL.LUndefined)
     let (setterExpr, setterPre) = compileOpt (findProp "set") (HL.Lit HL.LUndefined)
     let (valueExpr, valuePre) = compileOpt (findProp "value") (HL.Lit HL.LUndefined)
     let (enumExpr, enumPre) = compileOpt (findProp "enumerable") (HL.Const(SpecialValues.falseValue()))
     let (confExpr, confPre) = compileOpt (findProp "configurable") (HL.Const(SpecialValues.falseValue()))
     let (writExpr, writPre) = compileOpt (findProp "writable") (HL.Const(SpecialValues.falseValue()))
-    let (getterPrefixExpr, getterPrefixPre) = emitStringAlloc ctx "__get_"
-    let (setterPrefixExpr, setterPrefixPre) = emitStringAlloc ctx "__set_"
     let hasValue = findProp "value" |> Option.isSome
     let getterDefined = HL.JsOp(JsStrictNe, [getterExpr; HL.Const(SpecialValues.undefinedValue())])
     let setterDefined = HL.JsOp(JsStrictNe, [setterExpr; HL.Const(SpecialValues.undefinedValue())])
     let isAccessor = HL.JsOp(JsOr, [getterDefined; setterDefined])
     let (mainKeyStrExpr, mainKeyStrPre) = emitKeyToString ctx (HL.Var keyTmp)
-    let getterKeyExpr = HL.JsOp(JsAdd, [HL.Var getterPrefixTmp; HL.Var keyTmp])
-    let setterKeyExpr = HL.JsOp(JsAdd, [HL.Var setterPrefixTmp; HL.Var keyTmp])
     let setMainGetter = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var mainKeyStrTmp; getterExpr]))]
     let setMainUndef = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var mainKeyStrTmp; HL.Lit HL.LUndefined]))]
-    let setGetter = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; getterKeyExpr; getterExpr]))]
-    let setSetter = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; setterKeyExpr; setterExpr]))]
+    let setSetter = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_accessor_setter", [HL.Var objTmp; HL.Var mainKeyStrTmp; setterExpr]))]
     let setValue = [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var mainKeyStrTmp; valueExpr]))]
     let setFlags bitsExpr =
         [HL.Set(fresh ctx "_", HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Var mainKeyStrTmp; bitsExpr]))]
@@ -1819,8 +1811,7 @@ and private compileDirectWindowDefineProperty (ctx: CompileCtx) (obj: Expr) (key
         ]
     let accessorBody =
         [HL.If(getterDefined,
-               HL.seqList (setMainGetter @
-                           setGetter),
+               HL.seqList setMainGetter,
                HL.seqList setMainUndef)] @
         [HL.If(setterDefined,
                HL.seqList setSetter,
@@ -1830,12 +1821,10 @@ and private compileDirectWindowDefineProperty (ctx: CompileCtx) (obj: Expr) (key
         (if hasValue then setValue else []) @
         setFlags valueFlagsExpr
     (HL.Var objTmp,
-        objPre @ keyPre @ getterPre @ setterPre @ valuePre @ enumPre @ confPre @ writPre @ getterPrefixPre @ setterPrefixPre @ [
+        objPre @ keyPre @ getterPre @ setterPre @ valuePre @ enumPre @ confPre @ writPre @ [
             HL.Set(objTmp, objExpr)
             HL.Set(keyTmp, keyExpr)
         ] @ mainKeyStrPre @ [
-            HL.Set(getterPrefixTmp, getterPrefixExpr)
-            HL.Set(setterPrefixTmp, setterPrefixExpr)
             HL.Set(mainKeyStrTmp, mainKeyStrExpr)
             HL.If(isAccessor, HL.seqList accessorBody, HL.seqList valueBody)
         ])
@@ -1969,44 +1958,23 @@ and private compileNew (ctx: CompileCtx) (ctor: Expr) (args: Expr list) : HL.Exp
     let (c, cpre) = compileExpr ctx ctor
     let hasSpread = args |> List.exists (function ESpread _ -> true | _ -> false)
     let ctorTmp = fresh ctx "ctor"
-    let newObjTmp = fresh ctx "newobj"
     let resultTmp = fresh ctx "newres"
-    let ctorResultTmp = fresh ctx "cres"
-    let protoTmp = fresh ctx "proto"
-    let (protoExpr, protoPre) = emitPropGet ctx (HL.Var ctorTmp) "prototype"
+    let argsArrTmp = fresh ctx "nargs"
     if hasSpread then
-        // Build spread args array, then call constructor with apply-like semantics
         let (argsArr, argsPre) = buildSpreadArgs ctx args
-        let argsArrTmp = fresh ctx "sarr"
-        let argsLen = fresh ctx "slen"
-        let (lenExpr, lenPre) = emitPropGet ctx (HL.Var argsArrTmp) "length"
         (HL.Var resultTmp, cpre @ argsPre @ [
             HL.Set(ctorTmp, c)
             HL.Set(argsArrTmp, argsArr)
-        ] @ protoPre @ [
-            HL.Set(protoTmp, protoExpr)
-            HL.Set(newObjTmp, HL.Builtin("obj_create", [HL.Var protoTmp]))
-        ] @ lenPre @ [
-            HL.Set(argsLen, lenExpr)
-            HL.Set(ctorResultTmp, HL.Builtin("fn_apply", [HL.Var ctorTmp; HL.Var newObjTmp; HL.Var argsArrTmp]))
-            HL.Set(resultTmp,
-                HL.If(HL.Op(ICmp(W64, Eq), [HL.Builtin("is_ctor_result", [HL.Var ctorResultTmp]); HL.Const 5L]),
-                    HL.Var ctorResultTmp,
-                    HL.Var newObjTmp))
+            HL.Set(resultTmp, HL.Builtin("js_construct_apply", [HL.Var ctorTmp; HL.Var argsArrTmp; jsUndefined]))
         ])
     else
         let (argExprs, argsPre) = compileArgsSequential ctx args
-        let (protoExpr2, protoPre2) = emitPropGet ctx (HL.Var ctorTmp) "prototype"
+        let (argsArr, argsArrPre) = emitNewArray ctx argExprs
         (HL.Var resultTmp, cpre @ argsPre @ [
             HL.Set(ctorTmp, c)
-        ] @ protoPre2 @ [
-            HL.Set(protoTmp, protoExpr2)
-            HL.Set(newObjTmp, HL.Builtin("obj_create", [HL.Var protoTmp]))
-            HL.Set(ctorResultTmp, HL.Call(HL.Var ctorTmp, [HL.Var newObjTmp] @ argExprs))
-            HL.Set(resultTmp,
-                HL.If(HL.Op(ICmp(W64, Eq), [HL.Builtin("is_ctor_result", [HL.Var ctorResultTmp]); HL.Const 5L]),
-                    HL.Var ctorResultTmp,
-                    HL.Var newObjTmp))
+        ] @ argsArrPre @ [
+            HL.Set(argsArrTmp, argsArr)
+            HL.Set(resultTmp, HL.Builtin("js_construct_apply", [HL.Var ctorTmp; HL.Var argsArrTmp; jsUndefined]))
         ])
 
 // ============================================================================
@@ -2042,19 +2010,23 @@ and private compileObjectLiteral (ctx: CompileCtx) (props: (PropKey * Expr) list
         | PropSetter name ->
             // Check if getter was already defined for this property (it would be earlier in the prop list)
             let hasGetter = props |> List.exists (fun (k, _) -> match k with PropGetter n when n = name -> true | _ -> false)
+            let nameOffset = getPermanentPropString name
             if hasGetter then
-                // Getter+setter pair: getter is in main slot, setter goes to __set_<name>
-                let setterPropName = "__set_" + name
-                pre <- pre @ emitPropSet ctx (HL.Var objTmp) setterPropName v
-                let nameOffset = getPermanentPropString name
+                pre <-
+                    pre @ [
+                        HL.Set(fresh ctx "_", HL.Builtin("obj_set_accessor_setter", [HL.Var objTmp; HL.Const nameOffset; v]))
+                    ]
                 // Set getter+setter+w+e+c flags: 8+16+7 = 31. Smi(31) = 249
                 let flagsSmi = HL.Const 249L
                 let fTmp = fresh ctx "ssf"
                 pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
             else
-                // Setter-only: store setter fn in main slot, set setter flag
-                pre <- pre @ emitPropSet ctx (HL.Var objTmp) name v
-                let nameOffset = getPermanentPropString name
+                // Setter-only accessor: visible get value is undefined; setter stays hidden.
+                pre <- pre @ emitPropSet ctx (HL.Var objTmp) name (HL.Lit HL.LUndefined)
+                pre <-
+                    pre @ [
+                        HL.Set(fresh ctx "_", HL.Builtin("obj_set_accessor_setter", [HL.Var objTmp; HL.Const nameOffset; v]))
+                    ]
                 // Raw flags 23: setter(16) + w+e+c(7). Smi(23) = 185
                 let flagsSmi = HL.Const 185L
                 let fTmp = fresh ctx "ssf"

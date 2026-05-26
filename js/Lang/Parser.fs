@@ -3,6 +3,7 @@ module Js.Lang.Parser
 
 open Js.Lang.Ast
 open Js.Lang.Lexer
+open System.Diagnostics
 
 type ParserState = {
     Tokens: TokenInfo array
@@ -18,6 +19,9 @@ let create (tokens: TokenInfo list) =
 
 let createWithInput (tokens: TokenInfo list) (input: string) =
     { Tokens = Array.ofList tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = input }
+
+let createWithInputArray (tokens: TokenInfo array) (input: string) =
+    { Tokens = tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = input }
 
 let mutable private destructTmpCounter = 0
 let mutable private forOfTmpCounter = 0
@@ -65,12 +69,29 @@ let private peek state =
     if state.Pos >= state.Tokens.Length then TEof
     else state.Tokens.[state.Pos].Token
 
+let private currentTokenInfo state =
+    if state.Tokens.Length = 0 then
+        { Token = TEof; Line = 1; Column = 1 }
+    else
+        let index =
+            if state.Pos < state.Tokens.Length then state.Pos
+            else state.Tokens.Length - 1
+        state.Tokens.[index]
+
+let private failAt state message =
+    let info = currentTokenInfo state
+    failwithf "%s at line %d, column %d near %A" message info.Line info.Column info.Token
+
 let private advance state =
     let tok = peek state
     state.Pos <- state.Pos + 1
     tok
 
 let private check state tok = peek state = tok
+
+let private checkAt state offset tok =
+    let index = state.Pos + offset
+    index < state.Tokens.Length && state.Tokens.[index].Token = tok
 
 let private matchTok state tok =
     if check state tok then
@@ -80,7 +101,7 @@ let private matchTok state tok =
 
 let private expect state tok =
     if not (matchTok state tok) then
-        failwithf "Expected %A but got %A" tok (peek state)
+        failAt state (sprintf "Expected %A but got %A" tok (peek state))
 
 /// Try to consume a token as an identifier name (including contextual keywords).
 /// Returns Some name if the current token can be an identifier, None otherwise.
@@ -156,15 +177,75 @@ let private consumeSpecifierName state =
 // ============================================================================
 
 /// Parse binary operators left-associative (with stop set optimization)
-let private binaryOp state parseOperand tokOpPairs =
+let private binaryOp state parseOperand tryOp =
     let mutable left = parseOperand state
-    let tokens = tokOpPairs |> List.map fst
-    while List.exists (check state) tokens do
-        let tok = advance state
-        let op = tokOpPairs |> List.find (fst >> (=) tok) |> snd
-        let right = parseOperand state
-        left <- EBinary(op, left, right)
+    let mutable keepGoing = true
+    while keepGoing do
+        match tryOp (peek state) with
+        | Some op ->
+            advance state |> ignore
+            let right = parseOperand state
+            left <- EBinary(op, left, right)
+        | None ->
+            keepGoing <- false
     left
+
+let private tryMulOp = function
+    | TStar -> Some Mul
+    | TSlash -> Some Div
+    | TPercent -> Some Mod
+    | _ -> None
+
+let private tryAddOp = function
+    | TPlus -> Some Add
+    | TMinus -> Some Sub
+    | _ -> None
+
+let private tryBitShiftOp = function
+    | TLeftShift -> Some Shl
+    | TRightShift -> Some Shr
+    | TUnsignedRightShift -> Some UShr
+    | _ -> None
+
+let private tryComparisonOp = function
+    | TLt -> Some Lt
+    | TGt -> Some Gt
+    | TLe -> Some Le
+    | TGe -> Some Ge
+    | TIn -> Some In
+    | TInstanceOf -> Some InstanceOf
+    | _ -> None
+
+let private tryEqualityOp = function
+    | TEq -> Some Eq
+    | TNe -> Some Ne
+    | TStrictEq -> Some StrictEq
+    | TStrictNe -> Some StrictNe
+    | _ -> None
+
+let private tryBitAndOp = function
+    | TBitAnd -> Some BitAnd
+    | _ -> None
+
+let private tryBitXorOp = function
+    | TBitXor -> Some BitXor
+    | _ -> None
+
+let private tryBitOrOp = function
+    | TBitOr -> Some BitOr
+    | _ -> None
+
+let private tryAndOp = function
+    | TAnd -> Some And
+    | _ -> None
+
+let private tryOrOp = function
+    | TOr -> Some Or
+    | _ -> None
+
+let private tryNullCoalesceOp = function
+    | TQuestionQuestion -> Some NullCoalesce
+    | _ -> None
 
 /// Parse separated list until stop token (nla_repsep)
 let private sepByUntil state stop sep parseItem =
@@ -241,6 +322,11 @@ let rec private parsePrimary state =
             let specifier = parseExpr state
             expect state TRParen
             ECall(EVar "dynamicImportImpl", [specifier])
+        | TNew when checkAt state 1 TDot && checkAt state 2 (TIdent "target") ->
+            advance state |> ignore
+            advance state |> ignore
+            advance state |> ignore
+            EProperty(EThis, "constructor")
         | TNew -> parseNewExpr state
         | TAsync -> parseAsyncFunctionExpr state
         | TClass -> parseClassExpr state
@@ -821,73 +907,124 @@ and private parseExp state =
         let right = parseExp state
         EBinary(Exp, left, right)
     else left
-and private parseMul state = binaryOp state parseExp [TStar, Mul; TSlash, Div; TPercent, Mod]
-and private parseAdd state = binaryOp state parseMul [TPlus, Add; TMinus, Sub]
-and private parseBitShift state = binaryOp state parseAdd [TLeftShift, Shl; TRightShift, Shr; TUnsignedRightShift, UShr]
-and private parseComparison state = binaryOp state parseBitShift [TLt, Lt; TGt, Gt; TLe, Le; TGe, Ge; TIn, In; TInstanceOf, InstanceOf]
-and private parseEquality state = binaryOp state parseComparison [TEq, Eq; TNe, Ne; TStrictEq, StrictEq; TStrictNe, StrictNe]
-and private parseBitAnd state = binaryOp state parseEquality [TBitAnd, BitAnd]
-and private parseBitXor state = binaryOp state parseBitAnd [TBitXor, BitXor]
-and private parseBitOr state = binaryOp state parseBitXor [TBitOr, BitOr]
-and private parseAnd state = binaryOp state parseBitOr [TAnd, And]
-and private parseOr state = binaryOp state parseAnd [TOr, Or]
-and private parseNullCoalesce state = binaryOp state parseOr [TQuestionQuestion, NullCoalesce]
+and private parseMul state = binaryOp state parseExp tryMulOp
+and private parseAdd state = binaryOp state parseMul tryAddOp
+and private parseBitShift state = binaryOp state parseAdd tryBitShiftOp
+and private parseComparison state = binaryOp state parseBitShift tryComparisonOp
+and private parseEquality state = binaryOp state parseComparison tryEqualityOp
+and private parseBitAnd state = binaryOp state parseEquality tryBitAndOp
+and private parseBitXor state = binaryOp state parseBitAnd tryBitXorOp
+and private parseBitOr state = binaryOp state parseBitXor tryBitOrOp
+and private parseAnd state = binaryOp state parseBitOr tryAndOp
+and private parseOr state = binaryOp state parseAnd tryOrOp
+and private parseNullCoalesce state = binaryOp state parseOr tryNullCoalesceOp
 
-and private parseTernary state =
-    let cond = parseNullCoalesce state
-    if matchTok state TQuestion then
-        let thenExpr = parseAssignment state
-        expect state TColon
-        let elseExpr = parseAssignment state
-        ETernary(cond, thenExpr, elseExpr)
-    else cond
+    and private parseTernary state =
+        let cond = parseNullCoalesce state
+        if matchTok state TQuestion then
+            let thenExpr = parseAssignment state
+            expect state TColon
+            let elseExpr = parseAssignment state
+            ETernary(cond, thenExpr, elseExpr)
+        else cond
 
-and private parseAssignment state =
-    let expr = parseTernary state
-    if matchTok state TAssign then
-        // Support destructuring assignment: [a, b] = expr
-        match expr with
-        | EArray targets ->
-            let rhs = parseAssignment state
-            destructTmpCounter <- destructTmpCounter + 1
-            let tmpName = sprintf "destructAssignTmp%d" destructTmpCounter
-            // Build: (function() { var destructTmp = rhs; a = destructTmp[0]; b = destructTmp[1]; return destructTmp; })()
-            let assignments =
-                targets |> List.mapi (fun i target ->
+    and private desugarDestructuringAssignment state pattern rhs =
+        destructTmpCounter <- destructTmpCounter + 1
+        let sourceTmp = sprintf "destructAssignTmp%d" destructTmpCounter
+        let stmts = ResizeArray<Stmt>()
+
+        let rec assignTarget target value =
+            match target with
+            | EAssign(inner, defaultExpr) ->
+                destructTmpCounter <- destructTmpCounter + 1
+                let valueTmp = sprintf "destructAssignValueTmp%d" destructTmpCounter
+                stmts.Add(SVar(valueTmp, Some value))
+                assignTarget
+                    inner
+                    (ETernary(EBinary(StrictEq, EVar valueTmp, EUndefined), defaultExpr, EVar valueTmp))
+            | EArray items ->
+                destructTmpCounter <- destructTmpCounter + 1
+                let nestedTmp = sprintf "destructAssignTmp%d" destructTmpCounter
+                stmts.Add(SVar(nestedTmp, Some value))
+                let mutable index = 0
+                for item in items do
+                    match item with
+                    | EUndefined ->
+                        ()
+                    | ESpread restTarget ->
+                        assignTarget restTarget (ECall(EProperty(EVar nestedTmp, "slice"), [ ENumber(float index) ]))
+                    | _ ->
+                        assignTarget item (EIndex(EVar nestedTmp, ENumber(float index)))
+                    index <- index + 1
+            | EObject props ->
+                destructTmpCounter <- destructTmpCounter + 1
+                let nestedTmp = sprintf "destructAssignTmp%d" destructTmpCounter
+                stmts.Add(SVar(nestedTmp, Some value))
+                assignObject (EVar nestedTmp) props
+            | _ ->
+                if not (Expr.isLValue target) then failAt state "Invalid assignment target"
+                stmts.Add(SExpr(EAssign(target, value)))
+
+        and assignObject sourceExpr props =
+            let extractedKeys = ResizeArray<string>()
+            for propKey, target in props do
+                match propKey with
+                | PropName name ->
+                    extractedKeys.Add(name)
+                    assignTarget target (EProperty(sourceExpr, name))
+                | PropExpr keyExpr ->
+                    assignTarget target (EIndex(sourceExpr, keyExpr))
+                | PropSpread ->
+                    assignTarget target (ECall(EProperty(EVar "Object", "assign"), [ EObject []; sourceExpr ]))
                     match target with
-                    | EVar name -> SExpr(EAssign(EVar name, EIndex(EVar tmpName, ENumber(float i))))
-                    | _ -> SExpr(EAssign(target, EIndex(EVar tmpName, ENumber(float i)))))
-            let body = [SVar(tmpName, Some rhs)] @ assignments @ [SReturn(Some (EVar tmpName))]
-            ECall(EFunction(None, [], body), [])
-        | _ ->
-            if not (Expr.isLValue expr) then failwith "Invalid assignment target"
-            EAssign(expr, parseAssignment state)
-    else
-        // Check for compound assignment operators
-        let compoundOp =
-            match peek state with
-            | TPlusAssign -> Some AddAssign
-            | TMinusAssign -> Some SubAssign
-            | TStarAssign -> Some MulAssign
-            | TSlashAssign -> Some DivAssign
-            | TPercentAssign -> Some ModAssign
-            | TStarStarAssign -> Some ExpAssign
-            | TBitAndAssign -> Some BitAndAssign
-            | TBitOrAssign -> Some BitOrAssign
-            | TBitXorAssign -> Some BitXorAssign
-            | TLeftShiftAssign -> Some ShlAssign
-            | TRightShiftAssign -> Some ShrAssign
-            | TUnsignedRightShiftAssign -> Some UShrAssign
-            | TAndAssign -> Some AndAssign
-            | TOrAssign -> Some OrAssign
-            | TQuestionQuestionAssign -> Some NullCoalesceAssign
-            | _ -> None
-        match compoundOp with
-        | Some op ->
-            advance state |> ignore
-            if not (Expr.isLValue expr) then failwith "Invalid assignment target"
-            ECompoundAssign(op, expr, parseAssignment state)
-        | None -> expr
+                    | EVar restName ->
+                        for key in extractedKeys do
+                            stmts.Add(SExpr(EUnary(Delete, EProperty(EVar restName, key))))
+                    | _ -> ()
+                | PropGetter _ | PropSetter _ ->
+                    failAt state "Invalid assignment target"
+
+        stmts.Add(SVar(sourceTmp, Some rhs))
+        assignTarget pattern (EVar sourceTmp)
+        stmts.Add(SReturn(Some (EVar sourceTmp)))
+        ECall(EFunction(None, [], List.ofSeq stmts), [])
+
+    and private parseAssignment state =
+        let expr = parseTernary state
+        if matchTok state TAssign then
+            // Support destructuring assignment: [a, b] = expr
+            match expr with
+            | EArray _ | EObject _ ->
+                desugarDestructuringAssignment state expr (parseAssignment state)
+            | _ ->
+                if not (Expr.isLValue expr) then failAt state "Invalid assignment target"
+                EAssign(expr, parseAssignment state)
+        else
+            // Check for compound assignment operators
+            let compoundOp =
+                match peek state with
+                | TPlusAssign -> Some AddAssign
+                | TMinusAssign -> Some SubAssign
+                | TStarAssign -> Some MulAssign
+                | TSlashAssign -> Some DivAssign
+                | TPercentAssign -> Some ModAssign
+                | TStarStarAssign -> Some ExpAssign
+                | TBitAndAssign -> Some BitAndAssign
+                | TBitOrAssign -> Some BitOrAssign
+                | TBitXorAssign -> Some BitXorAssign
+                | TLeftShiftAssign -> Some ShlAssign
+                | TRightShiftAssign -> Some ShrAssign
+                | TUnsignedRightShiftAssign -> Some UShrAssign
+                | TAndAssign -> Some AndAssign
+                | TOrAssign -> Some OrAssign
+                | TQuestionQuestionAssign -> Some NullCoalesceAssign
+                | _ -> None
+            match compoundOp with
+            | Some op ->
+                advance state |> ignore
+                if not (Expr.isLValue expr) then failAt state "Invalid assignment target"
+                ECompoundAssign(op, expr, parseAssignment state)
+            | None -> expr
 
 and private parseExpr state =
     let first = parseAssignment state
@@ -897,15 +1034,15 @@ and private parseExpr state =
         // We need to be careful: for (a, b; ...) or function(a, b) are NOT comma operators
         // Since parseExpr is only called from expression statement contexts,
         // we can safely parse comma sequences here
-        let mutable exprs = [first]
+        let exprs = ResizeArray<Expr>()
+        exprs.Add first
         while peek state = TComma do
             advance state |> ignore
             // Only treat as comma operator if next token is NOT the start of a statement
             // Parse next assignment expression
-            exprs <- exprs @ [parseAssignment state]
-        match exprs with
-        | [single] -> single
-        | many -> EComma(many)
+            exprs.Add(parseAssignment state)
+        if exprs.Count = 1 then first
+        else EComma(List.ofSeq exprs)
     else first
 
 /// Parse parameter list, returning (names, defaultStmts)
@@ -1818,10 +1955,12 @@ and private parseClassBody state className =
     // Optional: extends ParentClass
     let parentClass =
         if matchTok state TExtends then
-            match advance state with
-            | TIdent name -> Some name
-            | _ -> failwith "Expected parent class name"
+            Some (parseAssignment state)
         else None
+    let parentClassName =
+        match parentClass with
+        | Some (EVar name) -> Some name
+        | _ -> None
 
     // Push private scope for this class
     privateSymbolStack <- privateSymbolMap :: privateSymbolStack
@@ -1975,11 +2114,11 @@ and private parseClassBody state className =
             let rec rewriteSuperExpr expr =
                 match expr with
                 | ECall(EVar "super", args) ->
-                    ECall(EProperty(EVar parent, "call"), EThis :: args)
+                    ECall(EProperty(parent, "call"), EThis :: args)
                 | ECall(EProperty(EVar "super", method), args) ->
-                    ECall(EProperty(EProperty(EProperty(EVar parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
+                    ECall(EProperty(EProperty(EProperty(parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
                 | EProperty(EVar "super", prop) ->
-                    EProperty(EProperty(EVar parent, "prototype"), prop)
+                    EProperty(EProperty(parent, "prototype"), prop)
                 | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
                 | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
                 | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
@@ -2004,7 +2143,7 @@ and private parseClassBody state className =
             if constructorBody.IsEmpty then
                 let implicitParams = List.init 8 (sprintf "implicitParam%d")
                 constructorParams <- implicitParams
-                [SExpr(ECall(EProperty(EVar parent, "call"), EThis :: (implicitParams |> List.map EVar)))]
+                [SExpr(ECall(EProperty(parent, "call"), EThis :: (implicitParams |> List.map EVar)))]
             else ctorBody'
         | None -> constructorBody
 
@@ -2025,9 +2164,9 @@ and private parseClassBody state className =
             let rec rewriteSuperExpr expr =
                 match expr with
                 | ECall(EProperty(EVar "super", method), args) ->
-                    ECall(EProperty(EProperty(EProperty(EVar parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
+                    ECall(EProperty(EProperty(EProperty(parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
                 | EProperty(EVar "super", prop) ->
-                    EProperty(EProperty(EVar parent, "prototype"), prop)
+                    EProperty(EProperty(parent, "prototype"), prop)
                 | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
                 | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
                 | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
@@ -2129,13 +2268,16 @@ and private parseClassBody state className =
             let protoChain =
                 [SExpr(ECall(
                     EProperty(EVar "Object", "setPrototypeOf"),
-                    [EProperty(EVar className, "prototype"); EProperty(EVar parent, "prototype")]))]
+                    [EProperty(EVar className, "prototype"); EProperty(parent, "prototype")]))]
             // Copy parent's static methods onto child class
             let parentStaticCopies =
-                match Map.tryFind parent state.StaticMethods with
-                | Some methods ->
-                    methods |> Set.toList |> List.map (fun m ->
-                        SExpr(EAssign(EProperty(EVar className, m), EVar(parent + "$" + m))))
+                match parentClassName with
+                | Some parentName ->
+                    match Map.tryFind parentName state.StaticMethods with
+                    | Some methods ->
+                        methods |> Set.toList |> List.map (fun m ->
+                            SExpr(EAssign(EProperty(EVar className, m), EVar(parentName + "$" + m))))
+                    | None -> []
                 | None -> []
             protoChain @ parentStaticCopies
         | None -> []
@@ -2172,6 +2314,21 @@ and private parseClassBody state className =
 
 let parse (input: string) : Program =
     resetParserState ()
-    let tokens = Lexer.tokenize input
-    let state = createWithInput tokens input
-    manyUntil state TEof (fun state -> parseStmt state)
+    let profile = System.Environment.GetEnvironmentVariable("JS_PARSER_PROFILE") = "1"
+    let start = if profile then Stopwatch.GetTimestamp() else 0L
+    let tokens = Lexer.tokenizeArray input
+    let tokenizeDone = if profile then Stopwatch.GetTimestamp() else 0L
+    let state = createWithInputArray tokens input
+    let program = manyUntil state TEof (fun state -> parseStmt state)
+    if profile then
+        let parseDone = Stopwatch.GetTimestamp()
+        let toUs ticks = ticks * 1000000L / Stopwatch.Frequency
+        eprintfn
+            "[parser-profile] len=%d tokens=%d tokenize=%dus ast=%dus total=%dus stmts=%d"
+            input.Length
+            tokens.Length
+            (toUs (tokenizeDone - start))
+            (toUs (parseDone - tokenizeDone))
+            (toUs (parseDone - start))
+            program.Length
+    program

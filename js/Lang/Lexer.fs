@@ -128,11 +128,15 @@ let private isDigit c = c >= '0' && c <= '9'
 
 /// Check if character is identifier start
 let private isIdentStart c =
-    Char.IsLetter(c) || c = '_' || c = '$'
+    (c >= 'a' && c <= 'z')
+    || (c >= 'A' && c <= 'Z')
+    || c = '_'
+    || c = '$'
+    || (int c > 127 && Char.IsLetter(c))
 
 /// Check if character is identifier part
 let private isIdentPart c =
-    isIdentStart c || Char.IsDigit(c)
+    isIdentStart c || isDigit c || (int c > 127 && Char.IsDigit(c))
 
 /// Check if character is hex digit
 let private isHexDigit c =
@@ -316,34 +320,7 @@ let private readTemplateSegment state (isHead: bool) =
         if isHead then TTemplateNoSub(text, rawText)
         else TTemplateTail(text, rawText)
 
-/// Read an identifier or keyword
-let private readIdent state =
-    let sb = StringBuilder()
-    while not (atEnd state) && (isIdentPart (peek state) || (peek state = '\\' && peekNext state = 'u')) do
-        if peek state = '\\' && peekNext state = 'u' then
-            advance state |> ignore  // '\'
-            advance state |> ignore  // 'u'
-            if not (atEnd state) && peek state = '{' then
-                advance state |> ignore  // '{'
-                let mutable value = 0
-                let mutable digits = 0
-                while not (atEnd state) && peek state <> '}' do
-                    let c = advance state
-                    let d = hexVal c
-                    if d < 0 then failwithf "Invalid hex digit in identifier unicode escape: %c" c
-                    value <- value * 16 + d
-                    digits <- digits + 1
-                if atEnd state then failwith "Unterminated identifier unicode escape"
-                if digits = 0 then failwith "Empty identifier unicode escape"
-                advance state |> ignore  // '}'
-                appendCodePoint sb value
-            else
-                let value = readHexDigits state 4
-                sb.Append(char value) |> ignore
-        else
-            sb.Append(advance state) |> ignore
-    let ident = sb.ToString()
-    // Check for keywords
+let private identToken ident =
     match ident with
     | "var" -> TVar
     | "let" -> TLet
@@ -388,6 +365,44 @@ let private readIdent state =
     | "from" -> TFrom
     | "as" -> TAs
     | _ -> TIdent ident
+
+/// Read an identifier or keyword
+let private readIdent state =
+    let start = state.Pos
+    while not (atEnd state) && isIdentPart (peek state) do
+        // Identifier chars cannot contain a newline, so update position/column directly.
+        state.Pos <- state.Pos + 1
+        state.Column <- state.Column + 1
+
+    if atEnd state || not (peek state = '\\' && peekNext state = 'u') then
+        identToken (state.Input.Substring(start, state.Pos - start))
+    else
+        let sb = StringBuilder()
+        sb.Append(state.Input, start, state.Pos - start) |> ignore
+        while not (atEnd state) && (isIdentPart (peek state) || (peek state = '\\' && peekNext state = 'u')) do
+            if peek state = '\\' && peekNext state = 'u' then
+                advance state |> ignore  // '\'
+                advance state |> ignore  // 'u'
+                if not (atEnd state) && peek state = '{' then
+                    advance state |> ignore  // '{'
+                    let mutable value = 0
+                    let mutable digits = 0
+                    while not (atEnd state) && peek state <> '}' do
+                        let c = advance state
+                        let d = hexVal c
+                        if d < 0 then failwithf "Invalid hex digit in identifier unicode escape: %c" c
+                        value <- value * 16 + d
+                        digits <- digits + 1
+                    if atEnd state then failwith "Unterminated identifier unicode escape"
+                    if digits = 0 then failwith "Empty identifier unicode escape"
+                    advance state |> ignore  // '}'
+                    appendCodePoint sb value
+                else
+                    let value = readHexDigits state 4
+                    sb.Append(char value) |> ignore
+            else
+                sb.Append(advance state) |> ignore
+        identToken (sb.ToString())
 
 /// Get next token
 let nextToken state : TokenInfo =
@@ -626,7 +641,7 @@ let private isDivisionContext (prevToken: Token) =
     | _ -> false
 
 /// Tokenize entire input
-let tokenize (input: string) : TokenInfo list =
+let tokenizeArray (input: string) : TokenInfo array =
     let state = create input
     let mutable prevToken = TEof  // Start with TEof (not after expression)
     let acc = ResizeArray<TokenInfo>()
@@ -651,4 +666,7 @@ let tokenize (input: string) : TokenInfo list =
                     tok
             prevToken <- tok.Token
             acc.Add(tok)
-    Seq.toList acc
+    acc.ToArray()
+
+let tokenize (input: string) : TokenInfo list =
+    tokenizeArray input |> Array.toList

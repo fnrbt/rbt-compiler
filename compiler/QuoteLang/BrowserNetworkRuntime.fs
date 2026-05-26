@@ -122,9 +122,9 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and initHeaders (target: JsHeap.Value) (init: JsHeap.Value) =
             let map = JsHeap.newObject()
-            JsHeap.set target (JsHeap.nameLiteral "__headersMap") map |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.headersMap map |> ignore
             if usable init then
-                let existingMap = JsHeap.get init (JsHeap.nameLiteral "__headersMap")
+                let existingMap = JsHeap.hiddenGet init JsHeap.HiddenSlot.headersMap
                 if usable existingMap then
                     let keys = JsHeap.ownEnumerableStringKeys existingMap
                     let len = JsHeap.arrayLength keys
@@ -162,17 +162,17 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             initHeaders arrowThis init
 
         and headersGet (arrowThis: JsHeap.Value) (name: JsHeap.Value) =
-            let map = JsHeap.get arrowThis (JsHeap.nameLiteral "__headersMap")
+            let map = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.headersMap
             let value = JsHeap.getByValue map (lowerName name)
             if usable value then value else JsHeap.null_()
 
         and headersHas (arrowThis: JsHeap.Value) (name: JsHeap.Value) =
-            let map = JsHeap.get arrowThis (JsHeap.nameLiteral "__headersMap")
+            let map = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.headersMap
             JsHeap.bool (usable (JsHeap.getByValue map (lowerName name)))
 
         and headersSet (arrowThis: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
             if usable name then
-                let map = JsHeap.get arrowThis (JsHeap.nameLiteral "__headersMap")
+                let map = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.headersMap
                 JsHeap.setByValue map (lowerName name) (textOrEmpty value) |> ignore
             JsHeap.undefined()
 
@@ -181,13 +181,13 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and headersDelete (arrowThis: JsHeap.Value) (name: JsHeap.Value) =
             if usable name then
-                let map = JsHeap.get arrowThis (JsHeap.nameLiteral "__headersMap")
+                let map = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.headersMap
                 JsHeap.setByValue map (lowerName name) (JsHeap.undefined()) |> ignore
             JsHeap.undefined()
 
         and headersForEach (arrowThis: JsHeap.Value) (callback: JsHeap.Value) (thisArg: JsHeap.Value) =
             if isFunction callback then
-                let map = JsHeap.get arrowThis (JsHeap.nameLiteral "__headersMap")
+                let map = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.headersMap
                 let keys = JsHeap.ownEnumerableStringKeys map
                 let len = JsHeap.arrayLength keys
                 let mutable i = 0L
@@ -262,7 +262,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 else JsHeap.stringLiteral "Error"
             let urlValue = JsHeap.get initObj (JsHeap.nameLiteral "url")
             let headerInit = JsHeap.get initObj (JsHeap.nameLiteral "headers")
-            JsHeap.set self (JsHeap.nameLiteral "__responseBody") (textOrEmpty body) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.responseBody (textOrEmpty body) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "status") (JsHeap.int status) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "statusText") statusText |> ignore
             JsHeap.set self (JsHeap.nameLiteral "url") (textOrEmpty urlValue) |> ignore
@@ -273,17 +273,17 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and responseText (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
-            promiseResolve (JsHeap.get arrowThis (JsHeap.nameLiteral "__responseBody"))
+            promiseResolve (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody)
 
         and responseJson (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
             let jsonObject = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "JSON")
             let parse = JsHeap.get jsonObject (JsHeap.nameLiteral "parse")
-            promiseResolve (JsHeap.call1 parse jsonObject (JsHeap.get arrowThis (JsHeap.nameLiteral "__responseBody")))
+            promiseResolve (JsHeap.call1 parse jsonObject (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody))
 
         and responseArrayBuffer (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
-            let text = JsHeap.get arrowThis (JsHeap.nameLiteral "__responseBody")
+            let text = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int (JsHeap.stringLength text))
@@ -292,10 +292,10 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             promiseResolve buffer
 
         and blobText (arrowThis: JsHeap.Value) =
-            promiseResolve (JsHeap.get arrowThis (JsHeap.nameLiteral "__text"))
+            promiseResolve (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseText)
 
         and blobArrayBuffer (arrowThis: JsHeap.Value) =
-            let text = JsHeap.get arrowThis (JsHeap.nameLiteral "__text")
+            let text = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseText
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int (JsHeap.stringLength text))
@@ -305,7 +305,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and responseBlob (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
-            let text = JsHeap.get arrowThis (JsHeap.nameLiteral "__responseBody")
+            let text = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody
             let headers = JsHeap.get arrowThis (JsHeap.nameLiteral "headers")
             let typ0 =
                 if usable headers && isFunction (JsHeap.get headers (JsHeap.nameLiteral "get")) then
@@ -317,11 +317,12 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.defineDefault<BlobBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.stringLength text))
                     JsObjectDef.data (JsHeap.nameLiteral "type") typ
-                    JsObjectDef.data (JsHeap.nameLiteral "__text") text
                     JsObjectDef.method_ (JsHeap.nameLiteral "text") blobText
                     JsObjectDef.method_ (JsHeap.nameLiteral "arrayBuffer") blobArrayBuffer
                 ]
                 |> JsObjectDef.value
+            JsHeap.hiddenSet blob JsHeap.HiddenSlot.responseText text |> ignore
+            JsHeap.hiddenSet blob JsHeap.HiddenSlot.blobText text |> ignore
             promiseResolve blob
 
         and responseClone (arrowThis: JsHeap.Value) =
@@ -331,7 +332,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set init (JsHeap.nameLiteral "url") (JsHeap.get arrowThis (JsHeap.nameLiteral "url")) |> ignore
             JsHeap.set init (JsHeap.nameLiteral "headers") (JsHeap.get arrowThis (JsHeap.nameLiteral "headers")) |> ignore
             let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")
-            construct2 ctor (JsHeap.get arrowThis (JsHeap.nameLiteral "__responseBody")) init
+            construct2 ctor (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody) init
 
         and writeMessageText (builder: HostBuffer.Builder) (textValue: JsHeap.Value) =
             let text = textOrEmpty textValue
@@ -370,7 +371,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         and collectHeaderPairs (headerInit: JsHeap.Value) =
             let pairs = JsHeap.newArray 0L
             if usable headerInit then
-                let existingMap = JsHeap.get headerInit (JsHeap.nameLiteral "__headersMap")
+                let existingMap = JsHeap.hiddenGet headerInit JsHeap.HiddenSlot.headersMap
                 if usable existingMap then
                     let keys = JsHeap.ownEnumerableStringKeys existingMap
                     let len = JsHeap.arrayLength keys
@@ -443,12 +444,12 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                     sent
 
         and fetchRoot () =
-            let root = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState")
+            let root = JsHeap.hiddenGet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState
             if usable root then
                 root
             else
                 let created = JsHeap.newObject()
-                JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState") created |> ignore
+                JsHeap.hiddenSet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState created |> ignore
                 created
 
         and fetchPending () =
@@ -456,11 +457,11 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and nextFetchId () =
             let root = fetchRoot()
-            let current = JsHeap.get root (JsHeap.nameLiteral "__browserFetchNextId")
+            let current = JsHeap.hiddenGet root JsHeap.HiddenSlot.browserFetchNextId
             let id = if JsHeap.kind current = JsHeap.ValueKind.number then JsHeap.intValue current else 1L
             let mutable next = id + 1L
             if next <= 0L then next <- 1L
-            JsHeap.set root (JsHeap.nameLiteral "__browserFetchNextId") (JsHeap.int next) |> ignore
+            JsHeap.hiddenSet root JsHeap.HiddenSlot.browserFetchNextId (JsHeap.int next) |> ignore
             id
 
         and startFetchEntry (input: JsHeap.Value) (init: JsHeap.Value) (entry: JsHeap.Value) =
@@ -498,7 +499,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and fire (self: JsHeap.Value) (eventType: JsHeap.Value) =
             let ev = eventObject eventType self
-            let listeners = JsHeap.get self (JsHeap.nameLiteral "__xhrListeners")
+            let listeners = JsHeap.hiddenGet self JsHeap.HiddenSlot.xhrListeners
             let list = JsHeap.getByValue listeners eventType
             if usable list then
                 let len = JsHeap.arrayLength list
@@ -545,42 +546,42 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 ]
                 |> JsObjectDef.value
             JsHeap.set self (JsHeap.nameLiteral "upload") upload |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__xhrListeners") (JsHeap.newObject()) |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__xhrHeaders") (JsHeap.newObject()) |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__xhrResponseHeaders") (JsHeap.newObject()) |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__xhrMethod") (JsHeap.stringLiteral "GET") |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__xhrUrl") (JsHeap.stringLiteral "") |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__xhrAsync") (JsHeap.bool true) |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__xhrSeq") (JsHeap.int 0L) |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__xhrAborted") (JsHeap.bool false) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrListeners (JsHeap.newObject()) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrHeaders (JsHeap.newObject()) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrResponseHeaders (JsHeap.newObject()) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrMethod (JsHeap.stringLiteral "GET") |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrUrl (JsHeap.stringLiteral "") |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrAsync (JsHeap.bool true) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrSeq (JsHeap.int 0L) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrAborted (JsHeap.bool false) |> ignore
             self
 
         and noop3 (arrowThis: JsHeap.Value) (a: JsHeap.Value) (b: JsHeap.Value) =
             JsHeap.undefined()
 
         and xhrOpen (arrowThis: JsHeap.Value) (methodValue: JsHeap.Value) (urlValue: JsHeap.Value) (asyncFlag: JsHeap.Value) =
-            JsHeap.set arrowThis (JsHeap.nameLiteral "__xhrMethod") (if usable methodValue then JsHeap.toString methodValue else JsHeap.stringLiteral "GET") |> ignore
-            JsHeap.set arrowThis (JsHeap.nameLiteral "__xhrUrl") (textOrEmpty urlValue) |> ignore
-            JsHeap.set arrowThis (JsHeap.nameLiteral "__xhrAsync") (JsHeap.bool (asyncFlag <> JsHeap.bool false)) |> ignore
-            JsHeap.set arrowThis (JsHeap.nameLiteral "__xhrAborted") (JsHeap.bool false) |> ignore
+            JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.xhrMethod (if usable methodValue then JsHeap.toString methodValue else JsHeap.stringLiteral "GET") |> ignore
+            JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.xhrUrl (textOrEmpty urlValue) |> ignore
+            JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.xhrAsync (JsHeap.bool (asyncFlag <> JsHeap.bool false)) |> ignore
+            JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.xhrAborted (JsHeap.bool false) |> ignore
             JsHeap.set arrowThis (JsHeap.nameLiteral "readyState") (JsHeap.int 1L) |> ignore
             fire arrowThis (JsHeap.stringLiteral "readystatechange") |> ignore
             JsHeap.undefined()
 
         and xhrSetRequestHeader (arrowThis: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
             if usable name then
-                JsHeap.setByValue (JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrHeaders")) (lowerName name) (textOrEmpty value) |> ignore
+                JsHeap.setByValue (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrHeaders) (lowerName name) (textOrEmpty value) |> ignore
             JsHeap.undefined()
 
         and xhrGetResponseHeader (arrowThis: JsHeap.Value) (name: JsHeap.Value) =
             if usable name then
-                let value = JsHeap.getByValue (JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrResponseHeaders")) (lowerName name)
+                let value = JsHeap.getByValue (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrResponseHeaders) (lowerName name)
                 if usable value then value else JsHeap.null_()
             else
                 JsHeap.null_()
 
         and xhrGetAllResponseHeaders (arrowThis: JsHeap.Value) =
-            let headers = JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrResponseHeaders")
+            let headers = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrResponseHeaders
             let keys = JsHeap.ownEnumerableStringKeys headers
             let len = JsHeap.arrayLength keys
             let mutable out = JsHeap.stringLiteral ""
@@ -597,17 +598,17 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             out
 
         and xhrAbort (arrowThis: JsHeap.Value) =
-            let seqValue = JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrSeq")
+            let seqValue = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrSeq
             let seq = if JsHeap.kind seqValue = JsHeap.ValueKind.number then JsHeap.intValue seqValue else 0L
-            JsHeap.set arrowThis (JsHeap.nameLiteral "__xhrSeq") (JsHeap.int (seq + 1L)) |> ignore
-            JsHeap.set arrowThis (JsHeap.nameLiteral "__xhrAborted") (JsHeap.bool true) |> ignore
+            JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.xhrSeq (JsHeap.int (seq + 1L)) |> ignore
+            JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.xhrAborted (JsHeap.bool true) |> ignore
             JsHeap.set arrowThis (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
             JsHeap.undefined()
 
         and xhrAddEventListener (arrowThis: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) =
             if usable eventType && isFunction listener then
                 let key = JsHeap.toString eventType
-                let listeners = JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrListeners")
+                let listeners = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrListeners
                 let current = JsHeap.getByValue listeners key
                 let list = if usable current then current else JsHeap.newArray 0L
                 if not (usable current) then JsHeap.setByValue listeners key list |> ignore
@@ -616,7 +617,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         and xhrRemoveEventListener (arrowThis: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) =
             if usable eventType then
-                let list = JsHeap.getByValue (JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrListeners")) (JsHeap.toString eventType)
+                let list = JsHeap.getByValue (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrListeners) (JsHeap.toString eventType)
                 if usable list then
                     let len = JsHeap.arrayLength list
                     let mutable i = 0L
@@ -627,18 +628,18 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and xhrSend (arrowThis: JsHeap.Value) (body: JsHeap.Value) =
-            let seqValue = JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrSeq")
+            let seqValue = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrSeq
             let seq = if JsHeap.kind seqValue = JsHeap.ValueKind.number then JsHeap.intValue seqValue + 1L else 1L
-            JsHeap.set arrowThis (JsHeap.nameLiteral "__xhrSeq") (JsHeap.int seq) |> ignore
-            JsHeap.set arrowThis (JsHeap.nameLiteral "__xhrAborted") (JsHeap.bool false) |> ignore
+            JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.xhrSeq (JsHeap.int seq) |> ignore
+            JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.xhrAborted (JsHeap.bool false) |> ignore
             let options = JsHeap.newObject()
-            JsHeap.set options (JsHeap.nameLiteral "method") (JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrMethod")) |> ignore
-            JsHeap.set options (JsHeap.nameLiteral "headers") (JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrHeaders")) |> ignore
+            JsHeap.set options (JsHeap.nameLiteral "method") (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrMethod) |> ignore
+            JsHeap.set options (JsHeap.nameLiteral "headers") (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrHeaders) |> ignore
             if usable body then JsHeap.set options (JsHeap.nameLiteral "body") body |> ignore
             let entry = JsHeap.newObject()
             JsHeap.set entry (JsHeap.nameLiteral "xhr") arrowThis |> ignore
             JsHeap.set entry (JsHeap.nameLiteral "xhrSeq") (JsHeap.int seq) |> ignore
-            let err = startFetchEntry (JsHeap.get arrowThis (JsHeap.nameLiteral "__xhrUrl")) options entry
+            let err = startFetchEntry (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.xhrUrl) options entry
             if usable err then failXhrObject arrowThis |> ignore
             JsHeap.undefined()
 
@@ -646,8 +647,8 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
 
         let fetchState = JsHeap.newObject()
         JsHeap.set fetchState (JsHeap.nameLiteral "pending") (JsHeap.newObject()) |> ignore
-        JsHeap.set fetchState (JsHeap.nameLiteral "__browserFetchNextId") (JsHeap.int 1L) |> ignore
-        JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState") fetchState |> ignore
+        JsHeap.hiddenSet fetchState JsHeap.HiddenSlot.browserFetchNextId (JsHeap.int 1L) |> ignore
+        JsHeap.hiddenSet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState fetchState |> ignore
         let headersProto =
             JsObjectDef.defineDefault<HeadersBrand> [
                 JsObjectDef.method_ (JsHeap.nameLiteral "get") headersGet
@@ -838,7 +839,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
         and collectHeaderPairs (headerInit: JsHeap.Value) =
             let pairs = JsHeap.newArray 0L
             if usable headerInit then
-                let existingMap = JsHeap.get headerInit (JsHeap.nameLiteral "__headersMap")
+                let existingMap = JsHeap.hiddenGet headerInit JsHeap.HiddenSlot.headersMap
                 if usable existingMap then
                     let keys = JsHeap.ownEnumerableStringKeys existingMap
                     let len = JsHeap.arrayLength keys
@@ -911,12 +912,12 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                     sent
 
         and fetchRoot () =
-            let root = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState")
+            let root = JsHeap.hiddenGet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState
             if usable root then
                 root
             else
                 let created = JsHeap.newObject()
-                JsHeap.defineOwnData (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserFetchState") created |> ignore
+                JsHeap.hiddenSet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState created |> ignore
                 created
 
         and ensureFetchState () =
@@ -924,9 +925,9 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let pending = JsHeap.get root (JsHeap.nameLiteral "pending")
             if not (usable pending) then
                 JsHeap.set root (JsHeap.nameLiteral "pending") (JsHeap.newObject()) |> ignore
-            let nextId = JsHeap.get root (JsHeap.nameLiteral "__browserFetchNextId")
+            let nextId = JsHeap.hiddenGet root JsHeap.HiddenSlot.browserFetchNextId
             if JsHeap.kind nextId <> JsHeap.ValueKind.number then
-                JsHeap.set root (JsHeap.nameLiteral "__browserFetchNextId") (JsHeap.int 1L) |> ignore
+                JsHeap.hiddenSet root JsHeap.HiddenSlot.browserFetchNextId (JsHeap.int 1L) |> ignore
             root
 
         and fetchPending () =
@@ -934,11 +935,11 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
 
         and nextFetchId () =
             let root = ensureFetchState()
-            let current = JsHeap.get root (JsHeap.nameLiteral "__browserFetchNextId")
+            let current = JsHeap.hiddenGet root JsHeap.HiddenSlot.browserFetchNextId
             let id = if JsHeap.kind current = JsHeap.ValueKind.number then JsHeap.intValue current else 1L
             let mutable next = id + 1L
             if next <= 0L then next <- 1L
-            JsHeap.set root (JsHeap.nameLiteral "__browserFetchNextId") (JsHeap.int next) |> ignore
+            JsHeap.hiddenSet root JsHeap.HiddenSlot.browserFetchNextId (JsHeap.int next) |> ignore
             id
 
         and startFetchEntry (input: JsHeap.Value) (init: JsHeap.Value) (entry: JsHeap.Value) =
@@ -1017,7 +1018,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 construct2 responseCtor body init
             else
                 let fallback = JsHeap.newObject()
-                JsHeap.set fallback (JsHeap.nameLiteral "__responseBody") body |> ignore
+                JsHeap.hiddenSet fallback JsHeap.HiddenSlot.responseBody body |> ignore
                 JsHeap.set fallback (JsHeap.nameLiteral "status") (JsHeap.int status) |> ignore
                 JsHeap.set fallback (JsHeap.nameLiteral "statusText") (JsHeap.get init (JsHeap.nameLiteral "statusText")) |> ignore
                 JsHeap.set fallback (JsHeap.nameLiteral "url") url |> ignore
@@ -1033,7 +1034,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
 
         and fire (self: JsHeap.Value) (eventType: JsHeap.Value) =
             let ev = eventObject eventType self
-            let listeners = JsHeap.get self (JsHeap.nameLiteral "__xhrListeners")
+            let listeners = JsHeap.hiddenGet self JsHeap.HiddenSlot.xhrListeners
             let list = JsHeap.getByValue listeners eventType
             if usable list then
                 let len = JsHeap.arrayLength list
@@ -1059,8 +1060,8 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
         and completeXhrFetch (entry: JsHeap.Value) (status: int64) (bodyChainId: int64) (contentType: JsHeap.Value) =
             let self = JsHeap.get entry (JsHeap.nameLiteral "xhr")
             let seqValue = JsHeap.get entry (JsHeap.nameLiteral "xhrSeq")
-            let currentSeq = JsHeap.get self (JsHeap.nameLiteral "__xhrSeq")
-            if JsHeap.get self (JsHeap.nameLiteral "__xhrAborted") = JsHeap.bool true || seqValue <> currentSeq then
+            let currentSeq = JsHeap.hiddenGet self JsHeap.HiddenSlot.xhrSeq
+            if JsHeap.hiddenGet self JsHeap.HiddenSlot.xhrAborted = JsHeap.bool true || seqValue <> currentSeq then
                 if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
             elif status <= 0L then
                 if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
@@ -1072,10 +1073,10 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.set self (JsHeap.nameLiteral "readyState") (JsHeap.int 2L) |> ignore
                 let responseHeaders = JsHeap.newObject()
                 JsHeap.setByValue responseHeaders (JsHeap.stringLiteral "content-type") (contentTypeOrDefault contentType) |> ignore
-                JsHeap.set self (JsHeap.nameLiteral "__xhrResponseHeaders") responseHeaders |> ignore
+                JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrResponseHeaders responseHeaders |> ignore
                 fire self (JsHeap.stringLiteral "readystatechange") |> ignore
                 let response = makeResponseFromChain (JsHeap.get entry (JsHeap.nameLiteral "url")) status contentType bodyChainId
-                let text = JsHeap.get response (JsHeap.nameLiteral "__responseBody")
+                let text = JsHeap.hiddenGet response JsHeap.HiddenSlot.responseBody
                 JsHeap.set self (JsHeap.nameLiteral "responseText") text |> ignore
                 JsHeap.set self (JsHeap.nameLiteral "response") text |> ignore
                 JsHeap.set self (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
@@ -1236,16 +1237,22 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
 
         and nextWsId () =
             let root = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "WebSocket")
-            let current = JsHeap.get root (JsHeap.nameLiteral "__browserWsNextId")
+            let current = JsHeap.hiddenGet root JsHeap.HiddenSlot.webSocketNextId
             let id = if JsHeap.kind current = JsHeap.ValueKind.number then JsHeap.intValue current else 1L
             let mutable next = id + 1L
             if next <= 0L then next <- 1L
-            JsHeap.set root (JsHeap.nameLiteral "__browserWsNextId") (JsHeap.int next) |> ignore
+            JsHeap.hiddenSet root JsHeap.HiddenSlot.webSocketNextId (JsHeap.int next) |> ignore
             id
 
         and wsRegistry () =
-            let wsCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "WebSocket")
-            JsHeap.get wsCtor (JsHeap.nameLiteral "__browserWsRegistry")
+            let root = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "WebSocket")
+            let existing = JsHeap.hiddenGet root JsHeap.HiddenSlot.webSocketRegistry
+            if usable existing then
+                existing
+            else
+                let created = JsHeap.newObject()
+                JsHeap.hiddenSet root JsHeap.HiddenSlot.webSocketRegistry created |> ignore
+                created
 
         and readChainUtf8 (chainId: int64) =
             let chain = HostBuffer.ofInt chainId
@@ -1298,7 +1305,7 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
         and wsAddEventListener (arrowThis: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) =
             if usable eventType && isFunction listener then
                 let key = JsHeap.toString eventType
-                let listeners = JsHeap.get arrowThis (JsHeap.nameLiteral "__listeners")
+                let listeners = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.webSocketListeners
                 let current = JsHeap.getByValue listeners key
                 let list = if usable current then current else JsHeap.newArray 0L
                 if not (usable current) then JsHeap.setByValue listeners key list |> ignore
@@ -1307,7 +1314,7 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
 
         and wsRemoveEventListener (arrowThis: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) =
             if usable eventType then
-                let list = JsHeap.getByValue (JsHeap.get arrowThis (JsHeap.nameLiteral "__listeners")) (JsHeap.toString eventType)
+                let list = JsHeap.getByValue (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.webSocketListeners) (JsHeap.toString eventType)
                 if usable list then
                     let len = JsHeap.arrayLength list
                     let mutable i = 0L
@@ -1324,7 +1331,7 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.set ev (JsHeap.nameLiteral "currentTarget") arrowThis |> ignore
                 let prop = JsHeap.getByValue arrowThis (JsHeap.concat (JsHeap.stringLiteral "on") eventType)
                 if isFunction prop then JsHeap.call1 prop arrowThis ev |> ignore
-                let list = JsHeap.getByValue (JsHeap.get arrowThis (JsHeap.nameLiteral "__listeners")) eventType
+                let list = JsHeap.getByValue (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.webSocketListeners) eventType
                 if usable list then
                     let len = JsHeap.arrayLength list
                     let mutable i = 0L
@@ -1343,7 +1350,7 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
         and wsSend (arrowThis: JsHeap.Value) (data: JsHeap.Value) =
             let readyState = JsHeap.get arrowThis (JsHeap.nameLiteral "readyState")
             if readyState = JsHeap.int 1L then
-                let id = JsHeap.intValue (JsHeap.get arrowThis (JsHeap.nameLiteral "__wsId"))
+                let id = JsHeap.intValue (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.webSocketId)
                 let socket = HostWebSocket.socketId id
                 let byteLength = JsHeap.get data (JsHeap.nameLiteral "byteLength")
                 let binary = usable data && JsHeap.kind data <> JsHeap.ValueKind.string && JsHeap.kind byteLength = JsHeap.ValueKind.number
@@ -1359,7 +1366,7 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
             if readyState <> JsHeap.int 2L && readyState <> JsHeap.int 3L then
                 JsHeap.set arrowThis (JsHeap.nameLiteral "readyState") (JsHeap.int 2L) |> ignore
                 let code = if usable codeValue && JsHeap.kind codeValue = JsHeap.ValueKind.number then JsHeap.intValue codeValue else 1000L
-                HostWebSocket.close (HostWebSocket.socketId (JsHeap.intValue (JsHeap.get arrowThis (JsHeap.nameLiteral "__wsId")))) code |> ignore
+                HostWebSocket.close (HostWebSocket.socketId (JsHeap.intValue (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.webSocketId))) code |> ignore
             JsHeap.undefined()
 
         and webSocketCtor (arrowThis: JsHeap.Value) (inputUrl: JsHeap.Value) (inputProtocols: JsHeap.Value) =
@@ -1379,7 +1386,7 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
             let urlText = textOrEmpty inputUrl
             let id = nextWsId()
             let socket = HostWebSocket.socketId id
-            JsHeap.set self (JsHeap.nameLiteral "__wsId") (JsHeap.int id) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.webSocketId (JsHeap.int id) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "url") urlText |> ignore
             JsHeap.set self (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "protocol") (JsHeap.stringLiteral "") |> ignore
@@ -1390,7 +1397,7 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set self (JsHeap.nameLiteral "onmessage") (JsHeap.null_()) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "onclose") (JsHeap.null_()) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "onerror") (JsHeap.null_()) |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__listeners") (JsHeap.newObject()) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.webSocketListeners (JsHeap.newObject()) |> ignore
             JsHeap.setByValue (wsRegistry()) (JsHeap.int id) self |> ignore
             let urlChain = buildTextChain urlText
             let protocolsChain = buildProtocolsChain inputProtocols
@@ -1455,8 +1462,8 @@ let webSocketGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.defineOwnData wsCtorValue (JsHeap.nameLiteral "OPEN") (JsHeap.int 1L) |> ignore
         JsHeap.defineOwnData wsCtorValue (JsHeap.nameLiteral "CLOSING") (JsHeap.int 2L) |> ignore
         JsHeap.defineOwnData wsCtorValue (JsHeap.nameLiteral "CLOSED") (JsHeap.int 3L) |> ignore
-        JsHeap.set wsCtorValue (JsHeap.nameLiteral "__browserWsRegistry") (JsHeap.newObject()) |> ignore
-        JsHeap.set wsCtorValue (JsHeap.nameLiteral "__browserWsNextId") (JsHeap.int 1L) |> ignore
+        JsHeap.hiddenSet wsCtorValue JsHeap.HiddenSlot.webSocketRegistry (JsHeap.newObject()) |> ignore
+        JsHeap.hiddenSet wsCtorValue JsHeap.HiddenSlot.webSocketNextId (JsHeap.int 1L) |> ignore
         publish (JsHeap.nameLiteral "WebSocket") wsCtorValue |> ignore
         HostWebSocket.setDispatchHandler (JsHeap.functionValue browserWsDispatch (JsHeap.nameLiteral "__browserWsDispatch")) |> ignore
         JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "WebSocket")

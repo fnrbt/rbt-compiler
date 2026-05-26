@@ -71,6 +71,7 @@ and PropertyKey =
 
 and FuncDef = {
     Name: string option
+    SelfBinding: string option
     Kind: FuncKind
     Parameters: string list
     RestParameter: string option

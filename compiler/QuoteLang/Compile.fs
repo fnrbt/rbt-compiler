@@ -275,6 +275,118 @@ let private compileSequential
 
 let private intLit n = HL.Lit(HL.LInt n)
 
+let private gcArrayWriteBarrierExpr (arrayAbs: HL.Expr) (value: HL.Expr) =
+    let ctxId = freshIdent "__arr_wb_ctx"
+    let heapBaseId = freshIdent "__arr_wb_heap"
+    let oldBaseId = freshIdent "__arr_wb_old_base"
+    let oldEndId = freshIdent "__arr_wb_old_end"
+    let childAbsId = freshIdent "__arr_wb_child"
+    let youngBaseId = freshIdent "__arr_wb_young_base"
+    let youngSizeId = freshIdent "__arr_wb_young_size"
+    let cardBaseId = freshIdent "__arr_wb_card_base"
+    let cardIdxId = freshIdent "__arr_wb_card_idx"
+    let oldMinId = freshIdent "__arr_wb_old_min"
+    let oldMaxId = freshIdent "__arr_wb_old_max"
+
+    let ctx = HL.Var ctxId
+    let heapBase = HL.Var heapBaseId
+    let oldBase = HL.Var oldBaseId
+    let oldEnd = HL.Var oldEndId
+    let childAbs = HL.Var childAbsId
+    let youngBase = HL.Var youngBaseId
+    let youngSize = HL.Var youngSizeId
+    let cardBase = HL.Var cardBaseId
+    let cardIdx = HL.Var cardIdxId
+    let oldMin = HL.Var oldMinId
+    let oldMax = HL.Var oldMaxId
+
+    let ctxAddr offset = HL.Op(IAdd W64, [ctx; intLit offset])
+    let loadCtx offset = HL.Load(W64, ctxAddr offset)
+    let eq a b = HL.Op(ICmp(W64, Eq), [a; b])
+    let ne a b = HL.Op(ICmp(W64, Ne), [a; b])
+    let lt a b = HL.Op(ICmp(W64, Lt), [a; b])
+    let ge a b = HL.Op(ICmp(W64, Ge), [a; b])
+    let gt a b = HL.Op(ICmp(W64, Gt), [a; b])
+    let orElse a b = HL.If(a, intLit 1L, b)
+    let ctxCardTableBase = 40L
+    let ctxYoungFromBase = 64L
+    let ctxYoungSize = 80L
+    let ctxOldGenBase = 88L
+    let ctxOldGenEnd = 104L
+    let ctxDirtyCardMin = 376L
+    let ctxDirtyCardMax = 384L
+
+    let nonHeapValue =
+        orElse
+            (eq value (intLit 0L))
+            (ne (HL.Op(IAnd W64, [value; intLit Tag.Mask])) (intLit Tag.Heap))
+
+    let notOldTarget =
+        orElse (lt arrayAbs oldBase) (ge arrayAbs oldEnd)
+
+    let notYoungChild =
+        orElse
+            (lt childAbs youngBase)
+            (ge childAbs (HL.Op(IAdd W64, [youngBase; youngSize])))
+
+    let dirtyMinAddr = ctxAddr ctxDirtyCardMin
+    let dirtyMaxAddr = ctxAddr ctxDirtyCardMax
+    let cardAddr = HL.Op(IAdd W64, [cardBase; cardIdx])
+    let markCard = HL.Store(W8, cardAddr, intLit 1L)
+    let updateMin =
+        HL.Let(
+            [oldMinId],
+            HL.Load(W64, dirtyMinAddr),
+            HL.If(
+                orElse (lt oldMin (intLit 0L)) (lt cardIdx oldMin),
+                HL.Store(W64, dirtyMinAddr, cardIdx),
+                intLit 0L))
+    let updateMax =
+        HL.Let(
+            [oldMaxId],
+            HL.Load(W64, dirtyMaxAddr),
+            HL.If(
+                orElse (lt oldMax (intLit 0L)) (gt cardIdx oldMax),
+                HL.Store(W64, dirtyMaxAddr, cardIdx),
+                intLit 0L))
+    let mark =
+        HL.Let(
+            [cardBaseId],
+            loadCtx ctxCardTableBase,
+            HL.Let(
+                [cardIdxId],
+                HL.Op(IShrU W64, [HL.Op(ISub W64, [arrayAbs; heapBase]); intLit 9L]),
+                HL.seqList [markCard; updateMin; updateMax; intLit 0L]))
+
+    HL.If(
+        nonHeapValue,
+        intLit 0L,
+        HL.Let(
+            [ctxId],
+            HL.Builtin("CtxPtr", []),
+            HL.Let(
+                [heapBaseId],
+                HL.Builtin("HeapBase", []),
+                HL.Let(
+                    [oldBaseId],
+                    loadCtx ctxOldGenBase,
+                    HL.Let(
+                        [oldEndId],
+                        loadCtx ctxOldGenEnd,
+                        HL.If(
+                            notOldTarget,
+                            intLit 0L,
+                            HL.Let(
+                                [childAbsId],
+                                HL.Op(IAdd W64, [heapBase; value]),
+                                HL.Let(
+                                    [youngBaseId],
+                                    loadCtx ctxYoungFromBase,
+                                    HL.Let(
+                                        [youngSizeId],
+                                        loadCtx ctxYoungSize,
+                                        HL.If(notYoungChild, intLit 0L, mark))))))))))
+
 let private mkSmiExpr (value: HL.Expr) =
     HL.Op(IOr W64, [HL.Op(IShl W64, [value; intLit 3L]); intLit Tag.Smi])
 
@@ -320,6 +432,28 @@ let private jsRuntimeStringLiteralExpr (s: string) =
 
 let private jsHeapAbsExpr (value: HL.Expr) =
     HL.Op(IAdd W64, [zext32To64 value; HL.Builtin("HeapBase", [])])
+
+let mutable private hiddenSlotICNextIndex = -1L
+
+let private allocHiddenSlotICIndex () =
+    Interlocked.Increment(&hiddenSlotICNextIndex)
+
+let private ctxAddrExpr (offset: int64) =
+    HL.Op(IAdd W64, [HL.Builtin("CtxPtr", []); intLit offset])
+
+let private loadCtx64Expr (offset: int64) =
+    HL.Load(W64, ctxAddrExpr offset)
+
+module private HiddenShapeContext =
+    let TransitionBucketsBase = Js.IR.RuntimeContextLayout.HiddenShapeTransitionBucketsBase
+    let TransitionCount = Js.IR.RuntimeContextLayout.HiddenShapeTransitionCount
+    let EntriesBase = Js.IR.RuntimeContextLayout.HiddenShapeEntriesBase
+    let ShapeEntryCapacity = Js.IR.RuntimeContextLayout.HiddenShapeEntryCapacity
+    let ShapeCount = Js.IR.RuntimeContextLayout.HiddenShapeCount
+
+module private HiddenSlotICContext =
+    let EntriesBase = Js.IR.RuntimeContextLayout.HiddenSlotICEntriesBase
+    let EntryCapacity = Js.IR.RuntimeContextLayout.HiddenSlotICEntryCapacity
 
 let private jsNumberFromFloat64BitsExpr (bits: HL.Expr) =
     HL.Builtin("num_from_f64_bits", [bits])
@@ -413,24 +547,21 @@ let private bindExpr name value body =
     let id = freshIdent name
     HL.Let([id], value, body (HL.Var id))
 
-let private classCtorSlot = jsStringLiteralExpr "__qlClassConstructor"
-let private classPrototypeSlot = jsStringLiteralExpr "__qlClassPrototype"
-
 let private newClassRecordExpr constructorRef prototypeRef =
     let classId = freshIdent "__js_class_record"
     let classRef = HL.Var classId
     HL.Let([classId], HL.Builtin("obj_create_default", [intLit 0L]),
         HL.Seq(
-            defineDataPropertyExpr classRef classCtorSlot constructorRef,
+            HL.Builtin("hidden_slot_set", [classRef; intLit Js.QuoteLang.JsHeap.HiddenSlot.classConstructor; constructorRef]),
             HL.Seq(
-                defineDataPropertyExpr classRef classPrototypeSlot prototypeRef,
+                HL.Builtin("hidden_slot_set", [classRef; intLit Js.QuoteLang.JsHeap.HiddenSlot.classPrototype; prototypeRef]),
                 classRef)))
 
 let private classConstructorExpr classRef =
-    HL.Builtin("obj_get_by_name", [classRef; classCtorSlot])
+    HL.Builtin("hidden_slot_get", [classRef; intLit Js.QuoteLang.JsHeap.HiddenSlot.classConstructor])
 
 let private classPrototypeExpr classRef =
-    HL.Builtin("obj_get_by_name", [classRef; classPrototypeSlot])
+    HL.Builtin("hidden_slot_get", [classRef; intLit Js.QuoteLang.JsHeap.HiddenSlot.classPrototype])
 
 let private defineAccessorPropertyValueExpr
     (target: HL.Expr)
@@ -457,18 +588,8 @@ let private defineAccessorPropertyValueExpr
                 let mainValue = if hasGetter then getterRef else HL.Lit HL.LUndefined
                 let actions = ResizeArray<HL.Expr>()
                 actions.Add(HL.Builtin("obj_define_own_data_by_name", [target; nameRef; mainValue]))
-                if hasGetter then
-                    let getName =
-                        HL.Builtin("js_add_slow", [jsStringLiteralExpr "__get_"; nameRef])
-                    actions.Add(
-                        bindExpr "__js_accessor_get_name" getName (fun getNameRef ->
-                            HL.Builtin("obj_define_own_data_by_name", [target; getNameRef; getterRef])))
                 if hasSetter then
-                    let setName =
-                        HL.Builtin("js_add_slow", [jsStringLiteralExpr "__set_"; nameRef])
-                    actions.Add(
-                        bindExpr "__js_accessor_set_name" setName (fun setNameRef ->
-                            HL.Builtin("obj_define_own_data_by_name", [target; setNameRef; setterRef])))
+                    actions.Add(HL.Builtin("obj_set_accessor_setter", [target; nameRef; setterRef]))
                 actions.Add(HL.Builtin("obj_set_prop_flags", [target; nameRef; flags]))
                 HL.seqList (Seq.toList actions))))
 
@@ -1413,6 +1534,72 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                          | _ -> TPtr
         (addr, resultType, env'')
 
+    // tailArr: Ptr<'Header> -> int64 -> Arr<'Elem>
+    | Call(None, mi, [hdrExpr; lenExpr]) when mi.Name = "tailArr" ->
+        requireTypedPointerMemory mi.Name
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (_, _, env'') = compileExpr env' lenExpr
+        let genericArgs = mi.GetGenericArguments()
+        let headerLayout = typeToLayout genericArgs.[0]
+        let elemLayout = typeToLayout genericArgs.[1]
+        let headerSize = layoutSize headerLayout
+        let baseAddr =
+            if headerSize = 0 then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
+        (baseAddr, TArrayPtr elemLayout, env'')
+
+    // tailPtr: Ptr<'Header> -> int64 -> Ptr<'Elem>
+    | Call(None, mi, [hdrExpr; idxExpr]) when mi.Name = "tailPtr" ->
+        requireTypedPointerMemory mi.Name
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (idxImp, _, env'') = compileExpr env' idxExpr
+        let genericArgs = mi.GetGenericArguments()
+        let headerLayout = typeToLayout genericArgs.[0]
+        let elemLayout = typeToLayout genericArgs.[1]
+        let headerSize = layoutSize headerLayout
+        let elemSize = layoutSize elemLayout
+        let baseAddr =
+            if headerSize = 0 then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
+        let addr =
+            if elemSize = 1 then HL.Op(IAdd W64, [baseAddr; idxImp])
+            else HL.Op(IAdd W64, [baseAddr; HL.Op(IMul W64, [idxImp; HL.Lit(HL.LInt(int64 elemSize))])])
+        let resultType =
+            match elemLayout with
+            | Struct s -> TStructPtr s
+            | _ -> TPtr
+        (addr, resultType, env'')
+
+    // tailAfterArrPtr: Ptr<'Header> -> int64 -> Ptr<'Tail>
+    | Call(None, mi, [hdrExpr; countExpr]) when mi.Name = "tailAfterArrPtr" ->
+        requireTypedPointerMemory mi.Name
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (countImp, _, env'') = compileExpr env' countExpr
+        let genericArgs = mi.GetGenericArguments()
+        let headerLayout = typeToLayout genericArgs.[0]
+        let elemLayout = typeToLayout genericArgs.[1]
+        let tailLayout = typeToLayout genericArgs.[2]
+        let headerSize = layoutSize headerLayout
+        let elemSize = layoutSize elemLayout
+        let baseAddr =
+            if headerSize = 0 then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
+        let addr =
+            if elemSize = 1 then HL.Op(IAdd W64, [baseAddr; countImp])
+            else HL.Op(IAdd W64, [baseAddr; HL.Op(IMul W64, [countImp; HL.Lit(HL.LInt(int64 elemSize))])])
+        let resultType =
+            match tailLayout with
+            | Struct s -> TStructPtr s
+            | _ -> TPtr
+        (addr, resultType, env'')
+
+    // writeBarrier: Ptr<'T> -> int64 -> unit
+    | Call(None, mi, [targetExpr; valueExpr]) when mi.Name = "writeBarrier" ->
+        requireTypedPointerMemory mi.Name
+        let (targetImp, _, env') = compileExpr env targetExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        (gcArrayWriteBarrierExpr targetImp valueImp, TInt64, env'')
+
     // ptrAdd: int64 -> Ptr<'T> -> Ptr<'T> (pointer arithmetic, offset in bytes)
     | Call(None, mi, [offsetExpr; ptrExpr]) when mi.Name = "ptrAdd" ->
         requireTypedPointerNoByteArithmetic mi.Name
@@ -1439,6 +1626,112 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                          | Struct s -> TStructPtr s
                          | _ -> TPtr
         (addrImp, resultType, env')
+
+    // heapPtr<'T>(bits) - typed pointer from compressed heap value.
+    | Call(None, mi, [bitsExpr]) when mi.Name = "heapPtr" ->
+        requireTypedPointerMemory mi.Name
+        let (bitsImp, _, env') = compileExpr env bitsExpr
+        let elemType = mi.GetGenericArguments().[0]
+        let elemLayout = typeToLayout elemType
+        let addr = jsHeapAbsExpr bitsImp
+        let resultType =
+            match elemLayout with
+            | Struct s -> TStructPtr s
+            | _ -> TPtr
+        (addr, resultType, env')
+
+    // hiddenShapeEntry(shapeId) - context-owned hidden-shape descriptor.
+    | Call(None, mi, [shapeIdExpr]) when mi.Name = "hiddenShapeEntry" ->
+        requireTypedPointerMemory mi.Name
+        let (shapeIdImp, _, env') = compileExpr env shapeIdExpr
+        let entryLayout = typeToLayout typeof<Js.QuoteLang.TypedPtr.HiddenShapeEntry>
+        let entrySize = layoutSize entryLayout
+        let shapeIndex =
+            HL.Op(
+                IShrU W64,
+                [shapeIdImp; intLit (int64 Js.QuoteLang.TypedPtr.HiddenShapeLayout.ShapeIdShift)])
+        let addr =
+            HL.Op(
+                IAdd W64,
+                [
+                    loadCtx64Expr HiddenShapeContext.EntriesBase
+                    HL.Op(IMul W64, [shapeIndex; intLit (int64 entrySize)])
+                ])
+        (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.HiddenShapeEntry>), env')
+
+    // hiddenShapeTransitionEntry(index) - transition table entry after shape entries.
+    | Call(None, mi, [indexExpr]) when mi.Name = "hiddenShapeTransitionEntry" ->
+        requireTypedPointerMemory mi.Name
+        let (indexImp, _, env') = compileExpr env indexExpr
+        let shapeEntryLayout = typeToLayout typeof<Js.QuoteLang.TypedPtr.HiddenShapeEntry>
+        let transitionLayout = typeToLayout typeof<Js.QuoteLang.TypedPtr.HiddenShapeTransitionEntry>
+        let shapeEntriesBytes =
+            int64 Js.QuoteLang.TypedPtr.HiddenShapeLayout.EntryCapacity * int64 (layoutSize shapeEntryLayout)
+        let transitionSize = layoutSize transitionLayout
+        let transitionBase =
+            HL.Op(IAdd W64, [loadCtx64Expr HiddenShapeContext.EntriesBase; intLit shapeEntriesBytes])
+        let addr =
+            HL.Op(
+                IAdd W64,
+                [transitionBase; HL.Op(IMul W64, [indexImp; intLit (int64 transitionSize)])])
+        (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.HiddenShapeTransitionEntry>), env')
+
+    // hiddenShapeTransitionBucket(hash) - bucket head for transition lookup.
+    | Call(None, mi, [hashExpr]) when mi.Name = "hiddenShapeTransitionBucket" ->
+        requireTypedPointerMemory mi.Name
+        let (hashImp, _, env') = compileExpr env hashExpr
+        let bucketLayout = typeToLayout typeof<Js.QuoteLang.TypedPtr.HiddenShapeBucket>
+        let bucketSize = layoutSize bucketLayout
+        let bucketIndex =
+            HL.Op(
+                IAnd W64,
+                [
+                    hashImp
+                    intLit (int64 Js.QuoteLang.TypedPtr.HiddenShapeLayout.TransitionBucketMask)
+                ])
+        let addr =
+            HL.Op(
+                IAdd W64,
+                [
+                    loadCtx64Expr HiddenShapeContext.TransitionBucketsBase
+                    HL.Op(IMul W64, [bucketIndex; intLit (int64 bucketSize)])
+                ])
+        (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.HiddenShapeBucket>), env')
+
+    | Call(None, mi, []) when mi.Name = "hiddenShapeCountPtr" ->
+        requireTypedPointerMemory mi.Name
+        (ctxAddrExpr HiddenShapeContext.ShapeCount, TPtr, env)
+
+    | Call(None, mi, []) when mi.Name = "hiddenShapeTransitionCountPtr" ->
+        requireTypedPointerMemory mi.Name
+        (ctxAddrExpr HiddenShapeContext.TransitionCount, TPtr, env)
+
+    | Call(None, mi, []) when mi.Name = "hiddenShapeEntryCapacity" ->
+        requireTypedPointerMemory mi.Name
+        (intLit (int64 Js.QuoteLang.TypedPtr.HiddenShapeLayout.EntryCapacity), TInt64, env)
+
+    | Call(None, mi, []) when mi.Name = "hiddenShapeTransitionEntryCapacity" ->
+        requireTypedPointerMemory mi.Name
+        (intLit (int64 Js.QuoteLang.TypedPtr.HiddenShapeLayout.TransitionEntryCapacity), TInt64, env)
+
+    // hiddenSlotICEntry(index) - per-callsite hidden-slot monomorphic cache.
+    | Call(None, mi, [indexExpr]) when mi.Name = "hiddenSlotICEntry" ->
+        requireTypedPointerMemory mi.Name
+        let (indexImp, _, env') = compileExpr env indexExpr
+        let entryLayout = typeToLayout typeof<Js.QuoteLang.TypedPtr.HiddenSlotICEntry>
+        let entrySize = layoutSize entryLayout
+        let addr =
+            HL.Op(
+                IAdd W64,
+                [
+                    loadCtx64Expr HiddenSlotICContext.EntriesBase
+                    HL.Op(IMul W64, [indexImp; intLit (int64 entrySize)])
+                ])
+        (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.HiddenSlotICEntry>), env')
+
+    | Call(None, mi, []) when mi.Name = "hiddenSlotICEntryCapacity" ->
+        requireTypedPointerMemory mi.Name
+        (loadCtx64Expr HiddenSlotICContext.EntryCapacity, TInt64, env)
 
     // header(addr) - typed pointer constructor wrapper used by accessor modules
     | Call(None, mi, [addrExpr]) when mi.Name = "header" ->
@@ -1499,8 +1792,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [hdrExpr]) when mi.Name = "props" ->
         requireTypedPointerMemory mi.Name
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let baseAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt Js.QuoteLang.TypedPtr.Sizes.ShapeHeader)])
         let elemLayout = typeToLayout typeof<Js.QuoteLang.TypedPtr.NativePropDescriptor>
+        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.NativeShapeHeader>)
+        let baseAddr =
+            if headerSize = 0 then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
         (baseAddr, TArrayPtr elemLayout, env')
 
     // Shape.propPtr(hdr, i) - pointer to property descriptor in a shape block
@@ -1508,11 +1804,16 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         requireTypedPointerMemory mi.Name
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (idxImp, _, env'') = compileExpr env' idxExpr
-        let baseAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt Js.QuoteLang.TypedPtr.Sizes.ShapeHeader)])
-        let scaledIdx = HL.Op(IMul W64, [idxImp; HL.Lit(HL.LInt Js.QuoteLang.TypedPtr.Sizes.ShapePropDesc)])
+        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.NativeShapeHeader>)
+        let elemLayout = typeToLayout typeof<Js.QuoteLang.TypedPtr.NativePropDescriptor>
+        let elemSize = layoutSize elemLayout
+        let baseAddr =
+            if headerSize = 0 then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
+        let scaledIdx = HL.Op(IMul W64, [idxImp; HL.Lit(HL.LInt(int64 elemSize))])
         let addr = HL.Op(IAdd W64, [baseAddr; scaledIdx])
         let resultType =
-            match typeToLayout typeof<Js.QuoteLang.TypedPtr.NativePropDescriptor> with
+            match elemLayout with
             | Struct s -> TStructPtr s
             | _ -> TPtr
         (addr, resultType, env'')
@@ -1521,10 +1822,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [hdrExpr]) when mi.Name = "nextBlockPtr" ->
         requireTypedPointerMemory mi.Name
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let linkOffset =
-            Js.QuoteLang.TypedPtr.Sizes.ShapeHeader
-            + int64 Js.QuoteLang.TypedPtr.Sizes.ShapePropsPerBlock * Js.QuoteLang.TypedPtr.Sizes.ShapePropDesc
-        let addr = HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt linkOffset)])
+        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.NativeShapeHeader>)
+        let elemSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.NativePropDescriptor>)
+        let linkOffset = headerSize + Js.QuoteLang.TypedPtr.Sizes.ShapePropsPerBlock * elemSize
+        let addr = HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 linkOffset))])
         (addr, TPtr, env')
 
     // arr<'T>(base, len) - create typed array from base + length
@@ -1915,6 +2216,32 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (valueImp, _, env''') = compileExpr env'' valueExpr
         (setPropertyExpr objImp keyImp valueImp, TInt64, env''')
 
+    | Call(None, mi, [objExpr; slotExpr]) when isModuleCall "JsHeap" mi && mi.Name = "hiddenGet" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        let cacheIndex = allocHiddenSlotICIndex()
+        if cacheIndex < int64 Js.QuoteLang.TypedPtr.HiddenSlotICLayout.EntryCapacity then
+            (HL.Builtin("hidden_slot_get_ic", [objImp; slotImp; intLit cacheIndex]), TInt64, env'')
+        else
+            (HL.Builtin("hidden_slot_get", [objImp; slotImp]), TInt64, env'')
+
+    | Call(None, mi, [objExpr; slotExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "hiddenSet" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (slotImp, _, env'') = compileExpr env' slotExpr
+        let (valueImp, _, env''') = compileExpr env'' valueExpr
+        (HL.Builtin("hidden_slot_set", [objImp; slotImp; valueImp]), TInt64, env''')
+
+    | Call(None, mi, [objExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "internalGet" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (nameImp, _, env'') = compileExpr env' nameExpr
+        (HL.Builtin("dyn_prop_get", [objImp; nameImp]), TInt64, env'')
+
+    | Call(None, mi, [objExpr; nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "internalSet" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (nameImp, _, env'') = compileExpr env' nameExpr
+        let (valueImp, _, env''') = compileExpr env'' valueExpr
+        (HL.Builtin("dyn_prop_set_direct", [objImp; nameImp; valueImp]), TInt64, env''')
+
     | Call(None, mi, [objExpr; nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "defineOwnData" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (nameImp, _, env'') = compileExpr env' nameExpr
@@ -1934,6 +2261,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 bindExpr "__js_define_own_key" keyImp (fun keyRef ->
                     defineDataPropertyExpr objRef keyRef valueRef))
         (bindExpr "__js_define_own_obj" objImp body, TInt64, env''')
+
+    | Call(None, mi, [objExpr; keyExpr; setterExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setAccessorSetter" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (keyImp, _, env'') = compileExpr env' keyExpr
+        let (setterImp, _, env''') = compileExpr env'' setterExpr
+        (HL.Builtin("obj_set_accessor_setter", [objImp; keyImp; setterImp]), TInt64, env''')
 
     | Call(None, mi, [objExpr; keyExpr; flagsExpr]) when isModuleCall "JsHeap" mi && mi.Name = "setOwnPropertyFlagsByValue" ->
         let (objImp, _, env') = compileExpr env objExpr
@@ -3069,14 +3402,102 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         requireTypedPointerMemory "JsObject.slots"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (_, _, env'') = compileExpr env' nExpr  // n is for type info only
-        let slotsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // ObjectHeader = 4 bytes
+        let slotsAddr =
+            HL.Op(
+                IAdd W64,
+                [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>))))])
         (slotsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)), env'')
 
     // JsObject.shapeId: Ptr<JsObjectHeader> -> int32
     | Call(None, mi, [hdrExpr]) when mi.Name = "shapeId" && mi.DeclaringType.Name = "JsObject" ->
         requireTypedPointerMemory "JsObject.shapeId"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        (HL.Load(W32, hdrImp), TInt32, env')  // ShapeId is at offset 0
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        match findField layout "ShapeId" with
+        | Some field ->
+            let addr =
+                if field.Offset = 0 then hdrImp
+                else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 field.Offset))])
+            (HL.Load(W32, addr), TInt32, env')
+        | None -> failwith "ShapeId field not found on JsObjectHeader"
+
+    // JsObject.packed: Ptr<JsObjectHeader> -> int32
+    | Call(None, mi, [hdrExpr]) when mi.Name = "packed" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.packed"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        match findField layout "Packed" with
+        | Some field ->
+            let addr =
+                if field.Offset = 0 then hdrImp
+                else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 field.Offset))])
+            (HL.Load(W32, addr), TInt32, env')
+        | None -> failwith "Packed field not found on JsObjectHeader"
+
+    // JsObject.gcSlotCount: Ptr<JsObjectHeader> -> int64
+    | Call(None, mi, [hdrExpr]) when mi.Name = "gcSlotCount" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.gcSlotCount"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let packed = zext32To64 (HL.Load(W32, hdrImp))
+        (HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)]), TInt64, env')
+
+    // JsObject.valueSlotCount: Ptr<JsObjectHeader> -> int64
+    | Call(None, mi, [hdrExpr]) when mi.Name = "valueSlotCount" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.valueSlotCount"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let packed = zext32To64 (HL.Load(W32, hdrImp))
+        let gcSlotCount = HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)])
+        (HL.If(
+            HL.Op(ICmp(W64, Gt), [gcSlotCount; HL.Lit(HL.LInt 0L)]),
+            HL.Op(ISub W64, [gcSlotCount; HL.Lit(HL.LInt 1L)]),
+            HL.Lit(HL.LInt 0L)),
+         TInt64,
+         env')
+
+    // JsObject.publicSlotCapacity: Ptr<JsObjectHeader> -> int64
+    | Call(None, mi, [hdrExpr]) when mi.Name = "publicSlotCapacity" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.publicSlotCapacity"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let packed = zext32To64 (HL.Load(W32, hdrImp))
+        let gcSlotCount = HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)])
+        (HL.If(
+            HL.Op(ICmp(W64, Gt), [gcSlotCount; HL.Lit(HL.LInt 1L)]),
+            HL.Op(ISub W64, [gcSlotCount; HL.Lit(HL.LInt 2L)]),
+            HL.Lit(HL.LInt 0L)),
+         TInt64,
+         env')
+
+    // JsObject.hiddenStorageSlot: Ptr<JsObjectHeader> -> Ptr<JsObjectSlot>
+    | Call(None, mi, [hdrExpr]) when mi.Name = "hiddenStorageSlot" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.hiddenStorageSlot"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let packed = zext32To64 (HL.Load(W32, hdrImp))
+        let gcSlotCount = HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)])
+        let publicCapacity =
+            HL.If(
+                HL.Op(ICmp(W64, Gt), [gcSlotCount; HL.Lit(HL.LInt 1L)]),
+                HL.Op(ISub W64, [gcSlotCount; HL.Lit(HL.LInt 2L)]),
+                HL.Lit(HL.LInt 0L))
+        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>)
+        let elemSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)
+        let baseAddr =
+            if headerSize = 0 then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
+        let addr = HL.Op(IAdd W64, [baseAddr; HL.Op(IMul W64, [publicCapacity; HL.Lit(HL.LInt(int64 elemSize))])])
+        (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>), env')
+
+    // JsObject.slotPtr: Ptr<JsObjectHeader> -> int64 -> Ptr<JsObjectSlot>
+    | Call(None, mi, [hdrExpr; idxExpr]) when mi.Name = "slotPtr" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.slotPtr"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (idxImp, _, env'') = compileExpr env' idxExpr
+        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>)
+        let elemSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)
+        let baseAddr =
+            if headerSize = 0 then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
+        let addr = HL.Op(IAdd W64, [baseAddr; HL.Op(IMul W64, [idxImp; HL.Lit(HL.LInt(int64 elemSize))])])
+        (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>), env'')
 
     // JsArray.header: int64 -> Ptr<JsArrayHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsArray" ->
@@ -3088,15 +3509,20 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [hdrExpr]) when mi.Name = "elems" && mi.DeclaringType.Name = "JsArray" ->
         requireTypedPointerMemory "JsArray.elems"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        // Elements start after 8-byte header (packed:4 + companion:4)
-        let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        let elemsAddr =
+            HL.Op(
+                IAdd W64,
+                [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsArrayHeader>))))])
         (elemsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>)), env')
 
     // JsArray.elemsN: Ptr<JsArrayHeader> -> int64 -> Arr<JsArrayElem>
     | Call(None, mi, [hdrExpr; _nExpr]) when mi.Name = "elemsN" && mi.DeclaringType.Name = "JsArray" ->
         requireTypedPointerMemory "JsArray.elemsN"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let elemsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 8L)])
+        let elemsAddr =
+            HL.Op(
+                IAdd W64,
+                [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsArrayHeader>))))])
         (elemsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsArrayElem>)), env')
 
     // JsArray.tag: Ptr<JsArrayHeader> -> int32 (low byte of packed header)
@@ -3134,14 +3560,20 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [hdrExpr]) when mi.Name = "chars" && mi.DeclaringType.Name = "JsString" ->
         requireTypedPointerMemory "JsString.chars"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // StringHeader = 4 bytes (packed)
+        let charsAddr =
+            HL.Op(
+                IAdd W64,
+                [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsStringHeader>))))])
         (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
 
     // JsString.charsN: Ptr<JsStringHeader> -> int64 -> Arr<JsStringChar>
     | Call(None, mi, [hdrExpr; _nExpr]) when mi.Name = "charsN" && mi.DeclaringType.Name = "JsString" ->
         requireTypedPointerMemory "JsString.charsN"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let charsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // StringHeader = 4 bytes (packed)
+        let charsAddr =
+            HL.Op(
+                IAdd W64,
+                [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsStringHeader>))))])
         (charsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsStringChar>)), env')
 
     // JsString.tag: Ptr<JsStringHeader> -> int32 (low byte of packed header)
@@ -3167,14 +3599,20 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [hdrExpr]) when mi.Name = "valuePtr" && mi.DeclaringType.Name = "JsNumber" ->
         requireTypedPointerMemory "JsNumber.valuePtr"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let valAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])  // NumberHeader = 4 bytes (tag only)
+        let valAddr =
+            HL.Op(
+                IAdd W64,
+                [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsNumberHeader>))))])
         (valAddr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsNumberValue>), env')
 
     // JsNumber.bits: Ptr<JsNumberHeader> -> int64
     | Call(None, mi, [hdrExpr]) when mi.Name = "bits" && mi.DeclaringType.Name = "JsNumber" ->
         requireTypedPointerMemory "JsNumber.bits"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
+        let bitsAddr =
+            HL.Op(
+                IAdd W64,
+                [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsNumberHeader>))))])
         (HL.Load(W64, bitsAddr), TInt64, env')
 
     // JsNumber.setBits: Ptr<JsNumberHeader> -> int64 -> unit
@@ -3182,7 +3620,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         requireTypedPointerMemory "JsNumber.setBits"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (bitsImp, _, env'') = compileExpr env' bitsExpr
-        let bitsAddr = HL.Op(IAdd W64, [hdrImp; HL.Lit (HL.LInt 4L)])
+        let bitsAddr =
+            HL.Op(
+                IAdd W64,
+                [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsNumberHeader>))))])
         (HL.Store(W64, bitsAddr, bitsImp), TInt64, env'')
 
     // ========================================================================
@@ -3671,8 +4112,25 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (aImp, _, env') = compileExpr env aExpr
         let (iImp, _, env'') = compileExpr env' iExpr
         let (vImp, _, env''') = compileExpr env'' vExpr
-        let addr = HL.Op(IAdd W64, [aImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [iImp; HL.Lit (HL.LInt 4L)])])])
-        (HL.Store(W32, addr, vImp), TInt64, env''')
+        let aId = freshIdent "__arr_set_a"
+        let iId = freshIdent "__arr_set_i"
+        let vId = freshIdent "__arr_set_v"
+        let aRef = HL.Var aId
+        let iRef = HL.Var iId
+        let vRef = HL.Var vId
+        let addr = HL.Op(IAdd W64, [aRef; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [iRef; HL.Lit (HL.LInt 4L)])])])
+        (HL.Let(
+            [aId],
+            aImp,
+            HL.Let(
+                [iId],
+                iImp,
+                HL.Let(
+                    [vId],
+                    vImp,
+                    HL.Seq(gcArrayWriteBarrierExpr aRef vRef, HL.Store(W32, addr, vRef))))),
+         TInt64,
+         env''')
 
     // Arr.setLength: int64 → int64 → unit (update upper 16 bits of header)
     | Call(None, mi, [aExpr; nExpr]) when mi.Name = "setLength" && mi.DeclaringType.Name = "Arr" ->

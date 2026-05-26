@@ -378,3 +378,23 @@ module StableAlloc =
                 for i in 0 .. bytes - 1 do
                     Marshal.WriteByte(p + nativeint i, 0uy)
                 p)
+
+    /// Allocate a dedicated buffer at a fixed address. This is for singleton
+    /// process-local buffers whose addresses are baked directly into snapshot
+    /// JIT code and must not depend on StableAlloc cursor order.
+    let allocFixed (preferredBase: int64) (bytes: int) : nativeint =
+        lock mutex (fun () ->
+            let aligned = (bytes + 4095) &&& ~~~4095
+            let mutable p = nativeint 0
+            if isLinux then
+                let flags = Unix.MAP_PRIVATE ||| Unix.MAP_ANON_FLAG ||| Unix.MAP_FIXED_NOREPLACE
+                let mapped = Unix.mmap(nativeint preferredBase, unativeint aligned, Unix.PROT_READ ||| Unix.PROT_WRITE, flags, -1, 0L)
+                if mapped <> nativeint -1 && mapped = nativeint preferredBase then
+                    p <- mapped
+                elif mapped <> nativeint -1 then
+                    Unix.munmap(mapped, unativeint aligned) |> ignore
+            if p = nativeint 0 then
+                p <- Marshal.AllocHGlobal(bytes)
+            for i in 0 .. bytes - 1 do
+                Marshal.WriteByte(p + nativeint i, 0uy)
+            p)

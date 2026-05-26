@@ -32,23 +32,7 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
                     true
 
         and objectToString (thisArg: JsHeap.Value) =
-            let kind = JsHeap.kind thisArg
-            if kind = JsHeap.ValueKind.undefined then
-                JsHeap.stringLiteral "[object Undefined]"
-            elif kind = JsHeap.ValueKind.null_ then
-                JsHeap.stringLiteral "[object Null]"
-            elif kind = JsHeap.ValueKind.array then
-                JsHeap.stringLiteral "[object Array]"
-            elif kind = JsHeap.ValueKind.function_ then
-                JsHeap.stringLiteral "[object Function]"
-            elif kind = JsHeap.ValueKind.string then
-                JsHeap.stringLiteral "[object String]"
-            elif kind = JsHeap.ValueKind.number then
-                JsHeap.stringLiteral "[object Number]"
-            elif kind = JsHeap.ValueKind.false_ || kind = JsHeap.ValueKind.true_ then
-                JsHeap.stringLiteral "[object Boolean]"
-            else
-                JsHeap.stringLiteral "[object Object]"
+            JsHeap.objectToStringTag thisArg
 
         and booleanToString (thisArg: JsHeap.Value) =
             if truthy thisArg then

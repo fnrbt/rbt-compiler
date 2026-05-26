@@ -35,6 +35,15 @@ let mutable private mapCapacity = 0
 let mutable private mapUsed = 0
 let mutable private heapBaseForTable = 0n
 
+type Snapshot = {
+    Capacity: int
+    Count: int
+    MapCapacity: int
+    MapUsed: int
+    TableBytes: byte[]
+    MapBytes: byte[]
+}
+
 let private writeContext () =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NameTableBase) (int64 tableBase)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NameTableCount) (int64 count)
@@ -86,6 +95,41 @@ let resetForCurrentWorld () =
 
 let installInContext () =
     ensureInitialized()
+
+let snapshot () =
+    ensureInitialized()
+    let tableBytes = Array.zeroCreate<byte> (capacity * EntrySize)
+    let mapBytes = Array.zeroCreate<byte> (mapCapacity * MapEntrySize)
+    if tableBytes.Length > 0 then
+        Marshal.Copy(tableBase, tableBytes, 0, tableBytes.Length)
+    if mapBytes.Length > 0 then
+        Marshal.Copy(mapBase, mapBytes, 0, mapBytes.Length)
+    { Capacity = capacity
+      Count = count
+      MapCapacity = mapCapacity
+      MapUsed = mapUsed
+      TableBytes = tableBytes
+      MapBytes = mapBytes }
+
+let restore (image: Snapshot) =
+    if tableBase <> 0n then
+        Marshal.FreeHGlobal(tableBase)
+    if mapBase <> 0n then
+        Marshal.FreeHGlobal(mapBase)
+    capacity <- max 1 image.Capacity
+    count <- max 1 image.Count
+    mapCapacity <- max 1 image.MapCapacity
+    mapUsed <- image.MapUsed
+    tableBase <- allocateTable capacity
+    mapBase <- allocateMap mapCapacity
+    let tableBytes = image.TableBytes
+    let mapBytes = image.MapBytes
+    if tableBytes.Length > 0 then
+        Marshal.Copy(tableBytes, 0, tableBase, min tableBytes.Length (capacity * EntrySize))
+    if mapBytes.Length > 0 then
+        Marshal.Copy(mapBytes, 0, mapBase, min mapBytes.Length (mapCapacity * MapEntrySize))
+    heapBaseForTable <- Js.Runtime.Heap.get().HeapBase
+    writeContext()
 
 let private ensureCapacity needed =
     ensureInitialized()

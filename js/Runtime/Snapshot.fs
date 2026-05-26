@@ -14,7 +14,7 @@
 /// File layout (single binary file, little-endian):
 ///
 ///   magic         : 8 bytes  = "BLV4SNAP"
-///   version       : u32      = 2
+///   version       : u32      = 6
 ///   created_unix  : i64      = unix epoch seconds (for staleness checks)
 ///   source_hash   : 32 bytes = SHA-256 over key source files; if the loader
 ///                              recomputes a different hash, the snapshot is
@@ -28,6 +28,12 @@
 ///                                MUST MAP_FIXED at this base or relocate)
 ///     used_size       : u64
 ///     bytes           : used_size bytes
+///
+///   external_call_target_count : u32
+///   per target:
+///     key_len     : u32
+///     key         : key_len bytes (UTF-8)
+///     saved_addr  : i64      = process-local native address embedded in bytes
 ///
 ///   compile-time addresses:
 ///     ic_slow_get     : i64
@@ -44,6 +50,12 @@
 ///     mode        : u8       = 0 legacy/conservative, 1 RuntimeGc, 2 LowLevelNoGc
 ///     segment_idx : u32      = JIT segment index, or sentinel for managed/outside
 ///     offset      : u64      = offset within segment
+///
+///   runtime_extension_present : u8
+///   if present:
+///     func_table snapshot
+///     prepared runtime image
+///     QuoteLang thunk label/address table
 ///
 /// If a future disk format snapshots heap bytes, it must snapshot the matching
 /// shape table, validity cells, name-symbol tables, permanent-space prefix, and
@@ -62,14 +74,33 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 2u
+let private VERSION = 9u
+
+type RuntimeThunkEntry =
+    { Label: string
+      Address: int64 }
+
+type RuntimeExtension =
+    { FuncTable: Js.Runtime.FuncTable.Snapshot
+      RuntimeImage: Js.Runtime.RuntimeImageData.Image
+      Thunks: RuntimeThunkEntry[] }
+
+type private JitSegmentSnapshot =
+    { ExecBase: nativeint
+      Bytes: byte[] }
+
+type private ExternalCallTargetSnapshot =
+    { Key: string
+      SavedAddr: int64
+      Locations: (int * int)[] }
 
 /// Source inputs hashed for snapshot freshness.  A file or directory is
 /// listed here iff editing it can change the bytes/contents of the
-/// compiled-builtin blob saved into the snapshot.
+/// compiled-builtin blob or restored runtime image saved into the snapshot.
 ///
 /// What DOES belong here:
-///   - Builtin definitions (Builtins.fs, SpecBuiltins.fs, BuiltinRegistry.fs)
+///   - Builtin/runtime definitions (Builtins.fs, ObjectDef.fs, SpecBuiltins.fs,
+///     BuiltinRegistry.fs, and related runtime image files)
 ///   - The entire compiler/ pipeline that turns F# quotations into JIT
 ///     bytes (IR/, CodeGen/LowCodeGen.fs, QuoteLang/, and the Asm
 ///     subproject), since any change there alters the emitted code.
@@ -81,9 +112,8 @@ let private VERSION = 2u
 ///     bearing on the snapshot's builtin bytes.
 ///   - js/Lang/*, js/Compile/Js*.fs — front-end (parser, AST lowering)
 ///     for user JS, not for builtin compilation.
-///   - js/Runtime/LegacyManagedRuntime.fs and other managed runtime helpers — those
-///     are called via managed delegates that are re-resolved per process.
-///   - js/Program.fs and the rest of Program/entry plumbing.
+///   - Baseline/front-end-only Program plumbing that does not change the saved
+///     runtime image or JIT code.
 ///
 /// Note: the entries below can be either file paths (single file) or
 /// directory paths (every .fs file under the directory, sorted by path).
@@ -91,6 +121,21 @@ let private sourceInputsToHash =
     [ "js/Runtime/Builtins.fs"
       "js/Runtime/BuiltinRegistry.fs"
       "js/Runtime/SpecBuiltins.fs"
+      "js/Runtime/Context.fs"
+      "js/Runtime/ExecutionDiagnostics.fs"
+      "js/Runtime/FuncTable.fs"
+      "js/Runtime/Heap.fs"
+      "js/Runtime/JsEntityDef.fs"
+      "js/Runtime/NameSymbols.fs"
+      "js/Runtime/ObjectDef.fs"
+      "js/Runtime/RuntimeWorld.fs"
+      "js/Runtime/RuntimeImageData.fs"
+      "js/Runtime/Snapshot.fs"
+      "js/Compile/Compile.fs"
+      "js/Compile/JsToHL.fs"
+      "js/Program.fs"
+      "app/src/BrowserDomBridge.fs"
+      "compiler/QuoteLang"
       "compiler/IR"
       "compiler/CodeGen/LowCodeGen.fs"
       "compiler/CodeGen/LinearCodeGen.fs"
@@ -119,15 +164,33 @@ let private computeSourceHash (repoRoot: string) : byte[] =
         ms.Write(bytes, 0, bytes.Length)
     sha.ComputeHash(ms.ToArray())
 
+let computeCurrentSourceHash (repoRoot: string) : byte[] =
+    computeSourceHash repoRoot
+
 let private writeU32 (w: BinaryWriter) (v: uint32) = w.Write(v)
 let private writeU64 (w: BinaryWriter) (v: uint64) = w.Write(v)
 let private writeI64 (w: BinaryWriter) (v: int64) = w.Write(v)
+let private writeI32 (w: BinaryWriter) (v: int32) = w.Write(v)
 let private writeBytes (w: BinaryWriter) (b: byte[]) = w.Write(b)
 let private writeU8 (w: BinaryWriter) (v: byte) = w.Write(v)
 let private writeString (w: BinaryWriter) (s: string) =
     let utf8 = Encoding.UTF8.GetBytes(s)
     writeU32 w (uint32 utf8.Length)
     writeBytes w utf8
+
+let private writeByteArray (w: BinaryWriter) (bytes: byte[]) =
+    writeU32 w (uint32 bytes.Length)
+    if bytes.Length > 0 then
+        writeBytes w bytes
+
+let private int64BitsToUInt64 (value: int64) =
+    BitConverter.ToUInt64(BitConverter.GetBytes(value), 0)
+
+let private writeStringI32Pairs (w: BinaryWriter) (pairs: (string * int32)[]) =
+    writeU32 w (uint32 pairs.Length)
+    for (name, bits) in pairs do
+        writeString w name
+        writeI32 w bits
 
 let private writeBuiltinMode (w: BinaryWriter) (mode: Js.QuoteLang.Compile.BuiltinMode option) =
     let tag =
@@ -137,22 +200,82 @@ let private writeBuiltinMode (w: BinaryWriter) (mode: Js.QuoteLang.Compile.Built
         | None -> 0uy
     writeU8 w tag
 
-/// Snapshot one JIT segment (header + raw bytes).
-let private writeJitSegment (w: BinaryWriter) (seg: Js.Asm.Memory.DualMappedRegion) =
+/// Snapshot one JIT segment into memory so the file writer and relocation
+/// metadata builder use the same byte image.
+let private captureJitSegment (seg: Js.Asm.Memory.DualMappedRegion) =
     let usedBytes = seg.Position
-    writeU64 w (uint64 (int64 seg.ExecPtr))
-    writeU64 w (uint64 usedBytes)
+    let bytes = Array.zeroCreate<byte> usedBytes
     if usedBytes > 0 then
-        let buf = Array.zeroCreate<byte> usedBytes
-        Marshal.Copy(seg.WritePtr, buf, 0, usedBytes)
-        writeBytes w buf
+        Marshal.Copy(seg.WritePtr, bytes, 0, usedBytes)
+    { ExecBase = seg.ExecPtr; Bytes = bytes }
 
 /// Snapshot the entire JIT compiler (all segments) to a binary writer.
-let private writeJit (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler) =
-    let segs = jit.Segments |> Seq.toList
+let private captureJitSegments (jit: Js.Asm.Jit.JitCompiler) =
+    jit.Segments |> Seq.map captureJitSegment |> Seq.toArray
+
+let private writeJitSegments (w: BinaryWriter) (segs: JitSegmentSnapshot[]) =
     writeU32 w (uint32 segs.Length)
     for seg in segs do
-        writeJitSegment w seg
+        writeU64 w (uint64 (int64 seg.ExecBase))
+        writeU64 w (uint64 seg.Bytes.Length)
+        if seg.Bytes.Length > 0 then
+            writeBytes w seg.Bytes
+
+let private writeExternalCallTargets (w: BinaryWriter) (segments: JitSegmentSnapshot[]) =
+    let targets = Js.IR.LowCodeGen.snapshotExternalCallTargets()
+    let locations: System.Collections.Generic.List<int * int>[] =
+        Array.init targets.Length (fun _ -> System.Collections.Generic.List<int * int>())
+    let targetIndexesByAddress = System.Collections.Generic.Dictionary<uint64, System.Collections.Generic.List<int>>()
+    for i = 0 to targets.Length - 1 do
+        let (_, addr) = targets.[i]
+        if addr <> 0L then
+            let bits = int64BitsToUInt64 addr
+            let indexes =
+                match targetIndexesByAddress.TryGetValue(bits) with
+                | true, existing -> existing
+                | false, _ ->
+                    let created = System.Collections.Generic.List<int>()
+                    targetIndexesByAddress.[bits] <- created
+                    created
+            indexes.Add(i)
+    if targetIndexesByAddress.Count > 0 then
+        for segIdx = 0 to segments.Length - 1 do
+            let bytes = segments.[segIdx].Bytes
+            if bytes.Length >= 8 then
+                for offset = 0 to bytes.Length - 8 do
+                    let candidate = BitConverter.ToUInt64(bytes, offset)
+                    match targetIndexesByAddress.TryGetValue(candidate) with
+                    | true, targetIndexes ->
+                        for targetIndex in targetIndexes do
+                            locations.[targetIndex].Add((segIdx, offset))
+                    | false, _ -> ()
+    writeU32 w (uint32 targets.Length)
+    for i = 0 to targets.Length - 1 do
+        let (key, addr) = targets.[i]
+        writeString w key
+        writeI64 w addr
+        writeU32 w (uint32 locations.[i].Count)
+        for (segIdx, offset) in locations.[i] do
+            writeU32 w (uint32 segIdx)
+            writeU64 w (uint64 offset)
+
+let private patchExternalCallTargetsInSegments
+    (targets: ExternalCallTargetSnapshot[])
+    (segData: (nativeint * byte[])[])
+    : int =
+    let mutable patched = 0
+    for target in targets do
+        match Js.IR.LowCodeGen.tryResolveSnapshotExternalCallTarget target.Key with
+        | Some currentAddr when target.SavedAddr <> 0L && currentAddr <> 0L && currentAddr <> target.SavedAddr ->
+            let newBytes = BitConverter.GetBytes(currentAddr)
+            for (segIdx, offset) in target.Locations do
+                if segIdx >= 0 && segIdx < segData.Length then
+                    let (_, bytes) = segData.[segIdx]
+                    if offset >= 0 && offset <= bytes.Length - 8 then
+                        Buffer.BlockCopy(newBytes, 0, bytes, offset, 8)
+                        patched <- patched + 1
+        | _ -> ()
+    patched
 
 // NOTE: This snapshot intentionally does NOT serialize heap content, the
 // Context struct, the shape table, or validity cells.  Those depend on
@@ -209,27 +332,70 @@ let private writeBuiltinRegistry (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler)
         writeU32 w (uint32 b.ParamCount)
         writeU8 w (if b.IsManaged then 1uy else 0uy)
         writeBuiltinMode w b.Mode
-        if b.IsManaged then
-            // Managed delegates can't be relocated.  Loader will re-resolve
-            // these via Marshal.GetFunctionPointerForDelegate at runtime.
-            writeU32 w 0xFFFFFFFFu
-            writeU64 w 0UL
-        else
-            match locateAddressInSegments jit b.Address with
-            | Some (segIdx, off) ->
-                writeU32 w (uint32 segIdx)
-                writeU64 w (uint64 off)
-            | None ->
-                // Address isn't inside any segment — probably a managed
-                // delegate that wasn't flagged.  Record sentinel.
-                writeU32 w 0xFFFFFFFEu
-                writeU64 w (uint64 b.Address)
+        match locateAddressInSegments jit b.Address with
+        | Some (segIdx, off) ->
+            writeU32 w (uint32 segIdx)
+            writeU64 w (uint64 off)
+        | None ->
+            // Address isn't inside any segment.  Pure native entries in this
+            // state are unexpected; direct managed delegates cannot be patched
+            // after load, so record a sentinel and skip them on restore.
+            writeU32 w (if b.IsManaged then 0xFFFFFFFFu else 0xFFFFFFFEu)
+            writeU64 w (uint64 b.Address)
+
+let private writeNameSymbolsSnapshot (w: BinaryWriter) (image: Js.Runtime.NameSymbols.Snapshot) =
+    writeI32 w image.Capacity
+    writeI32 w image.Count
+    writeI32 w image.MapCapacity
+    writeI32 w image.MapUsed
+    writeByteArray w image.TableBytes
+    writeByteArray w image.MapBytes
+
+let private writeRuntimeImage (w: BinaryWriter) (image: Js.Runtime.RuntimeImageData.Image) =
+    writeI64 w image.AllocPtrOffset
+    writeI64 w image.ShapeCount
+    writeI64 w image.ValidityCell
+    writeNameSymbolsSnapshot w image.NameSymbols
+    writeStringI32Pairs w image.PropNameStringCache
+    writeByteArray w image.ContextBytes
+    writeI64 w image.HeapBytesOffset
+    writeByteArray w image.HeapBytes
+    writeI64 w image.PermanentBytesOffset
+    writeByteArray w image.PermanentBytes
+    writeByteArray w image.ShapeBytes
+    writeByteArray w image.ValidityBytes
+
+let private writeFuncTableSnapshot (w: BinaryWriter) (image: Js.Runtime.FuncTable.Snapshot) =
+    writeI32 w image.Count
+    writeByteArray w image.Bytes
+
+let private writeRuntimeExtension (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler) (extension: RuntimeExtension option) =
+    match extension with
+    | None -> writeU8 w 0uy
+    | Some ext ->
+        writeU8 w 1uy
+        writeFuncTableSnapshot w ext.FuncTable
+        writeRuntimeImage w ext.RuntimeImage
+        let thunkEntries =
+            ext.Thunks
+            |> Array.choose (fun entry ->
+                locateAddressInSegments jit entry.Address
+                |> Option.map (fun (segIdx, off) -> entry.Label, segIdx, off))
+        writeU32 w (uint32 thunkEntries.Length)
+        for (label, segIdx, off) in thunkEntries do
+            writeString w label
+            writeU32 w (uint32 segIdx)
+            writeU64 w (uint64 off)
 
 /// Write a snapshot of the current runtime state to `path`.  Caller is
 /// responsible for invoking this only after init has completed and no
 /// concurrent JS is running.  Returns the number of bytes written.
-let save (path: string) (jit: Js.Asm.Jit.JitCompiler) (repoRoot: string) : int64 =
-    let heap = Js.Runtime.Heap.get()
+let saveWithRuntimeExtension
+    (path: string)
+    (jit: Js.Asm.Jit.JitCompiler)
+    (repoRoot: string)
+    (extension: RuntimeExtension option)
+    : int64 =
     use fs = File.Create(path)
     use w = new BinaryWriter(fs)
     // Header
@@ -238,25 +404,85 @@ let save (path: string) (jit: Js.Asm.Jit.JitCompiler) (repoRoot: string) : int64
     writeI64 w (DateTimeOffset.UtcNow.ToUnixTimeSeconds())
     writeBytes w (computeSourceHash repoRoot)
     // Body
-    writeJit w jit
+    let jitSegments = captureJitSegments jit
+    writeJitSegments w jitSegments
+    writeExternalCallTargets w jitSegments
     writeCompileTimeAddrs w
     writeBuiltinRegistry w jit
+    writeRuntimeExtension w jit extension
     fs.Length
+
+/// Write a snapshot of the current runtime state to `path`.  Caller is
+/// responsible for invoking this only after init has completed and no
+/// concurrent JS is running.  Returns the number of bytes written.
+let save (path: string) (jit: Js.Asm.Jit.JitCompiler) (repoRoot: string) : int64 =
+    saveWithRuntimeExtension path jit repoRoot None
 
 let private readU32 (r: BinaryReader) : uint32 = r.ReadUInt32()
 let private readU64 (r: BinaryReader) : uint64 = r.ReadUInt64()
 let private readI64 (r: BinaryReader) : int64 = r.ReadInt64()
+let private readI32 (r: BinaryReader) : int32 = r.ReadInt32()
 let private readU8 (r: BinaryReader) : byte = r.ReadByte()
 let private readBytes (r: BinaryReader) (n: int) : byte[] = r.ReadBytes(n)
 let private readString (r: BinaryReader) : string =
     let len = int (readU32 r)
     Encoding.UTF8.GetString(readBytes r len)
 
+let private readExternalCallTargets (r: BinaryReader) : ExternalCallTargetSnapshot[] =
+    let count = int (readU32 r)
+    Array.init count (fun _ ->
+        let key = readString r
+        let savedAddr = readI64 r
+        let locationCount = int (readU32 r)
+        let locations =
+            Array.init locationCount (fun _ ->
+                let segIdx = int (readU32 r)
+                let offset = int (readU64 r)
+                segIdx, offset)
+        { Key = key; SavedAddr = savedAddr; Locations = locations })
+
+let private readByteArray (r: BinaryReader) : byte[] =
+    let len = int (readU32 r)
+    if len = 0 then [||] else readBytes r len
+
+let private readStringI32Pairs (r: BinaryReader) : (string * int32)[] =
+    let count = int (readU32 r)
+    Array.init count (fun _ ->
+        let name = readString r
+        let bits = readI32 r
+        name, bits)
+
 let private readBuiltinMode (r: BinaryReader) : Js.QuoteLang.Compile.BuiltinMode option =
     match readU8 r with
     | 1uy -> Some Js.QuoteLang.Compile.RuntimeGc
     | 2uy -> Some Js.QuoteLang.Compile.LowLevelNoGc
     | _ -> None
+
+let private readNameSymbolsSnapshot (r: BinaryReader) : Js.Runtime.NameSymbols.Snapshot =
+    { Capacity = int (readI32 r)
+      Count = int (readI32 r)
+      MapCapacity = int (readI32 r)
+      MapUsed = int (readI32 r)
+      TableBytes = readByteArray r
+      MapBytes = readByteArray r }
+
+let private readRuntimeImage (r: BinaryReader) : Js.Runtime.RuntimeImageData.Image =
+    { AllocPtrOffset = readI64 r
+      ShapeCount = readI64 r
+      ValidityCell = readI64 r
+      NameSymbols = readNameSymbolsSnapshot r
+      PropNameStringCache = readStringI32Pairs r
+      ContextBytes = readByteArray r
+      HeapBytesOffset = readI64 r
+      HeapBytes = readByteArray r
+      PermanentBytesOffset = readI64 r
+      PermanentBytes = readByteArray r
+      ShapeBytes = readByteArray r
+      ValidityBytes = readByteArray r }
+
+let private readFuncTableSnapshot (r: BinaryReader) : Js.Runtime.FuncTable.Snapshot =
+    { Count = int (readI32 r)
+      Bytes = readByteArray r }
 
 /// Result of a successful Snapshot.load.  Only the JitCompiler is
 /// returned — heap/context/shape state are NOT in the snapshot;
@@ -265,6 +491,7 @@ type LoadedSnapshot = {
     /// The JitCompiler that owns the loaded JIT bytes.  Subsequent emissions
     /// (trampolines, per-page scripts) append to this same compiler.
     Jit: Js.Asm.Jit.JitCompiler
+    RuntimeExtension: RuntimeExtension option
 }
 
 /// Parse a snapshot file from `path` and apply the JIT + builtin-registry
@@ -307,6 +534,10 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
         let usedBytes = int (readU64 r)
         let bytes = if usedBytes > 0 then readBytes r usedBytes else [||]
         segData.[i] <- (nativeint (int64 savedExecBase), bytes)
+    let externalCallTargets = readExternalCallTargets r
+    let externalPatchCount = patchExternalCallTargetsInSegments externalCallTargets segData
+    if externalPatchCount > 0 then
+        eprintfn "[snapshot] patched %d process-local external call targets" externalPatchCount
     // Reserve enough room in each segment for the saved bytes plus headroom
     // for additional emissions (page scripts) that will be appended after
     // load.  The default region size matches the slow-init path.
@@ -351,13 +582,37 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
         let mode = readBuiltinMode r
         let segIdx = int (readU32 r)
         let off = readU64 r
-        if not isManaged && segIdx < segCount then
+        if segIdx < segCount then
             let newAddr = int64 segBases.[segIdx] + int64 off
-            Js.Runtime.BuiltinRegistry.registerByAddressWithMode mode name newAddr paramCount
+            if isManaged then
+                // Keep the saved managed stub address as a placeholder. The
+                // current process will register a fresh callback stub later;
+                // registration patches this old entry point to jump to it so
+                // cached QuoteLang call sites remain valid.
+                Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddressWithMode mode name newAddr paramCount
+            else
+                Js.Runtime.BuiltinRegistry.registerByAddressWithMode mode name newAddr paramCount
         elif isManaged then
-            // Sentinel: managed delegates are re-resolved on load — skip.
+            // Direct managed delegate address outside JIT code: cannot patch.
             ()
         else
             // Address outside any segment (unexpected). Skip.
             ()
-    { Jit = jit }
+    let runtimeExtension =
+        if fs.Position < fs.Length && readU8 r <> 0uy then
+            let funcTable = readFuncTableSnapshot r
+            let runtimeImage = readRuntimeImage r
+            let thunkCount = int (readU32 r)
+            let thunks =
+                Array.init thunkCount (fun _ ->
+                    let label = readString r
+                    let segIdx = int (readU32 r)
+                    let off = readU64 r
+                    let addr =
+                        if segIdx < segCount then int64 segBases.[segIdx] + int64 off else 0L
+                    { Label = label; Address = addr })
+                |> Array.filter (fun entry -> entry.Address <> 0L)
+            Some { FuncTable = funcTable; RuntimeImage = runtimeImage; Thunks = thunks }
+        else
+            None
+    { Jit = jit; RuntimeExtension = runtimeExtension }

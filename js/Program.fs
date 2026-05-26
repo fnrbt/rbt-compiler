@@ -5,7 +5,6 @@ open System
 open System.Runtime.InteropServices
 open Js.Value.Tagged
 open Js.Runtime.Heap
-open Js.Runtime.LegacyManagedRuntime
 open Js.Runtime.BuiltinRegistry
 open Js.Runtime.SpecBuiltins
 open Js.Lang.Parser
@@ -38,19 +37,13 @@ let private getConfiguredHeapSizeBytes () =
         | true, mb when mb > 0 -> mb * 1024 * 1024
         | _ -> failwithf "Invalid JS_HEAP_SIZE_MB value: %s" raw
 
-type private RuntimeImage =
-    { AllocPtr: nativeint
-      ShapeCount: int64
-      ValidityCell: int64
-      ContextBytes: byte[]
-      HeapBytesOffset: int64
-      HeapBytes: byte[]
-      ShapeBytes: byte[]
-      ValidityBytes: byte[] }
+type private RuntimeImage = Js.Runtime.RuntimeImageData.Image
 
 // Runtime image: one canonical initialized JS world. New page worlds are cloned
 // from this immutable image while sharing compiled machine code/FuncTable state.
 let mutable private runtimeImage: RuntimeImage option = None
+let mutable private loadedRuntimeExtension: Js.Runtime.Snapshot.RuntimeExtension option = None
+let mutable private loadedRuntimeExtensionApplied = false
 
 let private pageSnippetCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
 let private programResultId = 1
@@ -64,14 +57,30 @@ let private withSerializedJsExecution (body: unit -> 'T) : 'T =
     body()
 
 let private shouldTraceRunPageScriptTiming () =
-    match Environment.GetEnvironmentVariable("JS_TRACE_RUNPAGESCRIPT_TIMING") with
-    | null
-    | ""
-    | "0"
-    | "false"
-    | "False"
-    | "FALSE" -> false
-    | _ -> true
+    let enabled name =
+        match Environment.GetEnvironmentVariable(name) with
+        | null
+        | ""
+        | "0"
+        | "false"
+        | "False"
+            | "FALSE" -> false
+            | _ -> true
+    enabled "JS_TRACE_RUNPAGESCRIPT_TIMING"
+
+type PageScriptExecutionTiming = {
+    CompileMs: int64
+    ExecMs: int64
+    TotalMs: int64
+    LazyCompileMs: int64
+    LazyCompileCount: int64
+    ShapeBefore: int64
+    ShapeAfterCompile: int64
+    ShapeAfterExec: int64
+    ShapeTransitionsBefore: int64
+    ShapeTransitionsAfterCompile: int64
+    ShapeTransitionsAfterExec: int64
+}
 
 let private baselineExecutionTimeoutMs () =
     let baselineActive =
@@ -222,6 +231,75 @@ let private envValueIsExplicitTrue (value: string) =
     | "OFF" -> false
     | _ -> true
 
+let private snapshotRepoRoot () =
+    match Environment.GetEnvironmentVariable("JS_SNAPSHOT_REPO_ROOT") with
+    | null
+    | "" -> System.IO.Directory.GetCurrentDirectory()
+    | r -> r
+
+let private autoSnapshotEnabled () =
+    not (envValueIsExplicitFalse (Environment.GetEnvironmentVariable("JS_SNAPSHOT_AUTO")))
+
+let private defaultSnapshotPath (repoRoot: string) =
+    System.IO.Path.Combine(repoRoot, ".cache", "js-runtime-blv4.snap")
+
+let private configuredSnapshotLoadPath () =
+    match Environment.GetEnvironmentVariable("JS_SNAPSHOT_LOAD") with
+    | null
+    | "" ->
+        if autoSnapshotEnabled() then
+            Some (defaultSnapshotPath (snapshotRepoRoot()), true)
+        else
+            None
+    | path -> Some (path, false)
+
+let private configuredSnapshotSavePath (loadedFromSnapshot: bool) (usedAutoLoadPath: string option) =
+    match Environment.GetEnvironmentVariable("JS_SNAPSHOT_SAVE") with
+    | null
+    | "" ->
+        if loadedFromSnapshot then
+            None
+        else
+            usedAutoLoadPath
+    | path -> Some path
+
+let private saveSnapshotAtomically (path: string) (jit: JitCompiler) (repoRoot: string) =
+    let dir = System.IO.Path.GetDirectoryName(path)
+    if not (String.IsNullOrEmpty dir) then
+        System.IO.Directory.CreateDirectory(dir) |> ignore
+    let tmpPath =
+        sprintf "%s.%d.tmp" path System.Environment.ProcessId
+    try
+        if System.IO.File.Exists(tmpPath) then
+            System.IO.File.Delete(tmpPath)
+        let bytes = Js.Runtime.Snapshot.save tmpPath jit repoRoot
+        System.IO.File.Move(tmpPath, path, true)
+        bytes
+    finally
+        if System.IO.File.Exists(tmpPath) then
+            try System.IO.File.Delete(tmpPath) with _ -> ()
+
+let private saveSnapshotAtomicallyWithRuntimeExtension
+    (path: string)
+    (jit: JitCompiler)
+    (repoRoot: string)
+    (extension: Js.Runtime.Snapshot.RuntimeExtension)
+    =
+    let dir = System.IO.Path.GetDirectoryName(path)
+    if not (String.IsNullOrEmpty dir) then
+        System.IO.Directory.CreateDirectory(dir) |> ignore
+    let tmpPath =
+        sprintf "%s.%d.tmp" path System.Environment.ProcessId
+    try
+        if System.IO.File.Exists(tmpPath) then
+            System.IO.File.Delete(tmpPath)
+        let bytes = Js.Runtime.Snapshot.saveWithRuntimeExtension tmpPath jit repoRoot (Some extension)
+        System.IO.File.Move(tmpPath, path, true)
+        bytes
+    finally
+        if System.IO.File.Exists(tmpPath) then
+            try System.IO.File.Delete(tmpPath) with _ -> ()
+
 let private fullQuoteLangBrowserDomEnabled () =
     if Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
         true
@@ -231,6 +309,60 @@ let private fullQuoteLangBrowserDomEnabled () =
         elif envValueIsExplicitTrue configured then true
         else true
 
+let private snapshotPropNameStringCache () =
+    Js.Compile.Compile.getPropNameStringCache()
+    |> Seq.map (fun kv -> kv.Key, kv.Value)
+    |> Seq.toArray
+
+let private restorePropNameStringCache (entries: (string * int32)[]) =
+    let cache = Js.Compile.Compile.getPropNameStringCache()
+    cache.Clear()
+    for (name, bits) in entries do
+        cache.[name] <- bits
+
+let private captureRuntimeImageFromCurrentWorld () =
+    let heap = Js.Runtime.Heap.get()
+    heap.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
+    let imageAllocPtr = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
+    let imageAllocPtrOffset = int64 imageAllocPtr - int64 heap.HeapBase
+    let imageShapeCount = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
+    let imageValidityCell = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
+    let imageNameSymbols = Js.Runtime.NameSymbols.snapshot()
+    let imagePropNameStringCache = snapshotPropNameStringCache()
+    let imageHeapBytesBase = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.YoungFromBase)
+    let imageHeapBytesOffset = int64 imageHeapBytesBase - int64 Js.Value.Tagged.heapBase
+    let imageHeapBytesLen = int (imageAllocPtr - imageHeapBytesBase)
+    let imageHeapBytes = Array.zeroCreate<byte> imageHeapBytesLen
+    Marshal.Copy(imageHeapBytesBase, imageHeapBytes, 0, imageHeapBytesLen)
+    let imagePermanentBytesBase = heap.PermanentBase
+    let imagePermanentBytesOffset = int64 imagePermanentBytesBase - int64 Js.Value.Tagged.heapBase
+    let imagePermanentBytesLen = heap.PermanentUsed
+    let imagePermanentBytes = Array.zeroCreate<byte> imagePermanentBytesLen
+    if imagePermanentBytesLen > 0 then
+        Marshal.Copy(imagePermanentBytesBase, imagePermanentBytes, 0, imagePermanentBytesLen)
+    let imageContextBytes = Array.zeroCreate<byte> Js.Runtime.Context.ContextSize
+    Marshal.Copy(Js.Runtime.Context.contextPtr, imageContextBytes, 0, imageContextBytes.Length)
+    let imageShapeBytesLen = int (imageShapeCount * int64 Js.Runtime.Context.ShapeDescriptorSize)
+    let imageShapeBytes = Array.zeroCreate<byte> imageShapeBytesLen
+    if imageShapeBytesLen > 0 then
+        Marshal.Copy(nativeint (Js.Compile.Compile.getShapeTableBase()), imageShapeBytes, 0, imageShapeBytesLen)
+    let imageValidityBytesLen = Js.Runtime.Context.getValidityCellSize()
+    let imageValidityBytes = Array.zeroCreate<byte> imageValidityBytesLen
+    Marshal.Copy(Js.Runtime.Context.validityCellPtr, imageValidityBytes, 0, imageValidityBytesLen)
+    runtimeImage <- Some
+        { AllocPtrOffset = imageAllocPtrOffset
+          ShapeCount = imageShapeCount
+          ValidityCell = imageValidityCell
+          NameSymbols = imageNameSymbols
+          PropNameStringCache = imagePropNameStringCache
+          ContextBytes = imageContextBytes
+          HeapBytesOffset = imageHeapBytesOffset
+          HeapBytes = imageHeapBytes
+          PermanentBytesOffset = imagePermanentBytesOffset
+          PermanentBytes = imagePermanentBytes
+          ShapeBytes = imageShapeBytes
+          ValidityBytes = imageValidityBytes }
+
 let private syncCoreGlobalsToGlobalThis () =
     // Global publication is owned by runtime/QuoteLang installers writing
     // shaped properties on globalThis. The old managed globalStore replay path
@@ -239,6 +371,36 @@ let private syncCoreGlobalsToGlobalThis () =
 
 let syncCoreRuntimeGlobalsToGlobalThis () =
     syncCoreGlobalsToGlobalThis ()
+
+let private rebindRuntimeImageContextFields (image: RuntimeImage) =
+    let heap = Js.Runtime.Heap.get()
+    let imageAllocPtr = heap.HeapBase + nativeint image.AllocPtrOffset
+    let youngFromBase = heap.HeapBase + nativeint image.HeapBytesOffset
+    let youngToBase =
+        if youngFromBase = heap.FromSpaceBase() then heap.ToSpaceBase()
+        else heap.FromSpaceBase()
+    Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) imageAllocPtr
+    Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocEnd) (youngFromBase + nativeint heap.SpaceSize)
+    Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.HeapBase) heap.HeapBase
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungFromBase) (int64 youngFromBase)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungToBase) (int64 youngToBase)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungSize) (int64 heap.SpaceSize)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldGenBase) (int64 (heap.OldGenBase()))
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldAllocPtr) (int64 (heap.OldGenBase()))
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldGenEnd) (int64 (heap.OldGenEnd()))
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase) (Js.Compile.Compile.getShapeTableBase())
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ValidityCellBase) (int64 Js.Runtime.Context.validityCellPtr)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CardTableBase) (int64 Js.Runtime.Gc.cardTableBase)
+    Js.Runtime.Context.initNativeHiddenShapeTable()
+    Js.Runtime.Context.initNativeShapeTransitionTable()
+    Js.Runtime.Context.initConsoleOutput()
+    Js.Runtime.Context.initRegexScratch()
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) Js.Compile.Compile.numToStrTrampolineAddr
+    Js.Runtime.Roots.registerGlobalStoreAsGcRoots()
 
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.
 /// The clone gets fresh heap/shape bytes; compiled builtins and trampolines remain shared.
@@ -250,31 +412,37 @@ let private cloneRuntimeImage (_restoreManagedMirrors: bool) =
         // previous mutable world. Builtin/JIT registrations remain shared.
         pageSnippetCache.Clear()
         Js.Compile.BaselineV4.invalidateAllICSlots()
-        Js.Runtime.ObjectDef.clearCachesForTesting()
+        Js.Runtime.ObjectDef.clearPerWorldCaches()
         let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
         Marshal.Copy(image.ContextBytes, 0, Js.Runtime.Context.contextPtr, image.ContextBytes.Length)
         Js.Runtime.Context.initNativeDynamicPropertyTable()
+        Js.Runtime.Context.initNativeHiddenShapeTable()
+        Js.Runtime.Context.initNativeShapeTransitionTable()
+        rebindRuntimeImageContextFields image
         if image.HeapBytes.Length > 0 then
             let heapBase = Js.Value.Tagged.heapBase + nativeint image.HeapBytesOffset
             Marshal.Copy(image.HeapBytes, 0, heapBase, image.HeapBytes.Length)
+        if image.PermanentBytes.Length > 0 then
+            let permanentBase = Js.Value.Tagged.heapBase + nativeint image.PermanentBytesOffset
+            Marshal.Copy(image.PermanentBytes, 0, permanentBase, image.PermanentBytes.Length)
+            Js.Runtime.Heap.get().SyncPermanentUsed(image.PermanentBytes.Length)
         if image.ShapeBytes.Length > 0 then
             Marshal.Copy(image.ShapeBytes, 0, nativeint (Js.Compile.Compile.getShapeTableBase()), image.ShapeBytes.Length)
         if image.ValidityBytes.Length > 0 then
             Js.Runtime.Context.ensureValidityCellCapacity image.ValidityBytes.Length
             Marshal.Copy(image.ValidityBytes, 0, Js.Runtime.Context.validityCellPtr, image.ValidityBytes.Length)
         Js.Compile.Compile.clearShapeTableRange image.ShapeCount oldShapeCount
-        Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) image.AllocPtr
+        let imageAllocPtr = Js.Runtime.Heap.get().HeapBase + nativeint image.AllocPtrOffset
+        Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) imageAllocPtr
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) image.ShapeCount
         Js.Object.Shape.registry.ResetCounter(image.ShapeCount)
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) image.ValidityCell
-        Js.Runtime.Heap.get().SyncWithJitAllocPtr(image.AllocPtr)
-        Js.Runtime.NameSymbols.resetForCurrentWorld()
-        // Managed side tables are not semantic mirrors of the cloned heap.
-        // Keep them empty on new worlds; remaining hidden-carrier users are
-        // page/runtime-local compatibility paths and must recreate their state.
-        Js.Runtime.LegacyManagedRuntime.clearGlobalStore()
-        Js.Runtime.LegacyManagedRuntime.clearWeakMapNativeStores()
-        Js.Runtime.LegacyManagedRuntime.clearHiddenCarriers()
+        Js.Runtime.Heap.get().SyncWithNativeYoungState(
+            Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.YoungFromBase),
+            imageAllocPtr)
+        Js.Runtime.NameSymbols.restore image.NameSymbols
+        restorePropNameStringCache image.PropNameStringCache
+        Js.Runtime.RuntimeWorld.clearNativeRootTableForNewWorld()
 
 let newWorldFromRuntimeImage () =
     cloneRuntimeImage true
@@ -285,9 +453,66 @@ let newWorldFromRuntimeImageNoManagedMirrors () =
 let resetForNavigation () =
     newWorldFromRuntimeImage ()
 
+let recaptureRuntimeImageForCurrentWorld () =
+    captureRuntimeImageFromCurrentWorld ()
+
+let currentRuntimeImageSnapshot () : Js.Runtime.RuntimeImageData.Image =
+    captureRuntimeImageFromCurrentWorld()
+    match runtimeImage with
+    | Some image -> image
+    | None -> failwith "Runtime image was not captured"
+
+let tryGetLoadedRuntimeThunkAddresses () : (string * int64)[] option =
+    loadedRuntimeExtension
+    |> Option.map (fun extension ->
+        extension.Thunks |> Array.map (fun entry -> entry.Label, entry.Address))
+
+let hasLoadedRuntimeExtension () =
+    loadedRuntimeExtension.IsSome
+
+let saveRuntimeSnapshotWithQuoteLangExtension
+    (jit: JitCompiler)
+    (thunks: (string * int64)[])
+    : unit =
+    let explicitPath =
+        match Environment.GetEnvironmentVariable("JS_SNAPSHOT_SAVE") with
+        | null
+        | "" -> None
+        | path -> Some path
+    if Option.isNone explicitPath && loadedRuntimeExtensionApplied then
+        ()
+    else
+        let path =
+            match explicitPath with
+            | Some p -> Some p
+            | None ->
+                if autoSnapshotEnabled() then Some (defaultSnapshotPath (snapshotRepoRoot()))
+                else None
+        match path with
+        | None -> ()
+        | Some snapPath ->
+            try
+                let extension: Js.Runtime.Snapshot.RuntimeExtension =
+                    { FuncTable = Js.Runtime.FuncTable.snapshot()
+                      RuntimeImage = currentRuntimeImageSnapshot()
+                      Thunks =
+                        thunks
+                        |> Array.map (fun (label, address) ->
+                            { Label = label
+                              Address = address }) }
+                let bytes = saveSnapshotAtomicallyWithRuntimeExtension snapPath jit (snapshotRepoRoot()) extension
+                loadedRuntimeExtension <- Some extension
+                loadedRuntimeExtensionApplied <- true
+                eprintfn "[snapshot] wrote QuoteLang runtime extension (%d thunks, %d bytes) to %s"
+                    thunks.Length bytes snapPath
+            with ex ->
+                eprintfn "[snapshot] QuoteLang runtime extension save failed: %s" ex.Message
+
 let resetEngineForTesting () =
     globalTestJit <- None
     runtimeImage <- None
+    loadedRuntimeExtension <- None
+    loadedRuntimeExtensionApplied <- false
     pageSnippetCache.Clear()
     pendingProgramResultTexts.Clear()
     programResultTexts.Clear()
@@ -308,9 +533,7 @@ let resetEngineForTesting () =
     Js.Compile.JsToHL.clearPermanentStringCacheForTesting()
     Js.Runtime.ObjectDef.clearCachesForTesting()
     Js.Runtime.ObjectDef.resetRegisteredPrototypesForTesting()
-    Js.Runtime.LegacyManagedRuntime.clearGlobalStore()
-    Js.Runtime.LegacyManagedRuntime.clearHiddenCarriers()
-    Js.Runtime.LegacyManagedRuntime.clearWeakMapNativeStores()
+    Js.Runtime.RuntimeWorld.clearNativeRootTableForNewWorld()
 
 /// Initialize JIT and heap for tests
 let ensureJitInitialized() =
@@ -318,21 +541,19 @@ let ensureJitInitialized() =
     | Some jit -> jit
     | None ->
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        // Try to load a snapshot first.  Returns Some loaded if a valid
-        // JS_SNAPSHOT_LOAD env var pointed at a fresh snapshot; None
-        // otherwise (file missing, magic/version mismatch, or stale source
-        // hash).  Caller should catch all exceptions and fall back.
+        // Try to load a snapshot first.  Explicit JS_SNAPSHOT_LOAD wins;
+        // otherwise an automatic repo-local cache is used unless
+        // JS_SNAPSHOT_AUTO=0.  The snapshot validates its source hash before
+        // restoring any JIT state, so stale caches fall back to slow init.
+        let repoRoot = snapshotRepoRoot()
+        let snapshotLoadPath = configuredSnapshotLoadPath()
         let snapshotLoaded =
-            match System.Environment.GetEnvironmentVariable("JS_SNAPSHOT_LOAD") with
-            | null | "" -> None
-            | snapPath ->
+            match snapshotLoadPath with
+            | None -> None
+            | Some (snapPath, _isAuto) ->
                 if not (System.IO.File.Exists(snapPath)) then None
                 else
                     try
-                        let repoRoot =
-                            match System.Environment.GetEnvironmentVariable("JS_SNAPSHOT_REPO_ROOT") with
-                            | null | "" -> System.IO.Directory.GetCurrentDirectory()
-                            | r -> r
                         let loaded = Js.Runtime.Snapshot.load snapPath repoRoot
                         eprintfn "[snapshot] loaded %s" snapPath
                         Some loaded
@@ -343,20 +564,22 @@ let ensureJitInitialized() =
             match snapshotLoaded with
             | Some loaded -> loaded.Jit
             | None -> new JitCompiler(256 * 1024 * 1024)  // 256 MB
+        loadedRuntimeExtension <- snapshotLoaded |> Option.bind (fun loaded -> loaded.RuntimeExtension)
+        loadedRuntimeExtensionApplied <- false
         if Js.Runtime.Heap.globalHeap.IsNone then
             // Larger default heap reduces GC pressure in large benchmark programs.
             // Override with JS_HEAP_SIZE_MB to force smaller heaps while debugging GC.
             Js.Runtime.Heap.init(getConfiguredHeapSizeBytes ())
         initHeapState()
         // Snapshot covers only the slow JIT-compile artifacts (compiled
-        // builtins, IC slow path, GC trampoline, TypeError stub).  Heap,
-        // Context, shape table, validity cells, and compatibility state
-        // (Shape.registry, hidden carriers, ...) are populated
-        // by the cheap prelude (~120 ms) re-running on a fresh heap below.
+        // builtins, IC slow path, GC trampoline, TypeError stub). Heap, context,
+        // shape table, and validity cells are populated by the runtime image or
+        // by the bootstrap path below.
         // Browser-mode inline scripts can trigger many dynamic compiles in one process.
         // Keep a larger executable region to avoid JIT code-space exhaustion.
         let t0 = sw.ElapsedMilliseconds
         let fullQuoteLangBrowserDom = fullQuoteLangBrowserDomEnabled()
+        let useLoadedRuntimeExtension = loadedRuntimeExtension.IsSome
 
         // GC must be compiled before the builtin batch so allocPtr() sites inside
         // builtins emit the real slow path instead of a raw R12 read.
@@ -367,8 +590,9 @@ let ensureJitInitialized() =
         // land at the same offsets as at save time).
         if snapshotLoaded.IsNone then
             Js.Compile.Compile.initializeGC(jit)
-        Js.Runtime.SpecBuiltins.initTypeofStrings (Js.Runtime.Heap.get())
-        if snapshotLoaded.IsNone then
+        if not useLoadedRuntimeExtension then
+            Js.Runtime.SpecBuiltins.initTypeofStrings (Js.Runtime.Heap.get())
+        if snapshotLoaded.IsNone && not useLoadedRuntimeExtension then
             // Initialize builtin registry (all builtins compiled in one batch)
             Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register
         let t1 = sw.ElapsedMilliseconds
@@ -383,15 +607,21 @@ let ensureJitInitialized() =
         // Legacy float-to-string managed trampoline reads/writes JIT heap state.
         // The full QuoteLang browser runtime must stay on JIT-side formatting
         // until the replacement primitive-buffer formatter is installed.
-        if not fullQuoteLangBrowserDom then
+        if not fullQuoteLangBrowserDom && not useLoadedRuntimeExtension then
             Js.Compile.Compile.initNumToStrTrampoline jit
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) Js.Compile.Compile.numToStrTrampolineAddr
-        // Initialize lazy compilation (stubs + compiledCountNative builtin)
-        Js.Compile.Compile.initLazyCompilation jit
-        // Initialize dynamic compilation (new Function("...") support)
-        Js.Compile.Compile.initDynCompile jit
-        // Initialize dynamic import (import() expression support)
-        Js.Compile.Compile.initDynImport jit
+        if not useLoadedRuntimeExtension then
+            // Initialize lazy compilation (stubs + compiledCountNative builtin)
+            Js.Compile.Compile.initLazyCompilation jit
+            // Initialize dynamic compilation (new Function("...") support)
+            Js.Compile.Compile.initDynCompile jit
+            // Initialize dynamic import (import() expression support)
+            Js.Compile.Compile.initDynImport jit
+        else
+            // Runtime-extension snapshots skip the core QuoteLang prelude, so
+            // refresh process-local managed callback stubs used by the restored
+            // runtime heap and patch the snapshot entry points to jump to them.
+            Js.Runtime.ObjectDef.registerProcessLocalRuntimePrimitives jit
         // Full QuoteLang DOM uses browser_dom_* primitives and JIT-owned DOM
         // objects; raw `bridge_*` managed callbacks are no longer installed
         // by runtime startup.
@@ -405,9 +635,8 @@ let ensureJitInitialized() =
         // (Shape.registry, hidden carriers, ...) — those
         // would otherwise have to be pickled into the snapshot and replayed,
         // which is brittle.  So we always run it, snapshot or not.
-        let gtBeforePrelude =
-            Js.Runtime.LegacyManagedRuntime.initGlobalThis() |> ignore
-            let gt = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+        if not useLoadedRuntimeExtension then
+            Js.Runtime.RuntimeWorld.initGlobalThis() |> ignore
             Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
             Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
             Js.Runtime.ObjectDef.installRegisteredPrototypes jit
@@ -416,64 +645,49 @@ let ensureJitInitialized() =
             Js.Runtime.ObjectDef.installArrayPushOverride jit
             syncCoreGlobalsToGlobalThis ()
             Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
-            gt
         // Publish native root-table context fields for temporary/persistent roots.
         Js.Runtime.Roots.registerGlobalStoreAsGcRoots()
-        // Capture TypeErrorUndefined value for throw instrumentation
-        let teUndefVal = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue)
-        Js.IR.LowCodeGen.setTypeErrorUndefValue teUndefVal
+        if not useLoadedRuntimeExtension then
+            // Capture TypeErrorUndefined value for throw instrumentation
+            let teUndefVal = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue)
+            Js.IR.LowCodeGen.setTypeErrorUndefValue teUndefVal
         let t3 = sw.ElapsedMilliseconds
 
         eprintfn "[init] heap+jit=%dms builtins=%dms ic=%dms prelude=%dms total=%dms"
             t0 (t1-t0) (t2-t1) (t3-t2) t3
 
-        // Optional: dump a post-init snapshot to disk (env var JS_SNAPSHOT_SAVE=<path>).
-        // Useful for dev iteration — see js/Runtime/Snapshot.fs for the format
-        // and load-side roadmap (load is TODO).
-        match System.Environment.GetEnvironmentVariable("JS_SNAPSHOT_SAVE") with
-        | null | "" -> ()
-        | snapPath ->
+        match loadedRuntimeExtension with
+        | Some extension ->
+            Js.Runtime.FuncTable.restore extension.FuncTable
+            runtimeImage <- Some extension.RuntimeImage
+            loadedRuntimeExtensionApplied <- true
+            eprintfn "[snapshot] restored QuoteLang runtime extension thunks=%d" extension.Thunks.Length
+        | None -> ()
+
+        // Save a post-init code snapshot for the next process. Explicit
+        // JS_SNAPSHOT_SAVE wins; otherwise only populate the automatic cache
+        // after a slow init or stale/missing auto-load path.
+        let usedAutoLoadPath =
+            match snapshotLoadPath with
+            | Some (path, true) -> Some path
+            | _ -> None
+        match configuredSnapshotSavePath snapshotLoaded.IsSome usedAutoLoadPath with
+        | None -> ()
+        | Some snapPath ->
             try
-                let repoRoot =
-                    match System.Environment.GetEnvironmentVariable("JS_SNAPSHOT_REPO_ROOT") with
-                    | null | "" -> System.IO.Directory.GetCurrentDirectory()
-                    | r -> r
-                let bytes = Js.Runtime.Snapshot.save snapPath jit repoRoot
+                let bytes = saveSnapshotAtomically snapPath jit repoRoot
                 eprintfn "[snapshot] wrote %d bytes to %s" bytes snapPath
             with ex ->
                 eprintfn "[snapshot] save failed: %s" ex.Message
 
         // Capture the initialized runtime image. Page worlds clone this image;
         // compiled builtin/trampoline code is shared outside the JS heap.
-        let heap = Js.Runtime.Heap.get()
-        heap.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
-        let imageAllocPtr = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
-        let imageShapeCount = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
-        let imageValidityCell = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
-        let imageHeapBytesBase = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.YoungFromBase)
-        let imageHeapBytesOffset = int64 imageHeapBytesBase - int64 Js.Value.Tagged.heapBase
-        let imageHeapBytesLen = int (imageAllocPtr - imageHeapBytesBase)
-        let imageHeapBytes = Array.zeroCreate<byte> imageHeapBytesLen
-        Marshal.Copy(imageHeapBytesBase, imageHeapBytes, 0, imageHeapBytesLen)
-        let imageContextBytes = Array.zeroCreate<byte> Js.Runtime.Context.ContextSize
-        Marshal.Copy(Js.Runtime.Context.contextPtr, imageContextBytes, 0, imageContextBytes.Length)
-        let imageShapeBytesLen = int (imageShapeCount * int64 Js.Runtime.Context.ShapeDescriptorSize)
-        let imageShapeBytes = Array.zeroCreate<byte> imageShapeBytesLen
-        if imageShapeBytesLen > 0 then
-            Marshal.Copy(nativeint (Js.Compile.Compile.getShapeTableBase()), imageShapeBytes, 0, imageShapeBytesLen)
-        let imageValidityBytesLen = Js.Runtime.Context.getValidityCellSize()
-        let imageValidityBytes = Array.zeroCreate<byte> imageValidityBytesLen
-        Marshal.Copy(Js.Runtime.Context.validityCellPtr, imageValidityBytes, 0, imageValidityBytesLen)
-        runtimeImage <- Some
-            { AllocPtr = imageAllocPtr
-              ShapeCount = imageShapeCount
-              ValidityCell = imageValidityCell
-              ContextBytes = imageContextBytes
-              HeapBytesOffset = imageHeapBytesOffset
-              HeapBytes = imageHeapBytes
-              ShapeBytes = imageShapeBytes
-              ValidityBytes = imageValidityBytes }
+        if not loadedRuntimeExtensionApplied then
+            captureRuntimeImageFromCurrentWorld()
         newWorldFromRuntimeImage()
+        let teUndefVal = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue)
+        if teUndefVal <> 0L then
+            Js.IR.LowCodeGen.setTypeErrorUndefValue teUndefVal
         globalTestJit <- Some jit
         jit
 
@@ -546,6 +760,9 @@ let private clearProgramRuntimeScratchRoots () =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot1) 0L
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot2) 0L
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3) 0L
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot4) 0L
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot5) 0L
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot6) 0L
 
 let private runProgramStringThunk (label: string) (thunk: Js.Compile.Compile.CompiledFuncWithHeap) (roots: int64 array) =
     if roots.Length > 4 then
@@ -581,6 +798,70 @@ let globalPropertyToString (name: string) =
     let thunk = getProgramGlobalStringThunk jit
     runProgramStringThunk "program-global-to-string" thunk [| int64 jsUndefined; nameBits |]
 
+let runHiddenShapeSelfTestForTesting () =
+    let jit = ensureJitInitialized()
+    let valueExpr =
+        <@
+            let obj = Js.QuoteLang.JsHeap.newObject()
+            let readSparse target =
+                Js.QuoteLang.JsHeap.hiddenGet target 4096L
+            Js.QuoteLang.JsHeap.hiddenSet obj 4096L (Js.QuoteLang.JsHeap.int 41L) |> ignore
+            let beforeTransition = readSparse obj
+            Js.QuoteLang.JsHeap.hiddenSet obj 2L (Js.QuoteLang.JsHeap.int 7L) |> ignore
+            Js.QuoteLang.JsHeap.hiddenSet obj 8191L (Js.QuoteLang.JsHeap.int 9L) |> ignore
+            let afterTransition = readSparse obj
+            let obj2 = Js.QuoteLang.JsHeap.newObject()
+            Js.QuoteLang.JsHeap.hiddenSet obj2 4096L (Js.QuoteLang.JsHeap.int 104L) |> ignore
+            Js.QuoteLang.JsHeap.hiddenSet obj2 2L (Js.QuoteLang.JsHeap.int 8L) |> ignore
+            Js.QuoteLang.JsHeap.hiddenSet obj2 8191L (Js.QuoteLang.JsHeap.int 10L) |> ignore
+            let sameShapeFastPath = readSparse obj2
+            let hiddenShapeFunction (_thisArg: Js.QuoteLang.JsHeap.Value) =
+                Js.QuoteLang.JsHeap.undefined()
+            let fn =
+                Js.QuoteLang.JsHeap.functionValue
+                    hiddenShapeFunction
+                    (Js.QuoteLang.JsHeap.nameLiteral "hiddenShapeFunction")
+            Js.QuoteLang.JsHeap.hiddenSet fn 4096L (Js.QuoteLang.JsHeap.int 88L) |> ignore
+            Js.QuoteLang.JsHeap.set
+                fn
+                (Js.QuoteLang.JsHeap.nameLiteral "4096")
+                (Js.QuoteLang.JsHeap.stringLiteral "public-fn")
+            |> ignore
+            Js.QuoteLang.JsHeap.set
+                obj
+                (Js.QuoteLang.JsHeap.nameLiteral "4096")
+                (Js.QuoteLang.JsHeap.stringLiteral "public")
+            |> ignore
+            let colon = Js.QuoteLang.JsHeap.stringLiteral ":"
+            let a = Js.QuoteLang.JsHeap.toString beforeTransition
+            let b = Js.QuoteLang.JsHeap.toString (Js.QuoteLang.JsHeap.hiddenGet obj 2L)
+            let c = Js.QuoteLang.JsHeap.toString (Js.QuoteLang.JsHeap.hiddenGet obj 8191L)
+            let again = Js.QuoteLang.JsHeap.toString afterTransition
+            let fastPath = Js.QuoteLang.JsHeap.toString sameShapeFastPath
+            let missing = Js.QuoteLang.JsHeap.toString (Js.QuoteLang.JsHeap.hiddenGet obj 123456L)
+            let publicValue =
+                Js.QuoteLang.JsHeap.toString
+                    (Js.QuoteLang.JsHeap.get obj (Js.QuoteLang.JsHeap.nameLiteral "4096"))
+            let functionHidden =
+                Js.QuoteLang.JsHeap.toString
+                    (Js.QuoteLang.JsHeap.hiddenGet fn 4096L)
+            let functionPublic =
+                Js.QuoteLang.JsHeap.toString
+                    (Js.QuoteLang.JsHeap.get fn (Js.QuoteLang.JsHeap.nameLiteral "4096"))
+            let mutable result = a
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat colon b)
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat colon c)
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat colon again)
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat colon fastPath)
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat colon missing)
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat colon publicValue)
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat colon functionHidden)
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat colon functionPublic)
+            result
+        @>
+    let thunk = compileProgramThunk jit "hidden-shape-self-test" (emitProgramResultTextQuotation valueExpr)
+    runProgramStringThunk "hidden-shape-self-test" thunk [||]
+
 let private runBits (code: string) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
@@ -604,9 +885,6 @@ let run (code: string) : JsValue =
 /// Run JavaScript code and stringify the result inside GC-mode QuoteLang.
 let runToString (code: string) : string =
     valueBitsToString (runBits code)
-
-let debugRawValueBitsToStringForTesting (bits: int64) : string =
-    valueBitsToString bits
 
 /// Run a JS module file (with import/export) and its dependency graph.
 /// Resolves relative imports from the filesystem.
@@ -670,10 +948,8 @@ let private runPageScriptCoreBits (syncManagedCoreGlobals: bool) (code: string) 
     let sw = if traceTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
     if traceTiming then
         eprintfn "[runPageScript] compile-start len=%d" code.Length
-    Js.Runtime.LegacyManagedRuntime.repairGlobalThisForwarding()
     if syncManagedCoreGlobals then
         syncCoreGlobalsToGlobalThis ()
-    Js.Runtime.LegacyManagedRuntime.repairGlobalThisForwarding()
     pageSnippetCache.Clear()
     let func =
         if code.Length <= 8192 then
@@ -714,12 +990,15 @@ let runPageScriptToString (code: string) : string =
 let runPageScriptNoCoreGlobalSyncToString (code: string) : string =
     valueBitsToString (runPageScriptCoreBits false code)
 
-let runPageScriptForEffectsNoManagedRepair (code: string) : unit =
+let runPageScriptForEffectsNoManagedRepairTimed (code: string) : PageScriptExecutionTiming =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
     withBaselineExecutionTimeout (sprintf "page-script/effects len=%d" code.Length) (fun () ->
     let traceTiming = shouldTraceRunPageScriptTiming()
     let sw = if traceTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+    let totalStart = System.Diagnostics.Stopwatch.GetTimestamp()
+    let shapeBefore = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+    let transitionsBefore = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
     if traceTiming then
         eprintfn "[runPageScript/effects] compile-start len=%d" code.Length
     pageSnippetCache.Clear()
@@ -728,18 +1007,44 @@ let runPageScriptForEffectsNoManagedRepair (code: string) : unit =
             [ "JS_BASELINE_V4", Some "1"
               "JS_BASELINE_V4_FAIL_UNSUPPORTED", Some "1" ]
             (fun () -> Js.Compile.Compile.compilePageScriptNoGlobalConstFold jit code)
+    let compileDone = System.Diagnostics.Stopwatch.GetTimestamp()
+    let shapeAfterCompile = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+    let transitionsAfterCompile = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript/effects] compile-done len=%d elapsed=%dms" code.Length ms
+    let lazyBeforeExec = Js.Compile.BaselineV4.readBaselineV4LazyCompileMetrics()
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript/effects] exec-start len=%d elapsed=%dms" code.Length ms
     Js.Compile.Compile.runWithHeapNamed (sprintf "page-script/effects len=%d" code.Length) func |> ignore
+    let execDone = System.Diagnostics.Stopwatch.GetTimestamp()
+    let shapeAfterExec = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+    let transitionsAfterExec = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
+    let lazyAfterExec = Js.Compile.BaselineV4.readBaselineV4LazyCompileMetrics()
+    let lazyCompileTicks = lazyAfterExec.Ticks - lazyBeforeExec.Ticks
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
-        eprintfn "[runPageScript/effects] exec-done len=%d elapsed=%dms" code.Length ms))
+        eprintfn "[runPageScript/effects] exec-done len=%d elapsed=%dms" code.Length ms
+    let freq = System.Diagnostics.Stopwatch.Frequency
+    {
+        CompileMs = (compileDone - totalStart) * 1000L / freq
+        ExecMs = (execDone - compileDone) * 1000L / freq
+        TotalMs = (execDone - totalStart) * 1000L / freq
+        LazyCompileMs = Js.Compile.BaselineV4.lazyCompileTicksToMs lazyCompileTicks
+        LazyCompileCount = lazyAfterExec.Count - lazyBeforeExec.Count
+        ShapeBefore = shapeBefore
+        ShapeAfterCompile = shapeAfterCompile
+        ShapeAfterExec = shapeAfterExec
+        ShapeTransitionsBefore = transitionsBefore
+        ShapeTransitionsAfterCompile = transitionsAfterCompile
+        ShapeTransitionsAfterExec = transitionsAfterExec
+    }))
+
+let runPageScriptForEffectsNoManagedRepair (code: string) : unit =
+    runPageScriptForEffectsNoManagedRepairTimed code |> ignore
 
 /// Demo: Parser
 let demoParser() =
@@ -1841,8 +2146,12 @@ let testLevel16() =
     // startsWith / endsWith
     test "String startsWith true" "\"hello\".startsWith('he')" "true"
     test "String startsWith false" "\"hello\".startsWith('lo')" "false"
+    test "String startsWith empty" "\"hello\".startsWith('')" "true"
+    test "String startsWith too long" "\"hello\".startsWith('hello!')" "false"
     test "String endsWith true" "\"hello\".endsWith('lo')" "true"
     test "String endsWith false" "\"hello\".endsWith('he')" "false"
+    test "String endsWith empty" "\"hello\".endsWith('')" "true"
+    test "String endsWith too long" "\"hello\".endsWith('hello!')" "false"
 
     // repeat
     test "String repeat" "\"ab\".repeat(3)" "ababab"
@@ -2187,6 +2496,7 @@ let testLevel21() =
     // in operator
     test "In found" "'x' in {x: 1}" "true"
     test "In missing" "'y' in {x: 1}" "false"
+    test "In function static accessor" "function C(){}; Object.defineProperty(C, 'template', { get: function(){ return 7; }, enumerable: true }); ('template' in C) + ':' + C.template" "true:7"
 
     // Labeled break
     test "Labeled break" "var r=0; outer: for(var i=0;i<3;i++){for(var j=0;j<3;j++){if(j==1) break outer; r++}} r" "1"
@@ -2307,6 +2617,8 @@ let testLevel24() =
 
     // Destructuring assignment
     test "Destruct assign" "var a, b; [a, b] = [1, 2]; a + b" "3"
+    test "Destruct assign obj defaults" "var D, z; ({V1w:D=!1,Sk3:z=!0}={}); D + ':' + z" "false:true"
+    test "Destruct assign obj values" "var D, z; ({V1w:D=!1,Sk3:z=!0}={V1w:1,Sk3:0}); D + ':' + z" "1:0"
 
     printfn "  Level 24: %d/%d passed" passed total
     (passed, total)
@@ -2411,6 +2723,11 @@ let testLevel26() =
 
     // Word boundary
     test "Word boundary" "/\\bworld\\b/.test('hello world')" "true"
+
+    // Unicode property escapes and literal braces in grouped token parsers
+    test "Regex unicode prop N" "/\\p{N}/u.test('5') + ':' + /\\P{N}/u.test('5') + ':' + /\\P{N}/u.test('x') + ':' + /\\p{N}/u.test('\\u0661')" "true:false:true:true"
+    test "Regex XRegExp token" "var m = /\\\\([pP])(?:{(\\^?)([^}]*)}|([A-Za-z]))/.exec('\\\\P{N}'); [m[0], m[1], m[2], m[3], m[4]].join(',')" "\\P{N},P,,N,"
+    test "Regex group literal brace" "var a = /(?:{(\\^?)([^}]*)}|([A-Za-z]))/.exec('{N}'); var b = /(?:a|{2})/.exec('{2}'); [a[0], a[1], a[2], a[3], b[0]].join(',')" "{N},,N,,{2}"
 
     printfn "  Level 26: %d/%d passed" passed total
     (passed, total)
@@ -3854,12 +4171,20 @@ let testLevel56() =
     test "super method" "class A { greet() { return 'hello'; } } class B extends A { greet() { return super.greet() + ' world'; } } new B().greet()" "hello world"
     // Static method
     test "static method" "class MathUtil { static add(a,b) { return a+b; } } MathUtil.add(3,4)" "7"
+    test "function static proto chain" "(function(){function K(R,U){R.prototype=Object.create(U.prototype);R.prototype.constructor=R;Object.setPrototypeOf(R,U);} function A(){} A.finalize=function(){return 7}; function B(){} K(B,A); function C(){} K(C,B); return C.finalize();})()" "7"
+    test "polymer adapter finalize chain" "(function(){function K(R,U){R.prototype=Object.create(U.prototype);R.prototype.constructor=R;Object.setPrototypeOf(R,U);} function HTMLElement(){} function Data(){} K(Data,HTMLElement); Data.finalize=function(){return 'ok'}; function A(){this._initializeProperties();return this} K(A,Data); A.prototype._initializeProperties=function(){this.hit=this.constructor.finalize()}; function B(){return A.call(this)||this} K(B,A); var c=B.prototype; var g=function(){Object.setPrototypeOf(this,c);return B.call(this)}; var el={}; g.call(el); return el.hit+':'+String(B.finalize===Data.finalize);})()" "ok:true"
+    test "polymer copied constructor finalize chain" "(function(){function CkD(p){function F(){} F.prototype=p; return new F;} function K(R,U){R.prototype=CkD(U.prototype);R.prototype.constructor=R;Object.setPrototypeOf(R,U);R.superClass_=U.prototype;} function HTMLElement(){} function Data(){} K(Data,HTMLElement); Data.finalize=function(){return 'ok'}; function Base(){this._initializeProperties();return this} K(Base,Data); Base.prototype._initializeProperties=function(){this.hit=this.constructor.finalize()}; function Source(){} K(Source,Base); Source.prototype.foo=function(){return 1}; function Generated(){return Base.apply(this,arguments)||this} K(Generated,Base); Object.defineProperty(Generated.prototype,'constructor',Object.getOwnPropertyDescriptor(Source.prototype,'constructor')); var el={}; Object.setPrototypeOf(el,Generated.prototype); Base.call(el); return el.hit+':'+(el.constructor===Source)+':'+typeof Source.finalize+':'+String(Object.getOwnPropertyDescriptor(Generated,'finalize'));})()" "ok:true:function:undefined"
+    test "function inherited statics not own" "(function(){function A(){} A.answer=42; function B(){} Object.setPrototypeOf(B,A); return B.answer+':'+('answer' in B)+':'+Object.prototype.hasOwnProperty.call(B,'answer')+':'+String(Object.getOwnPropertyDescriptor(B,'answer'))+':'+Object.keys(B).indexOf('__proto__')+':'+Object.getOwnPropertyNames(B).indexOf('__proto__')+':'+Object.prototype.hasOwnProperty.call(B,'__proto__')+':'+String(Object.getOwnPropertyDescriptor(B,'__proto__'));})()" "42:true:false:undefined:-1:-1:false:undefined"
     // Getter in class
     test "class getter" "class C { constructor(v) { this._v = v; } get val() { return this._v * 2; } } new C(5).val" "10"
     // Multiple instances share prototype
     test "class shared proto" "class C { m() { return 42; } } var a = new C(); var b = new C(); a.m === b.m" "true"
     // instanceof
     test "instanceof" "class A {} class B extends A {} var b = new B(); (b instanceof B) + ',' + (b instanceof A)" "true,true"
+    // Member-expression extends and new.target.prototype, both used by current YouTube player scripts
+    test "member extends" "var ns = {A: class { constructor() { this.a = 1; } }}; class B extends ns.A { constructor() { super(); this.b = 2; } } var x = new B(); x.a + ':' + x.b + ':' + (x instanceof ns.A)" "1:2:true"
+    test "new target prototype" "(function(){class A { constructor() { this.same = new.target.prototype === A.prototype; } } return new A().same;})()" "true"
+    test "new target set prototype" "(function(){class E extends Error { constructor() { super('x'); Object.setPrototypeOf(this, new.target.prototype); } } return new E() instanceof E;})()" "true"
     // Class with computed method (DISABLED - segfaults)
     // test "class computed" "var name = 'foo'; class C { [name]() { return 99; } } new C().foo()" "99"
     // toString override
@@ -3980,6 +4305,7 @@ let testLevel59() =
     // Object.defineProperty
     test "defineProperty" "var o = {}; Object.defineProperty(o, 'x', {value: 42, enumerable: true}); o.x" "42"
     test "defineProperty getter descriptor" "var f = function(){ return 7; }; var o = {}; Object.defineProperty(o, 'x', { get: f, enumerable: true }); var d = Object.getOwnPropertyDescriptor(o, 'x'); (d.get === f) + ',' + d.enumerable + ',' + o.x" "true,true,7"
+    test "function static accessor hasOwn" "function C(){}; Object.defineProperty(C, 'template', { get: function(){ return 7; }, enumerable: true }); Object.prototype.hasOwnProperty.call(C, 'template') + ':' + ('template' in C)" "true:true"
     test "defineProperty setter descriptor" "var v = 0; var s = function(x){ v = x; }; var o = {}; Object.defineProperty(o, 'x', { set: s }); var d = Object.getOwnPropertyDescriptor(o, 'x'); o.x = 5; (d.set === s) + ',' + String(d.get) + ',' + v" "true,undefined,5"
     test "defineProperty accessor replace data" "var f = function(){ return 9; }; var o = {}; Object.defineProperty(o, 'x', { get: f, configurable: true }); Object.defineProperty(o, 'x', { value: 3, enumerable: true }); var d = Object.getOwnPropertyDescriptor(o, 'x'); d.value + ',' + d.writable + ',' + String(d.get)" "3,false,undefined"
     // defineProperty non-enum

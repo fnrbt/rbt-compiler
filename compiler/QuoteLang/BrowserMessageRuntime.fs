@@ -53,12 +53,12 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
 
         and messageQueue () =
             let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__qlMessageChannelQueue")
+            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.messageChannelQueue
             if usable existing then
                 existing
             else
                 let queue = JsHeap.newArray 0L
-                JsHeap.set globalObj (JsHeap.nameLiteral "__qlMessageChannelQueue") queue |> ignore
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.messageChannelQueue queue |> ignore
                 queue
 
         and makeMessageEvent (data: JsHeap.Value) (target: JsHeap.Value) =
@@ -81,7 +81,7 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             let globalObj = ensureGlobalAliases()
             let queue = messageQueue()
             let len = JsHeap.arrayLength queue
-            JsHeap.set globalObj (JsHeap.nameLiteral "__qlMessageChannelQueue") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.messageChannelQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
                 let record = JsHeap.arrayGetIndex queue i
@@ -99,14 +99,14 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and portClose (thisArg: JsHeap.Value) =
-            JsHeap.set thisArg (JsHeap.nameLiteral "__closed") (JsHeap.bool true) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.messagePortClosed (JsHeap.bool true) |> ignore
             JsHeap.undefined()
 
         and portPostMessage (thisArg: JsHeap.Value) (data: JsHeap.Value) =
-            if JsHeap.get thisArg (JsHeap.nameLiteral "__closed") = JsHeap.bool true then
+            if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.messagePortClosed = JsHeap.bool true then
                 JsHeap.undefined()
             else
-                queueDelivery (JsHeap.get thisArg (JsHeap.nameLiteral "peerPort")) data
+                queueDelivery (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.messagePortPeer) data
 
         and reportError (arrowThis: JsHeap.Value) (error: JsHeap.Value) =
             let globalObj = ensureGlobalAliases()
@@ -119,19 +119,21 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and createPort () =
-            JsObjectDef.defineDefault<MessagePortBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "onmessage") (JsHeap.null_())
-                JsObjectDef.data (JsHeap.nameLiteral "__closed") (JsHeap.bool false)
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "close") (JsHeap.nameLiteral "MessagePort.close") portClose
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "postMessage") (JsHeap.nameLiteral "MessagePort.postMessage") portPostMessage
-            ]
-            |> JsObjectDef.value
+            let port =
+                JsObjectDef.defineDefault<MessagePortBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "onmessage") (JsHeap.null_())
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "close") (JsHeap.nameLiteral "MessagePort.close") portClose
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "postMessage") (JsHeap.nameLiteral "MessagePort.postMessage") portPostMessage
+                ]
+                |> JsObjectDef.value
+            JsHeap.hiddenSet port JsHeap.HiddenSlot.messagePortClosed (JsHeap.bool false) |> ignore
+            port
 
         and messageChannelCtor (thisArg: JsHeap.Value) =
             let port1 = createPort()
             let port2 = createPort()
-            JsHeap.defineOwnData port1 (JsHeap.nameLiteral "peerPort") port2 |> ignore
-            JsHeap.defineOwnData port2 (JsHeap.nameLiteral "peerPort") port1 |> ignore
+            JsHeap.hiddenSet port1 JsHeap.HiddenSlot.messagePortPeer port2 |> ignore
+            JsHeap.hiddenSet port2 JsHeap.HiddenSlot.messagePortPeer port1 |> ignore
             JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "port1") port1 |> ignore
             JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "port2") port2 |> ignore
             thisArg

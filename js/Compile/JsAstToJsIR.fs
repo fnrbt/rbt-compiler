@@ -2,6 +2,7 @@ module Js.Compile.JsAstToJsIR
 
 module AST = Js.Lang.Ast
 module JIR = Js.Compile.JsIR
+open System.Collections.Generic
 
 exception UnsupportedJsIrLowering of string
 
@@ -91,15 +92,17 @@ let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
     { scope with Bound = bound; Lexical = lexical }
 
 let rec private lexicalNamesInStmtList (stmts: AST.Stmt list) =
-    let rec namesInStmt = function
+    let seen = HashSet<string>(System.StringComparer.Ordinal)
+    let names = ResizeArray<string>()
+    let add name =
+        if seen.Add name then names.Add name
+    let rec walkStmt = function
         | AST.SLet(name, _)
-        | AST.SConst(name, _) -> [name]
-        | AST.SSeq stmts -> lexicalNamesInStmtList stmts
-        | _ -> []
-    stmts
-    |> Seq.collect namesInStmt
-    |> Seq.distinct
-    |> Seq.toList
+        | AST.SConst(name, _) -> add name
+        | AST.SSeq stmts -> stmts |> List.iter walkStmt
+        | _ -> ()
+    stmts |> List.iter walkStmt
+    List.ofSeq names
 
 let private collectFunctionScopedNamesInBody (stmts: AST.Stmt list) : Set<string> =
     let names = ResizeArray<string>()
@@ -282,23 +285,26 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.ECall(_, args) when hasSpreadArgs args ->
         lowerExpr scope (desugarSpreadCallAst (match expr with | AST.ECall(callee, _) -> callee | _ -> failwith "unreachable") args)
     | AST.ECall(AST.EProperty(obj, name), args) ->
+        let loweredObj = lowerExpr scope obj
         JIR.ECall(
-            JIR.ERead(lowerExpr scope obj, JIR.Named name, false),
-            Some(lowerExpr scope obj),
+            JIR.ERead(loweredObj, JIR.Named name, false),
+            Some loweredObj,
             args |> List.map (lowerExpr scope),
             JIR.CallKind.Method,
             false)
     | AST.ECall(AST.EIndex(obj, AST.EPrivateSymbol id), args) ->
+        let loweredObj = lowerExpr scope obj
         JIR.ECall(
-            JIR.ERead(lowerExpr scope obj, JIR.Private id, false),
-            Some(lowerExpr scope obj),
+            JIR.ERead(loweredObj, JIR.Private id, false),
+            Some loweredObj,
             args |> List.map (lowerExpr scope),
             JIR.CallKind.Method,
             false)
     | AST.ECall(AST.EIndex(obj, key), args) ->
+        let loweredObj = lowerExpr scope obj
         JIR.ECall(
-            JIR.ERead(lowerExpr scope obj, JIR.Computed(lowerExpr scope key), false),
-            Some(lowerExpr scope obj),
+            JIR.ERead(loweredObj, JIR.Computed(lowerExpr scope key), false),
+            Some loweredObj,
             args |> List.map (lowerExpr scope),
             JIR.CallKind.Method,
             false)
@@ -331,19 +337,19 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.ETernary(cond, thn, els) ->
         JIR.EConditional(lowerExpr scope cond, lowerExpr scope thn, lowerExpr scope els)
     | AST.EFunction(name, parameters, body) ->
-        JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Ordinary name parameters body)
+        JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Ordinary name name parameters body)
     | AST.EArrowFunction(parameters, body) ->
-        JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Ordinary None parameters body)
+        JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Ordinary None None parameters body)
     | AST.EAwait inner ->
         JIR.EAwait(lowerExpr scope inner)
     | AST.EAsyncFunction(name, parameters, body) ->
-        JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Async name parameters body)
+        JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Async name name parameters body)
     | AST.EYield inner ->
         JIR.EYield(Some(lowerExpr scope inner))
     | AST.EYieldStar inner ->
         JIR.EYield(Some(lowerExpr scope inner))
     | AST.EGeneratorFunction(name, parameters, body) ->
-        JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Generator name parameters body)
+        JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Generator name name parameters body)
     | AST.ETemplateLiteral(strings, exprs) ->
         lowerTemplateLiteral scope strings exprs
     | AST.ESpread inner ->
@@ -395,11 +401,18 @@ and private lowerTemplateLiteral (scope: LowerScope) (strings: string list) (exp
     | first :: rest ->
         rest |> List.fold (fun acc item -> JIR.EBinary(AST.BinOp.Add, acc, item)) first
 
-and private lowerFuncDef (enclosingScope: LowerScope) kind name parameters body : JIR.FuncDef =
+and private lowerFuncDef (enclosingScope: LowerScope) kind name selfBinding parameters body : JIR.FuncDef =
     let positional, rest = splitParameters parameters
     let paramNames = parameters |> List.map stripRestPrefix |> Set.ofList
     let functionScopedNames = collectFunctionScopedNamesInBody body
-    let selfName = name |> Option.map Set.singleton |> Option.defaultValue Set.empty
+    let directLexicalNames = lexicalNamesInStmtList body |> Set.ofList
+    let selfBinding =
+        selfBinding
+        |> Option.filter (fun selfName ->
+            not (Set.contains selfName paramNames)
+            && not (Set.contains selfName functionScopedNames)
+            && not (Set.contains selfName directLexicalNames))
+    let selfName = selfBinding |> Option.map Set.singleton |> Option.defaultValue Set.empty
     let localNames = Set.unionMany [paramNames; functionScopedNames; selfName]
     let bodyScope =
         {
@@ -411,6 +424,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind name parameters body 
         |> withLexicalBindings (lexicalNamesInStmtList body)
     {
         Name = name
+        SelfBinding = selfBinding
         Kind = kind
         Parameters = positional
         RestParameter = rest
@@ -476,11 +490,11 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
             | _ -> scope
         JIR.SLoop(JIR.IterationKind.ForOf, Some(lowerForDecl loopScope decl), Some(lowerExpr scope (AST.ECall(AST.EVar "forOfIter", [obj]))), None, [lowerStmt loopScope body])
     | AST.SFunction(name, parameters, body) ->
-        JIR.SFunctionDecl(name, lowerFuncDef scope JIR.FuncKind.Ordinary (Some name) parameters body)
+        JIR.SFunctionDecl(name, lowerFuncDef scope JIR.FuncKind.Ordinary (Some name) None parameters body)
     | AST.SAsyncFunction(name, parameters, body) ->
-        JIR.SFunctionDecl(name, lowerFuncDef scope JIR.FuncKind.Async (Some name) parameters body)
+        JIR.SFunctionDecl(name, lowerFuncDef scope JIR.FuncKind.Async (Some name) None parameters body)
     | AST.SGeneratorFunction(name, parameters, body) ->
-        JIR.SFunctionDecl(name, lowerFuncDef scope JIR.FuncKind.Generator (Some name) parameters body)
+        JIR.SFunctionDecl(name, lowerFuncDef scope JIR.FuncKind.Generator (Some name) None parameters body)
     | AST.SReturn value ->
         JIR.SReturn(value |> Option.map (lowerExpr scope))
     | AST.SBreak label ->

@@ -30,6 +30,7 @@
     <Compile Include="IR\Pipeline.fs" />
     <Compile Include="IR\Linearity.fs" />
     <Compile Include="IR\LowIR.fs" />
+    <Compile Include="IR\RuntimeContextLayout.fs" />
     <Compile Include="IR\LowerToLowIR.fs" />
     <Compile Include="IR\CpsPipeline.fs" />
     <Compile Include="IR\CpsPipelineTest.fs" />

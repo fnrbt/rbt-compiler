@@ -54,6 +54,7 @@ type JsTabContext(heapSize: int) =
         Js.Compile.Compile.setShapeTable shapeTableBase shapeCapacity
         Js.Compile.Compile.setPropNameStringCache propNameStringCache
         Js.Runtime.Context.setValidityCellState validityCellPtr validityCellCapacity validityCellSize
+        Js.Runtime.Context.initNativeShapeTransitionTable()
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
         Js.Runtime.Gc.cardTableBase <- cardTableBase
@@ -81,7 +82,7 @@ type JsTabContext(heapSize: int) =
         Js.Compile.Compile.initHeapStateForTab heap shapeTableBase
         Js.Runtime.Gc.initGcFields heap.HeapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
         Js.Runtime.Context.initConsoleOutput()
-        Js.Runtime.LegacyManagedRuntime.initGlobalThis() |> ignore
+        Js.Runtime.RuntimeWorld.initGlobalThis() |> ignore
         Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
         Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
         Js.Runtime.ObjectDef.installRegisteredPrototypes jit
@@ -111,6 +112,8 @@ type JsTabContext(heapSize: int) =
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) checkpointShapeCount
             shapeRegistry.ResetCounter(checkpointShapeCount)
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
+            Js.Runtime.Context.initNativeHiddenShapeTable()
+            Js.Runtime.Context.initNativeShapeTransitionTable()
             let heapObj = Js.Runtime.Heap.get()
             heapObj.SyncWithJitAllocPtr(checkpointAllocPtr)
             Js.Compile.Compile.dumpShapeTableSnapshot "reset-for-navigation"

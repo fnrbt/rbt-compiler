@@ -51,6 +51,10 @@ let mutable private capacity = int (reservationSize / 8L)
 let mutable private count = 0
 let private activationCountPtr = Js.Asm.Memory.StableAlloc.alloc 8
 
+type Snapshot =
+    { Count: int
+      Bytes: byte[] }
+
 /// Get the base address of the function table (stable — never reallocated)
 let baseAddress () : nativeint = tablePtr
 
@@ -79,6 +83,25 @@ let patch (idx: int) (codeAddr: int64) =
 /// Look up a code address by index
 let lookup (idx: int) : int64 =
     Marshal.ReadInt64(tablePtr + nativeint (idx * 8))
+
+let snapshot () =
+    let bytes = Array.zeroCreate<byte> (count * 8)
+    if bytes.Length > 0 then
+        Marshal.Copy(tablePtr, bytes, 0, bytes.Length)
+    { Count = count; Bytes = bytes }
+
+let restore (image: Snapshot) =
+    let newCount = max 0 image.Count
+    let byteCount = newCount * 8
+    if newCount > capacity then
+        failwithf "FuncTable snapshot too large: %d entries (capacity %d)" newCount capacity
+    if byteCount > 0 then
+        Marshal.Copy(image.Bytes, 0, tablePtr, min image.Bytes.Length byteCount)
+    if count > newCount then
+        for idx = newCount to count - 1 do
+            Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
+    count <- newCount
+    Marshal.WriteInt64(activationCountPtr, 0L)
 
 /// Counter used by activation stubs that patch a function-table slot on first call.
 let activationCountAddress () : nativeint =

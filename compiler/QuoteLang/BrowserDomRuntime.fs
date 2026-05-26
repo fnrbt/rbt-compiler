@@ -25,6 +25,7 @@ type InputEventBrand = InputEventBrand
 type WheelEventBrand = WheelEventBrand
 type NodeBrand = NodeBrand
 type ElementBrand = ElementBrand
+type HTMLElementBrand = HTMLElementBrand
 type TextBrand = TextBrand
 type CommentBrand = CommentBrand
 type DocumentFragmentBrand = DocumentFragmentBrand
@@ -45,6 +46,9 @@ type MutationObserverBrand = MutationObserverBrand
 type CustomElementRegistryBrand = CustomElementRegistryBrand
 type IntersectionObserverBrand = IntersectionObserverBrand
 type IntersectionObserverEntryBrand = IntersectionObserverEntryBrand
+type AnimationBrand = AnimationBrand
+type AnimationTimelineBrand = AnimationTimelineBrand
+type KeyframeEffectBrand = KeyframeEffectBrand
 type MediaSourceBrand = MediaSourceBrand
 type SourceBufferBrand = SourceBufferBrand
 type TimeRangesBrand = TimeRangesBrand
@@ -149,15 +153,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and resetDomState () =
             let globalObj = ensureGlobalAliases()
             let state = createDomState()
-            JsObjectDef.ofValue<DomStateBrand> globalObj
-            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__browserDomState") state true false true
-            |> JsObjectDef.value
-            |> ignore
+            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.domState state |> ignore
             state
 
         and domState () =
             let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__browserDomState")
+            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.domState
             if usable existing then
                 existing
             else
@@ -173,6 +174,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and currentElementPrototype () =
             prototypeForGlobal (JsHeap.nameLiteral "Element")
+
+        and currentHTMLElementPrototype () =
+            let prototype = prototypeForGlobal (JsHeap.nameLiteral "HTMLElement")
+            if usable prototype then prototype else currentElementPrototype()
 
         and currentTextPrototype () =
             prototypeForGlobal (JsHeap.nameLiteral "Text")
@@ -285,7 +290,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and handleOf (value: JsHeap.Value) =
-            let raw = JsHeap.get value (JsHeap.nameLiteral "__qlHostHandle")
+            let raw = JsHeap.hiddenGet value JsHeap.HiddenSlot.hostHandle
             if JsHeap.kind raw = JsHeap.ValueKind.number then
                 HostDom.nodeHandle (JsHeap.intValue raw)
             else
@@ -577,11 +582,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             bytes
 
         and blobTextOf (value: JsHeap.Value) =
-            let qlText = JsHeap.get value (JsHeap.nameLiteral "__qlBlobText")
+            let qlText = JsHeap.hiddenGet value JsHeap.HiddenSlot.blobText
             if usable qlText then
                 qlText
             else
-                let responseText = JsHeap.get value (JsHeap.nameLiteral "__text")
+                let responseText = JsHeap.hiddenGet value JsHeap.HiddenSlot.responseText
                 if usable responseText then responseText
                 else if usable value then JsHeap.toString value
                 else JsHeap.stringLiteral ""
@@ -591,11 +596,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if usable typ then JsHeap.toString typ else JsHeap.stringLiteral ""
 
         and initBlobFromText (self: JsHeap.Value) (text: JsHeap.Value) (typ: JsHeap.Value) =
-            JsObjectDef.ofValue<BlobBrand> self
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "__qlBlobText") text
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.stringLength text))
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "type") typ
-            |> JsObjectDef.value
+            let result =
+                JsObjectDef.ofValue<BlobBrand> self
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.stringLength text))
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "type") typ
+                |> JsObjectDef.value
+            JsHeap.hiddenSet result JsHeap.HiddenSlot.blobText text |> ignore
+            result
 
         and collectBlobParts (parts: JsHeap.Value) =
             let mutable text = JsHeap.stringLiteral ""
@@ -663,12 +670,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and fileReaderQueue () =
             let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__qlFileReaderQueue")
+            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.fileReaderQueue
             if JsHeap.kind existing = JsHeap.ValueKind.array then
                 existing
             else
                 let created = JsHeap.newArray 0L
-                JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__qlFileReaderQueue") created |> ignore
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.fileReaderQueue created |> ignore
                 created
 
         and dispatchFileReaderEvent (reader: JsHeap.Value) (eventType: JsHeap.Value) =
@@ -679,7 +686,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and drainFileReaderQueue (_thisArg: JsHeap.Value) =
             let queue = fileReaderQueue()
             let len = JsHeap.arrayLength queue
-            JsHeap.set (ensureGlobalAliases()) (JsHeap.nameLiteral "__qlFileReaderQueue") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet (ensureGlobalAliases()) JsHeap.HiddenSlot.fileReaderQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
                 let job = JsHeap.arrayGetIndex queue i
@@ -687,7 +694,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 let result = JsHeap.get job (JsHeap.nameLiteral "result")
                 let token = JsHeap.get job (JsHeap.nameLiteral "token")
                 if usable reader then
-                    let currentToken = JsHeap.get reader (JsHeap.nameLiteral "__qlFileReaderToken")
+                    let currentToken = JsHeap.hiddenGet reader JsHeap.HiddenSlot.fileReaderToken
                     if numericInt token = numericInt currentToken then
                         JsHeap.set reader (JsHeap.nameLiteral "result") result |> ignore
                         JsHeap.set reader (JsHeap.nameLiteral "readyState") (JsHeap.int 2L) |> ignore
@@ -697,10 +704,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and queueFileReaderResult (reader: JsHeap.Value) (result: JsHeap.Value) =
-            let currentTokenValue = JsHeap.get reader (JsHeap.nameLiteral "__qlFileReaderToken")
+            let currentTokenValue = JsHeap.hiddenGet reader JsHeap.HiddenSlot.fileReaderToken
             let currentToken = if usable currentTokenValue then numericInt currentTokenValue else 0L
             let token = currentToken + 1L
-            JsHeap.set reader (JsHeap.nameLiteral "__qlFileReaderToken") (JsHeap.int token) |> ignore
+            JsHeap.hiddenSet reader JsHeap.HiddenSlot.fileReaderToken (JsHeap.int token) |> ignore
             JsHeap.set reader (JsHeap.nameLiteral "readyState") (JsHeap.int 1L) |> ignore
             JsHeap.set reader (JsHeap.nameLiteral "result") (JsHeap.null_()) |> ignore
             let job =
@@ -716,16 +723,18 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and fileReaderCtor (thisArg: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "FileReader")
-            JsObjectDef.ofValue<FileReaderBrand> self
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.int 0L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "result") (JsHeap.null_())
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "error") (JsHeap.null_())
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "onload") (JsHeap.null_())
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "onerror") (JsHeap.null_())
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "onloadend") (JsHeap.null_())
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "onabort") (JsHeap.null_())
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "__qlFileReaderToken") (JsHeap.int 0L)
-            |> JsObjectDef.value
+            let result =
+                JsObjectDef.ofValue<FileReaderBrand> self
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.int 0L)
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "result") (JsHeap.null_())
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "error") (JsHeap.null_())
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "onload") (JsHeap.null_())
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "onerror") (JsHeap.null_())
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "onloadend") (JsHeap.null_())
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "onabort") (JsHeap.null_())
+                |> JsObjectDef.value
+            JsHeap.hiddenSet result JsHeap.HiddenSlot.fileReaderToken (JsHeap.int 0L) |> ignore
+            result
 
         and fileReaderReadAsText (thisArg: JsHeap.Value) (blob: JsHeap.Value) =
             queueFileReaderResult thisArg (blobTextOf blob)
@@ -744,9 +753,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             queueFileReaderResult thisArg (bytesFromText (blobTextOf blob))
 
         and fileReaderAbort (thisArg: JsHeap.Value) =
-            let currentTokenValue = JsHeap.get thisArg (JsHeap.nameLiteral "__qlFileReaderToken")
+            let currentTokenValue = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.fileReaderToken
             let currentToken = if usable currentTokenValue then numericInt currentTokenValue else 0L
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlFileReaderToken") (JsHeap.int (currentToken + 1L)) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.fileReaderToken (JsHeap.int (currentToken + 1L)) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 2L) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "result") (JsHeap.null_()) |> ignore
             dispatchFileReaderEvent thisArg (JsHeap.stringLiteral "abort") |> ignore
@@ -809,7 +818,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             createAbortSignal aborted reason
 
         and storageData (thisArg: JsHeap.Value) =
-            JsHeap.get thisArg (JsHeap.nameLiteral "__qlStorageData")
+            JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.storageData
 
         and storageGetItem (thisArg: JsHeap.Value) (key: JsHeap.Value) =
             let value = JsHeap.getByValue (storageData thisArg) (JsHeap.toString key)
@@ -864,39 +873,39 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and createStorageObject () =
             let data = JsHeap.newObject()
-            JsObjectDef.defineDefault<StorageBrand> [
-                JsObjectDef.property (JsHeap.nameLiteral "__qlStorageData") data false false false
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "getItem") (JsHeap.nameLiteral "Storage.getItem") storageGetItem
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "setItem") (JsHeap.nameLiteral "Storage.setItem") storageSetItem
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "removeItem") (JsHeap.nameLiteral "Storage.removeItem") storageRemoveItem
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "clear") (JsHeap.nameLiteral "Storage.clear") storageClear
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "key") (JsHeap.nameLiteral "Storage.key") storageKey
-            ]
-            |> JsObjectDef.defineGetter
-                (JsHeap.nameLiteral "length")
-                (JsHeap.functionValue storageLengthGetter (JsHeap.nameLiteral "Storage.length.get"))
-                true
-                true
-            |> JsObjectDef.value
+            let storage =
+                JsObjectDef.defineDefault<StorageBrand> [
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "getItem") (JsHeap.nameLiteral "Storage.getItem") storageGetItem
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "setItem") (JsHeap.nameLiteral "Storage.setItem") storageSetItem
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "removeItem") (JsHeap.nameLiteral "Storage.removeItem") storageRemoveItem
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "clear") (JsHeap.nameLiteral "Storage.clear") storageClear
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "key") (JsHeap.nameLiteral "Storage.key") storageKey
+                ]
+                |> JsObjectDef.defineGetter
+                    (JsHeap.nameLiteral "length")
+                    (JsHeap.functionValue storageLengthGetter (JsHeap.nameLiteral "Storage.length.get"))
+                    true
+                    true
+                |> JsObjectDef.value
+            JsHeap.hiddenSet storage JsHeap.HiddenSlot.storageData data |> ignore
+            storage
 
         and cacheStorageEntries (thisArg: JsHeap.Value) =
-            let key = JsHeap.nameLiteral "__qlCacheStorageEntries"
-            let existing = JsHeap.get thisArg key
+            let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.cacheStorageEntries
             if usable existing then
                 existing
             else
                 let entries = JsHeap.newObject()
-                JsHeap.set thisArg key entries |> ignore
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.cacheStorageEntries entries |> ignore
                 entries
 
         and cacheEntries (thisArg: JsHeap.Value) =
-            let key = JsHeap.nameLiteral "__qlCacheEntries"
-            let existing = JsHeap.get thisArg key
+            let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.cacheEntries
             if usable existing then
                 existing
             else
                 let entries = JsHeap.newObject()
-                JsHeap.set thisArg key entries |> ignore
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.cacheEntries entries |> ignore
                 entries
 
         and cacheRequestKey (request: JsHeap.Value) =
@@ -954,18 +963,20 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             promiseResolveValue (JsHeap.undefined())
 
         and createCacheObject (nameValue: JsHeap.Value) =
-            JsObjectDef.defineDefault<CacheBrand> [
-                JsObjectDef.property (JsHeap.nameLiteral "__qlCacheName") (JsHeap.toString nameValue) false false false
-                JsObjectDef.property (JsHeap.nameLiteral "__qlCacheEntries") (JsHeap.newObject()) false false false
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "match") (JsHeap.nameLiteral "Cache.match") cacheMatch
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "matchAll") (JsHeap.nameLiteral "Cache.matchAll") cacheMatchAll
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "put") (JsHeap.nameLiteral "Cache.put") cachePut
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "Cache.delete") cacheDelete
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "Cache.keys") cacheKeys
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "add") (JsHeap.nameLiteral "Cache.add") cacheAdd
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "addAll") (JsHeap.nameLiteral "Cache.addAll") cacheAddAll
-            ]
-            |> JsObjectDef.value
+            let cache =
+                JsObjectDef.defineDefault<CacheBrand> [
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "match") (JsHeap.nameLiteral "Cache.match") cacheMatch
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "matchAll") (JsHeap.nameLiteral "Cache.matchAll") cacheMatchAll
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "put") (JsHeap.nameLiteral "Cache.put") cachePut
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "Cache.delete") cacheDelete
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "Cache.keys") cacheKeys
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "add") (JsHeap.nameLiteral "Cache.add") cacheAdd
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "addAll") (JsHeap.nameLiteral "Cache.addAll") cacheAddAll
+                ]
+                |> JsObjectDef.value
+            JsHeap.hiddenSet cache JsHeap.HiddenSlot.cacheName (JsHeap.toString nameValue) |> ignore
+            JsHeap.hiddenSet cache JsHeap.HiddenSlot.cacheEntries (JsHeap.newObject()) |> ignore
+            cache
 
         and cacheStorageMatch (thisArg: JsHeap.Value) (request: JsHeap.Value) (options: JsHeap.Value) =
             let entries = cacheStorageEntries thisArg
@@ -1027,15 +1038,17 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             promiseResolveValue result
 
         and createCacheStorageObject () =
-            JsObjectDef.defineDefault<CacheStorageBrand> [
-                JsObjectDef.property (JsHeap.nameLiteral "__qlCacheStorageEntries") (JsHeap.newObject()) false false false
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "match") (JsHeap.nameLiteral "CacheStorage.match") cacheStorageMatch
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "open") (JsHeap.nameLiteral "CacheStorage.open") cacheStorageOpen
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "CacheStorage.delete") cacheStorageDelete
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "CacheStorage.has") cacheStorageHas
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "CacheStorage.keys") cacheStorageKeys
-            ]
-            |> JsObjectDef.value
+            let cacheStorage =
+                JsObjectDef.defineDefault<CacheStorageBrand> [
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "match") (JsHeap.nameLiteral "CacheStorage.match") cacheStorageMatch
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "open") (JsHeap.nameLiteral "CacheStorage.open") cacheStorageOpen
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "CacheStorage.delete") cacheStorageDelete
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "CacheStorage.has") cacheStorageHas
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "CacheStorage.keys") cacheStorageKeys
+                ]
+                |> JsObjectDef.value
+            JsHeap.hiddenSet cacheStorage JsHeap.HiddenSlot.cacheStorageEntries (JsHeap.newObject()) |> ignore
+            cacheStorage
 
         and createConsoleObject () =
             JsObjectDef.defineDefault<ConsoleBrand> [
@@ -1080,7 +1093,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and mediaQueryAddListener (thisArg: JsHeap.Value) (listener: JsHeap.Value) =
-            JsHeap.arrayPush (JsHeap.get thisArg (JsHeap.nameLiteral "__qlListeners")) listener |> ignore
+            JsHeap.arrayPush (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaQueryListeners) listener |> ignore
             JsHeap.undefined()
 
         and mediaQueryRemoveListener (_thisArg: JsHeap.Value) (_listener: JsHeap.Value) =
@@ -1094,18 +1107,20 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and windowMatchMedia (_thisArg: JsHeap.Value) (query: JsHeap.Value) =
             let matches = HostDom.matchMedia (textChain query) <> 0L
-            JsObjectDef.defineDefault<MediaQueryListBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "matches") (JsHeap.bool matches)
-                JsObjectDef.data (JsHeap.nameLiteral "media") (JsHeap.toString query)
-                JsObjectDef.data (JsHeap.nameLiteral "onchange") (JsHeap.null_())
-                JsObjectDef.data (JsHeap.nameLiteral "__qlListeners") (JsHeap.newArray 0L)
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "addListener") (JsHeap.nameLiteral "MediaQueryList.addListener") mediaQueryAddListener
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "removeListener") (JsHeap.nameLiteral "MediaQueryList.removeListener") mediaQueryRemoveListener
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "MediaQueryList.addEventListener") mediaQueryAddEventListener
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "MediaQueryList.removeEventListener") mediaQueryRemoveEventListener
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "MediaQueryList.dispatchEvent") returnFalse0
-            ]
-            |> JsObjectDef.value
+            let list =
+                JsObjectDef.defineDefault<MediaQueryListBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "matches") (JsHeap.bool matches)
+                    JsObjectDef.data (JsHeap.nameLiteral "media") (JsHeap.toString query)
+                    JsObjectDef.data (JsHeap.nameLiteral "onchange") (JsHeap.null_())
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "addListener") (JsHeap.nameLiteral "MediaQueryList.addListener") mediaQueryAddListener
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "removeListener") (JsHeap.nameLiteral "MediaQueryList.removeListener") mediaQueryRemoveListener
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "MediaQueryList.addEventListener") mediaQueryAddEventListener
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "MediaQueryList.removeEventListener") mediaQueryRemoveEventListener
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "MediaQueryList.dispatchEvent") returnFalse0
+                ]
+                |> JsObjectDef.value
+            JsHeap.hiddenSet list JsHeap.HiddenSlot.mediaQueryListeners (JsHeap.newArray 0L) |> ignore
+            list
 
         and windowGetComputedStyle (_thisArg: JsHeap.Value) (element: JsHeap.Value) =
             if usable element then computedStyleObjectForOwner element else computedStyleObjectForOwner (JsHeap.undefined())
@@ -1301,9 +1316,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and customElementPrototypeForCtor (ctor: JsHeap.Value) =
             if isFunction ctor then
                 let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
-                if isObjectLike prototype then prototype else currentElementPrototype()
+                if isObjectLike prototype then prototype else currentHTMLElementPrototype()
             else
-                currentElementPrototype()
+                currentHTMLElementPrototype()
 
         and setObjectPrototypeIfPossible (obj: JsHeap.Value) (prototype: JsHeap.Value) =
             if isObjectLike obj && isObjectLike prototype then
@@ -1318,14 +1333,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 customElementName (JsHeap.get element (JsHeap.nameLiteral "tagName"))
 
         and customElementIsUpgraded (element: JsHeap.Value) =
-            JsHeap.get element (JsHeap.nameLiteral "__qlCustomElementUpgraded") = JsHeap.bool true
+            JsHeap.hiddenGet element JsHeap.HiddenSlot.customElementUpgraded = JsHeap.bool true
 
         and customElementMarkUpgraded (element: JsHeap.Value) =
-            JsObjectDef.ofValue<ElementBrand> element
-            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlCustomElementUpgraded") (JsHeap.bool true) false false false
-            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__CE_state") (JsHeap.int 1L) false false false
-            |> JsObjectDef.value
-            |> ignore
+            JsHeap.hiddenSet element JsHeap.HiddenSlot.customElementUpgraded (JsHeap.bool true) |> ignore
+            JsHeap.hiddenSet element JsHeap.HiddenSlot.customElementState (JsHeap.int 1L) |> ignore
 
         and customElementInvokeLifecycle (element: JsHeap.Value) (callbackName: JsHeap.Name) =
             if customElementIsUpgraded element then
@@ -1334,11 +1346,115 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.call0 callback element |> ignore
             JsHeap.undefined()
 
+        and customElementPatchedLifecycleController (element: JsHeap.Value) =
+            if truthyForReflectedAttribute (JsHeap.get element (JsHeap.nameLiteral "usePatchedLifecycles")) then
+                let controller = JsHeap.get element (JsHeap.nameLiteral "polymerController")
+                if isObjectLike controller then controller else element
+            else
+                JsHeap.undefined()
+
+        and customElementInvokePatchedConnected (element: JsHeap.Value) =
+            let controller = customElementPatchedLifecycleController element
+            if isObjectLike controller then
+                let callback = JsHeap.get controller (JsHeap.nameLiteral "connectedCallback")
+                if isFunction callback then
+                    if JsHeap.get element (JsHeap.nameLiteral "lifecycleIsConnected") <> JsHeap.bool true then
+                        JsHeap.set element (JsHeap.nameLiteral "lifecycleIsConnected") (JsHeap.bool true) |> ignore
+                        JsHeap.call0 callback controller |> ignore
+                    true
+                else
+                    false
+            else
+                false
+
+        and customElementInvokePatchedDisconnected (element: JsHeap.Value) =
+            let controller = customElementPatchedLifecycleController element
+            if isObjectLike controller then
+                let callback = JsHeap.get controller (JsHeap.nameLiteral "disconnectedCallback")
+                if isFunction callback then
+                    if JsHeap.get element (JsHeap.nameLiteral "lifecycleIsConnected") = JsHeap.bool true then
+                        JsHeap.set element (JsHeap.nameLiteral "lifecycleIsConnected") (JsHeap.bool false) |> ignore
+                        JsHeap.call0 callback controller |> ignore
+                    true
+                else
+                    false
+            else
+                false
+
         and customElementConnected (element: JsHeap.Value) =
-            customElementInvokeLifecycle element (JsHeap.nameLiteral "connectedCallback")
+            if customElementIsUpgraded element then
+                let connected = JsHeap.get element (JsHeap.nameLiteral "connectedCallback")
+                if isFunction connected then
+                    JsHeap.call0 connected element |> ignore
+                elif customElementInvokePatchedConnected element then
+                    ()
+                else
+                    let attached = JsHeap.get element (JsHeap.nameLiteral "attached")
+                    if isFunction attached then
+                        JsHeap.call0 attached element |> ignore
+            JsHeap.undefined()
 
         and customElementDisconnected (element: JsHeap.Value) =
-            customElementInvokeLifecycle element (JsHeap.nameLiteral "disconnectedCallback")
+            if customElementIsUpgraded element then
+                let disconnected = JsHeap.get element (JsHeap.nameLiteral "disconnectedCallback")
+                if isFunction disconnected then
+                    JsHeap.call0 disconnected element |> ignore
+                elif customElementInvokePatchedDisconnected element then
+                    ()
+                else
+                    let detached = JsHeap.get element (JsHeap.nameLiteral "detached")
+                    if isFunction detached then
+                        JsHeap.call0 detached element |> ignore
+            JsHeap.undefined()
+
+        and customElementHandleIsConnected (handle: HostDom.NodeHandle) =
+            let documentElementHandle = HostDom.documentElementHandle()
+            let bodyHandle = HostDom.bodyHandle()
+            let raw = HostDom.id handle
+            let documentElementRaw = HostDom.id documentElementHandle
+            let bodyRaw = HostDom.id bodyHandle
+            raw > 0L
+            && ((documentElementRaw > 0L && (raw = documentElementRaw || HostDom.contains documentElementHandle handle <> 0L))
+                || (bodyRaw > 0L && (raw = bodyRaw || HostDom.contains bodyHandle handle <> 0L)))
+
+        and customElementConnectedSubtree (handle: HostDom.NodeHandle) =
+            if HostDom.id handle > 0L then
+                if HostDom.nodeType handle = 1L then
+                    let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+                    let ctor = customElementCtorForName name
+                    let element = objectForHandle (customElementPrototypeForCtor ctor) handle
+                    let alreadyUpgraded = customElementIsUpgraded element
+                    if isFunction ctor then
+                        customElementUpgradeElement element name ctor |> ignore
+                    if alreadyUpgraded && customElementIsUpgraded element then
+                        customElementConnected element |> ignore
+
+                let mutable child = HostDom.firstChild handle
+                while HostDom.id child > 0L do
+                    let next = HostDom.nextSibling child
+                    customElementConnectedSubtree child |> ignore
+                    child <- next
+            JsHeap.undefined()
+
+        and customElementDisconnectedSubtree (handle: HostDom.NodeHandle) =
+            if HostDom.id handle > 0L then
+                if HostDom.nodeType handle = 1L then
+                    let element = objectForHandle (currentHTMLElementPrototype()) handle
+                    customElementDisconnected element |> ignore
+
+                let mutable child = HostDom.firstChild handle
+                while HostDom.id child > 0L do
+                    let next = HostDom.nextSibling child
+                    customElementDisconnectedSubtree child |> ignore
+                    child <- next
+            JsHeap.undefined()
+
+        and customElementApplyConnectionChange (handle: HostDom.NodeHandle) (wasConnected: bool) (isConnectedNow: bool) =
+            if wasConnected && not isConnectedNow then
+                customElementDisconnectedSubtree handle |> ignore
+            elif not wasConnected && isConnectedNow then
+                customElementConnectedSubtree handle |> ignore
+            JsHeap.undefined()
 
         and customElementObservedContains (ctor: JsHeap.Value) (name: JsHeap.Value) =
             let observedByName = JsHeap.get ctor (JsHeap.nameLiteral "observedAttributes")
@@ -1407,11 +1523,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and customElementIsConnected (element: JsHeap.Value) =
-            let handle = handleOf element
-            let documentElementHandle = HostDom.documentElementHandle()
-            let raw = HostDom.id handle
-            let documentElementRaw = HostDom.id documentElementHandle
-            raw > 0L && documentElementRaw > 0L && (raw = documentElementRaw || HostDom.contains documentElementHandle handle <> 0L)
+            customElementHandleIsConnected (handleOf element)
 
         and customElementUpgradeElement (element: JsHeap.Value) (name: JsHeap.Value) (ctor: JsHeap.Value) =
             if isObjectLike element && isFunction ctor && not (customElementIsUpgraded element) then
@@ -1485,7 +1597,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             customElementUpgradeAll root
 
         and customElementRegistryFlush (thisArg: JsHeap.Value) =
-            let callback = JsHeap.get thisArg (JsHeap.nameLiteral "__qlCustomElementFlushCallback")
+            let callback = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.customElementFlushCallback
             if isFunction callback then
                 JsHeap.call0 callback thisArg |> ignore
             customElementUpgradeAll (documentObject())
@@ -1493,10 +1605,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and customElementRegistryPolyfillWrapFlushCallback (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
             let value =
                 if isFunction callback then callback else JsHeap.null_()
-            JsObjectDef.ofValue<CustomElementRegistryBrand> thisArg
-            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlCustomElementFlushCallback") value false false false
-            |> JsObjectDef.value
-            |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.customElementFlushCallback value |> ignore
             JsHeap.undefined()
 
         and customElementRegistryWhenDefined (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
@@ -1515,7 +1624,6 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     let createdNodeObj = JsHeap.newObjectWithPrototype prototypeValue
                     let nodeObj =
                         JsObjectDef.ofValue<NodeBrand> createdNodeObj
-                        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlHostHandle") (JsHeap.int raw) false false false
                         |> JsObjectDef.defineNamedMethod
                             (JsHeap.nameLiteral "addEventListener")
                             (JsHeap.nameLiteral "EventTarget.addEventListener")
@@ -1606,6 +1714,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                             (JsHeap.functionValue nodeNameGetter (JsHeap.nameLiteral "Node.nodeName.get"))
                             true
                             true
+                        |> JsObjectDef.defineGetter
+                            (JsHeap.nameLiteral "isConnected")
+                            (JsHeap.functionValue nodeIsConnectedGetter (JsHeap.nameLiteral "Node.isConnected.get"))
+                            true
+                            true
                         |> JsObjectDef.defineAccessor
                             (JsHeap.nameLiteral "textContent")
                             (JsHeap.functionValue nodeTextContentGetter (JsHeap.nameLiteral "Node.textContent.get"))
@@ -1673,6 +1786,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                                 (JsHeap.nameLiteral "getContext")
                                 (JsHeap.nameLiteral "HTMLCanvasElement.getContext")
                                 elementGetContext
+                            |> JsObjectDef.defineNamedMethod
+                                (JsHeap.nameLiteral "animate")
+                                (JsHeap.nameLiteral "Element.animate")
+                                elementAnimate
+                            |> JsObjectDef.defineNamedMethod
+                                (JsHeap.nameLiteral "getAnimations")
+                                (JsHeap.nameLiteral "Element.getAnimations")
+                                emptyAnimations
                             |> JsObjectDef.defineAccessor
                                 (JsHeap.nameLiteral "id")
                                 (JsHeap.functionValue elementIdGetter (JsHeap.nameLiteral "Element.id.get"))
@@ -1923,6 +2044,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                             |> JsObjectDef.value
                         else
                             nodeObj
+                    JsHeap.hiddenSet handledNodeObj JsHeap.HiddenSlot.hostHandle (JsHeap.int raw) |> ignore
                     JsHeap.arraySet (objectCache()) slot handledNodeObj |> ignore
                     handledNodeObj
 
@@ -2028,12 +2150,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             result
 
         and eventListenerMap (target: JsHeap.Value) =
-            let existing = JsHeap.get target (JsHeap.nameLiteral "__qlEventListeners")
+            let existing = JsHeap.hiddenGet target JsHeap.HiddenSlot.eventListeners
             if isObjectLike existing then
                 existing
             else
                 let created = JsHeap.newObject()
-                JsHeap.set target (JsHeap.nameLiteral "__qlEventListeners") created |> ignore
+                JsHeap.hiddenSet target JsHeap.HiddenSlot.eventListeners created |> ignore
                 created
 
         and eventListenerArray (target: JsHeap.Value) (eventType: JsHeap.Value) =
@@ -2140,22 +2262,22 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and postMessageQueue () =
             let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__qlPostMessageQueue")
+            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.postMessageQueue
             if JsHeap.kind existing = JsHeap.ValueKind.array then
                 existing
             else
                 let created = JsHeap.newArray 0L
-                JsHeap.set globalObj (JsHeap.nameLiteral "__qlPostMessageQueue") created |> ignore
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.postMessageQueue created |> ignore
                 created
 
         and drainPostMessageQueue (_taskThis: JsHeap.Value) =
             let globalObj = JsHeap.globalThis()
-            let existingQueue = JsHeap.get globalObj (JsHeap.nameLiteral "__qlPostMessageQueue")
+            let existingQueue = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.postMessageQueue
             let queue =
                 if JsHeap.kind existingQueue = JsHeap.ValueKind.array then existingQueue
                 else JsHeap.newArray 0L
             let len = JsHeap.arrayLength queue
-            JsHeap.set globalObj (JsHeap.nameLiteral "__qlPostMessageQueue") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.postMessageQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
                 let record = JsHeap.arrayGetIndex queue i
@@ -2202,7 +2324,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and eventStopImmediatePropagation (thisArg: JsHeap.Value) =
             JsHeap.set thisArg (JsHeap.nameLiteral "cancelBubble") (JsHeap.bool true) |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlStopImmediatePropagation") (JsHeap.bool true) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool true) |> ignore
             JsHeap.undefined()
 
         and eventComposedPath (thisArg: JsHeap.Value) =
@@ -2210,7 +2332,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let target = JsHeap.get thisArg (JsHeap.nameLiteral "target")
             if usable target then
                 JsHeap.arrayPush result target |> ignore
-            let path = JsHeap.get thisArg (JsHeap.nameLiteral "__qlDispatchPath")
+            let path = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.eventDispatchPath
             if JsHeap.kind path = JsHeap.ValueKind.array then
                 let len = JsHeap.arrayLength path
                 let mutable i = 0L
@@ -2268,7 +2390,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if JsHeap.kind listeners = JsHeap.ValueKind.array then
                 let len = JsHeap.arrayLength listeners
                 let mutable i = 0L
-                while i < len && JsHeap.get eventObj (JsHeap.nameLiteral "__qlStopImmediatePropagation") <> JsHeap.bool true do
+                while i < len && JsHeap.hiddenGet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation <> JsHeap.bool true do
                     let entry = JsHeap.arrayGetIndex listeners i
                     if isObjectLike entry
                        && not (listenerRemovedOf entry)
@@ -2282,7 +2404,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let inlineHandler = JsHeap.getByValue target (JsHeap.concat (JsHeap.stringLiteral "on") typeText)
             if includeInline
                && JsHeap.kind inlineHandler = JsHeap.ValueKind.function_
-               && JsHeap.get eventObj (JsHeap.nameLiteral "__qlStopImmediatePropagation") <> JsHeap.bool true then
+               && JsHeap.hiddenGet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation <> JsHeap.bool true then
                 JsHeap.call1 inlineHandler target eventObj |> ignore
 
         and dispatchAtTarget (target: JsHeap.Value) (eventObj: JsHeap.Value) (typeText: JsHeap.Value) (phase: int64) (capture: bool) (includeInline: bool) =
@@ -2298,27 +2420,27 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 let typeText = eventTypeOf eventObj
                 JsHeap.set eventObj (JsHeap.nameLiteral "target") target |> ignore
                 JsHeap.set eventObj (JsHeap.nameLiteral "cancelBubble") (JsHeap.bool false) |> ignore
-                JsHeap.set eventObj (JsHeap.nameLiteral "__qlStopImmediatePropagation") (JsHeap.bool false) |> ignore
+                JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool false) |> ignore
                 let path = eventDispatchPath target
-                JsHeap.set eventObj (JsHeap.nameLiteral "__qlDispatchPath") path |> ignore
+                JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventDispatchPath path |> ignore
                 let mutable i = JsHeap.arrayLength path - 1L
                 let mutable continueCapture = true
                 while i >= 0L && continueCapture do
-                    JsHeap.set eventObj (JsHeap.nameLiteral "__qlStopImmediatePropagation") (JsHeap.bool false) |> ignore
+                    JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool false) |> ignore
                     dispatchAtTarget (JsHeap.arrayGetIndex path i) eventObj typeText 1L true false
                     if JsHeap.get eventObj (JsHeap.nameLiteral "cancelBubble") = JsHeap.bool true then
                         continueCapture <- false
                     i <- i - 1L
                 if continueCapture then
-                    JsHeap.set eventObj (JsHeap.nameLiteral "__qlStopImmediatePropagation") (JsHeap.bool false) |> ignore
+                    JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool false) |> ignore
                     dispatchAtTarget target eventObj typeText 2L true false
-                    if JsHeap.get eventObj (JsHeap.nameLiteral "__qlStopImmediatePropagation") <> JsHeap.bool true then
+                    if JsHeap.hiddenGet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation <> JsHeap.bool true then
                         dispatchAtTarget target eventObj typeText 2L false true
                     if JsHeap.get eventObj (JsHeap.nameLiteral "cancelBubble") <> JsHeap.bool true then
                         let mutable j = 0L
                         let bubble = JsHeap.get eventObj (JsHeap.nameLiteral "bubbles") = JsHeap.bool true
                         while bubble && j < JsHeap.arrayLength path && JsHeap.get eventObj (JsHeap.nameLiteral "cancelBubble") <> JsHeap.bool true do
-                            JsHeap.set eventObj (JsHeap.nameLiteral "__qlStopImmediatePropagation") (JsHeap.bool false) |> ignore
+                            JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool false) |> ignore
                             dispatchAtTarget (JsHeap.arrayGetIndex path j) eventObj typeText 3L false true
                             j <- j + 1L
                 JsHeap.set eventObj (JsHeap.nameLiteral "currentTarget") (JsHeap.null_()) |> ignore
@@ -2357,17 +2479,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             && stringValueEquals (tagNameLowerFromHandle handle) (JsHeap.stringLiteral "template")
 
         and templateContentFragment (templateElement: JsHeap.Value) =
-            let slot = JsHeap.nameLiteral "__qlTemplateContent"
-            let existing = JsHeap.get templateElement slot
+            let existing = JsHeap.hiddenGet templateElement JsHeap.HiddenSlot.templateContent
             if usable existing then
                 existing
             else
                 let handle = HostDom.createDocumentFragment()
                 let fragment = objectForHandle (currentDocumentFragmentPrototype()) handle
-                JsObjectDef.ofValue<ElementBrand> templateElement
-                |> JsObjectDef.defineProperty slot fragment false false false
-                |> JsObjectDef.value
-                |> ignore
+                JsHeap.hiddenSet templateElement JsHeap.HiddenSlot.templateContent fragment |> ignore
                 fragment
 
         and templateContentGetter (thisArg: JsHeap.Value) =
@@ -2426,26 +2544,26 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.undefined()
 
         and mutationObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlMutationObserverCallback") callback |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlMutationObserverRecords") (JsHeap.newArray 0L) |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlMutationObserverTargets") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mutationObserverCallback callback |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mutationObserverRecords (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mutationObserverTargets (JsHeap.newArray 0L) |> ignore
             JsHeap.undefined()
 
         and mutationObserverObserve (thisArg: JsHeap.Value) (target: JsHeap.Value) (_options: JsHeap.Value) =
-            let targets = JsHeap.get thisArg (JsHeap.nameLiteral "__qlMutationObserverTargets")
+            let targets = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mutationObserverTargets
             if JsHeap.kind targets = JsHeap.ValueKind.array && usable target then
                 JsHeap.arrayPush targets target |> ignore
             JsHeap.undefined()
 
         and mutationObserverDisconnect (thisArg: JsHeap.Value) =
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlMutationObserverCallback") (JsHeap.null_()) |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlMutationObserverRecords") (JsHeap.newArray 0L) |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlMutationObserverTargets") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mutationObserverCallback (JsHeap.null_()) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mutationObserverRecords (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mutationObserverTargets (JsHeap.newArray 0L) |> ignore
             JsHeap.undefined()
 
         and mutationObserverTakeRecords (thisArg: JsHeap.Value) =
-            let records = JsHeap.get thisArg (JsHeap.nameLiteral "__qlMutationObserverRecords")
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlMutationObserverRecords") (JsHeap.newArray 0L) |> ignore
+            let records = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mutationObserverRecords
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mutationObserverRecords (JsHeap.newArray 0L) |> ignore
             if JsHeap.kind records = JsHeap.ValueKind.array then records else JsHeap.newArray 0L
 
         and intersectionObserverThresholds (options: JsHeap.Value) =
@@ -2530,15 +2648,15 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and intersectionObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) (options: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "IntersectionObserver")
-            JsHeap.set self (JsHeap.nameLiteral "__qlIntersectionObserverCallback") callback |> ignore
-            JsHeap.set self (JsHeap.nameLiteral "__qlIntersectionObserverTargets") (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverCallback callback |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverTargets (JsHeap.newArray 0L) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "root") (intersectionObserverRoot options) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "rootMargin") (intersectionObserverRootMargin options) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "thresholds") (intersectionObserverThresholds options) |> ignore
             self
 
         and intersectionObserverObserve (thisArg: JsHeap.Value) (target: JsHeap.Value) =
-            let targets = JsHeap.get thisArg (JsHeap.nameLiteral "__qlIntersectionObserverTargets")
+            let targets = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.intersectionObserverTargets
             if JsHeap.kind targets = JsHeap.ValueKind.array then
                 let mutable seen = false
                 let mutable i = 0L
@@ -2548,7 +2666,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
                 if not seen then
                     JsHeap.arrayPush targets target |> ignore
-            let callback = JsHeap.get thisArg (JsHeap.nameLiteral "__qlIntersectionObserverCallback")
+            let callback = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.intersectionObserverCallback
             if JsHeap.kind callback = JsHeap.ValueKind.function_ then
                 let rect = elementGetBoundingClientRect target
                 let entry =
@@ -2566,18 +2684,238 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and intersectionObserverUnobserve (thisArg: JsHeap.Value) (target: JsHeap.Value) =
-            let targets = JsHeap.get thisArg (JsHeap.nameLiteral "__qlIntersectionObserverTargets")
+            let targets = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.intersectionObserverTargets
             if JsHeap.kind targets = JsHeap.ValueKind.array then
-                JsHeap.set thisArg (JsHeap.nameLiteral "__qlIntersectionObserverTargets") (removeArrayItem targets target) |> ignore
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.intersectionObserverTargets (removeArrayItem targets target) |> ignore
             JsHeap.undefined()
 
         and intersectionObserverDisconnect (thisArg: JsHeap.Value) =
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlIntersectionObserverTargets") (JsHeap.newArray 0L) |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlIntersectionObserverCallback") (JsHeap.null_()) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.intersectionObserverTargets (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.intersectionObserverCallback (JsHeap.null_()) |> ignore
             JsHeap.undefined()
 
         and intersectionObserverTakeRecords (_thisArg: JsHeap.Value) =
             JsHeap.newArray 0L
+
+        and emptyAnimations (_thisArg: JsHeap.Value) =
+            JsHeap.newArray 0L
+
+        and animationTimelineCurrentTimeGetter (_thisArg: JsHeap.Value) =
+            JsHeap.int (HostTimer.nowMs())
+
+        and initAnimationTimelineObject (timeline: JsHeap.Value) =
+            JsObjectDef.ofValue<AnimationTimelineBrand> timeline
+            |> JsObjectDef.defineGetter
+                (JsHeap.nameLiteral "currentTime")
+                (JsHeap.functionValue animationTimelineCurrentTimeGetter (JsHeap.nameLiteral "AnimationTimeline.currentTime.get"))
+                true
+                true
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "getAnimations")
+                (JsHeap.nameLiteral "AnimationTimeline.getAnimations")
+                emptyAnimations
+            |> JsObjectDef.value
+
+        and animationTimelineObject () =
+            let state = domState()
+            let existing = JsHeap.hiddenGet state JsHeap.HiddenSlot.animationTimeline
+            if isObjectLike existing then
+                existing
+            else
+                let timeline = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "AnimationTimeline"))
+                let initialized = initAnimationTimelineObject timeline
+                JsHeap.hiddenSet state JsHeap.HiddenSlot.animationTimeline initialized |> ignore
+                initialized
+
+        and documentTimelineGetter (_thisArg: JsHeap.Value) =
+            animationTimelineObject()
+
+        and animationTimelineCtor (thisArg: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "AnimationTimeline")
+            initAnimationTimelineObject self
+
+        and timingDuration (options: JsHeap.Value) =
+            if JsHeap.kind options = JsHeap.ValueKind.number then
+                options
+            elif isObjectLike options then
+                let duration = JsHeap.get options (JsHeap.nameLiteral "duration")
+                if usable duration then duration else JsHeap.int 0L
+            else
+                JsHeap.int 0L
+
+        and createAnimationTimingObject (options: JsHeap.Value) =
+            JsObjectDef.defineDefault<KeyframeEffectBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "delay") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "endDelay") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "fill") (JsHeap.stringLiteral "auto")
+                JsObjectDef.data (JsHeap.nameLiteral "iterationStart") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "iterations") (JsHeap.int 1L)
+                JsObjectDef.data (JsHeap.nameLiteral "duration") (timingDuration options)
+                JsObjectDef.data (JsHeap.nameLiteral "direction") (JsHeap.stringLiteral "normal")
+                JsObjectDef.data (JsHeap.nameLiteral "easing") (JsHeap.stringLiteral "linear")
+            ]
+            |> JsObjectDef.value
+
+        and keyframeEffectGetTiming (thisArg: JsHeap.Value) =
+            let timing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.keyframeEffectTiming
+            if isObjectLike timing then timing else createAnimationTimingObject (JsHeap.undefined())
+
+        and keyframeEffectGetComputedTiming (thisArg: JsHeap.Value) =
+            let timing = keyframeEffectGetTiming thisArg
+            JsObjectDef.defineDefault<KeyframeEffectBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "delay") (JsHeap.get timing (JsHeap.nameLiteral "delay"))
+                JsObjectDef.data (JsHeap.nameLiteral "endDelay") (JsHeap.get timing (JsHeap.nameLiteral "endDelay"))
+                JsObjectDef.data (JsHeap.nameLiteral "fill") (JsHeap.get timing (JsHeap.nameLiteral "fill"))
+                JsObjectDef.data (JsHeap.nameLiteral "iterationStart") (JsHeap.get timing (JsHeap.nameLiteral "iterationStart"))
+                JsObjectDef.data (JsHeap.nameLiteral "iterations") (JsHeap.get timing (JsHeap.nameLiteral "iterations"))
+                JsObjectDef.data (JsHeap.nameLiteral "duration") (JsHeap.get timing (JsHeap.nameLiteral "duration"))
+                JsObjectDef.data (JsHeap.nameLiteral "direction") (JsHeap.get timing (JsHeap.nameLiteral "direction"))
+                JsObjectDef.data (JsHeap.nameLiteral "easing") (JsHeap.get timing (JsHeap.nameLiteral "easing"))
+                JsObjectDef.data (JsHeap.nameLiteral "progress") (JsHeap.int 1L)
+                JsObjectDef.data (JsHeap.nameLiteral "currentIteration") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "localTime") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "endTime") (JsHeap.get timing (JsHeap.nameLiteral "duration"))
+            ]
+            |> JsObjectDef.value
+
+        and keyframeEffectUpdateTiming (thisArg: JsHeap.Value) (timing: JsHeap.Value) =
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.keyframeEffectTiming (createAnimationTimingObject timing) |> ignore
+            JsHeap.undefined()
+
+        and initKeyframeEffectObject
+            (effect: JsHeap.Value)
+            (target: JsHeap.Value)
+            (keyframes: JsHeap.Value)
+            (options: JsHeap.Value)
+            =
+            let timing = createAnimationTimingObject options
+            let initialized =
+                JsObjectDef.ofValue<KeyframeEffectBrand> effect
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "target") target
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "composite") (JsHeap.stringLiteral "replace")
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "iterationComposite") (JsHeap.stringLiteral "replace")
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "pseudoElement") (JsHeap.null_())
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "getTiming")
+                    (JsHeap.nameLiteral "KeyframeEffect.getTiming")
+                    keyframeEffectGetTiming
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "getComputedTiming")
+                    (JsHeap.nameLiteral "KeyframeEffect.getComputedTiming")
+                    keyframeEffectGetComputedTiming
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "updateTiming")
+                    (JsHeap.nameLiteral "KeyframeEffect.updateTiming")
+                    keyframeEffectUpdateTiming
+                |> JsObjectDef.value
+            JsHeap.hiddenSet initialized JsHeap.HiddenSlot.keyframeEffectKeyframes keyframes |> ignore
+            JsHeap.hiddenSet initialized JsHeap.HiddenSlot.keyframeEffectTiming timing |> ignore
+            initialized
+
+        and createKeyframeEffectObject (target: JsHeap.Value) (keyframes: JsHeap.Value) (options: JsHeap.Value) =
+            let effect = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "KeyframeEffect"))
+            initKeyframeEffectObject effect target keyframes options
+
+        and keyframeEffectCtor
+            (thisArg: JsHeap.Value)
+            (target: JsHeap.Value)
+            (keyframes: JsHeap.Value)
+            (options: JsHeap.Value)
+            =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "KeyframeEffect")
+            initKeyframeEffectObject self target keyframes options
+
+        and animationSetPlayState (animation: JsHeap.Value) (state: JsHeap.Value) =
+            JsHeap.set animation (JsHeap.nameLiteral "playState") state |> ignore
+            JsHeap.undefined()
+
+        and animationPlay (thisArg: JsHeap.Value) =
+            animationSetPlayState thisArg (JsHeap.stringLiteral "running")
+
+        and animationPause (thisArg: JsHeap.Value) =
+            animationSetPlayState thisArg (JsHeap.stringLiteral "paused")
+
+        and animationCancel (thisArg: JsHeap.Value) =
+            animationSetPlayState thisArg (JsHeap.stringLiteral "idle")
+
+        and animationFinish (thisArg: JsHeap.Value) =
+            animationSetPlayState thisArg (JsHeap.stringLiteral "finished") |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "finish") |> ignore
+            JsHeap.undefined()
+
+        and animationReverse (thisArg: JsHeap.Value) =
+            let rate = JsHeap.get thisArg (JsHeap.nameLiteral "playbackRate")
+            if JsHeap.kind rate = JsHeap.ValueKind.number then
+                JsHeap.set thisArg (JsHeap.nameLiteral "playbackRate") (JsHeap.int (0L - JsHeap.intValue rate)) |> ignore
+            animationSetPlayState thisArg (JsHeap.stringLiteral "running")
+
+        and animationUpdatePlaybackRate (thisArg: JsHeap.Value) (rate: JsHeap.Value) =
+            if usable rate then
+                JsHeap.set thisArg (JsHeap.nameLiteral "playbackRate") rate |> ignore
+            JsHeap.undefined()
+
+        and animationNoop0 (_thisArg: JsHeap.Value) =
+            JsHeap.undefined()
+
+        and initAnimationObject (animation: JsHeap.Value) (effect: JsHeap.Value) (timeline: JsHeap.Value) =
+            let timelineValue = if isObjectLike timeline then timeline else animationTimelineObject()
+            JsObjectDef.ofValue<AnimationBrand> animation
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "id") (JsHeap.stringLiteral "")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "effect") effect
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "timeline") timelineValue
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "startTime") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "playbackRate") (JsHeap.int 1L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "playState") (JsHeap.stringLiteral "idle")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "pending") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "replaceState") (JsHeap.stringLiteral "active")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "onfinish") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "oncancel") (JsHeap.null_())
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "addEventListener")
+                (JsHeap.nameLiteral "EventTarget.addEventListener")
+                eventTargetAddEventListener
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "removeEventListener")
+                (JsHeap.nameLiteral "EventTarget.removeEventListener")
+                eventTargetRemoveEventListener
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "dispatchEvent")
+                (JsHeap.nameLiteral "EventTarget.dispatchEvent")
+                eventTargetDispatchEvent
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "play") (JsHeap.nameLiteral "Animation.play") animationPlay
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "pause") (JsHeap.nameLiteral "Animation.pause") animationPause
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "reverse") (JsHeap.nameLiteral "Animation.reverse") animationReverse
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "cancel") (JsHeap.nameLiteral "Animation.cancel") animationCancel
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "finish") (JsHeap.nameLiteral "Animation.finish") animationFinish
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "updatePlaybackRate")
+                (JsHeap.nameLiteral "Animation.updatePlaybackRate")
+                animationUpdatePlaybackRate
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "persist") (JsHeap.nameLiteral "Animation.persist") animationNoop0
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "commitStyles")
+                (JsHeap.nameLiteral "Animation.commitStyles")
+                animationNoop0
+            |> JsObjectDef.value
+            |> ignore
+            JsHeap.defineOwnData animation (JsHeap.nameLiteral "ready") (promiseResolveValue animation) |> ignore
+            JsHeap.defineOwnData animation (JsHeap.nameLiteral "finished") (promiseResolveValue animation) |> ignore
+            animation
+
+        and createAnimationObject (effect: JsHeap.Value) (timeline: JsHeap.Value) =
+            let animation = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "Animation"))
+            initAnimationObject animation effect timeline
+
+        and animationCtor (thisArg: JsHeap.Value) (effect: JsHeap.Value) (timeline: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "Animation")
+            initAnimationObject self effect timeline
+
+        and elementAnimate (thisArg: JsHeap.Value) (keyframes: JsHeap.Value) (options: JsHeap.Value) =
+            let effect = createKeyframeEffectObject thisArg keyframes options
+            let animation = createAnimationObject effect (animationTimelineObject())
+            animationPlay animation |> ignore
+            animation
 
         and removeArrayItem (arrayValue: JsHeap.Value) (item: JsHeap.Value) =
             let next = JsHeap.newArray 0L
@@ -2599,16 +2937,16 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and isMediaSource (value: JsHeap.Value) =
-            isObjectLike value && JsHeap.get value (JsHeap.nameLiteral "__qlMediaSource") = JsHeap.bool true
+            isObjectLike value && JsHeap.hiddenGet value JsHeap.HiddenSlot.mediaSource = JsHeap.bool true
 
         and objectUrlRegistry () =
             let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.get globalObj (JsHeap.nameLiteral "__qlObjectUrlRegistry")
+            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.objectUrlRegistry
             if isObjectLike existing then
                 existing
             else
                 let created = JsHeap.newObject()
-                JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__qlObjectUrlRegistry") created |> ignore
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.objectUrlRegistry created |> ignore
                 created
 
         and objectUrlTarget (urlValue: JsHeap.Value) =
@@ -2631,37 +2969,39 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "MediaSource")
             let buffers = JsHeap.newArray 0L
             let activeBuffers = JsHeap.newArray 0L
-            JsObjectDef.ofValue<MediaSourceBrand> self
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "__qlMediaSource") (JsHeap.bool true)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "closed")
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "duration") (JsHeap.int 0L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "sourceBuffers") buffers
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "activeSourceBuffers") activeBuffers
-            |> JsObjectDef.defineNamedMethod
-                (JsHeap.nameLiteral "addEventListener")
-                (JsHeap.nameLiteral "EventTarget.addEventListener")
-                eventTargetAddEventListener
-            |> JsObjectDef.defineNamedMethod
-                (JsHeap.nameLiteral "removeEventListener")
-                (JsHeap.nameLiteral "EventTarget.removeEventListener")
-                eventTargetRemoveEventListener
-            |> JsObjectDef.defineNamedMethod
-                (JsHeap.nameLiteral "dispatchEvent")
-                (JsHeap.nameLiteral "EventTarget.dispatchEvent")
-                eventTargetDispatchEvent
-            |> JsObjectDef.defineNamedMethod
-                (JsHeap.nameLiteral "addSourceBuffer")
-                (JsHeap.nameLiteral "MediaSource.addSourceBuffer")
-                mediaSourceAddSourceBuffer
-            |> JsObjectDef.defineNamedMethod
-                (JsHeap.nameLiteral "removeSourceBuffer")
-                (JsHeap.nameLiteral "MediaSource.removeSourceBuffer")
-                mediaSourceRemoveSourceBuffer
-            |> JsObjectDef.defineNamedMethod
-                (JsHeap.nameLiteral "endOfStream")
-                (JsHeap.nameLiteral "MediaSource.endOfStream")
-                mediaSourceEndOfStream
-            |> JsObjectDef.value
+            let result =
+                JsObjectDef.ofValue<MediaSourceBrand> self
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "closed")
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "duration") (JsHeap.int 0L)
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "sourceBuffers") buffers
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "activeSourceBuffers") activeBuffers
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "addEventListener")
+                    (JsHeap.nameLiteral "EventTarget.addEventListener")
+                    eventTargetAddEventListener
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "removeEventListener")
+                    (JsHeap.nameLiteral "EventTarget.removeEventListener")
+                    eventTargetRemoveEventListener
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "dispatchEvent")
+                    (JsHeap.nameLiteral "EventTarget.dispatchEvent")
+                    eventTargetDispatchEvent
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "addSourceBuffer")
+                    (JsHeap.nameLiteral "MediaSource.addSourceBuffer")
+                    mediaSourceAddSourceBuffer
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "removeSourceBuffer")
+                    (JsHeap.nameLiteral "MediaSource.removeSourceBuffer")
+                    mediaSourceRemoveSourceBuffer
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "endOfStream")
+                    (JsHeap.nameLiteral "MediaSource.endOfStream")
+                    mediaSourceEndOfStream
+                |> JsObjectDef.value
+            JsHeap.hiddenSet result JsHeap.HiddenSlot.mediaSource (JsHeap.bool true) |> ignore
+            result
 
         and mediaSourceIsTypeSupported (_thisArg: JsHeap.Value) (_mimeType: JsHeap.Value) =
             JsHeap.bool true
@@ -2715,7 +3055,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and mediaSourceAddSourceBuffer (thisArg: JsHeap.Value) (_mimeType: JsHeap.Value) =
             let sb = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "SourceBuffer"))
             sourceBufferCtor sb |> ignore
-            JsHeap.set sb (JsHeap.nameLiteral "__qlMediaSourceOwner") thisArg |> ignore
+            JsHeap.hiddenSet sb JsHeap.HiddenSlot.mediaSourceOwner thisArg |> ignore
             let buffers = JsHeap.get thisArg (JsHeap.nameLiteral "sourceBuffers")
             if JsHeap.kind buffers = JsHeap.ValueKind.array then
                 JsHeap.arrayPush buffers sb |> ignore
@@ -2861,16 +3201,16 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             pair
 
         and urlSearchParamsEntries (thisArg: JsHeap.Value) =
-            let entries = JsHeap.get thisArg (JsHeap.nameLiteral "__qlUrlSearchParamsEntries")
+            let entries = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.urlSearchParamsEntries
             if JsHeap.kind entries = JsHeap.ValueKind.array then
                 entries
             else
                 let created = JsHeap.newArray 0L
-                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "__qlUrlSearchParamsEntries") created |> ignore
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.urlSearchParamsEntries created |> ignore
                 created
 
         and urlSearchParamsSetEntries (thisArg: JsHeap.Value) (entries: JsHeap.Value) =
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlUrlSearchParamsEntries") entries |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.urlSearchParamsEntries entries |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.arrayLength entries)) |> ignore
             entries
 
@@ -3088,22 +3428,16 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             pair
 
         and formDataEntries (thisArg: JsHeap.Value) =
-            let entries = JsHeap.get thisArg (JsHeap.nameLiteral "__qlFormDataEntries")
+            let entries = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.formDataEntries
             if JsHeap.kind entries = JsHeap.ValueKind.array then
                 entries
             else
                 let created = JsHeap.newArray 0L
-                JsObjectDef.ofValue<FormDataBrand> thisArg
-                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlFormDataEntries") created true false true
-                |> JsObjectDef.value
-                |> ignore
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.formDataEntries created |> ignore
                 created
 
         and formDataSetEntries (thisArg: JsHeap.Value) (entries: JsHeap.Value) =
-            JsObjectDef.ofValue<FormDataBrand> thisArg
-            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlFormDataEntries") entries true false true
-            |> JsObjectDef.value
-            |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.formDataEntries entries |> ignore
             entries
 
         and formDataAppendText (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
@@ -3337,14 +3671,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and urlCreateObjectURL (_thisArg: JsHeap.Value) (objectValue: JsHeap.Value) =
             let globalObj = ensureGlobalAliases()
-            let current = JsHeap.get globalObj (JsHeap.nameLiteral "__qlObjectUrlNext")
+            let current = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.objectUrlNext
             let nextId =
                 if JsHeap.kind current = JsHeap.ValueKind.number then
                     let raw = JsHeap.intValue current
                     if raw > 0L then raw else 1L
                 else
                     1L
-            JsHeap.set globalObj (JsHeap.nameLiteral "__qlObjectUrlNext") (JsHeap.int (nextId + 1L)) |> ignore
+            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.objectUrlNext (JsHeap.int (nextId + 1L)) |> ignore
             let url = JsHeap.concat (JsHeap.stringLiteral "blob:null/") (JsHeap.toString (JsHeap.int nextId))
             JsHeap.setByValue (objectUrlRegistry()) url objectValue |> ignore
             url
@@ -3634,6 +3968,15 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 thisArg
 
+        and htmlElementConstructorImpl (thisArg: JsHeap.Value) =
+            elementCtor thisArg
+
+        and audioConstructor (_thisArg: JsHeap.Value) (src: JsHeap.Value) =
+            let element = documentCreateElement (documentObject()) (JsHeap.stringLiteral "audio")
+            if not (isUndefinedOrNull src) then
+                elementSrcSetter element src |> ignore
+            element
+
         and textCtor (thisArg: JsHeap.Value) =
             thisArg
 
@@ -3647,33 +3990,52 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             thisArg
 
         and nodeAppendChild (thisArg: JsHeap.Value) (child: JsHeap.Value) =
-            HostDom.appendChild (handleOf thisArg) (handleOf child) |> ignore
-            customElementConnected child |> ignore
+            let childHandle = handleOf child
+            let wasConnected = customElementHandleIsConnected childHandle
+            HostDom.appendChild (handleOf thisArg) childHandle |> ignore
+            customElementApplyConnectionChange childHandle wasConnected (customElementHandleIsConnected childHandle) |> ignore
             child
 
         and nodeRemoveChild (thisArg: JsHeap.Value) (child: JsHeap.Value) =
-            HostDom.removeChild (handleOf thisArg) (handleOf child) |> ignore
-            customElementDisconnected child |> ignore
+            let childHandle = handleOf child
+            let wasConnected = customElementHandleIsConnected childHandle
+            HostDom.removeChild (handleOf thisArg) childHandle |> ignore
+            customElementApplyConnectionChange childHandle wasConnected (customElementHandleIsConnected childHandle) |> ignore
             child
 
         and nodeInsertBefore (thisArg: JsHeap.Value) (newChild: JsHeap.Value) (refChild: JsHeap.Value) =
-            HostDom.insertBefore (handleOf thisArg) (handleOf newChild) (handleOf refChild) |> ignore
-            customElementConnected newChild |> ignore
+            let newChildHandle = handleOf newChild
+            let wasConnected = customElementHandleIsConnected newChildHandle
+            HostDom.insertBefore (handleOf thisArg) newChildHandle (handleOf refChild) |> ignore
+            customElementApplyConnectionChange newChildHandle wasConnected (customElementHandleIsConnected newChildHandle) |> ignore
             newChild
 
         and nodeReplaceChild (thisArg: JsHeap.Value) (newChild: JsHeap.Value) (oldChild: JsHeap.Value) =
-            HostDom.replaceChild (handleOf thisArg) (handleOf newChild) (handleOf oldChild) |> ignore
-            customElementDisconnected oldChild |> ignore
-            customElementConnected newChild |> ignore
+            let newChildHandle = handleOf newChild
+            let oldChildHandle = handleOf oldChild
+            let newWasConnected = customElementHandleIsConnected newChildHandle
+            let oldWasConnected = customElementHandleIsConnected oldChildHandle
+            HostDom.replaceChild (handleOf thisArg) newChildHandle oldChildHandle |> ignore
+            customElementApplyConnectionChange oldChildHandle oldWasConnected (customElementHandleIsConnected oldChildHandle) |> ignore
+            customElementApplyConnectionChange newChildHandle newWasConnected (customElementHandleIsConnected newChildHandle) |> ignore
             oldChild
 
         and nodeCloneNode (thisArg: JsHeap.Value) (deep: JsHeap.Value) =
             let deepFlag = if truthyForReflectedAttribute deep then 1L else 0L
             let handle = HostDom.cloneNode (handleOf thisArg) deepFlag
-            objectForAnyHandle handle
+            let cloned = objectForAnyHandle handle
+            if isTemplateElement thisArg && deepFlag <> 0L then
+                let sourceContent = templateContentFragment thisArg
+                let clonedContentHandle = HostDom.cloneNode (handleOf sourceContent) 1L
+                let clonedContent = objectForHandle (currentDocumentFragmentPrototype()) clonedContentHandle
+                JsHeap.hiddenSet cloned JsHeap.HiddenSlot.templateContent clonedContent |> ignore
+            cloned
 
         and nodeContains (thisArg: JsHeap.Value) (child: JsHeap.Value) =
-            JsHeap.bool (HostDom.contains (handleOf thisArg) (handleOf child) <> 0L)
+            if thisArg = documentObject() then
+                JsHeap.bool (customElementHandleIsConnected (handleOf child))
+            else
+                JsHeap.bool (HostDom.contains (handleOf thisArg) (handleOf child) <> 0L)
 
         and nodeGetRootNode (thisArg: JsHeap.Value) =
             if HostDom.id (handleOf thisArg) > 0L then documentObject()
@@ -3722,6 +4084,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and nodeNameGetter (thisArg: JsHeap.Value) =
             textFromChainAndRelease (HostDom.nodeNameChain (handleOf thisArg))
+
+        and nodeIsConnectedGetter (thisArg: JsHeap.Value) =
+            if thisArg = documentObject() then JsHeap.bool true
+            else JsHeap.bool (customElementHandleIsConnected (handleOf thisArg))
 
         and nodeTextContentGetter (thisArg: JsHeap.Value) =
             textFromChainAndRelease (HostDom.textContentChain (handleOf thisArg))
@@ -3920,7 +4286,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.undefined()
 
         and elementNamespaceUriGetter (thisArg: JsHeap.Value) =
-            let stored = JsHeap.get thisArg (JsHeap.nameLiteral "__qlNamespaceURI")
+            let stored = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.namespaceUri
             if JsHeap.kind stored <> JsHeap.ValueKind.undefined then stored else JsHeap.stringLiteral "http://www.w3.org/1999/xhtml"
 
         and elementPrefixGetter (_thisArg: JsHeap.Value) =
@@ -3994,7 +4360,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             objectForAnyHandle (previousElementSiblingHandle (handleOf thisArg))
 
         and classListOwner (thisArg: JsHeap.Value) =
-            JsHeap.get thisArg (JsHeap.nameLiteral "__qlClassListOwner")
+            JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.classListOwner
 
         and ownerClassText (owner: JsHeap.Value) =
             textFromChainAndRelease (HostDom.getAttributeChain (handleOf owner) (textChain (JsHeap.stringLiteral "class")))
@@ -4021,21 +4387,23 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             ownerClassText (classListOwner thisArg)
 
         and classListObjectForOwner (owner: JsHeap.Value) =
-            JsObjectDef.defineDefault<DOMTokenListBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "__qlClassListOwner") owner
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "add") (JsHeap.nameLiteral "DOMTokenList.add") classListAdd
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "remove") (JsHeap.nameLiteral "DOMTokenList.remove") classListRemove
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "DOMTokenList.contains") classListContains
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "toggle") (JsHeap.nameLiteral "DOMTokenList.toggle") classListToggle
-                JsObjectDef.namedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "DOMTokenList.toString") classListToString
-            ]
-            |> JsObjectDef.value
+            let classList =
+                JsObjectDef.defineDefault<DOMTokenListBrand> [
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "add") (JsHeap.nameLiteral "DOMTokenList.add") classListAdd
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "remove") (JsHeap.nameLiteral "DOMTokenList.remove") classListRemove
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "DOMTokenList.contains") classListContains
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "toggle") (JsHeap.nameLiteral "DOMTokenList.toggle") classListToggle
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "DOMTokenList.toString") classListToString
+                ]
+                |> JsObjectDef.value
+            JsHeap.hiddenSet classList JsHeap.HiddenSlot.classListOwner owner |> ignore
+            classList
 
         and elementClassListGetter (thisArg: JsHeap.Value) =
             classListObjectForOwner thisArg
 
         and datasetOwner (thisArg: JsHeap.Value) =
-            JsHeap.get thisArg (JsHeap.nameLiteral "__qlDatasetOwner")
+            JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.datasetOwner
 
         and datasetGetAttribute (owner: JsHeap.Value) (attrName: JsHeap.Value) =
             if HostDom.hasAttribute (handleOf owner) (textChain attrName) <> 0L then
@@ -4072,34 +4440,35 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             datasetSetAttribute (datasetOwner thisArg) (JsHeap.stringLiteral "data-version") value
 
         and datasetObjectForOwner (owner: JsHeap.Value) =
-            JsObjectDef.defineDefault<DOMStringMapBrand> [
-                JsObjectDef.data (JsHeap.nameLiteral "__qlDatasetOwner") owner
-            ]
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "bootPhase")
-                (JsHeap.functionValue datasetBootPhaseGetter (JsHeap.nameLiteral "DOMStringMap.bootPhase.get"))
-                (JsHeap.functionValue datasetBootPhaseSetter (JsHeap.nameLiteral "DOMStringMap.bootPhase.set"))
-                true
-                true
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "loaded")
-                (JsHeap.functionValue datasetLoadedGetter (JsHeap.nameLiteral "DOMStringMap.loaded.get"))
-                (JsHeap.functionValue datasetLoadedSetter (JsHeap.nameLiteral "DOMStringMap.loaded.set"))
-                true
-                true
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "failed")
-                (JsHeap.functionValue datasetFailedGetter (JsHeap.nameLiteral "DOMStringMap.failed.get"))
-                (JsHeap.functionValue datasetFailedSetter (JsHeap.nameLiteral "DOMStringMap.failed.set"))
-                true
-                true
-            |> JsObjectDef.defineAccessor
-                (JsHeap.nameLiteral "version")
-                (JsHeap.functionValue datasetVersionGetter (JsHeap.nameLiteral "DOMStringMap.version.get"))
-                (JsHeap.functionValue datasetVersionSetter (JsHeap.nameLiteral "DOMStringMap.version.set"))
-                true
-                true
-            |> JsObjectDef.value
+            let dataset =
+                JsObjectDef.createDefault<DOMStringMapBrand>()
+                |> JsObjectDef.defineAccessor
+                    (JsHeap.nameLiteral "bootPhase")
+                    (JsHeap.functionValue datasetBootPhaseGetter (JsHeap.nameLiteral "DOMStringMap.bootPhase.get"))
+                    (JsHeap.functionValue datasetBootPhaseSetter (JsHeap.nameLiteral "DOMStringMap.bootPhase.set"))
+                    true
+                    true
+                |> JsObjectDef.defineAccessor
+                    (JsHeap.nameLiteral "loaded")
+                    (JsHeap.functionValue datasetLoadedGetter (JsHeap.nameLiteral "DOMStringMap.loaded.get"))
+                    (JsHeap.functionValue datasetLoadedSetter (JsHeap.nameLiteral "DOMStringMap.loaded.set"))
+                    true
+                    true
+                |> JsObjectDef.defineAccessor
+                    (JsHeap.nameLiteral "failed")
+                    (JsHeap.functionValue datasetFailedGetter (JsHeap.nameLiteral "DOMStringMap.failed.get"))
+                    (JsHeap.functionValue datasetFailedSetter (JsHeap.nameLiteral "DOMStringMap.failed.set"))
+                    true
+                    true
+                |> JsObjectDef.defineAccessor
+                    (JsHeap.nameLiteral "version")
+                    (JsHeap.functionValue datasetVersionGetter (JsHeap.nameLiteral "DOMStringMap.version.get"))
+                    (JsHeap.functionValue datasetVersionSetter (JsHeap.nameLiteral "DOMStringMap.version.set"))
+                    true
+                    true
+                |> JsObjectDef.value
+            JsHeap.hiddenSet dataset JsHeap.HiddenSlot.datasetOwner owner |> ignore
+            dataset
 
         and elementDatasetGetter (thisArg: JsHeap.Value) =
             datasetObjectForOwner thisArg
@@ -4112,10 +4481,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if usable target then target else thisArg
 
         and styleOwner (thisArg: JsHeap.Value) =
-            JsHeap.get (styleStorage thisArg) (JsHeap.nameLiteral "__qlStyleOwner")
+            JsHeap.hiddenGet (styleStorage thisArg) JsHeap.HiddenSlot.styleOwner
 
         and styleIsComputed (thisArg: JsHeap.Value) =
-            JsHeap.kind (JsHeap.get (styleStorage thisArg) (JsHeap.nameLiteral "__qlComputedStyle")) = JsHeap.ValueKind.true_
+            JsHeap.kind (JsHeap.hiddenGet (styleStorage thisArg) JsHeap.HiddenSlot.styleComputed) = JsHeap.ValueKind.true_
 
         and stylePropertyChain (thisArg: JsHeap.Value) (name: JsHeap.Value) =
             let owner = styleOwner thisArg
@@ -4206,19 +4575,17 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and styleObjectForOwnerInternal (owner: JsHeap.Value) (computed: bool) =
             let target =
                 JsObjectDef.defineDefault<CSSStyleDeclarationBrand> [
-                    JsObjectDef.data (JsHeap.nameLiteral "__qlStyleOwner") owner
-                    JsObjectDef.data (JsHeap.nameLiteral "__qlComputedStyle") (JsHeap.bool computed)
                     JsObjectDef.namedMethod (JsHeap.nameLiteral "setProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.setProperty") styleSetProperty
                     JsObjectDef.namedMethod (JsHeap.nameLiteral "getPropertyValue") (JsHeap.nameLiteral "CSSStyleDeclaration.getPropertyValue") styleGetPropertyValue
                     JsObjectDef.namedMethod (JsHeap.nameLiteral "removeProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.removeProperty") styleRemoveProperty
                 ]
                 |> JsObjectDef.value
             let handler =
-                JsObjectDef.defineDefault<CSSStyleDeclarationBrand> [
-                    JsObjectDef.data (JsHeap.nameLiteral "__qlStyleOwner") owner
-                    JsObjectDef.data (JsHeap.nameLiteral "__qlComputedStyle") (JsHeap.bool computed)
-                ]
-                |> JsObjectDef.value
+                JsObjectDef.createDefault<CSSStyleDeclarationBrand>() |> JsObjectDef.value
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.styleOwner owner |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.styleComputed (JsHeap.bool computed) |> ignore
+            JsHeap.hiddenSet handler JsHeap.HiddenSlot.styleOwner owner |> ignore
+            JsHeap.hiddenSet handler JsHeap.HiddenSlot.styleComputed (JsHeap.bool computed) |> ignore
             JsHeap.proxyCreate
                 target
                 handler
@@ -4287,7 +4654,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             result
 
         and canvasContextHandle (thisArg: JsHeap.Value) =
-            let raw = JsHeap.get thisArg (JsHeap.nameLiteral "__qlCanvasCtx")
+            let raw = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.canvasContextHandle
             if JsHeap.kind raw = JsHeap.ValueKind.number then
                 HostCanvas.contextHandle (JsHeap.intValue raw)
             else
@@ -4348,64 +4715,64 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 let obj = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "CanvasRenderingContext2D"))
                 let initialized =
                     JsObjectDef.ofValue<CanvasRenderingContext2DBrand> obj
-                    |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlCanvasCtx") (JsHeap.int raw) false false false
                     |> JsObjectDef.defineData (JsHeap.nameLiteral "canvas") canvas
-                    |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlFillStyle") (JsHeap.stringLiteral "#000000") true false true
-                    |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlStrokeStyle") (JsHeap.stringLiteral "#000000") true false true
-                    |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlLineWidth") (JsHeap.int 1L) true false true
-                    |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlGlobalAlpha") (JsHeap.int 1L) true false true
-                    |> JsObjectDef.defineProperty (JsHeap.nameLiteral "__qlFont") (JsHeap.stringLiteral "10px sans-serif") true false true
                     |> JsObjectDef.value
-                JsHeap.set canvas (JsHeap.nameLiteral "__qlCanvasContext2d") initialized |> ignore
+                JsHeap.hiddenSet initialized JsHeap.HiddenSlot.canvasContextHandle (JsHeap.int raw) |> ignore
+                JsHeap.hiddenSet initialized JsHeap.HiddenSlot.canvasFillStyle (JsHeap.stringLiteral "#000000") |> ignore
+                JsHeap.hiddenSet initialized JsHeap.HiddenSlot.canvasStrokeStyle (JsHeap.stringLiteral "#000000") |> ignore
+                JsHeap.hiddenSet initialized JsHeap.HiddenSlot.canvasLineWidth (JsHeap.int 1L) |> ignore
+                JsHeap.hiddenSet initialized JsHeap.HiddenSlot.canvasGlobalAlpha (JsHeap.int 1L) |> ignore
+                JsHeap.hiddenSet initialized JsHeap.HiddenSlot.canvasFont (JsHeap.stringLiteral "10px sans-serif") |> ignore
+                JsHeap.hiddenSet canvas JsHeap.HiddenSlot.canvasContext2d initialized |> ignore
                 initialized
 
         and elementGetContext (thisArg: JsHeap.Value) (contextType: JsHeap.Value) =
             if isCanvas2dContextType contextType then
-                let existing = JsHeap.get thisArg (JsHeap.nameLiteral "__qlCanvasContext2d")
+                let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.canvasContext2d
                 if usable existing then existing else createCanvasContextObject thisArg
             else
                 JsHeap.null_()
 
-        and canvasTextStyleSetter (thisArg: JsHeap.Value) (storage: JsHeap.Name) (style: int64) (value: JsHeap.Value) =
+        and canvasTextStyleSetter (thisArg: JsHeap.Value) (storage: int64) (style: int64) (value: JsHeap.Value) =
             let text = JsHeap.toString value
-            JsHeap.set thisArg storage text |> ignore
+            JsHeap.hiddenSet thisArg storage text |> ignore
             HostCanvas.setStyleText (canvasContextHandle thisArg) style (textChain text) |> ignore
             text
 
-        and canvasNumericStyleSetter (thisArg: JsHeap.Value) (storage: JsHeap.Name) (style: int64) (value: JsHeap.Value) =
-            JsHeap.set thisArg storage value |> ignore
+        and canvasNumericStyleSetter (thisArg: JsHeap.Value) (storage: int64) (style: int64) (value: JsHeap.Value) =
+            JsHeap.hiddenSet thisArg storage value |> ignore
             HostCanvas.setStyleF64 (canvasContextHandle thisArg) style (JsHeap.float64Bits value) |> ignore
             value
 
         and canvasFillStyleGetter (thisArg: JsHeap.Value) =
-            JsHeap.get thisArg (JsHeap.nameLiteral "__qlFillStyle")
+            JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.canvasFillStyle
 
         and canvasFillStyleSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            canvasTextStyleSetter thisArg (JsHeap.nameLiteral "__qlFillStyle") 1L value
+            canvasTextStyleSetter thisArg JsHeap.HiddenSlot.canvasFillStyle 1L value
 
         and canvasStrokeStyleGetter (thisArg: JsHeap.Value) =
-            JsHeap.get thisArg (JsHeap.nameLiteral "__qlStrokeStyle")
+            JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.canvasStrokeStyle
 
         and canvasStrokeStyleSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            canvasTextStyleSetter thisArg (JsHeap.nameLiteral "__qlStrokeStyle") 2L value
+            canvasTextStyleSetter thisArg JsHeap.HiddenSlot.canvasStrokeStyle 2L value
 
         and canvasLineWidthGetter (thisArg: JsHeap.Value) =
-            JsHeap.get thisArg (JsHeap.nameLiteral "__qlLineWidth")
+            JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.canvasLineWidth
 
         and canvasLineWidthSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            canvasNumericStyleSetter thisArg (JsHeap.nameLiteral "__qlLineWidth") 3L value
+            canvasNumericStyleSetter thisArg JsHeap.HiddenSlot.canvasLineWidth 3L value
 
         and canvasGlobalAlphaGetter (thisArg: JsHeap.Value) =
-            JsHeap.get thisArg (JsHeap.nameLiteral "__qlGlobalAlpha")
+            JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.canvasGlobalAlpha
 
         and canvasGlobalAlphaSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            canvasNumericStyleSetter thisArg (JsHeap.nameLiteral "__qlGlobalAlpha") 4L value
+            canvasNumericStyleSetter thisArg JsHeap.HiddenSlot.canvasGlobalAlpha 4L value
 
         and canvasFontGetter (thisArg: JsHeap.Value) =
-            JsHeap.get thisArg (JsHeap.nameLiteral "__qlFont")
+            JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.canvasFont
 
         and canvasFontSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            canvasTextStyleSetter thisArg (JsHeap.nameLiteral "__qlFont") 5L value
+            canvasTextStyleSetter thisArg JsHeap.HiddenSlot.canvasFont 5L value
 
         and canvasFillRect (thisArg: JsHeap.Value) (x: JsHeap.Value) (y: JsHeap.Value) (w: JsHeap.Value) (h: JsHeap.Value) =
             canvasCommand4 thisArg 1L x y w h
@@ -4495,14 +4862,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let handle = HostDom.createElement (textChain tagName)
             let ctor = customElementCtorForName tagName
             let element = objectForHandle (customElementPrototypeForCtor ctor) handle
-            JsObjectDef.ofValue<ElementBrand> element
-            |> JsObjectDef.defineProperty
-                (JsHeap.nameLiteral "__qlNamespaceURI")
+            JsHeap.hiddenSet
+                element
+                JsHeap.HiddenSlot.namespaceUri
                 (if isUndefinedOrNull _namespace then JsHeap.null_() else JsHeap.toString _namespace)
-                false
-                false
-                false
-            |> JsObjectDef.value
             |> ignore
             if isFunction ctor then
                 customElementUpgradeElement element tagName ctor |> ignore
@@ -4624,13 +4987,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.toString (locationHrefGetter thisArg)
 
         and locationHrefGetter (thisArg: JsHeap.Value) =
-            let overrideHref = JsHeap.get thisArg (JsHeap.nameLiteral "__qlLocationHref")
+            let overrideHref = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.locationHref
             if usable overrideHref then JsHeap.toString overrideHref
             else locationComponent 1L
 
         and locationHrefSetter (thisArg: JsHeap.Value) (href: JsHeap.Value) =
             let text = JsHeap.toString href
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlLocationHref") text |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.locationHref text |> ignore
             HostDom.navigate 1L (textChain text) |> ignore
             text
 
@@ -4664,7 +5027,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and locationReplace (thisArg: JsHeap.Value) (href: JsHeap.Value) =
             let text = JsHeap.toString href
-            JsHeap.set thisArg (JsHeap.nameLiteral "__qlLocationHref") text |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.locationHref text |> ignore
             HostDom.navigate 2L (textChain text) |> ignore
             JsHeap.undefined()
 
@@ -4905,6 +5268,85 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineData (JsHeap.nameLiteral "intersectionRect") (JsHeap.undefined())
         |> JsObjectDef.defineData (JsHeap.nameLiteral "isIntersecting") (JsHeap.bool false)
         |> JsObjectDef.defineData (JsHeap.nameLiteral "intersectionRatio") (JsHeap.int 0L)
+        |> JsObjectDef.value
+        |> ignore
+
+        let animationTimelineClass =
+            JsClass.defineClass<AnimationTimelineBrand, _> (JsHeap.nameLiteral "AnimationTimeline") animationTimelineCtor objectPrototype
+
+        let animationTimelinePrototypeValue =
+            animationTimelineClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<AnimationTimelineBrand> animationTimelinePrototypeValue
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "currentTime")
+            (JsHeap.functionValue animationTimelineCurrentTimeGetter (JsHeap.nameLiteral "AnimationTimeline.currentTime.get"))
+            true
+            true
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getAnimations")
+            (JsHeap.nameLiteral "AnimationTimeline.getAnimations")
+            emptyAnimations
+        |> JsObjectDef.value
+        |> ignore
+
+        let keyframeEffectClass =
+            JsClass.defineClass<KeyframeEffectBrand, _> (JsHeap.nameLiteral "KeyframeEffect") keyframeEffectCtor objectPrototype
+
+        let keyframeEffectPrototypeValue =
+            keyframeEffectClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<KeyframeEffectBrand> keyframeEffectPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getTiming")
+            (JsHeap.nameLiteral "KeyframeEffect.getTiming")
+            keyframeEffectGetTiming
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getComputedTiming")
+            (JsHeap.nameLiteral "KeyframeEffect.getComputedTiming")
+            keyframeEffectGetComputedTiming
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "updateTiming")
+            (JsHeap.nameLiteral "KeyframeEffect.updateTiming")
+            keyframeEffectUpdateTiming
+        |> JsObjectDef.value
+        |> ignore
+
+        let animationClass =
+            JsClass.defineClass<AnimationBrand, _> (JsHeap.nameLiteral "Animation") animationCtor eventTargetPrototypeValue
+
+        let animationPrototypeValue =
+            animationClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<AnimationBrand> animationPrototypeValue
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "startTime") (JsHeap.null_())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "playbackRate") (JsHeap.int 1L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "playState") (JsHeap.stringLiteral "idle")
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "pending") (JsHeap.bool false)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "replaceState") (JsHeap.stringLiteral "active")
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "onfinish") (JsHeap.null_())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "oncancel") (JsHeap.null_())
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "play") (JsHeap.nameLiteral "Animation.play") animationPlay
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "pause") (JsHeap.nameLiteral "Animation.pause") animationPause
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "reverse") (JsHeap.nameLiteral "Animation.reverse") animationReverse
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "cancel") (JsHeap.nameLiteral "Animation.cancel") animationCancel
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "finish") (JsHeap.nameLiteral "Animation.finish") animationFinish
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "updatePlaybackRate")
+            (JsHeap.nameLiteral "Animation.updatePlaybackRate")
+            animationUpdatePlaybackRate
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "persist") (JsHeap.nameLiteral "Animation.persist") animationNoop0
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "commitStyles")
+            (JsHeap.nameLiteral "Animation.commitStyles")
+            animationNoop0
         |> JsObjectDef.value
         |> ignore
 
@@ -5519,6 +5961,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue nodeNameGetter (JsHeap.nameLiteral "Node.nodeName.get"))
             true
             true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "isConnected")
+            (JsHeap.functionValue nodeIsConnectedGetter (JsHeap.nameLiteral "Node.isConnected.get"))
+            true
+            true
         |> JsObjectDef.defineAccessor
             (JsHeap.nameLiteral "textContent")
             (JsHeap.functionValue nodeTextContentGetter (JsHeap.nameLiteral "Node.textContent.get"))
@@ -5535,6 +5982,22 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             elementClass
             |> JsClass.classPrototype
             |> JsClass.prototypeValue
+
+        let htmlElementClass =
+            JsClass.defineClass<HTMLElementBrand, _> (JsHeap.nameLiteral "HTMLElement") htmlElementConstructorImpl elementPrototypeValue
+
+        let htmlElementPrototypeValue =
+            htmlElementClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        let htmlElementConstructor =
+            JsClass.classConstructor htmlElementClass
+
+        let audioConstructorValue =
+            JsHeap.functionValue audioConstructor (JsHeap.nameLiteral "Audio")
+
+        JsHeap.defineOwnData audioConstructorValue (JsHeap.nameLiteral "prototype") htmlElementPrototypeValue |> ignore
 
         JsObjectDef.ofValue<ElementBrand> elementPrototypeValue
         |> JsObjectDef.defineNamedMethod
@@ -5593,6 +6056,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "getContext")
             (JsHeap.nameLiteral "HTMLCanvasElement.getContext")
             elementGetContext
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "animate")
+            (JsHeap.nameLiteral "Element.animate")
+            elementAnimate
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getAnimations")
+            (JsHeap.nameLiteral "Element.getAnimations")
+            emptyAnimations
         |> JsObjectDef.defineAccessor
             (JsHeap.nameLiteral "id")
             (JsHeap.functionValue elementIdGetter (JsHeap.nameLiteral "Element.id.get"))
@@ -6025,6 +6496,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue documentScrollingElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get"))
             true
             true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "timeline")
+            (JsHeap.functionValue documentTimelineGetter (JsHeap.nameLiteral "Document.timeline.get"))
+            true
+            true
         |> JsObjectDef.value
         |> ignore
 
@@ -6168,6 +6644,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue documentScrollingElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get"))
             true
             true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "timeline")
+            (JsHeap.functionValue documentTimelineGetter (JsHeap.nameLiteral "Document.timeline.get"))
+            true
+            true
         |> JsObjectDef.defineData (JsHeap.nameLiteral "defaultView") globalObj
         |> JsObjectDef.defineData (JsHeap.nameLiteral "activeElement") (JsHeap.null_())
         |> JsObjectDef.value
@@ -6235,6 +6716,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "customElements") customElementsObject |> ignore
         publish (JsHeap.nameLiteral "IntersectionObserver") (JsClass.classConstructor intersectionObserverClass) |> ignore
         publish (JsHeap.nameLiteral "IntersectionObserverEntry") (JsClass.classConstructor intersectionObserverEntryClass) |> ignore
+        publish (JsHeap.nameLiteral "Animation") (JsClass.classConstructor animationClass) |> ignore
+        publish (JsHeap.nameLiteral "AnimationTimeline") (JsClass.classConstructor animationTimelineClass) |> ignore
+        publish (JsHeap.nameLiteral "KeyframeEffect") (JsClass.classConstructor keyframeEffectClass) |> ignore
         publish (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass) |> ignore
         publish (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass) |> ignore
         publish (JsHeap.nameLiteral "URLSearchParams") (JsClass.classConstructor urlSearchParamsClass) |> ignore
@@ -6252,45 +6736,46 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "postMessage") (JsHeap.functionValue windowPostMessage (JsHeap.nameLiteral "Window.postMessage")) |> ignore
         publish (JsHeap.nameLiteral "Node") (JsClass.classConstructor nodeClass) |> ignore
         publish (JsHeap.nameLiteral "Element") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLUnknownElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLDivElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLSpanElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLAnchorElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLBodyElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLInputElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLCanvasElement") (JsClass.classConstructor elementClass) |> ignore
+        publish (JsHeap.nameLiteral "HTMLElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLUnknownElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLDivElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLSpanElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLAnchorElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLBodyElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLInputElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLCanvasElement") htmlElementConstructor |> ignore
         publish (JsHeap.nameLiteral "CanvasRenderingContext2D") (JsClass.classConstructor canvas2dClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLImageElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "Image") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLButtonElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLFormElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLSelectElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLOptionElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLTextAreaElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLTableElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLTableRowElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLTableCellElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLLabelElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLParagraphElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLHeadingElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLUListElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLOListElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLLIElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLPreElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLHRElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLBRElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLQuoteElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLMediaElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLVideoElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLAudioElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLSourceElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLIFrameElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLStyleElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLScriptElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLLinkElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLMetaElement") (JsClass.classConstructor elementClass) |> ignore
-        publish (JsHeap.nameLiteral "HTMLTemplateElement") (JsClass.classConstructor elementClass) |> ignore
+        publish (JsHeap.nameLiteral "HTMLImageElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "Image") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLButtonElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLFormElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLSelectElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLOptionElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLTextAreaElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLTableElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLTableRowElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLTableCellElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLLabelElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLParagraphElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLHeadingElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLUListElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLOListElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLLIElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLPreElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLHRElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLBRElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLQuoteElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLMediaElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLVideoElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLAudioElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "Audio") audioConstructorValue |> ignore
+        publish (JsHeap.nameLiteral "HTMLSourceElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLIFrameElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLStyleElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLScriptElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLLinkElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLMetaElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLTemplateElement") htmlElementConstructor |> ignore
         publish (JsHeap.nameLiteral "SVGElement") (JsClass.classConstructor elementClass) |> ignore
         publish (JsHeap.nameLiteral "Text") (JsClass.classConstructor textClass) |> ignore
         publish (JsHeap.nameLiteral "Comment") (JsClass.classConstructor commentClass) |> ignore

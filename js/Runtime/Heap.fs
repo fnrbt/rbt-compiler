@@ -103,6 +103,14 @@ type Heap(size: int) =
     member _.OldGenEnd() =
         memory + nativeint (youngSpaceSize * 2 + oldGenSize)
 
+    member _.PermanentBase = permBase
+    member _.PermanentUsed = permFree
+
+    member _.SyncPermanentUsed(used: int) =
+        if used < 0 || used > permSize then
+            failwithf "Invalid permanent-space usage: %d (capacity %d)" used permSize
+        permFree <- used
+
     /// Get current free pointer
     member _.FreePtr() =
         memory + nativeint (currentSpace * youngSpaceSize + nextFree)

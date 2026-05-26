@@ -52,6 +52,30 @@ let private libmAsinh = lazy (getLibmAddr "asinh")
 let private libmAcosh = lazy (getLibmAddr "acosh")
 let private libmAtanh = lazy (getLibmAddr "atanh")
 
+let private libmExportNames =
+    [| "sin"; "cos"; "tan"; "log"; "log2"; "log10"; "exp"; "cbrt"; "pow"; "atan2"; "hypot";
+       "asin"; "acos"; "atan"; "sinh"; "cosh"; "tanh"; "log1p"; "expm1"; "asinh"; "acosh"; "atanh" |]
+
+let private libmSnapshotKey name = "libm:" + name
+
+/// Process-local native call targets embedded by LowCodeGen.
+/// Snapshot reload must patch these immediates because ASLR can give libm a
+/// different address in the next process even when the JIT segment is fixed.
+let snapshotExternalCallTargets () : (string * int64)[] =
+    libmExportNames
+    |> Array.choose (fun name ->
+        try Some(libmSnapshotKey name, getLibmAddr name)
+        with _ -> None)
+
+let tryResolveSnapshotExternalCallTarget (key: string) : int64 option =
+    let prefix = "libm:"
+    if key.StartsWith(prefix, System.StringComparison.Ordinal) then
+        let name = key.Substring(prefix.Length)
+        try Some(getLibmAddr name)
+        with _ -> None
+    else
+        None
+
 /// Register allocation: VReg -> physical location
 type Location =
     | InReg of Reg     // Physical register
@@ -107,8 +131,7 @@ let allocPtrReg = Reg.R12
 /// To dereference heap ptr: lea rax, [r14 + offset]
 let heapBaseReg = Reg.R14
 
-/// Context size (must match Context.fs ContextSize)
-let contextSize = 680
+let contextSize = RuntimeContextLayout.ContextSize
 
 /// Optional guard range for indirect call targets [start, end).
 /// When unset (start >= end), indirect calls are emitted without range checks.
@@ -235,12 +258,13 @@ let getTypeErrorThrow () = typeErrorThrowAddr
 /// Layout: [0:8] return address, [8:8] property hash, [16:8] reason code, [24:8] aux value
 /// Use StableAlloc so the buffer's address survives snapshot reload (the
 /// address is baked as an int64 immediate in compiled-builtin JIT bytes).
-let typeErrorDiagBuf = Js.Asm.Memory.StableAlloc.alloc 32
+let typeErrorDiagBuf = Js.Asm.Memory.StableAlloc.alloc 40
 do
     Marshal.WriteInt64(typeErrorDiagBuf, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 16n, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 24n, 0L)
+    Marshal.WriteInt64(typeErrorDiagBuf + 32n, 0L)
 
 /// Read the last TypeError return address (for debugging)
 let getTypeErrorRetAddr () = Marshal.ReadInt64(typeErrorDiagBuf)
@@ -248,6 +272,7 @@ let getTypeErrorRetAddr () = Marshal.ReadInt64(typeErrorDiagBuf)
 let getTypeErrorPropHash () = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
 let getTypeErrorReason () = Marshal.ReadInt64(typeErrorDiagBuf + 16n)
 let getTypeErrorAux () = Marshal.ReadInt64(typeErrorDiagBuf + 24n)
+let getTypeErrorFtIdx () = Marshal.ReadInt64(typeErrorDiagBuf + 32n)
 
 /// Managed callback for TypeError diagnostics — called from the throw trampoline
 /// Parameter: pointer to diagBuf (contains retAddr at +0, propHash at +8)
@@ -346,6 +371,7 @@ let resetTypeErrorDiagnostics () =
     Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 16n, 0L)
     Marshal.WriteInt64(typeErrorDiagBuf + 24n, 0L)
+    Marshal.WriteInt64(typeErrorDiagBuf + 32n, 0L)
     Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
     Marshal.WriteInt64(typeErrorAbortCountBuf, 0L)
     Marshal.WriteInt64(icAbortFallthroughCountBuf, 0L)
@@ -4607,7 +4633,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 acc.Add(loadAtom ctx atom)
                 acc.Add(Instr(X64.movRegReg Reg.RCX Reg.RAX))
                 acc.Add(restoreEntryExnChain ctx)
-                // Write R12 (allocPtr) back to context AllocPtr field [R14 - 192]
+                // Write R12 (allocPtr) back to context AllocPtr field.
                 acc.Add(storeContextField 0 Reg.R12)
                 acc.Add(Instr(X64.movRegReg Reg.RAX Reg.RCX))
                 // Restore callee-saved regs

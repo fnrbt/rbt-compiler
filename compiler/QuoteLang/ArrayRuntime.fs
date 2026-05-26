@@ -60,11 +60,21 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and itemAt (arrayLike: JsHeap.Value) (index: int64) =
             JsHeap.getByValue arrayLike (JsHeap.int index)
 
+        and hasItem (arrayLike: JsHeap.Value) (index: int64) =
+            if isArray arrayLike then
+                JsHeap.arrayHasIndex arrayLike index
+            else
+                JsHeap.kind (itemAt arrayLike index) <> JsHeap.ValueKind.undefined
+
         and setItem (arrayLike: JsHeap.Value) (index: int64) (value: JsHeap.Value) =
             JsHeap.setByValue arrayLike (JsHeap.int index) value |> ignore
 
         and setLength (arrayLike: JsHeap.Value) (length: int64) =
             JsHeap.set arrayLike (JsHeap.nameLiteral "length") (JsHeap.int length) |> ignore
+
+        and appendHole (array: JsHeap.Value) =
+            let len = JsHeap.arrayLength array
+            JsHeap.arraySetHole array len |> ignore
 
         and publishValue (globalObj: JsHeap.Value) (name: JsHeap.Name) (value: JsHeap.Value) =
             JsHeap.defineOwnData globalObj name value |> ignore
@@ -107,12 +117,27 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 index <- length
             index
 
-        and appendArrayOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
+        and appendConcatArrayOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
             if isArray value then
                 let len = lengthOf value
                 let mutable i = 0L
                 while i < len do
-                    JsHeap.arrayPush result (itemAt value i) |> ignore
+                    if hasItem value i then
+                        JsHeap.arrayPush result (itemAt value i) |> ignore
+                    else
+                        appendHole result
+                    i <- i + 1L
+            else
+                JsHeap.arrayPush result value |> ignore
+            result
+
+        and appendFlatMappedOrValue (result: JsHeap.Value) (value: JsHeap.Value) =
+            if isArray value then
+                let len = lengthOf value
+                let mutable i = 0L
+                while i < len do
+                    if hasItem value i then
+                        JsHeap.arrayPush result (itemAt value i) |> ignore
                     i <- i + 1L
             else
                 JsHeap.arrayPush result value |> ignore
@@ -205,7 +230,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let len = lengthOf thisArg
             let mutable i = 0L
             while i < len do
-                callback3 callback callbackThis (itemAt thisArg i) i thisArg |> ignore
+                if hasItem thisArg i then
+                    callback3 callback callbackThis (itemAt thisArg i) i thisArg |> ignore
                 i <- i + 1L
             JsHeap.undefined()
 
@@ -214,7 +240,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let result = JsHeap.newArray len
             let mutable i = 0L
             while i < len do
-                setItem result i (callback3 callback callbackThis (itemAt thisArg i) i thisArg)
+                if hasItem thisArg i then
+                    setItem result i (callback3 callback callbackThis (itemAt thisArg i) i thisArg)
                 i <- i + 1L
             result
 
@@ -223,9 +250,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let result = JsHeap.newArray 0L
             let mutable i = 0L
             while i < len do
-                let value = itemAt thisArg i
-                if truthy (callback3 callback callbackThis value i thisArg) then
-                    JsHeap.arrayPush result (itemAt thisArg i) |> ignore
+                if hasItem thisArg i then
+                    let value = itemAt thisArg i
+                    if truthy (callback3 callback callbackThis value i thisArg) then
+                        JsHeap.arrayPush result value |> ignore
                 i <- i + 1L
             result
 
@@ -234,8 +262,9 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let result = JsHeap.newArray 0L
             let mutable i = 0L
             while i < len do
-                let mapped = callback3 callback callbackThis (itemAt thisArg i) i thisArg
-                appendArrayOrValue result mapped |> ignore
+                if hasItem thisArg i then
+                    let mapped = callback3 callback callbackThis (itemAt thisArg i) i thisArg
+                    appendFlatMappedOrValue result mapped |> ignore
                 i <- i + 1L
             result
 
@@ -244,7 +273,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 let len = lengthOf value
                 let mutable i = 0L
                 while i < len do
-                    appendFlat result (itemAt value i) (depth - 1L) |> ignore
+                    if hasItem value i then
+                        appendFlat result (itemAt value i) (depth - 1L) |> ignore
                     i <- i + 1L
             else
                 JsHeap.arrayPush result value |> ignore
@@ -260,7 +290,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let len = lengthOf thisArg
             let mutable i = 0L
             while i < len do
-                appendFlat result (itemAt thisArg i) depth |> ignore
+                if hasItem thisArg i then
+                    appendFlat result (itemAt thisArg i) depth |> ignore
                 i <- i + 1L
             result
 
@@ -304,14 +335,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             result
 
         and iteratorIndexOf (iterator: JsHeap.Value) =
-            let indexValue = JsHeap.get iterator (JsHeap.nameLiteral "__qlIteratorIndex")
+            let indexValue = JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorIndex
             if JsHeap.kind indexValue = JsHeap.ValueKind.number then JsHeap.intValue indexValue else 0L
 
         and setIteratorIndex (iterator: JsHeap.Value) (index: int64) =
-            JsHeap.set iterator (JsHeap.nameLiteral "__qlIteratorIndex") (JsHeap.int index) |> ignore
+            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int index) |> ignore
 
         and arrayIteratorNext (thisArg: JsHeap.Value) =
-            let source = JsHeap.get thisArg (JsHeap.nameLiteral "__qlArrayIteratorSource")
+            let source = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.arrayIteratorSource
             let index = iteratorIndexOf thisArg
             let len = lengthOf source
             if index < len then
@@ -323,8 +354,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayValueIterator (thisArg: JsHeap.Value) =
             let iterator = JsHeap.newObject()
-            JsHeap.defineOwnData iterator (JsHeap.nameLiteral "__qlArrayIteratorSource") thisArg |> ignore
-            JsHeap.defineOwnData iterator (JsHeap.nameLiteral "__qlIteratorIndex") (JsHeap.int 0L) |> ignore
+            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.arrayIteratorSource thisArg |> ignore
+            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int 0L) |> ignore
             JsHeap.defineOwnData
                 iterator
                 (JsHeap.nameLiteral "next")
@@ -342,7 +373,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let mutable i = clampIndex len 0L fromIndex
             let mutable result = -1L
             while i < len && result < 0L do
-                if strictEqual (itemAt thisArg i) search then
+                if hasItem thisArg i && strictEqual (itemAt thisArg i) search then
                     result <- i
                 i <- i + 1L
             JsHeap.int result
@@ -392,7 +423,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let result = JsHeap.newArray 0L
             let mutable i = startIndex
             while i < endIndex do
-                JsHeap.arrayPush result (itemAt thisArg i) |> ignore
+                if hasItem thisArg i then
+                    JsHeap.arrayPush result (itemAt thisArg i) |> ignore
+                else
+                    appendHole result
                 i <- i + 1L
             result
 
@@ -401,10 +435,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let mutable leftIndex = 0L
             let mutable rightIndex = len - 1L
             while leftIndex < rightIndex do
+                let leftPresent = hasItem thisArg leftIndex
+                let rightPresent = hasItem thisArg rightIndex
                 let left = itemAt thisArg leftIndex
                 let right = itemAt thisArg rightIndex
-                setItem thisArg leftIndex right
-                setItem thisArg rightIndex left
+                if rightPresent then setItem thisArg leftIndex right else JsHeap.arraySetHole thisArg leftIndex |> ignore
+                if leftPresent then setItem thisArg rightIndex left else JsHeap.arraySetHole thisArg rightIndex |> ignore
                 leftIndex <- leftIndex + 1L
                 rightIndex <- rightIndex - 1L
             thisArg
@@ -416,7 +452,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             if count > 0L then
                 let mutable i = len - 1L
                 while i >= 0L do
-                    setItem thisArg (i + count) (itemAt thisArg i)
+                    if hasItem thisArg i then
+                        setItem thisArg (i + count) (itemAt thisArg i)
+                    else
+                        JsHeap.arraySetHole thisArg (i + count) |> ignore
                     i <- i - 1L
                 let mutable j = 0L
                 while j < count do
@@ -448,21 +487,30 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let removed = JsHeap.newArray 0L
             let mutable ri = 0L
             while ri < deleteCount do
-                JsHeap.arrayPush removed (itemAt thisArg (start + ri)) |> ignore
+                if hasItem thisArg (start + ri) then
+                    JsHeap.arrayPush removed (itemAt thisArg (start + ri)) |> ignore
+                else
+                    appendHole removed
                 ri <- ri + 1L
             if insertCount < deleteCount then
                 let mutable i = start + deleteCount
                 while i < len do
-                    setItem thisArg (i - deleteCount + insertCount) (itemAt thisArg i)
+                    if hasItem thisArg i then
+                        setItem thisArg (i - deleteCount + insertCount) (itemAt thisArg i)
+                    else
+                        JsHeap.arraySetHole thisArg (i - deleteCount + insertCount) |> ignore
                     i <- i + 1L
                 let mutable clearIndex = len - deleteCount + insertCount
                 while clearIndex < len do
-                    setItem thisArg clearIndex (JsHeap.undefined())
+                    JsHeap.arraySetHole thisArg clearIndex |> ignore
                     clearIndex <- clearIndex + 1L
             elif insertCount > deleteCount then
                 let mutable i = len - 1L
                 while i >= start + deleteCount do
-                    setItem thisArg (i + insertCount - deleteCount) (itemAt thisArg i)
+                    if hasItem thisArg i then
+                        setItem thisArg (i + insertCount - deleteCount) (itemAt thisArg i)
+                    else
+                        JsHeap.arraySetHole thisArg (i + insertCount - deleteCount) |> ignore
                     i <- i - 1L
             let mutable ii = 0L
             while ii < insertCount do
@@ -475,10 +523,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let args = JsArgs.current()
             let argc = JsArgs.count args
             let result = JsHeap.newArray 0L
-            appendArrayOrValue result thisArg |> ignore
+            appendConcatArrayOrValue result thisArg |> ignore
             let mutable i = 0L
             while i < argc do
-                appendArrayOrValue result (JsArgs.at args i) |> ignore
+                appendConcatArrayOrValue result (JsArgs.at args i) |> ignore
                 i <- i + 1L
             result
 
@@ -487,11 +535,14 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let mutable i = 0L
             let mutable accumulator = initialValue
             if accumulator = JsHeap.undefined() then
-                if len > 0L then
-                    accumulator <- itemAt thisArg 0L
-                    i <- 1L
+                while i < len && not (hasItem thisArg i) do
+                    i <- i + 1L
+                if i < len then
+                    accumulator <- itemAt thisArg i
+                    i <- i + 1L
             while i < len do
-                accumulator <- callback4 callback (JsHeap.undefined()) accumulator (itemAt thisArg i) i thisArg
+                if hasItem thisArg i then
+                    accumulator <- callback4 callback (JsHeap.undefined()) accumulator (itemAt thisArg i) i thisArg
                 i <- i + 1L
             accumulator
 
@@ -500,13 +551,16 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let mutable i = len - 1L
             let mutable accumulator = initialValue
             if accumulator = JsHeap.undefined() then
-                if len > 0L then
+                while i >= 0L && not (hasItem thisArg i) do
+                    i <- i - 1L
+                if i >= 0L then
                     accumulator <- itemAt thisArg i
                     i <- i - 1L
                 else
                     i <- -1L
             while i >= 0L do
-                accumulator <- callback4 callback (JsHeap.undefined()) accumulator (itemAt thisArg i) i thisArg
+                if hasItem thisArg i then
+                    accumulator <- callback4 callback (JsHeap.undefined()) accumulator (itemAt thisArg i) i thisArg
                 i <- i - 1L
             accumulator
 
@@ -559,7 +613,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let mutable result = true
             let mutable i = 0L
             while i < len && result do
-                if not (truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg)) then
+                if hasItem thisArg i && not (truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg)) then
                     result <- false
                 i <- i + 1L
             JsHeap.bool result
@@ -569,33 +623,132 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let mutable result = false
             let mutable i = 0L
             while i < len && not result do
-                if truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg) then
+                if hasItem thisArg i && truthy (callback3 callback callbackThis (itemAt thisArg i) i thisArg) then
                     result <- true
                 i <- i + 1L
             JsHeap.bool result
 
         and compareResult (value: JsHeap.Value) =
-            if JsHeap.kind value = JsHeap.ValueKind.number then
-                Float.cmp (JsHeap.float64Bits value) (Float.fromInt 0L)
-            else
+            let bits = JsHeap.float64Bits value
+            let expMask = 9218868437227405312L
+            let mantissaMask = 4503599627370495L
+            if (bits &&& expMask) = expMask && (bits &&& mantissaMask) <> 0L then
                 0L
+            else
+                Float.cmp bits (Float.fromInt 0L)
+
+        and stringCompare (left: JsHeap.Value) (right: JsHeap.Value) =
+            let a = JsHeap.toString left
+            let b = JsHeap.toString right
+            let alen = JsHeap.stringLength a
+            let blen = JsHeap.stringLength b
+            let minLen = if alen < blen then alen else blen
+            let mutable i = 0L
+            let mutable result = 0L
+            while i < minLen && result = 0L do
+                let ac = JsHeap.stringCharCodeAt a i
+                let bc = JsHeap.stringCharCodeAt b i
+                if ac < bc then result <- -1L
+                elif ac > bc then result <- 1L
+                i <- i + 1L
+            if result <> 0L then result
+            elif alen < blen then -1L
+            elif alen > blen then 1L
+            else 0L
+
+        and sortCompare (compareFn: JsHeap.Value) (left: JsHeap.Value) (right: JsHeap.Value) =
+            let leftKind = JsHeap.kind left
+            let rightKind = JsHeap.kind right
+            if leftKind = JsHeap.ValueKind.undefined then
+                if rightKind = JsHeap.ValueKind.undefined then 0L else 1L
+            elif rightKind = JsHeap.ValueKind.undefined then
+                -1L
+            elif isFunction compareFn then
+                compareResult (JsHeap.call2 compareFn (JsHeap.undefined()) left right)
+            else
+                stringCompare left right
 
         and arraySort (thisArg: JsHeap.Value) (compareFn: JsHeap.Value) =
-            if isFunction compareFn then
-                let len = lengthOf thisArg
-                let mutable i = 0L
-                while i < len do
-                    let mutable j = 0L
-                    while j + 1L < len - i do
-                        let left = itemAt thisArg j
-                        let right = itemAt thisArg (j + 1L)
-                        if compareResult (JsHeap.call2 compareFn (JsHeap.undefined()) left right) > 0L then
-                            let leftNow = itemAt thisArg j
-                            let rightNow = itemAt thisArg (j + 1L)
-                            setItem thisArg j rightNow
-                            setItem thisArg (j + 1L) leftNow
-                        j <- j + 1L
-                    i <- i + 1L
+            let len = lengthOf thisArg
+            let values = JsHeap.newArray 0L
+            let mutable undefinedCount = 0L
+            let mutable scan = 0L
+            while scan < len do
+                if hasItem thisArg scan then
+                    let value = itemAt thisArg scan
+                    if JsHeap.kind value = JsHeap.ValueKind.undefined then
+                        undefinedCount <- undefinedCount + 1L
+                    else
+                        JsHeap.arrayPush values value |> ignore
+                scan <- scan + 1L
+
+            let sortLen = JsHeap.arrayLength values
+            if sortLen > 1L then
+                let scratch = JsHeap.newArray sortLen
+                let mutable source = values
+                let mutable dest = scratch
+                let mutable width = 1L
+                while width < sortLen do
+                    let mutable leftStart = 0L
+                    while leftStart < sortLen do
+                        let mid =
+                            if leftStart + width < sortLen then leftStart + width else sortLen
+                        let rightEnd =
+                            if leftStart + width + width < sortLen then leftStart + width + width else sortLen
+                        let mutable left = leftStart
+                        let mutable right = mid
+                        let mutable out = leftStart
+                        while left < mid && right < rightEnd do
+                            let leftValue = JsHeap.arrayGetIndex source left
+                            let rightValue = JsHeap.arrayGetIndex source right
+                            if sortCompare compareFn leftValue rightValue <= 0L then
+                                JsHeap.arraySet dest out leftValue |> ignore
+                                left <- left + 1L
+                            else
+                                JsHeap.arraySet dest out rightValue |> ignore
+                                right <- right + 1L
+                            out <- out + 1L
+                        while left < mid do
+                            JsHeap.arraySet dest out (JsHeap.arrayGetIndex source left) |> ignore
+                            left <- left + 1L
+                            out <- out + 1L
+                        while right < rightEnd do
+                            JsHeap.arraySet dest out (JsHeap.arrayGetIndex source right) |> ignore
+                            right <- right + 1L
+                            out <- out + 1L
+                        leftStart <- leftStart + width + width
+                    let oldSource = source
+                    source <- dest
+                    dest <- oldSource
+                    width <- width + width
+
+                let mutable write = 0L
+                while write < sortLen do
+                    setItem thisArg write (JsHeap.arrayGetIndex source write)
+                    write <- write + 1L
+                while write < sortLen + undefinedCount do
+                    setItem thisArg write (JsHeap.undefined())
+                    write <- write + 1L
+                while write < len do
+                    if isArray thisArg then
+                        JsHeap.arraySetHole thisArg write |> ignore
+                    else
+                        setItem thisArg write (JsHeap.undefined())
+                    write <- write + 1L
+            else
+                let mutable write = 0L
+                while write < sortLen do
+                    setItem thisArg write (JsHeap.arrayGetIndex values write)
+                    write <- write + 1L
+                while write < sortLen + undefinedCount do
+                    setItem thisArg write (JsHeap.undefined())
+                    write <- write + 1L
+                while write < len do
+                    if isArray thisArg then
+                        JsHeap.arraySetHole thisArg write |> ignore
+                    else
+                        setItem thisArg write (JsHeap.undefined())
+                    write <- write + 1L
             thisArg
 
         let globalObj = JsHeap.globalThis()
