@@ -947,6 +947,25 @@ let private traceBaselineV4FunctionBodyForFt (ftIdx: int) =
     else
         baselineV4FunctionBodyTraceTargets.Value |> Set.contains ftIdx
 
+let private baselineV4FunctionBodyDumpDir () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY_DUMP_DIR") with
+    | null | "" -> None
+    | dir -> Some dir
+
+let private dumpBaselineV4FunctionBodyIfRequested (ftIdx: int) (fn: Js.Compile.JsIR.FuncDef) (detail: string) =
+    match baselineV4FunctionBodyDumpDir () with
+    | None -> ()
+    | Some dir when traceBaselineV4FunctionBodyForFt ftIdx ->
+        try
+            System.IO.Directory.CreateDirectory(dir) |> ignore
+            let path = System.IO.Path.Combine(dir, sprintf "ft-%d.txt" ftIdx)
+            let body = fn.Body |> sprintf "%A"
+            System.IO.File.WriteAllText(path, sprintf "%s\n\n%s\n" detail body)
+            eprintfn "[b4-ft-body-dump] ft=%d path=%s" ftIdx path
+        with ex ->
+            eprintfn "[b4-ft-body-dump] failed ft=%d: %s" ftIdx ex.Message
+    | Some _ -> ()
+
 let private formatBaselineV4FunctionDebug (ftIdx: int) (fn: Js.Compile.JsIR.FuncDef) (needsEnv: bool) =
     let baseName = fn.Name |> Option.defaultValue (sprintf "<anonymous@ft%d>" ftIdx)
     let paramPreview =
@@ -988,6 +1007,7 @@ let private recordFuncTableDebugInfo (ftIdx: int) (name: string) (detail: string
 
 let private recordBaselineV4FuncTableDebugInfo (ftIdx: int) (fn: Js.Compile.JsIR.FuncDef) (needsEnv: bool) =
     let name, detail = formatBaselineV4FunctionDebug ftIdx fn needsEnv
+    dumpBaselineV4FunctionBodyIfRequested ftIdx fn detail
     recordFuncTableDebugInfo ftIdx name detail
 
 let private describeFuncTableSlot (ftIdx: int64) =
