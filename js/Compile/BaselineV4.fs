@@ -137,6 +137,7 @@ type private ThreadedEmitter = {
     mutable ActiveExceptionHandlers: int
     mutable NextChildIndex: int
     mutable NextTraceSite: int
+    mutable NextCallSite: int
     mutable CurrentTraceStmtSite: int option
     TraceExec: bool
     Profile: CompileProfileAccumulator option
@@ -248,6 +249,27 @@ let private baselineV4ProfileNodeLimit () =
 
 let private baselineV4ProfileNodeInclusiveEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE_NODE_INCLUSIVE") = "1"
+
+let private baselineV4CallSiteDiagEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_SITE"),
+          System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_SITE_MAP") with
+    | "1", _
+    | "true", _
+    | "True", _
+    | "TRUE", _
+    | _, "1"
+    | _, "true"
+    | _, "True"
+    | _, "TRUE" -> true
+    | _ -> false
+
+let private baselineV4TraceCallSiteMapEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_SITE_MAP") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" -> true
+    | _ -> false
 
 let private baselineV4ProfileNodeSort () =
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE_NODE_SORT") with
@@ -1939,6 +1961,9 @@ let private emitTypeErrorDiagFromICSlot (buf: CodeBuffer) (reason: int64) =
     buf.Emit(movMemReg Reg.RDX Reg.RCX)
     buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
     buf.Emit(movMemReg Reg.RDX Reg.RDI)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
 
 let private emitTypeErrorDiagFromNameEntry (buf: CodeBuffer) (reason: int64) =
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.R11 (sbyte nameEntryHashOffset))
@@ -1949,6 +1974,9 @@ let private emitTypeErrorDiagFromNameEntry (buf: CodeBuffer) (reason: int64) =
     buf.Emit(movMemReg Reg.RDX Reg.RCX)
     buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
     buf.Emit(movMemReg Reg.RDX Reg.RDI)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
 
 /// Global binding ICs are keyed by name because every site reads from the same
 /// global object. Ordinary property ICs are allocated per emitted site below;
@@ -2285,6 +2313,26 @@ let private baselineV4TraceExecMapSiteMatches site =
             | true, value -> value = site
             | _ -> false)
 
+let private baselineV4TraceCallSiteFtMatches ftIdx =
+    let raw = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_SITE_FT")
+    if System.String.IsNullOrWhiteSpace raw then true
+    else
+        raw.Split([|','; ' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+        |> Array.exists (fun part ->
+            match System.Int32.TryParse(part.Trim()) with
+            | true, value -> value = ftIdx
+            | _ -> false)
+
+let private baselineV4TraceCallSiteMatches site =
+    let raw = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_SITE_INDEX")
+    if System.String.IsNullOrWhiteSpace raw then true
+    else
+        raw.Split([|','; ' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+        |> Array.exists (fun part ->
+            match System.Int32.TryParse(part.Trim()) with
+            | true, value -> value = site
+            | _ -> false)
+
 let private baselineV4TraceExecCodeSiteMatches site =
     let raw = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_EXEC_SITE")
     if System.String.IsNullOrWhiteSpace raw then true
@@ -2316,6 +2364,25 @@ let private previewTraceDetail (detail: string) =
             | true, value when value > 0 -> value
             | _ -> 360
     if singleLine.Length > maxLength then singleLine.Substring(0, maxLength) + "..." else singleLine
+
+let private allocateCallSite (emitter: ThreadedEmitter) (kind: CallKind) (target: Expr) (argCount: int) =
+    let site = emitter.NextCallSite
+    emitter.NextCallSite <- site + 1
+    let ftIdx = emitter.FunctionIndex |> Option.defaultValue -1
+    if baselineV4TraceCallSiteMapEnabled ()
+       && baselineV4TraceCallSiteFtMatches ftIdx
+       && baselineV4TraceCallSiteMatches site then
+        eprintfn
+            "[b4-call-site] ft=%d name=%s site=%d offset=%d kind=%s argc=%d target=%s expr=%s"
+            ftIdx
+            emitter.FunctionName
+            site
+            emitter.Buffer.Position
+            (callKindName kind)
+            argCount
+            (Pretty.exprShape 4 target)
+            (previewTraceDetail (sprintf "%A" target))
+    site
 
 let private emitTracePositionInlineDetail (emitter: ThreadedEmitter) kind detail =
     if emitter.TraceExec then
@@ -4628,11 +4695,19 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
 let private compileCallFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     rejectRemovedBaselineV4RawCallTraceFlag ()
+    let callSiteDiag = baselineV4CallSiteDiagEnabled()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
-    buf.Emit(X64.addImm32 Reg.R10 4)
+    if callSiteDiag then
+        buf.Emit(mov32RegMemDisp32 Reg.R9 Reg.R10 4)
+        buf.Emit(X64.addImm32 Reg.R10 8)
+    else
+        buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(andImm32 Reg.R8 0xFFFF)
+    if callSiteDiag then
+        buf.Emit(X64.movImm64 Reg.RAX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
+        buf.Emit(movMemReg Reg.RAX Reg.R9)
 
     // Convert top N values into the call argument array in place:
     // before: [fn][this][arg0]...[argN-1]
@@ -4722,11 +4797,19 @@ let private compileCallFromStackWord (jit: JitCompiler) =
 let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     rejectRemovedBaselineV4RawCallTraceFlag ()
+    let callSiteDiag = baselineV4CallSiteDiagEnabled()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
-    buf.Emit(X64.addImm32 Reg.R10 4)
+    if callSiteDiag then
+        buf.Emit(mov32RegMemDisp32 Reg.R9 Reg.R10 4)
+        buf.Emit(X64.addImm32 Reg.R10 8)
+    else
+        buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(andImm32 Reg.R8 0xFFFF)
+    if callSiteDiag then
+        buf.Emit(X64.movImm64 Reg.RAX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
+        buf.Emit(movMemReg Reg.RAX Reg.R9)
 
     // Convert top N values into [undefined this][argsArray] above the callee:
     // before: [fn][arg0]...[argN-1]
@@ -4813,11 +4896,19 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
 
 let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
+    let callSiteDiag = baselineV4CallSiteDiagEnabled()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R8 Reg.R10 0)
-    buf.Emit(X64.addImm32 Reg.R10 4)
+    if callSiteDiag then
+        buf.Emit(mov32RegMemDisp32 Reg.R9 Reg.R10 4)
+        buf.Emit(X64.addImm32 Reg.R10 8)
+    else
+        buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(andImm32 Reg.R8 0xFFFF)
+    if callSiteDiag then
+        buf.Emit(X64.movImm64 Reg.RAX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
+        buf.Emit(movMemReg Reg.RAX Reg.R9)
 
     // Convert top N values into [newThis/proto/result][argsArray] above the ctor:
     // before: [ctor][arg0]...[argN-1]
@@ -6468,17 +6559,21 @@ let private emitCreateArrayFromStackInline emitter count =
     emitThreadedCall emitter (getArrayFromStackWord emitter.Jit)
     emitI32 emitter count
 
-let private emitCallFromStackInline emitter count kind =
+let private emitCallFromStackInline emitter count kind target =
     emitThreadedCall emitter (getCallFromStackWord emitter.Jit)
     emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
+    if baselineV4CallSiteDiagEnabled () then
+        emitI32 emitter (allocateCallSite emitter kind target count + 1)
 
-let private emitCallNoThisFromStackInline emitter count kind =
+let private emitCallNoThisFromStackInline emitter count kind target =
     let word =
         match kind with
         | Construct -> getConstructNoThisFromStackWord emitter.Jit
         | _ -> getCallNoThisFromStackWord emitter.Jit
     emitThreadedCall emitter word
     emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
+    if baselineV4CallSiteDiagEnabled () then
+        emitI32 emitter (allocateCallSite emitter kind target count + 1)
 
 let private emitObjectLiteralStaticInline emitter descriptorAddr =
     emitThreadedCall emitter (getObjectLiteralStaticWord emitter.Jit)
@@ -7140,6 +7235,7 @@ and private compileFunctionBodyIntoSlot
         ActiveExceptionHandlers = 0
         NextChildIndex = 0
         NextTraceSite = 0
+        NextCallSite = 0
         CurrentTraceStmtSite = None
         TraceExec = baselineV4TraceExecEnabled (Some funcIdx)
         Profile = profile
@@ -7479,7 +7575,7 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             emitMethodValueReadInline emitter
         for arg in args do
             withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter arg)
-        emitCallFromStackInline emitter args.Length Method
+        emitCallFromStackInline emitter args.Length Method (ERead(baseExpr, key, false))
     | ECall(target, thisArg, args, kind, _isOptional) ->
         match target with
         | EFunction fn ->
@@ -7499,11 +7595,11 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter thisExpr)
             for arg in args do
                 withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter arg)
-            emitCallFromStackInline emitter args.Length kind
+            emitCallFromStackInline emitter args.Length kind target
         | None ->
             for arg in args do
                 withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter arg)
-            emitCallNoThisFromStackInline emitter args.Length kind
+            emitCallNoThisFromStackInline emitter args.Length kind target
     | EBuiltinCall(name, args) ->
         match args with
         | [] ->
@@ -7735,7 +7831,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
                     emitThreadedCall emitter (getGlobalBindingReadWord jit)
                     emitI32 emitter (getNameSymbol "forOfIter")
                 emitPushTempInline emitter sourceTemp
-                emitCallNoThisFromStackInline emitter 1 Plain
+                emitCallNoThisFromStackInline emitter 1 Plain (EVar "forOfIter")
             | _ -> failwith "unreachable"
             emitStoreTopToTempInline emitter iterTemp
             emitArrayLenSmiToTempInline emitter iterTemp lenTemp
@@ -8005,6 +8101,7 @@ let compileProgramWithOptions
         ActiveExceptionHandlers = 0
         NextChildIndex = 0
         NextTraceSite = 0
+        NextCallSite = 0
         CurrentTraceStmtSite = None
         TraceExec = baselineV4TraceExecEnabled None
         Profile = profileAcc

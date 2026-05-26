@@ -6887,13 +6887,6 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
     let entryRBPDisp = int ContextOffsets.EntryRBP - ContextSize
-    let allowTransientNonCallable = false
-    let diagBadFnSentinel =
-        System.Environment.GetEnvironmentVariable("JS_FN_APPLY_BADFN_SENTINEL") = "1"
-    let diagOkSentinel =
-        System.Environment.GetEnvironmentVariable("JS_FN_APPLY_OK_SENTINEL") = "1"
-    let diagExceptionSentinel =
-        System.Environment.GetEnvironmentVariable("JS_FN_APPLY_EXCEPTION_SENTINEL") = "1"
     // On entry (builtin calling convention): [RSP+8]=fn, [RSP+16]=thisArg, [RSP+24]=argsArray
     // R12=allocPtr, R14=heapBase+context (callee-saved, pinned)
 
@@ -7153,18 +7146,6 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
-    if diagExceptionSentinel then
-        let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
-        buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 exceptionValueDisp)
-        buf.Emit(X64.truncate32 Reg.R11)
-        buf.Emit(X64.cmpImm32 Reg.R11 0)
-        let jeNoExceptionPos = buf.Position
-        buf.Emit(X64.jeRel32 0)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 999)))
-        let noExceptionPos = buf.Position
-        buf.PatchInt32(jeNoExceptionPos + 2, noExceptionPos - (jeNoExceptionPos + 6))
-    if diagOkSentinel then
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 555)))
 
     // Restore RSP (undo all dynamic pushes)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
@@ -7223,18 +7204,6 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
-    if diagExceptionSentinel then
-        let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
-        buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 exceptionValueDisp)
-        buf.Emit(X64.truncate32 Reg.R11)
-        buf.Emit(X64.cmpImm32 Reg.R11 0)
-        let jeNoExceptionPos = buf.Position
-        buf.Emit(X64.jeRel32 0)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 999)))
-        let noExceptionPos = buf.Position
-        buf.PatchInt32(jeNoExceptionPos + 2, noExceptionPos - (jeNoExceptionPos + 6))
-    if diagOkSentinel then
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 555)))
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.subImm32 Reg.RSP 24)
     // See main call path above: refresh caller R12 from the authoritative context value.
@@ -7244,46 +7213,25 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
 
     // .bad_fn: non-callable/invalid fn input.
-    // Baseline-v2 YouTube bring-up tolerated some transient bootstrap-time
-    // non-callable values here by collapsing them to undefined rather than
-    // aborting immediately. Keep that behavior on the v3 path so the page can
-    // advance to the later real frontier.
     let badFnDefaultPos = buf.Position
-    if diagBadFnSentinel then
-        for (patchPos, sentinel) in badFnJumps do
-            let labelPos = buf.Position
-            buf.PatchInt32(patchPos + 2, labelPos - (patchPos + 6))
-            buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi sentinel)))
-            buf.Emit(X64.addImm32 Reg.RSP 8)
-            buf.Emit(X64.pop Reg.R15)
-            buf.Emit(X64.pop Reg.RBX)
-            buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-            buf.Emit(X64.pop Reg.RBP)
-            buf.Emit(X64.ret ())
-    else
-        for (patchPos, _) in badFnJumps do
-            buf.PatchInt32(patchPos + 2, badFnDefaultPos - (patchPos + 6))
-    if not diagBadFnSentinel && allowTransientNonCallable then
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-    elif not diagBadFnSentinel then
-        // Call typeErrorThrow trampoline with the non-callable value on the stack.
-        let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
-        if teAddr <> 0L then
-            buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
-            buf.Emit(X64.movImm64 Reg.RAX 0UL)
-            buf.Emit(movMemReg Reg.RDX Reg.RAX)
-            buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
-            buf.Emit(X64.movImm64 Reg.RAX 3UL)
-            buf.Emit(movMemReg Reg.RDX Reg.RAX)
-            buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
-            buf.Emit(movMemReg Reg.RDX Reg.RBX)
-            buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
-            buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
-            buf.Emit(X64.callReg Reg.RAX)
-            buf.Emit(X64.addImm32 Reg.RSP 8)
+    for (patchPos, _) in badFnJumps do
+        buf.PatchInt32(patchPos + 2, badFnDefaultPos - (patchPos + 6))
+    let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
+    if teAddr <> 0L then
+        buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
+        buf.Emit(X64.movImm64 Reg.RAX 0UL)
+        buf.Emit(movMemReg Reg.RDX Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
         buf.Emit(X64.movImm64 Reg.RAX 3UL)
-    if not diagBadFnSentinel then
-        buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
+        buf.Emit(movMemReg Reg.RDX Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
+        buf.Emit(movMemReg Reg.RDX Reg.RBX)
+        buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.movImm64 Reg.RAX 3UL)
+    buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
 
     let code = buf.ToArray()
     let addr = jit.WriteCode(code)
@@ -8534,11 +8482,14 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
                 let reason = Js.IR.LowCodeGen.getTypeErrorReason()
                 let aux = Js.IR.LowCodeGen.getTypeErrorAux()
                 let throwFtIdx = Js.IR.LowCodeGen.getTypeErrorFtIdx()
-                eprintfn "[jit-typeerror] after %dms: %s activeFt=%d throwFt=%d prop='%s' propHash=0x%X reason=%d aux=0x%X retAddr=0x%X abortDelta=%d abortTotal=%d"
+                let callSiteRaw = Js.IR.LowCodeGen.getTypeErrorCallSite()
+                let callSite = if callSiteRaw > 0L then callSiteRaw - 1L else -1L
+                eprintfn "[jit-typeerror] after %dms: %s activeFt=%d throwFt=%d callSite=%d prop='%s' propHash=0x%X reason=%d aux=0x%X retAddr=0x%X abortDelta=%d abortTotal=%d"
                     sw.ElapsedMilliseconds
                     label
                     activeFtIdx
                     throwFtIdx
+                    callSite
                     propName
                     (uint64 propHash)
                     reason
@@ -8604,11 +8555,14 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             let aux = Js.IR.LowCodeGen.getTypeErrorAux()
             let throwFtIdx = Js.IR.LowCodeGen.getTypeErrorFtIdx()
             let activeFtIdx = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
-            eprintfn "[jit-typeerror] completed in %dms: %s activeFt=%d throwFt=%d prop='%s' propHash=0x%X reason=%d aux=0x%X retAddr=0x%X abortDelta=%d abortTotal=%d"
+            let callSiteRaw = Js.IR.LowCodeGen.getTypeErrorCallSite()
+            let callSite = if callSiteRaw > 0L then callSiteRaw - 1L else -1L
+            eprintfn "[jit-typeerror] completed in %dms: %s activeFt=%d throwFt=%d callSite=%d prop='%s' propHash=0x%X reason=%d aux=0x%X retAddr=0x%X abortDelta=%d abortTotal=%d"
                 sw.ElapsedMilliseconds
                 label
                 activeFtIdx
                 throwFtIdx
+                callSite
                 propName
                 (uint64 propHash)
                 reason

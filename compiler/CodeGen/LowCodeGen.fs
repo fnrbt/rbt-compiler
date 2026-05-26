@@ -263,6 +263,7 @@ type TypeErrorDiagRecord =
     val mutable Reason: int64
     val mutable Aux: int64
     val mutable FtIdx: int64
+    val mutable CallSite: int64
 
 module private TypeErrorDiagLayout =
     let size = Marshal.SizeOf<TypeErrorDiagRecord>()
@@ -281,12 +282,14 @@ let private typeErrorDiagPropHashPtr = typeErrorDiagFieldPtr "PropHash"
 let private typeErrorDiagReasonPtr = typeErrorDiagFieldPtr "Reason"
 let private typeErrorDiagAuxPtr = typeErrorDiagFieldPtr "Aux"
 let private typeErrorDiagFtIdxPtr = typeErrorDiagFieldPtr "FtIdx"
+let private typeErrorDiagCallSitePtr = typeErrorDiagFieldPtr "CallSite"
 
 let typeErrorDiagRetAddrAddr = uint64 (int64 typeErrorDiagRetAddrPtr)
 let typeErrorDiagPropHashAddr = uint64 (int64 typeErrorDiagPropHashPtr)
 let typeErrorDiagReasonAddr = uint64 (int64 typeErrorDiagReasonPtr)
 let typeErrorDiagAuxAddr = uint64 (int64 typeErrorDiagAuxPtr)
 let typeErrorDiagFtIdxAddr = uint64 (int64 typeErrorDiagFtIdxPtr)
+let typeErrorDiagCallSiteAddr = uint64 (int64 typeErrorDiagCallSitePtr)
 
 let private clearTypeErrorDiagRecord () =
     Marshal.WriteInt64(typeErrorDiagRetAddrPtr, 0L)
@@ -294,6 +297,7 @@ let private clearTypeErrorDiagRecord () =
     Marshal.WriteInt64(typeErrorDiagReasonPtr, 0L)
     Marshal.WriteInt64(typeErrorDiagAuxPtr, 0L)
     Marshal.WriteInt64(typeErrorDiagFtIdxPtr, 0L)
+    Marshal.WriteInt64(typeErrorDiagCallSitePtr, 0L)
 
 do clearTypeErrorDiagRecord ()
 
@@ -304,6 +308,7 @@ let getTypeErrorPropHash () = Marshal.ReadInt64(typeErrorDiagPropHashPtr)
 let getTypeErrorReason () = Marshal.ReadInt64(typeErrorDiagReasonPtr)
 let getTypeErrorAux () = Marshal.ReadInt64(typeErrorDiagAuxPtr)
 let getTypeErrorFtIdx () = Marshal.ReadInt64(typeErrorDiagFtIdxPtr)
+let getTypeErrorCallSite () = Marshal.ReadInt64(typeErrorDiagCallSitePtr)
 
 /// Pinned counter for raw JIT increment from the TypeError throw stub.
 let private typeErrorDiagCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
