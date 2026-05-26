@@ -703,6 +703,21 @@ let private localRootDisp (emitter: ThreadedEmitter) name =
     markLocalRootDisp emitter disp
     disp
 
+let private callerBaselineFtTemp = "$b4$callerFt"
+
+let private emitEnterCurrentBaselineFtIdxInline (emitter: ThreadedEmitter) (ftIdx: int) =
+    let callerFtDisp = localDisp emitter callerBaselineFtTemp
+    emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.R14 currentBaselineFtIdxDisp)
+    emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP callerFtDisp Reg.RAX)
+    emitStoreCurrentBaselineFtIdxInline emitter ftIdx
+
+let private emitRestoreCurrentBaselineFtIdxInline (emitter: ThreadedEmitter) =
+    match emitter.Locals.TryGetValue callerBaselineFtTemp with
+    | true, callerFtDisp ->
+        emitter.Buffer.Emit(movRegMemDisp32 Reg.R11 Reg.RBP callerFtDisp)
+        emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 currentBaselineFtIdxDisp Reg.R11)
+    | false, _ -> ()
+
 let private align8 value = (value + 7) &&& ~~~7
 
 let private objectLiteralStaticDescriptorHeaderBytes = 16
@@ -6231,6 +6246,7 @@ let private patchStackFrameSize emitter =
         emitter.Buffer.PatchInt64(patch, int64 localRootCount)
 
 let private emitReturnRaxWithEpilogue emitter =
+    emitRestoreCurrentBaselineFtIdxInline emitter
     emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitReleaseStackFrame emitter
     emitter.Buffer.Emit(X64.pop Reg.R15)
@@ -7121,8 +7137,8 @@ and private compileFunctionBodyIntoSlot
     emitter.Buffer.Emit(X64.push Reg.R13)
     emitter.Buffer.Emit(X64.push Reg.R14)
     emitter.Buffer.Emit(X64.push Reg.R15)
-    emitStoreCurrentBaselineFtIdxInline emitter funcIdx
     emitReserveStackFrame emitter
+    emitEnterCurrentBaselineFtIdxInline emitter funcIdx
     emitInitializeRootMetadata emitter
     emitter.Buffer.Emit(X64.movRegReg Reg.R13 Reg.RSP)
 
@@ -7177,6 +7193,7 @@ and private compileFunctionBodyIntoSlot
     for patch in emitter.ReturnPatches do
         patchRel32FromAfterOperand emitter patch epiloguePos
     emitResultInline emitter
+    emitRestoreCurrentBaselineFtIdxInline emitter
     emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitReleaseStackFrame emitter
     emitter.Buffer.Emit(X64.pop Reg.R15)
@@ -7972,12 +7989,12 @@ let compileProgramWithOptions
             emitter.Buffer.Emit(X64.push Reg.R15)
             emitter.Buffer.Emit(movRegMemDisp8 Reg.R14 Reg.RDI 48y)
             emitter.Buffer.Emit(movRegMemDisp8 Reg.R12 Reg.RDI 0y)
-            emitStoreCurrentBaselineFtIdxInline emitter -1
             emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.R14 entryRBPDisp)
             emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX 0)
             emitter.Buffer.Emit(X64.cmove Reg.RAX Reg.RBP)
             emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 entryRBPDisp Reg.RAX)
             emitReserveStackFrame emitter
+            emitEnterCurrentBaselineFtIdxInline emitter -1
             emitInitializeRootMetadata emitter
             emitter.Buffer.Emit(X64.movRegReg Reg.R13 Reg.RSP)
             emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
@@ -8028,6 +8045,7 @@ let compileProgramWithOptions
     let (code, patches), finishTicks =
         measureTicks profileEnabled (fun () ->
             emitResultInline emitter
+            emitRestoreCurrentBaselineFtIdxInline emitter
 
             emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
             emitReleaseStackFrame emitter
