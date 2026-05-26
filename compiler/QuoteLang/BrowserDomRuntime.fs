@@ -2899,6 +2899,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementGetAnimations (thisArg: JsHeap.Value) =
             copyArray (animationTargetAnimations thisArg)
 
+        and documentGetAnimations (_thisArg: JsHeap.Value) =
+            copyArray (animationTimelineAnimations (animationTimelineObject()))
+
         and animationTimelinePlay (thisArg: JsHeap.Value) (effect: JsHeap.Value) =
             let timeline = if isObjectLike thisArg then thisArg else animationTimelineObject()
             let animation = createAnimationObject effect timeline
@@ -2990,6 +2993,17 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             ]
             |> JsObjectDef.value
 
+        and keyframeEffectGetKeyframes (thisArg: JsHeap.Value) =
+            let keyframes = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.keyframeEffectKeyframes
+            if JsHeap.kind keyframes = JsHeap.ValueKind.array then
+                copyArray keyframes
+            else
+                JsHeap.newArray 0L
+
+        and keyframeEffectSetKeyframes (thisArg: JsHeap.Value) (keyframes: JsHeap.Value) =
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.keyframeEffectKeyframes keyframes |> ignore
+            JsHeap.undefined()
+
         and keyframeEffectUpdateTiming (thisArg: JsHeap.Value) (timing: JsHeap.Value) =
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.keyframeEffectTiming (createAnimationTimingObject timing) |> ignore
             JsHeap.undefined()
@@ -3015,6 +3029,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "getComputedTiming")
                     (JsHeap.nameLiteral "KeyframeEffect.getComputedTiming")
                     keyframeEffectGetComputedTiming
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "getKeyframes")
+                    (JsHeap.nameLiteral "KeyframeEffect.getKeyframes")
+                    keyframeEffectGetKeyframes
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "setKeyframes")
+                    (JsHeap.nameLiteral "KeyframeEffect.setKeyframes")
+                    keyframeEffectSetKeyframes
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "updateTiming")
                     (JsHeap.nameLiteral "KeyframeEffect.updateTiming")
@@ -5596,6 +5618,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "KeyframeEffect.getComputedTiming")
             keyframeEffectGetComputedTiming
         |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getKeyframes")
+            (JsHeap.nameLiteral "KeyframeEffect.getKeyframes")
+            keyframeEffectGetKeyframes
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "setKeyframes")
+            (JsHeap.nameLiteral "KeyframeEffect.setKeyframes")
+            keyframeEffectSetKeyframes
+        |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "updateTiming")
             (JsHeap.nameLiteral "KeyframeEffect.updateTiming")
             keyframeEffectUpdateTiming
@@ -6818,6 +6848,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue documentTimelineGetter (JsHeap.nameLiteral "Document.timeline.get"))
             true
             true
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getAnimations")
+            (JsHeap.nameLiteral "Document.getAnimations")
+            documentGetAnimations
         |> JsObjectDef.value
         |> ignore
 
@@ -6966,6 +7000,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue documentTimelineGetter (JsHeap.nameLiteral "Document.timeline.get"))
             true
             true
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getAnimations")
+            (JsHeap.nameLiteral "Document.getAnimations")
+            documentGetAnimations
         |> JsObjectDef.defineData (JsHeap.nameLiteral "defaultView") globalObj
         |> JsObjectDef.defineData (JsHeap.nameLiteral "activeElement") (JsHeap.null_())
         |> JsObjectDef.value
