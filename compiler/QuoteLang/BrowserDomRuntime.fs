@@ -1350,8 +1350,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and customElementHandleIsConnected (handle: HostDom.NodeHandle) =
-            let documentElementHandle = HostDom.documentElementHandle()
-            let bodyHandle = HostDom.bodyHandle()
+            let documentElementHandle = cachedDocumentElementHandle()
+            let bodyHandle = cachedDocumentBodyHandle()
             let raw = HostDom.id handle
             let documentElementRaw = HostDom.id documentElementHandle
             let bodyRaw = HostDom.id bodyHandle
@@ -1371,7 +1371,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and customElementConnectedSubtree (handle: HostDom.NodeHandle) =
             if HostDom.id handle > 0L then
-                if HostDom.nodeType handle = 1L then
+                if cachedNodeTypeOfHandle handle = 1L then
                     let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
                     let ctor = customElementCtorForName name
                     let element = objectForHandleWithNodeType (customElementPrototypeForCtor ctor) handle 1L
@@ -1390,7 +1390,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and customElementDisconnectedSubtree (handle: HostDom.NodeHandle) =
             if HostDom.id handle > 0L then
-                if HostDom.nodeType handle = 1L then
+                if cachedNodeTypeOfHandle handle = 1L then
                     let element = objectForHandleWithNodeType (currentHTMLElementPrototype()) handle 1L
                     customElementDisconnected element |> ignore
 
@@ -1596,9 +1596,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if isFunction ctor then
                 let rootHandle0 = handleOf root
                 let rootHandle =
-                    if HostDom.id rootHandle0 > 0L then rootHandle0 else HostDom.documentElementHandle()
+                    if HostDom.id rootHandle0 > 0L then rootHandle0 else cachedDocumentElementHandle()
                 if HostDom.id rootHandle > 0L then
-                    if HostDom.nodeType rootHandle = 1L then
+                    if cachedNodeTypeOfHandle rootHandle = 1L then
                         let rootName = lowerText (textFromChainAndRelease (HostDom.tagNameChain rootHandle))
                         if stringValueEquals rootName name then
                             customElementUpgradeHandle rootHandle name ctor |> ignore
@@ -1660,16 +1660,38 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and customElementRegistryWhenDefined (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
             promiseResolveValue (customElementRegistryGet thisArg nameValue)
 
-        and objectForHandleWithNodeType (prototypeValue: JsHeap.Value) (handle: HostDom.NodeHandle) (nodeKind: int64) =
-            let raw = HostDom.id handle
+        and cachedObjectForRaw (raw: int64) =
             if raw <= 0L then
-                JsHeap.null_()
+                JsHeap.undefined()
             else
                 let slot = raw &&& 0x3FFFL
                 let existing = JsHeap.arrayGetIndex (objectCache()) slot
                 if isObjectLike existing && HostDom.id (handleOf existing) = raw then
                     existing
                 else
+                    JsHeap.undefined()
+
+        and cachedNodeTypeOfHandle (handle: HostDom.NodeHandle) =
+            let existing = cachedObjectForRaw (HostDom.id handle)
+            if usable existing then
+                let cached = JsHeap.hiddenGet existing JsHeap.HiddenSlot.domNodeType
+                if JsHeap.kind cached = JsHeap.ValueKind.number then
+                    JsHeap.intValue cached
+                else
+                    HostDom.nodeType handle
+            else
+                HostDom.nodeType handle
+
+        and objectForHandleWithNodeType (prototypeValue: JsHeap.Value) (handle: HostDom.NodeHandle) (nodeKind: int64) =
+            let raw = HostDom.id handle
+            if raw <= 0L then
+                JsHeap.null_()
+            else
+                let existing = cachedObjectForRaw raw
+                if usable existing then
+                    existing
+                else
+                    let slot = raw &&& 0x3FFFL
                     let createdNodeObj = JsHeap.newObjectWithPrototype prototypeValue
                     let nodeObj =
                         JsObjectDef.ofValue<NodeBrand> createdNodeObj
@@ -2106,36 +2128,39 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.arraySet (objectCache()) slot handledNodeObj |> ignore
                     handledNodeObj
 
-        and objectForHandle (prototypeValue: JsHeap.Value) (handle: HostDom.NodeHandle) =
-            let raw = HostDom.id handle
-            if raw <= 0L then
-                JsHeap.null_()
-            else
-                objectForHandleWithNodeType prototypeValue handle (HostDom.nodeType handle)
-
         and objectForAnyHandle (handle: HostDom.NodeHandle) =
             let raw = HostDom.id handle
             if raw <= 0L then
                 JsHeap.null_()
             else
-                let nodeType = HostDom.nodeType handle
-                if nodeType = 3L then
-                    objectForHandleWithNodeType (currentTextPrototype()) handle nodeType
-                elif nodeType = 8L then
-                    objectForHandleWithNodeType (currentCommentPrototype()) handle nodeType
-                elif nodeType = 11L then
-                    let tag = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
-                    if stringValueEquals tag (JsHeap.stringLiteral "#shadow-root") then
-                        objectForHandleWithNodeType (currentShadowRootPrototype()) handle nodeType
-                    else
-                        objectForHandleWithNodeType (currentDocumentFragmentPrototype()) handle nodeType
+                let existing = cachedObjectForRaw raw
+                if usable existing then
+                    let cachedType = JsHeap.hiddenGet existing JsHeap.HiddenSlot.domNodeType
+                    if JsHeap.kind cachedType = JsHeap.ValueKind.number && JsHeap.intValue cachedType = 1L then
+                        let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+                        let ctor = customElementCtorForName name
+                        if isFunction ctor then
+                            customElementUpgradeElement existing name ctor |> ignore
+                    existing
                 else
-                    let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
-                    let ctor = customElementCtorForName name
-                    let element = objectForHandleWithNodeType (customElementPrototypeForCtor ctor) handle nodeType
-                    if isFunction ctor then
-                        customElementUpgradeElement element name ctor |> ignore
-                    element
+                    let nodeType = HostDom.nodeType handle
+                    if nodeType = 3L then
+                        objectForHandleWithNodeType (currentTextPrototype()) handle nodeType
+                    elif nodeType = 8L then
+                        objectForHandleWithNodeType (currentCommentPrototype()) handle nodeType
+                    elif nodeType = 11L then
+                        let tag = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+                        if stringValueEquals tag (JsHeap.stringLiteral "#shadow-root") then
+                            objectForHandleWithNodeType (currentShadowRootPrototype()) handle nodeType
+                        else
+                            objectForHandleWithNodeType (currentDocumentFragmentPrototype()) handle nodeType
+                    else
+                        let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+                        let ctor = customElementCtorForName name
+                        let element = objectForHandleWithNodeType (customElementPrototypeForCtor ctor) handle nodeType
+                        if isFunction ctor then
+                            customElementUpgradeElement element name ctor |> ignore
+                        element
 
         and pushHandleArrayItem (arrayValue: JsHeap.Value) (handle: HostDom.NodeHandle) =
             if HostDom.id handle > 0L then
@@ -4025,7 +4050,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and formDataAppendControlsInSubtree (entries: JsHeap.Value) (rootHandle: HostDom.NodeHandle) =
             let mutable child = HostDom.firstChild rootHandle
             while HostDom.id child > 0L do
-                if HostDom.nodeType child = 1L then
+                if cachedNodeTypeOfHandle child = 1L then
                     formDataAppendControlHandle entries child |> ignore
                     formDataAppendControlsInSubtree entries child |> ignore
                 child <- HostDom.nextSibling child
@@ -4500,7 +4525,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     let name = customElementNameForCtor ctor
                     if isFunction ctor && JsHeap.stringLength name > 0L then
                         let prototype = customElementPrototypeForCtor ctor
-                        let element = objectForHandle prototype (HostDom.createElement (textChain name))
+                        let element = objectForHandleWithNodeType prototype (HostDom.createElement (textChain name)) 1L
                         setObjectPrototypeIfPossible element prototype |> ignore
                         customElementMarkUpgraded element
                         element
@@ -4614,14 +4639,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if usable (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowHost) then
                 JsHeap.null_()
             else
-            let selfHandle = handleOf thisArg
-            let documentElementHandle = HostDom.documentElementHandle()
-            if HostDom.id selfHandle > 0L && HostDom.id selfHandle = HostDom.id documentElementHandle then
-                JsHeap.null_()
-            else
-                let handle = HostDom.parentNode selfHandle
-                if HostDom.id handle > 0L && HostDom.nodeType handle = 1L then objectForAnyHandle handle
-                else JsHeap.null_()
+                let selfHandle = handleOf thisArg
+                let documentElementHandle = cachedDocumentElementHandle()
+                if HostDom.id selfHandle > 0L && HostDom.id selfHandle = HostDom.id documentElementHandle then
+                    JsHeap.null_()
+                else
+                    let handle = HostDom.parentNode selfHandle
+                    if HostDom.id handle > 0L && cachedNodeTypeOfHandle handle = 1L then objectForAnyHandle handle
+                    else JsHeap.null_()
 
         and nodeOwnerDocumentGetter (thisArg: JsHeap.Value) =
             let handle = handleOf thisArg
@@ -4896,7 +4921,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and elementLocalNameGetter (thisArg: JsHeap.Value) =
             let handle = handleOf thisArg
-            if HostDom.id handle > 0L && HostDom.nodeType handle = 1L then
+            if HostDom.id handle > 0L && cachedNodeTypeOfHandle handle = 1L then
                 lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
             else
                 JsHeap.undefined()
@@ -4916,7 +4941,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable result = HostDom.nodeHandle 0L
             let mutable keepGoing = HostDom.id current > 0L
             while keepGoing do
-                if HostDom.nodeType current = 1L then
+                if cachedNodeTypeOfHandle current = 1L then
                     result <- current
                     keepGoing <- false
                 else
@@ -4929,7 +4954,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable result = HostDom.nodeHandle 0L
             let mutable keepGoing = HostDom.id current > 0L
             while keepGoing do
-                if HostDom.nodeType current = 1L then
+                if cachedNodeTypeOfHandle current = 1L then
                     result <- current
                     keepGoing <- false
                 else
@@ -4942,7 +4967,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable result = HostDom.nodeHandle 0L
             let mutable keepGoing = HostDom.id current > 0L
             while keepGoing do
-                if HostDom.nodeType current = 1L then
+                if cachedNodeTypeOfHandle current = 1L then
                     result <- current
                     keepGoing <- false
                 else
@@ -4955,7 +4980,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable result = HostDom.nodeHandle 0L
             let mutable keepGoing = HostDom.id current > 0L
             while keepGoing do
-                if HostDom.nodeType current = 1L then
+                if cachedNodeTypeOfHandle current = 1L then
                     result <- current
                     keepGoing <- false
                 else
@@ -5534,9 +5559,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 existing
             else
                 let created = HostDom.createElement (textChain (JsHeap.stringLiteral "title"))
-                let parent = HostDom.headHandle()
+                let parent = cachedDocumentHeadHandle()
                 if HostDom.id parent > 0L then HostDom.appendChild parent created |> ignore
-                else HostDom.appendChild (HostDom.documentElementHandle()) created |> ignore
+                else HostDom.appendChild (cachedDocumentElementHandle()) created |> ignore
                 created
 
         and documentTitleGetter (_thisArg: JsHeap.Value) =
@@ -5566,6 +5591,19 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     wrapper
                 else
                     JsHeap.null_()
+
+        and cachedDocumentRootHandle (slot: int64) (which: int64) =
+            let root = cachedDocumentRoot slot which
+            if usable root then handleOf root else HostDom.nodeHandle 0L
+
+        and cachedDocumentHeadHandle () =
+            cachedDocumentRootHandle JsHeap.HiddenSlot.domHead 0L
+
+        and cachedDocumentBodyHandle () =
+            cachedDocumentRootHandle JsHeap.HiddenSlot.domBody 1L
+
+        and cachedDocumentElementHandle () =
+            cachedDocumentRootHandle JsHeap.HiddenSlot.domDocumentElement 2L
 
         and documentHeadGetter (_thisArg: JsHeap.Value) =
             cachedDocumentRoot JsHeap.HiddenSlot.domHead 0L
@@ -5610,9 +5648,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             tagNameArray (HostDom.nodeHandle 0L) (JsHeap.stringLiteral "a")
 
         and documentScrollingElementGetter (_thisArg: JsHeap.Value) =
-            let docEl = HostDom.documentElementHandle()
+            let docEl = cachedDocumentElementHandle()
             if HostDom.id docEl > 0L then objectForAnyHandle docEl
-            else objectForAnyHandle (HostDom.bodyHandle())
+            else objectForAnyHandle (cachedDocumentBodyHandle())
 
         and documentHasFocus (_thisArg: JsHeap.Value) =
             JsHeap.bool (usable (JsHeap.get (documentObject()) (JsHeap.nameLiteral "activeElement")))
