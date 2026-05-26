@@ -3043,6 +3043,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.int 0L
 
+        and timingField (source: JsHeap.Value) (fallback: JsHeap.Value) (name: JsHeap.Name) =
+            if isObjectLike source then
+                let value = JsHeap.get source name
+                if usable value then value else fallback
+            else
+                fallback
+
         and createAnimationTimingObject (options: JsHeap.Value) =
             JsObjectDef.defineDefault<KeyframeEffectBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "delay") (JsHeap.int 0L)
@@ -3056,12 +3063,52 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             ]
             |> JsObjectDef.value
 
-        and keyframeEffectGetTiming (thisArg: JsHeap.Value) =
+        and createAnimationTimingObjectFromBase (baseTiming: JsHeap.Value) (options: JsHeap.Value) =
+            JsObjectDef.defineDefault<KeyframeEffectBrand> [
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "delay")
+                    (timingField options (JsHeap.get baseTiming (JsHeap.nameLiteral "delay")) (JsHeap.nameLiteral "delay"))
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "endDelay")
+                    (timingField options (JsHeap.get baseTiming (JsHeap.nameLiteral "endDelay")) (JsHeap.nameLiteral "endDelay"))
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "fill")
+                    (timingField options (JsHeap.get baseTiming (JsHeap.nameLiteral "fill")) (JsHeap.nameLiteral "fill"))
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "iterationStart")
+                    (timingField options (JsHeap.get baseTiming (JsHeap.nameLiteral "iterationStart")) (JsHeap.nameLiteral "iterationStart"))
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "iterations")
+                    (timingField options (JsHeap.get baseTiming (JsHeap.nameLiteral "iterations")) (JsHeap.nameLiteral "iterations"))
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "duration")
+                    (timingField options (JsHeap.get baseTiming (JsHeap.nameLiteral "duration")) (JsHeap.nameLiteral "duration"))
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "direction")
+                    (timingField options (JsHeap.get baseTiming (JsHeap.nameLiteral "direction")) (JsHeap.nameLiteral "direction"))
+                JsObjectDef.data
+                    (JsHeap.nameLiteral "easing")
+                    (timingField options (JsHeap.get baseTiming (JsHeap.nameLiteral "easing")) (JsHeap.nameLiteral "easing"))
+            ]
+            |> JsObjectDef.value
+
+        and copyAnimationTimingObject (timing: JsHeap.Value) =
+            createAnimationTimingObjectFromBase timing (JsHeap.undefined())
+
+        and keyframeEffectStoredTiming (thisArg: JsHeap.Value) =
             let timing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.keyframeEffectTiming
-            if isObjectLike timing then timing else createAnimationTimingObject (JsHeap.undefined())
+            if isObjectLike timing then
+                timing
+            else
+                let created = createAnimationTimingObject (JsHeap.undefined())
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.keyframeEffectTiming created |> ignore
+                created
+
+        and keyframeEffectGetTiming (thisArg: JsHeap.Value) =
+            copyAnimationTimingObject (keyframeEffectStoredTiming thisArg)
 
         and keyframeEffectGetComputedTiming (thisArg: JsHeap.Value) =
-            let timing = keyframeEffectGetTiming thisArg
+            let timing = keyframeEffectStoredTiming thisArg
             JsObjectDef.defineDefault<KeyframeEffectBrand> [
                 JsObjectDef.data (JsHeap.nameLiteral "delay") (JsHeap.get timing (JsHeap.nameLiteral "delay"))
                 JsObjectDef.data (JsHeap.nameLiteral "endDelay") (JsHeap.get timing (JsHeap.nameLiteral "endDelay"))
@@ -3078,19 +3125,43 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             ]
             |> JsObjectDef.value
 
+        and copyKeyframeEntry (entry: JsHeap.Value) =
+            if isObjectLike entry then
+                let copy = JsHeap.newObject()
+                let keys = JsHeap.ownEnumerableStringKeys entry
+                let len = JsHeap.arrayLength keys
+                let mutable i = 0L
+                while i < len do
+                    let key = JsHeap.arrayGetIndex keys i
+                    JsHeap.defineOwnDataByValue copy key (JsHeap.getOwnValueByKey entry key) |> ignore
+                    i <- i + 1L
+                copy
+            else
+                entry
+
+        and copyKeyframes (keyframes: JsHeap.Value) =
+            let result = JsHeap.newArray 0L
+            if JsHeap.kind keyframes = JsHeap.ValueKind.array then
+                let len = JsHeap.arrayLength keyframes
+                let mutable i = 0L
+                while i < len do
+                    JsHeap.arrayPush result (copyKeyframeEntry (JsHeap.arrayGetIndex keyframes i)) |> ignore
+                    i <- i + 1L
+            result
+
         and keyframeEffectGetKeyframes (thisArg: JsHeap.Value) =
             let keyframes = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.keyframeEffectKeyframes
             if JsHeap.kind keyframes = JsHeap.ValueKind.array then
-                copyArray keyframes
+                copyKeyframes keyframes
             else
                 JsHeap.newArray 0L
 
         and keyframeEffectSetKeyframes (thisArg: JsHeap.Value) (keyframes: JsHeap.Value) =
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.keyframeEffectKeyframes keyframes |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.keyframeEffectKeyframes (copyKeyframes keyframes) |> ignore
             JsHeap.undefined()
 
         and keyframeEffectUpdateTiming (thisArg: JsHeap.Value) (timing: JsHeap.Value) =
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.keyframeEffectTiming (createAnimationTimingObject timing) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.keyframeEffectTiming (createAnimationTimingObjectFromBase (keyframeEffectStoredTiming thisArg) timing) |> ignore
             JsHeap.undefined()
 
         and animationEffectCtor (thisArg: JsHeap.Value) =
@@ -3132,7 +3203,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "KeyframeEffect.updateTiming")
                     keyframeEffectUpdateTiming
                 |> JsObjectDef.value
-            JsHeap.hiddenSet initialized JsHeap.HiddenSlot.keyframeEffectKeyframes keyframes |> ignore
+            JsHeap.hiddenSet initialized JsHeap.HiddenSlot.keyframeEffectKeyframes (copyKeyframes keyframes) |> ignore
             JsHeap.hiddenSet initialized JsHeap.HiddenSlot.keyframeEffectTiming timing |> ignore
             initialized
 
