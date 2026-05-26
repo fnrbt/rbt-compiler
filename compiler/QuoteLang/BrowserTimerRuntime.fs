@@ -258,24 +258,27 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
 
         and runFor (arrowThis: JsHeap.Value) (maxMsValue: JsHeap.Value) =
             let maxMs = numberOrZero maxMsValue
-            let endTime = HostTimer.nowMs() + maxMs
-            let maxTasks = 1024L
+            let endTime = if maxMs > 0L then HostTimer.nowMs() + maxMs else 0L
+            let maxTasks = 32L
             let mutable ran = 0L
             let mutable keepGoing = true
-            while keepGoing && ran < maxTasks do
+
+            let withinBudget () =
+                maxMs <= 0L || HostTimer.nowMs() < endTime
+
+            while keepGoing && ran < maxTasks && withinBudget() do
                 let drainedBeforeTimers = drainMicrotasksOnce()
                 if drainedBeforeTimers > 0L then
                     ran <- ran + drainedBeforeTimers
-                if ran >= maxTasks then
+                if ran >= maxTasks || not (withinBudget()) then
                     keepGoing <- false
                 else
                     let now = HostTimer.nowMs()
                     let nextIdValue = JsHeap.get (timerState()) (JsHeap.nameLiteral "nextId")
                     let nextId = if JsHeap.kind nextIdValue = JsHeap.ValueKind.number then JsHeap.intValue nextIdValue else 1L
-                    let mutable nextDelay = -1L
                     let mutable didRun = false
                     let mutable id = 1L
-                    while id < nextId && ran < maxTasks do
+                    while id < nextId && ran < maxTasks && withinBudget() do
                         let cb = getById (callbacks()) id
                         if isFunction cb then
                             let time = numberOrZero (getById (times()) id)
@@ -287,30 +290,18 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                                     ran <- ran + drainedMicrotasks
                                 ran <- ran + 1L
                                 didRun <- true
-                            elif nextDelay < 0L || wait < nextDelay then
-                                nextDelay <- wait
                         id <- id + 1L
-                    if ran >= maxTasks then
+                    if ran >= maxTasks || not (withinBudget()) then
                         keepGoing <- false
                     elif didRun then
-                        if HostTimer.nowMs() >= endTime then
+                        if maxMs <= 0L || not (withinBudget()) then
                             keepGoing <- false
                     else
                         let drainedAfterScan = drainMicrotasksOnce()
                         if drainedAfterScan > 0L then
                             ran <- ran + drainedAfterScan
                         else
-                            let now2 = HostTimer.nowMs()
-                            if now2 >= endTime || nextDelay < 0L then
-                                keepGoing <- false
-                            else
-                                let mutable waitFor = nextDelay
-                                let remaining = endTime - now2
-                                if waitFor > remaining then waitFor <- remaining
-                                if waitFor > 0L then
-                                    HostTimer.waitMs waitFor |> ignore
-                                else
-                                    keepGoing <- false
+                            keepGoing <- false
             JsHeap.int ran
 
         ensureGlobalAliases() |> ignore
@@ -332,7 +323,7 @@ let timerTickQuotation : Expr<JsHeap.Value> =
         let runFor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserRuntimeRunFor")
         if JsHeap.kind runFor = JsHeap.ValueKind.function_ then
             // Frame/control pumps call this repeatedly; do not sleep for future timers here.
-            JsHeap.call1 runFor (JsHeap.undefined()) (JsHeap.int 0L)
+            JsHeap.call1 runFor (JsHeap.undefined()) (JsHeap.int (HostTimer.eventLoopBudgetMs()))
         else
             JsHeap.int 0L
     @>

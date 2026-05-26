@@ -2879,6 +2879,9 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "nowMs" ->
         (HL.Builtin("browser_host_now_ms", []) |> decodeSmiExpr, TInt64, env)
 
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "eventLoopBudgetMs" ->
+        (HL.Builtin("browser_host_event_loop_budget_ms", []) |> decodeSmiExpr, TInt64, env)
+
     | Call(None, mi, [millisecondsExpr]) when isModuleCall "HostTimer" mi && mi.Name = "waitMs" ->
         let (millisecondsImp, _, env') = compileExpr env millisecondsExpr
         (HL.Seq(HL.Builtin("browser_host_wait_ms", [mkSmiExpr millisecondsImp]), intLit 0L), TInt64, env')

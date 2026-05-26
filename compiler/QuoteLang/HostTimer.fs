@@ -5,6 +5,7 @@
 module Js.QuoteLang.HostTimer
 
 let nowMs () : int64 = failwith "QuoteLang marker"
+let eventLoopBudgetMs () : int64 = failwith "QuoteLang marker"
 let waitMs (_milliseconds: int64) : int64 = failwith "QuoteLang marker"
 let armTimer (_timerId: int64) (_deadlineMs: int64) : int64 = failwith "QuoteLang marker"
 let clearTimer (_timerId: int64) : int64 = failwith "QuoteLang marker"
