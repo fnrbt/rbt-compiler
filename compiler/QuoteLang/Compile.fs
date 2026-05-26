@@ -2589,6 +2589,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "createDocumentFragment" ->
         (HL.Builtin("browser_dom_create_document_fragment", []) |> decodeSmiExpr, TInt64, env)
 
+    | Call(None, mi, [modeChainExpr]) when isModuleCall "HostDom" mi && mi.Name = "createShadowRoot" ->
+        let (modeChainImp, _, env') = compileExpr env modeChainExpr
+        (HL.Builtin("browser_dom_create_shadow_root", [mkSmiExpr modeChainImp]) |> decodeSmiExpr, TInt64, env')
+
     | Call(None, mi, [idChainExpr]) when isModuleCall "HostDom" mi && mi.Name = "getElementById" ->
         let (idChainImp, _, env') = compileExpr env idChainExpr
         (HL.Builtin("browser_dom_get_element_by_id", [mkSmiExpr idChainImp]) |> decodeSmiExpr, TInt64, env')
@@ -2739,6 +2743,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (newChildImp, _, env'') = compileExpr env' newChildExpr
         let (oldChildImp, _, env''') = compileExpr env'' oldChildExpr
         (HL.Builtin("browser_dom_replace_child", [mkSmiExpr parentImp; mkSmiExpr newChildImp; mkSmiExpr oldChildImp]) |> decodeSmiExpr, TInt64, env''')
+
+    | Call(None, mi, [hostExpr; shadowRootExpr]) when isModuleCall "HostDom" mi && mi.Name = "attachShadowRoot" ->
+        let (hostImp, _, env') = compileExpr env hostExpr
+        let (shadowRootImp, _, env'') = compileExpr env' shadowRootExpr
+        (HL.Builtin("browser_dom_attach_shadow_root", [mkSmiExpr hostImp; mkSmiExpr shadowRootImp]) |> decodeSmiExpr, TInt64, env'')
 
     | Call(None, mi, [nodeExpr; deepExpr]) when isModuleCall "HostDom" mi && mi.Name = "cloneNode" ->
         let (nodeImp, _, env') = compileExpr env nodeExpr

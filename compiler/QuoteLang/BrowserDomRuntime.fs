@@ -29,6 +29,7 @@ type HTMLElementBrand = HTMLElementBrand
 type TextBrand = TextBrand
 type CommentBrand = CommentBrand
 type DocumentFragmentBrand = DocumentFragmentBrand
+type ShadowRootBrand = ShadowRootBrand
 type DocumentBrand = DocumentBrand
 type DomStateBrand = DomStateBrand
 type DOMTokenListBrand = DOMTokenListBrand
@@ -187,6 +188,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and currentDocumentFragmentPrototype () =
             prototypeForGlobal (JsHeap.nameLiteral "DocumentFragment")
+
+        and currentShadowRootPrototype () =
+            let prototype = prototypeForGlobal (JsHeap.nameLiteral "ShadowRoot")
+            if usable prototype then prototype else currentDocumentFragmentPrototype()
 
         and textChain (value: JsHeap.Value) =
             let text = JsHeap.toString value
@@ -1413,9 +1418,19 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let raw = HostDom.id handle
             let documentElementRaw = HostDom.id documentElementHandle
             let bodyRaw = HostDom.id bodyHandle
-            raw > 0L
-            && ((documentElementRaw > 0L && (raw = documentElementRaw || HostDom.contains documentElementHandle handle <> 0L))
-                || (bodyRaw > 0L && (raw = bodyRaw || HostDom.contains bodyHandle handle <> 0L)))
+            let mutable current = handle
+            let mutable currentRaw = raw
+            let mutable connected = false
+            let mutable guard = 0L
+            while currentRaw > 0L && not connected && guard < 1024L do
+                connected <-
+                    (documentElementRaw > 0L && currentRaw = documentElementRaw)
+                    || (bodyRaw > 0L && currentRaw = bodyRaw)
+                if not connected then
+                    current <- HostDom.parentNode current
+                    currentRaw <- HostDom.id current
+                    guard <- guard + 1L
+            connected
 
         and customElementConnectedSubtree (handle: HostDom.NodeHandle) =
             if HostDom.id handle > 0L then
@@ -1794,6 +1809,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                                 (JsHeap.nameLiteral "getAnimations")
                                 (JsHeap.nameLiteral "Element.getAnimations")
                                 elementGetAnimations
+                            |> JsObjectDef.defineNamedMethod
+                                (JsHeap.nameLiteral "attachShadow")
+                                (JsHeap.nameLiteral "Element.attachShadow")
+                                elementAttachShadow
                             |> JsObjectDef.defineAccessor
                                 (JsHeap.nameLiteral "id")
                                 (JsHeap.functionValue elementIdGetter (JsHeap.nameLiteral "Element.id.get"))
@@ -1973,6 +1992,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                                 (JsHeap.functionValue elementStyleGetter (JsHeap.nameLiteral "Element.style.get"))
                                 true
                                 true
+                            |> JsObjectDef.defineGetter
+                                (JsHeap.nameLiteral "shadowRoot")
+                                (JsHeap.functionValue elementShadowRootGetter (JsHeap.nameLiteral "Element.shadowRoot.get"))
+                                true
+                                true
                             |> JsObjectDef.defineAccessor
                                 (JsHeap.nameLiteral "text")
                                 (JsHeap.functionValue elementTextGetter (JsHeap.nameLiteral "Element.text.get"))
@@ -2057,7 +2081,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             elif nodeType = 8L then
                 objectForHandle (currentCommentPrototype()) handle
             elif nodeType = 11L then
-                objectForHandle (currentDocumentFragmentPrototype()) handle
+                let tag = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+                if stringValueEquals tag (JsHeap.stringLiteral "#shadow-root") then
+                    objectForHandle (currentShadowRootPrototype()) handle
+                else
+                    objectForHandle (currentDocumentFragmentPrototype()) handle
             else
                 let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
                 let ctor = customElementCtorForName name
@@ -4078,6 +4106,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and documentFragmentCtor (thisArg: JsHeap.Value) =
             thisArg
 
+        and shadowRootCtor (thisArg: JsHeap.Value) =
+            thisArg
+
         and documentCtor (thisArg: JsHeap.Value) =
             thisArg
 
@@ -4130,17 +4161,38 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.bool (HostDom.contains (handleOf thisArg) (handleOf child) <> 0L)
 
         and nodeGetRootNode (thisArg: JsHeap.Value) =
-            if HostDom.id (handleOf thisArg) > 0L then documentObject()
-            else thisArg
+            let mutable current = thisArg
+            let mutable keepGoing = HostDom.id (handleOf current) > 0L
+            let mutable guard = 0L
+            while keepGoing && guard < 1024L do
+                let parent = nodeParentNodeGetter current
+                if usable parent then
+                    current <- parent
+                    guard <- guard + 1L
+                else
+                    keepGoing <- false
+            let shadowHost = JsHeap.hiddenGet current JsHeap.HiddenSlot.shadowHost
+            if usable shadowHost then
+                current
+            elif customElementHandleIsConnected (handleOf current) then
+                documentObject()
+            else
+                current
 
         and nodeChildNodesGetter (thisArg: JsHeap.Value) =
             childNodesArray (handleOf thisArg)
 
         and nodeParentNodeGetter (thisArg: JsHeap.Value) =
-            let handle = HostDom.parentNode (handleOf thisArg)
-            objectForAnyHandle handle
+            if usable (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowHost) then
+                JsHeap.null_()
+            else
+                let handle = HostDom.parentNode (handleOf thisArg)
+                objectForAnyHandle handle
 
         and nodeParentElementGetter (thisArg: JsHeap.Value) =
+            if usable (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowHost) then
+                JsHeap.null_()
+            else
             let selfHandle = handleOf thisArg
             let documentElementHandle = HostDom.documentElementHandle()
             if HostDom.id selfHandle > 0L && HostDom.id selfHandle = HostDom.id documentElementHandle then
@@ -4214,6 +4266,42 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementSetStyle (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
             HostDom.setStyle (handleOf thisArg) (textChain name) (textChain value) |> ignore
             JsHeap.undefined()
+
+        and elementAttachShadow (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+            let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowRoot
+            if usable existing then
+                existing
+            else
+                let rawMode =
+                    if usable init then JsHeap.get init (JsHeap.nameLiteral "mode")
+                    else JsHeap.undefined()
+                let mode =
+                    if usable rawMode then lowerText rawMode else JsHeap.stringLiteral "open"
+                let normalizedMode =
+                    if stringValueEquals mode (JsHeap.stringLiteral "closed") then mode else JsHeap.stringLiteral "open"
+                let shadowHandle = HostDom.createShadowRoot (textChain normalizedMode)
+                let shadowRoot = objectForHandle (currentShadowRootPrototype()) shadowHandle
+                JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.shadowRoot shadowRoot |> ignore
+                JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowHost thisArg |> ignore
+                JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowMode normalizedMode |> ignore
+                HostDom.attachShadowRoot (handleOf thisArg) shadowHandle |> ignore
+                shadowRoot
+
+        and elementShadowRootGetter (thisArg: JsHeap.Value) =
+            let root = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowRoot
+            if usable root then
+                let mode = JsHeap.hiddenGet root JsHeap.HiddenSlot.shadowMode
+                if stringValueEquals mode (JsHeap.stringLiteral "closed") then JsHeap.null_() else root
+            else
+                JsHeap.null_()
+
+        and shadowRootHostGetter (thisArg: JsHeap.Value) =
+            let host = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowHost
+            if usable host then host else JsHeap.null_()
+
+        and shadowRootModeGetter (thisArg: JsHeap.Value) =
+            let mode = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowMode
+            if usable mode then mode else JsHeap.stringLiteral "open"
 
         and elementIdGetter (thisArg: JsHeap.Value) =
             textFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain (JsHeap.stringLiteral "id")))
@@ -6160,6 +6248,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "getAnimations")
             (JsHeap.nameLiteral "Element.getAnimations")
             elementGetAnimations
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "attachShadow")
+            (JsHeap.nameLiteral "Element.attachShadow")
+            elementAttachShadow
         |> JsObjectDef.defineAccessor
             (JsHeap.nameLiteral "id")
             (JsHeap.functionValue elementIdGetter (JsHeap.nameLiteral "Element.id.get"))
@@ -6339,6 +6431,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue elementStyleGetter (JsHeap.nameLiteral "Element.style.get"))
             true
             true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "shadowRoot")
+            (JsHeap.functionValue elementShadowRootGetter (JsHeap.nameLiteral "Element.shadowRoot.get"))
+            true
+            true
         |> JsObjectDef.defineAccessor
             (JsHeap.nameLiteral "text")
             (JsHeap.functionValue elementTextGetter (JsHeap.nameLiteral "Element.text.get"))
@@ -6446,6 +6543,28 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "querySelectorAll")
             (JsHeap.nameLiteral "DocumentFragment.querySelectorAll")
             elementQuerySelectorAll
+        |> JsObjectDef.value
+        |> ignore
+
+        let shadowRootClass =
+            JsClass.defineClass<ShadowRootBrand, _> (JsHeap.nameLiteral "ShadowRoot") shadowRootCtor documentFragmentPrototypeValue
+
+        let shadowRootPrototypeValue =
+            shadowRootClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<ShadowRootBrand> shadowRootPrototypeValue
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "host")
+            (JsHeap.functionValue shadowRootHostGetter (JsHeap.nameLiteral "ShadowRoot.host.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "mode")
+            (JsHeap.functionValue shadowRootModeGetter (JsHeap.nameLiteral "ShadowRoot.mode.get"))
+            true
+            true
         |> JsObjectDef.value
         |> ignore
 
@@ -6876,6 +6995,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "Text") (JsClass.classConstructor textClass) |> ignore
         publish (JsHeap.nameLiteral "Comment") (JsClass.classConstructor commentClass) |> ignore
         publish (JsHeap.nameLiteral "DocumentFragment") (JsClass.classConstructor documentFragmentClass) |> ignore
+        publish (JsHeap.nameLiteral "ShadowRoot") (JsClass.classConstructor shadowRootClass) |> ignore
         publish (JsHeap.nameLiteral "Document") (JsClass.classConstructor documentClass) |> ignore
         let locationPrototype =
             JsObjectDef.defineDefault<LocationBrand> []
