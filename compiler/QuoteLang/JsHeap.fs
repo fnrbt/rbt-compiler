@@ -217,6 +217,10 @@ module HiddenSlot =
     let requestBody = 98L
     let requestCredentials = 99L
     let animationCurrentTime = 100L
+    let domNodeType = 101L
+    let domDocumentElement = 102L
+    let domHead = 103L
+    let domBody = 104L
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"
 let hiddenSet (_obj: Value) (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
