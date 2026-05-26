@@ -1,12 +1,13 @@
 /// GC-mode QuoteLang browser test-report surface.
 ///
-/// This owns the JS-visible `__browserTestReport*` functions. Managed only
-/// receives primitive report ids, primitive pass/fail flags, and text code
-/// units via HostTestReport.
+/// This owns the JS-visible `__browserTestReport*` and `__browserTestRunFor`
+/// functions. Managed only receives primitive report ids, primitive pass/fail
+/// flags, text code units, and event-loop pump budgets.
 module Js.QuoteLang.BrowserTestRuntime
 
 open Microsoft.FSharp.Quotations
 module HostTestReport = Js.QuoteLang.HostTestReport
+module HostTimer = Js.QuoteLang.HostTimer
 module JsHeap = Js.QuoteLang.JsHeap
 
 let testReportGlobalsQuotation : Expr<JsHeap.Value> =
@@ -69,6 +70,13 @@ let testReportGlobalsQuotation : Expr<JsHeap.Value> =
             let passed = if truthy passedValue then 1L else 0L
             JsHeap.int (HostTestReport.commitReport (numberOrZero idValue) passed)
 
+        and browserTestRunFor (_thisArg: JsHeap.Value) (maxMsValue: JsHeap.Value) =
+            let runFor = HostTimer.runForCallback()
+            if JsHeap.kind runFor = JsHeap.ValueKind.function_ then
+                JsHeap.call1 runFor (JsHeap.undefined()) (JsHeap.int (numberOrZero maxMsValue))
+            else
+                JsHeap.int 0L
+
         and browserTestReport
             (_thisArg: JsHeap.Value)
             (idValue: JsHeap.Value)
@@ -99,4 +107,8 @@ let testReportGlobalsQuotation : Expr<JsHeap.Value> =
         publish
             (JsHeap.nameLiteral "__browserTestReport")
             (JsHeap.functionValue browserTestReport (JsHeap.nameLiteral "__browserTestReport"))
+        |> ignore
+        publish
+            (JsHeap.nameLiteral "__browserTestRunFor")
+            (JsHeap.functionValue browserTestRunFor (JsHeap.nameLiteral "__browserTestRunFor"))
     @>

@@ -382,12 +382,13 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "cancelAnimationFrame") (JsHeap.functionValue clearById (JsHeap.nameLiteral "cancelAnimationFrame")) |> ignore
         publish (JsHeap.nameLiteral "requestIdleCallback") (JsHeap.functionValue requestIdleCallbackFn (JsHeap.nameLiteral "requestIdleCallback")) |> ignore
         publish (JsHeap.nameLiteral "cancelIdleCallback") (JsHeap.functionValue clearById (JsHeap.nameLiteral "cancelIdleCallback")) |> ignore
-        publish (JsHeap.nameLiteral "__browserRuntimeRunFor") (JsHeap.functionValue runFor (JsHeap.nameLiteral "__browserRuntimeRunFor"))
+        HostTimer.setRunForCallback (JsHeap.functionValue runFor (JsHeap.nameLiteral "browserRuntimeRunFor")) |> ignore
+        JsHeap.undefined()
     @>
 
 let timerTickQuotation : Expr<JsHeap.Value> =
     <@
-        let runFor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "__browserRuntimeRunFor")
+        let runFor = HostTimer.runForCallback()
         if JsHeap.kind runFor = JsHeap.ValueKind.function_ then
             // Frame/control pumps call this repeatedly; do not sleep for future timers here.
             JsHeap.call1 runFor (JsHeap.undefined()) (JsHeap.int (HostTimer.eventLoopBudgetMs()))

@@ -8229,6 +8229,7 @@ let private clearHeapWorldContextSlots () =
     writeCtx64 (int ContextOffsets.DomNodeForHandleFunction) 0L
     writeCtx64 (int ContextOffsets.DomHostHandleOfFunction) 0L
     writeCtx64 (int ContextOffsets.DomScriptDidLoadHandler) 0L
+    writeCtx64 (int ContextOffsets.TimerRunForFunction) 0L
 
 let initHeapState () =
     // Initialize the JS heap if not already done

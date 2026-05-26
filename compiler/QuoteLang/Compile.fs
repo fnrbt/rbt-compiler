@@ -2936,6 +2936,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (callbackImp, _, env') = compileExpr env callbackExpr
         (HL.Builtin("microtask_enqueue", [callbackImp]), TInt64, env')
 
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "runForCallback" ->
+        (HL.Builtin("browser_timer_run_for_get", []), TInt64, env)
+
+    | Call(None, mi, [callbackExpr]) when isModuleCall "HostTimer" mi && mi.Name = "setRunForCallback" ->
+        let (callbackImp, _, env') = compileExpr env callbackExpr
+        (HL.Builtin("browser_timer_run_for_set", [callbackImp]), TInt64, env')
+
     // ========================================================================
     // HostClock module: primitive monotonic host clock reads
     // ========================================================================

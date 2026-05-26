@@ -1416,9 +1416,16 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let nativeRootCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootCount"))
     let dynPropEntriesBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropEntriesBase"))
     let dynPropCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropCount"))
+    let fetchResponseFactoryOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FetchResponseFactory"))
+    let fetchCompleteHandlerOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FetchCompleteHandler"))
+    let wsDispatchHandlerOffset = int64 (Marshal.OffsetOf<RuntimeContext>("WsDispatchHandler"))
     let typedArraySetFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySetFn"))
     let typedArraySubarrayFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySubarrayFn"))
     let typedArraySliceFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySliceFn"))
+    let domNodeForHandleFunctionOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DomNodeForHandleFunction"))
+    let domHostHandleOfFunctionOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DomHostHandleOfFunction"))
+    let domScriptDidLoadHandlerOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DomScriptDidLoadHandler"))
+    let timerRunForFunctionOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TimerRunForFunction"))
     let shapeTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
@@ -1610,6 +1617,19 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySetFnOffset)
             rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySubarrayFnOffset)
             rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySliceFnOffset)
+
+            let mutable bridgeCallbackIdx = 0L
+            while bridgeCallbackIdx < 7L do
+                let off =
+                    if bridgeCallbackIdx = 0L then fetchResponseFactoryOffset
+                    elif bridgeCallbackIdx = 1L then fetchCompleteHandlerOffset
+                    elif bridgeCallbackIdx = 2L then wsDispatchHandlerOffset
+                    elif bridgeCallbackIdx = 3L then domNodeForHandleFunctionOffset
+                    elif bridgeCallbackIdx = 4L then domHostHandleOfFunctionOffset
+                    elif bridgeCallbackIdx = 5L then domScriptDidLoadHandlerOffset
+                    else timerRunForFunctionOffset
+                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
+                bridgeCallbackIdx <- bridgeCallbackIdx + 1L
 
             let nativeRootBase = load64i (ctxAddr + nativeRootTableBaseOffset)
             let nativeRootCount = load64i (ctxAddr + nativeRootCountOffset)

@@ -1,7 +1,7 @@
 module Js.IR.RuntimeContextLayout
 
 [<Literal>]
-let ContextSize = 848
+let ContextSize = 856
 
 [<Literal>]
 let ShapeTransitionBucketsBase = 680L
@@ -65,3 +65,6 @@ let DomHostHandleOfFunction = 832L
 
 [<Literal>]
 let DomScriptDidLoadHandler = 840L
+
+[<Literal>]
+let TimerRunForFunction = 848L
