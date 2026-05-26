@@ -2905,6 +2905,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let fill = animationFillMode animation
             stringValueEquals fill (JsHeap.stringLiteral "backwards") || stringValueEquals fill (JsHeap.stringLiteral "both")
 
+        and animationStoredCurrentTime (animation: JsHeap.Value) =
+            let current = JsHeap.hiddenGet animation JsHeap.HiddenSlot.animationCurrentTime
+            if JsHeap.kind current = JsHeap.ValueKind.undefined then
+                JsHeap.int 0L
+            else
+                current
+
         and animationCurrentKeyframe (animation: JsHeap.Value) =
             let effect = JsHeap.get animation (JsHeap.nameLiteral "effect")
             if not (isObjectLike effect) then
@@ -2919,9 +2926,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                         JsHeap.undefined()
                     else
                         let duration = animationEffectActiveDurationMs effect
-                        let currentTime = numericInt (JsHeap.get animation (JsHeap.nameLiteral "currentTime"))
+                        let currentTime = numericInt (animationStoredCurrentTime animation)
                         let state = JsHeap.get animation (JsHeap.nameLiteral "playState")
-                        if state = JsHeap.stringLiteral "finished" || (duration > 0L && currentTime >= duration) then
+                        if stringValueEquals state (JsHeap.stringLiteral "finished") || (duration > 0L && currentTime >= duration) then
                             JsHeap.arrayGetIndex keyframes (len - 1L)
                         else
                             JsHeap.arrayGetIndex keyframes 0L
@@ -3190,6 +3197,44 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 while i < len do
                     JsHeap.arrayPush result (copyKeyframeEntry (JsHeap.arrayGetIndex keyframes i)) |> ignore
                     i <- i + 1L
+            elif isObjectLike keyframes then
+                let keys = JsHeap.ownEnumerableStringKeys keyframes
+                let keyLen = JsHeap.arrayLength keys
+                let mutable frameCount = 0L
+                let mutable ki = 0L
+                while ki < keyLen do
+                    let key = JsHeap.arrayGetIndex keys ki
+                    let value = JsHeap.getOwnValueByKey keyframes key
+                    let count =
+                        if JsHeap.kind value = JsHeap.ValueKind.array then
+                            JsHeap.arrayLength value
+                        elif usable value then
+                            1L
+                        else
+                            0L
+                    if count > frameCount then
+                        frameCount <- count
+                    ki <- ki + 1L
+                let mutable frameIndex = 0L
+                while frameIndex < frameCount do
+                    let frame = JsHeap.newObject()
+                    let mutable kj = 0L
+                    while kj < keyLen do
+                        let key = JsHeap.arrayGetIndex keys kj
+                        let value = JsHeap.getOwnValueByKey keyframes key
+                        let frameValue =
+                            if JsHeap.kind value = JsHeap.ValueKind.array then
+                                if frameIndex < JsHeap.arrayLength value then
+                                    JsHeap.arrayGetIndex value frameIndex
+                                else
+                                    JsHeap.undefined()
+                            else
+                                value
+                        if usable frameValue then
+                            JsHeap.defineOwnDataByValue frame key frameValue |> ignore
+                        kj <- kj + 1L
+                    JsHeap.arrayPush result frame |> ignore
+                    frameIndex <- frameIndex + 1L
             result
 
         and keyframeEffectGetKeyframes (thisArg: JsHeap.Value) =
@@ -3267,11 +3312,25 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set animation (JsHeap.nameLiteral "playState") state |> ignore
             JsHeap.undefined()
 
+        and animationSetCurrentTimeRaw (animation: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.hiddenSet animation JsHeap.HiddenSlot.animationCurrentTime value |> ignore
+            JsHeap.undefined()
+
+        and animationCurrentTimeGetter (thisArg: JsHeap.Value) =
+            animationStoredCurrentTime thisArg
+
+        and animationCurrentTimeSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let next = if usable value then value else JsHeap.null_()
+            animationSetCurrentTimeRaw thisArg next |> ignore
+            if usable next then
+                applyAnimationKeyframeStyles thisArg |> ignore
+            JsHeap.undefined()
+
         and animationPlay (thisArg: JsHeap.Value) =
             ensureAnimationFinishedPromiseForPlay thisArg |> ignore
             animationRegister thisArg |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "startTime") (JsHeap.int (HostTimer.nowMs())) |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L) |> ignore
+            animationSetCurrentTimeRaw thisArg (JsHeap.int 0L) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "pending") (JsHeap.bool false) |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "running") |> ignore
             if animationHasBackwardFill thisArg then
@@ -3287,7 +3346,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             bumpAnimationFinishToken thisArg |> ignore
             animationUnregister thisArg |> ignore
             resolveAnimationFinishedPromise thisArg |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "currentTime") (JsHeap.null_()) |> ignore
+            animationSetCurrentTimeRaw thisArg (JsHeap.null_()) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "startTime") (JsHeap.null_()) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "pending") (JsHeap.bool false) |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "idle") |> ignore
@@ -3296,7 +3355,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and animationFinish (thisArg: JsHeap.Value) =
             bumpAnimationFinishToken thisArg |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "currentTime") (JsHeap.int (animationEffectActiveDurationMs (JsHeap.get thisArg (JsHeap.nameLiteral "effect")))) |> ignore
+            animationSetCurrentTimeRaw thisArg (JsHeap.int (animationEffectActiveDurationMs (JsHeap.get thisArg (JsHeap.nameLiteral "effect")))) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "pending") (JsHeap.bool false) |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "finished") |> ignore
             if animationHasForwardFill thisArg then
@@ -3329,7 +3388,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.defineData (JsHeap.nameLiteral "id") (JsHeap.stringLiteral "")
             |> JsObjectDef.defineData (JsHeap.nameLiteral "effect") effect
             |> JsObjectDef.defineData (JsHeap.nameLiteral "timeline") timelineValue
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L)
+            |> JsObjectDef.defineAccessor
+                (JsHeap.nameLiteral "currentTime")
+                (JsHeap.functionValue animationCurrentTimeGetter (JsHeap.nameLiteral "Animation.currentTime.get"))
+                (JsHeap.functionValue animationCurrentTimeSetter (JsHeap.nameLiteral "Animation.currentTime.set"))
+                true
+                true
             |> JsObjectDef.defineData (JsHeap.nameLiteral "startTime") (JsHeap.null_())
             |> JsObjectDef.defineData (JsHeap.nameLiteral "playbackRate") (JsHeap.int 1L)
             |> JsObjectDef.defineData (JsHeap.nameLiteral "playState") (JsHeap.stringLiteral "idle")
@@ -3365,6 +3429,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 animationCommitStyles
             |> JsObjectDef.value
             |> ignore
+            animationSetCurrentTimeRaw animation (JsHeap.int 0L) |> ignore
             JsHeap.defineOwnData animation (JsHeap.nameLiteral "ready") (promiseResolveValue animation) |> ignore
             let finishedPromise = resetAnimationFinishedPromise animation
             JsHeap.set animation (JsHeap.nameLiteral "finished") finishedPromise |> ignore
@@ -5887,7 +5952,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsClass.prototypeValue
 
         JsObjectDef.ofValue<AnimationBrand> animationPrototypeValue
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L)
+        |> JsObjectDef.defineAccessor
+            (JsHeap.nameLiteral "currentTime")
+            (JsHeap.functionValue animationCurrentTimeGetter (JsHeap.nameLiteral "Animation.currentTime.get"))
+            (JsHeap.functionValue animationCurrentTimeSetter (JsHeap.nameLiteral "Animation.currentTime.set"))
+            true
+            true
         |> JsObjectDef.defineData (JsHeap.nameLiteral "startTime") (JsHeap.null_())
         |> JsObjectDef.defineData (JsHeap.nameLiteral "playbackRate") (JsHeap.int 1L)
         |> JsObjectDef.defineData (JsHeap.nameLiteral "playState") (JsHeap.stringLiteral "idle")
