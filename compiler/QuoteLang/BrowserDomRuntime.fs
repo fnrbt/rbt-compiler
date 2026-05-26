@@ -4284,6 +4284,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.shadowRoot shadowRoot |> ignore
                 JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowHost thisArg |> ignore
                 JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowMode normalizedMode |> ignore
+                JsObjectDef.ofValue<ShadowRootBrand> shadowRoot
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "host") thisArg false true true
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "mode") normalizedMode false true true
+                |> JsObjectDef.value
+                |> ignore
                 HostDom.attachShadowRoot (handleOf thisArg) shadowHandle |> ignore
                 shadowRoot
 
