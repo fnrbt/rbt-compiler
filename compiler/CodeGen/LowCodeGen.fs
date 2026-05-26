@@ -254,26 +254,56 @@ let setTypeErrorThrow (addr: int64) = typeErrorThrowAddr <- addr
 /// Get the TypeError throw stub address
 let getTypeErrorThrow () = typeErrorThrowAddr
 
+/// Diagnostic record written by TypeError throw paths.  The native buffer is
+/// addressed through this layout so emitted code does not duplicate slot math.
+[<Struct; StructLayout(LayoutKind.Sequential)>]
+type TypeErrorDiagRecord =
+    val mutable RetAddr: int64
+    val mutable PropHash: int64
+    val mutable Reason: int64
+    val mutable Aux: int64
+    val mutable FtIdx: int64
+
+module private TypeErrorDiagLayout =
+    let size = Marshal.SizeOf<TypeErrorDiagRecord>()
+    let offset (fieldName: string) = Marshal.OffsetOf<TypeErrorDiagRecord>(fieldName)
+
 /// Diagnostic: pinned buffer where typeErrorThrow writes its throw metadata.
-/// Layout: [0:8] return address, [8:8] property hash, [16:8] reason code,
-/// [24:8] aux value, [32:8] active baseline function table index.
 /// Use StableAlloc so the buffer's address survives snapshot reload (the
 /// address is baked as an int64 immediate in compiled-builtin JIT bytes).
-let typeErrorDiagBuf = Js.Asm.Memory.StableAlloc.alloc 40
-do
-    Marshal.WriteInt64(typeErrorDiagBuf, 0L)
-    Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
-    Marshal.WriteInt64(typeErrorDiagBuf + 16n, 0L)
-    Marshal.WriteInt64(typeErrorDiagBuf + 24n, 0L)
-    Marshal.WriteInt64(typeErrorDiagBuf + 32n, 0L)
+let typeErrorDiagBuf = Js.Asm.Memory.StableAlloc.alloc TypeErrorDiagLayout.size
+
+let private typeErrorDiagFieldPtr fieldName =
+    typeErrorDiagBuf + TypeErrorDiagLayout.offset fieldName
+
+let private typeErrorDiagRetAddrPtr = typeErrorDiagFieldPtr "RetAddr"
+let private typeErrorDiagPropHashPtr = typeErrorDiagFieldPtr "PropHash"
+let private typeErrorDiagReasonPtr = typeErrorDiagFieldPtr "Reason"
+let private typeErrorDiagAuxPtr = typeErrorDiagFieldPtr "Aux"
+let private typeErrorDiagFtIdxPtr = typeErrorDiagFieldPtr "FtIdx"
+
+let typeErrorDiagRetAddrAddr = uint64 (int64 typeErrorDiagRetAddrPtr)
+let typeErrorDiagPropHashAddr = uint64 (int64 typeErrorDiagPropHashPtr)
+let typeErrorDiagReasonAddr = uint64 (int64 typeErrorDiagReasonPtr)
+let typeErrorDiagAuxAddr = uint64 (int64 typeErrorDiagAuxPtr)
+let typeErrorDiagFtIdxAddr = uint64 (int64 typeErrorDiagFtIdxPtr)
+
+let private clearTypeErrorDiagRecord () =
+    Marshal.WriteInt64(typeErrorDiagRetAddrPtr, 0L)
+    Marshal.WriteInt64(typeErrorDiagPropHashPtr, 0L)
+    Marshal.WriteInt64(typeErrorDiagReasonPtr, 0L)
+    Marshal.WriteInt64(typeErrorDiagAuxPtr, 0L)
+    Marshal.WriteInt64(typeErrorDiagFtIdxPtr, 0L)
+
+do clearTypeErrorDiagRecord ()
 
 /// Read the last TypeError return address (for debugging)
-let getTypeErrorRetAddr () = Marshal.ReadInt64(typeErrorDiagBuf)
+let getTypeErrorRetAddr () = Marshal.ReadInt64(typeErrorDiagRetAddrPtr)
 /// Read the last TypeError property hash (for debugging)
-let getTypeErrorPropHash () = Marshal.ReadInt64(typeErrorDiagBuf + 8n)
-let getTypeErrorReason () = Marshal.ReadInt64(typeErrorDiagBuf + 16n)
-let getTypeErrorAux () = Marshal.ReadInt64(typeErrorDiagBuf + 24n)
-let getTypeErrorFtIdx () = Marshal.ReadInt64(typeErrorDiagBuf + 32n)
+let getTypeErrorPropHash () = Marshal.ReadInt64(typeErrorDiagPropHashPtr)
+let getTypeErrorReason () = Marshal.ReadInt64(typeErrorDiagReasonPtr)
+let getTypeErrorAux () = Marshal.ReadInt64(typeErrorDiagAuxPtr)
+let getTypeErrorFtIdx () = Marshal.ReadInt64(typeErrorDiagFtIdxPtr)
 
 /// Pinned counter for raw JIT increment from the TypeError throw stub.
 let private typeErrorDiagCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
@@ -309,11 +339,7 @@ let private smiLit (n: int) : Atom =
     Lit (int64 ((n <<< 3) ||| 1))
 
 let resetTypeErrorDiagnostics () =
-    Marshal.WriteInt64(typeErrorDiagBuf, 0L)
-    Marshal.WriteInt64(typeErrorDiagBuf + 8n, 0L)
-    Marshal.WriteInt64(typeErrorDiagBuf + 16n, 0L)
-    Marshal.WriteInt64(typeErrorDiagBuf + 24n, 0L)
-    Marshal.WriteInt64(typeErrorDiagBuf + 32n, 0L)
+    clearTypeErrorDiagRecord ()
     Marshal.WriteInt64(typeErrorDiagCountBuf, 0L)
     Marshal.WriteInt64(typeErrorAbortCountBuf, 0L)
     Marshal.WriteInt64(icAbortFallthroughCountBuf, 0L)
@@ -4320,13 +4346,14 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                     ])
                     (badLbl, seqList [
                         if typeErrorThrowAddr <> 0L then
-                            let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                            let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
                             seqList [
-                                Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
+                                Instr(X64.movImm64 Reg.RCX 0UL)
+                                Instr(movMemReg Reg.RDX Reg.RCX)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
                                 Instr(X64.movImm64 Reg.RCX 2UL)
                                 Instr(movMemReg Reg.RDX Reg.RCX)
-                                Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
                                 Instr(movMemReg Reg.RDX Reg.RAX)
                                 CallAddr typeErrorThrowAddr
                             ]
@@ -4354,14 +4381,15 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                 acc.Add(LabelBlock [
                     (badLbl, seqList [
                         if typeErrorThrowAddr <> 0L then
-                            let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                            let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
                             seqList [
-                                Instr(X64.movImm64 Reg.RDX diagReasonAddr)
-                                Instr(X64.movImm64 Reg.RAX 2UL)
-                                Instr(movMemReg Reg.RDX Reg.RAX)
-                                Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
+                                Instr(X64.movImm64 Reg.RCX 0UL)
                                 Instr(movMemReg Reg.RDX Reg.RCX)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
+                                Instr(X64.movImm64 Reg.RCX 2UL)
+                                Instr(movMemReg Reg.RDX Reg.RCX)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
+                                Instr(movMemReg Reg.RDX Reg.RAX)
                                 CallAddr typeErrorThrowAddr
                             ]
                         else Instr(X64.movImm64 Reg.RAX 3UL)
@@ -4457,13 +4485,14 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                     ])
                     (badLbl, seqList [
                         if typeErrorThrowAddr <> 0L then
-                            let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                            let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
                             seqList [
-                                Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
+                                Instr(X64.movImm64 Reg.RAX 0UL)
+                                Instr(movMemReg Reg.RDX Reg.RAX)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
                                 Instr(X64.movImm64 Reg.RAX 2UL)
                                 Instr(movMemReg Reg.RDX Reg.RAX)
-                                Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
                                 Instr(movMemReg Reg.RDX Reg.RCX)
                                 CallAddr typeErrorThrowAddr
                             ]
@@ -4491,13 +4520,14 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
                 acc.Add(LabelBlock [
                     (badLbl, seqList [
                         if typeErrorThrowAddr <> 0L then
-                            let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                            let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
                             seqList [
-                                Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
+                                Instr(X64.movImm64 Reg.RAX 0UL)
+                                Instr(movMemReg Reg.RDX Reg.RAX)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
                                 Instr(X64.movImm64 Reg.RAX 2UL)
                                 Instr(movMemReg Reg.RDX Reg.RAX)
-                                Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                                Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
                                 Instr(movMemReg Reg.RDX Reg.RCX)
                                 CallAddr typeErrorThrowAddr
                             ]
@@ -4789,16 +4819,13 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                         // null or undefined → call trampoline which creates TypeError and throws.
                         // Save property hash to diagBuf, then call trampoline.
                         // CallAddr is a TERMINAL in S-tree — trampoline either unwinds or returns here.
-                        let diagBufAddr8 = uint64 (int64 typeErrorDiagBuf + 8L)
-                        let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                        let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
                         Instr(X64.movImm64 Reg.RCX (uint64 propHash))
-                        Instr(X64.movImm64 Reg.RDX diagBufAddr8)
+                        Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
                         Instr(movMemReg Reg.RDX Reg.RCX)
-                        Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                        Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
                         Instr(X64.movImm64 Reg.RCX 1UL)
                         Instr(movMemReg Reg.RDX Reg.RCX)
-                        Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                        Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
                         Instr(movMemReg Reg.RDX Reg.RAX)
                         Instr(X64.push Reg.RAX)  // push original value as arg
                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
@@ -4995,10 +5022,13 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ])
                     ("pic_null_chk", Br(Cond.CZero Reg.RCX, "pic_throw_te", "pic_ret_undef"))
                     ("pic_throw_te", seqList [
-                        Instr(X64.movImm64 Reg.RDX (uint64 (int64 typeErrorDiagBuf + 16L)))
+                        Instr(X64.movImm64 Reg.RCX (uint64 propHash))
+                        Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
+                        Instr(movMemReg Reg.RDX Reg.RCX)
+                        Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
                         Instr(X64.movImm64 Reg.RCX 1UL)
                         Instr(movMemReg Reg.RDX Reg.RCX)
-                        Instr(X64.movImm64 Reg.RDX (uint64 (int64 typeErrorDiagBuf + 24L)))
+                        Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
                         Instr(movMemReg Reg.RDX Reg.RAX)
                         Instr(X64.push Reg.RAX)
                         if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
@@ -6124,12 +6154,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
                 jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl))
                 if typeErrorThrowAddr <> 0L then
-                    let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                    let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagReasonAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 0UL))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagReasonAddr))
                     jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 2UL))
                     jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagAuxAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagAuxAddr))
                     jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
                     jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
@@ -6148,12 +6179,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 // Inline null check instead of calling managed validator
                 jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
                 if typeErrorThrowAddr <> 0L then
-                    let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                    let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagReasonAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 0UL))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagReasonAddr))
                     jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 2UL))
                     jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagAuxAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagAuxAddr))
                     jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
                     jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
@@ -6240,12 +6272,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
                 jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), okLbl, badLbl))
                 if typeErrorThrowAddr <> 0L then
-                    let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                    let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagReasonAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 0UL))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagReasonAddr))
                     jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 2UL))
                     jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagAuxAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagAuxAddr))
                     jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
                     jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
@@ -6264,12 +6297,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 // Inline null check instead of calling managed validator
                 jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RCX), okCallLbl, badLbl))
                 if typeErrorThrowAddr <> 0L then
-                    let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                    let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagReasonAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 0UL))
+                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagReasonAddr))
                     jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 2UL))
                     jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX diagAuxAddr))
+                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagAuxAddr))
                     jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
                     jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
                 else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
@@ -6328,16 +6362,13 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
             (il "ic_null_chk", Br(Cond.CZero Reg.RCX, il "ic_throw_te", il "ic_ret_undef"))
             (il "ic_throw_te", seqList (
                 // Diagnostic: save property hash to diagBuf+8
-                let diagBufAddr8 = uint64 (int64 typeErrorDiagBuf + 8L)
-                let diagReasonAddr = uint64 (int64 typeErrorDiagBuf + 16L)
-                let diagAuxAddr = uint64 (int64 typeErrorDiagBuf + 24L)
                 [Instr(X64.movImm64 Reg.RCX (uint64 propHash))
-                 Instr(X64.movImm64 Reg.RDX diagBufAddr8)
+                 Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
                  Instr(movMemReg Reg.RDX Reg.RCX)
-                 Instr(X64.movImm64 Reg.RDX diagReasonAddr)
+                 Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
                  Instr(X64.movImm64 Reg.RCX 1UL)
                  Instr(movMemReg Reg.RDX Reg.RCX)
-                 Instr(X64.movImm64 Reg.RDX diagAuxAddr)
+                 Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
                  Instr(movMemReg Reg.RDX Reg.RAX)
                  Instr(X64.push Reg.RAX)
                  if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
@@ -6517,10 +6548,13 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
             ])
             (pl "pic_null_chk", Br(Cond.CZero Reg.RCX, pl "pic_throw_te", pl "pic_ret_undef"))
             (pl "pic_throw_te", seqList [
-                Instr(X64.movImm64 Reg.RDX (uint64 (int64 typeErrorDiagBuf + 16L)))
+                Instr(X64.movImm64 Reg.RCX (uint64 propHash))
+                Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
+                Instr(movMemReg Reg.RDX Reg.RCX)
+                Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
                 Instr(X64.movImm64 Reg.RCX 1UL)
                 Instr(movMemReg Reg.RDX Reg.RCX)
-                Instr(X64.movImm64 Reg.RDX (uint64 (int64 typeErrorDiagBuf + 24L)))
+                Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
                 Instr(movMemReg Reg.RDX Reg.RAX)
                 Instr(X64.push Reg.RAX)
                 if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr

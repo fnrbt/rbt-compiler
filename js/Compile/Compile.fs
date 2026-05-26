@@ -4913,7 +4913,7 @@ let initTypeErrorThrow (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
 
     // Diagnostic: save return address [RBX+8] to diagBuf
-    let diagBufAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf)
+    let diagBufAddr = Js.IR.LowCodeGen.typeErrorDiagRetAddrAddr
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 8y)  // RCX = return address
     buf.Emit(X64.movImm64 Reg.RDX diagBufAddr)
     buf.Emit(movMemReg Reg.RDX Reg.RCX)           // *diagBuf = return address
@@ -4921,7 +4921,7 @@ let initTypeErrorThrow (jit: JitCompiler) =
     // Diagnostic: save the active baseline function table slot at the throw
     // site before catch handlers can run user JS and overwrite the context.
     let currentBaselineFtIdxDisp = int ContextOffsets.CurrentBaselineFtIdx - ContextSize
-    let diagFtAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 32L)
+    let diagFtAddr = Js.IR.LowCodeGen.typeErrorDiagFtIdxAddr
     if currentBaselineFtIdxDisp >= -128 && currentBaselineFtIdxDisp <= 127 then
         buf.Emit(movRegMemDisp8 Reg.RCX Reg.R14 (int8 currentBaselineFtIdxDisp))
     else
@@ -7249,12 +7249,13 @@ let private compileFnApply (jit: JitCompiler) : int64 =
         // Call typeErrorThrow trampoline with the non-callable value on the stack.
         let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
         if teAddr <> 0L then
-            let diagReasonAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)
-            let diagAuxAddr = uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)
-            buf.Emit(X64.movImm64 Reg.RDX diagReasonAddr)
+            buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
+            buf.Emit(X64.movImm64 Reg.RAX 0UL)
+            buf.Emit(movMemReg Reg.RDX Reg.RAX)
+            buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
             buf.Emit(X64.movImm64 Reg.RAX 3UL)
             buf.Emit(movMemReg Reg.RDX Reg.RAX)
-            buf.Emit(X64.movImm64 Reg.RDX diagAuxAddr)
+            buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
             buf.Emit(movMemReg Reg.RDX Reg.RBX)
             buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
             buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
@@ -8574,6 +8575,27 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             (formatBuiltinHotName perfEnd.HotName1Bits perfEnd.HotName1Count)
             (formatBuiltinHotName perfEnd.HotName2Bits perfEnd.HotName2Count)
             (formatBuiltinHotName perfEnd.HotName3Bits perfEnd.HotName3Count)
+        let finalAbortDelta = abortEnd - lastAbort
+        if finalAbortDelta <> 0L then
+            let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+            let propName = describeTypeErrorPropertyHash propHash
+            let retAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
+            let reason = Js.IR.LowCodeGen.getTypeErrorReason()
+            let aux = Js.IR.LowCodeGen.getTypeErrorAux()
+            let throwFtIdx = Js.IR.LowCodeGen.getTypeErrorFtIdx()
+            let activeFtIdx = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
+            eprintfn "[jit-typeerror] completed in %dms: %s activeFt=%d throwFt=%d prop='%s' propHash=0x%X reason=%d aux=0x%X retAddr=0x%X abortDelta=%d abortTotal=%d"
+                sw.ElapsedMilliseconds
+                label
+                activeFtIdx
+                throwFtIdx
+                propName
+                (uint64 propHash)
+                reason
+                (uint64 aux)
+                (uint64 retAddr)
+                finalAbortDelta
+                abortEnd
 
     restoreBuiltinPerf()
 

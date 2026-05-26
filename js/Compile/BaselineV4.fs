@@ -1932,22 +1932,22 @@ let private getPropertyNameHash (value: string) =
 
 let private emitTypeErrorDiagFromICSlot (buf: CodeBuffer) (reason: int64) =
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 8L)))
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
     buf.Emit(movMemReg Reg.RDX Reg.RCX)
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)))
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
     buf.Emit(X64.movImm64 Reg.RCX (uint64 reason))
     buf.Emit(movMemReg Reg.RDX Reg.RCX)
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)))
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
     buf.Emit(movMemReg Reg.RDX Reg.RDI)
 
 let private emitTypeErrorDiagFromNameEntry (buf: CodeBuffer) (reason: int64) =
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.R11 (sbyte nameEntryHashOffset))
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 8L)))
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
     buf.Emit(movMemReg Reg.RDX Reg.RCX)
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 16L)))
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
     buf.Emit(X64.movImm64 Reg.RCX (uint64 reason))
     buf.Emit(movMemReg Reg.RDX Reg.RCX)
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 (int64 Js.IR.LowCodeGen.typeErrorDiagBuf + 24L)))
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
     buf.Emit(movMemReg Reg.RDX Reg.RDI)
 
 /// Global binding ICs are keyed by name because every site reads from the same
