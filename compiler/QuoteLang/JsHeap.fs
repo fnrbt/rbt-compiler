@@ -200,6 +200,8 @@ module HiddenSlot =
     let webSocketListeners = 83L
     let classConstructor = 84L
     let classPrototype = 85L
+    let animationTimelineAnimations = 86L
+    let animationTargetAnimations = 87L
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"
 let hiddenSet (_obj: Value) (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"

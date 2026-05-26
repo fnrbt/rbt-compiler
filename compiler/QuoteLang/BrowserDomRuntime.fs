@@ -1793,7 +1793,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                             |> JsObjectDef.defineNamedMethod
                                 (JsHeap.nameLiteral "getAnimations")
                                 (JsHeap.nameLiteral "Element.getAnimations")
-                                emptyAnimations
+                                elementGetAnimations
                             |> JsObjectDef.defineAccessor
                                 (JsHeap.nameLiteral "id")
                                 (JsHeap.functionValue elementIdGetter (JsHeap.nameLiteral "Element.id.get"))
@@ -2697,24 +2697,111 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and intersectionObserverTakeRecords (_thisArg: JsHeap.Value) =
             JsHeap.newArray 0L
 
-        and emptyAnimations (_thisArg: JsHeap.Value) =
-            JsHeap.newArray 0L
+        and hiddenArraySlot (owner: JsHeap.Value) (slot: int64) =
+            if isObjectLike owner then
+                let existing = JsHeap.hiddenGet owner slot
+                if JsHeap.kind existing = JsHeap.ValueKind.array then
+                    existing
+                else
+                    let created = JsHeap.newArray 0L
+                    JsHeap.hiddenSet owner slot created |> ignore
+                    created
+            else
+                JsHeap.newArray 0L
+
+        and copyArray (arrayValue: JsHeap.Value) =
+            let next = JsHeap.newArray 0L
+            if JsHeap.kind arrayValue = JsHeap.ValueKind.array then
+                let len = JsHeap.arrayLength arrayValue
+                let mutable i = 0L
+                while i < len do
+                    JsHeap.arrayPush next (JsHeap.arrayGetIndex arrayValue i) |> ignore
+                    i <- i + 1L
+            next
+
+        and arrayContainsByIdentity (arrayValue: JsHeap.Value) (item: JsHeap.Value) =
+            let mutable found = false
+            if JsHeap.kind arrayValue = JsHeap.ValueKind.array then
+                let len = JsHeap.arrayLength arrayValue
+                let mutable i = 0L
+                while i < len do
+                    if JsHeap.arrayGetIndex arrayValue i = item then
+                        found <- true
+                    i <- i + 1L
+            found
+
+        and arrayPushUnique (arrayValue: JsHeap.Value) (item: JsHeap.Value) =
+            if not (arrayContainsByIdentity arrayValue item) then
+                JsHeap.arrayPush arrayValue item |> ignore
+            arrayValue
+
+        and animationTimelineAnimations (timeline: JsHeap.Value) =
+            hiddenArraySlot timeline JsHeap.HiddenSlot.animationTimelineAnimations
+
+        and animationTargetAnimations (target: JsHeap.Value) =
+            hiddenArraySlot target JsHeap.HiddenSlot.animationTargetAnimations
+
+        and animationEffectTarget (animation: JsHeap.Value) =
+            let effect = JsHeap.get animation (JsHeap.nameLiteral "effect")
+            if isObjectLike effect then
+                JsHeap.get effect (JsHeap.nameLiteral "target")
+            else
+                JsHeap.undefined()
+
+        and animationRegister (animation: JsHeap.Value) =
+            let timeline = JsHeap.get animation (JsHeap.nameLiteral "timeline")
+            if isObjectLike timeline then
+                arrayPushUnique (animationTimelineAnimations timeline) animation |> ignore
+            let target = animationEffectTarget animation
+            if isObjectLike target then
+                arrayPushUnique (animationTargetAnimations target) animation |> ignore
+            JsHeap.undefined()
+
+        and animationUnregister (animation: JsHeap.Value) =
+            let timeline = JsHeap.get animation (JsHeap.nameLiteral "timeline")
+            if isObjectLike timeline then
+                let animations = animationTimelineAnimations timeline
+                JsHeap.hiddenSet timeline JsHeap.HiddenSlot.animationTimelineAnimations (removeArrayItem animations animation) |> ignore
+            let target = animationEffectTarget animation
+            if isObjectLike target then
+                let animations = animationTargetAnimations target
+                JsHeap.hiddenSet target JsHeap.HiddenSlot.animationTargetAnimations (removeArrayItem animations animation) |> ignore
+            JsHeap.undefined()
+
+        and animationTimelineGetAnimations (thisArg: JsHeap.Value) =
+            copyArray (animationTimelineAnimations thisArg)
+
+        and elementGetAnimations (thisArg: JsHeap.Value) =
+            copyArray (animationTargetAnimations thisArg)
+
+        and animationTimelinePlay (thisArg: JsHeap.Value) (effect: JsHeap.Value) =
+            let timeline = if isObjectLike thisArg then thisArg else animationTimelineObject()
+            let animation = createAnimationObject effect timeline
+            animationPlay animation |> ignore
+            animation
 
         and animationTimelineCurrentTimeGetter (_thisArg: JsHeap.Value) =
             JsHeap.int (HostTimer.nowMs())
 
         and initAnimationTimelineObject (timeline: JsHeap.Value) =
-            JsObjectDef.ofValue<AnimationTimelineBrand> timeline
-            |> JsObjectDef.defineGetter
-                (JsHeap.nameLiteral "currentTime")
-                (JsHeap.functionValue animationTimelineCurrentTimeGetter (JsHeap.nameLiteral "AnimationTimeline.currentTime.get"))
-                true
-                true
-            |> JsObjectDef.defineNamedMethod
-                (JsHeap.nameLiteral "getAnimations")
-                (JsHeap.nameLiteral "AnimationTimeline.getAnimations")
-                emptyAnimations
-            |> JsObjectDef.value
+            let initialized =
+                JsObjectDef.ofValue<AnimationTimelineBrand> timeline
+                |> JsObjectDef.defineGetter
+                    (JsHeap.nameLiteral "currentTime")
+                    (JsHeap.functionValue animationTimelineCurrentTimeGetter (JsHeap.nameLiteral "AnimationTimeline.currentTime.get"))
+                    true
+                    true
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "getAnimations")
+                    (JsHeap.nameLiteral "AnimationTimeline.getAnimations")
+                    animationTimelineGetAnimations
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "play")
+                    (JsHeap.nameLiteral "AnimationTimeline.play")
+                    animationTimelinePlay
+                |> JsObjectDef.value
+            JsHeap.hiddenSet initialized JsHeap.HiddenSlot.animationTimelineAnimations (JsHeap.newArray 0L) |> ignore
+            initialized
 
         and animationTimelineObject () =
             let state = domState()
@@ -2830,16 +2917,21 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and animationPlay (thisArg: JsHeap.Value) =
+            animationRegister thisArg |> ignore
             animationSetPlayState thisArg (JsHeap.stringLiteral "running")
 
         and animationPause (thisArg: JsHeap.Value) =
             animationSetPlayState thisArg (JsHeap.stringLiteral "paused")
 
         and animationCancel (thisArg: JsHeap.Value) =
-            animationSetPlayState thisArg (JsHeap.stringLiteral "idle")
+            animationUnregister thisArg |> ignore
+            animationSetPlayState thisArg (JsHeap.stringLiteral "idle") |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "cancel") |> ignore
+            JsHeap.undefined()
 
         and animationFinish (thisArg: JsHeap.Value) =
             animationSetPlayState thisArg (JsHeap.stringLiteral "finished") |> ignore
+            animationUnregister thisArg |> ignore
             dispatchSimpleEvent thisArg (JsHeap.stringLiteral "finish") |> ignore
             JsHeap.undefined()
 
@@ -2847,7 +2939,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let rate = JsHeap.get thisArg (JsHeap.nameLiteral "playbackRate")
             if JsHeap.kind rate = JsHeap.ValueKind.number then
                 JsHeap.set thisArg (JsHeap.nameLiteral "playbackRate") (JsHeap.int (0L - JsHeap.intValue rate)) |> ignore
-            animationSetPlayState thisArg (JsHeap.stringLiteral "running")
+            animationPlay thisArg
 
         and animationUpdatePlaybackRate (thisArg: JsHeap.Value) (rate: JsHeap.Value) =
             if usable rate then
@@ -5288,7 +5380,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "getAnimations")
             (JsHeap.nameLiteral "AnimationTimeline.getAnimations")
-            emptyAnimations
+            animationTimelineGetAnimations
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "play")
+            (JsHeap.nameLiteral "AnimationTimeline.play")
+            animationTimelinePlay
         |> JsObjectDef.value
         |> ignore
 
@@ -6063,7 +6159,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "getAnimations")
             (JsHeap.nameLiteral "Element.getAnimations")
-            emptyAnimations
+            elementGetAnimations
         |> JsObjectDef.defineAccessor
             (JsHeap.nameLiteral "id")
             (JsHeap.functionValue elementIdGetter (JsHeap.nameLiteral "Element.id.get"))
