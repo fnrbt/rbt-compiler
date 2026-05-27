@@ -223,7 +223,11 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
             eprintfn "[builtins-label] +0x%X %s" offset label)
     for (name, pars, _, mi, mode) in deduped do
         let labelName = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
-        let offset = Map.tryFind labelName labelOffsets |> Option.defaultValue 0
+        let offset =
+            match Map.tryFind labelName labelOffsets with
+            | Some offset -> offset
+            | None ->
+                failwithf "pending builtin label missing for %s (%s)" name labelName
         let addr = int64 codeBase + int64 offset
         let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi; IsManaged = false; Mode = mode }
         builtinsByName <- Map.add name builtin builtinsByName

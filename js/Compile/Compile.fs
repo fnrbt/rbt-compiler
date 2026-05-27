@@ -5599,6 +5599,12 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
     let codeBase = jit.WriteCode(code)
     printfn "[batch-builtins] base=0x%X size=%d funcs=%d first=%s" codeBase code.Length builtins.Length (builtins |> List.tryHead |> Option.map (fun (b, _) -> b.Name) |> Option.defaultValue "<none>")
     registerCodeBlock (int64 codeBase) code.Length labelOffsets
+    if System.Environment.GetEnvironmentVariable("JS_DEBUG_BATCH_BUILTIN_LABELS") <> null then
+        labelOffsets
+        |> Map.toSeq
+        |> Seq.sortBy snd
+        |> Seq.iter (fun (label, offset) ->
+            printfn "[batch-builtin-label] +0x%X %s" offset label)
     let emitBatchCrashLabel (rel: int) =
         if rel >= 0 && rel < code.Length then
             let sortedLabels = labelOffsets |> Map.toList |> List.sortBy snd
@@ -5634,8 +5640,15 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
         | true, rel -> emitBatchCrashLabel rel
         | _ -> ()
     for (b, paramCount) in builtins do
-        let offset = Map.tryFind (Id.toLabel (Id.gen b.Name)) labelOffsets |> Option.defaultValue 0
+        let labelName = Id.toLabel (Id.gen b.Name)
+        let offset =
+            match Map.tryFind labelName labelOffsets with
+            | Some offset -> offset
+            | None ->
+                failwithf "batch builtin label missing for %s (%s)" b.Name labelName
         let addr = int64 codeBase + int64 offset
+        if System.Environment.GetEnvironmentVariable("JS_DEBUG_BATCH_BUILTIN_ADDRS") <> null then
+            printfn "[batch-builtin] %s(%d) @ 0x%X +0x%X" b.Name paramCount addr offset
         Js.Runtime.BuiltinRegistry.registerByAddressWithMode b.Mode b.Name addr paramCount
 
 let compileBuiltinNative (jit: JitCompiler) (builtin: Js.Runtime.Builtins.Builtin) (paramCount: int) : int64 =
