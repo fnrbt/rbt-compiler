@@ -3337,6 +3337,50 @@ let private emitStringPrimitiveProtoICFastPath (buf: CodeBuffer) (emitHit: unit 
     patchRel32 buf jneNotStringPatch notStringPos
     missPatches |> Seq.toList
 
+let private emitFunctionCompanionOwnICFastPath (buf: CodeBuffer) (emitHit: unit -> unit) =
+    let missPatches = ResizeArray<int>()
+
+    buf.Emit(X64.cmpImm32 Reg.RDX 3)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotFunctionPatch = buf.Position - 4
+
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 8)          // function companion
+    buf.Emit(X64.movRegReg Reg.RCX Reg.R11)
+    buf.Emit(andImm32 Reg.RCX 7)
+    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.jneRel32 0)
+    missPatches.Add(buf.Position - 4)
+    buf.Emit(X64.cmpImm32 Reg.R11 0)
+    buf.Emit(X64.jeRel32 0)
+    missPatches.Add(buf.Position - 4)
+
+    buf.Emit(X64.addRegReg Reg.R11 Reg.R14)               // R11 = companion abs
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 0)
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RCX)
+    buf.Emit(andImm32 Reg.R10 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.R10 2)
+    buf.Emit(X64.jneRel32 0)
+    missPatches.Add(buf.Position - 4)
+
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 4)         // companion shape ID
+    buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 8)          // cached shape ID
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R10)
+    buf.Emit(X64.jneRel32 0)
+    missPatches.Add(buf.Position - 4)
+
+    buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 20)
+    buf.Emit(X64.testRegReg Reg.R10 Reg.R10)
+    buf.Emit(X64.jneRel32 0)
+    missPatches.Add(buf.Position - 4)
+
+    buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 16)         // byteOffset
+    buf.Emit(movReg32MemSib Reg.RAX Reg.R11 Reg.R10)
+    emitHit()
+
+    let notFunctionPos = buf.Position
+    patchRel32 buf jneNotFunctionPatch notFunctionPos
+    missPatches |> Seq.toList
+
 /// IC-aware named-read word.  Call-stream layout after the call site:
 ///   <symbol_idx: 4 bytes>
 ///   <ic_slot_addr: 8 bytes>
@@ -3421,6 +3465,12 @@ let private compileNamedReadICWord (jit: JitCompiler) =
 
     let stringProtoICMissPatches =
         emitStringPrimitiveProtoICFastPath buf (fun () ->
+            buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+            buf.Emit(X64.addImm32 Reg.R13 8)
+            buf.Emit(X64.ret()))
+
+    let functionCompanionICMissPatches =
+        emitFunctionCompanionOwnICFastPath buf (fun () ->
             buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
             buf.Emit(X64.addImm32 Reg.R13 8)
             buf.Emit(X64.ret()))
@@ -3525,6 +3575,8 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     patchRel32 buf jneProtoGuardPatch icSlowPos
     patchRel32 buf jeInvalidCellPatch icSlowPos
     for patch in stringProtoICMissPatches do
+        patchRel32 buf patch icSlowPos
+    for patch in functionCompanionICMissPatches do
         patchRel32 buf patch icSlowPos
 
     // Set CurrentNameSymbol (some downstream builtins use it as a fast-find hint).
@@ -3705,6 +3757,8 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(andImm32 Reg.RDX 0xFF)
     let stringProtoICMissPatches =
         emitStringPrimitiveProtoICFastPath buf (fun () -> emitResultWithReceiver ())
+    let functionCompanionICMissPatches =
+        emitFunctionCompanionOwnICFastPath buf (fun () -> emitResultWithReceiver ())
     buf.Emit(X64.cmpImm32 Reg.RDX 2)
     buf.Emit(X64.jneRel32 0)
     let jneNonOrdinaryHeapPatch = buf.Position - 4
@@ -3796,6 +3850,8 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     patchRel32 buf jneProtoGuardPatch icSlowPos
     patchRel32 buf jeInvalidCellPatch icSlowPos
     for patch in stringProtoICMissPatches do
+        patchRel32 buf patch icSlowPos
+    for patch in functionCompanionICMissPatches do
         patchRel32 buf patch icSlowPos
 
     // Set CurrentNameSymbol for downstream builtins.
