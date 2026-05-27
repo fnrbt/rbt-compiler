@@ -6423,36 +6423,85 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and datasetVersionSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
             datasetSetAttribute (datasetOwner thisArg) (JsHeap.stringLiteral "data-version") value
 
+        // Convert a camelCase dataset property name (e.g. "fooBarBaz") into the
+        // corresponding HTML attribute name ("data-foo-bar-baz"). Uppercase
+        // letters become "-" + lowercase; everything else passes through.
+        and datasetCamelToAttrName (prop: JsHeap.Value) =
+            let propStr = JsHeap.toString prop
+            let len = JsHeap.stringLength propStr
+            let mutable out = JsHeap.stringLiteral "data-"
+            let mutable i = 0L
+            while i < len do
+                let cu = JsHeap.stringCharCodeAt propStr i
+                if cu >= 65L && cu <= 90L then
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit 45L)
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit (cu + 32L))
+                else
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit cu)
+                i <- i + 1L
+            out
+
+        // Reject prop names containing '-' or starting with a digit — they
+        // never round-trip as dataset keys per WHATWG spec.
+        and datasetIsValidPropName (prop: JsHeap.Value) =
+            let propStr = JsHeap.toString prop
+            let len = JsHeap.stringLength propStr
+            if len = 0L then false
+            else
+                let first = JsHeap.stringCharCodeAt propStr 0L
+                if first >= 48L && first <= 57L then false
+                else
+                    let mutable i = 0L
+                    let mutable valid = true
+                    while valid && i < len do
+                        if JsHeap.stringCharCodeAt propStr i = 45L then valid <- false
+                        i <- i + 1L
+                    valid
+
+        and datasetProxyGet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) (_receiver: JsHeap.Value) =
+            // Always let direct properties (methods, internal symbols) win.
+            let direct = JsHeap.getByValue target prop
+            if usable direct then direct
+            elif JsHeap.kind prop = JsHeap.ValueKind.string && datasetIsValidPropName prop then
+                let owner = JsHeap.hiddenGet target JsHeap.HiddenSlot.datasetOwner
+                if not (usable owner) then JsHeap.undefined()
+                else
+                    datasetGetAttribute owner (datasetCamelToAttrName prop)
+            else
+                JsHeap.undefined()
+
+        and datasetProxySet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) (value: JsHeap.Value) (_receiver: JsHeap.Value) =
+            if JsHeap.kind prop = JsHeap.ValueKind.string && datasetIsValidPropName prop then
+                let owner = JsHeap.hiddenGet target JsHeap.HiddenSlot.datasetOwner
+                if usable owner then
+                    datasetSetAttribute owner (datasetCamelToAttrName prop) value |> ignore
+                else
+                    JsHeap.setByValue target prop value |> ignore
+            else
+                JsHeap.setByValue target prop value |> ignore
+            JsHeap.bool true
+
+        and datasetProxyHas (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) =
+            let direct = JsHeap.getByValue target prop
+            if usable direct then JsHeap.bool true
+            elif JsHeap.kind prop = JsHeap.ValueKind.string && datasetIsValidPropName prop then
+                let owner = JsHeap.hiddenGet target JsHeap.HiddenSlot.datasetOwner
+                if not (usable owner) then JsHeap.bool false
+                else
+                    JsHeap.bool (HostDom.hasAttribute (handleOf owner) (textChain (datasetCamelToAttrName prop)) <> 0L)
+            else
+                JsHeap.bool false
+
         and datasetObjectForOwner (owner: JsHeap.Value) =
-            let dataset =
-                JsObjectDef.createDefault<DOMStringMapBrand>()
-                |> JsObjectDef.defineAccessor
-                    (JsHeap.nameLiteral "bootPhase")
-                    (JsHeap.functionValue datasetBootPhaseGetter (JsHeap.nameLiteral "DOMStringMap.bootPhase.get"))
-                    (JsHeap.functionValue datasetBootPhaseSetter (JsHeap.nameLiteral "DOMStringMap.bootPhase.set"))
-                    true
-                    true
-                |> JsObjectDef.defineAccessor
-                    (JsHeap.nameLiteral "loaded")
-                    (JsHeap.functionValue datasetLoadedGetter (JsHeap.nameLiteral "DOMStringMap.loaded.get"))
-                    (JsHeap.functionValue datasetLoadedSetter (JsHeap.nameLiteral "DOMStringMap.loaded.set"))
-                    true
-                    true
-                |> JsObjectDef.defineAccessor
-                    (JsHeap.nameLiteral "failed")
-                    (JsHeap.functionValue datasetFailedGetter (JsHeap.nameLiteral "DOMStringMap.failed.get"))
-                    (JsHeap.functionValue datasetFailedSetter (JsHeap.nameLiteral "DOMStringMap.failed.set"))
-                    true
-                    true
-                |> JsObjectDef.defineAccessor
-                    (JsHeap.nameLiteral "version")
-                    (JsHeap.functionValue datasetVersionGetter (JsHeap.nameLiteral "DOMStringMap.version.get"))
-                    (JsHeap.functionValue datasetVersionSetter (JsHeap.nameLiteral "DOMStringMap.version.set"))
-                    true
-                    true
-                |> JsObjectDef.value
-            JsHeap.hiddenSet dataset JsHeap.HiddenSlot.datasetOwner owner |> ignore
-            dataset
+            let target =
+                JsObjectDef.createDefault<DOMStringMapBrand>() |> JsObjectDef.value
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.datasetOwner owner |> ignore
+            JsHeap.proxyCreate
+                target
+                target
+                (JsHeap.functionValue datasetProxyGet (JsHeap.nameLiteral "DOMStringMap.[[Get]]"))
+                (JsHeap.functionValue datasetProxySet (JsHeap.nameLiteral "DOMStringMap.[[Set]]"))
+                (JsHeap.functionValue datasetProxyHas (JsHeap.nameLiteral "DOMStringMap.[[HasProperty]]"))
 
         and elementDatasetGetter (thisArg: JsHeap.Value) =
             datasetObjectForOwner thisArg
