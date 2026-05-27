@@ -4877,52 +4877,66 @@ let rec compileExprWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * TrackedTyp
         let (imp, typ, env') = compileExpr ctx.TypeEnv expr
         (imp, typ, { ctx with TypeEnv = env' })
 
-/// Compile quotation statement with local function support (tracks CompileCtx)
-let rec compileStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
+/// Compile quotation statement with local function support (tracks CompileCtx).
+/// Only true tail position emits HL.Return; sequence prefixes and loop bodies
+/// must preserve side effects without returning from the containing builtin.
+let rec private compileStmtWithCtxTail (tail: bool) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
+    let tailResult value =
+        if tail then HL.Return [value] else value
+
     match expr with
     | Let(var, value, body) ->
         let (valueImp, valueType, ctx') = compileExprWithCtx ctx value
         let nextTypeEnv, varId = bindVar ctx'.TypeEnv var valueType
         let ctx'' = { ctx' with TypeEnv = nextTypeEnv }
-        let (bodyStmt, ctx''') = compileStmtWithCtx ctx'' body
+        let (bodyStmt, ctx''') = compileStmtWithCtxTail tail ctx'' body
         (HL.Let([varId], valueImp, bodyStmt), ctx')
 
     | IfThenElse(cond, thenBranch, elseBranch) ->
         let (condImp, _, ctx') = compileExprWithCtx ctx cond
-        let (thenStmt, _) = compileStmtWithCtx ctx' thenBranch
-        let (elseStmt, _) = compileStmtWithCtx ctx' elseBranch
+        let (thenStmt, _) = compileStmtWithCtxTail tail ctx' thenBranch
+        let (elseStmt, _) = compileStmtWithCtxTail tail ctx' elseBranch
         // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
         (HL.If(condImp, thenStmt, elseStmt), ctx')
 
     | Sequential(first, second) ->
-        let (firstStmt, ctx') = compileStmtWithCtx ctx first
-        let (secondStmt, ctx'') = compileStmtWithCtx ctx' second
-        (HL.Seq(firstStmt, secondStmt), ctx'')
+        let rec compileParts ctx parts =
+            match parts with
+            | [] ->
+                (tailResult (HL.Lit(HL.LInt 0L)), ctx)
+            | [last] ->
+                compileStmtWithCtxTail tail ctx last
+            | part :: rest ->
+                let (partStmt, ctx') = compileStmtWithCtxTail false ctx part
+                let (restStmt, ctx'') = compileParts ctx' rest
+                (HL.Seq(partStmt, restStmt), ctx'')
+        compileParts ctx (flattenSequential expr)
 
     | WhileLoop(cond, body) ->
         let (condImp, _, ctx') = compileExprWithCtx ctx cond
-        let (bodyStmt, _) = compileStmtWithCtx ctx' body
+        let (bodyStmt, _) = compileStmtWithCtxTail false ctx' body
         // while cond do body → loop { if cond then { body; continue } else break }
         // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
-        (HL.Loop(HL.If(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, []))), ctx')
+        let loop = HL.Loop(HL.If(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, [])))
+        let stmt =
+            if tail then HL.Seq(loop, HL.Return [HL.Lit(HL.LInt 0L)])
+            else loop
+        (stmt, ctx')
 
     // Mutable variable assignment: x <- value
     | VarSet(var, value) ->
         let (valueImp, _, ctx') = compileExprWithCtx ctx value
         // Set mutates var, returns the assigned value, sequence with unit
-        (HL.Seq(HL.Set(identForVar ctx.TypeEnv var, valueImp), HL.Lit(HL.LInt 0L)), ctx')
-
-    // Sequential with application - the app is not terminal, discard result
-    | Sequential(Application(_, _) as app, rest) ->
-        let (appImp, _, ctx') = compileExprWithCtx ctx app
-        let (restStmt, ctx'') = compileStmtWithCtx ctx' rest
-        // Use Let with _ to discard result
-        (HL.Let([Ident.gen "_"], appImp, restStmt), ctx'')
+        let stmt = HL.Seq(HL.Set(identForVar ctx.TypeEnv var, valueImp), HL.Lit(HL.LInt 0L))
+        (tailResult stmt, ctx')
 
     // Terminal expression (including Application - return the result)
     | expr ->
         let (imp, _, ctx') = compileExprWithCtx ctx expr
-        (HL.Return [imp], ctx')
+        (tailResult imp, ctx')
+
+let compileStmtWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
+    compileStmtWithCtxTail true ctx expr
 
 // ============================================================================
 // Restricted local helper function lowering
