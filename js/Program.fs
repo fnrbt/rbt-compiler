@@ -617,6 +617,12 @@ let ensureJitInitialized() =
             // Refresh process-local primitive callback stubs used by the restored
             // runtime heap and patch the snapshot entry points to jump to them.
             Js.Runtime.ObjectDef.registerProcessLocalRuntimePrimitives jit
+        // The microtask checkpoint managed delegate is process-local state and
+        // cannot be restored from a code snapshot.  Cold initialization builds
+        // it as part of initializeIC; snapshot initialization must rebuild it
+        // explicitly so runWithHeapNamed and browser event-loop checkpoints can
+        // drain QueueMicrotask/Promise/MessageChannel callbacks after reset.
+        Js.Compile.Compile.initEventLoopBoundary jit
         // Full QuoteLang DOM uses browser_dom_* primitives and JIT-owned DOM
         // objects; raw `bridge_*` managed callbacks are no longer installed
         // by runtime startup.

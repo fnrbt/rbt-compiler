@@ -207,7 +207,9 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueuedResolved9") |> ignore
             JsHeap.set reaction (JsHeap.nameLiteral "state") (JsHeap.int state) |> ignore
             JsHeap.set reaction (JsHeap.nameLiteral "value") value |> ignore
-            JsHeap.arrayPush (reactionQueue()) reaction |> ignore
+            let queued = reactionQueue()
+            JsHeap.arrayPush queued reaction |> ignore
+            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugReactionQueueLenAfterPush") (JsHeap.arrayLength queued) |> ignore
             scheduleReactionDrain() |> ignore
             JsHeap.undefined()
 
@@ -304,9 +306,11 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and drainPromiseReactions (_thisArg: JsHeap.Value) =
             let globalObj = ensureGlobalAliases()
+            bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainReactions") |> ignore
             if JsHeap.kind (JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseReactionQueue) <> JsHeap.ValueKind.undefined then
                 let queue = reactionQueue()
                 let len = JsHeap.arrayLength queue
+                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainReactionsLastLen") len |> ignore
                 JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue (JsHeap.newArray 0L) |> ignore
                 let mutable i = 0L
                 while i < len do

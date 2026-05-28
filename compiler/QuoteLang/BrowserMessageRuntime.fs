@@ -46,6 +46,17 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             if usable win then JsHeap.defineOwnData win name value |> ignore
             value
 
+        and bumpDebugCounterKey (key: JsHeap.Name) =
+            let globalObj = ensureGlobalAliases()
+            let current = JsHeap.get globalObj key
+            let value = if JsHeap.kind current = JsHeap.ValueKind.number then JsHeap.intValue current else 0L
+            JsHeap.set globalObj key (JsHeap.int (value + 1L)) |> ignore
+            JsHeap.undefined()
+
+        and setDebugCounterKey (key: JsHeap.Name) (value: int64) =
+            JsHeap.set (ensureGlobalAliases()) key (JsHeap.int value) |> ignore
+            JsHeap.undefined()
+
         and objectPrototypeValue () =
             let objectCtor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Object")
             let prototype = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
@@ -79,8 +90,10 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
 
         and drainMessageQueue (_thisArg: JsHeap.Value) =
             let globalObj = ensureGlobalAliases()
+            bumpDebugCounterKey (JsHeap.nameLiteral "__messageDebugDrain") |> ignore
             let queue = messageQueue()
             let len = JsHeap.arrayLength queue
+            setDebugCounterKey (JsHeap.nameLiteral "__messageDebugDrainLastLen") len |> ignore
             JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.messageChannelQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
@@ -94,7 +107,10 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
 
         and queueDelivery (peer: JsHeap.Value) (data: JsHeap.Value) =
             if usable peer then
-                JsHeap.arrayPush (messageQueue()) (makeRecord peer data) |> ignore
+                bumpDebugCounterKey (JsHeap.nameLiteral "__messageDebugQueueDelivery") |> ignore
+                let queue = messageQueue()
+                JsHeap.arrayPush queue (makeRecord peer data) |> ignore
+                setDebugCounterKey (JsHeap.nameLiteral "__messageDebugQueueLenAfterPush") (JsHeap.arrayLength queue) |> ignore
                 HostTimer.enqueueMicrotask (JsHeap.functionValue drainMessageQueue (JsHeap.nameLiteral "MessageChannel.drain")) |> ignore
             JsHeap.undefined()
 

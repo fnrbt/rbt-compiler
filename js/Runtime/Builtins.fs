@@ -1598,7 +1598,14 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     let mutable scanCount = 0L
                     if tag = 2L then
                         startOff <- 8L
-                        scanCount <- if slotCount > 0L then slotCount - 1L else 0L
+                        // Object gcSlotCount includes the reserved hidden-storage
+                        // slot after public slots.  It is a real compressed heap
+                        // pointer and must be traced; otherwise hidden-slot
+                        // queues on long-lived globals/promises disappear across
+                        // the minor collection that can happen before microtasks
+                        // run.  Function objects still skip their raw funcIdx
+                        // slot below, but plain objects start after shapeId.
+                        scanCount <- slotCount
                     elif tag = 3L then
                         startOff <- 8L
                         scanCount <- if slotCount > 0L then slotCount - 1L else 0L
