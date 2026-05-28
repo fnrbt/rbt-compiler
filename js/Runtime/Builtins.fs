@@ -5780,6 +5780,201 @@ let createPromiseGetValueAnyBuiltin () : Builtin =
     @>
     defineLowLevelBuiltin "promise_get_value_any" quot.Raw
 
+let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawState: int64) (browserState: int64) : Builtin =
+    let promiseStateSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseState
+    let promiseValueSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseValue
+    let promiseHandlersSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseHandlers
+    let reactionQueueSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseReactionQueue
+    let reactionDrainSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseReactionDrain
+    let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
+    let promiseRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot0"))
+    let valueRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot1"))
+    let handlersRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot2"))
+    let queueRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot3"))
+    let reactionRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot4"))
+    let drainRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot5"))
+    let quot = <@
+        fun (promise: int64) (value: int64) ->
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let mutable live = bits
+                    let mutable hdr = heapPtr<JsObjectHeader> live
+                    let mutable tag = int64 (JsObject.packed hdr &&& 0xFF)
+                    while tag = 7L do
+                        live <- int64 (JsObject.shapeId hdr)
+                        hdr <- heapPtr<JsObjectHeader> live
+                        tag <- int64 (JsObject.packed hdr &&& 0xFF)
+                    live
+
+            let promiseRoot = ctxAddr + promiseRootOffset
+            let valueRoot = ctxAddr + valueRootOffset
+            let handlersRoot = ctxAddr + handlersRootOffset
+            let queueRoot = ctxAddr + queueRootOffset
+            let reactionRoot = ctxAddr + reactionRootOffset
+            let drainRoot = ctxAddr + drainRootOffset
+            store64i promiseRoot (normalizeHeapBits promise) |> ignore
+            store64i valueRoot (normalizeHeapBits value) |> ignore
+            store64i handlersRoot 0L |> ignore
+            store64i queueRoot 0L |> ignore
+            store64i reactionRoot 0L |> ignore
+            store64i drainRoot 0L |> ignore
+
+            let enqueueClosure (closure: int64) =
+                let nodeAddr = allocPtr()
+                allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
+                store64i (nodeAddr + 0L) closure |> ignore
+                store64i (nodeAddr + 8L) 0L |> ignore
+                store64i (nodeAddr + 16L) 0L |> ignore
+                let ctx = contextBase()
+                let tailNode = load64i (ctx + QueueOffsets.Tail)
+                if tailNode = 0L then
+                    store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
+                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                else
+                    store64i (tailNode + 16L) nodeAddr |> ignore
+                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+
+            let enqueueContinuation (state: int64) (settledValue: int64) =
+                let argsAbs = Arr.create 2L
+                Arr.set argsAbs 0L (mkSmi (int32 state))
+                Arr.set argsAbs 1L (int32 settledValue)
+                let argsArray = int64 (Arr.finish argsAbs)
+                let nodeAddr = allocPtr()
+                allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
+                let livePromise = load64i promiseRoot
+                let promiseHdr = heapPtr<JsObjectHeader> livePromise
+                let contSlot = JsObject.slotPtr promiseHdr 2L
+                let cont = int64 ((contSlot .*-> fun slot -> slot.Value) |> deref)
+                store64i (nodeAddr + 0L) cont |> ignore
+                store64i (nodeAddr + 8L) argsArray |> ignore
+                store64i (nodeAddr + 16L) 0L |> ignore
+                let ctx = contextBase()
+                let tailNode = load64i (ctx + QueueOffsets.Tail)
+                if tailNode = 0L then
+                    store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
+                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                else
+                    store64i (tailNode + 16L) nodeAddr |> ignore
+                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+
+            let liveGlobalThis () =
+                let mutable globalThis = int64 (load32i(ctxAddr + globalThisOffset))
+                if globalThis <> 0L && (globalThis &&& 7L) = 0L then
+                    let hb = QMarkers.heapBase()
+                    let mutable globalAbs = globalThis + hb
+                    let mutable globalTag = int64 (load32i globalAbs) &&& 0xFFL
+                    while globalTag = 7L do
+                        globalThis <- int64 (load32i(globalAbs + 4L))
+                        globalAbs <- globalThis + hb
+                        globalTag <- int64 (load32i globalAbs) &&& 0xFFL
+                    store32i(ctxAddr + globalThisOffset) (int32 globalThis) |> ignore
+                globalThis
+
+            let debugSet (name: int64) (debugValue: int64) =
+                let globalThis = liveGlobalThis()
+                if globalThis <> 0L && (globalThis &&& 7L) = 0L then
+                    objSetNamedObjectProp globalThis name (int64 (mkSmi (int32 debugValue))) |> ignore
+
+            let debugBump (name: int64) =
+                debugSet name 1L
+
+            let queueBrowserReactions (globalThis: int64) (handlers: int64) =
+                store64i handlersRoot handlers |> ignore
+                let emptyHandlersAbs = Arr.create 0L
+                let emptyHandlers = int64 (Arr.finish emptyHandlersAbs)
+                hidden_slot_set (load64i promiseRoot) promiseHandlersSlot emptyHandlers |> ignore
+                let mutable queue = hidden_slot_get globalThis reactionQueueSlot
+                if queue = int64 jsUndefined || queue = 0L || (queue &&& 7L) <> 0L then
+                    let queueAbs = Arr.create 0L
+                    queue <- int64 (Arr.finish queueAbs)
+                    store64i queueRoot queue |> ignore
+                    hidden_slot_set globalThis reactionQueueSlot (load64i queueRoot) |> ignore
+                    queue <- load64i queueRoot
+                else
+                    store64i queueRoot queue |> ignore
+                let lenSmi = arr_len_smi (load64i handlersRoot)
+                let len = if (lenSmi &&& 7L) = 1L then lenSmi >>> 3 else 0L
+                debugSet (int64 (Str.literal "__promiseDebugLowSettleHandlersLen")) len
+                let mutable i = 0L
+                while i < len do
+                    let reaction = arr_get (load64i handlersRoot) (int64 (mkSmi (int32 i)))
+                    if reaction <> int64 jsUndefined && reaction <> 0L && (reaction &&& 7L) = 0L then
+                        store64i reactionRoot reaction |> ignore
+                        objSetNamedObjectProp (load64i reactionRoot) (int64 (Str.literal "state")) (int64 (mkSmi (int32 browserState))) |> ignore
+                        objSetNamedObjectProp (load64i reactionRoot) (int64 (Str.literal "value")) (load64i valueRoot) |> ignore
+                        method_arr_push (load64i queueRoot) (load64i reactionRoot) |> ignore
+                    i <- i + 1L
+                if len > 0L then
+                    let drain = hidden_slot_get globalThis reactionDrainSlot
+                    if drain <> int64 jsUndefined && drain <> 0L && (drain &&& 7L) = 0L then
+                        store64i drainRoot drain |> ignore
+                        enqueueClosure (load64i drainRoot)
+                        debugBump (int64 (Str.literal "__promiseDebugLowSettleDrainQueued"))
+                    else
+                        debugBump (int64 (Str.literal "__promiseDebugLowSettleDrainMissing"))
+
+            let mutable settled = 0L
+            debugBump (int64 (Str.literal "__promiseDebugLowSettleAny"))
+            let livePromise = load64i promiseRoot
+            if (livePromise &&& 7L) = 0L && livePromise <> 0L then
+                let promiseHdr = heapPtr<JsObjectHeader> livePromise
+                let packed = int64 (JsObject.packed promiseHdr)
+                let heapTag = packed &&& 0xFFL
+                let slotCount = packed >>> 16
+                let markerSlot = JsObject.slotPtr promiseHdr 6L
+                let marker = int64 ((markerSlot .*-> fun slot -> slot.Value) |> deref)
+                if heapTag = 2L && slotCount >= 8L && marker = int64 Js.Runtime.Promise.PromiseMarkerVal then
+                    let stateSlot = JsObject.slotPtr promiseHdr 0L
+                    let storedState = int64 ((stateSlot .*-> fun slot -> slot.Value) |> deref)
+                    let state = if (storedState &&& 7L) = 1L then storedState >>> 3 else storedState
+                    if state = int64 Js.Runtime.Promise.StatePending then
+                        debugBump (int64 (Str.literal "__promiseDebugLowSettleRaw"))
+                        let liveValue = load64i valueRoot
+                        writeBarrier promiseHdr liveValue
+                        (stateSlot .*-> fun slot -> slot.Value) *<- int32 rawState
+                        let valueSlot = JsObject.slotPtr promiseHdr 1L
+                        (valueSlot .*-> fun slot -> slot.Value) *<- int32 liveValue
+                        let contSlot = JsObject.slotPtr promiseHdr 2L
+                        let cont = int64 ((contSlot .*-> fun slot -> slot.Value) |> deref)
+                        if cont <> 0L then
+                            (contSlot .*-> fun slot -> slot.Value) *<- 0
+                            enqueueContinuation rawState liveValue
+                        settled <- 1L
+
+            if settled = 0L then
+                let livePromise = load64i promiseRoot
+                let hiddenState = hidden_slot_get livePromise promiseStateSlot
+                if (hiddenState &&& 7L) = 1L then
+                    debugSet (int64 (Str.literal "__promiseDebugLowSettleHiddenState")) (hiddenState >>> 3)
+                else
+                    debugBump (int64 (Str.literal "__promiseDebugLowSettleHiddenStateMissing"))
+                if (hiddenState &&& 7L) = 1L && (hiddenState >>> 3) = 0L then
+                    debugBump (int64 (Str.literal "__promiseDebugLowSettleHidden"))
+                    hidden_slot_set livePromise promiseStateSlot (int64 (mkSmi (int32 browserState))) |> ignore
+                    hidden_slot_set livePromise promiseValueSlot (load64i valueRoot) |> ignore
+                    let handlers = hidden_slot_get livePromise promiseHandlersSlot
+                    if handlers <> int64 jsUndefined && handlers <> 0L && (handlers &&& 7L) = 0L then
+                        let globalThis = liveGlobalThis()
+                        if globalThis <> 0L && (globalThis &&& 7L) = 0L then
+                            queueBrowserReactions globalThis handlers
+                    else
+                        debugBump (int64 (Str.literal "__promiseDebugLowSettleHandlersMissing"))
+                    settled <- 1L
+
+            if settled = 0L then
+                debugBump (int64 (Str.literal "__promiseDebugLowSettleMiss"))
+
+            store64i promiseRoot 0L |> ignore
+            store64i valueRoot 0L |> ignore
+            store64i handlersRoot 0L |> ignore
+            store64i queueRoot 0L |> ignore
+            store64i reactionRoot 0L |> ignore
+            store64i drainRoot 0L |> ignore
+            int64 jsUndefined
+    @>
+    defineBuiltin builtinName quot.Raw
+
 let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
     let promiseStateSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseState
     let promiseValueSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseValue

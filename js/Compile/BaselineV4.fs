@@ -7572,7 +7572,26 @@ let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineO
     | Some desc ->
         let capturesTemp = "$b4$osr_resume_captures"
         let linearityFtIndices = lazy (Js.IR.LowerToLowIR.getLinearityFuncTableIndices())
+        let rec canonicalFrameOrigin seen origin =
+            match origin with
+            | Js.IR.FrameState.FrameEval idx when not (Set.contains idx seen) ->
+                match pointInfo.CanonicalEvalStack |> List.tryItem idx with
+                | Some (Js.IR.FrameState.FrameResult _) ->
+                    origin
+                | Some canonical when canonical <> origin ->
+                    canonicalFrameOrigin (Set.add idx seen) canonical
+                | _ -> origin
+            | Js.IR.FrameState.FrameCompletionValue valueOrigin ->
+                Js.IR.FrameState.FrameCompletionValue(canonicalFrameOrigin seen valueOrigin)
+            | Js.IR.FrameState.FrameClosure(name, captures) ->
+                Js.IR.FrameState.FrameClosure(name, captures |> List.map (canonicalFrameOrigin seen))
+            | Js.IR.FrameState.FrameBox(name, initialOrigin) ->
+                Js.IR.FrameState.FrameBox(name, canonicalFrameOrigin seen initialOrigin)
+            | Js.IR.FrameState.FrameProperty(baseOrigin, name) ->
+                Js.IR.FrameState.FrameProperty(canonicalFrameOrigin seen baseOrigin, name)
+            | _ -> origin
         let rec emitLoadResumeOriginToRdx depth origin =
+            let origin = canonicalFrameOrigin Set.empty origin
             match origin with
             | Js.IR.FrameState.FrameClosure(name, captures) ->
                 match Map.tryFind name linearityFtIndices.Value with
@@ -7597,12 +7616,13 @@ let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineO
                 emitLoadFrameOriginToRdx emitter origin
         emitAllocArrayToTemp emitter capturesTemp desc.CaptureOrigins.Length
         for i, origin in List.indexed desc.CaptureOrigins do
+            let canonicalOrigin = canonicalFrameOrigin Set.empty origin
             let isAwaitedPromiseCapture =
                 match desc.AwaitPendingOrigin with
-                | Some pending when pending = origin -> true
+                | Some pending when pending = origin || pending = canonicalOrigin -> true
                 | _ ->
                     match pointInfo.CanonicalPending with
-                    | Some pending when pending = origin -> true
+                    | Some pending when pending = origin || pending = canonicalOrigin -> true
                     | _ -> false
             if isAwaitedPromiseCapture then
                 emitLoadTempToRegInline emitter awaitedTemp Reg.RDX
@@ -7636,7 +7656,7 @@ let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineO
                 emitStoreRaxToTempInline emitter envTemp
                 emitLoadTempToRegInline emitter envTemp Reg.RDX
             else
-                emitLoadResumeOriginToRdx 0 origin
+                emitLoadResumeOriginToRdx 0 canonicalOrigin
             emitArraySetFromRdx emitter capturesTemp i
         let funcIdxSmi = Js.Value.Tagged.mkSmi desc.ContinuationFuncTableIndex
         let callMetaPayload = (int64 desc.ContinuationUserParamCount <<< 1) ||| (if desc.HasEnvParam then 1L else 0L)

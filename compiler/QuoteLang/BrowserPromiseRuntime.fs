@@ -180,8 +180,18 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             |> ignore
             JsHeap.undefined()
 
+        and reactionDrainCallback () =
+            let globalObj = ensureGlobalAliases()
+            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseReactionDrain
+            if usable existing then
+                existing
+            else
+                let callback = JsHeap.functionValue drainPromiseReactions (JsHeap.nameLiteral "Promise.drainReactions")
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionDrain callback |> ignore
+                callback
+
         and scheduleReactionDrain () =
-            HostTimer.enqueueMicrotask (JsHeap.functionValue drainPromiseReactions (JsHeap.nameLiteral "Promise.drainReactions")) |> ignore
+            HostTimer.enqueueMicrotask (reactionDrainCallback()) |> ignore
             JsHeap.undefined()
 
         and queueReaction (reaction: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
@@ -718,6 +728,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsClass.prototypeValue
 
         promisePrototype |> ignore
+        JsHeap.hiddenSet (ensureGlobalAliases()) JsHeap.HiddenSlot.promiseReactionDrain (reactionDrainCallback()) |> ignore
         publish (JsHeap.nameLiteral "Promise") (JsClass.classConstructor promiseClass) |> ignore
         publish
             (JsHeap.nameLiteral "dynamicImportImpl")

@@ -4633,10 +4633,18 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                     walk awaitResumeProg.Main
                     counts |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq,
                     hasEnvParam |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+                let priorCaptureOrigins (info: Linearity.AwaitResumeInfo) =
+                    (info.ClosureCaptureValues, info.ClosureCaptureOrigins)
+                    ||> List.zip
+                    |> List.choose (fun (value, origin) ->
+                        match value with
+                        | Linearity.LVar id -> Some(Id.toLabel id, origin)
+                        | Linearity.LConst _ -> None)
+                    |> Map.ofList
                 let awaitResumeCaptureOrigins =
                     descriptorInfos
                     |> List.choose (fun info ->
-                        Linearity.describeContinuationCaptures info.ContName awaitResumeProg
+                        Linearity.describeContinuationCapturesWithOrigins info.ContName (priorCaptureOrigins info) awaitResumeProg
                         |> Option.map (fun captures ->
                             Id.toLabel info.ContName,
                             (captures.Descriptors |> List.map (fun descriptor -> descriptor.Origin))))
@@ -10369,6 +10377,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjSetNamedObjectPropInitNewShapeBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropNewShapeBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createPromiseSettleAnyBuiltin ctxAddr "promise_resolve_any" (int64 Js.Runtime.Promise.StateResolved) 1L) 2 |> ignore
+    compileSingleBuiltin jit (createPromiseSettleAnyBuiltin ctxAddr "promise_reject_any" (int64 Js.Runtime.Promise.StateRejected) 2L) 2 |> ignore
     compileSingleBuiltin jit (createPromiseSetContinuationAnyBuiltin ctxAddr) 2 |> ignore
     let objSetPropFlagsAddr = compileSingleBuiltin jit (createObjSetPropFlagsBuiltin ctxAddr) 3
     compileSingleBuiltin jit (createObjGetFunctionPrototypeBuiltin ctxAddr) 1 |> ignore

@@ -2144,7 +2144,7 @@ and private compileBody (ctx: CompileCtx) (body: Stmt list) (restParam: Ident op
         if isAsync then
             match ctx.AsyncPromiseVar with
             | Some asyncPromise ->
-                [HL.Set(fresh ctx "_", HL.Builtin("promise_resolve", [HL.Var asyncPromise; jsUndefined]))] @
+                [HL.Set(fresh ctx "_", HL.Builtin("promise_resolve_any", [HL.Var asyncPromise; jsUndefined]))] @
                 [HL.Return [HL.Var asyncPromise]]
             | None -> [HL.Return [jsUndefined]]
         else
@@ -2567,7 +2567,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         match ctx.AsyncPromiseVar with
         | Some asyncPromise ->
             HL.seqList(pre @
-                [HL.Set(fresh ctx "_", HL.Builtin("promise_resolve", [HL.Var asyncPromise; v]))] @
+                [HL.Set(fresh ctx "_", HL.Builtin("promise_resolve_any", [HL.Var asyncPromise; v]))] @
                 [HL.Return [HL.Var asyncPromise]])
         | None ->
             HL.seqList (pre @ [HL.Return [v]])
@@ -2576,7 +2576,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         match ctx.AsyncPromiseVar with
         | Some asyncPromise ->
             HL.seqList(
-                [HL.Set(fresh ctx "_", HL.Builtin("promise_resolve", [HL.Var asyncPromise; jsUndefined]))] @
+                [HL.Set(fresh ctx "_", HL.Builtin("promise_resolve_any", [HL.Var asyncPromise; jsUndefined]))] @
                 [HL.Return [HL.Var asyncPromise]])
         | None ->
             HL.Return [jsUndefined]

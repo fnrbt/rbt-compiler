@@ -242,6 +242,7 @@ module HiddenSlot =
     let fetchCompletionBodyChain = 121L
     let fetchCompletionPayloadText = 122L
     let promiseDeferredReactionQueue = 123L
+    let promiseReactionDrain = 124L
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"
 let hiddenSet (_obj: Value) (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"

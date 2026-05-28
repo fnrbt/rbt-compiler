@@ -661,13 +661,34 @@ let private collectLinearityEnvParams (prog: LProgram) =
     let acc = prog.Functions |> List.fold (fun a f -> walk a f.Body) Set.empty
     walk acc prog.Main
 
+let rec private resolveSyntheticFrameOrigin origin =
+    match origin with
+    | FrameLocal name as localOrigin ->
+        FrameState.tryGetSyntheticNameOrigin name
+        |> Option.defaultValue localOrigin
+    | FrameProperty(FrameGlobalThis, name) as propertyOrigin ->
+        FrameState.tryGetSyntheticNameOrigin name
+        |> Option.defaultValue propertyOrigin
+    | FrameCompletionValue valueOrigin ->
+        FrameCompletionValue(resolveSyntheticFrameOrigin valueOrigin)
+    | FrameClosure(name, captures) ->
+        FrameClosure(name, captures |> List.map resolveSyntheticFrameOrigin)
+    | FrameBox(name, initialOrigin) ->
+        FrameBox(name, resolveSyntheticFrameOrigin initialOrigin)
+    | FrameProperty(baseOrigin, name) ->
+        FrameProperty(resolveSyntheticFrameOrigin baseOrigin, name)
+    | other -> other
+
 let describeCaptureValuesWithOrigins (values: LValue list) (priorOrigins: Map<string, FrameSlotOrigin>) : ContinuationCaptureInfo =
     let originOfValue = function
         | LConst bits -> FrameConst bits
         | LVar id ->
             let label = Ident.toLabel id
             let origin = FrameState.getOrUnknown id
-            priorOrigins |> Map.tryFind label |> Option.defaultValue origin
+            priorOrigins
+            |> Map.tryFind label
+            |> Option.defaultValue origin
+            |> resolveSyntheticFrameOrigin
     let labels = values |> List.map (function LVar id -> Ident.toLabel id | LConst bits -> sprintf "#const:0x%X" (uint64 bits))
     let descriptors = values |> List.mapi (fun i value -> { FrameState.Index = i; FrameState.Origin = originOfValue value })
     { Values = values; Labels = labels; Descriptors = descriptors }
@@ -1304,6 +1325,30 @@ let private dropStaleCatchPops expr =
         | expr -> mapOsrChildrenWithDepth go catchDepth expr
     go 0 expr
 
+let private continuationRefs expr =
+    let refs = System.Collections.Generic.HashSet<Ident>()
+    let rec walk expr =
+        match expr with
+        | LLetMakeClosure(_, f, _, _) -> refs.Add f |> ignore
+        | LLetAwait(_, _, _, resumeCont, _) -> refs.Add resumeCont |> ignore
+        | LCall(_, f, _, _) -> refs.Add f |> ignore
+        | LAppCont(cont, _) -> refs.Add cont |> ignore
+        | _ -> ()
+        mapOsrChildren (fun child -> walk child; child) expr |> ignore
+    walk expr
+    refs |> Seq.toList |> Set.ofList
+
+let private dropUnusedContinuations expr =
+    let rec go = function
+        | LLetCont(name, pars, kind, contBody, body) ->
+            let body' = go body
+            if Set.contains name (continuationRefs body') then
+                LLetCont(name, pars, kind, go contBody, body')
+            else
+                body'
+        | expr -> mapOsrChildren go expr
+    go expr
+
 let private rewriteClosureCallsThroughFnApply expr =
     let rec go = function
         | LClosureCall(var, closure, args, body) ->
@@ -1465,8 +1510,8 @@ let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LP
             | None -> expr, false
 
     and rewriteAsyncResolve = function
-        | LLetPrim(_, LBuiltin "promise_resolve", [_asyncPromise; value], LHalt _) -> LHalt value
-        | LLetPrim(tmp, LBuiltin "promise_resolve", [_asyncPromise; value], LDrop(dropVar, LHalt _)) when tmp = dropVar -> LHalt value
+        | LLetPrim(_, LBuiltin "promise_resolve_any", [_asyncPromise; value], LHalt _) -> LHalt value
+        | LLetPrim(tmp, LBuiltin "promise_resolve_any", [_asyncPromise; value], LDrop(dropVar, LHalt _)) when tmp = dropVar -> LHalt value
         | LThrow(_, value :: _) ->
             let arr = osrFreshName "osrThrow"
             LLetJsNewArray(arr, [LConst throwMarkerBits; value], LHalt(LVar arr))
@@ -1568,11 +1613,29 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
                 LLetPrim(
                     rejectTmp,
                     LBuiltin "fn_apply",
-                    [LVar rejectFn; LConst Js.IR.Types.Tag.Undefined; LVar argsArray],
-                    LHalt(LVar asyncPromise)))
+                        [LVar rejectFn; LConst Js.IR.Types.Tag.Undefined; LVar argsArray],
+                        LHalt(LVar asyncPromise)))
         | None ->
-            let rejectTmp = osrFreshName "osrAwaitReject"
-            LLetPrim(rejectTmp, LBuiltin "promise_reject", [LVar asyncPromise; LVar value], LHalt(LVar asyncPromise))
+            LThrow(0, [LVar value])
+
+    let resolveOuterAsync result asyncPromise value body =
+        LLetPrim(result, LBuiltin "promise_resolve_any", [LVar asyncPromise; value], body)
+
+    let rewriteFulfilledAsyncResolveCalls asyncResolve asyncPromise expr =
+        match asyncResolve with
+        | None -> expr
+        | Some resolveFn ->
+            let rec go = function
+                | LClosureCall(v, LVar fn, args, body) when fn = resolveFn ->
+                    match args with
+                    | [_; value] ->
+                        resolveOuterAsync v asyncPromise value (go body)
+                    | [value] ->
+                        resolveOuterAsync v asyncPromise value (go body)
+                    | _ ->
+                        LClosureCall(v, LVar fn, args, go body)
+                | expr -> mapOsrChildren go expr
+            go expr
 
     let rewriteRejectedAbruptCompletions asyncReject asyncPromise originalValue expr =
         let rec go = function
@@ -1593,13 +1656,14 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
             | expr -> mapOsrChildren go expr
         go expr
 
-    let rec replaceFirstAwait asyncReject reactionStateParam reactionValueParam = function
+    let rec replaceFirstAwait asyncResolve asyncReject reactionStateParam reactionValueParam = function
         | LLetAwait(var, promise, asyncPromise, _, resumeBody) ->
             let hasReactionOutcome = osrFreshName "osrAwaitHasReactionOutcome"
             let makeFulfilledBody awaitResult =
                 resumeBody
                 |> freshenBinders
                 |> substituteFreeValue var (LVar awaitResult)
+                |> rewriteFulfilledAsyncResolveCalls asyncResolve asyncPromise
             let makeRejectedBody value =
                 match tryAwaitRejectedTarget var with
                 | Some (_, rejected) ->
@@ -1634,7 +1698,7 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
                                 [LVar state; LConst pendingStateBits],
                                 LIf(
                                     LVar isPending,
-                                    LHalt(LVar asyncPromise),
+                                    LHalt(LConst undefinedBits),
                                     LLetPrim(
                                         isRejected,
                                         LOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq)),
@@ -1665,14 +1729,17 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
                     LOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Ne)),
                     [LVar reactionStateParam; LConst undefinedBits],
                     LIf(LVar hasReactionOutcome, reactionOutcome, pollPromise))
-            dropStaleCatchPops replacement, true
+            replacement |> dropStaleCatchPops |> dropUnusedContinuations, true
         | expr ->
             let tryReplace child =
-                let child', ok = replaceFirstAwait asyncReject reactionStateParam reactionValueParam child
+                let child', ok = replaceFirstAwait asyncResolve asyncReject reactionStateParam reactionValueParam child
                 if ok then Some child' else None
             match tryMapOsrSearchChild tryReplace expr with
             | Some expr' -> expr', true
             | None -> expr, false
+
+    let requiredAsyncResolve visible =
+        tryFindVisibleFrameOrigin FrameAsyncResolve visible
 
     let requiredAsyncReject visible =
         tryFindVisibleFrameOrigin FrameAsyncReject visible
@@ -1705,10 +1772,12 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
             let reactionStateParam = osrFreshName "osrReactionState"
             let reactionValueParam = osrFreshName "osrReactionValue"
             let contVisible = addVisibleFrameOrigins pars visible
+            let asyncResolve = requiredAsyncResolve visible
             let asyncReject = requiredAsyncReject visible
             requiredOriginsForContinuation visible AwaitResume |> List.iter (rememberRequiredCaptureOrigin n)
             let contBodyForReplace = mapExpr contVisible contBody
-            let contBody', _ = replaceFirstAwait asyncReject reactionStateParam reactionValueParam contBodyForReplace
+            let contBody', _ = replaceFirstAwait asyncResolve asyncReject reactionStateParam reactionValueParam contBodyForReplace
+            let contBody' = dropUnusedContinuations contBody'
             let contBody' = rewriteClosureCallsThroughFnApply contBody'
             let contBody' = traceAwaitResumeArgs reactionStateParam reactionValueParam contBody'
             let captures0 = tryFindClosureCaptureValuesInExpr n body |> Option.defaultValue [] |> appendRequiredCaptures visible n
@@ -2149,15 +2218,7 @@ let collectAwaitResumeInfos (prog: LProgram) : AwaitResumeInfo list =
                             | _ when asyncRejectId = Some id -> FrameAsyncReject
                             | _ -> origin
                         else origin
-                    let origin =
-                        match origin with
-                        | FrameLocal name ->
-                            FrameState.tryGetSyntheticNameOrigin name
-                            |> Option.defaultValue origin
-                        | FrameProperty(FrameGlobalThis, name) ->
-                            FrameState.tryGetSyntheticNameOrigin name
-                            |> Option.defaultValue origin
-                        | _ -> origin
+                    let origin = resolveSyntheticFrameOrigin origin
                     let origin =
                         match origin with
                         | FrameUnknown _ when not isRequiredRuntimeCapture ->
