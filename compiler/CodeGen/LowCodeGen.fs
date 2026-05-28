@@ -2711,7 +2711,11 @@ let rec private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: P
                     Instr(andImm32 Reg.RDX 1)
                 ])
                 // tag & 1 != 0 → Smi/bool/null/undef, safe to return true
-                ("bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "true", "bit_eq_heap"))
+                ("bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "true", "bit_eq_small_imm_limit"))
+                ("bit_eq_small_imm_limit", seqList [
+                    Instr(X64.movImm64 Reg.RDX 8UL)
+                ])
+                ("bit_eq_small_imm", Br(Cond.CBelow(Reg.RAX, Reg.RDX), "true", "bit_eq_heap"))
                 // It's a heap object. Check heap tag byte for Number (0)
                 ("bit_eq_heap", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
@@ -2812,9 +2816,9 @@ let rec private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: P
                     Instr(X64.addRegReg Reg.RAX Reg.R14)  // abs ptr a
                     Instr(X64.addRegReg Reg.RCX Reg.R14)  // abs ptr b
                     // Read lengths from headers (bits 16-31 of 32-bit header)
-                    Instr(movRegMem Reg.RDX Reg.RAX)       // header a (64-bit load)
+                    Instr(movReg32Mem Reg.RDX Reg.RAX)      // header a (32-bit load)
                     Instr(X64.shrImm Reg.RDX 8)         // length a
-                    Instr(movRegMem Reg.R8 Reg.RCX)        // header b
+                    Instr(movReg32Mem Reg.R8 Reg.RCX)       // header b
                     Instr(X64.shrImm Reg.R8 8)          // length b
                     Instr(X64.cmpRegReg Reg.RDX Reg.R8)
                 ])
@@ -2919,7 +2923,11 @@ let rec private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: P
                     Instr(andImm32 Reg.RDX 1)
                 ])
                 // tag & 1 != 0 → Smi/bool/null/undef, not NaN → false
-                ("bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "false", "bit_eq_heap"))
+                ("bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "false", "bit_eq_small_imm_limit"))
+                ("bit_eq_small_imm_limit", seqList [
+                    Instr(X64.movImm64 Reg.RDX 8UL)
+                ])
+                ("bit_eq_small_imm", Br(Cond.CBelow(Reg.RAX, Reg.RDX), "false", "bit_eq_heap"))
                 // It's a heap object. Check heap tag byte for Number (0)
                 ("bit_eq_heap", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
@@ -3011,9 +3019,9 @@ let rec private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: P
                     Instr(X64.push Reg.R9)
                     Instr(X64.addRegReg Reg.RAX Reg.R14)
                     Instr(X64.addRegReg Reg.RCX Reg.R14)
-                    Instr(movRegMem Reg.RDX Reg.RAX)
+                    Instr(movReg32Mem Reg.RDX Reg.RAX)
                     Instr(X64.shrImm Reg.RDX 8)
-                    Instr(movRegMem Reg.R8 Reg.RCX)
+                    Instr(movReg32Mem Reg.R8 Reg.RCX)
                     Instr(X64.shrImm Reg.R8 8)
                     Instr(X64.cmpRegReg Reg.RDX Reg.R8)
                 ])

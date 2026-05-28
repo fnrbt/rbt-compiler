@@ -124,6 +124,157 @@ let loadToReg (ctx: Context) (value: Value) (dest: Reg) : S =
         | false, _ ->
             failwithf "Variable %s not allocated" (Ident.toLabel x)
 
+let compileStrictEq (ctx: Context) (a: Value) (b: Value) : S =
+    let prefix = sprintf "strict_eq_%d_" ctx.NextLabelId
+    ctx.NextLabelId <- ctx.NextLabelId + 1
+    let l name = prefix + name
+    seqList [
+        loadToReg ctx a Reg.RAX
+        loadToReg ctx b Reg.RCX
+        Instr(X64.push Reg.RDX)
+        Instr(X64.truncate32 Reg.RAX)
+        Instr(X64.truncate32 Reg.RCX)
+        LabelBlock [
+            (l "entry", Br(Cond.CEqual(Reg.RAX, Reg.RCX), l "bit_eq_nan_chk", l "not_bit_eq"))
+            (l "bit_eq_nan_chk", seqList [ Instr(X64.movRegReg Reg.RDX Reg.RAX); Instr(andImm32 Reg.RDX 1) ])
+            (l "bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), l "true", l "bit_eq_heap"))
+            (l "bit_eq_heap", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(X64.addRegReg Reg.RDX Reg.R14)
+                Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+            ])
+            (l "bit_eq_numchk", Br(Cond.CNotZero(Reg.RDX), l "true", l "bit_eq_nan"))
+            (l "bit_eq_nan", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(X64.addRegReg Reg.RDX Reg.R14)
+                Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RDX 4y)
+                Instr(ucomisd Xmm.Xmm0 Xmm.Xmm0)
+                Instr(setnp Reg.RDX)
+                Instr(movzxRegByte Reg.RDX Reg.RDX)
+                Instr(X64.addImm32 Reg.RDX 4)
+                Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                Instr(X64.pop Reg.RDX)
+                Goto(l "done")
+            ])
+            (l "not_bit_eq", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(orRegReg Reg.RDX Reg.RCX)
+                Instr(andImm32 Reg.RDX 6)
+            ])
+            (l "type_filter", Br(Cond.CNotZero(Reg.RDX), l "false", l "check_both_smi"))
+            (l "check_both_smi", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(andRegReg Reg.RDX Reg.RCX)
+                Instr(andImm32 Reg.RDX 1)
+            ])
+            (l "both_smi", Br(Cond.CNotZero(Reg.RDX), l "false", l "heap_check"))
+            (l "heap_check", seqList [ Instr(X64.movRegReg Reg.RDX Reg.RAX); Instr(andImm32 Reg.RDX 1) ])
+            (l "a_tag", Br(Cond.CNotZero(Reg.RDX), l "a_smi_check_b", l "a_is_heap"))
+            (l "a_smi_check_b", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                Instr(X64.addRegReg Reg.RDX Reg.R14)
+                Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+            ])
+            (l "a_smi_b_numchk", Br(Cond.CZero(Reg.RDX), l "float", l "false"))
+            (l "a_is_heap", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(X64.addRegReg Reg.RDX Reg.R14)
+                Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                Instr(X64.subImm32 Reg.RDX 1)
+            ])
+            (l "a_str_chk", Br(Cond.CNotZero(Reg.RDX), l "a_num_chk", l "str_check_b"))
+            (l "a_num_chk", seqList [ Instr(X64.addImm32 Reg.RDX 1) ])
+            (l "a_is_num", Br(Cond.CZero(Reg.RDX), l "a_num_check_b", l "false"))
+            (l "a_num_check_b", seqList [ Instr(X64.movRegReg Reg.RDX Reg.RCX); Instr(andImm32 Reg.RDX 1) ])
+            (l "a_num_b_tag", Br(Cond.CNotZero(Reg.RDX), l "float", l "a_num_b_heap"))
+            (l "a_num_b_heap", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                Instr(X64.addRegReg Reg.RDX Reg.R14)
+                Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+            ])
+            (l "a_num_b_numchk", Br(Cond.CZero(Reg.RDX), l "float", l "false"))
+            (l "str_check_b", seqList [ Instr(X64.movRegReg Reg.RDX Reg.RCX); Instr(andImm32 Reg.RDX 1) ])
+            (l "b_tag_str", Br(Cond.CNotZero(Reg.RDX), l "false", l "b_is_heap_str"))
+            (l "b_is_heap_str", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                Instr(X64.addRegReg Reg.RDX Reg.R14)
+                Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                Instr(X64.subImm32 Reg.RDX 1)
+            ])
+            (l "b_str_chk", Br(Cond.CNotZero(Reg.RDX), l "false", l "str_compare"))
+            (l "str_compare", seqList [
+                Instr(X64.addRegReg Reg.RAX Reg.R14)
+                Instr(X64.addRegReg Reg.RCX Reg.R14)
+                Instr(movReg32Mem Reg.RDX Reg.RAX)
+                Instr(X64.shrImm Reg.RDX 8)
+                Instr(movReg32Mem Reg.R10 Reg.RCX)
+                Instr(X64.shrImm Reg.R10 8)
+                Instr(X64.cmpRegReg Reg.RDX Reg.R10)
+            ])
+            (l "str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R10), l "false", l "str_loop_init"))
+            (l "str_loop_init", seqList [ Instr(X64.addImm32 Reg.RAX 4); Instr(X64.addImm32 Reg.RCX 4) ])
+            (l "str_loop_test", Br(Cond.CZero(Reg.RDX), l "true", l "str_cmp_char"))
+            (l "str_cmp_char", seqList [
+                Instr(movzxRegMemWord Reg.R10 Reg.RAX)
+                Instr(movzxRegMemWord Reg.R11 Reg.RCX)
+                Instr(X64.cmpRegReg Reg.R10 Reg.R11)
+            ])
+            (l "str_char_cmp", Br(Cond.CNotEqual(Reg.R10, Reg.R11), l "false", l "str_next"))
+            (l "str_next", seqList [
+                Instr(X64.addImm32 Reg.RAX 2)
+                Instr(X64.addImm32 Reg.RCX 2)
+                Instr(X64.subImm32 Reg.RDX 1)
+                Goto(l "str_loop_test")
+            ])
+            (l "float", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(andImm32 Reg.RDX 1)
+                Br(Cond.CZero(Reg.RDX), l "float_a_heap", l "float_a_smi")
+            ])
+            (l "float_a_smi", seqList [
+                Instr(X64.movsxd Reg.RAX)
+                Instr(X64.sarImm Reg.RAX 3)
+                Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
+                Goto(l "float_cvtB")
+            ])
+            (l "float_a_heap", seqList [
+                Instr(X64.addRegReg Reg.RAX Reg.R14)
+                Instr(movsdXmmMemDisp8 Xmm.Xmm0 Reg.RAX 4y)
+                Goto(l "float_cvtB")
+            ])
+            (l "float_cvtB", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RCX)
+                Instr(andImm32 Reg.RDX 1)
+                Br(Cond.CZero(Reg.RDX), l "float_b_heap", l "float_b_smi")
+            ])
+            (l "float_b_smi", seqList [
+                Instr(X64.movsxd Reg.RCX)
+                Instr(X64.sarImm Reg.RCX 3)
+                Instr(cvtsi2sdXmmReg Xmm.Xmm1 Reg.RCX)
+                Goto(l "float_op")
+            ])
+            (l "float_b_heap", seqList [
+                Instr(X64.addRegReg Reg.RCX Reg.R14)
+                Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
+                Goto(l "float_op")
+            ])
+            (l "float_op", seqList [
+                Instr(ucomisd Xmm.Xmm0 Xmm.Xmm1)
+                Instr(sete Reg.RAX)
+                Instr(movzxRegByte Reg.RAX Reg.RAX)
+                Instr(setnp Reg.RDX)
+                Instr(movzxRegByte Reg.RDX Reg.RDX)
+                Instr(andRegReg Reg.RAX Reg.RDX)
+                Instr(X64.addImm32 Reg.RAX 4)
+                Instr(X64.pop Reg.RDX)
+                Goto(l "done")
+            ])
+            (l "true", seqList [ Instr(X64.pop Reg.RDX); Instr(X64.movImm32 Reg.RAX 5u); Goto(l "done") ])
+            (l "false", seqList [ Instr(X64.pop Reg.RDX); Instr(X64.movImm32 Reg.RAX 4u); Goto(l "done") ])
+            (l "done", Nil)
+        ]
+    ]
+
 /// Compile primitive operation using actual allocated locations
 let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
     // Helper to free variables after use
@@ -430,27 +581,25 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         freeArgs args; seqList [result; result2]
 
     | PJsOp(JsStrictEq), [a; b] ->
-        // Strict equality: compare raw tagged values, return tagged bool
-        // Result: 4 (false) or 5 (true) = 4 + (0 or 1)
+        // LinearCodeGen is the legacy standalone backend and does not establish
+        // the JS heap-base register. Keep this path heap-agnostic; heap-aware
+        // strict equality is implemented in LowCodeGen.
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
             Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
             Instr(sete Reg.RAX)
             Instr(movzxRegByte Reg.RAX Reg.RAX)
-            Instr(X64.addImm32 Reg.RAX 4)     // 0->4 (false), 1->5 (true)
         ]
         freeArgs args; result
 
     | PJsOp(JsStrictNe), [a; b] ->
-        // Strict inequality: compare raw tagged values, return tagged bool
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
             Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
             Instr(setne Reg.RAX)
             Instr(movzxRegByte Reg.RAX Reg.RAX)
-            Instr(X64.addImm32 Reg.RAX 4)     // 0->4 (false), 1->5 (true)
         ]
         freeArgs args; result
 

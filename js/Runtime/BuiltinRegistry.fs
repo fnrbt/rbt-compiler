@@ -660,6 +660,29 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             3  // undefined
         @>
 
+        // Enqueue a closure with a two-element args array. Used for await OSR
+        // resume continuations so each resume is its own native microtask job.
+        define "microtask_enqueue2" <@ fun (closure: Val) (arg0: Val) (arg1: Val) ->
+            let args = Arr.create 2L
+            Arr.set args 0L arg0
+            Arr.set args 1L arg1
+            let argsArray = Arr.finish args
+            let nodeAddr = allocPtr()
+            allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
+            store64i (nodeAddr + 0L) (int64 closure) |> ignore
+            store64i (nodeAddr + 8L) (int64 argsArray) |> ignore
+            store64i (nodeAddr + 16L) 0L |> ignore
+            let ctx = contextBase()
+            let tailNode = load64i (ctx + QueueOffsets.Tail)
+            if tailNode = 0L then
+                store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
+                store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+            else
+                store64i (tailNode + 16L) nodeAddr |> ignore
+                store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+            3
+        @>
+
         // =========================================================================
         // Strict equality builtin (reference equality only for now)
         // =========================================================================

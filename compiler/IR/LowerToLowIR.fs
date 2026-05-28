@@ -858,7 +858,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 let condAtom = lowerValue ctx cond
                 push ctx thn (fun lowThn ->
                     push ctx els (fun lowEls ->
-                        deliver itemCont (applyFrames (Low.Case(condAtom, lowThn, lowEls)) frames)))
+                        deliver itemCont (
+                            applyFrames
+                                (Low.Case(condAtom, lowThn, lowEls))
+                                frames)))
             | LTry(body, catches, catchAll) ->
                 let handlerLabel = "catch_" + string (fresh ctx)
                 let scheduleHandler finish =

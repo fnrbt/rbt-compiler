@@ -1872,6 +1872,7 @@ let proxy_get_target (obj: int64) : int64 = builtinStub "proxy_get_target"
 let arr_len_smi (arr: int64) : int64 = builtinStub "arr_len_smi"
 let arr_get (arr: int64) (idx: int64) : int64 = builtinStub "arr_get"
 let arr_set (arr: int64) (idx: int64) (value: int64) : int64 = builtinStub "arr_set"
+let method_arr_push (arr: int64) (value: int64) : int64 = builtinStub "method_arr_push"
 let obj_create (proto: int64) : int64 = builtinStub "obj_create"
 let obj_create_default (dummy: int64) : int64 = builtinStub "obj_create_default"
 let js_object_define_property (_this: int64) (obj: int64) (nameStr: int64) (desc: int64) : int64 = builtinStub "js_object_define_property"
@@ -2435,6 +2436,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_len_smi @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_get @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_set @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ method_arr_push @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_create @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_create_default @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_object_define_property @>)
@@ -5783,6 +5785,7 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
     let promiseValueSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseValue
     let promiseHandlersSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseHandlers
     let promiseHandledSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseHandled
+    let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let promiseRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot0"))
     let contRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot1"))
     let handlersRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot2"))
@@ -5810,6 +5813,24 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
             store64i contRoot cont |> ignore
             store64i handlersRoot 0L |> ignore
             store64i reactionRoot 0L |> ignore
+            let liveGlobalThis () =
+                let mutable globalThis = int64 (load32i(ctxAddr + globalThisOffset))
+                if globalThis <> 0L && (globalThis &&& 7L) = 0L then
+                    let hb = QMarkers.heapBase()
+                    let mutable globalAbs = globalThis + hb
+                    let mutable globalTag = int64 (load32i globalAbs) &&& 0xFFL
+                    while globalTag = 7L do
+                        globalThis <- int64 (load32i(globalAbs + 4L))
+                        globalAbs <- globalThis + hb
+                        globalTag <- int64 (load32i globalAbs) &&& 0xFFL
+                    store32i(ctxAddr + globalThisOffset) (int32 globalThis) |> ignore
+                globalThis
+            let debugSet (name: int64) (value: int64) =
+                let globalThis = liveGlobalThis()
+                if globalThis <> 0L && (globalThis &&& 7L) = 0L then
+                    objSetNamedObjectProp globalThis name (int64 (mkSmi (int32 value))) |> ignore
+            let debugBump (name: int64) =
+                debugSet name 1L
             let enqueueContinuation (state: int64) (value: int64) =
                 let argsAbs = Arr.create 2L
                 Arr.set argsAbs 0L (mkSmi (int32 state))
@@ -5829,6 +5850,7 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                     store64i (tailNode + 16L) nodeAddr |> ignore
                     store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
             let mutable attached = 0L
+            debugBump (int64 (Str.literal "__promiseDebugLowSetContinuationAny"))
             if (livePromise &&& 7L) = 0L && livePromise <> 0L then
                 let promiseHdr = heapPtr<JsObjectHeader> livePromise
                 let packed = int64 (JsObject.packed promiseHdr)
@@ -5841,10 +5863,12 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                     let rawState = int64 ((stateSlot .*-> fun slot -> slot.Value) |> deref)
                     let state = if (rawState &&& 7L) = 1L then rawState >>> 3 else rawState
                     if state = int64 Js.Runtime.Promise.StatePending then
+                        debugBump (int64 (Str.literal "__promiseDebugLowFastPending"))
                         let contSlot = JsObject.slotPtr promiseHdr 2L
                         (contSlot .*-> fun slot -> slot.Value) *<- int32 cont
                         attached <- 1L
                     elif state = int64 Js.Runtime.Promise.StateResolved || state = int64 Js.Runtime.Promise.StateRejected then
+                        debugBump (int64 (Str.literal "__promiseDebugLowFastSettled"))
                         let valueSlot = JsObject.slotPtr promiseHdr 1L
                         let value = int64 ((valueSlot .*-> fun slot -> slot.Value) |> deref)
                         enqueueContinuation state value
@@ -5855,9 +5879,15 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                 let hiddenState = hidden_slot_get livePromise promiseStateSlot
                 if (hiddenState &&& 7L) = 1L then
                     let browserState = hiddenState >>> 3
+                    debugSet (int64 (Str.literal "__promiseDebugLowHiddenState")) browserState
                     if browserState = 0L then
+                        debugBump (int64 (Str.literal "__promiseDebugLowHiddenPending"))
                         let handlers = hidden_slot_get livePromise promiseHandlersSlot
                         if (handlers &&& 7L) = 0L && handlers <> 0L then
+                            debugBump (int64 (Str.literal "__promiseDebugLowHiddenHandlers"))
+                            let lenBefore = arr_len_smi handlers
+                            if (lenBefore &&& 7L) = 1L then
+                                debugSet (int64 (Str.literal "__promiseDebugLowHiddenHandlersLenBefore")) (lenBefore >>> 3)
                             store64i handlersRoot handlers |> ignore
                             let reaction = obj_create_default 0L
                             store64i reactionRoot reaction |> ignore
@@ -5865,10 +5895,16 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                             objSetNamedObjectProp (load64i reactionRoot) (int64 (Str.literal "onRejected")) (load64i contRoot) |> ignore
                             objSetNamedObjectProp (load64i reactionRoot) (int64 (Str.literal "child")) (int64 jsUndefined) |> ignore
                             objSetNamedObjectProp (load64i reactionRoot) (int64 (Str.literal "__awaitedPromise")) (load64i promiseRoot) |> ignore
-                            arr_set (load64i handlersRoot) (arr_len_smi (load64i handlersRoot)) (load64i reactionRoot) |> ignore
+                            method_arr_push (load64i handlersRoot) (load64i reactionRoot) |> ignore
+                            let lenAfter = arr_len_smi (load64i handlersRoot)
+                            if (lenAfter &&& 7L) = 1L then
+                                debugSet (int64 (Str.literal "__promiseDebugLowHiddenHandlersLenAfter")) (lenAfter >>> 3)
                             hidden_slot_set (load64i promiseRoot) promiseHandledSlot (int64 jsTrue) |> ignore
                             attached <- 1L
+                        else
+                            debugBump (int64 (Str.literal "__promiseDebugLowHiddenHandlersMissing"))
                     elif browserState = 1L || browserState = 2L then
+                        debugBump (int64 (Str.literal "__promiseDebugLowHiddenSettled"))
                         let resumeState =
                             if browserState = 1L then int64 Js.Runtime.Promise.StateResolved
                             else int64 Js.Runtime.Promise.StateRejected
@@ -5876,6 +5912,10 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                         hidden_slot_set livePromise promiseHandledSlot (int64 jsTrue) |> ignore
                         enqueueContinuation resumeState value
                         attached <- 1L
+                else
+                    debugBump (int64 (Str.literal "__promiseDebugLowHiddenStateMissing"))
+            if attached = 0L then
+                debugBump (int64 (Str.literal "__promiseDebugLowAttachMiss"))
             store64i promiseRoot 0L |> ignore
             store64i contRoot 0L |> ignore
             store64i handlersRoot 0L |> ignore

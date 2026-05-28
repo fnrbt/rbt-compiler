@@ -119,6 +119,14 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set (ensureGlobalAliases()) key (JsHeap.int value) |> ignore
             JsHeap.undefined()
 
+        and maxDebugCounterKey (key: JsHeap.Name) (value: int64) =
+            let globalObj = ensureGlobalAliases()
+            let currentValue = JsHeap.get globalObj key
+            let current = if JsHeap.kind currentValue = JsHeap.ValueKind.number then JsHeap.intValue currentValue else 0L
+            if value > current then
+                JsHeap.set globalObj key (JsHeap.int value) |> ignore
+            JsHeap.undefined()
+
         and isDebugNumber (value: JsHeap.Value) (expected: int64) =
             JsHeap.kind value = JsHeap.ValueKind.number && JsHeap.intValue value = expected
 
@@ -170,16 +178,35 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and queueReaction (reaction: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
+            let isOsrReaction = JsHeap.kind (JsHeap.get reaction (JsHeap.nameLiteral "child")) = JsHeap.ValueKind.undefined
+            if isOsrReaction then
+                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueueOsr") |> ignore
+                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueueOsrState") state |> ignore
             if state = 2L then
                 bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueuedRejected") |> ignore
-                if JsHeap.kind (JsHeap.get reaction (JsHeap.nameLiteral "child")) = JsHeap.ValueKind.undefined then
+                if isOsrReaction then
                     bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueuedRejectedOsr") |> ignore
             if state = 1L && isDebugNumber value 9L then
                 bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueuedResolved9") |> ignore
             JsHeap.set reaction (JsHeap.nameLiteral "state") (JsHeap.int state) |> ignore
             JsHeap.set reaction (JsHeap.nameLiteral "value") value |> ignore
-            JsHeap.arrayPush (reactionQueue()) reaction |> ignore
-            HostTimer.enqueueMicrotask (JsHeap.functionValue drainPromiseReactions (JsHeap.nameLiteral "Promise.drainReactions")) |> ignore
+            if isOsrReaction then
+                let handler =
+                    if state = 1L then
+                        JsHeap.get reaction (JsHeap.nameLiteral "onFulfilled")
+                    else
+                        JsHeap.get reaction (JsHeap.nameLiteral "onRejected")
+                if isFunction handler then
+                    let resumeState =
+                        if state = 1L then 0L
+                        elif state = 2L then 2L
+                        else 1L
+                    HostTimer.enqueueMicrotask2 handler (JsHeap.int resumeState) value |> ignore
+                else
+                    bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsrNonFunction") |> ignore
+            else
+                JsHeap.arrayPush (reactionQueue()) reaction |> ignore
+                HostTimer.enqueueMicrotask (JsHeap.functionValue drainPromiseReactions (JsHeap.nameLiteral "Promise.drainReactions")) |> ignore
             JsHeap.undefined()
 
         and runReaction (reaction: JsHeap.Value) =
@@ -194,8 +221,12 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.get reaction (JsHeap.nameLiteral "onFulfilled")
                 else
                     JsHeap.get reaction (JsHeap.nameLiteral "onRejected")
+            let isOsrReaction = JsHeap.kind child = JsHeap.ValueKind.undefined
+            if isOsrReaction then
+                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsr") |> ignore
+                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsrState") state |> ignore
             if isFunction handler then
-                if JsHeap.kind child = JsHeap.ValueKind.undefined then
+                if isOsrReaction then
                     let awaited = JsHeap.get reaction (JsHeap.nameLiteral "__awaitedPromise")
                     let debugResumeValue = if isPromise awaited then valueOf awaited else value
                     if state = 2L then
@@ -244,7 +275,9 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     else
                         resolvePromise child mapped |> ignore
             else
-                if JsHeap.kind child <> JsHeap.ValueKind.undefined then
+                if isOsrReaction then
+                    bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsrNonFunction") |> ignore
+                else
                     settlePromise child state value |> ignore
             JsHeap.undefined()
 
@@ -270,6 +303,20 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let handlers = handlersOf promise
             JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandlers (JsHeap.newArray 0L) |> ignore
             let len = JsHeap.arrayLength handlers
+            bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlers") |> ignore
+            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersLastLen") len |> ignore
+            maxDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersMaxLen") len |> ignore
+            let mutable osrLen = 0L
+            let mutable countI = 0L
+            while countI < len do
+                let child = JsHeap.get (JsHeap.arrayGetIndex handlers countI) (JsHeap.nameLiteral "child")
+                if JsHeap.kind child = JsHeap.ValueKind.undefined then
+                    osrLen <- osrLen + 1L
+                countI <- countI + 1L
+            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersLastOsrLen") osrLen |> ignore
+            maxDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersMaxOsrLen") osrLen |> ignore
+            if osrLen > 0L then
+                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersOsr") |> ignore
             if state = 2L then
                 bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainRejected") |> ignore
                 setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainRejectedLen") len |> ignore

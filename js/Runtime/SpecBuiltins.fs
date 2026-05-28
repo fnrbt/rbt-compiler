@@ -275,10 +275,18 @@ let register () =
                     elif absA = absB && objTagA <> HeapTagI64.Number then
                         int32 Tag.True
                     elif objTagA = HeapTagI64.String then
-                        // String: content comparison (pass absolute ptrs)
-                        let lenA = int64 (JsString.length hdrA)
-                        let lenB = int64 (JsString.length hdrB)
-                        stringEqual (int32 lenA) absA (int32 lenB) absB
+                        let lenA = Str.length absA
+                        let lenB = Str.length absB
+                        if lenA <> lenB then
+                            int32 Tag.False
+                        else
+                            let mutable i = 0L
+                            let mutable equal = 1L
+                            while equal = 1L && i < lenA do
+                                if Str.get absA i <> Str.get absB i then
+                                    equal <- 0L
+                                i <- i + 1L
+                            if equal = 1L then int32 Tag.True else int32 Tag.False
                     elif objTagA = HeapTagI64.Number then
                         // Number: check for NaN, then compare
                         let bitsA = JsNumber.bits (JsNumber.header absA)

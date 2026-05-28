@@ -242,6 +242,8 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                     ran <- ran + drainedBeforeTimers
                 if ran >= maxTasks || not (withinBudget()) then
                     keepGoing <- false
+                elif HostTimer.asyncReady() > 0L then
+                    keepGoing <- false
                 else
                     let mutable didRun = false
                     let rafId = HostTimer.takeDueTimer 1L

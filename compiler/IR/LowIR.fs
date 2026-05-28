@@ -200,7 +200,9 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
             vars.[v] <- r
             CallIndirect(r, atomOf addr, List.map atomOf args, lowerWithCont go contName contParams contBody body)
         | LinearCps.If(cond, thenBr, elseBr) ->
-            Case(atomOf cond, lowerWithCont go contName contParams contBody thenBr, lowerWithCont go contName contParams contBody elseBr)
+            Case(atomOf cond,
+                 lowerWithCont go contName contParams contBody thenBr,
+                 lowerWithCont go contName contParams contBody elseBr)
         | LinearCps.LetCont(k, kParams, kCbody, kBody) ->
             // Handle nested LetCont while keeping track of outer continuation
             // Check if this is a loop
