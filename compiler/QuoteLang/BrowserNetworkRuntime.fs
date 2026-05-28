@@ -17,6 +17,11 @@ module JsObjectDef = Js.QuoteLang.JsObjectDef
 type HeadersBrand = HeadersBrand
 type RequestBrand = RequestBrand
 type ResponseBrand = ResponseBrand
+type ReadableStreamBrand = ReadableStreamBrand
+type ReadableStreamDefaultReaderBrand = ReadableStreamDefaultReaderBrand
+type ReadableStreamDefaultControllerBrand = ReadableStreamDefaultControllerBrand
+type AbortSignalBrand = AbortSignalBrand
+type AbortControllerBrand = AbortControllerBrand
 type BufferBrand = BufferBrand
 type BlobBrand = BlobBrand
 type XhrUploadBrand = XhrUploadBrand
@@ -67,6 +72,14 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let lenValue = JsHeap.get value (JsHeap.nameLiteral "length")
             if JsHeap.kind lenValue = JsHeap.ValueKind.number then JsHeap.intValue lenValue else -1L
 
+        and intProperty (obj: JsHeap.Value) (name: JsHeap.Name) =
+            let value = JsHeap.get obj name
+            if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
+
+        and intHidden (obj: JsHeap.Value) (slot: int64) =
+            let value = JsHeap.hiddenGet obj slot
+            if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
+
         and makeTypeError (message: JsHeap.Value) =
             let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "TypeError")
             if isFunction ctor then
@@ -82,6 +95,14 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let resolve = JsHeap.get promiseCtor (JsHeap.nameLiteral "resolve")
             if isFunction resolve then
                 JsHeap.call1 resolve promiseCtor value
+            else
+                value
+
+        and promiseReject (value: JsHeap.Value) =
+            let promiseCtor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Promise")
+            let reject = JsHeap.get promiseCtor (JsHeap.nameLiteral "reject")
+            if isFunction reject then
+                JsHeap.call1 reject promiseCtor value
             else
                 value
 
@@ -277,6 +298,191 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Request")
             construct2 ctor arrowThis (JsHeap.undefined())
 
+        and readableStreamQueue (stream: JsHeap.Value) =
+            let queueName = JsHeap.nameLiteral "__browserReadableStreamQueue"
+            let existing = JsHeap.get stream queueName
+            if usable existing then
+                existing
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.set stream queueName created |> ignore
+                created
+
+        and initReadableStreamState (stream: JsHeap.Value) =
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamQueue") (JsHeap.newArray 0L) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamIndex") (JsHeap.int 0L) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamClosed") (JsHeap.bool false) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamError") (JsHeap.undefined()) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamReader") (JsHeap.undefined()) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamOwner") (JsHeap.undefined()) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamLazyBody") (JsHeap.bool false) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "locked") (JsHeap.bool false) |> ignore
+            stream
+
+        and readableStreamMarkDisturbed (stream: JsHeap.Value) =
+            let owner = JsHeap.get stream (JsHeap.nameLiteral "__browserReadableStreamOwner")
+            if usable owner then
+                JsHeap.set owner (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
+            JsHeap.undefined()
+
+        and readableStreamReadResult (value: JsHeap.Value) (doneValue: bool) =
+            let result = JsHeap.newObject()
+            JsHeap.set result (JsHeap.nameLiteral "value") value |> ignore
+            JsHeap.set result (JsHeap.nameLiteral "done") (JsHeap.bool doneValue) |> ignore
+            result
+
+        and readableStreamControllerEnqueue (arrowThis: JsHeap.Value) (chunk: JsHeap.Value) =
+            let stream = JsHeap.get arrowThis (JsHeap.nameLiteral "__browserReadableStream")
+            if usable stream && JsHeap.get stream (JsHeap.nameLiteral "__browserReadableStreamClosed") <> JsHeap.bool true then
+                JsHeap.arrayPush (readableStreamQueue stream) chunk |> ignore
+            JsHeap.undefined()
+
+        and readableStreamControllerClose (arrowThis: JsHeap.Value) =
+            let stream = JsHeap.get arrowThis (JsHeap.nameLiteral "__browserReadableStream")
+            if usable stream then
+                JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamClosed") (JsHeap.bool true) |> ignore
+            JsHeap.undefined()
+
+        and readableStreamControllerError (arrowThis: JsHeap.Value) (error: JsHeap.Value) =
+            let stream = JsHeap.get arrowThis (JsHeap.nameLiteral "__browserReadableStream")
+            if usable stream then
+                JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamError") error |> ignore
+                JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamClosed") (JsHeap.bool true) |> ignore
+            JsHeap.undefined()
+
+        and makeReadableStreamController (stream: JsHeap.Value) =
+            let controller =
+                JsObjectDef.defineDefault<ReadableStreamDefaultControllerBrand> [
+                    JsObjectDef.method_ (JsHeap.nameLiteral "enqueue") readableStreamControllerEnqueue
+                    JsObjectDef.method_ (JsHeap.nameLiteral "close") readableStreamControllerClose
+                    JsObjectDef.method_ (JsHeap.nameLiteral "error") readableStreamControllerError
+                ]
+                |> JsObjectDef.value
+            JsHeap.set controller (JsHeap.nameLiteral "__browserReadableStream") stream |> ignore
+            controller
+
+        and readableStreamDefaultControllerCtor (arrowThis: JsHeap.Value) =
+            arrowThis
+
+        and readableStreamDefaultReaderCtor (arrowThis: JsHeap.Value) (stream: JsHeap.Value) =
+            JsHeap.set arrowThis (JsHeap.nameLiteral "__browserReadableStream") stream |> ignore
+            if usable stream then
+                JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamReader") arrowThis |> ignore
+                JsHeap.set stream (JsHeap.nameLiteral "locked") (JsHeap.bool true) |> ignore
+            arrowThis
+
+        and readableStreamReaderRead (arrowThis: JsHeap.Value) =
+            let stream = JsHeap.get arrowThis (JsHeap.nameLiteral "__browserReadableStream")
+            if not (usable stream) then
+                promiseResolve (readableStreamReadResult (JsHeap.undefined()) true)
+            else
+                readableStreamMarkDisturbed stream |> ignore
+                if JsHeap.get stream (JsHeap.nameLiteral "__browserReadableStreamLazyBody") = JsHeap.bool true then
+                    let owner = JsHeap.get stream (JsHeap.nameLiteral "__browserReadableStreamOwner")
+                    if usable owner then
+                        let chainId = responseBodyChainId owner
+                        let queue = readableStreamQueue stream
+                        if chainId > 0L then
+                            traceResponseChainSummary (JsHeap.stringLiteral "response-stream-read") owner chainId (HostBuffer.length (HostBuffer.ofInt chainId))
+                            JsHeap.hiddenSet owner JsHeap.HiddenSlot.responseBody (JsHeap.stringLiteral "") |> ignore
+                            JsHeap.hiddenSet owner JsHeap.HiddenSlot.responseBodyChain (JsHeap.int 0L) |> ignore
+                            JsHeap.arrayPush queue (chainBackedUint8Array chainId) |> ignore
+                        else
+                            let text = responseBodyText owner
+                            if JsHeap.arrayLength queue = 0L && JsHeap.stringLength text > 0L then
+                                JsHeap.arrayPush queue (byteChunkFromText text) |> ignore
+                        JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamLazyBody") (JsHeap.bool false) |> ignore
+                        JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamClosed") (JsHeap.bool true) |> ignore
+                let error = JsHeap.get stream (JsHeap.nameLiteral "__browserReadableStreamError")
+                if usable error then
+                    promiseReject error
+                else
+                    let queue = readableStreamQueue stream
+                    let indexValue = JsHeap.get stream (JsHeap.nameLiteral "__browserReadableStreamIndex")
+                    let index = if JsHeap.kind indexValue = JsHeap.ValueKind.number then JsHeap.intValue indexValue else 0L
+                    let len = JsHeap.arrayLength queue
+                    if index < len then
+                        let value = JsHeap.arrayGetIndex queue index
+                        JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamIndex") (JsHeap.int (index + 1L)) |> ignore
+                        promiseResolve (readableStreamReadResult value false)
+                    else
+                        promiseResolve (readableStreamReadResult (JsHeap.undefined()) true)
+
+        and readableStreamCancelStream (stream: JsHeap.Value) =
+            if usable stream then
+                readableStreamMarkDisturbed stream |> ignore
+                JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamQueue") (JsHeap.newArray 0L) |> ignore
+                JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamIndex") (JsHeap.int 0L) |> ignore
+                JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamClosed") (JsHeap.bool true) |> ignore
+            promiseResolve (JsHeap.undefined())
+
+        and readableStreamReaderCancel (arrowThis: JsHeap.Value) (reason: JsHeap.Value) =
+            readableStreamCancelStream (JsHeap.get arrowThis (JsHeap.nameLiteral "__browserReadableStream"))
+
+        and readableStreamReaderReleaseLock (arrowThis: JsHeap.Value) =
+            let stream = JsHeap.get arrowThis (JsHeap.nameLiteral "__browserReadableStream")
+            if usable stream then
+                JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamReader") (JsHeap.undefined()) |> ignore
+                JsHeap.set stream (JsHeap.nameLiteral "locked") (JsHeap.bool false) |> ignore
+            JsHeap.set arrowThis (JsHeap.nameLiteral "__browserReadableStream") (JsHeap.undefined()) |> ignore
+            JsHeap.undefined()
+
+        and makeReadableStreamReader (stream: JsHeap.Value) =
+            let readerCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "ReadableStreamDefaultReader")
+            if isFunction readerCtor then
+                construct1 readerCtor stream
+            else
+                let reader =
+                    JsObjectDef.defineDefault<ReadableStreamDefaultReaderBrand> [
+                        JsObjectDef.method_ (JsHeap.nameLiteral "read") readableStreamReaderRead
+                        JsObjectDef.method_ (JsHeap.nameLiteral "cancel") readableStreamReaderCancel
+                        JsObjectDef.method_ (JsHeap.nameLiteral "releaseLock") readableStreamReaderReleaseLock
+                    ]
+                    |> JsObjectDef.value
+                readableStreamDefaultReaderCtor reader stream
+
+        and readableStreamGetReader (arrowThis: JsHeap.Value) =
+            if JsHeap.get arrowThis (JsHeap.nameLiteral "locked") = JsHeap.bool true then
+                typeErrorText (JsHeap.stringLiteral "ReadableStream is already locked")
+            else
+                makeReadableStreamReader arrowThis
+
+        and readableStreamCancel (arrowThis: JsHeap.Value) (reason: JsHeap.Value) =
+            readableStreamCancelStream arrowThis
+
+        and readableStreamCtor (arrowThis: JsHeap.Value) (underlyingSource: JsHeap.Value) =
+            let self = initReadableStreamState arrowThis
+            if usable underlyingSource then
+                let start = JsHeap.get underlyingSource (JsHeap.nameLiteral "start")
+                if isFunction start then
+                    JsHeap.call1 start underlyingSource (makeReadableStreamController self) |> ignore
+            self
+
+        and makeReadableStreamFromText (owner: JsHeap.Value) (bodyText: JsHeap.Value) =
+            let streamCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "ReadableStream")
+            let stream =
+                if isFunction streamCtor then
+                    construct1 streamCtor (JsHeap.undefined())
+                else
+                    initReadableStreamState (JsHeap.newObject())
+            JsHeap.arrayPush (readableStreamQueue stream) (byteChunkFromText (textOrEmpty bodyText)) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamClosed") (JsHeap.bool true) |> ignore
+            if usable owner then
+                JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamOwner") owner |> ignore
+            stream
+
+        and makeReadableStreamFromLazyBody (owner: JsHeap.Value) =
+            let streamCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "ReadableStream")
+            let stream =
+                if isFunction streamCtor then
+                    construct1 streamCtor (JsHeap.undefined())
+                else
+                    initReadableStreamState (JsHeap.newObject())
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamClosed") (JsHeap.bool true) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamOwner") owner |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamLazyBody") (JsHeap.bool true) |> ignore
+            stream
+
         and responseCtor (arrowThis: JsHeap.Value) (body: JsHeap.Value) (init: JsHeap.Value) =
             let self = arrowThis
             let initObj = if usable init then init else JsHeap.newObject()
@@ -289,50 +495,308 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 else JsHeap.stringLiteral "Error"
             let urlValue = JsHeap.get initObj (JsHeap.nameLiteral "url")
             let headerInit = JsHeap.get initObj (JsHeap.nameLiteral "headers")
-            JsHeap.hiddenSet self JsHeap.HiddenSlot.responseBody (textOrEmpty body) |> ignore
+            let streamOwner =
+                if usable body then JsHeap.get body (JsHeap.nameLiteral "__browserReadableStreamOwner")
+                else JsHeap.undefined()
+            let streamOwnerChainId =
+                if usable streamOwner && JsHeap.get body (JsHeap.nameLiteral "__browserReadableStreamLazyBody") = JsHeap.bool true then
+                    responseBodyChainId streamOwner
+                else
+                    0L
+            let retainedStreamChainId =
+                if streamOwnerChainId > 0L then
+                    let retained = HostFetch.retainBodyChain (HostBuffer.ofInt streamOwnerChainId)
+                    HostBuffer.id retained
+                else
+                    0L
+            let bodyText = if retainedStreamChainId > 0L then JsHeap.stringLiteral "" else textOrEmpty body
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.responseBody bodyText |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.responseBodyChain (JsHeap.int retainedStreamChainId) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "status") (JsHeap.int status) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "statusText") statusText |> ignore
             JsHeap.set self (JsHeap.nameLiteral "url") (textOrEmpty urlValue) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "ok") (JsHeap.bool (status >= 200L && status < 300L)) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "headers") (makeHeaders headerInit) |> ignore
+            if retainedStreamChainId > 0L then
+                JsHeap.set self (JsHeap.nameLiteral "body") (makeReadableStreamFromLazyBody self) |> ignore
+            else
+                JsHeap.set self (JsHeap.nameLiteral "body") (makeReadableStreamFromText self bodyText) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool false) |> ignore
             self
 
+        and chainToTextAndRelease (chainId: int64) =
+            let chain = HostBuffer.ofInt chainId
+            let len = HostBuffer.length chain
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable chunk = JsHeap.stringLiteral ""
+            let mutable chunkUnits = 0L
+            let flushChunk () =
+                if chunkUnits > 0L then
+                    out <- JsHeap.concat out chunk
+                    chunk <- JsHeap.stringLiteral ""
+                    chunkUnits <- 0L
+            let appendCodeUnit code =
+                chunk <- JsHeap.concat chunk (fromCodeUnit code)
+                chunkUnits <- chunkUnits + 1L
+                if chunkUnits >= 1024L then flushChunk()
+            let mutable i = 0L
+            while i < len do
+                let b0 = HostBuffer.byteAt chain i
+                let mutable cp = 65533L
+                if b0 < 128L then
+                    cp <- b0
+                    i <- i + 1L
+                elif b0 < 224L && i + 1L < len then
+                    let b1 = HostBuffer.byteAt chain (i + 1L)
+                    cp <- ((b0 &&& 31L) <<< 6) ||| (b1 &&& 63L)
+                    i <- i + 2L
+                elif b0 < 240L && i + 2L < len then
+                    let b1 = HostBuffer.byteAt chain (i + 1L)
+                    let b2 = HostBuffer.byteAt chain (i + 2L)
+                    cp <- ((b0 &&& 15L) <<< 12) ||| ((b1 &&& 63L) <<< 6) ||| (b2 &&& 63L)
+                    i <- i + 3L
+                elif i + 3L < len then
+                    let b1 = HostBuffer.byteAt chain (i + 1L)
+                    let b2 = HostBuffer.byteAt chain (i + 2L)
+                    let b3 = HostBuffer.byteAt chain (i + 3L)
+                    cp <- ((b0 &&& 7L) <<< 18) ||| ((b1 &&& 63L) <<< 12) ||| ((b2 &&& 63L) <<< 6) ||| (b3 &&& 63L)
+                    i <- i + 4L
+                else
+                    i <- i + 1L
+                if cp > 65535L then
+                    let scalar = cp - 65536L
+                    appendCodeUnit (55296L + (scalar >>> 10))
+                    appendCodeUnit (56320L + (scalar &&& 1023L))
+                else
+                    appendCodeUnit cp
+            flushChunk()
+            HostFetch.releaseBodyChain chain |> ignore
+            out
+
+        and responseBodyChainId (response: JsHeap.Value) =
+            let chainValue = JsHeap.hiddenGet response JsHeap.HiddenSlot.responseBodyChain
+            if JsHeap.kind chainValue = JsHeap.ValueKind.number then JsHeap.intValue chainValue else 0L
+
+        and hostChainByteArray (chainId: int64) =
+            let chain = HostBuffer.ofInt chainId
+            let len = HostBuffer.length chain
+            let data = JsHeap.newArray len
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arraySet data i (JsHeap.int (HostBuffer.byteAt chain i)) |> ignore
+                i <- i + 1L
+            data
+
+        and chainBackedArrayBuffer (chainId: int64) =
+            let chain = HostBuffer.ofInt chainId
+            let len = HostBuffer.length chain
+            let buffer =
+                JsObjectDef.defineDefault<BufferBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
+                    JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
+                ]
+                |> JsObjectDef.value
+            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
+            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
+            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostLength (JsHeap.int len) |> ignore
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostChainId") (JsHeap.int chainId) |> ignore
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostOffset") (JsHeap.int 0L) |> ignore
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostLength") (JsHeap.int len) |> ignore
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferData") (hostChainByteArray chainId) |> ignore
+            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
+            buffer
+
+        and uint8ArrayFromBuffer (buffer: JsHeap.Value) =
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Uint8Array")
+            if isFunction ctor then construct1 ctor buffer else buffer
+
+        and textByteArray (text: JsHeap.Value) =
+            let data = JsHeap.newArray 0L
+            let pushByte value =
+                JsHeap.arrayPush data (JsHeap.int value) |> ignore
+            let len = JsHeap.stringLength text
+            let mutable i = 0L
+            while i < len do
+                let cu = JsHeap.stringCharCodeAt text i
+                let mutable cp = cu
+                if cu >= 55296L && cu <= 56319L && i + 1L < len then
+                    let lo = JsHeap.stringCharCodeAt text (i + 1L)
+                    if lo >= 56320L && lo <= 57343L then
+                        cp <- 65536L + (((cu - 55296L) <<< 10) ||| (lo - 56320L))
+                        i <- i + 1L
+                if cp < 128L then
+                    pushByte cp
+                elif cp < 2048L then
+                    pushByte (192L ||| (cp >>> 6))
+                    pushByte (128L ||| (cp &&& 63L))
+                elif cp < 65536L then
+                    pushByte (224L ||| (cp >>> 12))
+                    pushByte (128L ||| ((cp >>> 6) &&& 63L))
+                    pushByte (128L ||| (cp &&& 63L))
+                else
+                    pushByte (240L ||| (cp >>> 18))
+                    pushByte (128L ||| ((cp >>> 12) &&& 63L))
+                    pushByte (128L ||| ((cp >>> 6) &&& 63L))
+                    pushByte (128L ||| (cp &&& 63L))
+                i <- i + 1L
+            data
+
+        and arrayBufferFromText (text: JsHeap.Value) =
+            let data = textByteArray text
+            let len = JsHeap.arrayLength data
+            let buffer =
+                JsObjectDef.defineDefault<BufferBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
+                    JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
+                ]
+                |> JsObjectDef.value
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferData") data |> ignore
+            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
+            buffer
+
+        and byteChunkFromText (text: JsHeap.Value) =
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Uint8Array")
+            if isFunction ctor then construct1 ctor (arrayBufferFromText text) else text
+
+        and chainBackedUint8Array (chainId: int64) =
+            uint8ArrayFromBuffer (chainBackedArrayBuffer chainId)
+
+        and responseBodyText (response: JsHeap.Value) =
+            let chainId = responseBodyChainId response
+            if chainId > 0L then
+                let text = if chainId > 0L then chainToTextAndRelease chainId else JsHeap.stringLiteral ""
+                JsHeap.hiddenSet response JsHeap.HiddenSlot.responseBody text |> ignore
+                JsHeap.hiddenSet response JsHeap.HiddenSlot.responseBodyChain (JsHeap.int 0L) |> ignore
+                let bodyStream = JsHeap.get response (JsHeap.nameLiteral "body")
+                if usable bodyStream && JsHeap.get bodyStream (JsHeap.nameLiteral "__browserReadableStreamLazyBody") = JsHeap.bool true then
+                    let queue = readableStreamQueue bodyStream
+                    if JsHeap.arrayLength queue = 0L && JsHeap.stringLength text > 0L then
+                        JsHeap.arrayPush queue (byteChunkFromText text) |> ignore
+                    JsHeap.set bodyStream (JsHeap.nameLiteral "__browserReadableStreamLazyBody") (JsHeap.bool false) |> ignore
+                    JsHeap.set bodyStream (JsHeap.nameLiteral "__browserReadableStreamClosed") (JsHeap.bool true) |> ignore
+                text
+            else
+                let cached = JsHeap.hiddenGet response JsHeap.HiddenSlot.responseBody
+                if JsHeap.kind cached = JsHeap.ValueKind.string then cached else JsHeap.stringLiteral ""
+
         and responseText (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
-            promiseResolve (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody)
+            let text = responseBodyText arrowThis
+            traceResponseTextSummary arrowThis text
+            promiseResolve text
+
+        and jsStringContains (text: JsHeap.Value) (needle: JsHeap.Value) =
+            let text = JsHeap.toString text
+            let needle = JsHeap.toString needle
+            let textLen = JsHeap.stringLength text
+            let needleLen = JsHeap.stringLength needle
+            let mutable found = false
+            let mutable i = 0L
+            if needleLen = 0L then
+                found <- true
+            else
+                while not found && i + needleLen <= textLen do
+                    let mutable j = 0L
+                    let mutable same = true
+                    while same && j < needleLen do
+                        if JsHeap.stringCharCodeAt text (i + j) <> JsHeap.stringCharCodeAt needle j then
+                            same <- false
+                        j <- j + 1L
+                    if same then found <- true
+                    i <- i + 1L
+            found
+
+        and traceResponseTextLikeSummary (label: JsHeap.Value) (response: JsHeap.Value) (text: JsHeap.Value) =
+            let url = JsHeap.toString (JsHeap.get response (JsHeap.nameLiteral "url"))
+            if jsStringContains url (JsHeap.stringLiteral "youtubei/v1/player") || jsStringContains url (JsHeap.stringLiteral "/player") then
+                let mutable message = JsHeap.stringLiteral "["
+                message <- JsHeap.concat message label
+                message <- JsHeap.concat message (JsHeap.stringLiteral "] url=")
+                message <- JsHeap.concat message url
+                message <- JsHeap.concat message (JsHeap.stringLiteral " length=")
+                message <- JsHeap.concat message (JsHeap.toString (JsHeap.int (JsHeap.stringLength text)))
+                message <- JsHeap.concat message (JsHeap.stringLiteral " streamingData=")
+                message <- JsHeap.concat message (if jsStringContains text (JsHeap.stringLiteral "streamingData") then JsHeap.stringLiteral "1" else JsHeap.stringLiteral "0")
+                message <- JsHeap.concat message (JsHeap.stringLiteral " adaptiveFormats=")
+                message <- JsHeap.concat message (if jsStringContains text (JsHeap.stringLiteral "adaptiveFormats") then JsHeap.stringLiteral "1" else JsHeap.stringLiteral "0")
+                JsHeap.consoleLogValue message |> ignore
+                JsHeap.consoleLogNewline() |> ignore
+
+        and traceResponseTextSummary (response: JsHeap.Value) (text: JsHeap.Value) =
+            traceResponseTextLikeSummary (JsHeap.stringLiteral "response-text") response text
+
+        and traceResponseBlobSummary (response: JsHeap.Value) (text: JsHeap.Value) =
+            traceResponseTextLikeSummary (JsHeap.stringLiteral "response-blob") response text
+
+        and traceResponseChainSummary (label: JsHeap.Value) (response: JsHeap.Value) (chainId: int64) (byteLength: int64) =
+            let url = JsHeap.toString (JsHeap.get response (JsHeap.nameLiteral "url"))
+            if jsStringContains url (JsHeap.stringLiteral "youtubei/v1/player") || jsStringContains url (JsHeap.stringLiteral "/player") then
+                let mutable message = JsHeap.stringLiteral "["
+                message <- JsHeap.concat message label
+                message <- JsHeap.concat message (JsHeap.stringLiteral "] url=")
+                message <- JsHeap.concat message url
+                message <- JsHeap.concat message (JsHeap.stringLiteral " chain=")
+                message <- JsHeap.concat message (JsHeap.toString (JsHeap.int chainId))
+                message <- JsHeap.concat message (JsHeap.stringLiteral " bytes=")
+                message <- JsHeap.concat message (JsHeap.toString (JsHeap.int byteLength))
+                JsHeap.consoleLogValue message |> ignore
+                JsHeap.consoleLogNewline() |> ignore
+
+        and traceResponseJsonSummary (response: JsHeap.Value) (parsed: JsHeap.Value) =
+            let url = JsHeap.toString (JsHeap.get response (JsHeap.nameLiteral "url"))
+            if jsStringContains url (JsHeap.stringLiteral "youtubei/v1/player") || jsStringContains url (JsHeap.stringLiteral "/player") then
+                let streamingData = JsHeap.get parsed (JsHeap.nameLiteral "streamingData")
+                let formats = JsHeap.get streamingData (JsHeap.nameLiteral "formats")
+                let adaptiveFormats = JsHeap.get streamingData (JsHeap.nameLiteral "adaptiveFormats")
+                let videoDetails = JsHeap.get parsed (JsHeap.nameLiteral "videoDetails")
+                let title = JsHeap.toString (JsHeap.get videoDetails (JsHeap.nameLiteral "title"))
+                let arrLen value = if usable value then JsHeap.arrayLength value else 0L
+                let mutable message = JsHeap.stringLiteral "[response-json] url="
+                message <- JsHeap.concat message url
+                message <- JsHeap.concat message (JsHeap.stringLiteral " streamingData=")
+                message <- JsHeap.concat message (if usable streamingData then JsHeap.stringLiteral "1" else JsHeap.stringLiteral "0")
+                message <- JsHeap.concat message (JsHeap.stringLiteral " formats=")
+                message <- JsHeap.concat message (JsHeap.toString (JsHeap.int (arrLen formats)))
+                message <- JsHeap.concat message (JsHeap.stringLiteral " adaptiveFormats=")
+                message <- JsHeap.concat message (JsHeap.toString (JsHeap.int (arrLen adaptiveFormats)))
+                message <- JsHeap.concat message (JsHeap.stringLiteral " title=")
+                message <- JsHeap.concat message title
+                JsHeap.consoleLogValue message |> ignore
+                JsHeap.consoleLogNewline() |> ignore
 
         and responseJson (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
             let jsonObject = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "JSON")
             let parse = JsHeap.get jsonObject (JsHeap.nameLiteral "parse")
-            promiseResolve (JsHeap.call1 parse jsonObject (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody))
+            let parsed = JsHeap.call1 parse jsonObject (responseBodyText arrowThis)
+            traceResponseJsonSummary arrowThis parsed
+            promiseResolve parsed
 
         and responseArrayBuffer (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
-            let text = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody
-            let buffer =
-                JsObjectDef.defineDefault<BufferBrand> [
-                    JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int (JsHeap.stringLength text))
-                ]
-                |> JsObjectDef.value
-            promiseResolve buffer
+            let chainId = responseBodyChainId arrowThis
+            if chainId > 0L then
+                traceResponseChainSummary (JsHeap.stringLiteral "response-arraybuffer") arrowThis chainId (HostBuffer.length (HostBuffer.ofInt chainId))
+                JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.responseBody (JsHeap.stringLiteral "") |> ignore
+                JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.responseBodyChain (JsHeap.int 0L) |> ignore
+                promiseResolve (chainBackedArrayBuffer chainId)
+            else
+                let text = responseBodyText arrowThis
+                let buffer = arrayBufferFromText text
+                traceResponseChainSummary (JsHeap.stringLiteral "response-arraybuffer") arrowThis 0L (JsHeap.arrayLength (JsHeap.get buffer (JsHeap.nameLiteral "__arrayBufferData")))
+                promiseResolve buffer
 
         and blobText (arrowThis: JsHeap.Value) =
             promiseResolve (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseText)
 
         and blobArrayBuffer (arrowThis: JsHeap.Value) =
             let text = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseText
-            let buffer =
-                JsObjectDef.defineDefault<BufferBrand> [
-                    JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int (JsHeap.stringLength text))
-                ]
-                |> JsObjectDef.value
-            promiseResolve buffer
+            promiseResolve (arrayBufferFromText text)
 
         and responseBlob (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
-            let text = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody
+            let text = responseBodyText arrowThis
+            traceResponseBlobSummary arrowThis text
             let headers = JsHeap.get arrowThis (JsHeap.nameLiteral "headers")
             let typ0 =
                 if usable headers && isFunction (JsHeap.get headers (JsHeap.nameLiteral "get")) then
@@ -359,7 +823,20 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set init (JsHeap.nameLiteral "url") (JsHeap.get arrowThis (JsHeap.nameLiteral "url")) |> ignore
             JsHeap.set init (JsHeap.nameLiteral "headers") (JsHeap.get arrowThis (JsHeap.nameLiteral "headers")) |> ignore
             let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")
-            construct2 ctor (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseBody) init
+            let chainId = responseBodyChainId arrowThis
+            if chainId > 0L then
+                traceResponseChainSummary (JsHeap.stringLiteral "response-clone") arrowThis chainId (HostBuffer.length (HostBuffer.ofInt chainId))
+                let retained = HostFetch.retainBodyChain (HostBuffer.ofInt chainId)
+                let retainedId = HostBuffer.id retained
+                if retainedId > 0L then
+                    let cloned = construct2 ctor (JsHeap.stringLiteral "") init
+                    JsHeap.hiddenSet cloned JsHeap.HiddenSlot.responseBodyChain (JsHeap.int retainedId) |> ignore
+                    JsHeap.set cloned (JsHeap.nameLiteral "body") (makeReadableStreamFromLazyBody cloned) |> ignore
+                    cloned
+                else
+                    construct2 ctor (responseBodyText arrowThis) init
+            else
+                construct2 ctor (responseBodyText arrowThis) init
 
         and writeMessageText (builder: HostBuffer.Builder) (textValue: JsHeap.Value) =
             let text = textOrEmpty textValue
@@ -560,6 +1037,43 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.call1 prop self ev |> ignore
             JsHeap.undefined()
 
+        and abortSignalCtor (arrowThis: JsHeap.Value) =
+            let self = arrowThis
+            JsHeap.set self (JsHeap.nameLiteral "aborted") (JsHeap.bool false) |> ignore
+            JsHeap.set self (JsHeap.nameLiteral "reason") (JsHeap.undefined()) |> ignore
+            JsHeap.set self (JsHeap.nameLiteral "onabort") (JsHeap.null_()) |> ignore
+            JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrListeners (JsHeap.newObject()) |> ignore
+            self
+
+        and makeAbortSignal () =
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "AbortSignal")
+            let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+            let signal = if isObjectLike proto then JsHeap.newObjectWithPrototype proto else JsHeap.newObject()
+            abortSignalCtor signal |> ignore
+            signal
+
+        and abortSignalAbortStatic (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
+            let signal = makeAbortSignal()
+            JsHeap.set signal (JsHeap.nameLiteral "aborted") (JsHeap.bool true) |> ignore
+            JsHeap.set signal (JsHeap.nameLiteral "reason") (if usable reason then reason else JsHeap.stringLiteral "AbortError") |> ignore
+            signal
+
+        and abortSignalTimeoutStatic (_thisArg: JsHeap.Value) (_delayMs: JsHeap.Value) =
+            makeAbortSignal()
+
+        and abortControllerCtor (arrowThis: JsHeap.Value) =
+            let self = arrowThis
+            JsHeap.set self (JsHeap.nameLiteral "signal") (makeAbortSignal()) |> ignore
+            self
+
+        and abortControllerAbort (arrowThis: JsHeap.Value) (reason: JsHeap.Value) =
+            let signal = JsHeap.get arrowThis (JsHeap.nameLiteral "signal")
+            if isObjectLike signal && JsHeap.get signal (JsHeap.nameLiteral "aborted") <> JsHeap.bool true then
+                JsHeap.set signal (JsHeap.nameLiteral "aborted") (JsHeap.bool true) |> ignore
+                JsHeap.set signal (JsHeap.nameLiteral "reason") (if usable reason then reason else JsHeap.stringLiteral "AbortError") |> ignore
+                fire signal (JsHeap.stringLiteral "abort") |> ignore
+            JsHeap.undefined()
+
         and failXhrObject (self: JsHeap.Value) =
             JsHeap.set self (JsHeap.nameLiteral "status") (JsHeap.int 0L) |> ignore
             JsHeap.set self (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
@@ -720,6 +1234,64 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.defineOwnData requestProto (JsHeap.nameLiteral "constructor") requestCtorValue |> ignore
         publish (JsHeap.nameLiteral "Request") requestCtorValue |> ignore
 
+        let readableStreamReaderProto =
+            JsObjectDef.defineDefault<ReadableStreamDefaultReaderBrand> [
+                JsObjectDef.method_ (JsHeap.nameLiteral "read") readableStreamReaderRead
+                JsObjectDef.method_ (JsHeap.nameLiteral "cancel") readableStreamReaderCancel
+                JsObjectDef.method_ (JsHeap.nameLiteral "releaseLock") readableStreamReaderReleaseLock
+            ]
+            |> JsObjectDef.value
+        let readableStreamReaderCtorValue = JsHeap.functionValue readableStreamDefaultReaderCtor (JsHeap.nameLiteral "ReadableStreamDefaultReader")
+        JsHeap.defineOwnData readableStreamReaderCtorValue (JsHeap.nameLiteral "prototype") readableStreamReaderProto |> ignore
+        JsHeap.defineOwnData readableStreamReaderProto (JsHeap.nameLiteral "constructor") readableStreamReaderCtorValue |> ignore
+        publish (JsHeap.nameLiteral "ReadableStreamDefaultReader") readableStreamReaderCtorValue |> ignore
+
+        let readableStreamControllerProto =
+            JsObjectDef.defineDefault<ReadableStreamDefaultControllerBrand> [
+                JsObjectDef.method_ (JsHeap.nameLiteral "enqueue") readableStreamControllerEnqueue
+                JsObjectDef.method_ (JsHeap.nameLiteral "close") readableStreamControllerClose
+                JsObjectDef.method_ (JsHeap.nameLiteral "error") readableStreamControllerError
+            ]
+            |> JsObjectDef.value
+        let readableStreamControllerCtorValue = JsHeap.functionValue readableStreamDefaultControllerCtor (JsHeap.nameLiteral "ReadableStreamDefaultController")
+        JsHeap.defineOwnData readableStreamControllerCtorValue (JsHeap.nameLiteral "prototype") readableStreamControllerProto |> ignore
+        JsHeap.defineOwnData readableStreamControllerProto (JsHeap.nameLiteral "constructor") readableStreamControllerCtorValue |> ignore
+        publish (JsHeap.nameLiteral "ReadableStreamDefaultController") readableStreamControllerCtorValue |> ignore
+
+        let readableStreamProto =
+            JsObjectDef.defineDefault<ReadableStreamBrand> [
+                JsObjectDef.method_ (JsHeap.nameLiteral "getReader") readableStreamGetReader
+                JsObjectDef.method_ (JsHeap.nameLiteral "cancel") readableStreamCancel
+            ]
+            |> JsObjectDef.value
+        let readableStreamCtorValue = JsHeap.functionValue readableStreamCtor (JsHeap.nameLiteral "ReadableStream")
+        JsHeap.defineOwnData readableStreamCtorValue (JsHeap.nameLiteral "prototype") readableStreamProto |> ignore
+        JsHeap.defineOwnData readableStreamProto (JsHeap.nameLiteral "constructor") readableStreamCtorValue |> ignore
+        publish (JsHeap.nameLiteral "ReadableStream") readableStreamCtorValue |> ignore
+
+        let abortSignalProto =
+            JsObjectDef.defineDefault<AbortSignalBrand> [
+                JsObjectDef.method_ (JsHeap.nameLiteral "addEventListener") xhrAddEventListener
+                JsObjectDef.method_ (JsHeap.nameLiteral "removeEventListener") xhrRemoveEventListener
+            ]
+            |> JsObjectDef.value
+        let abortSignalCtorValue = JsHeap.functionValue abortSignalCtor (JsHeap.nameLiteral "AbortSignal")
+        JsHeap.defineOwnData abortSignalCtorValue (JsHeap.nameLiteral "prototype") abortSignalProto |> ignore
+        JsHeap.defineOwnData abortSignalProto (JsHeap.nameLiteral "constructor") abortSignalCtorValue |> ignore
+        JsHeap.defineOwnData abortSignalCtorValue (JsHeap.nameLiteral "abort") (JsHeap.functionValue abortSignalAbortStatic (JsHeap.nameLiteral "AbortSignal.abort")) |> ignore
+        JsHeap.defineOwnData abortSignalCtorValue (JsHeap.nameLiteral "timeout") (JsHeap.functionValue abortSignalTimeoutStatic (JsHeap.nameLiteral "AbortSignal.timeout")) |> ignore
+        publish (JsHeap.nameLiteral "AbortSignal") abortSignalCtorValue |> ignore
+
+        let abortControllerProto =
+            JsObjectDef.defineDefault<AbortControllerBrand> [
+                JsObjectDef.method_ (JsHeap.nameLiteral "abort") abortControllerAbort
+            ]
+            |> JsObjectDef.value
+        let abortControllerCtorValue = JsHeap.functionValue abortControllerCtor (JsHeap.nameLiteral "AbortController")
+        JsHeap.defineOwnData abortControllerCtorValue (JsHeap.nameLiteral "prototype") abortControllerProto |> ignore
+        JsHeap.defineOwnData abortControllerProto (JsHeap.nameLiteral "constructor") abortControllerCtorValue |> ignore
+        publish (JsHeap.nameLiteral "AbortController") abortControllerCtorValue |> ignore
+
         let responseProto =
             JsObjectDef.defineDefault<ResponseBrand> [
                 JsObjectDef.method_ (JsHeap.nameLiteral "text") responseText
@@ -808,6 +1380,14 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let lenValue = JsHeap.get value (JsHeap.nameLiteral "length")
             if JsHeap.kind lenValue = JsHeap.ValueKind.number then JsHeap.intValue lenValue else -1L
 
+        and intProperty (obj: JsHeap.Value) (name: JsHeap.Name) =
+            let value = JsHeap.get obj name
+            if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
+
+        and intHidden (obj: JsHeap.Value) (slot: int64) =
+            let value = JsHeap.hiddenGet obj slot
+            if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
+
         and ensureGlobalAliases () =
             let globalObj = JsHeap.globalThis()
             JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "window") globalObj |> ignore
@@ -840,6 +1420,23 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let obj = if isObjectLike proto then JsHeap.newObjectWithPrototype proto else JsHeap.newObject()
             let result = JsHeap.call2 ctor obj arg0 arg1
             if isObjectLike result then result else obj
+
+        and makeReadableStreamFromLazyBody (owner: JsHeap.Value) =
+            let streamCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "ReadableStream")
+            let stream =
+                if isFunction streamCtor then
+                    construct1 streamCtor (JsHeap.undefined())
+                else
+                    JsHeap.newObject()
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamQueue") (JsHeap.newArray 0L) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamIndex") (JsHeap.int 0L) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamClosed") (JsHeap.bool true) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamError") (JsHeap.undefined()) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamReader") (JsHeap.undefined()) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamOwner") owner |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "__browserReadableStreamLazyBody") (JsHeap.bool true) |> ignore
+            JsHeap.set stream (JsHeap.nameLiteral "locked") (JsHeap.bool false) |> ignore
+            stream
 
         and makeTypeError (message: JsHeap.Value) =
             let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "TypeError")
@@ -1036,6 +1633,17 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let chain = HostBuffer.ofInt chainId
             let len = HostBuffer.length chain
             let mutable out = JsHeap.stringLiteral ""
+            let mutable chunk = JsHeap.stringLiteral ""
+            let mutable chunkUnits = 0L
+            let flushChunk () =
+                if chunkUnits > 0L then
+                    out <- JsHeap.concat out chunk
+                    chunk <- JsHeap.stringLiteral ""
+                    chunkUnits <- 0L
+            let appendCodeUnit code =
+                chunk <- JsHeap.concat chunk (fromCodeUnit code)
+                chunkUnits <- chunkUnits + 1L
+                if chunkUnits >= 1024L then flushChunk()
             let mutable i = 0L
             while i < len do
                 let b0 = HostBuffer.byteAt chain i
@@ -1062,14 +1670,31 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
                 if cp > 65535L then
                     let scalar = cp - 65536L
-                    out <- JsHeap.concat out (fromCodeUnit (55296L + (scalar >>> 10)))
-                    out <- JsHeap.concat out (fromCodeUnit (56320L + (scalar &&& 1023L)))
+                    appendCodeUnit (55296L + (scalar >>> 10))
+                    appendCodeUnit (56320L + (scalar &&& 1023L))
                 else
-                    out <- JsHeap.concat out (fromCodeUnit cp)
-            HostBuffer.release chain |> ignore
+                    appendCodeUnit cp
+            flushChunk()
+            HostFetch.releaseBodyChain chain |> ignore
             out
 
-        and makeResponseFromChain (url: JsHeap.Value) (status: int64) (contentType: JsHeap.Value) (chainId: int64) =
+        and completionFetchId (completion: JsHeap.Value) =
+            intHidden completion JsHeap.HiddenSlot.fetchCompletionId
+
+        and completionStatus (completion: JsHeap.Value) =
+            intHidden completion JsHeap.HiddenSlot.fetchCompletionStatus
+
+        and completionBodyChainId (completion: JsHeap.Value) =
+            intHidden completion JsHeap.HiddenSlot.fetchCompletionBodyChain
+
+        and completionPayloadText (completion: JsHeap.Value) =
+            JsHeap.hiddenGet completion JsHeap.HiddenSlot.fetchCompletionPayloadText
+
+        and makeResponseFromCompletion (entry: JsHeap.Value) (completion: JsHeap.Value) =
+            let url = JsHeap.get entry (JsHeap.nameLiteral "url")
+            let status = completionStatus completion
+            let contentType = completionPayloadText completion
+            let chainId = completionBodyChainId completion
             let headers = JsHeap.newObject()
             JsHeap.setByValue headers (JsHeap.stringLiteral "content-type") (contentTypeOrDefault contentType) |> ignore
             let init = JsHeap.newObject()
@@ -1077,18 +1702,27 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.set init (JsHeap.nameLiteral "statusText") (if status >= 200L && status < 300L then JsHeap.stringLiteral "OK" else JsHeap.stringLiteral "Error") |> ignore
             JsHeap.set init (JsHeap.nameLiteral "url") url |> ignore
             JsHeap.set init (JsHeap.nameLiteral "headers") headers |> ignore
-            let body = if chainId > 0L then chainToTextAndRelease chainId else JsHeap.stringLiteral ""
             let responseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Response")
-            if isFunction responseCtor then
-                construct2 responseCtor body init
+            let response =
+                if isFunction responseCtor then
+                    construct2 responseCtor (JsHeap.stringLiteral "") init
+                else
+                    let fallback = JsHeap.newObject()
+                    JsHeap.hiddenSet fallback JsHeap.HiddenSlot.responseBody (JsHeap.stringLiteral "") |> ignore
+                    JsHeap.hiddenSet fallback JsHeap.HiddenSlot.responseBodyChain (JsHeap.int 0L) |> ignore
+                    JsHeap.set fallback (JsHeap.nameLiteral "status") (JsHeap.int status) |> ignore
+                    JsHeap.set fallback (JsHeap.nameLiteral "statusText") (JsHeap.get init (JsHeap.nameLiteral "statusText")) |> ignore
+                    JsHeap.set fallback (JsHeap.nameLiteral "url") url |> ignore
+                    JsHeap.set fallback (JsHeap.nameLiteral "headers") headers |> ignore
+                    JsHeap.set fallback (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool false) |> ignore
+                    fallback
+            if chainId > 0L then
+                JsHeap.hiddenSet response JsHeap.HiddenSlot.responseBodyChain (JsHeap.int chainId) |> ignore
+                JsHeap.set response (JsHeap.nameLiteral "body") (makeReadableStreamFromLazyBody response) |> ignore
             else
-                let fallback = JsHeap.newObject()
-                JsHeap.hiddenSet fallback JsHeap.HiddenSlot.responseBody body |> ignore
-                JsHeap.set fallback (JsHeap.nameLiteral "status") (JsHeap.int status) |> ignore
-                JsHeap.set fallback (JsHeap.nameLiteral "statusText") (JsHeap.get init (JsHeap.nameLiteral "statusText")) |> ignore
-                JsHeap.set fallback (JsHeap.nameLiteral "url") url |> ignore
-                JsHeap.set fallback (JsHeap.nameLiteral "headers") headers |> ignore
-                fallback
+                JsHeap.hiddenSet response JsHeap.HiddenSlot.responseBodyChain (JsHeap.int 0L) |> ignore
+                JsHeap.hiddenSet response JsHeap.HiddenSlot.responseBody (JsHeap.stringLiteral "") |> ignore
+            response
 
         and eventObject (eventType: JsHeap.Value) (target: JsHeap.Value) =
             let ev = JsHeap.newObject()
@@ -1122,14 +1756,17 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             fire self (JsHeap.stringLiteral "loadend") |> ignore
             JsHeap.undefined()
 
-        and completeXhrFetch (entry: JsHeap.Value) (status: int64) (bodyChainId: int64) (contentType: JsHeap.Value) =
+        and completeXhrFetch (entry: JsHeap.Value) (completion: JsHeap.Value) =
+            let status = completionStatus completion
+            let bodyChainId = completionBodyChainId completion
+            let contentType = completionPayloadText completion
             let self = JsHeap.get entry (JsHeap.nameLiteral "xhr")
             let seqValue = JsHeap.get entry (JsHeap.nameLiteral "xhrSeq")
             let currentSeq = JsHeap.hiddenGet self JsHeap.HiddenSlot.xhrSeq
             if JsHeap.hiddenGet self JsHeap.HiddenSlot.xhrAborted = JsHeap.bool true || seqValue <> currentSeq then
-                if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                if bodyChainId > 0L then HostFetch.releaseBodyChain (HostBuffer.ofInt bodyChainId) |> ignore
             elif status <= 0L then
-                if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                if bodyChainId > 0L then HostFetch.releaseBodyChain (HostBuffer.ofInt bodyChainId) |> ignore
                 failXhrObject self |> ignore
             else
                 JsHeap.set self (JsHeap.nameLiteral "status") (JsHeap.int status) |> ignore
@@ -1140,8 +1777,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.setByValue responseHeaders (JsHeap.stringLiteral "content-type") (contentTypeOrDefault contentType) |> ignore
                 JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrResponseHeaders responseHeaders |> ignore
                 fire self (JsHeap.stringLiteral "readystatechange") |> ignore
-                let response = makeResponseFromChain (JsHeap.get entry (JsHeap.nameLiteral "url")) status contentType bodyChainId
-                let text = JsHeap.hiddenGet response JsHeap.HiddenSlot.responseBody
+                let text = if bodyChainId > 0L then chainToTextAndRelease bodyChainId else JsHeap.stringLiteral ""
                 JsHeap.set self (JsHeap.nameLiteral "responseText") text |> ignore
                 JsHeap.set self (JsHeap.nameLiteral "response") text |> ignore
                 JsHeap.set self (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
@@ -1150,29 +1786,30 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 fire self (JsHeap.stringLiteral "loadend") |> ignore
             JsHeap.undefined()
 
-        and browserFetchComplete (arrowThis: JsHeap.Value) (fetchIdValue: JsHeap.Value) (statusValue: JsHeap.Value) (bodyChainIdValue: JsHeap.Value) (contentType: JsHeap.Value) (errorText: JsHeap.Value) =
-            let fetchId = JsHeap.intValue fetchIdValue
-            let status = JsHeap.intValue statusValue
-            let bodyChainId = JsHeap.intValue bodyChainIdValue
+        and browserFetchComplete (arrowThis: JsHeap.Value) (completion: JsHeap.Value) =
+            let fetchId = completionFetchId completion
+            let status = completionStatus completion
+            let bodyChainId = completionBodyChainId completion
+            let payloadText = completionPayloadText completion
             let entry = JsHeap.getByValue (fetchPending()) (JsHeap.int fetchId)
             if not (usable entry) then
-                if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                if bodyChainId > 0L then HostFetch.releaseBodyChain (HostBuffer.ofInt bodyChainId) |> ignore
             else
                 JsHeap.setByValue (fetchPending()) (JsHeap.int fetchId) (JsHeap.undefined()) |> ignore
                 let xhr = JsHeap.get entry (JsHeap.nameLiteral "xhr")
                 if usable xhr then
-                    completeXhrFetch entry status bodyChainId contentType |> ignore
+                    completeXhrFetch entry completion |> ignore
                 elif status > 0L then
                     let resolve = JsHeap.get entry (JsHeap.nameLiteral "resolve")
                     if isFunction resolve then
-                        JsHeap.call1 resolve (JsHeap.undefined()) (makeResponseFromChain (JsHeap.get entry (JsHeap.nameLiteral "url")) status contentType bodyChainId) |> ignore
+                        JsHeap.call1 resolve (JsHeap.undefined()) (makeResponseFromCompletion entry completion) |> ignore
                     elif bodyChainId > 0L then
-                        HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                        HostFetch.releaseBodyChain (HostBuffer.ofInt bodyChainId) |> ignore
                 else
-                    if bodyChainId > 0L then HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
+                    if bodyChainId > 0L then HostFetch.releaseBodyChain (HostBuffer.ofInt bodyChainId) |> ignore
                     let reject = JsHeap.get entry (JsHeap.nameLiteral "reject")
                     if isFunction reject then
-                        JsHeap.call1 reject (JsHeap.undefined()) (typeErrorText (if usable errorText then errorText else JsHeap.stringLiteral "fetch failed")) |> ignore
+                        JsHeap.call1 reject (JsHeap.undefined()) (typeErrorText (if usable payloadText then payloadText else JsHeap.stringLiteral "fetch failed")) |> ignore
             JsHeap.undefined()
 
         and fetchEntrypoint (arrowThis: JsHeap.Value) (input: JsHeap.Value) (init: JsHeap.Value) =
@@ -1741,9 +2378,15 @@ let ringEventDispatchQuotation : Expr<JsHeap.Value> =
             let contentTypeLen = HostEvent.u16 12L
             let contentType = payloadUtf8 12L
             let errorText = payloadUtf8 (14L + contentTypeLen)
+            let payloadText = if status > 0L then contentType else errorText
             let fetchComplete = HostFetch.completeHandler()
             if isFunction fetchComplete then
-                JsHeap.call5 fetchComplete (JsHeap.undefined()) (JsHeap.int fetchId) (JsHeap.int status) (JsHeap.int bodyChainId) contentType errorText |> ignore
+                let completion = JsHeap.newObject()
+                JsHeap.hiddenSet completion JsHeap.HiddenSlot.fetchCompletionId (JsHeap.int fetchId) |> ignore
+                JsHeap.hiddenSet completion JsHeap.HiddenSlot.fetchCompletionStatus (JsHeap.int status) |> ignore
+                JsHeap.hiddenSet completion JsHeap.HiddenSlot.fetchCompletionBodyChain (JsHeap.int bodyChainId) |> ignore
+                JsHeap.hiddenSet completion JsHeap.HiddenSlot.fetchCompletionPayloadText payloadText |> ignore
+                JsHeap.call1 fetchComplete (JsHeap.undefined()) completion |> ignore
             else
                 HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
         elif typ = 98L then
@@ -1810,9 +2453,15 @@ let networkEventDispatchQuotation : Expr<JsHeap.Value> =
             let contentTypeLen = HostEvent.u16 12L
             let contentType = payloadUtf8 12L
             let errorText = payloadUtf8 (14L + contentTypeLen)
+            let payloadText = if status > 0L then contentType else errorText
             let fetchComplete = HostFetch.completeHandler()
             if isFunction fetchComplete then
-                JsHeap.call5 fetchComplete (JsHeap.undefined()) (JsHeap.int fetchId) (JsHeap.int status) (JsHeap.int bodyChainId) contentType errorText |> ignore
+                let completion = JsHeap.newObject()
+                JsHeap.hiddenSet completion JsHeap.HiddenSlot.fetchCompletionId (JsHeap.int fetchId) |> ignore
+                JsHeap.hiddenSet completion JsHeap.HiddenSlot.fetchCompletionStatus (JsHeap.int status) |> ignore
+                JsHeap.hiddenSet completion JsHeap.HiddenSlot.fetchCompletionBodyChain (JsHeap.int bodyChainId) |> ignore
+                JsHeap.hiddenSet completion JsHeap.HiddenSlot.fetchCompletionPayloadText payloadText |> ignore
+                JsHeap.call1 fetchComplete (JsHeap.undefined()) completion |> ignore
             else
                 HostBuffer.release (HostBuffer.ofInt bodyChainId) |> ignore
         elif typ = 98L then

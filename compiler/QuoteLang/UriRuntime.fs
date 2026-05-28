@@ -161,6 +161,45 @@ let uriGlobalsQuotation : Expr<JsHeap.Value> =
         and decodeURIFn (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             decodeString true (JsHeap.toString value)
 
+        and unescapeString (str: JsHeap.Value) =
+            let len = JsHeap.stringLength str
+            let mutable out = emptyString()
+            let mutable i = 0L
+            while i < len do
+                let code = JsHeap.stringCharCodeAt str i
+                if code = 37L && i + 1L < len then
+                    let marker = JsHeap.stringCharCodeAt str (i + 1L)
+                    if (marker = 117L || marker = 85L) && i + 5L < len then
+                        let h1 = hexValue (JsHeap.stringCharCodeAt str (i + 2L))
+                        let h2 = hexValue (JsHeap.stringCharCodeAt str (i + 3L))
+                        let h3 = hexValue (JsHeap.stringCharCodeAt str (i + 4L))
+                        let h4 = hexValue (JsHeap.stringCharCodeAt str (i + 5L))
+                        if h1 >= 0L && h2 >= 0L && h3 >= 0L && h4 >= 0L then
+                            out <- appendCodeUnit out (((h1 * 16L + h2) * 16L + h3) * 16L + h4)
+                            i <- i + 6L
+                        else
+                            out <- appendCodeUnit out code
+                            i <- i + 1L
+                    elif i + 2L < len then
+                        let h1 = hexValue (JsHeap.stringCharCodeAt str (i + 1L))
+                        let h2 = hexValue (JsHeap.stringCharCodeAt str (i + 2L))
+                        if h1 >= 0L && h2 >= 0L then
+                            out <- appendCodeUnit out (h1 * 16L + h2)
+                            i <- i + 3L
+                        else
+                            out <- appendCodeUnit out code
+                            i <- i + 1L
+                    else
+                        out <- appendCodeUnit out code
+                        i <- i + 1L
+                else
+                    out <- appendCodeUnit out code
+                    i <- i + 1L
+            out
+
+        and unescapeFn (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            unescapeString (JsHeap.toString value)
+
         defineGlobal
             (JsHeap.nameLiteral "encodeURIComponent")
             (JsHeap.functionValue encodeURIComponentFn (JsHeap.nameLiteral "encodeURIComponent"))
@@ -176,6 +215,10 @@ let uriGlobalsQuotation : Expr<JsHeap.Value> =
         defineGlobal
             (JsHeap.nameLiteral "decodeURI")
             (JsHeap.functionValue decodeURIFn (JsHeap.nameLiteral "decodeURI"))
+        |> ignore
+        defineGlobal
+            (JsHeap.nameLiteral "unescape")
+            (JsHeap.functionValue unescapeFn (JsHeap.nameLiteral "unescape"))
         |> ignore
         JsHeap.int 0L
     @>

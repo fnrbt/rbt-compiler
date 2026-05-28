@@ -14,6 +14,8 @@ module JsObjectDef = Js.QuoteLang.JsObjectDef
 
 type NumberConstructorBrand = NumberConstructorBrand
 type NumberPrototypeBrand = NumberPrototypeBrand
+type BigIntConstructorBrand = BigIntConstructorBrand
+type BigIntPrototypeBrand = BigIntPrototypeBrand
 type GlobalNumericBrand = GlobalNumericBrand
 
 let numberGlobalsQuotation : Expr<JsHeap.Value> =
@@ -111,6 +113,25 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 thisArg
             else
                 JsHeap.numberFromFloat64Bits (JsHeap.float64Bits thisArg)
+
+        and bigIntConstructor (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
+            let args = JsArgs.current()
+            if JsArgs.count args = 0L then
+                JsHeap.int 0L
+            else
+                JsHeap.numberFromFloat64Bits (JsHeap.float64Bits (JsArgs.at args 0L))
+
+        and bigIntAsIntN (_thisArg: JsHeap.Value) (_bits: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
+
+        and bigIntAsUintN (_thisArg: JsHeap.Value) (_bits: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.numberFromFloat64Bits (JsHeap.float64Bits value)
+
+        and bigIntToString (thisArg: JsHeap.Value) =
+            JsHeap.toString thisArg
+
+        and bigIntValueOf (thisArg: JsHeap.Value) =
+            JsHeap.numberFromFloat64Bits (JsHeap.float64Bits thisArg)
 
         and isWhitespace (code: int64) =
             code = 32L || code = 9L || code = 10L || code = 13L || code = 12L || code = 11L
@@ -328,6 +349,52 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
             |> ignore
 
             publishValue globalObj (JsHeap.nameLiteral "Number") numberCtor |> ignore
+
+        let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
+        let objectProto = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
+        let bigIntProto =
+            if isUndefinedOrNull objectProto then
+                JsHeap.newObject()
+            else
+                JsHeap.newObjectWithPrototype objectProto
+        let bigIntCtor = JsHeap.functionValue bigIntConstructor (JsHeap.nameLiteral "BigInt")
+        JsObjectDef.ofValue<BigIntConstructorBrand> bigIntCtor
+        |> JsObjectDef.defineProperty
+            (JsHeap.nameLiteral "prototype")
+            bigIntProto
+            false
+            false
+            false
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "asIntN")
+            (JsHeap.nameLiteral "BigInt.asIntN")
+            bigIntAsIntN
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "asUintN")
+            (JsHeap.nameLiteral "BigInt.asUintN")
+            bigIntAsUintN
+        |> JsObjectDef.value
+        |> ignore
+
+        JsObjectDef.ofValue<BigIntPrototypeBrand> bigIntProto
+        |> JsObjectDef.defineProperty
+            (JsHeap.nameLiteral "constructor")
+            bigIntCtor
+            true
+            false
+            true
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "toString")
+            (JsHeap.nameLiteral "BigInt.prototype.toString")
+            bigIntToString
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "valueOf")
+            (JsHeap.nameLiteral "BigInt.prototype.valueOf")
+            bigIntValueOf
+        |> JsObjectDef.value
+        |> ignore
+
+        publishValue globalObj (JsHeap.nameLiteral "BigInt") bigIntCtor |> ignore
 
         publishValue globalObj (JsHeap.nameLiteral "NaN") (JsHeap.numberFromFloat64Bits 9221120237041090560L) |> ignore
         publishValue globalObj (JsHeap.nameLiteral "Infinity") (JsHeap.numberFromFloat64Bits 9218868437227405312L) |> ignore

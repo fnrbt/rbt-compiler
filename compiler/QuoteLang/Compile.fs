@@ -395,10 +395,19 @@ let private decodeSmiExpr (value: HL.Expr) =
     let signExt = HL.Op(IShr W64, [signExt; intLit 32L])
     HL.Op(IShr W64, [signExt; intLit 3L])
 
+let private jsStringHeaderConst (len: int) =
+    1L ||| (int64 len <<< 8)
+
+let private jsStringHeaderExpr (len: HL.Expr) =
+    HL.Op(IOr W64, [intLit 1L; HL.Op(IShl W64, [len; intLit 8L])])
+
+let private jsStringLengthFromHeaderExpr (header: HL.Expr) =
+    HL.Op(IShrU W64, [header; intLit 8L])
+
 let private stringFromCodeUnitExpr (code: HL.Expr) =
     let v = freshIdent "__js_string_char"
     let charRef = HL.Var v
-    let header = 0x4201L ||| (1L <<< 16)
+    let header = jsStringHeaderConst 1
     let storeHeader = HL.Store(W32, charRef, HL.Lit(HL.LInt header))
     let storeCodeUnit = HL.Store(W16, HL.Op(IAdd W64, [charRef; intLit 4L]), code)
     let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [charRef; intLit 8L])])
@@ -416,7 +425,7 @@ let private jsRuntimeStringLiteralExpr (s: string) =
     let len = chars.Length
     let stringId = freshIdent "__js_string_lit"
     let stringRef = HL.Var stringId
-    let header = 0x4201L ||| (int64 len <<< 16)
+    let header = jsStringHeaderConst len
     let stores =
         [
             yield HL.Store(W32, stringRef, intLit header)
@@ -684,26 +693,18 @@ let private callProtectedFunctionExpr fn thisArg argsArray =
 let private callFunctionWithArgListExpr fn thisArg args =
     let argsId = freshIdent "__js_call_args"
     let argsRef = HL.Var argsId
-    let writes =
-        args
-        |> List.mapi (fun i arg ->
-            HL.Builtin("arr_set", [argsRef; mkSmiExpr (intLit (int64 i)); arg]))
     HL.Let(
         [argsId],
-        HL.Builtin("arr_alloc", [mkSmiExpr (intLit (int64 args.Length))]),
-        HL.seqList (writes @ [callFunctionExpr fn thisArg argsRef]))
+        HL.JsNewArray args,
+        callFunctionExpr fn thisArg argsRef)
 
 let private callProtectedFunctionWithArgListExpr fn thisArg args =
     let argsId = freshIdent "__js_call_args"
     let argsRef = HL.Var argsId
-    let writes =
-        args
-        |> List.mapi (fun i arg ->
-            HL.Builtin("arr_set", [argsRef; mkSmiExpr (intLit (int64 i)); arg]))
     HL.Let(
         [argsId],
-        HL.Builtin("arr_alloc", [mkSmiExpr (intLit (int64 args.Length))]),
-        HL.seqList (writes @ [callProtectedFunctionExpr fn thisArg argsRef]))
+        HL.JsNewArray args,
+        callProtectedFunctionExpr fn thisArg argsRef)
 
 let private isFSharpListCase (caseInfo: UnionCaseInfo) =
     let declaring = caseInfo.DeclaringType
@@ -2457,6 +2458,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (chainImp, _, env'') = compileExpr env' chainExpr
         (HL.Builtin("browser_fetch_message_chain", [mkSmiExpr requestImp; mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env'')
 
+    | Call(None, mi, [chainExpr]) when isModuleCall "HostFetch" mi && mi.Name = "retainBodyChain" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        (HL.Builtin("browser_fetch_body_retain", [mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [chainExpr]) when isModuleCall "HostFetch" mi && mi.Name = "releaseBodyChain" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        (HL.Builtin("browser_fetch_body_release", [mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env')
+
     | Call(None, mi, []) when isModuleCall "HostFetch" mi && mi.Name = "responseFactory" ->
         (HL.Builtin("browser_fetch_response_factory_get", []), TInt64, env)
 
@@ -2936,6 +2945,31 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (valueChainImp, _, env''') = compileExpr env'' valueChainExpr
         (HL.Builtin("browser_dom_set_style", [mkSmiExpr nodeImp; mkSmiExpr nameChainImp; mkSmiExpr valueChainImp]) |> decodeSmiExpr, TInt64, env''')
 
+    | Call(None, mi, []) when isModuleCall "HostDom" mi && mi.Name = "mediaMseCreate" ->
+        (HL.Builtin("browser_media_mse_create", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, [nodeExpr; mseIdExpr]) when isModuleCall "HostDom" mi && mi.Name = "mediaMseAttach" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (mseIdImp, _, env'') = compileExpr env' mseIdExpr
+        (HL.Builtin("browser_media_mse_attach", [mkSmiExpr nodeImp; mkSmiExpr mseIdImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [mseIdExpr; bytesExpr]) when isModuleCall "HostDom" mi && mi.Name = "mediaMseAppend" ->
+        let (mseIdImp, _, env') = compileExpr env mseIdExpr
+        let (bytesImp, _, env'') = compileExpr env' bytesExpr
+        (HL.Builtin("browser_media_mse_append", [mkSmiExpr mseIdImp; mkSmiExpr bytesImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [mseIdExpr]) when isModuleCall "HostDom" mi && mi.Name = "mediaMseEnd" ->
+        let (mseIdImp, _, env') = compileExpr env mseIdExpr
+        (HL.Builtin("browser_media_mse_end", [mkSmiExpr mseIdImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "mediaPlay" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_media_play", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "mediaPause" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("browser_media_pause", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
+
     // ========================================================================
     // HostCanvas module: primitive canvas context handles and draw commands
     // ========================================================================
@@ -3000,6 +3034,18 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [preferredKindExpr]) when isModuleCall "HostTimer" mi && mi.Name = "takeDueTimer" ->
         let (preferredKindImp, _, env') = compileExpr env preferredKindExpr
         (HL.Builtin("browser_host_timer_take_due", [mkSmiExpr preferredKindImp]) |> decodeSmiExpr, TInt64, env')
+
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "asyncReady" ->
+        (HL.Builtin("browser_host_async_ready", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, [timerIdExpr; kindExpr]) when isModuleCall "HostTimer" mi && mi.Name = "callbackEnter" ->
+        let (timerIdImp, _, env') = compileExpr env timerIdExpr
+        let (kindImp, _, env'') = compileExpr env' kindExpr
+        (HL.Builtin("browser_host_timer_callback_enter", [mkSmiExpr timerIdImp; mkSmiExpr kindImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [timerIdExpr]) when isModuleCall "HostTimer" mi && mi.Name = "callbackLeave" ->
+        let (timerIdImp, _, env') = compileExpr env timerIdExpr
+        (HL.Builtin("browser_host_timer_callback_leave", [mkSmiExpr timerIdImp]) |> decodeSmiExpr, TInt64, env')
 
     | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "microtaskCheckpoint" ->
         (HL.Builtin("microtask_checkpoint", []), TInt64, env)
@@ -3717,12 +3763,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (hdrImp, _, env') = compileExpr env hdrExpr
         (HL.Load(W8, hdrImp), TInt32, env')  // Tag is byte 0 of packed header
 
-    // JsString.length: Ptr<JsStringHeader> -> int32 (bits 16-31 of packed header)
+    // JsString.length: Ptr<JsStringHeader> -> int32 (bits 8-31 of packed header)
     | Call(None, mi, [hdrExpr]) when mi.Name = "length" && mi.DeclaringType.Name = "JsString" ->
         requireTypedPointerMemory "JsString.length"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let headerWord = HL.Load(W32, hdrImp)  // Packed header at offset 0
-        (HL.Op(IShrU W64, [headerWord; HL.Lit (HL.LInt 16L)]), TInt32, env')
+        (HL.Op(IShrU W64, [headerWord; HL.Lit (HL.LInt 8L)]), TInt32, env')
 
     // JsNumber.header: int64 -> Ptr<JsNumberHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsNumber" ->
@@ -3922,10 +3968,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (argImp, _, env') = compileExpr env arg
         (HL.Op(IAdd W64, [zext32To64 argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
 
-    // Str.length: int64 → int64 (upper 16 bits of header at offset 0)
+    // Str.length: int64 -> int64 (bits 8-31 of header at offset 0)
     | Call(None, mi, [arg]) when mi.Name = "length" && mi.DeclaringType.Name = "Str" ->
         let (argImp, _, env') = compileExpr env arg
-        (HL.Op(IShrU W64, [HL.Load(W32, argImp); HL.Lit (HL.LInt 16L)]), TInt64, env')
+        (jsStringLengthFromHeaderExpr (HL.Load(W32, argImp)), TInt64, env')
 
     // Str.get: int64 → int64 → int64 (load16 at offset 4 + i*2)
     | Call(None, mi, [sExpr; iExpr]) when mi.Name = "get" && mi.DeclaringType.Name = "Str" ->
@@ -3948,8 +3994,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [lenExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Str" ->
         let (lenImp, _, env') = compileExpr env lenExpr
         let v = "__str_alloc"
-        // header = tag(1) | magic(0x42<<8) | (len << 16)
-        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4201L); HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])])
+        // header = tag(1) | (len << 8)
+        let header = jsStringHeaderExpr lenImp
         (HL.Let([Ident.gen v], HL.Builtin("AllocPtr", []),
             HL.Seq(HL.Store(W32, HL.Var (Ident.gen v), header),
                 HL.Var (Ident.gen v))), TInt64, env')
@@ -3957,8 +4003,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // Str.finish: int64 → int64 (read len from uniform header, align(4+len*2), bump alloc, return offset)
     | Call(None, mi, [sExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Str" ->
         let (sImp, _, env') = compileExpr env sExpr
-        // len = load32(s) >>> 16; total = 4 + len*2; aligned = (total+7) & ~7; allocPtrSet(s+aligned); s - heapBase
-        let len = HL.Op(IShrU W64, [HL.Load(W32, sImp); HL.Lit (HL.LInt 16L)])
+        // len = load32(s) >>> 8; total = 4 + len*2; aligned = (total+7) & ~7; allocPtrSet(s+aligned); s - heapBase
+        let len = jsStringLengthFromHeaderExpr (HL.Load(W32, sImp))
         let byteLen = HL.Op(IShl W64, [len; HL.Lit (HL.LInt 1L)])
         let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); byteLen])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
@@ -3999,7 +4045,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let len = chars.Length
         let v = "__str_lit"
         // allocPtr, write uniform header, write each code unit (W16), align, bump, return offset
-        let header = 0x4201L ||| (int64 len <<< 16)  // tag=1 | magic=0x42 | slotCount=len
+        let header = jsStringHeaderConst len
         let stores = [
             yield HL.Store(W32, HL.Var (Ident.gen v), HL.Lit (HL.LInt header))  // uniform header
             for i = 0 to len - 1 do
@@ -4035,14 +4081,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                     HL.Seq(HL.Set(Ident.gen iVar, HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); HL.Lit (HL.LInt 1L)])),
                         HL.Continue 0)),
                 HL.Break(0, []))
-        let readLen = HL.Op(IShrU W64, [HL.Load(W32, HL.Var (Ident.gen v)); HL.Lit (HL.LInt 16L)])
+        let readLen = jsStringLengthFromHeaderExpr (HL.Load(W32, HL.Var (Ident.gen v)))
         let byteLen = HL.Op(IShl W64, [readLen; HL.Lit (HL.LInt 1L)])
         let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); byteLen])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var (Ident.gen v); aligned])])
         let offset = HL.Op(ISub W64, [HL.Var (Ident.gen v); HL.Builtin("HeapBase", [])])
-        // header = tag(1) | magic(0x42<<8) | (len << 16)
-        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4201L); HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 16L)])])
+        // header = tag(1) | (len << 8)
+        let header = jsStringHeaderExpr lenImp
         (HL.Let([Ident.gen v], HL.Builtin("AllocPtr", []),
             HL.Seq(HL.Store(W32, HL.Var (Ident.gen v), header),
                 HL.Let([Ident.gen iVar], HL.Lit (HL.LInt 0L),
@@ -4098,8 +4144,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                                 HL.Seq(HL.Set(Ident.gen iVar, HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); lit 1L])),
                                     HL.Continue 0))))),
                 HL.Break(0, []))
-        let sLen = HL.Op(IShrU W64, [HL.Load(W32, sImp); lit 16L])
-        let srLen = HL.Op(IShrU W64, [HL.Load(W32, searchImp); lit 16L])
+        let sLen = HL.Op(IShrU W64, [HL.Load(W32, sImp); lit 8L])
+        let srLen = HL.Op(IShrU W64, [HL.Load(W32, searchImp); lit 8L])
         (HL.Let([Ident.gen foundVar], lit -1L,
             HL.Let([Ident.gen iVar], fromImp,
                 HL.Let([Ident.gen kVar], lit 0L,
@@ -4112,7 +4158,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [codeExpr]) when mi.Name = "char" && mi.DeclaringType.Name = "Str" ->
         let (codeImp, _, env') = compileExpr env codeExpr
         let v = "__str_char"
-        let header = 0x4201L ||| (1L <<< 16)  // tag=1, magic=0x42, slotCount=1
+        let header = jsStringHeaderConst 1
         let storeHeader = HL.Store(W32, HL.Var (Ident.gen v), HL.Lit (HL.LInt header))
         let storeCodeUnit = HL.Store(W16, HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 4L)]), codeImp)
         let bump = HL.Builtin("AllocPtrSet", [HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Lit (HL.LInt 8L)])])  // 4+2 aligned to 8

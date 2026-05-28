@@ -9,6 +9,33 @@ open Js.Asm.Memory
 
 /// Simple JIT compiler (W^X compliant via dual mapping)
 type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
+    static let execIntervalCapacity = 65536
+    // Keep generated-code interval metadata out of the 0x500... heap/stable-data
+    // address family. fn_apply and indirect-call guards bake these addresses into
+    // JIT code, so they must be stable across snapshot reloads, but they must not
+    // sit near heap-relative values that generated code may accidentally treat as
+    // ordinary JS object storage.
+    static let execIntervalCountPtr = StableAlloc.allocFixed 0x530000000000L 8
+    static let execIntervalTable = StableAlloc.allocFixed 0x530000100000L (execIntervalCapacity * 16)
+    static let execIntervalSync = obj()
+    static let mutable execIntervalCount = 0
+    static do Marshal.WriteInt64(execIntervalCountPtr, 0L)
+
+    static let registerExecInterval (startAddr: int64) (byteLength: int) =
+        if byteLength > 0 then
+            lock execIntervalSync (fun () ->
+                if execIntervalCount < execIntervalCapacity then
+                    let slot = execIntervalTable + nativeint (execIntervalCount * 16)
+                    Marshal.WriteInt64(slot, startAddr)
+                    Marshal.WriteInt64(slot + nativeint 8, startAddr + int64 byteLength)
+                    execIntervalCount <- execIntervalCount + 1
+                    Marshal.WriteInt64(execIntervalCountPtr, int64 execIntervalCount))
+
+    static let resetExecIntervals () =
+        lock execIntervalSync (fun () ->
+            execIntervalCount <- 0
+            Marshal.WriteInt64(execIntervalCountPtr, 0L))
+
     let segments = ResizeArray<DualMappedRegion>()
     let syncRoot = obj()
     let mutable activeSegment = 0
@@ -17,9 +44,9 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
         if List.isEmpty segmentSizes then
             segments.Add(new DualMappedRegion(regionSize))
         else
-            // Snapshot path: pre-allocate each saved segment at its original
-            // exec base so absolute JIT addresses (function-object pointers,
-            // call targets baked at compile time) survive reload.
+            // Snapshot/restore path: callers may pass a desired base for
+            // fixed-address segments, but relocatable snapshots pass zero and
+            // patch embedded JIT addresses after mapping.
             for (sz, desiredBase) in segmentSizes do
                 segments.Add(new DualMappedRegion(sz, desiredBase))
         activeSegment <- segments.Count - 1
@@ -41,7 +68,14 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
                 printedBase <- true
             let startOffset = seg.Position
             let execAddr = seg.Write(code)
+            registerExecInterval (int64 execAddr) code.Length
             (seg, startOffset, execAddr))
+
+    static member ExecIntervalTableAddress : nativeint = execIntervalTable
+    static member ExecIntervalCountAddress : nativeint = execIntervalCountPtr
+    static member RegisterExecInterval(startAddr: int64, byteLength: int) =
+        registerExecInterval startAddr byteLength
+    static member ResetExecIntervals() = resetExecIntervals ()
 
     /// Plain constructor: kernel chooses the segment address.
     new(regionSize: int) = new JitCompiler(regionSize, [])

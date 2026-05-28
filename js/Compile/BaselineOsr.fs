@@ -29,6 +29,8 @@ type OsrPointInfo = {
     FunctionName: string
     FunctionIndex: int option
     Kind: OsrPointKind
+    CanonicalAwaitSiteId: int option
+    CanonicalAwaitSiteOrdinal: int option
     Locals: string list
     Captures: string list
     Parameters: string list
@@ -39,12 +41,34 @@ type OsrPointInfo = {
     CanonicalPending: FrameSlotOrigin option
     CanonicalResume: FrameSlotOrigin option
     IsAsyncFunction: bool
+    AwaitResume: AwaitResumeDescriptor option
+}
+
+and AwaitResumeDescriptor = {
+    EnclosingFunction: string option
+    CanonicalSiteId: int option
+    CanonicalSiteOrdinal: int option
+    ContinuationName: string
+    ContinuationFuncTableIndex: int
+    AwaitPendingOrigin: FrameSlotOrigin option
+    EnclosingEnvCaptureCount: int option
+    EnclosingEnvResumeSlots: int list option
+    CaptureOrigins: FrameSlotOrigin list
+    HasEnvParam: bool
+    ContinuationUserParamCount: int
 }
 
 let private osrPoints = Dictionary<int, OsrPointInfo>()
 let mutable private nextOsrPointId = 1
-let private jsirFrameSafepointsByFunction = Dictionary<string, Js.Compile.JsIRFrameState.Safepoint list>()
+let private jsirAwaitSitesByFunction = Dictionary<string, Js.Compile.JsIRFrameState.AwaitSite list>()
 let private jsirFrameSafepointCursor = Dictionary<string, int>()
+let private awaitResumeDescriptorsBySite = Dictionary<int, AwaitResumeDescriptor>()
+let private awaitResumeDescriptorsByFunction = Dictionary<string, AwaitResumeDescriptor list>()
+let private awaitResumeDescriptorCursor = Dictionary<string, int>()
+let private awaitResumeDescriptorResolverAttemptsBySite = HashSet<int>()
+let private awaitResumeDescriptorResolverAttemptsByFunction = HashSet<string>()
+let mutable private awaitResumeDescriptorResolver : (int option -> int option -> AwaitResumeDescriptor list) option = None
+let mutable private awaitResumeDescriptorMaterializations = 0
 
 let private buildOsrFrameSlots (parameters: string list) (locals: string list) (captures: string list) (evalDepth: int) (canonicalEvalStack: FrameSlotOrigin list) (controlDepth: int) (canonicalControlStack: FrameSlotOrigin list) =
     [ yield { Kind = OsrThisSlot; Name = Some "this"; Origin = FrameThis }
@@ -75,43 +99,124 @@ let updateOsrPointEvalDepth (id: int) (evalDepth: int) =
         osrPoints.[id] <- info'
     | _ -> ()
 
-let private tryTakeCanonicalSafepoint (functionName: string) =
-    match jsirFrameSafepointsByFunction.TryGetValue functionName with
-    | true, points when points.Length > 0 ->
+let private tryTakeCanonicalAwaitSite (functionName: string) =
+    match jsirAwaitSitesByFunction.TryGetValue functionName with
+    | true, sites when sites.Length > 0 ->
         let idx = match jsirFrameSafepointCursor.TryGetValue functionName with true, v -> v | _ -> 0
         jsirFrameSafepointCursor.[functionName] <- idx + 1
-        if idx < points.Length then Some points.[idx] else None
+        if idx < sites.Length then Some sites.[idx] else None
     | _ -> None
 
+let private addAwaitResumeDescriptors (descriptors: AwaitResumeDescriptor list) =
+    descriptors
+    |> List.iter (fun descriptor ->
+        descriptor.CanonicalSiteId
+        |> Option.iter (fun siteId -> awaitResumeDescriptorsBySite.[siteId] <- descriptor))
+    descriptors
+    |> List.groupBy (fun d -> d.EnclosingFunction)
+    |> List.iter (fun (fn, items) ->
+        match fn with
+        | Some name -> awaitResumeDescriptorsByFunction.[name] <- items
+        | None -> ())
+
+let private tryLookupAwaitResumeDescriptor (functionName: string) (canonicalSite: Js.Compile.JsIRFrameState.AwaitSite option) =
+    let bySite =
+        match canonicalSite with
+        | Some site ->
+            match awaitResumeDescriptorsBySite.TryGetValue site.SiteId with
+            | true, descriptor -> Some descriptor
+            | _ -> None
+        | None -> None
+    match bySite with
+    | Some descriptor -> Some descriptor
+    | None ->
+        let byFunction =
+            match awaitResumeDescriptorsByFunction.TryGetValue functionName with
+            | true, descriptors when descriptors.Length > 0 ->
+                let idx = match awaitResumeDescriptorCursor.TryGetValue functionName with true, v -> v | _ -> 0
+                awaitResumeDescriptorCursor.[functionName] <- idx + 1
+                if idx < descriptors.Length then Some descriptors.[idx] else None
+            | _ -> None
+        byFunction
+
+let private maybeMaterializeAwaitResumeDescriptors (functionName: string) (canonicalSite: Js.Compile.JsIRFrameState.AwaitSite option) =
+    match awaitResumeDescriptorResolver with
+    | None -> ()
+    | Some resolver ->
+        let siteId = canonicalSite |> Option.map (fun site -> site.SiteId)
+        let siteOrdinal = canonicalSite |> Option.map (fun site -> site.Ordinal)
+        let shouldResolve =
+            match siteId with
+            | Some id -> awaitResumeDescriptorResolverAttemptsBySite.Add id
+            | None -> awaitResumeDescriptorResolverAttemptsByFunction.Add functionName
+        if shouldResolve then
+            let descriptors = resolver siteId siteOrdinal
+            awaitResumeDescriptorMaterializations <- awaitResumeDescriptorMaterializations + 1
+            addAwaitResumeDescriptors descriptors
+
+let private tryTakeAwaitResumeDescriptor (functionName: string) (canonicalSite: Js.Compile.JsIRFrameState.AwaitSite option) =
+    match tryLookupAwaitResumeDescriptor functionName canonicalSite with
+    | Some descriptor -> Some descriptor
+    | None ->
+        maybeMaterializeAwaitResumeDescriptors functionName canonicalSite
+        tryLookupAwaitResumeDescriptor functionName canonicalSite
+
+let clearAwaitResumeDescriptors () =
+    awaitResumeDescriptorsBySite.Clear()
+    awaitResumeDescriptorsByFunction.Clear()
+    awaitResumeDescriptorCursor.Clear()
+    awaitResumeDescriptorResolverAttemptsBySite.Clear()
+    awaitResumeDescriptorResolverAttemptsByFunction.Clear()
+    awaitResumeDescriptorResolver <- None
+    awaitResumeDescriptorMaterializations <- 0
+
+let seedAwaitResumeDescriptors (descriptors: AwaitResumeDescriptor list) =
+    clearAwaitResumeDescriptors()
+    addAwaitResumeDescriptors descriptors
+
+let seedLazyAwaitResumeDescriptors (resolver: int option -> int option -> AwaitResumeDescriptor list) =
+    clearAwaitResumeDescriptors()
+    awaitResumeDescriptorResolver <- Some resolver
+
+let getAwaitResumeDescriptorCount () =
+    awaitResumeDescriptorsBySite.Count
+
+let getAwaitResumeDescriptorMaterializationCount () =
+    awaitResumeDescriptorMaterializations
+
 let clearJsIrFrameSafepoints () =
-    jsirFrameSafepointsByFunction.Clear()
+    jsirAwaitSitesByFunction.Clear()
     jsirFrameSafepointCursor.Clear()
 
-let seedJsIrFrameSafepoints (program: Program) =
+let seedJsIrAwaitSites (jsir: Js.Compile.JsIR.Program) =
     clearJsIrFrameSafepoints()
     try
-        let jsir = Js.Compile.JsAstToJsIR.compileProgram program
-        let byFn = Js.Compile.JsIRFrameState.collectFunctionSafepoints jsir
-        for KeyValue(name, points) in byFn do
-            jsirFrameSafepointsByFunction.[name] <- points
+        let byFn = Js.Compile.JsIRFrameState.collectAwaitSites jsir
+        for KeyValue(name, sites) in byFn do
+            jsirAwaitSitesByFunction.[name] <- sites
         match Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") with
         | "1" ->
-            for KeyValue(name, points) in byFn do
-                for p in points do
-                    eprintfn "[baseline-osr-jsir-frame] fn=%s %s" name (Js.Compile.JsIRFrameState.formatSafepoint p)
+            for KeyValue(_, sites) in byFn do
+                for site in sites do
+                    eprintfn "[baseline-osr-jsir-frame] %s" (Js.Compile.JsIRFrameState.formatAwaitSite site)
         | _ -> ()
     with ex ->
         if Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
             eprintfn "[baseline-osr-jsir-frame] unavailable: %s" ex.Message
 
+let seedJsIrFrameSafepoints (program: Program) =
+    seedJsIrAwaitSites (Js.Compile.JsAstToJsIR.compileProgram program)
+
 let registerOsrPoint kind functionName functionIndex locals captures parameters evalDepth isAsyncFunction =
     let id = nextOsrPointId
     nextOsrPointId <- nextOsrPointId + 1
-    let canonical = tryTakeCanonicalSafepoint functionName
-    let canonicalEvalStack = canonical |> Option.map (fun p -> p.EvalStack) |> Option.defaultValue []
-    let canonicalControlStack = canonical |> Option.map (fun p -> p.ControlStack) |> Option.defaultValue []
-    let canonicalPending = canonical |> Option.map (fun p -> p.Pending)
-    let canonicalResume = canonical |> Option.map (fun p -> p.ResumeValue)
+    let canonical = tryTakeCanonicalAwaitSite functionName
+    let canonicalSafepoint = canonical |> Option.map (fun site -> site.Safepoint)
+    let canonicalEvalStack = canonicalSafepoint |> Option.map (fun p -> p.EvalStack) |> Option.defaultValue []
+    let canonicalControlStack = canonicalSafepoint |> Option.map (fun p -> p.ControlStack) |> Option.defaultValue []
+    let canonicalPending = canonicalSafepoint |> Option.map (fun p -> p.Pending)
+    let canonicalResume = canonicalSafepoint |> Option.map (fun p -> p.ResumeValue)
+    let awaitResume = tryTakeAwaitResumeDescriptor functionName canonical
     let evalDepth = requiredEvalDepth canonicalEvalStack canonicalPending canonicalResume evalDepth
     let controlDepth = max 2 canonicalControlStack.Length
     let frameSlots = buildOsrFrameSlots parameters locals captures evalDepth canonicalEvalStack controlDepth canonicalControlStack
@@ -120,6 +225,8 @@ let registerOsrPoint kind functionName functionIndex locals captures parameters 
         FunctionName = functionName
         FunctionIndex = functionIndex
         Kind = kind
+        CanonicalAwaitSiteId = canonical |> Option.map (fun site -> site.SiteId)
+        CanonicalAwaitSiteOrdinal = canonical |> Option.map (fun site -> site.Ordinal)
         Locals = locals
         Captures = captures
         Parameters = parameters
@@ -130,6 +237,7 @@ let registerOsrPoint kind functionName functionIndex locals captures parameters 
         CanonicalPending = canonicalPending
         CanonicalResume = canonicalResume
         IsAsyncFunction = isAsyncFunction
+        AwaitResume = awaitResume
     }
     osrPoints.[id] <- info
     if Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
@@ -149,3 +257,4 @@ let tryGetOsrPointInfo (id: int) : OsrPointInfo option =
 let clearOsrPoints () =
     osrPoints.Clear()
     nextOsrPointId <- 1
+    clearAwaitResumeDescriptors()

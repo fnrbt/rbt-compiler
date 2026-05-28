@@ -21,6 +21,7 @@ module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 module Low = Js.IR.LowIR
 module Pipeline = Js.IR.Pipeline
+module JIR = Js.Compile.JsIR
 open Js.IR.LowCodeGen
 open Js.IR.Types
 open Js.Asm.Encoding
@@ -31,6 +32,9 @@ module Id = Js.IR.Ident
 let private allocInternedStringLiteral (value: string) =
     let symbol = Js.Runtime.NameSymbols.internName value
     int64 (Js.Runtime.NameSymbols.stringBits symbol)
+
+let private allocPermanentNumberLiteral (value: float) =
+    int64 (Js.Runtime.Heap.get().AllocPermanentNumberValue(value).Bits)
 
 // ============================================================================
 // Baseline JIT Mode Flag
@@ -461,9 +465,14 @@ let private runWithLargeStack (f: unit -> 'T) : 'T =
 let private jitExecutionThreadStackSize = 256 * 1024 * 1024
 
 /// Compile HL.Module through pipeline to CpsProgram
-let private compileModuleToCps (prog: HL.Module) : CpsConvert.CpsProgram =
+let private compileModuleToCpsWithFrameMetadata (seedFrameMetadata: unit -> unit) (prog: HL.Module) : CpsConvert.CpsProgram =
     Js.IR.FrameState.clear()
+    Js.IR.FrameState.clearSeededMetadata()
+    seedFrameMetadata()
     Pipeline.compile prog
+
+let private compileModuleToCps (prog: HL.Module) : CpsConvert.CpsProgram =
+    compileModuleToCpsWithFrameMetadata (fun () -> ()) prog
 
 /// Accumulated timing stats for compilation phases (milliseconds)
 let mutable private timeCps = 0L
@@ -489,9 +498,22 @@ let mutable private lazyDeferredBytes = 0
 let mutable private lazyDeferredModules = 0
 let mutable private lazyCompilations = 0
 let mutable private lastMainModuleCodeSize = 0
+let mutable private lastAwaitResumeDescriptorOriginalNodeCount = 0
+let mutable private lastAwaitResumeDescriptorMaterializedNodeCount = 0
+let mutable private lastAwaitResumeDescriptorCpsFunctionCount = 0
+let mutable private lastAwaitResumeDescriptorLoweredFunctionCount = 0
 let mutable lastCodeBase : int64 = 0L
 let mutable lastLabelOffsets : Map<string, int> = Map.empty
 let allCodeBlocks = System.Collections.Generic.List<int64 * int * Map<string,int>>()
+
+let awaitResumeDescriptorNodeCountsForTesting () =
+    lastAwaitResumeDescriptorOriginalNodeCount, lastAwaitResumeDescriptorMaterializedNodeCount
+
+let awaitResumeDescriptorCpsFunctionCountForTesting () =
+    lastAwaitResumeDescriptorCpsFunctionCount
+
+let awaitResumeDescriptorLoweredFunctionCountForTesting () =
+    lastAwaitResumeDescriptorLoweredFunctionCount
 
 let private lazyDebugTraceTargetLocalOffset () =
     match System.Environment.GetEnvironmentVariable("JS_LAZY_DEBUG_TRACE_LOCAL") with
@@ -572,11 +594,12 @@ let private dumpLinearityAwaitResumeMap (phase: string) (linearProg: Linearity.L
         let line (info: Linearity.AwaitResumeInfo) =
             let fmtOpt = function Some id -> Id.toLabel id | None -> "-"
             let fmtList xs = xs |> List.map Id.toLabel |> String.concat ","
+            let fmtInts xs = xs |> List.map string |> String.concat ","
             let fmtEnv xs = xs |> List.map (fun (id, slot) -> sprintf "%s:%d" (Id.toLabel id) slot) |> String.concat ","
             let fmtOrigin = Js.Compile.JsIRFrameState.formatOrigin
             let fmtOrigins xs = xs |> List.map fmtOrigin |> String.concat ","
             let fmtOriginOpt = function Some o -> fmtOrigin o | None -> "-"
-            sprintf "phase=%s enclosing=%s cont=%s params=[%s] result=%s resultUsed=%b promise=%s pendingOrigin=%s resumeOrigin=%s controlOrigins=[%s] rejectedCont=%s asyncPromise=%s resumeCont=%s env=%b envBindings=[%s] captures=[%s] captureOrigins=[%s] free=[%s] resumeFree=[%s]"
+            sprintf "phase=%s enclosing=%s cont=%s params=[%s] result=%s resultUsed=%b promise=%s pendingOrigin=%s resumeOrigin=%s evalOrigins=[%s] controlOrigins=[%s] rejectedCont=%s asyncPromise=%s resumeCont=%s env=%b envBindings=[%s] resumeEnvSlots=[%s] captures=[%s] captureOrigins=[%s] free=[%s] resumeFree=[%s]"
                 phase
                 (fmtOpt info.EnclosingFunction)
                 (Id.toLabel info.ContName)
@@ -586,12 +609,14 @@ let private dumpLinearityAwaitResumeMap (phase: string) (linearProg: Linearity.L
                 (fmtOpt info.AwaitPromiseVar)
                 (fmtOriginOpt info.AwaitPendingOrigin)
                 (fmtOriginOpt info.AwaitResumeOrigin)
+                (fmtOrigins info.AwaitEvalStack)
                 (fmtOrigins info.AwaitControlStack)
                 (fmtOpt info.RejectedContName)
                 (fmtOpt info.AsyncPromise)
                 (fmtOpt info.ResumeCont)
                 info.HasEnvParam
                 (fmtEnv info.EnvBindings)
+                (fmtInts info.ResumeEnvSlots)
                 (fmtList info.ClosureCaptures)
                 (fmtOrigins info.ClosureCaptureOrigins)
                 (fmtList info.FreeVars)
@@ -648,8 +673,13 @@ let findFuncLabelForAddress (addr: int64) =
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type IndirectCallValidatorDelegate = delegate of int64 -> int64
 
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type FnApplyBadTraceDelegate = delegate of int64 * int64 * int64 * int64 -> int64
+
 let mutable private indirectCallValidatorDelegate: IndirectCallValidatorDelegate = null
 let mutable private indirectCallGCHandle: System.Runtime.InteropServices.GCHandle = Unchecked.defaultof<_>
+let mutable private fnApplyBadTraceDelegate: FnApplyBadTraceDelegate = null
+let mutable private fnApplyBadTraceGCHandle: System.Runtime.InteropServices.GCHandle = Unchecked.defaultof<_>
 
 let mutable private nullTargetCount = 0
 let private indirectCallValidatorImpl (target: int64) : int64 =
@@ -671,6 +701,83 @@ let private configureIndirectCallSafety (jit: JitCompiler) =
         indirectCallGCHandle <- System.Runtime.InteropServices.GCHandle.Alloc(indirectCallValidatorDelegate)
     let validatorPtr = Marshal.GetFunctionPointerForDelegate(indirectCallValidatorDelegate)
     configureIndirectCallValidator (int64 validatorPtr)
+
+let private fnApplyBadTraceImpl (fnValue: int64) (thisArg: int64) (argsArray: int64) (envArgCount: int64) : int64 =
+    match Environment.GetEnvironmentVariable("JS_TRACE_FN_APPLY_BAD") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" ->
+        let heapBase =
+            try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.HeapBase)
+            with _ -> 0L
+        let describe bits =
+            try
+                if bits = int64 Js.Value.Tagged.jsUndefined then
+                    "undefined"
+                elif bits = int64 Js.Value.Tagged.jsNull then
+                    "null"
+                elif bits = 0L || (bits &&& 7L) <> 0L then
+                    sprintf "imm(0x%X,tag=%d)" (uint64 bits) (bits &&& 7L)
+                else
+                    let abs = nativeint (heapBase + bits)
+                    let header = int64 (Marshal.ReadInt32 abs)
+                    let slot4 = int64 (Marshal.ReadInt32(abs + nativeint 4))
+                    let slot8 =
+                        try int64 (Marshal.ReadInt32(abs + nativeint 8))
+                        with _ -> 0L
+                    let slot12 =
+                        try int64 (Marshal.ReadInt32(abs + nativeint 12))
+                        with _ -> 0L
+                    let slot16 =
+                        try int64 (Marshal.ReadInt32(abs + nativeint 16))
+                        with _ -> 0L
+                    sprintf
+                        "heap(0x%X,tag=%d,header=0x%X,len=%d,slot4=0x%X,slot8=0x%X,slot12=0x%X,slot16=0x%X)"
+                        (uint64 bits)
+                        (header &&& 0xFFL)
+                        (uint64 header)
+                        (if (header &&& 0xFFL) = 1L then header >>> 8 else header >>> 16)
+                        (uint64 slot4)
+                        (uint64 slot8)
+                        (uint64 slot12)
+                        (uint64 slot16)
+            with ex ->
+                sprintf "read-error(0x%X,%s)" (uint64 bits) ex.Message
+        let callSite =
+            try Js.IR.LowCodeGen.getTypeErrorCallSite()
+            with _ -> 0L
+        let activeScopeId, activeStmtIdx, activeStmtKind =
+            Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
+        eprintfn
+            "[fn-apply-bad] fn=%s this=%s args=%s env=%d callSite=%d activeScope=%d activeStmt=%d activeKind=%s"
+            (describe fnValue)
+            (describe thisArg)
+            (describe argsArray)
+            envArgCount
+            callSite
+            activeScopeId
+            activeStmtIdx
+            activeStmtKind
+    | _ -> ()
+    0L
+
+let private getFnApplyBadTraceCallbackPtr () =
+    if obj.ReferenceEquals(fnApplyBadTraceDelegate, null) then
+        fnApplyBadTraceDelegate <- FnApplyBadTraceDelegate(fnApplyBadTraceImpl)
+        fnApplyBadTraceGCHandle <- System.Runtime.InteropServices.GCHandle.Alloc(fnApplyBadTraceDelegate)
+    int64 (Marshal.GetFunctionPointerForDelegate(fnApplyBadTraceDelegate))
+
+let private fnApplyBadTraceSnapshotKey = "compile:fn_apply_bad_trace"
+
+let snapshotExternalCallTargets () : (string * int64)[] =
+    [| (fnApplyBadTraceSnapshotKey, getFnApplyBadTraceCallbackPtr ()) |]
+
+let tryResolveSnapshotExternalCallTarget (key: string) : int64 option =
+    if key = fnApplyBadTraceSnapshotKey then
+        Some(getFnApplyBadTraceCallbackPtr ())
+    else
+        None
 
 let dumpLazyCompileStats () =
     if lazyCompilations > 0 then
@@ -709,6 +816,7 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
         let allocPermString = allocInternedStringLiteral
         LowerToLowIR.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
         LowerToLowIR.lookupFuncExprJsName <- Js.Compile.JsToHL.getFuncExprJsName
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let prog: HL.Module = { Main = ir }
@@ -779,6 +887,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let allocPermString = allocInternedStringLiteral
         LowerToLowIR.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
         LowerToLowIR.lookupFuncExprJsName <- Js.Compile.JsToHL.getFuncExprJsName
         let gc0b = System.GC.CollectionCount(0)
         let gc1b = System.GC.CollectionCount(1)
@@ -1169,6 +1278,7 @@ let private buildDeferredLowSnapshot (jit: JitCompiler) (prog: HL.Module) (prese
         let allocPermString = allocInternedStringLiteral
         LowerToLowIR.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
         LowerToLowIR.preseedIndices <- preseed
         mark "start-cps"
         let cpsProg = compileModuleToCps prog
@@ -1232,6 +1342,7 @@ let private lowerCfgModuleToLow (jit: JitCompiler) (cfgProg: Cfg.CoreModule) (pr
         let allocPermString = allocInternedStringLiteral
         LowerToLowIR.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
         LowerToLowIR.preseedIndices <- preseed
         mark "start-cfg->cps"
         let cpsProg = Pipeline.compileCfg cfgProg
@@ -2226,6 +2337,7 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
         let allocPermString = allocInternedStringLiteral
         LowerToLowIR.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
         let backend = X64Backend() :> IBackend
         let cpsProg = compileModuleToCps prog
         let tCps = mark()
@@ -3065,6 +3177,7 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
         let allocPermString = allocInternedStringLiteral
         LowerToLowIR.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
+        Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let cpsProg = compileModuleToCps prog
         let t1 = sw.ElapsedMilliseconds
@@ -3190,8 +3303,1460 @@ let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source
 /// Baseline owns the outer async path and only transfers to CPS/OSR at real
 /// suspension points. Generators still require a full resumable state machine
 /// here and remain CPS-only until baseline has equivalent yield machinery.
+let private envFlagDefaultOn name =
+    match System.Environment.GetEnvironmentVariable(name) with
+    | null | "" -> true
+    | value when System.String.Equals(value, "0", System.StringComparison.OrdinalIgnoreCase) -> false
+    | value when System.String.Equals(value, "false", System.StringComparison.OrdinalIgnoreCase) -> false
+    | value when System.String.Equals(value, "off", System.StringComparison.OrdinalIgnoreCase) -> false
+    | _ -> true
+
 let private baselineAwaitOsrScaffoldEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD") <> "0"
+    envFlagDefaultOn "JS_BASELINE_AWAIT_OSR_SCAFFOLD"
+
+let private baselineAwaitOsrSyntaxScaffoldEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SYNTAX_SCAFFOLD") with
+    | null | "" -> false
+    | value when System.String.Equals(value, "0", System.StringComparison.OrdinalIgnoreCase) -> false
+    | value when System.String.Equals(value, "false", System.StringComparison.OrdinalIgnoreCase) -> false
+    | value when System.String.Equals(value, "off", System.StringComparison.OrdinalIgnoreCase) -> false
+    | _ -> true
+
+let private trySliceJsIrForAwaitSite (siteId: int) (program: JIR.Program) : (JIR.Program * (string * Js.IR.FrameState.FrameSlotOrigin) list) option =
+    let mutable nextSite = 1 + (Js.Compile.JsIRFrameState.analyzeProgram program).Length
+    let foundPath = ref (None: JIR.FuncDef list option)
+    let foundTarget = ref (None: (JIR.FuncDef * int) option)
+
+    let rec walkExpr path expr =
+        match expr with
+        | JIR.EFunction fn -> walkFunction path fn
+        | JIR.EObject props ->
+            props |> List.iter (fun (key, value) ->
+                match key with
+                | JIR.Computed keyExpr -> walkExpr path keyExpr
+                | _ -> ()
+                walkExpr path value)
+        | JIR.EArray items
+        | JIR.ESequence items -> items |> List.iter (walkExpr path)
+        | JIR.ERead(baseExpr, JIR.Computed key, _)
+        | JIR.EDelete(baseExpr, JIR.Computed key) ->
+            walkExpr path baseExpr
+            walkExpr path key
+        | JIR.ERead(baseExpr, _, _)
+        | JIR.EDelete(baseExpr, _) -> walkExpr path baseExpr
+        | JIR.EWrite(baseExpr, JIR.Computed key, value, _) ->
+            walkExpr path baseExpr
+            walkExpr path key
+            walkExpr path value
+        | JIR.EWrite(baseExpr, _, value, _) ->
+            walkExpr path baseExpr
+            walkExpr path value
+        | JIR.ECall(target, thisArg, args, _, _) ->
+            walkExpr path target
+            thisArg |> Option.iter (walkExpr path)
+            args |> List.iter (walkExpr path)
+        | JIR.EBuiltinCall(_, args) -> args |> List.iter (walkExpr path)
+        | JIR.EAwait inner
+        | JIR.EYield(Some inner)
+        | JIR.EUnary(_, inner)
+        | JIR.ETypeOf inner -> walkExpr path inner
+        | JIR.EBinary(_, a, b)
+        | JIR.EAssign(a, b)
+        | JIR.EInstanceOf(a, b)
+        | JIR.EIn(a, b) ->
+            walkExpr path a
+            walkExpr path b
+        | JIR.EConditional(c, t, e) ->
+            walkExpr path c
+            walkExpr path t
+            walkExpr path e
+        | JIR.ELiteral _
+        | JIR.EVar _
+        | JIR.EThis
+        | JIR.EGlobalThis
+        | JIR.EYield None -> ()
+    and walkStmt path stmt =
+        match stmt with
+        | JIR.SFunctionDecl(_, fn) -> walkFunction path fn
+        | JIR.SExpr expr
+        | JIR.SThrow expr
+        | JIR.SExportDefault expr -> walkExpr path expr
+        | JIR.SReturn value -> value |> Option.iter (walkExpr path)
+        | JIR.SBlock body
+        | JIR.SLabel(_, body)
+        | JIR.SWith(_, body) -> body |> List.iter (walkStmt path)
+        | JIR.SVarDecl decls -> decls |> List.iter (fun decl -> decl.Value |> Option.iter (walkExpr path))
+        | JIR.SIf(cond, thn, els) ->
+            walkExpr path cond
+            thn |> List.iter (walkStmt path)
+            els |> Option.iter (List.iter (walkStmt path))
+        | JIR.STry(body, catchClause, finallyBody) ->
+            body |> List.iter (walkStmt path)
+            catchClause |> Option.iter (fun c -> c.Body |> List.iter (walkStmt path))
+            finallyBody |> Option.iter (List.iter (walkStmt path))
+        | JIR.SSwitch(expr, cases) ->
+            walkExpr path expr
+            cases |> List.iter (fun c ->
+                c.Test |> Option.iter (walkExpr path)
+                c.Body |> List.iter (walkStmt path))
+        | JIR.SLoop(_, init, cond, step, body) ->
+            init |> Option.iter (walkStmt path)
+            cond |> Option.iter (walkExpr path)
+            step |> Option.iter (walkExpr path)
+            body |> List.iter (walkStmt path)
+        | JIR.SBreak _
+        | JIR.SContinue _
+        | JIR.SExportNamed _ -> ()
+    and walkFunction path fn =
+        let points = Js.Compile.JsIRFrameState.analyzeFunction fn
+        let startSite = nextSite
+        let endSite = startSite + points.Length
+        let path' = path @ [fn]
+        if siteId >= startSite && siteId < endSite then
+            foundPath.Value <- Some path'
+            foundTarget.Value <- Some(fn, siteId - startSite)
+        nextSite <- endSite
+        fn.Body |> List.iter (walkStmt path')
+
+    program.Body |> List.iter (walkStmt [])
+    match foundPath.Value with
+    | None -> None
+    | Some keepPath ->
+        let keep = System.Collections.Generic.HashSet<JIR.FuncDef>(HashIdentity.Reference)
+        keepPath |> List.iter (fun fn -> keep.Add(fn) |> ignore)
+        let shouldKeep fn = keep.Contains fn
+        let functionExprPlaceholder = JIR.ELiteral JIR.Literal.LUndefined
+        let isTargetFunction fn =
+            match foundTarget.Value with
+            | Some(targetFn, _) -> obj.ReferenceEquals(fn, targetFn)
+            | None -> false
+        let targetEvalStack =
+            match foundTarget.Value with
+            | Some(targetFn, ordinal) ->
+                Js.Compile.JsIRFrameState.analyzeFunction targetFn
+                |> List.tryItem ordinal
+                |> Option.map (fun sp -> sp.EvalStack)
+                |> Option.defaultValue []
+            | None -> []
+        let syntheticOrigins = ResizeArray<string * Js.IR.FrameState.FrameSlotOrigin>()
+        let syntheticNames = ResizeArray<string>()
+        let nextSyntheticEvalSlot = ref 0
+        let syntheticEvalSlotExpr () =
+            let slot = !nextSyntheticEvalSlot
+            nextSyntheticEvalSlot := slot + 1
+            let name = sprintf "$b4$osr$eval%d" slot
+            syntheticNames.Add(name)
+            let origin =
+                if slot < targetEvalStack.Length then Js.IR.FrameState.FrameEval slot
+                else Js.IR.FrameState.FrameConst Js.IR.Types.Tag.Undefined
+            syntheticOrigins.Add(name, origin)
+            JIR.EVar name
+        let stmtSafepointCount stmt =
+            let probeFn: JIR.FuncDef = {
+                Name = None
+                SelfBinding = None
+                Kind = JIR.FuncKind.Ordinary
+                Parameters = []
+                RestParameter = None
+                Body = [stmt]
+                IsStrict = program.IsStrict
+            }
+            Js.Compile.JsIRFrameState.analyzeFunction probeFn |> List.length
+        let exprSafepointCount (expr: JIR.Expr) =
+            stmtSafepointCount (JIR.SExpr expr)
+        let undefinedExpr = JIR.ELiteral JIR.Literal.LUndefined
+        let targetFunctionScopePrelude (extraNames: string list) (fn: JIR.FuncDef) =
+            let names = System.Collections.Generic.HashSet<string>()
+            extraNames |> List.iter (fun name -> names.Add name |> ignore)
+            let rec walkStmt stmt =
+                match stmt with
+                | JIR.SVarDecl decls ->
+                    decls |> List.iter (fun decl -> names.Add decl.Name |> ignore)
+                | JIR.SFunctionDecl(name, _) ->
+                    names.Add name |> ignore
+                | JIR.SBlock body
+                | JIR.SLabel(_, body)
+                | JIR.SWith(_, body) ->
+                    body |> List.iter walkStmt
+                | JIR.SIf(_, thn, els) ->
+                    thn |> List.iter walkStmt
+                    els |> Option.iter (List.iter walkStmt)
+                | JIR.STry(body, catchClause, finallyBody) ->
+                    body |> List.iter walkStmt
+                    catchClause |> Option.iter (fun c -> c.Body |> List.iter walkStmt)
+                    finallyBody |> Option.iter (List.iter walkStmt)
+                | JIR.SSwitch(_, cases) ->
+                    cases |> List.iter (fun c -> c.Body |> List.iter walkStmt)
+                | JIR.SLoop(_, init, _, _, body) ->
+                    init |> Option.iter walkStmt
+                    body |> List.iter walkStmt
+                | JIR.SExpr _
+                | JIR.SReturn _
+                | JIR.SThrow _
+                | JIR.SBreak _
+                | JIR.SContinue _
+                | JIR.SExportDefault _
+                | JIR.SExportNamed _ ->
+                    ()
+            fn.Body |> List.iter walkStmt
+            let outerBindings = System.Collections.Generic.HashSet<string>(names)
+            fn.Parameters |> List.iter (fun name -> outerBindings.Add name |> ignore)
+            let mutableAssignedFromNested = System.Collections.Generic.HashSet<string>()
+            let rec walkNestedExpr expr =
+                match expr with
+                | JIR.EAssign(JIR.EVar name, value) ->
+                    if outerBindings.Contains name then
+                        mutableAssignedFromNested.Add name |> ignore
+                    walkNestedExpr value
+                | JIR.EFunction nested ->
+                    nested.Body |> List.iter walkNestedStmt
+                | JIR.EObject props ->
+                    props |> List.iter (fun (key, value) ->
+                        match key with
+                        | JIR.Computed keyExpr -> walkNestedExpr keyExpr
+                        | _ -> ()
+                        walkNestedExpr value)
+                | JIR.EArray items
+                | JIR.ESequence items -> items |> List.iter walkNestedExpr
+                | JIR.ERead(baseExpr, JIR.Computed key, _)
+                | JIR.EDelete(baseExpr, JIR.Computed key) ->
+                    walkNestedExpr baseExpr
+                    walkNestedExpr key
+                | JIR.ERead(baseExpr, _, _)
+                | JIR.EDelete(baseExpr, _) ->
+                    walkNestedExpr baseExpr
+                | JIR.EWrite(baseExpr, JIR.Computed key, value, _) ->
+                    walkNestedExpr baseExpr
+                    walkNestedExpr key
+                    walkNestedExpr value
+                | JIR.EWrite(baseExpr, _, value, _) ->
+                    walkNestedExpr baseExpr
+                    walkNestedExpr value
+                | JIR.ECall(target, thisArg, args, _, _) ->
+                    walkNestedExpr target
+                    thisArg |> Option.iter walkNestedExpr
+                    args |> List.iter walkNestedExpr
+                | JIR.EBuiltinCall(_, args) -> args |> List.iter walkNestedExpr
+                | JIR.EAwait inner
+                | JIR.EYield(Some inner)
+                | JIR.EUnary(_, inner)
+                | JIR.ETypeOf inner -> walkNestedExpr inner
+                | JIR.EBinary(_, a, b)
+                | JIR.EAssign(a, b)
+                | JIR.EInstanceOf(a, b)
+                | JIR.EIn(a, b) ->
+                    walkNestedExpr a
+                    walkNestedExpr b
+                | JIR.EConditional(c, t, e) ->
+                    walkNestedExpr c
+                    walkNestedExpr t
+                    walkNestedExpr e
+                | JIR.ELiteral _
+                | JIR.EVar _
+                | JIR.EThis
+                | JIR.EGlobalThis
+                | JIR.EYield None -> ()
+            and walkNestedStmt stmt =
+                match stmt with
+                | JIR.SFunctionDecl(_, nested) ->
+                    nested.Body |> List.iter walkNestedStmt
+                | JIR.SExpr expr
+                | JIR.SThrow expr
+                | JIR.SExportDefault expr -> walkNestedExpr expr
+                | JIR.SReturn value -> value |> Option.iter walkNestedExpr
+                | JIR.SBlock body
+                | JIR.SLabel(_, body)
+                | JIR.SWith(_, body) -> body |> List.iter walkNestedStmt
+                | JIR.SVarDecl decls -> decls |> List.iter (fun decl -> decl.Value |> Option.iter walkNestedExpr)
+                | JIR.SIf(cond, thn, els) ->
+                    walkNestedExpr cond
+                    thn |> List.iter walkNestedStmt
+                    els |> Option.iter (List.iter walkNestedStmt)
+                | JIR.STry(body, catchClause, finallyBody) ->
+                    body |> List.iter walkNestedStmt
+                    catchClause |> Option.iter (fun c -> c.Body |> List.iter walkNestedStmt)
+                    finallyBody |> Option.iter (List.iter walkNestedStmt)
+                | JIR.SSwitch(expr, cases) ->
+                    walkNestedExpr expr
+                    cases |> List.iter (fun c ->
+                        c.Test |> Option.iter walkNestedExpr
+                        c.Body |> List.iter walkNestedStmt)
+                | JIR.SLoop(_, init, cond, step, body) ->
+                    init |> Option.iter walkNestedStmt
+                    cond |> Option.iter walkNestedExpr
+                    step |> Option.iter walkNestedExpr
+                    body |> List.iter walkNestedStmt
+                | JIR.SBreak _
+                | JIR.SContinue _
+                | JIR.SExportNamed _ -> ()
+            let rec walkTopExpr expr =
+                match expr with
+                | JIR.EFunction nested ->
+                    nested.Body |> List.iter walkNestedStmt
+                | JIR.EObject props ->
+                    props |> List.iter (fun (key, value) ->
+                        match key with
+                        | JIR.Computed keyExpr -> walkTopExpr keyExpr
+                        | _ -> ()
+                        walkTopExpr value)
+                | JIR.EArray items
+                | JIR.ESequence items -> items |> List.iter walkTopExpr
+                | JIR.ERead(baseExpr, JIR.Computed key, _)
+                | JIR.EDelete(baseExpr, JIR.Computed key) ->
+                    walkTopExpr baseExpr
+                    walkTopExpr key
+                | JIR.ERead(baseExpr, _, _)
+                | JIR.EDelete(baseExpr, _) ->
+                    walkTopExpr baseExpr
+                | JIR.EWrite(baseExpr, JIR.Computed key, value, _) ->
+                    walkTopExpr baseExpr
+                    walkTopExpr key
+                    walkTopExpr value
+                | JIR.EWrite(baseExpr, _, value, _) ->
+                    walkTopExpr baseExpr
+                    walkTopExpr value
+                | JIR.ECall(target, thisArg, args, _, _) ->
+                    walkTopExpr target
+                    thisArg |> Option.iter walkTopExpr
+                    args |> List.iter walkTopExpr
+                | JIR.EBuiltinCall(_, args) -> args |> List.iter walkTopExpr
+                | JIR.EAwait inner
+                | JIR.EYield(Some inner)
+                | JIR.EUnary(_, inner)
+                | JIR.ETypeOf inner -> walkTopExpr inner
+                | JIR.EBinary(_, a, b)
+                | JIR.EAssign(a, b)
+                | JIR.EInstanceOf(a, b)
+                | JIR.EIn(a, b) ->
+                    walkTopExpr a
+                    walkTopExpr b
+                | JIR.EConditional(c, t, e) ->
+                    walkTopExpr c
+                    walkTopExpr t
+                    walkTopExpr e
+                | JIR.ELiteral _
+                | JIR.EVar _
+                | JIR.EThis
+                | JIR.EGlobalThis
+                | JIR.EYield None -> ()
+            let rec walkTopStmt stmt =
+                match stmt with
+                | JIR.SFunctionDecl(_, nested) ->
+                    nested.Body |> List.iter walkNestedStmt
+                | JIR.SExpr expr
+                | JIR.SThrow expr
+                | JIR.SExportDefault expr -> walkTopExpr expr
+                | JIR.SReturn value -> value |> Option.iter walkTopExpr
+                | JIR.SBlock body
+                | JIR.SLabel(_, body)
+                | JIR.SWith(_, body) -> body |> List.iter walkTopStmt
+                | JIR.SVarDecl decls -> decls |> List.iter (fun decl -> decl.Value |> Option.iter walkTopExpr)
+                | JIR.SIf(cond, thn, els) ->
+                    walkTopExpr cond
+                    thn |> List.iter walkTopStmt
+                    els |> Option.iter (List.iter walkTopStmt)
+                | JIR.STry(body, catchClause, finallyBody) ->
+                    body |> List.iter walkTopStmt
+                    catchClause |> Option.iter (fun c -> c.Body |> List.iter walkTopStmt)
+                    finallyBody |> Option.iter (List.iter walkTopStmt)
+                | JIR.SSwitch(expr, cases) ->
+                    walkTopExpr expr
+                    cases |> List.iter (fun c ->
+                        c.Test |> Option.iter walkTopExpr
+                        c.Body |> List.iter walkTopStmt)
+                | JIR.SLoop(_, init, cond, step, body) ->
+                    init |> Option.iter walkTopStmt
+                    cond |> Option.iter walkTopExpr
+                    step |> Option.iter walkTopExpr
+                    body |> List.iter walkTopStmt
+                | JIR.SBreak _
+                | JIR.SContinue _
+                | JIR.SExportNamed _ -> ()
+            fn.Body |> List.iter walkTopStmt
+            fn.Parameters |> List.iter (fun name -> names.Remove name |> ignore)
+            let declPrelude =
+                match names |> Seq.toList |> List.sort with
+                | [] -> []
+                | declared ->
+                    [ JIR.SVarDecl(
+                        declared
+                        |> List.map (fun name -> { Name = name; Kind = JIR.BindingKind.Var; Value = None })) ]
+            let boxPrelude =
+                match mutableAssignedFromNested |> Seq.toList |> List.sort with
+                | [] -> []
+                | boxedNames ->
+                    let boxPreludeFn: JIR.FuncDef = {
+                        Name = Some "$b4$osr$boxPrelude"
+                        SelfBinding = None
+                        Kind = JIR.FuncKind.Ordinary
+                        Parameters = []
+                        RestParameter = None
+                        Body =
+                            boxedNames
+                            |> List.map (fun name -> JIR.SExpr(JIR.EAssign(JIR.EVar name, JIR.EVar name)))
+                        IsStrict = fn.IsStrict
+                    }
+                    [ JIR.SExpr(JIR.ECall(JIR.EFunction boxPreludeFn, None, [], JIR.CallKind.Plain, false)) ]
+            declPrelude @ boxPrelude
+        let rec sliceExprWindow (startOrdinal: int) (stopOrdinalOpt: int option) (expr: JIR.Expr) : JIR.Expr =
+            let count = exprSafepointCount expr
+            if count = 0 then expr
+            else
+                match expr with
+                | JIR.ESequence items ->
+                    match sliceExprListWindow startOrdinal stopOrdinalOpt items with
+                    | [] -> undefinedExpr
+                    | [single] -> single
+                    | sliced -> JIR.ESequence sliced
+                | JIR.EArray items ->
+                    JIR.EArray(sliceExprListPreserveWindow startOrdinal stopOrdinalOpt items)
+                | JIR.ECall(target, thisArg, args, kind, opt) ->
+                    let parts = target :: ((thisArg |> Option.toList) @ args)
+                    match sliceExprListPreserveWindow startOrdinal stopOrdinalOpt parts with
+                    | target' :: rest ->
+                        let thisArg', args' =
+                            match thisArg with
+                            | Some _ ->
+                                match rest with
+                                | this' :: args' -> Some this', args'
+                                | [] -> Some undefinedExpr, []
+                            | None -> None, rest
+                        JIR.ECall(target', thisArg', args', kind, opt)
+                    | [] ->
+                        JIR.ECall(undefinedExpr, thisArg |> Option.map (fun _ -> undefinedExpr), args |> List.map (fun _ -> undefinedExpr), kind, opt)
+                | JIR.EBuiltinCall(name, args) ->
+                    JIR.EBuiltinCall(name, sliceExprListPreserveWindow startOrdinal stopOrdinalOpt args)
+                | JIR.ERead(baseExpr, JIR.Computed key, opt) ->
+                    match sliceExprListPreserveWindow startOrdinal stopOrdinalOpt [baseExpr; key] with
+                    | [base'; key'] -> JIR.ERead(base', JIR.Computed key', opt)
+                    | [base'] -> JIR.ERead(base', JIR.Computed undefinedExpr, opt)
+                    | _ -> JIR.ERead(undefinedExpr, JIR.Computed undefinedExpr, opt)
+                | JIR.ERead(baseExpr, key, opt) ->
+                    JIR.ERead(sliceExprWindow startOrdinal stopOrdinalOpt baseExpr, key, opt)
+                | JIR.EDelete(baseExpr, JIR.Computed key) ->
+                    match sliceExprListPreserveWindow startOrdinal stopOrdinalOpt [baseExpr; key] with
+                    | [base'; key'] -> JIR.EDelete(base', JIR.Computed key')
+                    | [base'] -> JIR.EDelete(base', JIR.Computed undefinedExpr)
+                    | _ -> JIR.EDelete(undefinedExpr, JIR.Computed undefinedExpr)
+                | JIR.EDelete(baseExpr, key) ->
+                    JIR.EDelete(sliceExprWindow startOrdinal stopOrdinalOpt baseExpr, key)
+                | JIR.EWrite(baseExpr, JIR.Computed key, value, strict) ->
+                    match sliceExprListPreserveWindow startOrdinal stopOrdinalOpt [baseExpr; key; value] with
+                    | [base'; key'; value'] -> JIR.EWrite(base', JIR.Computed key', value', strict)
+                    | [base'; key'] -> JIR.EWrite(base', JIR.Computed key', undefinedExpr, strict)
+                    | [base'] -> JIR.EWrite(base', JIR.Computed undefinedExpr, undefinedExpr, strict)
+                    | _ -> JIR.EWrite(undefinedExpr, JIR.Computed undefinedExpr, undefinedExpr, strict)
+                | JIR.EWrite(baseExpr, key, value, strict) ->
+                    match sliceExprListPreserveWindow startOrdinal stopOrdinalOpt [baseExpr; value] with
+                    | [base'; value'] -> JIR.EWrite(base', key, value', strict)
+                    | [base'] -> JIR.EWrite(base', key, undefinedExpr, strict)
+                    | _ -> JIR.EWrite(undefinedExpr, key, undefinedExpr, strict)
+                | JIR.EBinary(op, a, b) ->
+                    match sliceExprListPreserveWindow startOrdinal stopOrdinalOpt [a; b] with
+                    | [a'; b'] -> JIR.EBinary(op, a', b')
+                    | [a'] -> JIR.EBinary(op, a', undefinedExpr)
+                    | _ -> JIR.EBinary(op, undefinedExpr, undefinedExpr)
+                | JIR.EAssign(a, b) ->
+                    match sliceExprListPreserveWindow startOrdinal stopOrdinalOpt [a; b] with
+                    | [a'; b'] -> JIR.EAssign(a', b')
+                    | [a'] -> JIR.EAssign(a', undefinedExpr)
+                    | _ -> JIR.EAssign(undefinedExpr, undefinedExpr)
+                | JIR.EInstanceOf(a, b) ->
+                    match sliceExprListPreserveWindow startOrdinal stopOrdinalOpt [a; b] with
+                    | [a'; b'] -> JIR.EInstanceOf(a', b')
+                    | [a'] -> JIR.EInstanceOf(a', undefinedExpr)
+                    | _ -> JIR.EInstanceOf(undefinedExpr, undefinedExpr)
+                | JIR.EIn(a, b) ->
+                    match sliceExprListPreserveWindow startOrdinal stopOrdinalOpt [a; b] with
+                    | [a'; b'] -> JIR.EIn(a', b')
+                    | [a'] -> JIR.EIn(a', undefinedExpr)
+                    | _ -> JIR.EIn(undefinedExpr, undefinedExpr)
+                | JIR.EConditional(c, t, e) ->
+                    let condCount = exprSafepointCount c
+                    let thenCount = exprSafepointCount t
+                    if startOrdinal < condCount then
+                        JIR.EConditional(sliceExprWindow startOrdinal stopOrdinalOpt c, t, e)
+                    elif startOrdinal < condCount + thenCount then
+                        let localStart = startOrdinal - condCount
+                        let localStop =
+                            stopOrdinalOpt
+                            |> Option.map (fun stop -> stop - condCount)
+                            |> Option.filter (fun stop -> stop >= 0)
+                        sliceExprWindow localStart localStop t
+                    else
+                        let localStart = startOrdinal - condCount - thenCount
+                        let localStop =
+                            stopOrdinalOpt
+                            |> Option.map (fun stop -> stop - condCount - thenCount)
+                            |> Option.filter (fun stop -> stop >= 0)
+                        sliceExprWindow localStart localStop e
+                | JIR.EAwait inner ->
+                    let innerCount = exprSafepointCount inner
+                    if startOrdinal < innerCount then
+                        let stop =
+                            stopOrdinalOpt
+                            |> Option.map (fun stop -> stop)
+                            |> Option.filter (fun stop -> stop >= 0)
+                        JIR.EAwait(sliceExprWindow startOrdinal stop inner)
+                    else
+                        expr
+                | JIR.EYield(Some inner) ->
+                    let innerCount = exprSafepointCount inner
+                    if startOrdinal < innerCount then
+                        let stop =
+                            stopOrdinalOpt
+                            |> Option.map (fun stop -> stop)
+                            |> Option.filter (fun stop -> stop >= 0)
+                        JIR.EYield(Some(sliceExprWindow startOrdinal stop inner))
+                    else
+                        expr
+                | JIR.EUnary(op, inner) ->
+                    JIR.EUnary(op, sliceExprWindow startOrdinal stopOrdinalOpt inner)
+                | JIR.ETypeOf inner ->
+                    JIR.ETypeOf(sliceExprWindow startOrdinal stopOrdinalOpt inner)
+                | _ ->
+                    expr
+        and sliceExprListWindow (startOrdinal: int) (stopOrdinalOpt: int option) (items: JIR.Expr list) : JIR.Expr list =
+            let rec findStart (seen: int) (remaining: JIR.Expr list) : JIR.Expr list =
+                match remaining with
+                | [] -> []
+                | expr :: rest ->
+                    let count = exprSafepointCount expr
+                    if count > 0 && startOrdinal < seen + count then
+                        take seen [] (expr :: rest)
+                    else
+                        findStart (seen + count) rest
+            and take (seen: int) (acc: JIR.Expr list) (remaining: JIR.Expr list) : JIR.Expr list =
+                match remaining with
+                | [] -> List.rev acc
+                | expr :: rest ->
+                    let count = exprSafepointCount expr
+                    let seen' = seen + count
+                    let localStart = max 0 (startOrdinal - seen)
+                    let localStop =
+                        stopOrdinalOpt
+                        |> Option.map (fun stop -> stop - seen)
+                        |> Option.filter (fun stop -> stop >= 0)
+                    let expr' =
+                        if count > 0 then sliceExprWindow localStart localStop expr
+                        else expr
+                    let acc' = expr' :: acc
+                    match stopOrdinalOpt with
+                    | Some stop when count > 0 && seen' > stop -> List.rev acc'
+                    | _ -> take seen' acc' rest
+            findStart 0 items
+        and sliceExprListPreserveWindow (startOrdinal: int) (stopOrdinalOpt: int option) (items: JIR.Expr list) : JIR.Expr list =
+            let rec loop (seen: int) (started: bool) (ended: bool) (acc: JIR.Expr list) (remaining: JIR.Expr list) : JIR.Expr list =
+                match remaining with
+                | [] -> List.rev acc
+                | expr :: rest ->
+                    let count = exprSafepointCount expr
+                    let seen' = seen + count
+                    if ended then
+                        loop seen' started ended (undefinedExpr :: acc) rest
+                    elif started && stopOrdinalOpt.IsNone then
+                        loop seen' started false (expr :: acc) rest
+                    elif not started && (count = 0 || startOrdinal >= seen') then
+                        loop seen' false false (syntheticEvalSlotExpr() :: acc) rest
+                    else
+                        let localStart = max 0 (startOrdinal - seen)
+                        let localStop =
+                            stopOrdinalOpt
+                            |> Option.map (fun stop -> stop - seen)
+                            |> Option.filter (fun stop -> stop >= 0)
+                        let expr' =
+                            if count > 0 then sliceExprWindow localStart localStop expr
+                            else expr
+                        let ended' =
+                            match stopOrdinalOpt with
+                            | Some stop when count > 0 && seen' > stop -> true
+                            | _ -> false
+                        loop seen' true ended' (expr' :: acc) rest
+            loop 0 false false [] items
+        let sliceVarDeclWindow (startOrdinal: int) (stopOrdinalOpt: int option) (decls: JIR.VarInit list) : JIR.VarInit list =
+            let valueCount (decl: JIR.VarInit) =
+                decl.Value |> Option.map exprSafepointCount |> Option.defaultValue 0
+            let rec findStart (seen: int) (remaining: JIR.VarInit list) : JIR.VarInit list =
+                match remaining with
+                | [] -> []
+                | decl :: rest ->
+                    let count = valueCount decl
+                    if count > 0 && startOrdinal < seen + count then
+                        take seen [] (decl :: rest)
+                    else
+                        findStart (seen + count) rest
+            and take (seen: int) (acc: JIR.VarInit list) (remaining: JIR.VarInit list) : JIR.VarInit list =
+                match remaining with
+                | [] -> List.rev acc
+                | decl :: rest ->
+                    let count = valueCount decl
+                    let seen' = seen + count
+                    let localStart = max 0 (startOrdinal - seen)
+                    let localStop =
+                        stopOrdinalOpt
+                        |> Option.map (fun stop -> stop - seen)
+                        |> Option.filter (fun stop -> stop >= 0)
+                    let decl' =
+                        match decl.Value with
+                        | Some value when count > 0 ->
+                            { decl with Value = Some(sliceExprWindow localStart localStop value) }
+                        | _ -> decl
+                    let acc' = decl' :: acc
+                    match stopOrdinalOpt with
+                    | Some stop when count > 0 && seen' > stop -> List.rev acc'
+                    | _ -> take seen' acc' rest
+            findStart 0 decls
+        let rec sliceStmtWindow (startOrdinal: int) (stopOrdinalOpt: int option) (stmt: JIR.Stmt) : JIR.Stmt =
+            let count = stmtSafepointCount stmt
+            if count = 0 then stmt
+            else
+                let childWindow (body: JIR.Stmt list) =
+                    sliceStmtListWindow startOrdinal stopOrdinalOpt body
+                match stmt with
+                | JIR.SExpr expr -> JIR.SExpr(sliceExprWindow startOrdinal stopOrdinalOpt expr)
+                | JIR.SReturn(Some expr) -> JIR.SReturn(Some(sliceExprWindow startOrdinal stopOrdinalOpt expr))
+                | JIR.SThrow expr -> JIR.SThrow(sliceExprWindow startOrdinal stopOrdinalOpt expr)
+                | JIR.SExportDefault expr -> JIR.SExportDefault(sliceExprWindow startOrdinal stopOrdinalOpt expr)
+                | JIR.SVarDecl decls -> JIR.SVarDecl(sliceVarDeclWindow startOrdinal stopOrdinalOpt decls)
+                | JIR.SBlock body -> JIR.SBlock(childWindow body)
+                | JIR.SLabel(name, body) -> JIR.SLabel(name, childWindow body)
+                | JIR.SWith(expr, body) -> JIR.SWith(expr, childWindow body)
+                | JIR.STry(body, catchClause, finallyBody) ->
+                    let bodyCount = body |> List.sumBy stmtSafepointCount
+                    let catchCount = catchClause |> Option.map (fun c -> c.Body |> List.sumBy stmtSafepointCount) |> Option.defaultValue 0
+                    let finalCount = finallyBody |> Option.map (List.sumBy stmtSafepointCount) |> Option.defaultValue 0
+                    let slicePart (offset: int) (partCount: int) (partBody: JIR.Stmt list) : JIR.Stmt list =
+                        let partEnd = offset + partCount
+                        let start = max 0 (startOrdinal - offset)
+                        let stop = stopOrdinalOpt |> Option.map (fun stop -> stop - offset) |> Option.filter (fun stop -> stop >= 0)
+                        if stopOrdinalOpt |> Option.exists (fun stop -> stop < offset) then []
+                        elif startOrdinal < offset then
+                            match stop with
+                            | Some localStop when partCount > 0 && localStop < partCount ->
+                                sliceStmtListWindow 0 (Some localStop) partBody
+                            | _ -> partBody
+                        elif partCount > 0 && startOrdinal < partEnd then
+                            sliceStmtListWindow start stop partBody
+                        else sliceStmtListWindow start stop partBody
+                    let body' = slicePart 0 bodyCount body
+                    let catchClause' =
+                        catchClause
+                        |> Option.map (fun c -> { c with Body = slicePart bodyCount catchCount c.Body })
+                    let finallyBody' =
+                        finallyBody
+                        |> Option.map (slicePart (bodyCount + catchCount) finalCount)
+                    JIR.STry(body', catchClause', finallyBody')
+                | JIR.SIf(cond, thn, els) ->
+                    let condCount = stmtSafepointCount (JIR.SExpr cond)
+                    if startOrdinal < condCount then
+                        stmt
+                    else
+                        let thnCount = thn |> List.sumBy stmtSafepointCount
+                        let startInThn = startOrdinal - condCount
+                        match stopOrdinalOpt with
+                        | Some stop when stop < condCount -> stmt
+                        | _ when startInThn < thnCount ->
+                            let stopInThn =
+                                stopOrdinalOpt
+                                |> Option.map (fun stop -> stop - condCount)
+                                |> Option.filter (fun stop -> stop >= 0)
+                            JIR.SIf(cond, sliceStmtListWindow startInThn stopInThn thn, Some [])
+                        | _ ->
+                            match els with
+                            | Some elsBody ->
+                                let startInElse = startInThn - thnCount
+                                let stopInElse =
+                                    stopOrdinalOpt
+                                    |> Option.map (fun stop -> stop - condCount - thnCount)
+                                    |> Option.filter (fun stop -> stop >= 0)
+                                JIR.SIf(cond, [], Some(sliceStmtListWindow startInElse stopInElse elsBody))
+                            | None -> stmt
+                | JIR.SSwitch(expr, cases) ->
+                    let exprCount = stmtSafepointCount (JIR.SExpr expr)
+                    if startOrdinal < exprCount then
+                        stmt
+                    else
+                        let rec sliceCases (seen: int) (acc: JIR.SwitchCase list) (remaining: JIR.SwitchCase list) : JIR.SwitchCase list =
+                            match remaining with
+                            | [] -> List.rev acc
+                            | case :: rest ->
+                                let testCount = case.Test |> Option.map (fun e -> stmtSafepointCount (JIR.SExpr e)) |> Option.defaultValue 0
+                                let bodyCount = case.Body |> List.sumBy stmtSafepointCount
+                                let total = testCount + bodyCount
+                                let seen' = seen + total
+                                if total > 0 && startOrdinal < seen' then
+                                    let startInBody = max 0 (startOrdinal - seen - testCount)
+                                    let stopInBody =
+                                        stopOrdinalOpt
+                                        |> Option.map (fun stop -> stop - seen - testCount)
+                                        |> Option.filter (fun stop -> stop >= 0)
+                                    let case' = { case with Body = sliceStmtListWindow startInBody stopInBody case.Body }
+                                    List.rev (case' :: acc)
+                                else
+                                    sliceCases seen' acc rest
+                        JIR.SSwitch(expr, sliceCases exprCount [] cases)
+                | JIR.SLoop(kind, init, cond, step, loopBody) ->
+                    let initCount = init |> Option.map stmtSafepointCount |> Option.defaultValue 0
+                    let condCount = cond |> Option.map (fun e -> stmtSafepointCount (JIR.SExpr e)) |> Option.defaultValue 0
+                    let bodyStart = initCount + condCount
+                    let bodyCount = loopBody |> List.sumBy stmtSafepointCount
+                    if startOrdinal >= bodyStart && startOrdinal < bodyStart + bodyCount then
+                        let startInBody = startOrdinal - bodyStart
+                        let stopInBody =
+                            stopOrdinalOpt
+                            |> Option.map (fun stop -> stop - bodyStart)
+                            |> Option.filter (fun stop -> stop >= 0)
+                        JIR.SLoop(kind, init, cond, step, sliceStmtListWindow startInBody stopInBody loopBody)
+                    else
+                        stmt
+                | _ -> stmt
+        and sliceStmtListWindow (startOrdinal: int) (stopOrdinalOpt: int option) (body: JIR.Stmt list) : JIR.Stmt list =
+            let rec findStart (seen: int) (remaining: JIR.Stmt list) : JIR.Stmt list =
+                match remaining with
+                | [] -> []
+                | stmt :: rest ->
+                    let count = stmtSafepointCount stmt
+                    if count > 0 && startOrdinal < seen + count then
+                        take seen false [] (stmt :: rest)
+                    else
+                        findStart (seen + count) rest
+            and take (seen: int) (sliced: bool) (acc: JIR.Stmt list) (remaining: JIR.Stmt list) : JIR.Stmt list =
+                match remaining with
+                | [] -> List.rev acc
+                | stmt :: rest ->
+                    let count = stmtSafepointCount stmt
+                    let seen' = seen + count
+                    let localStart = max 0 (startOrdinal - seen)
+                    let localStop =
+                        stopOrdinalOpt
+                        |> Option.map (fun stop -> stop - seen)
+                        |> Option.filter (fun stop -> stop >= 0)
+                    let stmt' =
+                        if count > 0 && (not sliced || stopOrdinalOpt.IsSome) then sliceStmtWindow localStart localStop stmt
+                        else stmt
+                    let acc' = stmt' :: acc
+                    let sliced' = sliced || count > 0
+                    match stopOrdinalOpt with
+                    | Some stop when count > 0 && seen' > stop -> List.rev acc'
+                    | _ -> take seen' sliced' acc' rest
+            findStart 0 body
+        let sliceTargetBodyToAwait ordinal body =
+            // Await OSR materialization must preserve the complete tail from
+            // the selected canonical await.  Truncating at the next await
+            // builds that nested await's resume continuation without its own
+            // post-await statements, so a resumed CPS continuation can resolve
+            // the outer async function early.
+            sliceStmtListWindow ordinal None body
+        let rec exprContainsKeptFunction expr =
+            match expr with
+            | JIR.EFunction fn ->
+                shouldKeep fn || stmtsContainKeptFunction fn.Body
+            | JIR.EObject props ->
+                props |> List.exists (fun (key, value) ->
+                    keyContainsKeptFunction key || exprContainsKeptFunction value)
+            | JIR.EArray items
+            | JIR.ESequence items ->
+                items |> List.exists exprContainsKeptFunction
+            | JIR.ERead(baseExpr, JIR.Computed key, _)
+            | JIR.EDelete(baseExpr, JIR.Computed key) ->
+                exprContainsKeptFunction baseExpr || exprContainsKeptFunction key
+            | JIR.ERead(baseExpr, _, _)
+            | JIR.EDelete(baseExpr, _) ->
+                exprContainsKeptFunction baseExpr
+            | JIR.EWrite(baseExpr, JIR.Computed key, value, _) ->
+                exprContainsKeptFunction baseExpr
+                || exprContainsKeptFunction key
+                || exprContainsKeptFunction value
+            | JIR.EWrite(baseExpr, _, value, _) ->
+                exprContainsKeptFunction baseExpr || exprContainsKeptFunction value
+            | JIR.ECall(target, thisArg, args, _, _) ->
+                exprContainsKeptFunction target
+                || (thisArg |> Option.exists exprContainsKeptFunction)
+                || (args |> List.exists exprContainsKeptFunction)
+            | JIR.EBuiltinCall(_, args) ->
+                args |> List.exists exprContainsKeptFunction
+            | JIR.EAwait inner
+            | JIR.EYield(Some inner)
+            | JIR.EUnary(_, inner)
+            | JIR.ETypeOf inner ->
+                exprContainsKeptFunction inner
+            | JIR.EBinary(_, a, b)
+            | JIR.EAssign(a, b)
+            | JIR.EInstanceOf(a, b)
+            | JIR.EIn(a, b) ->
+                exprContainsKeptFunction a || exprContainsKeptFunction b
+            | JIR.EConditional(c, t, e) ->
+                exprContainsKeptFunction c
+                || exprContainsKeptFunction t
+                || exprContainsKeptFunction e
+            | JIR.ELiteral _
+            | JIR.EVar _
+            | JIR.EThis
+            | JIR.EGlobalThis
+            | JIR.EYield None ->
+                false
+        and keyContainsKeptFunction = function
+            | JIR.Computed expr -> exprContainsKeptFunction expr
+            | _ -> false
+        and stmtContainsKeptFunction stmt =
+            match stmt with
+            | JIR.SFunctionDecl(_, fn) ->
+                shouldKeep fn || stmtsContainKeptFunction fn.Body
+            | JIR.SExpr expr
+            | JIR.SThrow expr
+            | JIR.SExportDefault expr ->
+                exprContainsKeptFunction expr
+            | JIR.SReturn value ->
+                value |> Option.exists exprContainsKeptFunction
+            | JIR.SVarDecl decls ->
+                decls |> List.exists (fun decl -> decl.Value |> Option.exists exprContainsKeptFunction)
+            | JIR.SBlock body
+            | JIR.SLabel(_, body)
+            | JIR.SWith(_, body) ->
+                stmtsContainKeptFunction body
+            | JIR.SIf(cond, thn, els) ->
+                exprContainsKeptFunction cond
+                || stmtsContainKeptFunction thn
+                || (els |> Option.exists stmtsContainKeptFunction)
+            | JIR.STry(body, catchClause, finallyBody) ->
+                stmtsContainKeptFunction body
+                || (catchClause |> Option.exists (fun c -> stmtsContainKeptFunction c.Body))
+                || (finallyBody |> Option.exists stmtsContainKeptFunction)
+            | JIR.SSwitch(expr, cases) ->
+                exprContainsKeptFunction expr
+                || (cases |> List.exists (fun c ->
+                    (c.Test |> Option.exists exprContainsKeptFunction)
+                    || stmtsContainKeptFunction c.Body))
+            | JIR.SLoop(_, init, cond, step, body) ->
+                (init |> Option.exists stmtContainsKeptFunction)
+                || (cond |> Option.exists exprContainsKeptFunction)
+                || (step |> Option.exists exprContainsKeptFunction)
+                || stmtsContainKeptFunction body
+            | JIR.SBreak _
+            | JIR.SContinue _
+            | JIR.SExportNamed _
+            | JIR.SReturn None ->
+                false
+        and stmtsContainKeptFunction body =
+            body |> List.exists stmtContainsKeptFunction
+        let rec mapExpr expr =
+            match expr with
+            | JIR.EFunction fn ->
+                if shouldKeep fn then
+                    JIR.EFunction(mapFunc fn)
+                else
+                    functionExprPlaceholder
+            | JIR.EObject props ->
+                JIR.EObject(props |> List.map (fun (key, value) ->
+                    let key' =
+                        match key with
+                        | JIR.Computed keyExpr -> JIR.Computed(mapExpr keyExpr)
+                        | other -> other
+                    key', mapExpr value))
+            | JIR.EArray items -> JIR.EArray(items |> List.map mapExpr)
+            | JIR.ESequence items -> JIR.ESequence(items |> List.map mapExpr)
+            | JIR.ERead(baseExpr, JIR.Computed key, opt) -> JIR.ERead(mapExpr baseExpr, JIR.Computed(mapExpr key), opt)
+            | JIR.ERead(baseExpr, key, opt) -> JIR.ERead(mapExpr baseExpr, key, opt)
+            | JIR.EWrite(baseExpr, JIR.Computed key, value, strict) -> JIR.EWrite(mapExpr baseExpr, JIR.Computed(mapExpr key), mapExpr value, strict)
+            | JIR.EWrite(baseExpr, key, value, strict) -> JIR.EWrite(mapExpr baseExpr, key, mapExpr value, strict)
+            | JIR.EDelete(baseExpr, JIR.Computed key) -> JIR.EDelete(mapExpr baseExpr, JIR.Computed(mapExpr key))
+            | JIR.EDelete(baseExpr, key) -> JIR.EDelete(mapExpr baseExpr, key)
+            | JIR.ECall(target, thisArg, args, kind, opt) -> JIR.ECall(mapExpr target, thisArg |> Option.map mapExpr, args |> List.map mapExpr, kind, opt)
+            | JIR.EBuiltinCall(name, args) -> JIR.EBuiltinCall(name, args |> List.map mapExpr)
+            | JIR.EAwait inner -> JIR.EAwait(mapExpr inner)
+            | JIR.EYield inner -> JIR.EYield(inner |> Option.map mapExpr)
+            | JIR.EUnary(op, inner) -> JIR.EUnary(op, mapExpr inner)
+            | JIR.EBinary(op, a, b) -> JIR.EBinary(op, mapExpr a, mapExpr b)
+            | JIR.EConditional(c, t, e) -> JIR.EConditional(mapExpr c, mapExpr t, mapExpr e)
+            | JIR.EAssign(a, b) -> JIR.EAssign(mapExpr a, mapExpr b)
+            | JIR.ETypeOf inner -> JIR.ETypeOf(mapExpr inner)
+            | JIR.EInstanceOf(a, b) -> JIR.EInstanceOf(mapExpr a, mapExpr b)
+            | JIR.EIn(a, b) -> JIR.EIn(mapExpr a, mapExpr b)
+            | JIR.ELiteral _
+            | JIR.EVar _
+            | JIR.EThis
+            | JIR.EGlobalThis -> expr
+        and mapStmt stmt =
+            match stmt with
+            | JIR.SExpr expr -> [JIR.SExpr(mapExpr expr)]
+            | JIR.SBlock body -> [JIR.SBlock(body |> List.collect mapStmt)]
+            | JIR.SVarDecl decls -> [JIR.SVarDecl(decls |> List.map (fun d -> { d with Value = d.Value |> Option.map mapExpr }))]
+            | JIR.SFunctionDecl(name, fn) ->
+                if shouldKeep fn then
+                    [JIR.SFunctionDecl(name, mapFunc fn)]
+                else
+                    []
+            | JIR.SReturn value -> [JIR.SReturn(value |> Option.map mapExpr)]
+            | JIR.SThrow expr -> [JIR.SThrow(mapExpr expr)]
+            | JIR.SIf(cond, thn, els) -> [JIR.SIf(mapExpr cond, thn |> List.collect mapStmt, els |> Option.map (List.collect mapStmt))]
+            | JIR.SBreak _
+            | JIR.SContinue _ -> [stmt]
+            | JIR.SLabel(name, body) -> [JIR.SLabel(name, body |> List.collect mapStmt)]
+            | JIR.STry(body, catchClause, finallyBody) ->
+                [JIR.STry(
+                    body |> List.collect mapStmt,
+                    catchClause |> Option.map (fun c -> { c with Body = c.Body |> List.collect mapStmt }),
+                    finallyBody |> Option.map (List.collect mapStmt))]
+            | JIR.SSwitch(expr, cases) ->
+                [JIR.SSwitch(mapExpr expr, cases |> List.map (fun c -> { c with Test = c.Test |> Option.map mapExpr; Body = c.Body |> List.collect mapStmt }))]
+            | JIR.SLoop(kind, init, cond, step, body) ->
+                [JIR.SLoop(kind, init |> Option.bind (mapStmt >> List.tryHead), cond |> Option.map mapExpr, step |> Option.map mapExpr, body |> List.collect mapStmt)]
+            | JIR.SWith(expr, body) -> [JIR.SWith(mapExpr expr, body |> List.collect mapStmt)]
+            | JIR.SExportDefault expr -> [JIR.SExportDefault(mapExpr expr)]
+            | JIR.SExportNamed _ -> [stmt]
+        and mapAncestorExpr expr =
+            match expr with
+            | JIR.EFunction fn ->
+                if shouldKeep fn || stmtsContainKeptFunction fn.Body then
+                    JIR.EFunction(mapFunc fn)
+                else
+                    functionExprPlaceholder
+            | JIR.EObject props ->
+                let props' =
+                    props
+                    |> List.choose (fun (key, value) ->
+                        let keyHas = keyContainsKeptFunction key
+                        let valueHas = exprContainsKeptFunction value
+                        if not keyHas && not valueHas then None
+                        else
+                            let key' =
+                                match key with
+                                | JIR.Computed keyExpr when keyHas -> JIR.Computed(mapAncestorExpr keyExpr)
+                                | JIR.Computed _ -> JIR.Computed(undefinedExpr)
+                                | other -> other
+                            let value' = if valueHas then mapAncestorExpr value else undefinedExpr
+                            Some(key', value'))
+                JIR.EObject props'
+            | JIR.EArray items ->
+                JIR.EArray(items |> List.filter exprContainsKeptFunction |> List.map mapAncestorExpr)
+            | JIR.ESequence items ->
+                match items |> List.filter exprContainsKeptFunction |> List.map mapAncestorExpr with
+                | [] -> undefinedExpr
+                | [single] -> single
+                | sliced -> JIR.ESequence sliced
+            | JIR.ERead(baseExpr, JIR.Computed key, opt) ->
+                let baseHas = exprContainsKeptFunction baseExpr
+                let keyHas = exprContainsKeptFunction key
+                JIR.ERead(
+                    (if baseHas then mapAncestorExpr baseExpr else undefinedExpr),
+                    JIR.Computed(if keyHas then mapAncestorExpr key else undefinedExpr),
+                    opt)
+            | JIR.ERead(baseExpr, key, opt) ->
+                JIR.ERead((if exprContainsKeptFunction baseExpr then mapAncestorExpr baseExpr else undefinedExpr), key, opt)
+            | JIR.EWrite(baseExpr, JIR.Computed key, value, strict) ->
+                let baseHas = exprContainsKeptFunction baseExpr
+                let keyHas = exprContainsKeptFunction key
+                let valueHas = exprContainsKeptFunction value
+                JIR.EWrite(
+                    (if baseHas then mapAncestorExpr baseExpr else undefinedExpr),
+                    JIR.Computed(if keyHas then mapAncestorExpr key else undefinedExpr),
+                    (if valueHas then mapAncestorExpr value else undefinedExpr),
+                    strict)
+            | JIR.EWrite(baseExpr, key, value, strict) ->
+                let baseHas = exprContainsKeptFunction baseExpr
+                let valueHas = exprContainsKeptFunction value
+                JIR.EWrite(
+                    (if baseHas then mapAncestorExpr baseExpr else undefinedExpr),
+                    key,
+                    (if valueHas then mapAncestorExpr value else undefinedExpr),
+                    strict)
+            | JIR.EDelete(baseExpr, JIR.Computed key) ->
+                let baseHas = exprContainsKeptFunction baseExpr
+                let keyHas = exprContainsKeptFunction key
+                JIR.EDelete(
+                    (if baseHas then mapAncestorExpr baseExpr else undefinedExpr),
+                    JIR.Computed(if keyHas then mapAncestorExpr key else undefinedExpr))
+            | JIR.EDelete(baseExpr, key) ->
+                JIR.EDelete((if exprContainsKeptFunction baseExpr then mapAncestorExpr baseExpr else undefinedExpr), key)
+            | JIR.ECall(target, thisArg, args, kind, opt) ->
+                let targetHas = exprContainsKeptFunction target
+                let thisHas = thisArg |> Option.exists exprContainsKeptFunction
+                let args' =
+                    args
+                    |> List.map (fun arg -> if exprContainsKeptFunction arg then mapAncestorExpr arg else undefinedExpr)
+                JIR.ECall(
+                    (if targetHas then mapAncestorExpr target else undefinedExpr),
+                    thisArg |> Option.map (fun thisExpr -> if thisHas then mapAncestorExpr thisExpr else undefinedExpr),
+                    args',
+                    kind,
+                    opt)
+            | JIR.EBuiltinCall(name, args) ->
+                JIR.EBuiltinCall(name, args |> List.filter exprContainsKeptFunction |> List.map mapAncestorExpr)
+            | JIR.EAwait inner ->
+                JIR.EAwait(if exprContainsKeptFunction inner then mapAncestorExpr inner else undefinedExpr)
+            | JIR.EYield inner ->
+                JIR.EYield(inner |> Option.map (fun value -> if exprContainsKeptFunction value then mapAncestorExpr value else undefinedExpr))
+            | JIR.EUnary(op, inner) ->
+                JIR.EUnary(op, if exprContainsKeptFunction inner then mapAncestorExpr inner else undefinedExpr)
+            | JIR.ETypeOf inner ->
+                JIR.ETypeOf(if exprContainsKeptFunction inner then mapAncestorExpr inner else undefinedExpr)
+            | JIR.EBinary(op, a, b) ->
+                JIR.EBinary(
+                    op,
+                    (if exprContainsKeptFunction a then mapAncestorExpr a else undefinedExpr),
+                    (if exprContainsKeptFunction b then mapAncestorExpr b else undefinedExpr))
+            | JIR.EAssign(a, b) ->
+                JIR.EAssign(
+                    (if exprContainsKeptFunction a then mapAncestorExpr a else undefinedExpr),
+                    (if exprContainsKeptFunction b then mapAncestorExpr b else undefinedExpr))
+            | JIR.EInstanceOf(a, b) ->
+                JIR.EInstanceOf(
+                    (if exprContainsKeptFunction a then mapAncestorExpr a else undefinedExpr),
+                    (if exprContainsKeptFunction b then mapAncestorExpr b else undefinedExpr))
+            | JIR.EIn(a, b) ->
+                JIR.EIn(
+                    (if exprContainsKeptFunction a then mapAncestorExpr a else undefinedExpr),
+                    (if exprContainsKeptFunction b then mapAncestorExpr b else undefinedExpr))
+            | JIR.EConditional(c, t, e) ->
+                JIR.EConditional(
+                    (if exprContainsKeptFunction c then mapAncestorExpr c else undefinedExpr),
+                    (if exprContainsKeptFunction t then mapAncestorExpr t else undefinedExpr),
+                    (if exprContainsKeptFunction e then mapAncestorExpr e else undefinedExpr))
+            | JIR.ELiteral _
+            | JIR.EVar _
+            | JIR.EThis
+            | JIR.EGlobalThis -> expr
+        and mapAncestorStmt stmt =
+            match stmt with
+            | JIR.SFunctionDecl(name, fn) ->
+                if shouldKeep fn || stmtsContainKeptFunction fn.Body then
+                    [JIR.SFunctionDecl(name, mapFunc fn)]
+                else
+                    []
+            | JIR.SExpr expr ->
+                if exprContainsKeptFunction expr then [JIR.SExpr(mapAncestorExpr expr)] else []
+            | JIR.SVarDecl decls ->
+                let decls' =
+                    decls
+                    |> List.choose (fun d ->
+                        match d.Value with
+                        | Some value when exprContainsKeptFunction value ->
+                            Some { d with Value = Some(mapAncestorExpr value) }
+                        | _ -> None)
+                if decls'.IsEmpty then [] else [JIR.SVarDecl decls']
+            | JIR.SBlock body ->
+                [JIR.SBlock(body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt)]
+            | JIR.SReturn(Some expr) ->
+                if exprContainsKeptFunction expr then [JIR.SReturn(Some(mapAncestorExpr expr))] else []
+            | JIR.SThrow expr ->
+                if exprContainsKeptFunction expr then [JIR.SThrow(mapAncestorExpr expr)] else []
+            | JIR.SIf(cond, thn, els) ->
+                let thn' = thn |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt
+                let els' = els |> Option.map (fun body -> body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt)
+                if thn'.IsEmpty && (els' |> Option.map List.isEmpty |> Option.defaultValue true) && not (exprContainsKeptFunction cond) then
+                    []
+                else
+                    let cond' = if exprContainsKeptFunction cond then mapAncestorExpr cond else mapExpr cond
+                    [JIR.SIf(cond', thn', els')]
+            | JIR.SLabel(name, body) ->
+                [JIR.SLabel(name, body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt)]
+            | JIR.STry(body, catchClause, finallyBody) ->
+                let body' = body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt
+                let catchClause' =
+                    catchClause
+                    |> Option.map (fun c -> { c with Body = c.Body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt })
+                    |> Option.filter (fun c -> not c.Body.IsEmpty)
+                let finallyBody' =
+                    finallyBody
+                    |> Option.map (fun body -> body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt)
+                    |> Option.filter (fun body -> not body.IsEmpty)
+                if body'.IsEmpty && catchClause'.IsNone && finallyBody'.IsNone then [] else [JIR.STry(body', catchClause', finallyBody')]
+            | JIR.SSwitch(expr, cases) ->
+                let cases' =
+                    cases
+                    |> List.choose (fun c ->
+                        let body' = c.Body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt
+                        let testHas = c.Test |> Option.exists exprContainsKeptFunction
+                        if body'.IsEmpty && not testHas then None
+                        else Some { c with Test = c.Test |> Option.map (fun test -> if testHas then mapAncestorExpr test else mapExpr test); Body = body' })
+                if cases'.IsEmpty && not (exprContainsKeptFunction expr) then []
+                else [JIR.SSwitch((if exprContainsKeptFunction expr then mapAncestorExpr expr else mapExpr expr), cases')]
+            | JIR.SLoop(kind, init, cond, step, body) ->
+                let init' = init |> Option.bind (fun initStmt -> mapAncestorStmt initStmt |> List.tryHead)
+                let cond' = cond |> Option.map (fun condExpr -> if exprContainsKeptFunction condExpr then mapAncestorExpr condExpr else mapExpr condExpr)
+                let step' = step |> Option.map (fun stepExpr -> if exprContainsKeptFunction stepExpr then mapAncestorExpr stepExpr else mapExpr stepExpr)
+                let body' = body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt
+                if init'.IsNone && cond'.IsNone && step'.IsNone && body'.IsEmpty then [] else [JIR.SLoop(kind, init', cond', step', body')]
+            | JIR.SWith(expr, body) ->
+                let body' = body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt
+                if body'.IsEmpty && not (exprContainsKeptFunction expr) then []
+                else [JIR.SWith((if exprContainsKeptFunction expr then mapAncestorExpr expr else mapExpr expr), body')]
+            | JIR.SExportDefault expr ->
+                if exprContainsKeptFunction expr then [JIR.SExportDefault(mapAncestorExpr expr)] else []
+            | JIR.SBreak _
+            | JIR.SContinue _
+            | JIR.SExportNamed _
+            | JIR.SReturn None -> []
+        and mapFunc fn =
+            if shouldKeep fn then
+                let body =
+                    match foundTarget.Value with
+                    | Some(_, ordinal) when isTargetFunction fn ->
+                        let sliced = sliceTargetBodyToAwait ordinal fn.Body |> List.collect mapStmt
+                        targetFunctionScopePrelude (syntheticNames |> Seq.toList) fn @ sliced
+                    | Some _ ->
+                        fn.Body |> List.filter stmtContainsKeptFunction |> List.collect mapAncestorStmt
+                    | _ ->
+                        fn.Body |> List.collect mapStmt
+                { fn with Body = body }
+            else
+                { fn with Body = [] }
+        let slicedBody =
+            program.Body
+            |> List.filter stmtContainsKeptFunction
+            |> List.collect mapAncestorStmt
+        Some({ program with Body = slicedBody }, syntheticOrigins |> Seq.toList)
+
+let private containsTargetAwaitResumeContinuation (targetConts: Set<string>) (expr: Linearity.LExpr) =
+    let rec loop = function
+        | Linearity.LLetCont(name, _, Linearity.AwaitResume, contBody, body) ->
+            Set.contains (Id.toLabel name) targetConts || loop contBody || loop body
+        | Linearity.LLetCont(_, _, _, contBody, body) ->
+            loop contBody || loop body
+        | Linearity.LLetVal(_, _, body)
+        | Linearity.LLetPrim(_, _, _, body)
+        | Linearity.LLetDup(_, _, _, body)
+        | Linearity.LDrop(_, body)
+        | Linearity.LLetLoad(_, _, _, body)
+        | Linearity.LStore(_, _, _, body)
+        | Linearity.LLetAllocBox(_, _, body)
+        | Linearity.LLetLoadBox(_, _, body)
+        | Linearity.LStoreBox(_, _, body)
+        | Linearity.LLetMakeClosure(_, _, _, body)
+        | Linearity.LLetEnvGet(_, _, _, body)
+        | Linearity.LLetJsPropGet(_, _, _, body)
+        | Linearity.LJsPropSet(_, _, _, body)
+        | Linearity.LLetJsPropGetDyn(_, _, _, body)
+        | Linearity.LJsPropSetDyn(_, _, _, body)
+        | Linearity.LLetJsArrayGet(_, _, _, body)
+        | Linearity.LJsArraySet(_, _, _, body)
+        | Linearity.LLetJsNewArray(_, _, body)
+        | Linearity.LLetJsNewObject(_, _, body)
+        | Linearity.LLetFuncAddr(_, _, body)
+        | Linearity.LLetICGet(_, _, _, _, body)
+        | Linearity.LLetAwait(_, _, _, _, body)
+        | Linearity.LCall(_, _, _, body)
+        | Linearity.LCallIndirect(_, _, _, body)
+        | Linearity.LClosureCall(_, _, _, body) ->
+            loop body
+        | Linearity.LIf(_, thn, els) ->
+            loop thn || loop els
+        | Linearity.LTry(body, catches, catchAll) ->
+            loop body
+            || (catches |> List.exists (fun (_, _, handler) -> loop handler))
+            || (catchAll |> Option.exists loop)
+        | Linearity.LAppCont _
+        | Linearity.LThrow _
+        | Linearity.LRethrow _
+        | Linearity.LHalt _ ->
+            false
+    loop expr
+
+let private filterAwaitResumeProgramForContinuations (targetConts: Set<string>) (prog: Linearity.LProgram) =
+    if Set.isEmpty targetConts then prog
+    else
+        let contains = containsTargetAwaitResumeContinuation targetConts
+        let functions = prog.Functions |> List.filter (fun f -> contains f.Body)
+        let main =
+            if contains prog.Main then prog.Main
+            else Linearity.LHalt(Linearity.LConst Tag.Undefined)
+        { prog with Functions = functions; Main = main }
+
+let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: JIR.Program) =
+    if not (baselineAwaitOsrScaffoldEnabled()) then
+        Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+    elif baselineAwaitOsrSyntaxScaffoldEnabled() then
+        // The syntax scaffold rewrites await sites before baseline execution.
+        // Do not also compile resume descriptors from the original JSIR: that
+        // reintroduces a syntax-context matrix for code that will not execute
+        // via descriptor OSR in this mode, and can reject unrelated constructs
+        // such as labeled control flow before baseline gets a chance to run.
+        Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+    else
+        Js.Compile.BaselineOsr.seedLazyAwaitResumeDescriptors (fun canonicalSiteId canonicalSiteOrdinal ->
+            if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
+                eprintfn
+                    "[baseline-await-osr] lazy materialize site=%s ordinal=%s"
+                    (canonicalSiteId |> Option.map string |> Option.defaultValue "-")
+                    (canonicalSiteOrdinal |> Option.map string |> Option.defaultValue "-")
+            let originalNodeCount = Js.Compile.JsIR.Analysis.stmtListNodeCount jsir0.Body
+            let descriptorJsir, syntheticOrigins =
+                match canonicalSiteId with
+                | Some siteId ->
+                    match trySliceJsIrForAwaitSite siteId jsir0 with
+                    | Some(sliced, origins) ->
+                        if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
+                            let slicedNodes = Js.Compile.JsIR.Analysis.stmtListNodeCount sliced.Body
+                            eprintfn
+                                "[baseline-await-osr] sliced descriptor jsir site=%d nodes=%d/%d"
+                                siteId
+                                slicedNodes
+                                originalNodeCount
+                        sliced, origins
+                    | None -> jsir0, []
+                | None -> jsir0, []
+            lastAwaitResumeDescriptorOriginalNodeCount <- originalNodeCount
+            lastAwaitResumeDescriptorMaterializedNodeCount <- Js.Compile.JsIR.Analysis.stmtListNodeCount descriptorJsir.Body
+            runWithLargeStack (fun () ->
+            configureIndirectCallSafety jit
+            LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
+            LowerToLowIR.funcTableRegister <- Js.Runtime.FuncTable.register
+            LowerToLowIR.funcTablePatch <- Js.Runtime.FuncTable.patch
+            LowerToLowIR.heapBaseAddr <- readCtx64 (int ContextOffsets.HeapBase)
+            let allocPermString = allocInternedStringLiteral
+            LowerToLowIR.allocPermanentString <- allocPermString
+            Js.IR.CpsEmit.allocPermanentString <- allocPermString
+            Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+            LowerToLowIR.preseedIndices <- []
+            LowerToLowIR.lookupFuncExprJsName <- Js.Compile.JsToHL.getFuncExprJsName
+            let backend = X64Backend() :> IBackend
+            let sw = System.Diagnostics.Stopwatch.StartNew()
+            let hlProg = Js.Compile.JsIRToHL.compileProgram descriptorJsir
+            let cpsProg =
+                compileModuleToCpsWithFrameMetadata
+                    (fun () ->
+                        syntheticOrigins
+                        |> List.iter (fun (name, origin) -> Js.IR.FrameState.seedSyntheticNameOrigin name origin)
+                        Js.Compile.JsIRFrameState.collectFunctionFrameMetadataScopesForCps descriptorJsir
+                        |> Js.IR.FrameState.seedFunctionFrameMetadataScopes)
+                    hlProg
+            lastAwaitResumeDescriptorCpsFunctionCount <- cpsProg.Functions.Length
+            let linearProg =
+                Linearity.linearizeProgram cpsProg
+                |> Linearity.rewriteAwaitResumeBoxCaptures
+            match System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_DUMP_LINEARITY_PRETTY") with
+            | null | "" -> ()
+            | path ->
+                try
+                    let text =
+                        [
+                            yield "=== Functions ==="
+                            for f in linearProg.Functions do
+                                yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.HasThisParam f.HasEnvParam
+                                yield Js.IR.Linearity.prettyExpr "  " f.Body
+                                yield ""
+                            yield "=== Main ==="
+                            yield Js.IR.Linearity.prettyExpr "" linearProg.Main
+                        ]
+                        |> String.concat "\n"
+                    System.IO.File.WriteAllText(path, text)
+                with ex ->
+                    eprintfn "[baseline-await-osr-dump-linearity] failed: %s" ex.Message
+            dumpLinearityAwaitResumeMap "baseline-await-osr" linearProg
+            let infos = Linearity.collectAwaitResumeInfos linearProg
+            if infos.IsEmpty then
+                []
+            else
+                let descriptorInfos =
+                    infos
+                    |> List.fold (fun (seen: Set<string>, acc) info ->
+                        let key = Id.toLabel info.ContName
+                        if Set.contains key seen then
+                            (seen, acc)
+                        else
+                            (Set.add key seen, info :: acc))
+                        (Set.empty, [])
+                    |> snd
+                    |> List.rev
+                let descriptorInfos =
+                    match canonicalSiteId with
+                    | Some _ ->
+                        descriptorInfos |> List.truncate 1
+                    | None ->
+                        let matchesRequestedSite (info: Linearity.AwaitResumeInfo) =
+                            match canonicalSiteOrdinal with
+                            | Some ordinal -> info.CanonicalSiteOrdinal = Some ordinal
+                            | None -> true
+                        let filtered = descriptorInfos |> List.filter matchesRequestedSite
+                        if not filtered.IsEmpty then filtered else descriptorInfos
+                let awaitResumeProg =
+                    Linearity.makeAwaitResumeMicrotaskProgram linearProg
+                    |> filterAwaitResumeProgramForContinuations (descriptorInfos |> List.map (fun info -> Id.toLabel info.ContName) |> Set.ofList)
+                let awaitResumeParamCounts, awaitResumeHasEnvParam =
+                    let counts = System.Collections.Generic.Dictionary<string, int>()
+                    let hasEnvParam = System.Collections.Generic.Dictionary<string, bool>()
+                    let isEnvParam p =
+                        match Js.IR.FrameState.tryGet p with
+                        | Some Js.IR.FrameState.FrameEnv -> true
+                        | _ -> false
+                    let rec walk = function
+                        | Linearity.LLetCont(name, pars, Linearity.AwaitResume, contBody, body) ->
+                            let label = Id.toLabel name
+                            counts.[label] <- pars.Length
+                            hasEnvParam.[label] <- pars |> List.exists isEnvParam
+                            walk contBody
+                            walk body
+                        | Linearity.LLetCont(_, _, _, contBody, body) ->
+                            walk contBody
+                            walk body
+                        | Linearity.LLetVal(_, _, body)
+                        | Linearity.LLetPrim(_, _, _, body)
+                        | Linearity.LLetDup(_, _, _, body)
+                        | Linearity.LDrop(_, body)
+                        | Linearity.LLetLoad(_, _, _, body)
+                        | Linearity.LStore(_, _, _, body)
+                        | Linearity.LLetAllocBox(_, _, body)
+                        | Linearity.LLetLoadBox(_, _, body)
+                        | Linearity.LStoreBox(_, _, body)
+                        | Linearity.LLetMakeClosure(_, _, _, body)
+                        | Linearity.LLetEnvGet(_, _, _, body)
+                        | Linearity.LLetJsPropGet(_, _, _, body)
+                        | Linearity.LJsPropSet(_, _, _, body)
+                        | Linearity.LLetJsPropGetDyn(_, _, _, body)
+                        | Linearity.LJsPropSetDyn(_, _, _, body)
+                        | Linearity.LLetJsArrayGet(_, _, _, body)
+                        | Linearity.LJsArraySet(_, _, _, body)
+                        | Linearity.LLetJsNewArray(_, _, body)
+                        | Linearity.LLetJsNewObject(_, _, body)
+                        | Linearity.LLetFuncAddr(_, _, body)
+                        | Linearity.LLetICGet(_, _, _, _, body)
+                        | Linearity.LLetAwait(_, _, _, _, body)
+                        | Linearity.LCall(_, _, _, body)
+                        | Linearity.LCallIndirect(_, _, _, body)
+                        | Linearity.LClosureCall(_, _, _, body) ->
+                            walk body
+                        | Linearity.LIf(_, thn, els) ->
+                            walk thn
+                            walk els
+                        | Linearity.LTry(body, catches, catchAll) ->
+                            walk body
+                            for (_, _, handler) in catches do
+                                walk handler
+                            catchAll |> Option.iter walk
+                        | Linearity.LAppCont _
+                        | Linearity.LThrow _
+                        | Linearity.LRethrow _
+                        | Linearity.LHalt _ ->
+                            ()
+                    for f in awaitResumeProg.Functions do
+                        walk f.Body
+                    walk awaitResumeProg.Main
+                    counts |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq,
+                    hasEnvParam |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+                let awaitResumeCaptureOrigins =
+                    descriptorInfos
+                    |> List.choose (fun info ->
+                        Linearity.describeContinuationCaptures info.ContName awaitResumeProg
+                        |> Option.map (fun captures ->
+                            Id.toLabel info.ContName,
+                            (captures.Descriptors |> List.map (fun descriptor -> descriptor.Origin))))
+                    |> Map.ofList
+                match System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_DUMP_LINEARITY_PRETTY") with
+                | null | "" -> ()
+                | path ->
+                    try
+                        let text =
+                            [
+                                yield "=== Functions ==="
+                                for f in awaitResumeProg.Functions do
+                                    yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.HasThisParam f.HasEnvParam
+                                    yield Js.IR.Linearity.prettyExpr "  " f.Body
+                                    yield ""
+                                yield "=== Main ==="
+                                yield Js.IR.Linearity.prettyExpr "" awaitResumeProg.Main
+                            ]
+                            |> String.concat "\n"
+                        System.IO.File.WriteAllText(path + ".microtask", text)
+                    with ex ->
+                        eprintfn "[baseline-await-osr-dump-microtask-linearity] failed: %s" ex.Message
+                let lowProg = LowerToLowIR.lowerProgram awaitResumeProg true false
+                lastAwaitResumeDescriptorLoweredFunctionCount <- lowProg.Functions.Length
+                let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+                let codeBase = jit.WriteCode(code)
+                registerCodeBlock (int64 codeBase) code.Length labelOffsets
+                let ftIndices = LowerToLowIR.getLinearityFuncTableIndices()
+                if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
+                    let lowFuncsByName =
+                        lowProg.Functions
+                        |> List.map (fun f -> f.Name, f)
+                        |> Map.ofList
+                    for info in descriptorInfos do
+                        let contName = Id.toLabel info.ContName
+                        match Map.tryFind contName lowFuncsByName with
+                        | Some f ->
+                            eprintfn
+                                "[baseline-await-osr-lowfun] cont=%s params=%d this=%b env=%b"
+                                contName
+                                f.Params
+                                f.ThisParam
+                                f.EnvParam
+                        | None ->
+                            eprintfn "[baseline-await-osr-lowfun] cont=%s missing" contName
+                for KeyValue(funcName, ftIdx) in ftIndices do
+                    match Map.tryFind funcName labelOffsets with
+                    | Some byteOffset -> Js.Runtime.FuncTable.patch ftIdx (int64 codeBase + int64 byteOffset)
+                    | None -> ()
+                let descriptors : Js.Compile.BaselineOsr.AwaitResumeDescriptor list =
+                    descriptorInfos
+                    |> List.choose (fun info ->
+                        let contName = Id.toLabel info.ContName
+                        let enclosingFunction = info.EnclosingFunction |> Option.map Id.name
+                        let enclosingEnvCaptureCount =
+                            info.EnclosingFunction
+                            |> Option.bind (fun fn -> Linearity.tryFindFunctionClosureCaptureValues fn linearProg)
+                            |> Option.map List.length
+                        match Map.tryFind contName ftIndices with
+                        | Some ftIdx ->
+                            let transformedParamCount =
+                                awaitResumeParamCounts
+                                |> Map.tryFind contName
+                                |> Option.defaultValue info.ContParams.Length
+                            let transformedHasEnvParam =
+                                (awaitResumeHasEnvParam
+                                 |> Map.tryFind contName
+                                 |> Option.defaultValue info.HasEnvParam)
+                                || transformedParamCount > 2
+                            let transformedCaptureOrigins =
+                                awaitResumeCaptureOrigins
+                                |> Map.tryFind contName
+                                |> Option.defaultValue info.ClosureCaptureOrigins
+                            let continuationUserParamCount =
+                                transformedParamCount - (if transformedHasEnvParam then 1 else 0)
+                            if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
+                                let fmtOrigins origins =
+                                    origins
+                                    |> List.map (sprintf "%A")
+                                    |> String.concat ","
+                                eprintfn
+                                    "[baseline-await-osr-desc] cont=%s fn=%s site=%s ordinal=%s env=%b userParams=%d raw=[%s] normalized=[%s]"
+                                    contName
+                                    (enclosingFunction |> Option.defaultValue "-")
+                                    ((info.CanonicalSiteId |> Option.orElse canonicalSiteId) |> Option.map string |> Option.defaultValue "-")
+                                    ((info.CanonicalSiteOrdinal |> Option.orElse canonicalSiteOrdinal) |> Option.map string |> Option.defaultValue "-")
+                                    transformedHasEnvParam
+                                    (max 0 continuationUserParamCount)
+                                    (fmtOrigins info.ClosureCaptureOrigins)
+                                    (fmtOrigins transformedCaptureOrigins)
+                            Some {
+                                EnclosingFunction = enclosingFunction
+                                CanonicalSiteId = canonicalSiteId |> Option.orElse info.CanonicalSiteId
+                                CanonicalSiteOrdinal = canonicalSiteOrdinal |> Option.orElse info.CanonicalSiteOrdinal
+                                ContinuationName = contName
+                                ContinuationFuncTableIndex = ftIdx
+                                AwaitPendingOrigin = info.AwaitPendingOrigin
+                                EnclosingEnvCaptureCount = enclosingEnvCaptureCount
+                                EnclosingEnvResumeSlots = if List.isEmpty info.ResumeEnvSlots then None else Some info.ResumeEnvSlots
+                                CaptureOrigins = transformedCaptureOrigins
+                                HasEnvParam = transformedHasEnvParam
+                                ContinuationUserParamCount = max 0 continuationUserParamCount
+                            }
+                        | None -> None)
+                if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
+                    eprintfn
+                        "[baseline-await-osr] installed descriptors=%d infos=%d funcs=%d code=%d elapsed=%dms"
+                        descriptors.Length
+                        infos.Length
+                        lowProg.Functions.Length
+                        code.Length
+                        sw.ElapsedMilliseconds
+                    if descriptorInfos.Length <> infos.Length then
+                        eprintfn
+                            "[baseline-await-osr] descriptor-dedup infos=%d uniqueContinuations=%d"
+                            infos.Length
+                            descriptorInfos.Length
+                descriptors
+            )
+        )
 
 let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
     let rec exprHasCpsOnlyFeature (expr: Js.Lang.Ast.Expr) =
@@ -3365,6 +4930,643 @@ let private programContainsAwaitOrAsync (program: Js.Lang.Ast.Program) =
             | _ -> false
         | _ -> false
     List.exists stmtHasAwaitOrAsync program
+
+let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Program =
+    let freshCounter = ref 0
+    let fresh prefix =
+        let n = !freshCounter
+        freshCounter := n + 1
+        sprintf "$b4$async$%s%d" prefix n
+
+    let named name = JIR.PropertyKey.Named name
+    let var name = JIR.EVar name
+    let undef = JIR.ELiteral JIR.Literal.LUndefined
+    let exprStmt e = JIR.SExpr e
+    let returnExpr e = JIR.SReturn(Some e)
+    let varDecl name value =
+        JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Var; Value = Some value }]
+    let callMethod baseExpr methodName args =
+        JIR.ECall(
+            JIR.ERead(baseExpr, named methodName, false),
+            Some baseExpr,
+            args,
+            JIR.CallKind.Method,
+            false)
+    let promiseResolve value =
+        callMethod (var "Promise") "resolve" [value]
+    let promiseWithResolvers () =
+        callMethod (var "Promise") "withResolvers" []
+    let capProp cap name =
+        JIR.ERead(var cap, named name, false)
+    let capPromise cap = capProp cap "promise"
+    let callCap cap name args =
+        callMethod (var cap) name args
+    let resolveStmt cap value =
+        exprStmt (callCap cap "resolve" [value])
+    let rejectStmt cap value =
+        exprStmt (callCap cap "reject" [value])
+    let returnCap cap =
+        returnExpr (capPromise cap)
+
+    let rec exprHasAwait = function
+        | JIR.EAwait _ -> true
+        | JIR.EObject props ->
+            props |> List.exists (fun (key, value) -> keyHasAwait key || exprHasAwait value)
+        | JIR.EArray values
+        | JIR.ESequence values -> values |> List.exists exprHasAwait
+        | JIR.EFunction _ -> false
+        | JIR.ERead(baseExpr, JIR.PropertyKey.Computed key, _)
+        | JIR.EWrite(baseExpr, JIR.PropertyKey.Computed key, _, _)
+        | JIR.EDelete(baseExpr, JIR.PropertyKey.Computed key) ->
+            exprHasAwait baseExpr || exprHasAwait key
+        | JIR.ERead(baseExpr, _, _)
+        | JIR.EDelete(baseExpr, _) ->
+            exprHasAwait baseExpr
+        | JIR.EWrite(baseExpr, _, value, _) ->
+            exprHasAwait baseExpr || exprHasAwait value
+        | JIR.ECall(target, thisArg, args, _, _) ->
+            exprHasAwait target
+            || (thisArg |> Option.exists exprHasAwait)
+            || (args |> List.exists exprHasAwait)
+        | JIR.EBuiltinCall(_, args) -> args |> List.exists exprHasAwait
+        | JIR.EUnary(_, inner)
+        | JIR.ETypeOf inner ->
+            exprHasAwait inner
+        | JIR.EBinary(_, left, right)
+        | JIR.EAssign(left, right)
+        | JIR.EInstanceOf(left, right)
+        | JIR.EIn(left, right) ->
+            exprHasAwait left || exprHasAwait right
+        | JIR.EConditional(cond, thn, els) ->
+            exprHasAwait cond || exprHasAwait thn || exprHasAwait els
+        | JIR.EYield value -> value |> Option.exists exprHasAwait
+        | JIR.ELiteral _
+        | JIR.EVar _
+        | JIR.EThis
+        | JIR.EGlobalThis -> false
+    and keyHasAwait = function
+        | JIR.PropertyKey.Computed e -> exprHasAwait e
+        | _ -> false
+
+    let rec stmtHasAwait = function
+        | JIR.SExpr e
+        | JIR.SReturn(Some e)
+        | JIR.SThrow e
+        | JIR.SExportDefault e -> exprHasAwait e
+        | JIR.SVarDecl decls -> decls |> List.exists (fun d -> d.Value |> Option.exists exprHasAwait)
+        | JIR.SFunctionDecl _ -> false
+        | JIR.SBlock body
+        | JIR.SLabel(_, body)
+        | JIR.SWith(_, body) -> body |> List.exists stmtHasAwait
+        | JIR.SIf(cond, thn, els) ->
+            exprHasAwait cond
+            || (thn |> List.exists stmtHasAwait)
+            || (els |> Option.exists (List.exists stmtHasAwait))
+        | JIR.STry(body, catchClause, finalizer) ->
+            (body |> List.exists stmtHasAwait)
+            || (catchClause |> Option.exists (fun c -> c.Body |> List.exists stmtHasAwait))
+            || (finalizer |> Option.exists (List.exists stmtHasAwait))
+        | JIR.SSwitch(expr, cases) ->
+            exprHasAwait expr
+            || (cases |> List.exists (fun c ->
+                (c.Test |> Option.exists exprHasAwait) || (c.Body |> List.exists stmtHasAwait)))
+        | JIR.SLoop(_, init, cond, step, body) ->
+            (init |> Option.exists stmtHasAwait)
+            || (cond |> Option.exists exprHasAwait)
+            || (step |> Option.exists exprHasAwait)
+            || (body |> List.exists stmtHasAwait)
+        | JIR.SReturn None
+        | JIR.SBreak _
+        | JIR.SContinue _
+        | JIR.SExportNamed _ -> false
+
+    let rec mapExpr expr =
+        match expr with
+        | JIR.EObject props ->
+            JIR.EObject(props |> List.map (fun (key, value) -> mapKey key, mapExpr value))
+        | JIR.EArray values -> JIR.EArray(values |> List.map mapExpr)
+        | JIR.EFunction fn -> JIR.EFunction(mapFunc fn)
+        | JIR.ERead(baseExpr, key, optional) -> JIR.ERead(mapExpr baseExpr, mapKey key, optional)
+        | JIR.EWrite(baseExpr, key, value, strict) -> JIR.EWrite(mapExpr baseExpr, mapKey key, mapExpr value, strict)
+        | JIR.EDelete(baseExpr, key) -> JIR.EDelete(mapExpr baseExpr, mapKey key)
+        | JIR.ECall(target, thisArg, args, kind, optional) ->
+            JIR.ECall(mapExpr target, thisArg |> Option.map mapExpr, args |> List.map mapExpr, kind, optional)
+        | JIR.EBuiltinCall(name, args) -> JIR.EBuiltinCall(name, args |> List.map mapExpr)
+        | JIR.EAwait inner -> JIR.EAwait(mapExpr inner)
+        | JIR.EYield value -> JIR.EYield(value |> Option.map mapExpr)
+        | JIR.EUnary(op, inner) -> JIR.EUnary(op, mapExpr inner)
+        | JIR.EBinary(op, left, right) -> JIR.EBinary(op, mapExpr left, mapExpr right)
+        | JIR.EConditional(cond, thn, els) -> JIR.EConditional(mapExpr cond, mapExpr thn, mapExpr els)
+        | JIR.EAssign(left, right) -> JIR.EAssign(mapExpr left, mapExpr right)
+        | JIR.ESequence values -> JIR.ESequence(values |> List.map mapExpr)
+        | JIR.ETypeOf inner -> JIR.ETypeOf(mapExpr inner)
+        | JIR.EInstanceOf(left, right) -> JIR.EInstanceOf(mapExpr left, mapExpr right)
+        | JIR.EIn(left, right) -> JIR.EIn(mapExpr left, mapExpr right)
+        | JIR.ELiteral _
+        | JIR.EVar _
+        | JIR.EThis
+        | JIR.EGlobalThis -> expr
+    and mapKey = function
+        | JIR.PropertyKey.Computed e -> JIR.PropertyKey.Computed(mapExpr e)
+        | key -> key
+    and mapStmt stmt =
+        match stmt with
+        | JIR.SExpr e -> JIR.SExpr(mapExpr e)
+        | JIR.SBlock body -> JIR.SBlock(body |> List.map mapStmt)
+        | JIR.SVarDecl decls ->
+            JIR.SVarDecl(decls |> List.map (fun d -> { d with Value = d.Value |> Option.map mapExpr }))
+        | JIR.SFunctionDecl(name, fn) -> JIR.SFunctionDecl(name, mapFunc fn)
+        | JIR.SReturn value -> JIR.SReturn(value |> Option.map mapExpr)
+        | JIR.SThrow e -> JIR.SThrow(mapExpr e)
+        | JIR.SIf(cond, thn, els) ->
+            JIR.SIf(mapExpr cond, thn |> List.map mapStmt, els |> Option.map (List.map mapStmt))
+        | JIR.SLabel(name, body) -> JIR.SLabel(name, body |> List.map mapStmt)
+        | JIR.STry(body, catchClause, finalizer) ->
+            JIR.STry(
+                body |> List.map mapStmt,
+                catchClause |> Option.map (fun c -> { c with Body = c.Body |> List.map mapStmt }),
+                finalizer |> Option.map (List.map mapStmt))
+        | JIR.SSwitch(expr, cases) ->
+            JIR.SSwitch(mapExpr expr, cases |> List.map (fun c -> { c with Test = c.Test |> Option.map mapExpr; Body = c.Body |> List.map mapStmt }))
+        | JIR.SLoop(kind, init, cond, step, body) ->
+            JIR.SLoop(kind, init |> Option.map mapStmt, cond |> Option.map mapExpr, step |> Option.map mapExpr, body |> List.map mapStmt)
+        | JIR.SWith(expr, body) -> JIR.SWith(mapExpr expr, body |> List.map mapStmt)
+        | JIR.SExportDefault e -> JIR.SExportDefault(mapExpr e)
+        | JIR.SBreak _
+        | JIR.SContinue _
+        | JIR.SExportNamed _
+        | JIR.SReturn None -> stmt
+
+    and lowerReturn cap value =
+        [ resolveStmt cap (value |> Option.map mapExpr |> Option.defaultValue undef)
+          returnCap cap ]
+
+    and rejectCatch cap : JIR.CatchClause =
+        let err = fresh "err"
+        { JIR.Binding = Some err
+          Body = [ rejectStmt cap (var err); returnCap cap ] }
+
+    and wrapTryReject cap (body: JIR.Stmt list) : JIR.Stmt list =
+        [ JIR.STry(body, Some(rejectCatch cap), None) ]
+
+    and continuationFunction cap valueName body =
+        let fn: JIR.FuncDef = {
+            Name = None
+            SelfBinding = None
+            Kind = JIR.FuncKind.Ordinary
+            Parameters = [valueName]
+            RestParameter = None
+            Body = wrapTryReject cap body
+            IsStrict = program.IsStrict
+        }
+        JIR.EFunction fn
+
+    and rejectionFunction cap throwFlow =
+        let reason = fresh "reject"
+        let fn: JIR.FuncDef = {
+            Name = None
+            SelfBinding = None
+            Kind = JIR.FuncKind.Ordinary
+            Parameters = [reason]
+            RestParameter = None
+            Body = wrapTryReject cap (throwFlow (var reason))
+            IsStrict = program.IsStrict
+        }
+        JIR.EFunction fn
+
+    and scheduleAwaitExpr cap returnFlow throwFlow awaitedExpr k =
+        let awaitedName = fresh "awaited"
+        let valueName = fresh "value"
+        let contBody = k (var valueName)
+        [ varDecl awaitedName (promiseResolve awaitedExpr)
+          exprStmt (callMethod (var awaitedName) "then" [continuationFunction cap valueName contBody; rejectionFunction cap throwFlow])
+          returnCap cap ]
+
+    and lowerExprOperand cap returnFlow throwFlow expr k =
+        lowerExprCps cap returnFlow throwFlow expr (fun value ->
+            let temp = fresh "expr"
+            [ varDecl temp value ] @ k (var temp))
+
+    and lowerExprList cap returnFlow throwFlow exprs k =
+        let rec loop prefix values remaining =
+            match remaining with
+            | [] -> prefix @ k (List.rev values)
+            | expr :: rest ->
+                lowerExprOperand cap returnFlow throwFlow expr (fun value ->
+                    loop prefix (value :: values) rest)
+        loop [] [] exprs
+
+    and lowerObjectProps cap returnFlow throwFlow props k =
+        let rec loop prefix acc remaining =
+            match remaining with
+            | [] -> prefix @ k (List.rev acc)
+            | (key, value) :: rest ->
+                let lowerKey key cont =
+                    match key with
+                    | JIR.PropertyKey.Computed keyExpr ->
+                        lowerExprOperand cap returnFlow throwFlow keyExpr (fun keyValue ->
+                            cont (JIR.PropertyKey.Computed keyValue))
+                    | _ -> cont key
+                lowerKey key (fun loweredKey ->
+                    lowerExprOperand cap returnFlow throwFlow value (fun loweredValue ->
+                        loop prefix ((loweredKey, loweredValue) :: acc) rest))
+        loop [] [] props
+
+    and lowerExprCps cap returnFlow throwFlow expr (k: JIR.Expr -> JIR.Stmt list) : JIR.Stmt list =
+        if not (exprHasAwait expr) then
+            k (mapExpr expr)
+        else
+            match expr with
+            | JIR.EAwait awaited ->
+                lowerExprCps cap returnFlow throwFlow awaited (fun awaitedValue ->
+                    scheduleAwaitExpr cap returnFlow throwFlow awaitedValue k)
+            | JIR.EBinary(op, left, right) ->
+                lowerExprOperand cap returnFlow throwFlow left (fun leftValue ->
+                    lowerExprOperand cap returnFlow throwFlow right (fun rightValue ->
+                        k (JIR.EBinary(op, leftValue, rightValue))))
+            | JIR.EInstanceOf(left, right) ->
+                lowerExprOperand cap returnFlow throwFlow left (fun leftValue ->
+                    lowerExprOperand cap returnFlow throwFlow right (fun rightValue ->
+                        k (JIR.EInstanceOf(leftValue, rightValue))))
+            | JIR.EIn(left, right) ->
+                lowerExprOperand cap returnFlow throwFlow left (fun leftValue ->
+                    lowerExprOperand cap returnFlow throwFlow right (fun rightValue ->
+                        k (JIR.EIn(leftValue, rightValue))))
+            | JIR.EUnary(op, inner) ->
+                lowerExprOperand cap returnFlow throwFlow inner (fun value ->
+                    k (JIR.EUnary(op, value)))
+            | JIR.ETypeOf inner ->
+                lowerExprOperand cap returnFlow throwFlow inner (fun value ->
+                    k (JIR.ETypeOf value))
+            | JIR.EConditional(cond, thn, els) ->
+                lowerExprOperand cap returnFlow throwFlow cond (fun condValue ->
+                    [ JIR.SIf(
+                        condValue,
+                        lowerExprCps cap returnFlow throwFlow thn k,
+                        Some(lowerExprCps cap returnFlow throwFlow els k)) ])
+            | JIR.ESequence values ->
+                let rec loop values =
+                    match values with
+                    | [] -> k undef
+                    | [last] -> lowerExprCps cap returnFlow throwFlow last k
+                    | head :: tail ->
+                        lowerExprCps cap returnFlow throwFlow head (fun loweredHead ->
+                            [ JIR.SExpr loweredHead ] @ loop tail)
+                loop values
+            | JIR.EArray values ->
+                lowerExprList cap returnFlow throwFlow values (fun lowered ->
+                    k (JIR.EArray lowered))
+            | JIR.EObject props ->
+                lowerObjectProps cap returnFlow throwFlow props (fun lowered ->
+                    k (JIR.EObject lowered))
+            | JIR.ERead(baseExpr, JIR.PropertyKey.Computed keyExpr, optional) ->
+                lowerExprOperand cap returnFlow throwFlow baseExpr (fun baseValue ->
+                    lowerExprOperand cap returnFlow throwFlow keyExpr (fun keyValue ->
+                        k (JIR.ERead(baseValue, JIR.PropertyKey.Computed keyValue, optional))))
+            | JIR.ERead(baseExpr, key, optional) ->
+                lowerExprOperand cap returnFlow throwFlow baseExpr (fun baseValue ->
+                    k (JIR.ERead(baseValue, key, optional)))
+            | JIR.EWrite(baseExpr, JIR.PropertyKey.Computed keyExpr, valueExpr, strict) ->
+                lowerExprOperand cap returnFlow throwFlow baseExpr (fun baseValue ->
+                    lowerExprOperand cap returnFlow throwFlow keyExpr (fun keyValue ->
+                        lowerExprOperand cap returnFlow throwFlow valueExpr (fun value ->
+                            k (JIR.EWrite(baseValue, JIR.PropertyKey.Computed keyValue, value, strict)))))
+            | JIR.EWrite(baseExpr, key, valueExpr, strict) ->
+                lowerExprOperand cap returnFlow throwFlow baseExpr (fun baseValue ->
+                    lowerExprOperand cap returnFlow throwFlow valueExpr (fun value ->
+                        k (JIR.EWrite(baseValue, key, value, strict))))
+            | JIR.EDelete(baseExpr, JIR.PropertyKey.Computed keyExpr) ->
+                lowerExprOperand cap returnFlow throwFlow baseExpr (fun baseValue ->
+                    lowerExprOperand cap returnFlow throwFlow keyExpr (fun keyValue ->
+                        k (JIR.EDelete(baseValue, JIR.PropertyKey.Computed keyValue))))
+            | JIR.EDelete(baseExpr, key) ->
+                lowerExprOperand cap returnFlow throwFlow baseExpr (fun baseValue ->
+                    k (JIR.EDelete(baseValue, key)))
+            | JIR.EAssign(JIR.EVar name, valueExpr) ->
+                lowerExprCps cap returnFlow throwFlow valueExpr (fun value ->
+                    k (JIR.EAssign(JIR.EVar name, value)))
+            | JIR.EAssign(target, valueExpr) ->
+                lowerExprOperand cap returnFlow throwFlow valueExpr (fun value ->
+                    k (JIR.EAssign(mapExpr target, value)))
+            | JIR.ECall(JIR.ERead(baseExpr, JIR.PropertyKey.Computed keyExpr, false), Some _, args, JIR.CallKind.Method, optional) ->
+                lowerExprOperand cap returnFlow throwFlow baseExpr (fun baseValue ->
+                    lowerExprOperand cap returnFlow throwFlow keyExpr (fun keyValue ->
+                        lowerExprList cap returnFlow throwFlow args (fun argValues ->
+                            k (JIR.ECall(
+                                JIR.ERead(baseValue, JIR.PropertyKey.Computed keyValue, false),
+                                Some baseValue,
+                                argValues,
+                                JIR.CallKind.Method,
+                                optional)))))
+            | JIR.ECall(JIR.ERead(baseExpr, key, false), Some _, args, JIR.CallKind.Method, optional) ->
+                lowerExprOperand cap returnFlow throwFlow baseExpr (fun baseValue ->
+                    lowerExprList cap returnFlow throwFlow args (fun argValues ->
+                        k (JIR.ECall(
+                            JIR.ERead(baseValue, key, false),
+                            Some baseValue,
+                            argValues,
+                            JIR.CallKind.Method,
+                            optional))))
+            | JIR.ECall(target, thisArg, args, kind, optional) ->
+                lowerExprOperand cap returnFlow throwFlow target (fun targetValue ->
+                    let lowerThis cont =
+                        match thisArg with
+                        | Some thisExpr ->
+                            lowerExprOperand cap returnFlow throwFlow thisExpr (fun thisValue ->
+                                cont (Some thisValue))
+                        | None -> cont None
+                    lowerThis (fun thisValue ->
+                        lowerExprList cap returnFlow throwFlow args (fun argValues ->
+                            k (JIR.ECall(targetValue, thisValue, argValues, kind, optional)))))
+            | JIR.EBuiltinCall(name, args) ->
+                lowerExprList cap returnFlow throwFlow args (fun argValues ->
+                    k (JIR.EBuiltinCall(name, argValues)))
+            | JIR.ELiteral _
+            | JIR.EVar _
+            | JIR.EThis
+            | JIR.EGlobalThis
+            | JIR.EFunction _
+            | JIR.EYield _ ->
+                k (mapExpr expr)
+
+    and runFinalizerThen
+        cap
+        (returnFlow: JIR.Expr -> JIR.Stmt list)
+        (throwFlow: JIR.Expr -> JIR.Stmt list)
+        (finalizer: JIR.Stmt list option)
+        (after: JIR.Stmt list)
+        : JIR.Stmt list =
+        match finalizer with
+        | Some stmts when not (List.isEmpty stmts) ->
+            lowerSeqThen cap returnFlow throwFlow stmts after
+        | _ -> after
+
+    and lowerTry
+        cap
+        (returnFlow: JIR.Expr -> JIR.Stmt list)
+        (throwFlow: JIR.Expr -> JIR.Stmt list)
+        (body: JIR.Stmt list)
+        (catchClauseOpt: JIR.CatchClause option)
+        (finalizer: JIR.Stmt list option)
+        (rest: JIR.Stmt list)
+        (final: JIR.Stmt list)
+        : JIR.Stmt list =
+        let afterTry = lowerSeqThen cap returnFlow throwFlow rest final
+        let normalAfterBody = runFinalizerThen cap returnFlow throwFlow finalizer afterTry
+        let returnThroughFinally value =
+            runFinalizerThen cap returnFlow throwFlow finalizer (returnFlow value)
+        let throwThroughFinally value =
+            runFinalizerThen cap returnFlow throwFlow finalizer (throwFlow value)
+        let throwIntoCatch value =
+            match catchClauseOpt with
+            | Some clause ->
+                let catchPrefix =
+                    match clause.Binding with
+                    | Some name -> [ varDecl name value ]
+                    | None -> []
+                catchPrefix @ lowerSeqThen cap returnThroughFinally throwThroughFinally clause.Body normalAfterBody
+            | None ->
+                throwThroughFinally value
+        lowerSeqThen cap returnThroughFinally throwIntoCatch body normalAfterBody
+
+    and lowerLoop
+        cap
+        (returnFlow: JIR.Expr -> JIR.Stmt list)
+        (throwFlow: JIR.Expr -> JIR.Stmt list)
+        (kind: JIR.IterationKind)
+        (init: JIR.Stmt option)
+        (cond: JIR.Expr option)
+        (step: JIR.Expr option)
+        (body: JIR.Stmt list)
+        (rest: JIR.Stmt list)
+        (final: JIR.Stmt list)
+        : JIR.Stmt list =
+        let loopHasAwait =
+            (init |> Option.exists stmtHasAwait)
+            || (cond |> Option.exists exprHasAwait)
+            || (step |> Option.exists exprHasAwait)
+            || (body |> List.exists stmtHasAwait)
+        if not loopHasAwait then
+            let loweredBody = lowerSeqThen cap returnFlow throwFlow body []
+            let loopStmt = JIR.SLoop(kind, init |> Option.map mapStmt, cond |> Option.map mapExpr, step |> Option.map mapExpr, loweredBody)
+            [ loopStmt ] @ lowerSeqThen cap returnFlow throwFlow rest final
+        else
+            let loopName = fresh "loop"
+            let callLoop = JIR.ECall(var loopName, None, [], JIR.CallKind.Plain, false)
+            let afterLoop = lowerSeqThen cap returnFlow throwFlow rest final
+            let loopAgain = [ exprStmt callLoop; returnCap cap ]
+            let lowerStepThenAgain () =
+                match step with
+                | Some stepExpr -> lowerSeqThen cap returnFlow throwFlow [exprStmt stepExpr] loopAgain
+                | None -> loopAgain
+            let bodyThenStep = lowerSeqThen cap returnFlow throwFlow body (lowerStepThenAgain())
+            let loopFunctionBody =
+                match kind with
+                | JIR.IterationKind.DoWhile ->
+                    let afterBody =
+                        match cond with
+                        | Some condExpr ->
+                            lowerExprCps cap returnFlow throwFlow condExpr (fun condValue ->
+                                [ JIR.SIf(condValue, loopAgain, Some afterLoop) ])
+                        | None -> loopAgain
+                    lowerSeqThen cap returnFlow throwFlow body afterBody
+                | JIR.IterationKind.For
+                | JIR.IterationKind.While ->
+                    match cond with
+                    | Some condExpr ->
+                        lowerExprCps cap returnFlow throwFlow condExpr (fun condValue ->
+                            [ JIR.SIf(condValue, bodyThenStep, Some afterLoop) ])
+                    | None -> bodyThenStep
+                | JIR.IterationKind.ForIn
+                | JIR.IterationKind.ForOf ->
+                    // Async for-in/of needs iterator state in the resume descriptor.
+                    // Leave the original loop shape in place rather than pretending
+                    // the recursive loop lowering can preserve iterator semantics.
+                    [ JIR.SLoop(kind, init |> Option.map mapStmt, cond |> Option.map mapExpr, step |> Option.map mapExpr, lowerSeqThen cap returnFlow throwFlow body []) ]
+                    @ lowerSeqThen cap returnFlow throwFlow rest final
+            match kind with
+            | JIR.IterationKind.ForIn
+            | JIR.IterationKind.ForOf ->
+                loopFunctionBody
+            | _ ->
+                let loopFn: JIR.FuncDef = {
+                    Name = Some loopName
+                    SelfBinding = None
+                    Kind = JIR.FuncKind.Ordinary
+                    Parameters = []
+                    RestParameter = None
+                    Body = wrapTryReject cap loopFunctionBody
+                    IsStrict = program.IsStrict
+                }
+                let setup = [ JIR.SFunctionDecl(loopName, loopFn); exprStmt callLoop; returnCap cap ]
+                match init with
+                | Some initStmt -> lowerSeqThen cap returnFlow throwFlow [initStmt] setup
+                | None -> setup
+
+    and lowerSeqThen
+        cap
+        (returnFlow: JIR.Expr -> JIR.Stmt list)
+        (throwFlow: JIR.Expr -> JIR.Stmt list)
+        (stmts: JIR.Stmt list)
+        (final: JIR.Stmt list)
+        : JIR.Stmt list =
+        let rec loop (prefix: JIR.Stmt list) (remaining: JIR.Stmt list) : JIR.Stmt list =
+            match remaining with
+            | [] -> prefix @ final
+            | stmt :: rest ->
+                match stmt with
+                | JIR.SReturn value ->
+                    let value = value |> Option.defaultValue undef
+                    prefix @ lowerExprCps cap returnFlow throwFlow value returnFlow
+                | JIR.SThrow expr ->
+                    prefix @ lowerExprCps cap returnFlow throwFlow expr throwFlow
+                | JIR.SExpr expr ->
+                    if exprHasAwait expr then
+                        prefix @ lowerExprCps cap returnFlow throwFlow expr (fun lowered ->
+                            [ JIR.SExpr lowered ] @ lowerSeqThen cap returnFlow throwFlow rest final)
+                    else
+                        loop (prefix @ [ JIR.SExpr(mapExpr expr) ]) rest
+                | JIR.SVarDecl decls ->
+                    let rec lowerDecls (prefix: JIR.Stmt list) (decls: JIR.VarInit list) : JIR.Stmt list =
+                        match decls with
+                        | [] -> prefix @ lowerSeqThen cap returnFlow throwFlow rest final
+                        | decl :: remainingDecls ->
+                            match decl.Value with
+                            | Some value ->
+                                prefix @ lowerExprCps cap returnFlow throwFlow value (fun lowered ->
+                                    lowerDecls [JIR.SVarDecl [{ decl with Value = Some lowered }]] remainingDecls)
+                            | None ->
+                                lowerDecls (prefix @ [JIR.SVarDecl [decl]]) remainingDecls
+                    lowerDecls prefix decls
+                | JIR.SFunctionDecl(name, fn) ->
+                    loop (prefix @ [JIR.SFunctionDecl(name, mapFunc fn)]) rest
+                | JIR.SBlock body ->
+                    prefix @ lowerSeqThen cap returnFlow throwFlow (body @ rest) final
+                | JIR.SIf(cond, thn, els) ->
+                    let branchRest = lowerSeqThen cap returnFlow throwFlow rest final
+                    prefix @ lowerExprCps cap returnFlow throwFlow cond (fun condValue ->
+                        [ JIR.SIf(
+                            condValue,
+                            lowerSeqThen cap returnFlow throwFlow thn branchRest,
+                            Some(lowerSeqThen cap returnFlow throwFlow (els |> Option.defaultValue []) branchRest)) ])
+                | JIR.STry(body, catchClause, finalizer) ->
+                    prefix @ lowerTry cap returnFlow throwFlow body catchClause finalizer rest final
+                | JIR.SLoop(kind, init, cond, step, body) ->
+                    prefix @ lowerLoop cap returnFlow throwFlow kind init cond step body rest final
+                | JIR.SLabel(name, body) ->
+                    loop (prefix @ [JIR.SLabel(name, lowerSeqThen cap returnFlow throwFlow body [])]) rest
+                | JIR.SWith(expr, body) ->
+                    let loweredBody = lowerSeqThen cap returnFlow throwFlow body []
+                    loop (prefix @ [JIR.SWith(mapExpr expr, loweredBody)]) rest
+                | JIR.SSwitch(expr, cases) ->
+                    let loweredCases =
+                        cases
+                        |> List.map (fun c -> { c with Test = c.Test |> Option.map mapExpr; Body = lowerSeqThen cap returnFlow throwFlow c.Body [] })
+                    loop (prefix @ [JIR.SSwitch(mapExpr expr, loweredCases)]) rest
+                | JIR.SExportDefault expr ->
+                    prefix @ lowerExprCps cap returnFlow throwFlow expr (fun value ->
+                        [ JIR.SExportDefault value ] @ lowerSeqThen cap returnFlow throwFlow rest final)
+                | JIR.SBreak _
+                | JIR.SContinue _
+                | JIR.SExportNamed _ ->
+                    loop (prefix @ [mapStmt stmt]) rest
+        loop [] stmts
+
+    and lowerSeq cap stmts =
+        let topReturn value = lowerReturn cap (Some value)
+        let topThrow value = [ rejectStmt cap value; returnCap cap ]
+        lowerSeqThen cap topReturn topThrow stmts [ resolveStmt cap undef; returnCap cap ]
+
+    and lowerAsyncFunc (fn: JIR.FuncDef) =
+        let cap = fresh "cap"
+        let body =
+            [ varDecl cap (promiseWithResolvers()) ]
+            @ wrapTryReject cap (lowerSeq cap fn.Body)
+        { fn with Kind = JIR.FuncKind.Ordinary; Body = body }
+
+    and mapFunc (fn: JIR.FuncDef) =
+        let mapped = { fn with Body = fn.Body |> List.map mapStmt }
+        if mapped.Kind = JIR.FuncKind.Async && (mapped.Body |> List.exists stmtHasAwait) then
+            lowerAsyncFunc mapped
+        else
+            mapped
+
+    { program with Body = program.Body |> List.map mapStmt }
+
+let private desugarAsyncFunctionsToPromiseStubsForBaseline (program: Js.Lang.Ast.Program) =
+    let promiseResolvedUndefined () =
+        Js.Lang.Ast.ECall(
+            Js.Lang.Ast.EProperty(Js.Lang.Ast.EVar "Promise", "resolve"),
+            [ Js.Lang.Ast.EUndefined ])
+    let asyncStubBody () =
+        [ Js.Lang.Ast.SReturn(Some(promiseResolvedUndefined())) ]
+    let rec rewriteExpr expr =
+        match expr with
+        | Js.Lang.Ast.EAwait _ -> Js.Lang.Ast.EUndefined
+        | Js.Lang.Ast.EAsyncFunction(name, parameters, _) ->
+            Js.Lang.Ast.EFunction(name, parameters, asyncStubBody())
+        | Js.Lang.Ast.EBinary(op, a, b) -> Js.Lang.Ast.EBinary(op, rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.EAssign(a, b) -> Js.Lang.Ast.EAssign(rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.ECompoundAssign(op, a, b) -> Js.Lang.Ast.ECompoundAssign(op, rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.EIndex(a, b) -> Js.Lang.Ast.EIndex(rewriteExpr a, rewriteExpr b)
+        | Js.Lang.Ast.EUnary(op, value) -> Js.Lang.Ast.EUnary(op, rewriteExpr value)
+        | Js.Lang.Ast.EProperty(value, name) -> Js.Lang.Ast.EProperty(rewriteExpr value, name)
+        | Js.Lang.Ast.ECall(fn, args) -> Js.Lang.Ast.ECall(rewriteExpr fn, args |> List.map rewriteExpr)
+        | Js.Lang.Ast.ENew(fn, args) -> Js.Lang.Ast.ENew(rewriteExpr fn, args |> List.map rewriteExpr)
+        | Js.Lang.Ast.EObject props ->
+            Js.Lang.Ast.EObject(
+                props
+                |> List.map (fun (key, value) ->
+                    let key' =
+                        match key with
+                        | Js.Lang.Ast.PropExpr keyExpr -> Js.Lang.Ast.PropExpr(rewriteExpr keyExpr)
+                        | _ -> key
+                    key', rewriteExpr value))
+        | Js.Lang.Ast.EArray items -> Js.Lang.Ast.EArray(items |> List.map rewriteExpr)
+        | Js.Lang.Ast.ETernary(c, t, f) -> Js.Lang.Ast.ETernary(rewriteExpr c, rewriteExpr t, rewriteExpr f)
+        | Js.Lang.Ast.EFunction(name, parameters, body) -> Js.Lang.Ast.EFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.EGeneratorFunction(name, parameters, body) -> Js.Lang.Ast.EGeneratorFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.EArrowFunction(parameters, body) -> Js.Lang.Ast.EArrowFunction(parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.ETemplateLiteral(parts, exprs) -> Js.Lang.Ast.ETemplateLiteral(parts, exprs |> List.map rewriteExpr)
+        | Js.Lang.Ast.EComma items -> Js.Lang.Ast.EComma(items |> List.map rewriteExpr)
+        | Js.Lang.Ast.ESpread item -> Js.Lang.Ast.ESpread(rewriteExpr item)
+        | Js.Lang.Ast.EBuiltinCall(name, args) -> Js.Lang.Ast.EBuiltinCall(name, args |> List.map rewriteExpr)
+        | _ -> expr
+    and rewriteStmt stmt =
+        match stmt with
+        | Js.Lang.Ast.SAsyncFunction(name, parameters, _) ->
+            Js.Lang.Ast.SFunction(name, parameters, asyncStubBody())
+        | Js.Lang.Ast.SExpr expr -> Js.Lang.Ast.SExpr(rewriteExpr expr)
+        | Js.Lang.Ast.SVar(name, init) -> Js.Lang.Ast.SVar(name, init |> Option.map rewriteExpr)
+        | Js.Lang.Ast.SLet(name, init) -> Js.Lang.Ast.SLet(name, init |> Option.map rewriteExpr)
+        | Js.Lang.Ast.SConst(name, init) -> Js.Lang.Ast.SConst(name, rewriteExpr init)
+        | Js.Lang.Ast.SBlock body -> Js.Lang.Ast.SBlock(body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SSeq body -> Js.Lang.Ast.SSeq(body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SIf(cond, thn, els) -> Js.Lang.Ast.SIf(rewriteExpr cond, rewriteStmt thn, els |> Option.map rewriteStmt)
+        | Js.Lang.Ast.SWhile(cond, body) -> Js.Lang.Ast.SWhile(rewriteExpr cond, rewriteStmt body)
+        | Js.Lang.Ast.SDoWhile(body, cond) -> Js.Lang.Ast.SDoWhile(rewriteStmt body, rewriteExpr cond)
+        | Js.Lang.Ast.SFor(init, cond, step, body) ->
+            Js.Lang.Ast.SFor(init |> Option.map rewriteStmt, cond |> Option.map rewriteExpr, step |> Option.map rewriteExpr, rewriteStmt body)
+        | Js.Lang.Ast.SForIn(decl, obj, body) -> Js.Lang.Ast.SForIn(decl, rewriteExpr obj, rewriteStmt body)
+        | Js.Lang.Ast.SForOf(decl, obj, body) -> Js.Lang.Ast.SForOf(decl, rewriteExpr obj, rewriteStmt body)
+        | Js.Lang.Ast.SFunction(name, parameters, body) -> Js.Lang.Ast.SFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SGeneratorFunction(name, parameters, body) -> Js.Lang.Ast.SGeneratorFunction(name, parameters, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SReturn value -> Js.Lang.Ast.SReturn(value |> Option.map rewriteExpr)
+        | Js.Lang.Ast.SThrow value -> Js.Lang.Ast.SThrow(rewriteExpr value)
+        | Js.Lang.Ast.STry(body, exnVar, handler, cleanup) ->
+            Js.Lang.Ast.STry(body |> List.map rewriteStmt, exnVar, handler |> List.map rewriteStmt, cleanup |> Option.map (List.map rewriteStmt))
+        | Js.Lang.Ast.SSwitch(expr, cases) ->
+            Js.Lang.Ast.SSwitch(
+                rewriteExpr expr,
+                cases |> List.map (fun case ->
+                    { case with
+                        Test = case.Test |> Option.map rewriteExpr
+                        Body = case.Body |> List.map rewriteStmt }))
+        | Js.Lang.Ast.SWith(expr, body) -> Js.Lang.Ast.SWith(rewriteExpr expr, body |> List.map rewriteStmt)
+        | Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl decl) -> Js.Lang.Ast.SExport(Js.Lang.Ast.ExportDecl(rewriteStmt decl))
+        | Js.Lang.Ast.SExportDefault expr -> Js.Lang.Ast.SExportDefault(rewriteExpr expr)
+        | _ -> stmt
+    program |> List.map rewriteStmt
 
 let private programContainsTryNew (program: Js.Lang.Ast.Program) =
     let rec exprContainsNew = function
@@ -4755,19 +6957,30 @@ let private compileBaselineV4
         let initTicks =
             measureCompileUnitTicks profileEnabled (fun () ->
                 resetCompileWithFunctionsState ()
+                Js.Compile.BaselineOsr.clearOsrPoints()
                 lazyCompilations <- lazyCompilations + 1
                 lazyJit <- Some jit)
         let hasAwaitOrAsync, awaitScanTicks =
             measureCompileTicks profileEnabled (fun () -> programContainsAwaitOrAsync program)
+        let jsir0, jsirTicks =
+            measureCompileTicks profileEnabled (fun () -> Js.Compile.JsAstToJsIR.compileProgram program)
         let osrSeedTicks =
             measureCompileUnitTicks profileEnabled (fun () ->
                 if hasAwaitOrAsync then
-                    Js.Compile.BaselineOsr.seedJsIrFrameSafepoints program
+                    Js.Compile.BaselineOsr.seedJsIrAwaitSites jsir0
                 else
                     Js.Compile.BaselineOsr.clearJsIrFrameSafepoints())
-        let tierCollectTicks = 0L
-        let jsir, jsirTicks =
-            measureCompileTicks profileEnabled (fun () -> Js.Compile.JsAstToJsIR.compileProgram program)
+        let tierCollectTicks =
+            measureCompileUnitTicks profileEnabled (fun () ->
+                if hasAwaitOrAsync then
+                    installBaselineAwaitResumeContinuations jit jsir0
+                else
+                    Js.Compile.BaselineOsr.clearAwaitResumeDescriptors())
+        let jsir =
+            if hasAwaitOrAsync && baselineAwaitOsrSyntaxScaffoldEnabled() then
+                lowerBaselineAsyncAwaitSuspensions jsir0
+            else
+                jsir0
         let jsirNodes, nodeCountTicks =
             measureCompileTicks profileEnabled (fun () -> Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body)
         let lowerMs = sw.ElapsedMilliseconds
@@ -4854,6 +7067,9 @@ let private compileBaselineAstOrHl
     if programContainsCpsOnlyFeatures program then
         eprintfn "[baseline-v4] bailout=cps-only async/generator"
         compileAstViaHlPath allowGlobalConstFold true jit compileShapes program
+    elif programContainsAwaitOrAsync program && not (baselineAwaitOsrScaffoldEnabled()) then
+        eprintfn "[baseline-v4] desugar=async-promise-stub"
+        compileBaselineV4 jit compileShapes deferFunctionBodies (desugarAsyncFunctionsToPromiseStubsForBaseline program)
     else
         compileBaselineV4 jit compileShapes deferFunctionBodies program
 
@@ -4961,6 +7177,8 @@ let initTypeErrorThrow (jit: JitCompiler) =
     // --- Phase 1: Choose pre-built TypeError object by input tag ---
     let handlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
     let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
+    let entryRBPDisp = int ContextOffsets.EntryRBP - ContextSize
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
     let typeErrorNullDisp = int ContextOffsets.TypeErrorNullValue - ContextSize
     let typeErrorUndefDisp = int ContextOffsets.TypeErrorUndefinedValue - ContextSize
     let emitLoadCtx (dst: Reg) (disp: int) =
@@ -4990,6 +7208,7 @@ let initTypeErrorThrow (jit: JitCompiler) =
     buf.PatchInt32(jmpHaveValuePatch, haveValuePos - (jmpHaveValuePatch + 4))
 
     // --- Phase 2: ThrowWithUnwind (RAX = exception value) ---
+    emitStoreCtx allocPtrDisp Reg.R12
     // Read ExceptionHandlerChain from context
     emitLoadCtx Reg.RDX handlerChainDisp
     buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
@@ -5004,6 +7223,7 @@ let initTypeErrorThrow (jit: JitCompiler) =
     // Store exception value to context.ExceptionValue
     emitStoreCtx exceptionValueDisp Reg.RAX
     // RAX already has the error value
+    buf.Emit(movRegMem Reg.RBX Reg.RBX)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RDX)          // RSP = handler frame
     buf.Emit(jmpReg Reg.R8)                           // jump to catch handler
     // Abort path: no handler found. Keep diagnostics in pinned memory; do not
@@ -5015,7 +7235,23 @@ let initTypeErrorThrow (jit: JitCompiler) =
     buf.Emit(X64.movImm64 Reg.RCX abortCountAddr)
     buf.Emit([| 0xF0uy; 0x48uy; 0xFFuy; 0x01uy |])  // lock inc qword ptr [rcx]
     buf.Emit(X64.pop Reg.RCX)
-    // Restore and return directly.
+    emitStoreCtx exceptionValueDisp Reg.RAX
+    emitLoadCtx Reg.RDI entryRBPDisp
+    buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
+    buf.Emit(X64.jeRel32 0)
+    let jeFallbackPatch = buf.Position - 4
+    buf.Emit(movRegMem Reg.RBX Reg.RBX)
+    emitStoreCtx allocPtrDisp Reg.R12
+    buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDI -32y)
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RDI -24y)
+    buf.Emit(movRegMemDisp8 Reg.R13 Reg.RDI -16y)
+    buf.Emit(movRegMemDisp8 Reg.R12 Reg.RDI -8y)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RDI)
+    buf.Emit(X64.pop Reg.RBP)
+    buf.Emit(X64.ret ())
+    let fallbackPos = buf.Position
+    buf.PatchInt32(jeFallbackPatch, fallbackPos - (jeFallbackPatch + 4))
+    // No JIT entry frame is active; restore and return directly.
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
@@ -6900,6 +9136,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let buf = CodeBuffer()
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
     let entryRBPDisp = int ContextOffsets.EntryRBP - ContextSize
+    let fnApplyBadTraceAddr = getFnApplyBadTraceCallbackPtr ()
     // On entry (builtin calling convention): [RSP+8]=fn, [RSP+16]=thisArg, [RSP+24]=argsArray
     // R12=allocPtr, R14=heapBase+context (callee-saved, pinned)
 
@@ -6933,6 +9170,8 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // Closure layout: [tag:1=3][flags:1][reserved:2][funcId:4][capturedVars...]
     // funcId is a Smi at offset 4. Code addr is in FuncTable[idx].
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
+    let execIntervalTable = uint64 Js.Asm.Jit.JitCompiler.ExecIntervalTableAddress
+    let execIntervalCountPtr = uint64 Js.Asm.Jit.JitCompiler.ExecIntervalCountAddress
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)          // RSI = fn heap offset
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)           // RSI = absolute closure address
     buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 allocPtrDisp) // R11 = allocPtr
@@ -7032,6 +9271,37 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let jbeBadFnCodePtrLowPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x86uy; 0uy; 0uy; 0uy; 0uy |]) // JBE .bad_fn
     badFnJumps.Add(jbeBadFnCodePtrLowPos, 780)
+    let patchRel32At2 pos target =
+        buf.PatchInt32(pos + 2, target - (pos + 6))
+    let emitJbPlaceholder () =
+        let pos = buf.Position
+        buf.Emit([| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |]) // JB rel32
+        pos
+    let emitExecIntervalGuardForRsi (badJumps: ResizeArray<int * int>) (reason: int) =
+        buf.Emit(X64.movImm64 Reg.R10 execIntervalCountPtr)
+        buf.Emit(movRegMem Reg.R11 Reg.R10)
+        buf.Emit(X64.movImm64 Reg.R10 execIntervalTable)
+        let intervalLoopPos = buf.Position
+        buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+        let jzBadFnCodePtrNoIntervalPos = buf.Position
+        buf.Emit(X64.jeRel32 0)
+        badJumps.Add(jzBadFnCodePtrNoIntervalPos, reason)
+        buf.Emit(movRegMem Reg.RAX Reg.R10)
+        buf.Emit(X64.cmpRegReg Reg.RSI Reg.RAX)
+        let jbNextIntervalPos = emitJbPlaceholder()
+        buf.Emit(movRegMemDisp8 Reg.RAX Reg.R10 8y)
+        buf.Emit(X64.cmpRegReg Reg.RSI Reg.RAX)
+        let jbCodePtrInIntervalPos = emitJbPlaceholder()
+        let nextIntervalPos = buf.Position
+        patchRel32At2 jbNextIntervalPos nextIntervalPos
+        buf.Emit(X64.addImm32 Reg.R10 16)
+        buf.Emit(X64.subImm32 Reg.R11 1)
+        buf.Emit(X64.jmpRel32 (intervalLoopPos - (buf.Position + 5)))
+        let codePtrInIntervalPos = buf.Position
+        patchRel32At2 jbCodePtrInIntervalPos codePtrInIntervalPos
+
+    emitExecIntervalGuardForRsi badFnJumps 781
+    let lateBadFnJumps = ResizeArray<int * int>()
 
     // Check if argsArray is a valid heap pointer (tag=0, non-null)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
@@ -7157,6 +9427,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
 
     // Call the function
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitExecIntervalGuardForRsi lateBadFnJumps 782
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
 
@@ -7215,6 +9486,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.push Reg.RCX)                       // thisArg
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitExecIntervalGuardForRsi lateBadFnJumps 783
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
@@ -7225,10 +9497,37 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // guard paths are added, so a short jump can silently wrap into later code.
     buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
 
+    // .late_bad_fn: same invalid callee, but reached after dynamic JsCall frame
+    // setup. Normalize RSP back to the fixed fn_apply frame before sharing the
+    // normal bad_fn diagnostics/throw path.
+    let lateBadFnPos = buf.Position
+    for (patchPos, _) in lateBadFnJumps do
+        buf.PatchInt32(patchPos + 2, lateBadFnPos - (patchPos + 6))
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.subImm32 Reg.RSP 24)
+    let lateBadToDefaultJmpPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
     // .bad_fn: non-callable/invalid fn input.
     let badFnDefaultPos = buf.Position
+    buf.PatchInt32(lateBadToDefaultJmpPos + 1, badFnDefaultPos - (lateBadToDefaultJmpPos + 5))
     for (patchPos, _) in badFnJumps do
         buf.PatchInt32(patchPos + 2, badFnDefaultPos - (patchPos + 6))
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RCX)
+    buf.Emit(X64.movRegReg Reg.RCX Reg.R15)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyBadTraceAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RDX)
+    buf.Emit(X64.pop Reg.RCX)
+    buf.Emit(X64.pop Reg.RBX)
     let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
     if teAddr <> 0L then
         buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
@@ -7814,6 +10113,7 @@ let private emitNativeMicrotaskCheckpointBody
     buf.Emit(movMemDisp8Reg Reg.RBP localDisp Reg.RAX)
 
     buf.Emit(movRegMem Reg.RBX Reg.RDX)                 // callback heap offset
+    buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDX 8y)         // args array heap offset, or 0 for none
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RDX 16y)        // next node absolute pointer
     buf.Emit(movMemDisp32Reg Reg.R14 headDisp Reg.RCX)
     buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
@@ -7875,7 +10175,19 @@ let private emitNativeMicrotaskCheckpointBody
 
     buf.Emit(X64.truncate32 Reg.RBX)
     buf.Emit(X64.movImm64 Reg.RAX undefinedBits)
-    buf.Emit(X64.push Reg.RAX)                        // argsArray = undefined => no user args
+    buf.Emit(X64.testRegReg Reg.R15 Reg.R15)
+    let jzNoArgsArray = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R15)
+    let argsArrayReadyJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let noArgsArrayPos = buf.Position
+    patchCond jzNoArgsArray noArgsArrayPos
+    buf.Emit(X64.movImm64 Reg.RAX undefinedBits)
+    let argsArrayReadyPos = buf.Position
+    patchJmp argsArrayReadyJump argsArrayReadyPos
+    buf.Emit(X64.push Reg.RAX)                        // argsArray
+    buf.Emit(X64.movImm64 Reg.RAX undefinedBits)
     buf.Emit(X64.push Reg.RAX)                        // thisArg = undefined
     buf.Emit(X64.push Reg.RBX)                        // fn
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
@@ -8032,6 +10344,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createHiddenSlotGetBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createHiddenSlotGetIcBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createHiddenSlotSetBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createPromiseGetStateAnyBuiltin()) 1 |> ignore
+    compileSingleBuiltin jit (createPromiseGetValueAnyBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createObjGetAccessorSetterBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetAccessorSetterBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetShapeChainBuiltin ctxAddr) 4 |> ignore
@@ -8055,6 +10369,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjSetNamedObjectPropInitNewShapeBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropNewShapeBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createPromiseSetContinuationAnyBuiltin ctxAddr) 2 |> ignore
     let objSetPropFlagsAddr = compileSingleBuiltin jit (createObjSetPropFlagsBuiltin ctxAddr) 3
     compileSingleBuiltin jit (createObjGetFunctionPrototypeBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjGetFunctionFallbackByHashBuiltin ctxAddr) 3 |> ignore

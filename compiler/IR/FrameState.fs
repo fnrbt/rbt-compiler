@@ -39,7 +39,9 @@ type FrameSlotOrigin =
     | FrameLocal of string
     | FrameCapture of int
     | FrameEval of int
+    | FrameResult of int
     | FrameControl of int
+    | FrameCatch of int
     | FrameCompletionKind of CompletionKind
     | FrameCompletionValue of FrameSlotOrigin
     | FrameConst of int64
@@ -47,6 +49,8 @@ type FrameSlotOrigin =
     | FrameEnv
     | FrameEnvSlot of int
     | FrameAsyncPromise
+    | FrameAsyncResolve
+    | FrameAsyncReject
     | FrameClosure of name:string * captures:FrameSlotOrigin list
     | FrameBox of name:string * initial:FrameSlotOrigin
     | FrameProperty of baseOrigin:FrameSlotOrigin * name:string
@@ -54,31 +58,79 @@ type FrameSlotOrigin =
 
 let private origins = Dictionary<Ident, FrameSlotOrigin>()
 let private preseeds = Dictionary<Ident, FrameSlotOrigin>()
+let private syntheticNameOrigins = Dictionary<string, FrameSlotOrigin>()
 type ContinuationCaptureDescriptor = {
     Index: int
     Origin: FrameSlotOrigin
 }
 
 type AwaitSafepointDescriptor = {
+    SiteId: int option
+    Ordinal: int option
     Pending: FrameSlotOrigin
     ResumeValue: FrameSlotOrigin
     EvalStack: FrameSlotOrigin list
     ControlStack: FrameSlotOrigin list
 }
 
+type FunctionFrameMetadataScope = {
+    DebugName: string
+    AwaitSafepoints: AwaitSafepointDescriptor list
+    ResultEvents: (FrameResultKind * FrameSlotOrigin) list
+}
+
 let mutable private awaitSafepointQueue: AwaitSafepointDescriptor list = []
+let mutable private functionFrameMetadataScopes: FunctionFrameMetadataScope list = []
+let mutable private functionFrameMetadataScopeCursor = 0
+let private functionFrameMetadataScopesByName = Dictionary<string, Queue<FunctionFrameMetadataScope>>()
+let mutable private currentAwaitSafepointQueue: AwaitSafepointDescriptor list option = None
+let private currentJsResultQueuesByKind = Dictionary<FrameResultKind, FrameSlotOrigin list>()
+let mutable private currentFunctionFrameMetadataActive = false
 let private awaitControlStacksByResult = Dictionary<Ident, FrameSlotOrigin list>()
+let private awaitEvalStacksByResult = Dictionary<Ident, FrameSlotOrigin list>()
+let private awaitSitesByResult = Dictionary<Ident, int option * int option>()
 let private awaitRejectedContinuationsByResult = Dictionary<Ident, Ident>()
+let private awaitRejectedControlTargetsByResult = Dictionary<Ident, FrameSlotOrigin * Ident>()
 let private jsResultQueuesByKind = Dictionary<FrameResultKind, FrameSlotOrigin list>()
+
+let private appendJsResultEvent (queues: Dictionary<FrameResultKind, FrameSlotOrigin list>) kind origin =
+    let existing = match queues.TryGetValue kind with true, xs -> xs | _ -> []
+    queues.[kind] <- existing @ [origin]
+
+let private seedJsResultQueue (queues: Dictionary<FrameResultKind, FrameSlotOrigin list>) (events: (FrameResultKind * FrameSlotOrigin) list) =
+    queues.Clear()
+    for kind, origin in events do
+        appendJsResultEvent queues kind origin
+
+let private tryTakeJsResultOriginFrom (queues: Dictionary<FrameResultKind, FrameSlotOrigin list>) (kind: FrameResultKind) =
+    match queues.TryGetValue kind with
+    | true, head :: tail ->
+        queues.[kind] <- tail
+        Some head
+    | _ -> None
 
 let clear () =
     origins.Clear()
     // Await/result queues may be seeded immediately before compilation; clear only
     // derived per-run lookup tables here.
     awaitControlStacksByResult.Clear()
+    awaitEvalStacksByResult.Clear()
+    awaitSitesByResult.Clear()
     awaitRejectedContinuationsByResult.Clear()
+    awaitRejectedControlTargetsByResult.Clear()
     for KeyValue(k, v) in preseeds do origins.[k] <- v
     preseeds.Clear()
+
+let clearSeededMetadata () =
+    awaitSafepointQueue <- []
+    functionFrameMetadataScopes <- []
+    functionFrameMetadataScopeCursor <- 0
+    functionFrameMetadataScopesByName.Clear()
+    currentAwaitSafepointQueue <- None
+    currentFunctionFrameMetadataActive <- false
+    currentJsResultQueuesByKind.Clear()
+    jsResultQueuesByKind.Clear()
+    syntheticNameOrigins.Clear()
 
 let set (id: Ident) (origin: FrameSlotOrigin) =
     origins.[id] <- origin
@@ -86,12 +138,36 @@ let set (id: Ident) (origin: FrameSlotOrigin) =
 let preseed (id: Ident) (origin: FrameSlotOrigin) =
     preseeds.[id] <- origin
 
+let seedSyntheticNameOrigin (name: string) (origin: FrameSlotOrigin) =
+    syntheticNameOrigins.[name] <- origin
+
+let tryGetSyntheticNameOrigin (name: string) =
+    match syntheticNameOrigins.TryGetValue name with
+    | true, origin -> Some origin
+    | _ -> None
+
 let setAwaitControlStack (awaitResult: Ident) (controlStack: FrameSlotOrigin list) =
     awaitControlStacksByResult.[awaitResult] <- controlStack
 
 let tryGetAwaitControlStack (awaitResult: Ident) =
     match awaitControlStacksByResult.TryGetValue awaitResult with
     | true, origins -> Some origins
+    | _ -> None
+
+let setAwaitEvalStack (awaitResult: Ident) (evalStack: FrameSlotOrigin list) =
+    awaitEvalStacksByResult.[awaitResult] <- evalStack
+
+let tryGetAwaitEvalStack (awaitResult: Ident) =
+    match awaitEvalStacksByResult.TryGetValue awaitResult with
+    | true, origins -> Some origins
+    | _ -> None
+
+let setAwaitSite (awaitResult: Ident) (siteId: int option) (ordinal: int option) =
+    awaitSitesByResult.[awaitResult] <- (siteId, ordinal)
+
+let tryGetAwaitSite (awaitResult: Ident) =
+    match awaitSitesByResult.TryGetValue awaitResult with
+    | true, site -> Some site
     | _ -> None
 
 let setAwaitRejectedContinuation (awaitResult: Ident) (contName: Ident) =
@@ -102,28 +178,72 @@ let tryGetAwaitRejectedContinuation (awaitResult: Ident) =
     | true, contName -> Some contName
     | _ -> None
 
+let setAwaitRejectedControlTarget (awaitResult: Ident) (controlOrigin: FrameSlotOrigin) (contName: Ident) =
+    awaitRejectedControlTargetsByResult.[awaitResult] <- (controlOrigin, contName)
+
+let tryGetAwaitRejectedControlTarget (awaitResult: Ident) =
+    match awaitRejectedControlTargetsByResult.TryGetValue awaitResult with
+    | true, target -> Some target
+    | _ -> None
+
 let seedAwaitSafepoints (descriptors: AwaitSafepointDescriptor list) =
     awaitSafepointQueue <- descriptors
+    currentAwaitSafepointQueue <- None
+
+let seedFunctionFrameMetadataScopes (scopes: FunctionFrameMetadataScope list) =
+    functionFrameMetadataScopes <- scopes
+    functionFrameMetadataScopeCursor <- 0
+    functionFrameMetadataScopesByName.Clear()
+    for scope in scopes do
+        let queue =
+            match functionFrameMetadataScopesByName.TryGetValue scope.DebugName with
+            | true, existing -> existing
+            | false, _ ->
+                let created = Queue<FunctionFrameMetadataScope>()
+                functionFrameMetadataScopesByName.[scope.DebugName] <- created
+                created
+        queue.Enqueue scope
+    currentAwaitSafepointQueue <- None
+    currentFunctionFrameMetadataActive <- false
+    currentJsResultQueuesByKind.Clear()
+
+let enterFunctionFrameMetadataScope (debugName: string) (containsAwait: bool) =
+    currentJsResultQueuesByKind.Clear()
+    if functionFrameMetadataScopes.IsEmpty || not containsAwait then
+        currentAwaitSafepointQueue <- None
+        currentFunctionFrameMetadataActive <- false
+    else
+        match functionFrameMetadataScopesByName.TryGetValue debugName with
+        | true, queue when queue.Count > 0 ->
+            let scope = queue.Dequeue()
+            currentAwaitSafepointQueue <- Some scope.AwaitSafepoints
+            seedJsResultQueue currentJsResultQueuesByKind scope.ResultEvents
+            currentFunctionFrameMetadataActive <- true
+        | _ ->
+            currentAwaitSafepointQueue <- Some []
+            currentFunctionFrameMetadataActive <- false
 
 let tryTakeAwaitSafepoint () =
-    match awaitSafepointQueue with
-    | head :: tail ->
-        awaitSafepointQueue <- tail
+    match currentAwaitSafepointQueue with
+    | Some (head :: tail) ->
+        currentAwaitSafepointQueue <- Some tail
         Some head
-    | [] -> None
+    | Some [] -> None
+    | None ->
+        match awaitSafepointQueue with
+        | head :: tail ->
+            awaitSafepointQueue <- tail
+            Some head
+        | [] -> None
 
 let seedJsResultOriginEvents (events: (FrameResultKind * FrameSlotOrigin) list) =
-    jsResultQueuesByKind.Clear()
-    for kind, origin in events do
-        let existing = match jsResultQueuesByKind.TryGetValue kind with true, xs -> xs | _ -> []
-        jsResultQueuesByKind.[kind] <- existing @ [origin]
+    seedJsResultQueue jsResultQueuesByKind events
 
 let tryTakeJsResultOriginKind (kind: FrameResultKind) =
-    match jsResultQueuesByKind.TryGetValue kind with
-    | true, head :: tail ->
-        jsResultQueuesByKind.[kind] <- tail
-        Some head
-    | _ -> None
+    if currentFunctionFrameMetadataActive then
+        tryTakeJsResultOriginFrom currentJsResultQueuesByKind kind
+    else
+        tryTakeJsResultOriginFrom jsResultQueuesByKind kind
 
 let tryGet (id: Ident) =
     match origins.TryGetValue id with

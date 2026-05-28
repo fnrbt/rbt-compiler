@@ -11,8 +11,11 @@ open Js.IR.Linearity
 open Js.IR.Ident
 
 let private isEnvParam (p: Ident) =
-    let name = Ident.name p
-    name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
+    match FrameState.tryGet p with
+    | Some FrameState.FrameEnv -> true
+    | _ ->
+        let name = Ident.name p
+        name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
 module Low = Js.IR.LowIR
 
 // ============================================================================
@@ -27,6 +30,10 @@ module BoxLayout =
     let ValueOffset = 4L
     // Box header: tag=5, magic=0x42, slotCount=1 (one 32-bit slot holding the boxed value)
     let Header = 5L ||| (0x42L <<< 8) ||| (1L <<< 16)  // 0x00014205
+    let AliasSize = 8L
+    let AliasTargetOffset = 4L
+    // Alias header: tag=5, magic=0x43, slotCount=1 (one 32-bit heap-relative target cell)
+    let AliasHeader = 5L ||| (0x43L <<< 8) ||| (1L <<< 16)
 
 /// Closure layout: [header:4][funcIdx:4][companion:4][name:4][callMeta:4][capture0:4][capture1:4]...
 /// header = tag=3 | (slotCount << 16)
@@ -700,6 +707,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         match pars with
                         | first :: _ -> isEnvParam first
                         | [] -> false
+                    let contUserParamCount = List.length pars - (if contHasEnvParam then 1 else 0)
+                    ctx.FuncThisParams.[name] <- false
+                    ctx.FuncEnvParams.[name] <- contHasEnvParam
+                    funcUserParamCounts.[name] <- max 0 contUserParamCount
+                    funcJsNames.[name] <- ""
                     let contCtx = {
                         FuncName = ctx.FuncName + "/" + nameLabel
                         Vars = System.Collections.Generic.Dictionary<Ident, Low.VReg>()
@@ -729,16 +741,15 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             Body = prependUninitInits contCtx lowContBody
                         }
                         ctx.LiftedConts.Add(contFun)
-                        ctx.ClosureConts.[name] <- List.length pars - 1
+                        ctx.ClosureConts.[name] <- max 0 contUserParamCount
                         ctx.PendingConts.[name] <- (pars, contBody)
                         push ctx body (fun lowBody -> deliver itemCont (applyFrames lowBody frames)))
-            | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+            | LLetAwait(_var, promise, asyncPromise, resumeCont, _resumeBody) ->
+                // Runtime promise state ABI used by promise_get_state_any:
+                // resolved=0, pending=1, rejected=2.
+                let promiseStatePending = 1L
                 let promiseAtom = lowerValue ctx promise
                 let promiseReg = fresh ctx
-                let stateReg = fresh ctx
-                let isResolvedReg = fresh ctx
-                let isPendingReg = fresh ctx
-                let resultReg = bindVar ctx var
                 let asyncPromiseReg =
                     match ctx.Vars.TryGetValue(asyncPromise) with
                     | true, reg -> reg
@@ -747,23 +758,68 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         ctx.Vars.[asyncPromise] <- reg
                         reg
                 let resumeClosureAtom = lowerValue ctx (LVar resumeCont)
-                push ctx resumeBody (fun lowResumeBody ->
-                    let promiseGetStateBuiltin = "promise_get_state"
-                    let pendingBody =
-                        Low.LetPrim(fresh ctx, Low.LowBuiltin "promise_set_continuation", [Low.Vreg promiseReg; resumeClosureAtom],
-                            Low.Return(Low.Vreg asyncPromiseReg))
-                    let rejectedBody =
-                        Low.LetPrim(resultReg, Low.LowBuiltin "promise_get_value", [Low.Vreg promiseReg],
-                            Low.ThrowWithUnwind(Low.Lit 0L, Low.Vreg resultReg))
-                    let low =
-                        Low.LetAtom(promiseReg, promiseAtom,
-                            Low.LetPrim(stateReg, Low.LowBuiltin promiseGetStateBuiltin, [Low.Vreg promiseReg],
-                                Low.LetPrim(isResolvedReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg stateReg; Low.Lit 0L],
-                                    Low.Case(Low.Vreg isResolvedReg,
-                                        Low.LetPrim(resultReg, Low.LowBuiltin "promise_get_value", [Low.Vreg promiseReg], lowResumeBody),
-                                        Low.LetPrim(isPendingReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg stateReg; Low.Lit 1L],
-                                            Low.Case(Low.Vreg isPendingReg, pendingBody, rejectedBody))))))
-                    deliver itemCont (applyFrames low frames))
+                let awaitStateReg = fresh ctx
+                let awaitValueReg = fresh ctx
+                let isPendingReg = fresh ctx
+                let attachResultReg = fresh ctx
+                let attachMissStateReg = fresh ctx
+                let attachMissValueReg = fresh ctx
+                let awaitStateShiftedReg = fresh ctx
+                let awaitStateTaggedReg = fresh ctx
+                let argsReg = fresh ctx
+                let callResultReg = fresh ctx
+                let attachMissStateShiftedReg = fresh ctx
+                let attachMissStateTaggedReg = fresh ctx
+                let attachMissArgsReg = fresh ctx
+                let attachMissCallResultReg = fresh ctx
+                let continueWith stateReg valueReg stateShiftedReg stateTaggedReg argsReg callResultReg =
+                    Low.LetPrim(
+                        stateShiftedReg,
+                        Low.LowOp(IShl W64),
+                        [Low.Vreg stateReg; Low.Lit 3L],
+                        Low.LetPrim(
+                            stateTaggedReg,
+                            Low.LowOp(IOr W64),
+                            [Low.Vreg stateShiftedReg; Low.Lit 1L],
+                            Low.LetJsNewArray(
+                                argsReg,
+                                [Low.Vreg stateTaggedReg; Low.Vreg valueReg],
+                                Low.LetPrim(
+                                    callResultReg,
+                                    Low.LowBuiltin "fn_apply",
+                                    [resumeClosureAtom; Low.Lit Js.IR.Types.Tag.Undefined; Low.Vreg argsReg],
+                                    Low.Return(Low.Vreg asyncPromiseReg)))))
+                let continueNow =
+                    continueWith awaitStateReg awaitValueReg awaitStateShiftedReg awaitStateTaggedReg argsReg callResultReg
+                let continueAfterAttachMiss =
+                    Low.LetPrim(
+                        attachMissStateReg,
+                        Low.LowBuiltin "promise_get_state_any",
+                        [Low.Vreg promiseReg],
+                        Low.LetPrim(
+                            attachMissValueReg,
+                            Low.LowBuiltin "promise_get_value_any",
+                            [Low.Vreg promiseReg],
+                            continueWith attachMissStateReg attachMissValueReg attachMissStateShiftedReg attachMissStateTaggedReg attachMissArgsReg attachMissCallResultReg))
+                let suspendPending =
+                    Low.LetPrim(
+                        attachResultReg,
+                        Low.LowBuiltin "promise_set_continuation_any",
+                        [Low.Vreg promiseReg; resumeClosureAtom],
+                        Low.Case(
+                            Low.Vreg attachResultReg,
+                            Low.Return(Low.Vreg asyncPromiseReg),
+                            continueAfterAttachMiss))
+                let low =
+                    Low.LetAtom(promiseReg, promiseAtom,
+                        Low.LetPrim(awaitStateReg, Low.LowBuiltin "promise_get_state_any", [Low.Vreg promiseReg],
+                            Low.LetPrim(awaitValueReg, Low.LowBuiltin "promise_get_value_any", [Low.Vreg promiseReg],
+                                Low.LetPrim(
+                                    isPendingReg,
+                                    Low.LowOp(ICmp(W64, Eq)),
+                                    [Low.Vreg awaitStateReg; Low.Lit promiseStatePending],
+                                    Low.Case(Low.Vreg isPendingReg, suspendPending, continueNow)))))
+                deliver itemCont (applyFrames low frames)
             | LAppCont(cont, args) ->
                 match ctx.LoopConts.TryGetValue(cont) with
                 | true, (labelName, paramVregs) ->
@@ -871,7 +927,13 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         funcThisParams.[f.Name] <- hasThis
         funcEnvParams.[f.Name] <- hasEnv
         if containsEnvGetL f.Body && not hasEnv then
-            eprintfn "[lower-diag] envget-without-env func=%s params=%A hasThis=%b hasEnv=%b" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel) hasThis hasEnv
+            let msg =
+                sprintf "[lower-diag] envget-without-env func=%s params=%A hasThis=%b hasEnv=%b"
+                    (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel) hasThis hasEnv
+            if System.Environment.GetEnvironmentVariable("JS_FAIL_ENVGET_WITHOUT_ENV") = "1" then
+                failwith msg
+            else
+                eprintfn "%s" msg
         let fLabel = Ident.toLabel f.Name
         let captureCount =
             match CoreToCFG.captureParamCounts.TryGetValue(fLabel) with true, c -> c | _ -> 0

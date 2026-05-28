@@ -110,8 +110,11 @@ let rec private hasSuspension (e: HL.Expr) : bool =
     | HL.If(cond, thn, els) -> hasSuspension cond || hasSuspension thn || hasSuspension els
     | HL.Block body
     | HL.Loop body -> hasSuspension body
-    | HL.LetRec(bindings, body) ->
-        (bindings |> List.exists (fun (_, _, _, b) -> hasSuspension b)) || hasSuspension body
+    | HL.LetRec(_, body) ->
+        // Suspensions inside nested function bodies do not suspend the current
+        // expression/statement sequence. Only the LetRec body participates in
+        // the enclosing control flow.
+        hasSuspension body
     | HL.Try(body, catches, catchAll) ->
         hasSuspension body
         || (catches |> List.exists (fun (_, _, h) -> hasSuspension h))
@@ -137,11 +140,18 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
     // These are terminal — don't touch them
     | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> term
 
+let private coreExprIsDiscardable = function
+    | C.ELit _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _
+    | C.EString _ | C.EFloat _ -> true
+    | _ -> false
+
 let rec private appendSequencedTail (t1: C.Term) (t2: C.Term) : C.Term =
     match t1 with
     | C.TSeq(stmts, term) -> C.TSeq(stmts, appendSequencedTail term t2)
     | C.TSeqTerm(a, b) -> C.TSeqTerm(a, appendSequencedTail b t2)
-    | C.THalt _ -> t2
+    | C.THalt expr ->
+        if coreExprIsDiscardable expr then t2
+        else C.TSeq([C.SDo expr], t2)
     | C.TIf(cond, thn, els) -> C.TIf(cond, appendSequencedTail thn t2, appendSequencedTail els t2)
     | C.TLetRec(funs, body) -> C.TLetRec(funs, appendSequencedTail body t2)
     | C.TTry(body, exn, handler) -> C.TTry(appendSequencedTail body t2, exn, appendSequencedTail handler t2)
@@ -204,9 +214,24 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let obj', binds = liftArg gen obj
         wrapBinds binds (HL.ICGet(obj', h, ic))
     | HL.Call(func, args) ->
-        let func', b0 = liftArg gen func
-        let args', b1 = liftArgs gen args
-        wrapBinds (b0 @ b1) (HL.Call(func', args'))
+        if hasSuspension func || (args |> List.exists hasSuspension) then
+            let bindOperand prefix expr =
+                let lifted = liftCF gen expr
+                let tmp = gen.Fresh(prefix)
+                HL.Var tmp, [(tmp, lifted)]
+            let func', funcBinds =
+                match func with
+                | HL.Var name when gen.KnownFunctions.Contains name -> func, []
+                | _ -> bindOperand "_call" func
+            let args', argBinds =
+                args
+                |> List.mapi (fun i arg -> bindOperand (sprintf "_arg%d" i) arg)
+                |> List.unzip
+            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.Call(func', args'))
+        else
+            let func', b0 = liftArg gen func
+            let args', b1 = liftArgs gen args
+            wrapBinds (b0 @ b1) (HL.Call(func', args'))
     | HL.Builtin(name, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.Builtin(name, args'))
@@ -265,8 +290,12 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let catchAll' = catchAll |> Option.map (liftCF gen)
         HL.Try(body', catches', catchAll')
     | HL.Rethrow _ -> e
-    | HL.Await(p, ap) -> HL.Await(liftCF gen p, ap)
-    | HL.Yield(v, gs) -> HL.Yield(liftCF gen v, gs)
+    | HL.Await(p, ap) ->
+        let p', binds = liftArg gen p
+        wrapBinds binds (HL.Await(p', ap))
+    | HL.Yield(v, gs) ->
+        let v', binds = liftArg gen v
+        wrapBinds binds (HL.Yield(v', gs))
     | HL.Lambda _ -> e
 
 /// Lift a single arg: if it has control flow, bind to a temp var
@@ -395,6 +424,7 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
 
     // Control flow in value position: compile as term with result variable.
     // This arises when control-flow HL expressions are nested in non-tail positions.
+    | HL.Let _ | HL.Set _ | HL.Seq _
     | HL.If _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
     | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
     | HL.Await _ | HL.Yield _ ->
@@ -559,6 +589,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
         wrapStmts ss (C.TReturn es)
 
     | HL.LetRec(bindings, body) ->
+        gen.PushScope()
         for (name, _, _, _) in bindings do
             gen.AddKnownFunction(name)
         let funs = bindings |> List.map (fun (name, parms, rest, fbody) ->
@@ -571,7 +602,9 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
               C.FunDef.Params = parms
               C.FunDef.Rest = rest
               C.FunDef.Body = body' })
-        C.TLetRec(funs, convertTerm gen body)
+        let body' = convertTerm gen body
+        gen.PopScope()
+        C.TLetRec(funs, body')
 
     | HL.Throw(tag, payload) ->
         let ss, es = argsOf gen payload

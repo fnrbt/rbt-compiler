@@ -104,6 +104,13 @@ type AllocCtx = {
 let private entryContextReg = Reg.RDI
 // through one internal register convention.
 
+let private boxAliasHeader = int Js.IR.LowerToLowIR.BoxLayout.AliasHeader
+let private boxValueOffset = Js.IR.LowerToLowIR.BoxLayout.ValueOffset
+let private boxAliasTargetOffset = int Js.IR.LowerToLowIR.BoxLayout.AliasTargetOffset
+
+let private isBoxValueAccess width offset =
+    width = W32 && offset = boxValueOffset
+
 /// Available registers for allocation
 /// We reserve:
 ///   RAX - results and scratch in binary ops
@@ -1030,7 +1037,7 @@ let genJsPrologue (declaredParams: int) (needsArguments: bool) : S * int =
 
 /// Compile Low IR to machine code
 /// Generate primop code (helper for compile)
-let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primop) (args: Atom list) : S =
+let rec private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primop) (args: Atom list) : S =
     // Normalize bool/null to Smi before arithmetic: true(5)→Smi(1), false(4)→Smi(0), null(2)→Smi(0)
     // Returns a LabelBlock that normalizes RAX and RCX, then falls through to nextLabel.
     let jsArithNorm (nextLabel: string) : (string * S) list =
@@ -1416,11 +1423,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.addRegReg Reg.RAX Reg.R14)
                     Instr(X64.addRegReg Reg.RCX Reg.R14)
                     Instr(movRegMem Reg.R8 Reg.RAX)
-                    Instr(X64.shrImm Reg.R8 16)
-                    Instr(andImm32 Reg.R8 0xFFFF)
+                    Instr(X64.shrImm Reg.R8 8)
                     Instr(movRegMem Reg.R9 Reg.RCX)
-                    Instr(X64.shrImm Reg.R9 16)
-                    Instr(andImm32 Reg.R9 0xFFFF)
+                    Instr(X64.shrImm Reg.R9 8)
                     Instr(X64.movRegReg Reg.RDX Reg.R8)
                 ])
                 ("str_min", Br(Cond.CBelow(Reg.R9, Reg.RDX), "str_use_b", "str_loop_init"))
@@ -2808,11 +2813,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.addRegReg Reg.RCX Reg.R14)  // abs ptr b
                     // Read lengths from headers (bits 16-31 of 32-bit header)
                     Instr(movRegMem Reg.RDX Reg.RAX)       // header a (64-bit load)
-                    Instr(X64.shrImm Reg.RDX 16)
-                    Instr(andImm32 Reg.RDX 0xFFFF)         // length a
+                    Instr(X64.shrImm Reg.RDX 8)         // length a
                     Instr(movRegMem Reg.R8 Reg.RCX)        // header b
-                    Instr(X64.shrImm Reg.R8 16)
-                    Instr(andImm32 Reg.R8 0xFFFF)          // length b
+                    Instr(X64.shrImm Reg.R8 8)          // length b
                     Instr(X64.cmpRegReg Reg.RDX Reg.R8)
                 ])
                 ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "str_exit_false", "str_loop_init"))
@@ -3009,11 +3012,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
                     Instr(X64.addRegReg Reg.RAX Reg.R14)
                     Instr(X64.addRegReg Reg.RCX Reg.R14)
                     Instr(movRegMem Reg.RDX Reg.RAX)
-                    Instr(X64.shrImm Reg.RDX 16)
-                    Instr(andImm32 Reg.RDX 0xFFFF)
+                    Instr(X64.shrImm Reg.RDX 8)
                     Instr(movRegMem Reg.R8 Reg.RCX)
-                    Instr(X64.shrImm Reg.R8 16)
-                    Instr(andImm32 Reg.R8 0xFFFF)
+                    Instr(X64.shrImm Reg.R8 8)
                     Instr(X64.cmpRegReg Reg.RDX Reg.R8)
                 ])
                 ("str_len_cmp", Br(Cond.CNotEqual(Reg.RDX, Reg.R8), "str_exit_true", "str_loop_init"))
@@ -3861,6 +3862,9 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             Instr(X64.cmove Reg.RAX Reg.RCX)
         ]
 
+    | LowJsOp(JsTypeOf), [a] ->
+        genPrimop ctx builtins (LowBuiltin "js_typeof") [a]
+
     | LowJsOp(jsOp), _ ->
         failwithf "JsOp %A not yet implemented in LowCodeGen" jsOp
 
@@ -3876,9 +3880,16 @@ let private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primo
             storeContextField 192 Reg.RAX  // Context.ExceptionValue
         ]
 
-    // Load exception value from context (handler reads this after throw)
+    // Load and consume exception value from context (handler reads this after
+    // throw). Once a catch binding has been materialized, the exception is
+    // handled; leaving it in Context.ExceptionValue makes later protected
+    // calls/microtasks observe a stale throw.
     | LowBuiltin("load_exn_value"), _ ->
-        loadContextField Reg.RAX 192  // Context.ExceptionValue
+        seqList [
+            loadContextField Reg.RAX 192  // Context.ExceptionValue
+            Instr(X64.xorRegReg Reg.RCX Reg.RCX)
+            storeContextField 192 Reg.RCX
+        ]
 
     // Load globalThis from context and canonicalize it in generated code.
     // Must load at runtime (not bake as immediate) since GC can move globalThis.
@@ -4082,56 +4093,127 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             let lblBad = freshGuardLabel "heap_ld_bad"
             let lblOk = freshGuardLabel "heap_ld_ok"
             let lblDone = freshGuardLabel "heap_ld_done"
-            acc.Add(LabelBlock [
-                (lblChk, seqList [
-                    loadAtomTo ctx ptr Reg.RAX
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), lblBad, lblOk)
+            if isBoxValueAccess width offset then
+                let lblAlias = freshGuardLabel "heap_ld_alias"
+                let lblNormal = freshGuardLabel "heap_ld_normal"
+                acc.Add(LabelBlock [
+                    (lblChk, seqList [
+                        loadAtomTo ctx ptr Reg.RAX
+                        Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                        Instr(andImm32 Reg.RDX 7)
+                        Br(Cond.CNotZero(Reg.RDX), lblBad, lblOk)
+                    ])
+                    (lblBad, seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL) // undefined
+                        storeTo ctx loc
+                        Goto lblDone
+                    ])
+                    (lblOk, seqList [
+                        Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                        Instr(movReg32Mem Reg.RDX Reg.RAX)
+                        Instr(X64.movImm64 Reg.RCX (uint64 boxAliasHeader))
+                        Br(Cond.CEqual(Reg.RDX, Reg.RCX), lblAlias, lblNormal)
+                    ])
+                    (lblNormal, seqList [
+                        Instr(X64.addImm32 Reg.RAX (int offset))
+                        Instr(movReg32Mem Reg.RAX Reg.RAX)
+                        storeTo ctx loc
+                        Goto lblDone
+                    ])
+                    (lblAlias, seqList [
+                        Instr(X64.addImm32 Reg.RAX boxAliasTargetOffset)
+                        Instr(movReg32Mem Reg.RAX Reg.RAX)
+                        Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                        Instr(movReg32Mem Reg.RAX Reg.RAX)
+                        storeTo ctx loc
+                        Goto lblDone
+                    ])
+                    (lblDone, Nil)
                 ])
-                (lblBad, seqList [
-                    Instr(X64.movImm64 Reg.RAX 3UL) // undefined
-                    storeTo ctx loc
-                    Goto lblDone
+            else
+                acc.Add(LabelBlock [
+                    (lblChk, seqList [
+                        loadAtomTo ctx ptr Reg.RAX
+                        Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                        Instr(andImm32 Reg.RDX 7)
+                        Br(Cond.CNotZero(Reg.RDX), lblBad, lblOk)
+                    ])
+                    (lblBad, seqList [
+                        Instr(X64.movImm64 Reg.RAX 3UL) // undefined
+                        storeTo ctx loc
+                        Goto lblDone
+                    ])
+                    (lblOk, seqList [
+                        Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                        if offset <> 0L then Instr(X64.addImm32 Reg.RAX (int offset)) else Nil
+                        match width with
+                        | W8 -> Instr(movzxRegMemByte Reg.RAX Reg.RAX)
+                        | W16 -> Instr(movzxRegMemWord Reg.RAX Reg.RAX)
+                        | W32 -> Instr(movReg32Mem Reg.RAX Reg.RAX)
+                        | W64 -> Instr(movRegMem Reg.RAX Reg.RAX)
+                        storeTo ctx loc
+                        Goto lblDone
+                    ])
+                    (lblDone, Nil)
                 ])
-                (lblOk, seqList [
-                    Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
-                    if offset <> 0L then Instr(X64.addImm32 Reg.RAX (int offset)) else Nil
-                    match width with
-                    | W8 -> Instr(movzxRegMemByte Reg.RAX Reg.RAX)
-                    | W16 -> Instr(movzxRegMemWord Reg.RAX Reg.RAX)
-                    | W32 -> Instr(movReg32Mem Reg.RAX Reg.RAX)
-                    | W64 -> Instr(movRegMem Reg.RAX Reg.RAX)
-                    storeTo ctx loc
-                    Goto lblDone
-                ])
-                (lblDone, Nil)
-            ])
             current <- body
         | HeapStore(width, ptr, offset, value, body) ->
             let lblChk = freshGuardLabel "heap_st_chk"
             let lblOk = freshGuardLabel "heap_st_ok"
             let lblDone = freshGuardLabel "heap_st_done"
-            acc.Add(LabelBlock [
-                (lblChk, seqList [
-                    loadAtomTo ctx ptr Reg.RAX
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImm32 Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), lblDone, lblOk)
+            if isBoxValueAccess width offset then
+                let lblAlias = freshGuardLabel "heap_st_alias"
+                let lblNormal = freshGuardLabel "heap_st_normal"
+                acc.Add(LabelBlock [
+                    (lblChk, seqList [
+                        loadAtomTo ctx ptr Reg.RAX
+                        Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                        Instr(andImm32 Reg.RDX 7)
+                        Br(Cond.CNotZero(Reg.RDX), lblDone, lblOk)
+                    ])
+                    (lblOk, seqList [
+                        Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                        Instr(movReg32Mem Reg.RDX Reg.RAX)
+                        Instr(X64.movImm64 Reg.RCX (uint64 boxAliasHeader))
+                        Br(Cond.CEqual(Reg.RDX, Reg.RCX), lblAlias, lblNormal)
+                    ])
+                    (lblNormal, seqList [
+                        Instr(X64.addImm32 Reg.RAX (int offset))
+                        loadAtomTo ctx value Reg.RCX
+                        Instr(movMemReg32 Reg.RAX Reg.RCX)
+                        Goto lblDone
+                    ])
+                    (lblAlias, seqList [
+                        Instr(X64.addImm32 Reg.RAX boxAliasTargetOffset)
+                        Instr(movReg32Mem Reg.RAX Reg.RAX)
+                        Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                        loadAtomTo ctx value Reg.RCX
+                        Instr(movMemReg32 Reg.RAX Reg.RCX)
+                        Goto lblDone
+                    ])
+                    (lblDone, Nil)
                 ])
-                (lblOk, seqList [
-                    Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
-                    if offset <> 0L then Instr(X64.addImm32 Reg.RAX (int offset)) else Nil
-                    loadAtomTo ctx value Reg.RCX
-                    match width with
-                    | W8 -> Instr(movMemReg8 Reg.RAX Reg.RCX)
-                    | W16 -> Instr(movMemReg16 Reg.RAX Reg.RCX)
-                    | W32 -> Instr(movMemReg32 Reg.RAX Reg.RCX)
-                    | W64 -> Instr(movMemReg Reg.RAX Reg.RCX)
-                    Goto lblDone
+            else
+                acc.Add(LabelBlock [
+                    (lblChk, seqList [
+                        loadAtomTo ctx ptr Reg.RAX
+                        Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                        Instr(andImm32 Reg.RDX 7)
+                        Br(Cond.CNotZero(Reg.RDX), lblDone, lblOk)
+                    ])
+                    (lblOk, seqList [
+                        Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                        if offset <> 0L then Instr(X64.addImm32 Reg.RAX (int offset)) else Nil
+                        loadAtomTo ctx value Reg.RCX
+                        match width with
+                        | W8 -> Instr(movMemReg8 Reg.RAX Reg.RCX)
+                        | W16 -> Instr(movMemReg16 Reg.RAX Reg.RCX)
+                        | W32 -> Instr(movMemReg32 Reg.RAX Reg.RCX)
+                        | W64 -> Instr(movMemReg Reg.RAX Reg.RCX)
+                        Goto lblDone
+                    ])
+                    (lblDone, Nil)
                 ])
-                (lblDone, Nil)
-            ])
             current <- body
         | LetAllocPtr(vr, body) ->
             ctx.RootKinds.[vr] <- false
@@ -4768,17 +4850,28 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 ])
                 ("throw_abort", seqList [
                     // No catch frame in chain: abort current JS activation.
-                    // Preserve exception payload and jump directly to the main-entry epilogue.
+                    // Preserve exception payload and jump directly to the main-entry epilogue
+                    // when one is active. Protected/runtime callback calls deliberately clear
+                    // EntryRBP; in that case return through the current function frame so the
+                    // caller can observe Context.ExceptionValue instead of dereferencing null.
                     Instr(X64.pop Reg.RAX)
                     storeContextField 192 Reg.RAX
                     restoreEntryExnChain ctx
                     loadContextField Reg.RDI 168  // EntryRBP from context
                     storeContextField 0 Reg.R12   // sync alloc ptr before escaping
+                    Br(Cond.CZero Reg.RDI, "throw_abort_no_entry", "throw_abort_entry")
+                ])
+                ("throw_abort_entry", seqList [
                     Instr(movRegMemDisp8 Reg.R15 Reg.RDI -32y)
                     Instr(movRegMemDisp8 Reg.R14 Reg.RDI -24y)
                     Instr(movRegMemDisp8 Reg.R13 Reg.RDI -16y)
                     Instr(movRegMemDisp8 Reg.R12 Reg.RDI -8y)
                     Instr(X64.movRegReg Reg.RSP Reg.RDI)
+                    Instr(X64.pop Reg.RBP)
+                    Ret
+                ])
+                ("throw_abort_no_entry", seqList [
+                    Instr(X64.movRegReg Reg.RSP Reg.RBP)
                     Instr(X64.pop Reg.RBP)
                     Ret
                 ])
@@ -5751,6 +5844,43 @@ let private jitTerm (cfg: JitCfg) (block: int) (term: CTerm) =
     if b.Term.IsNone then b.Term <- Some term
     // If already terminated, silently skip (dead code after Goto/Ret)
 
+let private jitEmitIndirectCallBadTarget (cfg: JitCfg) (badLbl: int) (targetReg: Reg) (zeroReg: Reg) (contLbl: int) =
+    if typeErrorThrowAddr <> 0L then
+        jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr))
+        jitEmit cfg badLbl (CRaw (X64.movImm64 zeroReg 0UL))
+        jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX zeroReg))
+        jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagReasonAddr))
+        jitEmit cfg badLbl (CRaw (X64.movImm64 zeroReg 2UL))
+        jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX zeroReg))
+        jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagAuxAddr))
+        jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX targetReg))
+        jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
+    else
+        jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
+    jitTerm cfg badLbl (CJmp contLbl)
+
+let private jitEmitExecIntervalGuard (cfg: JitCfg) (entryBlock: int) (targetReg: Reg) (okLbl: int) (badLbl: int) =
+    let loopLbl = jitNewBlock cfg
+    let checkEndLbl = jitNewBlock cfg
+    let nextLbl = jitNewBlock cfg
+    let countPtr = uint64 (int64 Js.Asm.Jit.JitCompiler.ExecIntervalCountAddress)
+    let tablePtr = uint64 (int64 Js.Asm.Jit.JitCompiler.ExecIntervalTableAddress)
+    jitEmit cfg entryBlock (CRaw (X64.movImm64 Reg.RDX countPtr))
+    jitEmit cfg entryBlock (CRaw (movRegMem Reg.R11 Reg.RDX))
+    jitEmit cfg entryBlock (CRaw (X64.movImm64 Reg.RDX tablePtr))
+    jitTerm cfg entryBlock (CJmp loopLbl)
+    jitEmit cfg loopLbl (CRaw (X64.testRegReg Reg.R11 Reg.R11))
+    jitTerm cfg loopLbl (CJcc(Cond.CNotZero Reg.R11, checkEndLbl, badLbl))
+    jitEmit cfg checkEndLbl (CRaw (movRegMem Reg.R10 Reg.RDX))
+    let upperLbl = jitNewBlock cfg
+    jitTerm cfg checkEndLbl (CJcc(Cond.CBelow(targetReg, Reg.R10), nextLbl, upperLbl))
+    jitEmit cfg upperLbl (CRaw (movRegMemDisp8 Reg.R10 Reg.RDX 8y))
+    jitTerm cfg upperLbl (CJcc(Cond.CBelow(targetReg, Reg.R10), okLbl, nextLbl))
+    jitEmit cfg nextLbl (CRaw (X64.addImm32 Reg.RDX 16))
+    jitEmit cfg nextLbl (CRaw (X64.subImm32 Reg.R11 1))
+    jitTerm cfg nextLbl (CJmp loopLbl)
+
 /// Resolve or pre-allocate a named block in the JitCfg
 let private jitLabel (cfg: JitCfg) (name: string) : int =
     match cfg.Labels.TryGetValue(name) with
@@ -5922,23 +6052,54 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             // Build the inline guard bytes:
             //   mov rdx, rax; and rdx, 7; jnz .bad; <heap load>; jmp .done; .bad: mov rax, 3; .done:
             let tagCheck = Array.append (X64.movRegReg Reg.RDX Reg.RAX) (andImm32 Reg.RDX 7) // 3+7=10
-            let heapLoad =
-                let lea = leaRegSib Reg.RAX Reg.R14 Reg.RAX 1  // 4 bytes
-                let addOff = if offset <> 0L then X64.addImm32 Reg.RAX (int offset) else [||]
-                let widthInstr = match width with | W8 -> movzxRegMemByte Reg.RAX Reg.RAX | W16 -> movzxRegMemWord Reg.RAX Reg.RAX | W32 -> movReg32Mem Reg.RAX Reg.RAX | W64 -> movRegMem Reg.RAX Reg.RAX
-                Array.concat [| lea; addOff; widthInstr |]
-            let badPath = X64.movImm64 Reg.RAX 3UL  // 10 bytes
-            // JNZ offset = heapLoad.Length + 2 (skip heap load + jmp .done)
-            let jnzOffset = heapLoad.Length + 2
-            // JMP offset = badPath.Length (skip bad path)
-            let jmpOffset = badPath.Length
-            let guardBytes = Array.concat [|
-                tagCheck
-                [| 0x75uy; byte jnzOffset |]   // JNZ .bad
-                heapLoad
-                [| 0xEBuy; byte jmpOffset |]   // JMP .done
-                badPath
-            |]
+            let badPath = X64.movImm64 Reg.RAX 3UL  // undefined
+            let guardBytes =
+                if isBoxValueAccess width offset then
+                    let absAndHeader = Array.concat [|
+                        leaRegSib Reg.RAX Reg.R14 Reg.RAX 1
+                        movReg32Mem Reg.RDX Reg.RAX
+                        X64.cmpImm32 Reg.RDX boxAliasHeader
+                    |]
+                    let normalLoad = Array.concat [|
+                        X64.addImm32 Reg.RAX (int offset)
+                        movReg32Mem Reg.RAX Reg.RAX
+                    |]
+                    let aliasLoad = Array.concat [|
+                        X64.addImm32 Reg.RAX boxAliasTargetOffset
+                        movReg32Mem Reg.RAX Reg.RAX
+                        leaRegSib Reg.RAX Reg.R14 Reg.RAX 1
+                        movReg32Mem Reg.RAX Reg.RAX
+                    |]
+                    let jnzOffset = absAndHeader.Length + 2 + normalLoad.Length + 2 + aliasLoad.Length + 2
+                    let jeOffset = normalLoad.Length + 2
+                    let normalJmpOffset = aliasLoad.Length + 2 + badPath.Length
+                    let aliasJmpOffset = badPath.Length
+                    Array.concat [|
+                        tagCheck
+                        [| 0x75uy; byte jnzOffset |]   // JNZ .bad
+                        absAndHeader
+                        [| 0x74uy; byte jeOffset |]    // JE .alias
+                        normalLoad
+                        [| 0xEBuy; byte normalJmpOffset |]
+                        aliasLoad
+                        [| 0xEBuy; byte aliasJmpOffset |]
+                        badPath
+                    |]
+                else
+                    let heapLoad =
+                        let lea = leaRegSib Reg.RAX Reg.R14 Reg.RAX 1  // 4 bytes
+                        let addOff = if offset <> 0L then X64.addImm32 Reg.RAX (int offset) else [||]
+                        let widthInstr = match width with | W8 -> movzxRegMemByte Reg.RAX Reg.RAX | W16 -> movzxRegMemWord Reg.RAX Reg.RAX | W32 -> movReg32Mem Reg.RAX Reg.RAX | W64 -> movRegMem Reg.RAX Reg.RAX
+                        Array.concat [| lea; addOff; widthInstr |]
+                    let jnzOffset = heapLoad.Length + 2
+                    let jmpOffset = badPath.Length
+                    Array.concat [|
+                        tagCheck
+                        [| 0x75uy; byte jnzOffset |]   // JNZ .bad
+                        heapLoad
+                        [| 0xEBuy; byte jmpOffset |]   // JMP .done
+                        badPath
+                    |]
             jitEmit cfg block (CRaw guardBytes)
             // RAX now has either heap-loaded value or undefined — storeTo in same block
             block <- jitFlattenS cfg block (storeTo ctx loc)
@@ -5949,17 +6110,49 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
             let valueLoadBytes = match loadAtomTo ctx value Reg.RCX with | Nil -> [||] | Instr b -> b | s -> failwithf "unexpected non-linear S from loadAtomTo in HeapStore: %A" s
             let tagCheck = Array.append (X64.movRegReg Reg.RDX Reg.RAX) (andImm32 Reg.RDX 7)
-            let storeOp =
-                let lea = leaRegSib Reg.RAX Reg.R14 Reg.RAX 1
-                let addOff = if offset <> 0L then X64.addImm32 Reg.RAX (int offset) else [||]
-                let stWidthInstr = match width with | W8 -> movMemReg8 Reg.RAX Reg.RCX | W16 -> movMemReg16 Reg.RAX Reg.RCX | W32 -> movMemReg32 Reg.RAX Reg.RCX | W64 -> movMemReg Reg.RAX Reg.RCX
-                Array.concat [| lea; addOff; valueLoadBytes; stWidthInstr |]
-            let jnzOffset = storeOp.Length  // skip store path to done
-            let guardBytes = Array.concat [|
-                tagCheck
-                [| 0x75uy; byte jnzOffset |]   // JNZ .done (skip store if tagged)
-                storeOp
-            |]
+            let guardBytes =
+                if isBoxValueAccess width offset then
+                    let absAndHeader = Array.concat [|
+                        leaRegSib Reg.RAX Reg.R14 Reg.RAX 1
+                        movReg32Mem Reg.RDX Reg.RAX
+                        X64.cmpImm32 Reg.RDX boxAliasHeader
+                    |]
+                    let normalStore = Array.concat [|
+                        X64.addImm32 Reg.RAX (int offset)
+                        valueLoadBytes
+                        movMemReg32 Reg.RAX Reg.RCX
+                    |]
+                    let aliasStore = Array.concat [|
+                        X64.addImm32 Reg.RAX boxAliasTargetOffset
+                        movReg32Mem Reg.RAX Reg.RAX
+                        leaRegSib Reg.RAX Reg.R14 Reg.RAX 1
+                        valueLoadBytes
+                        movMemReg32 Reg.RAX Reg.RCX
+                    |]
+                    let jnzOffset = absAndHeader.Length + 2 + normalStore.Length + 2 + aliasStore.Length
+                    let jeOffset = normalStore.Length + 2
+                    let normalJmpOffset = aliasStore.Length
+                    Array.concat [|
+                        tagCheck
+                        [| 0x75uy; byte jnzOffset |]
+                        absAndHeader
+                        [| 0x74uy; byte jeOffset |]
+                        normalStore
+                        [| 0xEBuy; byte normalJmpOffset |]
+                        aliasStore
+                    |]
+                else
+                    let storeOp =
+                        let lea = leaRegSib Reg.RAX Reg.R14 Reg.RAX 1
+                        let addOff = if offset <> 0L then X64.addImm32 Reg.RAX (int offset) else [||]
+                        let stWidthInstr = match width with | W8 -> movMemReg8 Reg.RAX Reg.RCX | W16 -> movMemReg16 Reg.RAX Reg.RCX | W32 -> movMemReg32 Reg.RAX Reg.RCX | W64 -> movMemReg Reg.RAX Reg.RCX
+                        Array.concat [| lea; addOff; valueLoadBytes; stWidthInstr |]
+                    let jnzOffset = storeOp.Length
+                    Array.concat [|
+                        tagCheck
+                        [| 0x75uy; byte jnzOffset |]   // JNZ .done (skip store if tagged)
+                        storeOp
+                    |]
             jitEmit cfg block (CRaw guardBytes)
             current <- body
         | LetAllocPtr(vr, body) ->
@@ -6148,58 +6341,15 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RCX)
                 jitEmit cfg block (CRaw (X64.push Reg.RCX))
             block <- jitFlattenS cfg block (loadAtomTo ctx addr Reg.RAX)
-            if indirectCallGuardStart < indirectCallGuardEnd then
-                let chkHi = jitNewBlock cfg
-                let okLbl = jitNewBlock cfg
-                let okCallLbl = jitNewBlock cfg
-                let badLbl = jitNewBlock cfg
-                let contLbl = jitNewBlock cfg
-                jitEmit cfg block (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardStart)))
-                jitTerm cfg block (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), badLbl, chkHi))
-                jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
-                jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RAX, Reg.RDX), okLbl, badLbl))
-                if typeErrorThrowAddr <> 0L then
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 0UL))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagReasonAddr))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 2UL))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagAuxAddr))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
-                    jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
-                else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
-                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
-                jitTerm cfg badLbl (CJmp contLbl)
-                // Range guard passed — target is in JIT region, skip redundant validator
-                jitTerm cfg okLbl (CJmp okCallLbl)
-                jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RAX) |> ignore
-                jitEmit cfg okCallLbl (CRaw (callReg Reg.RAX))
-                jitTerm cfg okCallLbl (CJmp contLbl)
-                block <- contLbl
-            else
-                let okLbl = jitNewBlock cfg
-                let badLbl = jitNewBlock cfg
-                let contLbl = jitNewBlock cfg
-                // Inline null check instead of calling managed validator
-                jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RAX), okLbl, badLbl))
-                if typeErrorThrowAddr <> 0L then
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 0UL))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagReasonAddr))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RCX 2UL))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagAuxAddr))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
-                    jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
-                else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
-                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
-                jitTerm cfg badLbl (CJmp contLbl)
-                jitFlattenS cfg okLbl (loadAtomTo ctx addr Reg.RAX) |> ignore
-                jitEmit cfg okLbl (CRaw (callReg Reg.RAX))
-                jitTerm cfg okLbl (CJmp contLbl)
-                block <- contLbl
+            let okCallLbl = jitNewBlock cfg
+            let badLbl = jitNewBlock cfg
+            let contLbl = jitNewBlock cfg
+            jitEmitExecIntervalGuard cfg block Reg.RAX okCallLbl badLbl
+            jitEmitIndirectCallBadTarget cfg badLbl Reg.RAX Reg.RCX contLbl
+            jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RAX) |> ignore
+            jitEmit cfg okCallLbl (CRaw (callReg Reg.RAX))
+            jitTerm cfg okCallLbl (CJmp contLbl)
+            block <- contLbl
             let cleanup = args.Length * 8 + alignPad
             if cleanup > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
@@ -6266,58 +6416,15 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             block <- jitFlattenS cfg block (loadAtomTo ctx thisArg Reg.RAX)
             jitEmit cfg block (CRaw (X64.push Reg.RAX))
             block <- jitFlattenS cfg block (loadAtomTo ctx addr Reg.RCX)
-            if indirectCallGuardStart < indirectCallGuardEnd then
-                let chkHi = jitNewBlock cfg
-                let okLbl = jitNewBlock cfg
-                let okCallLbl = jitNewBlock cfg
-                let badLbl = jitNewBlock cfg
-                let contLbl = jitNewBlock cfg
-                jitEmit cfg block (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardStart)))
-                jitTerm cfg block (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), badLbl, chkHi))
-                jitEmit cfg chkHi (CRaw (X64.movImm64 Reg.RDX (uint64 indirectCallGuardEnd)))
-                jitTerm cfg chkHi (CJcc(Cond.CBelow(Reg.RCX, Reg.RDX), okLbl, badLbl))
-                if typeErrorThrowAddr <> 0L then
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 0UL))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagReasonAddr))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 2UL))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagAuxAddr))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
-                    jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
-                else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
-                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
-                jitTerm cfg badLbl (CJmp contLbl)
-                // Range guard passed — target is in JIT region, skip redundant validator
-                jitTerm cfg okLbl (CJmp okCallLbl)
-                jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RCX) |> ignore
-                jitEmit cfg okCallLbl (CRaw (callReg Reg.RCX))
-                jitTerm cfg okCallLbl (CJmp contLbl)
-                block <- contLbl
-            else
-                let okCallLbl = jitNewBlock cfg
-                let badLbl = jitNewBlock cfg
-                let contLbl = jitNewBlock cfg
-                // Inline null check instead of calling managed validator
-                jitTerm cfg block (CJcc(Cond.CNotZero(Reg.RCX), okCallLbl, badLbl))
-                if typeErrorThrowAddr <> 0L then
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 0UL))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagReasonAddr))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 2UL))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RAX))
-                    jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RDX typeErrorDiagAuxAddr))
-                    jitEmit cfg badLbl (CRaw (movMemReg Reg.RDX Reg.RCX))
-                    jitEmit cfg badLbl (CCallAddr typeErrorThrowAddr)
-                else jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))
-                jitEmit cfg badLbl (CRaw (X64.movImm64 Reg.RAX 3UL))  // undefined on abort
-                jitTerm cfg badLbl (CJmp contLbl)
-                jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RCX) |> ignore
-                jitEmit cfg okCallLbl (CRaw (callReg Reg.RCX))
-                jitTerm cfg okCallLbl (CJmp contLbl)
-                block <- contLbl
+            let okCallLbl = jitNewBlock cfg
+            let badLbl = jitNewBlock cfg
+            let contLbl = jitNewBlock cfg
+            jitEmitExecIntervalGuard cfg block Reg.RCX okCallLbl badLbl
+            jitEmitIndirectCallBadTarget cfg badLbl Reg.RCX Reg.RAX contLbl
+            jitFlattenS cfg okCallLbl (loadAtomTo ctx addr Reg.RCX) |> ignore
+            jitEmit cfg okCallLbl (CRaw (callReg Reg.RCX))
+            jitTerm cfg okCallLbl (CJmp contLbl)
+            block <- contLbl
             let stackUsed = (argCount + 2) * 8 + alignPad
             if stackUsed > 0 then jitEmit cfg block (CRaw (X64.addImm32 Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
@@ -6928,13 +7035,20 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     jitFlattenS cfg abortBlock (restoreEntryExnChain ctx) |> ignore
                     jitFlattenS cfg abortBlock (loadContextField Reg.RDI 168) |> ignore
                     jitFlattenS cfg abortBlock (storeContextField 0 Reg.R12) |> ignore
-                    jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R15 Reg.RDI -32y))
-                    jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R14 Reg.RDI -24y))
-                    jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R13 Reg.RDI -16y))
-                    jitEmit cfg abortBlock (CRaw (movRegMemDisp8 Reg.R12 Reg.RDI -8y))
-                    jitEmit cfg abortBlock (CRaw (X64.movRegReg Reg.RSP Reg.RDI))
-                    jitEmit cfg abortBlock (CRaw (X64.pop Reg.RBP))
-                    jitTerm cfg abortBlock CRet
+                    jitEmit cfg abortBlock (CRaw (testRegReg Reg.RDI Reg.RDI))
+                    let abortEntryBlock = jitNewBlock cfg
+                    let abortNoEntryBlock = jitNewBlock cfg
+                    jitTerm cfg abortBlock (CJcc(Cond.CZero Reg.RDI, abortNoEntryBlock, abortEntryBlock))
+                    jitEmit cfg abortEntryBlock (CRaw (movRegMemDisp8 Reg.R15 Reg.RDI -32y))
+                    jitEmit cfg abortEntryBlock (CRaw (movRegMemDisp8 Reg.R14 Reg.RDI -24y))
+                    jitEmit cfg abortEntryBlock (CRaw (movRegMemDisp8 Reg.R13 Reg.RDI -16y))
+                    jitEmit cfg abortEntryBlock (CRaw (movRegMemDisp8 Reg.R12 Reg.RDI -8y))
+                    jitEmit cfg abortEntryBlock (CRaw (X64.movRegReg Reg.RSP Reg.RDI))
+                    jitEmit cfg abortEntryBlock (CRaw (X64.pop Reg.RBP))
+                    jitTerm cfg abortEntryBlock CRet
+                    jitEmit cfg abortNoEntryBlock (CRaw (X64.movRegReg Reg.RSP Reg.RBP))
+                    jitEmit cfg abortNoEntryBlock (CRaw (X64.pop Reg.RBP))
+                    jitTerm cfg abortNoEntryBlock CRet
                     deliver itemCont (jitNewBlock cfg)
                     iterating <- false
 

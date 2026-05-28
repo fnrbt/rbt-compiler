@@ -222,10 +222,14 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
         and drainMicrotasksOnce () =
             HostTimer.microtaskCheckpoint()
 
+        and drainMicrotasksUnlessHostAsyncReady () =
+            if HostTimer.asyncReady() > 0L then 0L
+            else drainMicrotasksOnce()
+
         and runFor (arrowThis: JsHeap.Value) (maxMsValue: JsHeap.Value) =
             let maxMs = numberOrZero maxMsValue
             let endTime = if maxMs > 0L then HostTimer.nowMs() + maxMs else 0L
-            let maxTasks = 32L
+            let maxTasks = 256L
             let mutable ran = 0L
             let mutable keepGoing = true
 
@@ -266,25 +270,27 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                                     putById (idles()) rafId (JsHeap.undefined())
                                     putById (delays()) rafId (JsHeap.undefined())
                                     HostTimer.clearTimer rafId |> ignore
+                                HostTimer.callbackEnter rafId timerKind |> ignore
                                 if raf then
-                                    JsHeap.call1 cb (JsHeap.undefined()) (JsHeap.int (HostTimer.nowMs())) |> ignore
+                                    JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.int (HostTimer.nowMs())) |> ignore
                                 elif idle then
-                                    JsHeap.call1 cb (JsHeap.undefined()) (idleDeadline()) |> ignore
+                                    JsHeap.call1 cb (JsHeap.globalThis()) (idleDeadline()) |> ignore
                                 else
                                     let len = if usable args then JsHeap.arrayLength args else 0L
                                     if len <= 0L then
-                                        JsHeap.call0 cb (JsHeap.undefined()) |> ignore
+                                        JsHeap.call0 cb (JsHeap.globalThis()) |> ignore
                                     elif len = 1L then
-                                        JsHeap.call1 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) |> ignore
+                                        JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) |> ignore
                                     elif len = 2L then
-                                        JsHeap.call2 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) |> ignore
+                                        JsHeap.call2 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) |> ignore
                                     elif len = 3L then
-                                        JsHeap.call3 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) |> ignore
+                                        JsHeap.call3 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) |> ignore
                                     elif len = 4L then
-                                        JsHeap.call4 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) |> ignore
+                                        JsHeap.call4 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) |> ignore
                                     else
-                                        JsHeap.call5 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) (JsHeap.arrayGetIndex args 4L) |> ignore
-                                let drainedMicrotasks = drainMicrotasksOnce()
+                                        JsHeap.call5 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) (JsHeap.arrayGetIndex args 4L) |> ignore
+                                HostTimer.callbackLeave rafId |> ignore
+                                let drainedMicrotasks = drainMicrotasksUnlessHostAsyncReady()
                                 if drainedMicrotasks > 0L then
                                     ran <- ran + drainedMicrotasks
                                 ran <- ran + 1L
@@ -325,25 +331,27 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                                         putById (idles()) anyId (JsHeap.undefined())
                                         putById (delays()) anyId (JsHeap.undefined())
                                         HostTimer.clearTimer anyId |> ignore
+                                    HostTimer.callbackEnter anyId timerKind |> ignore
                                     if raf then
-                                        JsHeap.call1 cb (JsHeap.undefined()) (JsHeap.int (HostTimer.nowMs())) |> ignore
+                                        JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.int (HostTimer.nowMs())) |> ignore
                                     elif idle then
-                                        JsHeap.call1 cb (JsHeap.undefined()) (idleDeadline()) |> ignore
+                                        JsHeap.call1 cb (JsHeap.globalThis()) (idleDeadline()) |> ignore
                                     else
                                         let len = if usable args then JsHeap.arrayLength args else 0L
                                         if len <= 0L then
-                                            JsHeap.call0 cb (JsHeap.undefined()) |> ignore
+                                            JsHeap.call0 cb (JsHeap.globalThis()) |> ignore
                                         elif len = 1L then
-                                            JsHeap.call1 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) |> ignore
+                                            JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) |> ignore
                                         elif len = 2L then
-                                            JsHeap.call2 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) |> ignore
+                                            JsHeap.call2 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) |> ignore
                                         elif len = 3L then
-                                            JsHeap.call3 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) |> ignore
+                                            JsHeap.call3 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) |> ignore
                                         elif len = 4L then
-                                            JsHeap.call4 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) |> ignore
+                                            JsHeap.call4 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) |> ignore
                                         else
-                                            JsHeap.call5 cb (JsHeap.undefined()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) (JsHeap.arrayGetIndex args 4L) |> ignore
-                                    let drainedMicrotasks = drainMicrotasksOnce()
+                                            JsHeap.call5 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) (JsHeap.arrayGetIndex args 4L) |> ignore
+                                    HostTimer.callbackLeave anyId |> ignore
+                                    let drainedMicrotasks = drainMicrotasksUnlessHostAsyncReady()
                                     if drainedMicrotasks > 0L then
                                         ran <- ran + drainedMicrotasks
                                     ran <- ran + 1L
@@ -361,7 +369,9 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                     if ran >= maxTasks || not (withinBudget()) then
                         keepGoing <- false
                     elif didRun then
-                        if maxMs <= 0L || not (withinBudget()) then
+                        if HostTimer.asyncReady() > 0L then
+                            keepGoing <- false
+                        elif maxMs <= 0L || not (withinBudget()) then
                             keepGoing <- false
                     else
                         let drainedAfterScan = drainMicrotasksOnce()

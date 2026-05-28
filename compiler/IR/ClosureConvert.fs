@@ -17,6 +17,7 @@ open Js.IR.Types
 open Js.IR.Ident
 
 module C = Js.IR.Core
+module FrameState = Js.IR.FrameState
 
 let private traceCC = System.Environment.GetEnvironmentVariable("TRACE_CC") <> null
 let private traceCCTiming = System.Environment.GetEnvironmentVariable("TRACE_CC_TIMING") <> null
@@ -530,6 +531,7 @@ let private resolveForCapture (ctx: RewriteCtx) (v: C.Var) : C.Expr =
         | None -> C.EVar v
 
 let private envIdent : C.Var = Ident.gen "env"
+do FrameState.set envIdent FrameState.FrameEnv
 
 let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term) : unit =
     if not boxedVars.IsEmpty then
@@ -1574,6 +1576,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         let newBoxedVars =
             needsBoxing |> Set.fold (fun acc v ->
                 let boxName = gen.Fresh(Ident.name v + "_box")
+                FrameState.set boxName (FrameState.FrameBox(Ident.toLabel boxName, FrameState.getOrUnknown v))
                 // Record in BoxAccum so sibling TLetRec groups (via TSeqTerm) see this boxing
                 ctx.BoxAccum.[v] <- boxName
                 Map.add v boxName acc) Map.empty

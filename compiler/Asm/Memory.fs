@@ -194,12 +194,10 @@ let inline createDelegate<'TDelegate when 'TDelegate :> Delegate> (ptr: nativein
 /// Dual-mapped memory region: write to WritePtr, execute from ExecPtr
 /// A dual-mapped (RW + RX) memory region.
 ///
-/// `desiredExecBase` is an optional preferred virtual address for the
-/// executable mapping.  Used by snapshot load to remap segments at their
-/// saved addresses so any baked-in absolute pointers (heap function
-/// objects → JIT code) stay valid across processes.  Falls back to
-/// kernel-chosen addresses if the preferred base is taken or the platform
-/// doesn't support `MAP_FIXED_NOREPLACE` (Linux ≥ 4.17).
+/// `desiredExecBase` is an optional preferred virtual address for specialized
+/// callers that still require fixed executable placement. Runtime snapshots are
+/// no longer supposed to rely on this; they relocate embedded JIT references and
+/// let the kernel choose a free executable address.
 type DualMappedRegion(size: int, desiredExecBase: nativeint) =
     let mutable writePtr = nativeint 0
     let mutable execPtr = nativeint 0
@@ -263,10 +261,9 @@ type DualMappedRegion(size: int, desiredExecBase: nativeint) =
                 failwithf "mmap (write) failed: %d" (Marshal.GetLastWin32Error())
             writePtr <- wPtr
 
-            // Map executable view.  If a desired base was supplied, try
-            // MAP_FIXED_NOREPLACE first so snapshot loads can keep absolute
-            // addresses inside the JIT bytes valid.  If that fails (address
-            // taken, kernel too old), fall back to kernel-chosen address.
+            // Map executable view. If a desired base was supplied, require it;
+            // ordinary relocatable JIT/snapshot loads pass zero and let the
+            // kernel choose a free address.
             let xPtr =
                 if isLinux && desiredExecBase <> nativeint 0 then
                     let flags = Unix.MAP_SHARED ||| Unix.MAP_FIXED_NOREPLACE

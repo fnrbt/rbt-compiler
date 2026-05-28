@@ -54,7 +54,11 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let mutable counter = 0
     let freshSSA (v: Var) =
         counter <- counter + 1
-        Ident.gen (Ident.name v + "_phi" + string counter)
+        let n = Ident.gen (Ident.name v + "_phi" + string counter)
+        match FrameState.tryGet v with
+        | Some _ -> FrameState.copy n v
+        | None -> ()
+        n
 
     // Collect all variables that have definitions (SLet or SSet)
     // Also include function parameters as definitions at the entry block
@@ -114,7 +118,10 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
     let freshSSA (v: Var) =
         counter <- counter + 1
         let n = Ident.gen (Ident.name v + "_" + string counter)
-        FrameState.copy n v
+        if Ident.isSource v then
+            FrameState.set n (FrameState.FrameLocal(Ident.name v))
+        else
+            FrameState.copy n v
         n
 
     // Per-variable stack of current SSA name

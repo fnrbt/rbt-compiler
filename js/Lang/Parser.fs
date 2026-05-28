@@ -756,17 +756,197 @@ and private parseCall state =
             let tmpVar = EVar tmpName
             // Use == (loose eq) so null==undefined catches both
             let isNullish = EBinary(Eq, tmpVar, ENull)
-            // Resolve property name: identifier, private ident, or keyword-as-property
-            let mutable privateOptChain = false
-            let propOpt =
+            let parseCallArgs () =
+                advance state |> ignore
+                let args =
+                    if check state TRParen then []
+                    else
+                        sepByUntil state TRParen TComma (fun state ->
+                            if peek state = TDotDotDot then
+                                advance state |> ignore
+                                ESpread(parseAssignment state)
+                            else
+                                parseAssignment state)
+                expect state TRParen
+                args
+            let rec exprContainsAwait expr =
+                match expr with
+                | EAwait _ -> true
+                | EFunction _
+                | EAsyncFunction _
+                | EGeneratorFunction _ -> false
+                | EArrowFunction(_, body) -> stmtsContainAwait body
+                | EBinary(_, l, r)
+                | EAssign(l, r)
+                | ECompoundAssign(_, l, r) ->
+                    exprContainsAwait l || exprContainsAwait r
+                | EUnary(_, e)
+                | EProperty(e, _)
+                | ESpread e
+                | EYield e
+                | EYieldStar e ->
+                    exprContainsAwait e
+                | EIndex(obj, key) ->
+                    exprContainsAwait obj || exprContainsAwait key
+                | ECall(fn, args)
+                | ENew(fn, args) ->
+                    exprContainsAwait fn || List.exists exprContainsAwait args
+                | EObject props ->
+                    props
+                    |> List.exists (fun (key, value) ->
+                        let keyAwait =
+                            match key with
+                            | PropExpr e -> exprContainsAwait e
+                            | _ -> false
+                        keyAwait || exprContainsAwait value)
+                | EArray items
+                | EComma items
+                | ETemplateLiteral(_, items) ->
+                    List.exists exprContainsAwait items
+                | ETernary(c, t, e) ->
+                    exprContainsAwait c || exprContainsAwait t || exprContainsAwait e
+                | _ -> false
+            and stmtContainsAwait stmt =
+                match stmt with
+                | SExpr e
+                | SThrow e
+                | SExportDefault e ->
+                    exprContainsAwait e
+                | SVar(_, value)
+                | SLet(_, value) ->
+                    value |> Option.exists exprContainsAwait
+                | SConst(_, value) ->
+                    exprContainsAwait value
+                | SReturn value ->
+                    value |> Option.exists exprContainsAwait
+                | SBlock body
+                | SSeq body ->
+                    stmtsContainAwait body
+                | SIf(cond, thn, els) ->
+                    exprContainsAwait cond
+                    || stmtContainsAwait thn
+                    || (els |> Option.exists stmtContainsAwait)
+                | SWhile(cond, body) ->
+                    exprContainsAwait cond || stmtContainsAwait body
+                | SDoWhile(body, cond) ->
+                    stmtContainsAwait body || exprContainsAwait cond
+                | SFor(init, cond, step, body) ->
+                    (init |> Option.exists stmtContainsAwait)
+                    || (cond |> Option.exists exprContainsAwait)
+                    || (step |> Option.exists exprContainsAwait)
+                    || stmtContainsAwait body
+                | SForIn(_, source, body)
+                | SForOf(_, source, body) ->
+                    exprContainsAwait source || stmtContainsAwait body
+                | STry(body, _, handler, cleanup) ->
+                    stmtsContainAwait body
+                    || stmtsContainAwait handler
+                    || (cleanup |> Option.exists stmtsContainAwait)
+                | SSwitch(test, cases) ->
+                    exprContainsAwait test
+                    || (cases |> List.exists (fun c ->
+                        (c.Test |> Option.exists exprContainsAwait) || stmtsContainAwait c.Body))
+                | SWith(scopeExpr, body) ->
+                    exprContainsAwait scopeExpr || stmtsContainAwait body
+                | SLabel(_, body) ->
+                    stmtContainsAwait body
+                | SExport clause ->
+                    match clause with
+                    | ExportDecl decl -> stmtContainsAwait decl
+                    | _ -> false
+                | SFunction _
+                | SAsyncFunction _
+                | SGeneratorFunction _
+                | SImport _
+                | SEmpty
+                | SBreak _
+                | SContinue _
+                | SPrivateSymbolDecl _ ->
+                    false
+            and stmtsContainAwait stmts =
+                List.exists stmtContainsAwait stmts
+            let rec replaceExprVar name replacement expr =
+                let rw = replaceExprVar name replacement
+                match expr with
+                | EVar n when n = name -> replacement
+                | EFunction _
+                | EAsyncFunction _
+                | EGeneratorFunction _ -> expr
+                | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map (replaceStmtVar name replacement) body)
+                | EBinary(op, l, r) -> EBinary(op, rw l, rw r)
+                | EAssign(l, r) -> EAssign(rw l, rw r)
+                | ECompoundAssign(op, l, r) -> ECompoundAssign(op, rw l, rw r)
+                | EUnary(op, e) -> EUnary(op, rw e)
+                | EProperty(obj, prop) -> EProperty(rw obj, prop)
+                | EIndex(obj, key) -> EIndex(rw obj, rw key)
+                | ECall(fn, args) -> ECall(rw fn, List.map rw args)
+                | ENew(fn, args) -> ENew(rw fn, List.map rw args)
+                | EObject props ->
+                    EObject(props |> List.map (fun (key, value) ->
+                        let key' =
+                            match key with
+                            | PropExpr e -> PropExpr(rw e)
+                            | _ -> key
+                        key', rw value))
+                | EArray items -> EArray(List.map rw items)
+                | ETernary(c, t, e) -> ETernary(rw c, rw t, rw e)
+                | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, List.map rw exprs)
+                | ESpread e -> ESpread(rw e)
+                | EAwait e -> EAwait(rw e)
+                | EYield e -> EYield(rw e)
+                | EYieldStar e -> EYieldStar(rw e)
+                | EComma items -> EComma(List.map rw items)
+                | _ -> expr
+            and replaceStmtVar name replacement stmt =
+                let rw = replaceExprVar name replacement
+                let rs = replaceStmtVar name replacement
+                match stmt with
+                | SExpr e -> SExpr(rw e)
+                | SThrow e -> SThrow(rw e)
+                | SExportDefault e -> SExportDefault(rw e)
+                | SVar(n, value) -> SVar(n, Option.map rw value)
+                | SLet(n, value) -> SLet(n, Option.map rw value)
+                | SConst(n, value) -> SConst(n, rw value)
+                | SReturn value -> SReturn(Option.map rw value)
+                | SBlock body -> SBlock(List.map rs body)
+                | SSeq body -> SSeq(List.map rs body)
+                | SIf(cond, thn, els) -> SIf(rw cond, rs thn, Option.map rs els)
+                | SWhile(cond, body) -> SWhile(rw cond, rs body)
+                | SDoWhile(body, cond) -> SDoWhile(rs body, rw cond)
+                | SFor(init, cond, step, body) ->
+                    SFor(Option.map rs init, Option.map rw cond, Option.map rw step, rs body)
+                | SForIn(decl, source, body) -> SForIn(decl, rw source, rs body)
+                | SForOf(decl, source, body) -> SForOf(decl, rw source, rs body)
+                | STry(body, binding, handler, cleanup) ->
+                    STry(List.map rs body, binding, List.map rs handler, Option.map (List.map rs) cleanup)
+                | SSwitch(test, cases) ->
+                    SSwitch(rw test, cases |> List.map (fun c -> { c with Test = Option.map rw c.Test; Body = List.map rs c.Body }))
+                | SWith(scopeExpr, body) -> SWith(rw scopeExpr, List.map rs body)
+                | SLabel(label, body) -> SLabel(label, rs body)
+                | SExport(ExportDecl decl) -> SExport(ExportDecl(rs decl))
+                | _ -> stmt
+            let optionalChainResult body =
+                if exprContainsAwait body then
+                    let directBody = replaceExprVar tmpName expr body
+                    ETernary(EBinary(Eq, expr, ENull), EUndefined, directBody)
+                else
+                    ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, body)))]), [expr])
+            let optionalMemberCallResult obj memberExpr args =
+                optionalChainCounter <- optionalChainCounter + 1
+                let fnName = sprintf "optChainTmp%d" optionalChainCounter
+                let fnVar = EVar fnName
+                let fnNullish = EBinary(Eq, fnVar, ENull)
+                ECall(
+                    EFunction(
+                        None,
+                        [tmpName],
+                        [
+                            SVar(fnName, Some memberExpr)
+                            SReturn(Some(ETernary(fnNullish, EUndefined, ECall(EProperty(fnVar, "call"), tmpVar :: args))))
+                        ]),
+                    [obj])
+            let keywordPropertyName () =
                 match peek state with
-                | TPrivateIdent _ ->
-                    let pn = match advance state with TPrivateIdent n -> n | _ -> ""
-                    let sym = resolvePrivateIdent pn
-                    // this?.#x → (optChainTmpN = expr, optChainTmpN == null ? undefined : optChainTmpN[sym])
-                    expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EIndex(tmpVar, sym))))]), [expr])
-                    privateOptChain <- true
-                    None
                 | TIdent _ -> let p = match advance state with TIdent p -> p | _ -> "" in Some p
                 | TDelete -> advance state |> ignore; Some "delete"
                 | TNew -> advance state |> ignore; Some "new"
@@ -805,32 +985,63 @@ and private parseCall state =
                 | TExport -> advance state |> ignore; Some "export"
                 | TOf -> advance state |> ignore; Some "of"
                 | _ -> None
-            if not privateOptChain then
-                match propOpt with
+            match peek state with
+            | TPrivateIdent _ ->
+                let pn = match advance state with TPrivateIdent n -> n | _ -> ""
+                let sym = resolvePrivateIdent pn
+                let access = EIndex(tmpVar, sym)
+                let body =
+                    if check state TLParen then ECall(access, parseCallArgs())
+                    else access
+                expr <- optionalChainResult body
+            | TLParen ->
+                // Optional call: expr?.(...args).  If the callee is a member
+                // expression, preserve its receiver: obj.method?.() must call
+                // method with this === obj, not as a detached function.
+                let args = parseCallArgs()
+                match expr with
+                | EProperty(obj, prop) ->
+                    expr <- optionalMemberCallResult obj (EProperty(tmpVar, prop)) args
+                | EIndex(obj, key) ->
+                    optionalChainCounter <- optionalChainCounter + 1
+                    let keyName = sprintf "optChainTmp%d" optionalChainCounter
+                    let keyVar = EVar keyName
+                    let fnName = sprintf "optChainTmp%d" (optionalChainCounter + 1)
+                    optionalChainCounter <- optionalChainCounter + 1
+                    let fnVar = EVar fnName
+                    let fnNullish = EBinary(Eq, fnVar, ENull)
+                    expr <-
+                        ECall(
+                            EFunction(
+                                None,
+                                [tmpName; keyName],
+                                [
+                                    SVar(fnName, Some(EIndex(tmpVar, keyVar)))
+                                    SReturn(Some(ETernary(fnNullish, EUndefined, ECall(EProperty(fnVar, "call"), tmpVar :: args))))
+                                ]),
+                            [obj; key])
+                | _ ->
+                    expr <- optionalChainResult (ECall(tmpVar, args))
+            | TLBracket ->
+                // Optional computed: expr?.[key], with receiver preserved for
+                // the immediate method-call form expr?.[key]().
+                advance state |> ignore
+                let index = parseExpr state
+                expect state TRBracket
+                let access = EIndex(tmpVar, index)
+                let body =
+                    if check state TLParen then ECall(access, parseCallArgs())
+                    else access
+                expr <- optionalChainResult body
+            | _ ->
+                match keywordPropertyName () with
                 | Some prop ->
-                    // (function(optChainTmpN) { return optChainTmpN == null ? undefined : optChainTmpN.prop })(expr)
-                    expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EProperty(tmpVar, prop))))]), [expr])
-                | None ->
-                match peek state with
-                | TLParen ->
-                    // Optional call: expr?.(...args)
-                    advance state |> ignore
-                    let args = if check state TRParen then []
-                               else sepByUntil state TRParen TComma (fun state ->
-                                   if peek state = TDotDotDot then
-                                       advance state |> ignore
-                                       ESpread(parseAssignment state)
-                                   else
-                                       parseAssignment state)
-                    expect state TRParen
-                    expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, ECall(tmpVar, args))))]), [expr])
-                | TLBracket ->
-                    // Optional computed: expr?.[key]
-                    advance state |> ignore
-                    let index = parseExpr state
-                    expect state TRBracket
-                    expr <- ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, EIndex(tmpVar, index))))]), [expr])
-                | _ -> failwith "Expected property name, '(' or '[' after '?.'"
+                    let access = EProperty(tmpVar, prop)
+                    let body =
+                        if check state TLParen then ECall(access, parseCallArgs())
+                        else access
+                    expr <- optionalChainResult body
+                | None -> failwith "Expected property name, '(' or '[' after '?.'"
         | TLBracket ->
             advance state |> ignore
             let index = parseExpr state
@@ -987,7 +1198,7 @@ and private parseNullCoalesce state = binaryOp state parseOr tryNullCoalesceOp
         stmts.Add(SVar(sourceTmp, Some rhs))
         assignTarget pattern (EVar sourceTmp)
         stmts.Add(SReturn(Some (EVar sourceTmp)))
-        ECall(EFunction(None, [], List.ofSeq stmts), [])
+        ECall(EArrowFunction([], List.ofSeq stmts), [])
 
     and private parseAssignment state =
         let expr = parseTernary state
@@ -2114,29 +2325,77 @@ and private parseClassBody state className =
             let rec rewriteSuperExpr expr =
                 match expr with
                 | ECall(EVar "super", args) ->
-                    ECall(EProperty(parent, "call"), EThis :: args)
+                    match List.rev args with
+                    | ESpread spreadArg :: revPrefix ->
+                        let prefix = List.rev revPrefix |> List.map rewriteSuperExpr
+                        let applyArgs =
+                            match prefix with
+                            | [] -> rewriteSuperExpr spreadArg
+                            | _ -> ECall(EProperty(EArray prefix, "concat"), [rewriteSuperExpr spreadArg])
+                        ECall(EProperty(parent, "apply"), [EThis; applyArgs])
+                    | _ ->
+                        ECall(EProperty(parent, "call"), EThis :: List.map rewriteSuperExpr args)
                 | ECall(EProperty(EVar "super", method), args) ->
-                    ECall(EProperty(EProperty(EProperty(parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
+                    let target = EProperty(EProperty(parent, "prototype"), method)
+                    match List.rev args with
+                    | ESpread spreadArg :: revPrefix ->
+                        let prefix = List.rev revPrefix |> List.map rewriteSuperExpr
+                        let applyArgs =
+                            match prefix with
+                            | [] -> rewriteSuperExpr spreadArg
+                            | _ -> ECall(EProperty(EArray prefix, "concat"), [rewriteSuperExpr spreadArg])
+                        ECall(EProperty(target, "apply"), [EThis; applyArgs])
+                    | _ ->
+                        ECall(EProperty(target, "call"), EThis :: List.map rewriteSuperExpr args)
                 | EProperty(EVar "super", prop) ->
                     EProperty(EProperty(parent, "prototype"), prop)
+                | ENew(ctor, args) -> ENew(rewriteSuperExpr ctor, List.map rewriteSuperExpr args)
                 | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
                 | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
                 | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
                 | EIndex(obj, idx) -> EIndex(rewriteSuperExpr obj, rewriteSuperExpr idx)
                 | ECall(fn, args) -> ECall(rewriteSuperExpr fn, List.map rewriteSuperExpr args)
+                | EObject props ->
+                    EObject(props |> List.map (fun (k, v) ->
+                        let k' = match k with PropExpr e -> PropExpr(rewriteSuperExpr e) | other -> other
+                        (k', rewriteSuperExpr v)))
+                | EArray elems -> EArray(List.map rewriteSuperExpr elems)
                 | EAssign(lhs, rhs) -> EAssign(rewriteSuperExpr lhs, rewriteSuperExpr rhs)
+                | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rewriteSuperExpr lhs, rewriteSuperExpr rhs)
                 | ETernary(c, t, e) -> ETernary(rewriteSuperExpr c, rewriteSuperExpr t, rewriteSuperExpr e)
+                | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map rewriteSuperStmt body)
+                | EAwait e -> EAwait(rewriteSuperExpr e)
+                | EYield e -> EYield(rewriteSuperExpr e)
+                | EYieldStar e -> EYieldStar(rewriteSuperExpr e)
+                | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, List.map rewriteSuperExpr exprs)
+                | ESpread e -> ESpread(rewriteSuperExpr e)
+                | EComma exprs -> EComma(List.map rewriteSuperExpr exprs)
+                | EBuiltinCall(name, args) -> EBuiltinCall(name, List.map rewriteSuperExpr args)
                 | _ -> expr
-            let rec rewriteSuperStmt stmt =
+            and rewriteSuperStmt stmt =
                 match stmt with
                 | SExpr e -> SExpr(rewriteSuperExpr e)
                 | SVar(n, Some e) -> SVar(n, Some(rewriteSuperExpr e))
                 | SLet(n, Some e) -> SLet(n, Some(rewriteSuperExpr e))
                 | SConst(n, e) -> SConst(n, rewriteSuperExpr e)
                 | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
+                | SWhile(c, b) -> SWhile(rewriteSuperExpr c, rewriteSuperStmt b)
+                | SDoWhile(b, c) -> SDoWhile(rewriteSuperStmt b, rewriteSuperExpr c)
+                | SFor(init, cond, incr, body) ->
+                    SFor(Option.map rewriteSuperStmt init, Option.map rewriteSuperExpr cond, Option.map rewriteSuperExpr incr, rewriteSuperStmt body)
+                | SForIn(v, obj, body) -> SForIn(v, rewriteSuperExpr obj, rewriteSuperStmt body)
+                | SForOf(v, iter, body) -> SForOf(v, rewriteSuperExpr iter, rewriteSuperStmt body)
                 | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
+                | SThrow e -> SThrow(rewriteSuperExpr e)
+                | SLabel(lbl, s) -> SLabel(lbl, rewriteSuperStmt s)
                 | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
                 | SSeq stmts -> SSeq(List.map rewriteSuperStmt stmts)
+                | STry(tryBody, exnVar, catchBody, finallyBody) ->
+                    STry(List.map rewriteSuperStmt tryBody, exnVar, List.map rewriteSuperStmt catchBody, Option.map (List.map rewriteSuperStmt) finallyBody)
+                | SSwitch(e, cases) ->
+                    SSwitch(rewriteSuperExpr e, cases |> List.map (fun c ->
+                        { Test = Option.map rewriteSuperExpr c.Test; Body = List.map rewriteSuperStmt c.Body }))
+                | SWith(e, body) -> SWith(rewriteSuperExpr e, List.map rewriteSuperStmt body)
                 | _ -> stmt
             let ctorBody' = List.map rewriteSuperStmt constructorBody
             // If no explicit constructor but has parent, generate implicit super(...args)
@@ -2164,27 +2423,66 @@ and private parseClassBody state className =
             let rec rewriteSuperExpr expr =
                 match expr with
                 | ECall(EProperty(EVar "super", method), args) ->
-                    ECall(EProperty(EProperty(EProperty(parent, "prototype"), method), "call"), EThis :: List.map rewriteSuperExpr args)
+                    let target = EProperty(EProperty(parent, "prototype"), method)
+                    match List.rev args with
+                    | ESpread spreadArg :: revPrefix ->
+                        let prefix = List.rev revPrefix |> List.map rewriteSuperExpr
+                        let applyArgs =
+                            match prefix with
+                            | [] -> rewriteSuperExpr spreadArg
+                            | _ -> ECall(EProperty(EArray prefix, "concat"), [rewriteSuperExpr spreadArg])
+                        ECall(EProperty(target, "apply"), [EThis; applyArgs])
+                    | _ ->
+                        ECall(EProperty(target, "call"), EThis :: List.map rewriteSuperExpr args)
                 | EProperty(EVar "super", prop) ->
                     EProperty(EProperty(parent, "prototype"), prop)
+                | ENew(ctor, args) -> ENew(rewriteSuperExpr ctor, List.map rewriteSuperExpr args)
                 | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
                 | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
                 | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
                 | EIndex(obj, idx) -> EIndex(rewriteSuperExpr obj, rewriteSuperExpr idx)
                 | ECall(fn, args) -> ECall(rewriteSuperExpr fn, List.map rewriteSuperExpr args)
+                | EObject props ->
+                    EObject(props |> List.map (fun (k, v) ->
+                        let k' = match k with PropExpr e -> PropExpr(rewriteSuperExpr e) | other -> other
+                        (k', rewriteSuperExpr v)))
+                | EArray elems -> EArray(List.map rewriteSuperExpr elems)
                 | EAssign(lhs, rhs) -> EAssign(rewriteSuperExpr lhs, rewriteSuperExpr rhs)
+                | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rewriteSuperExpr lhs, rewriteSuperExpr rhs)
                 | ETernary(c, t, e) -> ETernary(rewriteSuperExpr c, rewriteSuperExpr t, rewriteSuperExpr e)
+                | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map rewriteSuperStmt body)
+                | EAwait e -> EAwait(rewriteSuperExpr e)
+                | EYield e -> EYield(rewriteSuperExpr e)
+                | EYieldStar e -> EYieldStar(rewriteSuperExpr e)
+                | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, List.map rewriteSuperExpr exprs)
+                | ESpread e -> ESpread(rewriteSuperExpr e)
+                | EComma exprs -> EComma(List.map rewriteSuperExpr exprs)
+                | EBuiltinCall(name, args) -> EBuiltinCall(name, List.map rewriteSuperExpr args)
                 | _ -> expr
-            let rec rewriteSuperStmt stmt =
+            and rewriteSuperStmt stmt =
                 match stmt with
                 | SExpr e -> SExpr(rewriteSuperExpr e)
                 | SVar(n, Some e) -> SVar(n, Some(rewriteSuperExpr e))
                 | SLet(n, Some e) -> SLet(n, Some(rewriteSuperExpr e))
                 | SConst(n, e) -> SConst(n, rewriteSuperExpr e)
                 | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
+                | SWhile(c, b) -> SWhile(rewriteSuperExpr c, rewriteSuperStmt b)
+                | SDoWhile(b, c) -> SDoWhile(rewriteSuperStmt b, rewriteSuperExpr c)
+                | SFor(init, cond, incr, body) ->
+                    SFor(Option.map rewriteSuperStmt init, Option.map rewriteSuperExpr cond, Option.map rewriteSuperExpr incr, rewriteSuperStmt body)
+                | SForIn(v, obj, body) -> SForIn(v, rewriteSuperExpr obj, rewriteSuperStmt body)
+                | SForOf(v, iter, body) -> SForOf(v, rewriteSuperExpr iter, rewriteSuperStmt body)
                 | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
+                | SThrow e -> SThrow(rewriteSuperExpr e)
+                | SLabel(lbl, s) -> SLabel(lbl, rewriteSuperStmt s)
                 | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
                 | SSeq stmts -> SSeq(List.map rewriteSuperStmt stmts)
+                | STry(tryBody, exnVar, catchBody, finallyBody) ->
+                    STry(List.map rewriteSuperStmt tryBody, exnVar, List.map rewriteSuperStmt catchBody, Option.map (List.map rewriteSuperStmt) finallyBody)
+                | SSwitch(e, cases) ->
+                    SSwitch(rewriteSuperExpr e, cases |> List.map (fun c ->
+                        { Test = Option.map rewriteSuperExpr c.Test; Body = List.map rewriteSuperStmt c.Body }))
+                | SWith(e, body) -> SWith(rewriteSuperExpr e, List.map rewriteSuperStmt body)
                 | _ -> stmt
             List.map rewriteSuperStmt body
         | None -> body

@@ -2,11 +2,12 @@
 ///
 /// This pass does not lower JS. It defines the abstract l2r evaluation stack
 /// that baseline and CPS/optimized code should agree on at safepoints. Unnamed
-/// intermediates are identified by stack position (`FrameEval i`) rather than by
-/// backend-generated temporary names.
+/// safepoint stack slots are identified by stack position (`FrameEval i`) rather
+/// than by backend-generated temporary names.
 module Js.Compile.JsIRFrameState
 
 open Js.IR.FrameState
+open System.Collections.Generic
 module J = Js.Compile.JsIR
 
 /// A canonical safepoint discovered while walking JSIR.
@@ -25,6 +26,13 @@ type Safepoint = {
     ControlStack: FrameSlotOrigin list
     /// Human-readable shape for diagnostics only.
     Shape: string
+}
+
+type AwaitSite = {
+    SiteId: int
+    FunctionName: string
+    Ordinal: int
+    Safepoint: Safepoint
 }
 
 type ResultOriginEvent = {
@@ -47,13 +55,12 @@ let private pushFinallyControl st =
     let baseIdx = st.ControlStack.Length
     { st with ControlStack = st.ControlStack @ [FrameControl baseIdx; FrameControl(baseIdx + 1)] }
 
-let private popFinallyControl st =
-    match st.ControlStack with
-    | [] | [_] -> { st with ControlStack = [] }
-    | xs -> { st with ControlStack = xs |> List.rev |> List.skip 2 |> List.rev }
+let private pushCatchControl st =
+    let idx = st.ControlStack.Length
+    { st with ControlStack = st.ControlStack @ [FrameCatch idx] }
 
 let private freshEvalKind kind st =
-    let origin = FrameEval st.NextTemp
+    let origin = FrameResult st.NextTemp
     origin, { st with NextTemp = st.NextTemp + 1; ResultEvents = st.ResultEvents @ [{ Kind = kind; Origin = origin }] }
 
 let private freshEval st = freshEvalKind ResultEval st
@@ -108,6 +115,22 @@ let private completionValuePlaceholder = FrameCompletionValue(FrameUnknown "<pen
 let private completionKindReturn = FrameCompletionKind CompletionReturn
 let private completionKindThrow = FrameCompletionKind CompletionThrow
 
+let private hasFinallyControl st =
+    st.ControlStack
+    |> List.exists (function FrameControl _ -> true | _ -> false)
+
+let private withCompletionControl kind st =
+    if not (hasFinallyControl st) then st
+    else
+        let preserved =
+            st.ControlStack
+            |> List.filter (function
+                | FrameControl _
+                | FrameCompletionKind _
+                | FrameCompletionValue _ -> false
+                | _ -> true)
+        { st with ControlStack = preserved @ [kind; completionValuePlaceholder] }
+
 let private addSafepoint pending resume shape st =
     let controlStack =
         st.ControlStack
@@ -120,7 +143,7 @@ let private addSafepoint pending resume shape st =
     { st with NextTemp = nextTemp; NextSafepoint = st.NextSafepoint + 1; Safepoints = st.Safepoints @ [sp] }
 
 /// Evaluate an expression left-to-right, returning the origin of its result.
-/// Complex results become fresh FrameEval temps; source variables become
+/// Complex results become fresh FrameResult identities; source variables become
 /// FrameLocal by name. This is a canonical abstract model, not physical codegen.
 let rec private evalExpr (st: WalkState) (expr: J.Expr) : FrameSlotOrigin * WalkState =
     match expr with
@@ -177,6 +200,33 @@ let rec private evalExpr (st: WalkState) (expr: J.Expr) : FrameSlotOrigin * Walk
         let _, st = evalExpr st value
         let _, st = pop st
         freshEvalKind ResultPropSet st
+    | J.ECall(J.ERead(baseExpr, key, false), Some _, args, J.CallKind.Method, _) ->
+        let baseVal, st = evalExpr st baseExpr
+        let st = push baseVal st
+        let st =
+            match key with
+            | J.Computed keyExpr ->
+                let _, st = evalExpr st keyExpr
+                st
+            | _ -> st
+        let _, st = pop st
+        let propKind =
+            match key with
+            | J.Computed _ -> ResultPropGetDyn
+            | _ -> ResultPropGet
+        let callee, st = freshEvalKind propKind st
+        let st = push callee st |> push baseVal
+        let st =
+            args |> List.fold (fun st arg ->
+                let av, st = evalExpr st arg
+                push av st) st
+        let rec popN n st =
+            if n <= 0 then st
+            else
+                let _, st = pop st
+                popN (n - 1) st
+        let st = popN (2 + args.Length) st
+        freshEvalKind ResultCall st
     | J.ECall(target, thisArg, args, _, _) ->
         let tv, st = evalExpr st target
         let st = push tv st
@@ -243,18 +293,18 @@ let rec private walkStmt (st: WalkState) (stmt: J.Stmt) : WalkState =
     match stmt with
     | J.SExpr e | J.SExportDefault e -> snd (evalExpr st e)
     | J.SThrow e ->
-        let st = if st.ControlStack.IsEmpty then st else { st with ControlStack = [completionKindThrow; completionValuePlaceholder] }
+        let st = withCompletionControl completionKindThrow st
         snd (evalExpr st e)
     | J.SReturn e ->
         match e with
         | Some e ->
-            let st = if st.ControlStack.IsEmpty then st else { st with ControlStack = [completionKindReturn; completionValuePlaceholder] }
+            let st = withCompletionControl completionKindReturn st
             snd (evalExpr st e)
         | None -> st
     | J.SVarDecl decls ->
         decls |> List.fold (fun st d -> d.Value |> Option.map (fun e -> snd (evalExpr st e)) |> Option.defaultValue st) st
     | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmts st body
-    | J.SFunctionDecl(_, fn) -> walkStmts st fn.Body
+    | J.SFunctionDecl _ -> st
     | J.SBreak _ | J.SContinue _ | J.SExportNamed _ -> st
     | J.SIf(cond, thn, els) ->
         let _, st = evalExpr st cond
@@ -262,15 +312,19 @@ let rec private walkStmt (st: WalkState) (stmt: J.Stmt) : WalkState =
         let stE = els |> Option.map (walkStmts st) |> Option.defaultValue st
         { st with NextTemp = max stT.NextTemp stE.NextTemp; NextSafepoint = max stT.NextSafepoint stE.NextSafepoint; Safepoints = stT.Safepoints @ (stE.Safepoints |> List.skip st.Safepoints.Length) }
     | J.STry(body, catchClause, finallyBody) ->
-        let stBodyIn = if finallyBody.IsSome then pushFinallyControl st else st
+        let stBodyIn =
+            st
+            |> fun st -> if catchClause.IsSome then pushCatchControl st else st
+            |> fun st -> if finallyBody.IsSome then pushFinallyControl st else st
         let stBody = walkStmts stBodyIn body
-        let stCatch = catchClause |> Option.map (fun c -> walkStmts stBodyIn c.Body) |> Option.defaultValue stBodyIn
+        let stCatchIn = if finallyBody.IsSome then pushFinallyControl st else st
+        let stCatch = catchClause |> Option.map (fun c -> walkStmts stCatchIn c.Body) |> Option.defaultValue stCatchIn
         let st =
             { stBody with
                 NextTemp = max stBody.NextTemp stCatch.NextTemp
                 NextSafepoint = max stBody.NextSafepoint stCatch.NextSafepoint
-                Safepoints = stBody.Safepoints @ (stCatch.Safepoints |> List.skip stBodyIn.Safepoints.Length) }
-        let st = if finallyBody.IsSome then popFinallyControl st else st
+                Safepoints = stBody.Safepoints @ (stCatch.Safepoints |> List.skip stCatchIn.Safepoints.Length)
+                ControlStack = st.ControlStack }
         finallyBody |> Option.map (walkStmts st) |> Option.defaultValue st
     | J.SSwitch(expr, cases) ->
         let _, st = evalExpr st expr
@@ -292,61 +346,563 @@ let analyzeProgram (program: J.Program) : Safepoint list =
 let analyzeFunction (fn: J.FuncDef) : Safepoint list =
     (walkStmts empty fn.Body).Safepoints
 
+let private descriptorOfSafepoint siteId ordinal (point: Safepoint) =
+    {
+        SiteId = siteId
+        Ordinal = ordinal
+        Pending = point.Pending
+        ResumeValue = point.ResumeValue
+        EvalStack = point.EvalStack
+        ControlStack = point.ControlStack
+    }
+
+let private metadataScopeFromState debugName siteStart st =
+    {
+        DebugName = debugName
+        AwaitSafepoints =
+            st.Safepoints
+            |> List.mapi (fun i point -> descriptorOfSafepoint (Some(siteStart + i)) (Some i) point)
+            |> List.rev
+        ResultEvents =
+            st.ResultEvents
+            |> List.rev
+            |> List.map (fun event -> event.Kind, event.Origin)
+    }
+
+let private collectChildFunctions body =
+    let childFns = ResizeArray<J.FuncDef>()
+    let rec walkExpr expr =
+        match expr with
+        | J.EFunction fn ->
+            childFns.Add fn
+        | J.EObject props ->
+            props |> List.iter (fun (key, value) ->
+                match key with
+                | J.Computed keyExpr -> walkExpr keyExpr
+                | _ -> ()
+                walkExpr value)
+        | J.EArray items
+        | J.ESequence items ->
+            items |> List.iter walkExpr
+        | J.ERead(baseExpr, J.Computed key, _)
+        | J.EDelete(baseExpr, J.Computed key) ->
+            walkExpr baseExpr
+            walkExpr key
+        | J.ERead(baseExpr, _, _)
+        | J.EDelete(baseExpr, _) ->
+            walkExpr baseExpr
+        | J.EWrite(baseExpr, J.Computed key, value, _) ->
+            walkExpr baseExpr
+            walkExpr key
+            walkExpr value
+        | J.EWrite(baseExpr, _, value, _) ->
+            walkExpr baseExpr
+            walkExpr value
+        | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
+            walkExpr baseExpr
+            walkExpr key
+            args |> List.iter walkExpr
+        | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
+            walkExpr baseExpr
+            args |> List.iter walkExpr
+        | J.ECall(target, thisArg, args, _, _) ->
+            walkExpr target
+            thisArg |> Option.iter walkExpr
+            args |> List.iter walkExpr
+        | J.EBuiltinCall(_, args) ->
+            args |> List.iter walkExpr
+        | J.EAwait inner
+        | J.EYield(Some inner)
+        | J.EUnary(_, inner)
+        | J.ETypeOf inner ->
+            walkExpr inner
+        | J.EBinary(_, a, b)
+        | J.EAssign(a, b)
+        | J.EInstanceOf(a, b)
+        | J.EIn(a, b) ->
+            walkExpr a
+            walkExpr b
+        | J.EConditional(cond, thn, els) ->
+            walkExpr cond
+            walkExpr thn
+            walkExpr els
+        | J.ELiteral _
+        | J.EVar _
+        | J.EThis
+        | J.EGlobalThis
+        | J.EYield None -> ()
+    let rec walkStmt stmt =
+        match stmt with
+        | J.SExpr expr
+        | J.SThrow expr
+        | J.SExportDefault expr ->
+            walkExpr expr
+        | J.SReturn value ->
+            value |> Option.iter walkExpr
+        | J.SBlock body
+        | J.SLabel(_, body)
+        | J.SWith(_, body) ->
+            body |> List.iter walkStmt
+        | J.SVarDecl decls ->
+            decls |> List.iter (fun decl -> decl.Value |> Option.iter walkExpr)
+        | J.SFunctionDecl(_, fn) ->
+            childFns.Add fn
+        | J.SIf(cond, thn, els) ->
+            walkExpr cond
+            thn |> List.iter walkStmt
+            els |> Option.iter (List.iter walkStmt)
+        | J.STry(body, catchClause, finallyBody) ->
+            body |> List.iter walkStmt
+            catchClause |> Option.iter (fun c -> c.Body |> List.iter walkStmt)
+            finallyBody |> Option.iter (List.iter walkStmt)
+        | J.SSwitch(expr, cases) ->
+            walkExpr expr
+            cases |> List.iter (fun case ->
+                case.Test |> Option.iter walkExpr
+                case.Body |> List.iter walkStmt)
+        | J.SLoop(_, init, cond, step, body) ->
+            init |> Option.iter walkStmt
+            cond |> Option.iter walkExpr
+            step |> Option.iter walkExpr
+            body |> List.iter walkStmt
+        | J.SBreak _
+        | J.SContinue _
+        | J.SExportNamed _ -> ()
+    body |> List.iter walkStmt
+    childFns.ToArray()
+
+let buildCanonicalFunctionNameMap (program: J.Program) =
+    let names = Dictionary<J.FuncDef, string>(HashIdentity.Reference)
+    let nextId = ref 1
+    let rec assignFunction (fn: J.FuncDef) =
+        let id = nextId.Value
+        nextId.Value <- id + 1
+        names.[fn] <- fn.Name |> Option.defaultValue (sprintf "<b4-fn-%d>" id)
+        collectChildFunctions fn.Body |> Array.iter assignFunction
+    collectChildFunctions program.Body |> Array.iter assignFunction
+    names
+
+let private canonicalFunctionName (names: Dictionary<J.FuncDef, string>) (fn: J.FuncDef) =
+    match names.TryGetValue fn with
+    | true, name -> name
+    | false, _ -> fn.Name |> Option.defaultValue "<anonymous>"
+
+let collectFunctionFrameMetadataScopesForCps (program: J.Program) : FunctionFrameMetadataScope list =
+    let functionNames = buildCanonicalFunctionNameMap program
+    let scopes = ResizeArray<FunctionFrameMetadataScope>()
+    let scriptState = walkStmts empty program.Body
+    let mutable nextSite = 1 + scriptState.Safepoints.Length
+    let addFunctionScope fn =
+        let debugName = canonicalFunctionName functionNames fn
+        let body = fn.Body
+        let st = walkStmts empty body
+        if not st.Safepoints.IsEmpty then
+            scopes.Add(metadataScopeFromState debugName nextSite st)
+        nextSite <- nextSite + st.Safepoints.Length
+    let rec walkExpr e =
+        match e with
+        | J.EFunction fn ->
+            addFunctionScope fn
+            walkStmtsForFunctions fn.Body
+        | J.EObject props -> props |> List.iter (fun (_, v) -> walkExpr v)
+        | J.EArray items | J.ESequence items -> items |> List.iter walkExpr
+        | J.ERead(b, J.Computed k, _) | J.EDelete(b, J.Computed k) ->
+            walkExpr b
+            walkExpr k
+        | J.ERead(b, _, _) | J.EDelete(b, _) -> walkExpr b
+        | J.EWrite(b, J.Computed k, v, _) ->
+            walkExpr b
+            walkExpr k
+            walkExpr v
+        | J.EWrite(b, _, v, _) ->
+            walkExpr b
+            walkExpr v
+        | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
+            walkExpr baseExpr
+            walkExpr key
+            args |> List.iter walkExpr
+        | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
+            walkExpr baseExpr
+            args |> List.iter walkExpr
+        | J.ECall(t, thisArg, args, _, _) ->
+            walkExpr t
+            thisArg |> Option.iter walkExpr
+            args |> List.iter walkExpr
+        | J.EBuiltinCall(_, args) -> args |> List.iter walkExpr
+        | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr e
+        | J.EYield e -> e |> Option.iter walkExpr
+        | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) ->
+            walkExpr a
+            walkExpr b
+        | J.EConditional(c, t, e) ->
+            walkExpr c
+            walkExpr t
+            walkExpr e
+        | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> ()
+    and walkStmtForFunctions s =
+        match s with
+        | J.SFunctionDecl(_, fn) ->
+            addFunctionScope fn
+            walkStmtsForFunctions fn.Body
+        | J.SExpr e | J.SReturn(Some e) | J.SThrow e | J.SExportDefault e -> walkExpr e
+        | J.SVarDecl decls -> decls |> List.iter (fun d -> d.Value |> Option.iter walkExpr)
+        | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmtsForFunctions body
+        | J.SIf(c, t, e) ->
+            walkExpr c
+            walkStmtsForFunctions t
+            e |> Option.iter walkStmtsForFunctions
+        | J.STry(body, catchClause, finallyBody) ->
+            walkStmtsForFunctions body
+            catchClause |> Option.iter (fun c -> walkStmtsForFunctions c.Body)
+            finallyBody |> Option.iter walkStmtsForFunctions
+        | J.SSwitch(e, cases) ->
+            walkExpr e
+            cases |> List.iter (fun c ->
+                c.Test |> Option.iter walkExpr
+                walkStmtsForFunctions c.Body)
+        | J.SLoop(_, init, cond, step, body) ->
+            init |> Option.iter walkStmtForFunctions
+            cond |> Option.iter walkExpr
+            walkStmtsForFunctions body
+            step |> Option.iter walkExpr
+        | J.SReturn None | J.SBreak _ | J.SContinue _ | J.SExportNamed _ -> ()
+    and walkStmtsForFunctions body =
+        body |> List.iter walkStmtForFunctions
+
+    walkStmtsForFunctions program.Body
+    if not scriptState.Safepoints.IsEmpty then
+        scopes.Add(metadataScopeFromState "<script>" 1 scriptState)
+    scopes |> Seq.toList
+
+let private addAwaitSites functionName (nextSite: int) (points: Safepoint list) =
+    let sites =
+        points
+        |> List.mapi (fun i point ->
+            {
+                SiteId = nextSite + i
+                FunctionName = functionName
+                Ordinal = i
+                Safepoint = point
+            })
+    nextSite + sites.Length, sites
+
+let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
+    let functionNames = buildCanonicalFunctionNameMap program
+    let addSitesToMap (functionName: string) (sites: AwaitSite list) (acc: Map<string, AwaitSite list>) =
+        if sites.IsEmpty then acc
+        else
+            let existing = Map.tryFind functionName acc |> Option.defaultValue []
+            Map.add functionName (existing @ sites) acc
+    let rec walkExpr nextSite acc e =
+        match e with
+        | J.EFunction fn ->
+            let functionName = canonicalFunctionName functionNames fn
+            let nextSite, sites = addAwaitSites functionName nextSite (analyzeFunction fn)
+            let acc = addSitesToMap functionName sites acc
+            walkStmtsForFunctions nextSite acc fn.Body
+        | J.EObject props -> props |> List.fold (fun (n, a) (_, v) -> walkExpr n a v) (nextSite, acc)
+        | J.EArray items | J.ESequence items -> items |> List.fold (fun (n, a) item -> walkExpr n a item) (nextSite, acc)
+        | J.ERead(b, J.Computed k, _) | J.EDelete(b, J.Computed k) ->
+            let nextSite, acc = walkExpr nextSite acc b
+            walkExpr nextSite acc k
+        | J.ERead(b, _, _) | J.EDelete(b, _) -> walkExpr nextSite acc b
+        | J.EWrite(b, J.Computed k, v, _) ->
+            let nextSite, acc = walkExpr nextSite acc b
+            let nextSite, acc = walkExpr nextSite acc k
+            walkExpr nextSite acc v
+        | J.EWrite(b, _, v, _) ->
+            let nextSite, acc = walkExpr nextSite acc b
+            walkExpr nextSite acc v
+        | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
+            let nextSite, acc = walkExpr nextSite acc baseExpr
+            let nextSite, acc = walkExpr nextSite acc key
+            args |> List.fold (fun (n, a) arg -> walkExpr n a arg) (nextSite, acc)
+        | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
+            let nextSite, acc = walkExpr nextSite acc baseExpr
+            args |> List.fold (fun (n, a) arg -> walkExpr n a arg) (nextSite, acc)
+        | J.ECall(t, thisArg, args, _, _) ->
+            let nextSite, acc = walkExpr nextSite acc t
+            let nextSite, acc = thisArg |> Option.map (fun thisExpr -> walkExpr nextSite acc thisExpr) |> Option.defaultValue (nextSite, acc)
+            args |> List.fold (fun (n, a) arg -> walkExpr n a arg) (nextSite, acc)
+        | J.EBuiltinCall(_, args) -> args |> List.fold (fun (n, a) arg -> walkExpr n a arg) (nextSite, acc)
+        | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr nextSite acc e
+        | J.EYield e -> e |> Option.map (fun value -> walkExpr nextSite acc value) |> Option.defaultValue (nextSite, acc)
+        | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) ->
+            let nextSite, acc = walkExpr nextSite acc a
+            walkExpr nextSite acc b
+        | J.EConditional(c, t, e) ->
+            let nextSite, acc = walkExpr nextSite acc c
+            let nextSite, acc = walkExpr nextSite acc t
+            walkExpr nextSite acc e
+        | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> nextSite, acc
+    and walkStmtForFunctions nextSite acc s =
+        match s with
+        | J.SExpr e | J.SReturn(Some e) | J.SThrow e | J.SExportDefault e -> walkExpr nextSite acc e
+        | J.SVarDecl decls ->
+            decls |> List.fold (fun (n, a) d -> d.Value |> Option.map (fun value -> walkExpr n a value) |> Option.defaultValue (n, a)) (nextSite, acc)
+        | J.SFunctionDecl(name, fn) ->
+            let functionName = canonicalFunctionName functionNames fn
+            let nextSite, sites = addAwaitSites functionName nextSite (analyzeFunction fn)
+            let acc = addSitesToMap functionName sites acc
+            walkStmtsForFunctions nextSite acc fn.Body
+        | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmtsForFunctions nextSite acc body
+        | J.SIf(c, t, e) ->
+            let nextSite, acc = walkExpr nextSite acc c
+            let nextSite, acc = walkStmtsForFunctions nextSite acc t
+            e |> Option.map (fun body -> walkStmtsForFunctions nextSite acc body) |> Option.defaultValue (nextSite, acc)
+        | J.STry(body, catchClause, finallyBody) ->
+            let nextSite, acc = walkStmtsForFunctions nextSite acc body
+            let nextSite, acc = catchClause |> Option.map (fun c -> walkStmtsForFunctions nextSite acc c.Body) |> Option.defaultValue (nextSite, acc)
+            finallyBody |> Option.map (fun body -> walkStmtsForFunctions nextSite acc body) |> Option.defaultValue (nextSite, acc)
+        | J.SSwitch(e, cases) ->
+            let nextSite, acc = walkExpr nextSite acc e
+            cases
+            |> List.fold (fun (n, a) c ->
+                let n, a = c.Test |> Option.map (fun test -> walkExpr n a test) |> Option.defaultValue (n, a)
+                walkStmtsForFunctions n a c.Body) (nextSite, acc)
+        | J.SLoop(_, init, cond, step, body) ->
+            let nextSite, acc = init |> Option.map (fun initStmt -> walkStmtForFunctions nextSite acc initStmt) |> Option.defaultValue (nextSite, acc)
+            let nextSite, acc = cond |> Option.map (fun condExpr -> walkExpr nextSite acc condExpr) |> Option.defaultValue (nextSite, acc)
+            let nextSite, acc = walkStmtsForFunctions nextSite acc body
+            step |> Option.map (fun stepExpr -> walkExpr nextSite acc stepExpr) |> Option.defaultValue (nextSite, acc)
+        | J.SReturn None | J.SBreak _ | J.SContinue _ | J.SExportNamed _ -> nextSite, acc
+    and walkStmtsForFunctions nextSite acc body =
+        body |> List.fold (fun (n, a) stmt -> walkStmtForFunctions n a stmt) (nextSite, acc)
+
+    let nextSite, scriptSites = addAwaitSites "<script>" 1 (analyzeProgram program)
+    let acc = if scriptSites.IsEmpty then Map.empty else Map.add "<script>" scriptSites Map.empty
+    snd (walkStmtsForFunctions nextSite acc program.Body)
+
 let collectFunctionResultOriginEvents (fn: J.FuncDef) : ResultOriginEvent list =
     (walkStmts empty fn.Body).ResultEvents
 
+let collectResultOriginEvents (program: J.Program) : ResultOriginEvent list =
+    let events = ResizeArray<ResultOriginEvent>()
+    events.AddRange((walkStmts empty program.Body).ResultEvents)
+    let rec walkExpr e =
+        match e with
+        | J.EFunction fn ->
+            events.AddRange(collectFunctionResultOriginEvents fn)
+            walkStmtsForFunctions fn.Body
+        | J.EObject props -> props |> List.iter (fun (_, v) -> walkExpr v)
+        | J.EArray items | J.ESequence items -> items |> List.iter walkExpr
+        | J.ERead(b, J.Computed k, _) | J.EDelete(b, J.Computed k) ->
+            walkExpr b
+            walkExpr k
+        | J.ERead(b, _, _) | J.EDelete(b, _) -> walkExpr b
+        | J.EWrite(b, J.Computed k, v, _) ->
+            walkExpr b
+            walkExpr k
+            walkExpr v
+        | J.EWrite(b, _, v, _) ->
+            walkExpr b
+            walkExpr v
+        | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
+            walkExpr baseExpr
+            walkExpr key
+            args |> List.iter walkExpr
+        | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
+            walkExpr baseExpr
+            args |> List.iter walkExpr
+        | J.ECall(t, thisArg, args, _, _) ->
+            walkExpr t
+            thisArg |> Option.iter walkExpr
+            args |> List.iter walkExpr
+        | J.EBuiltinCall(_, args) -> args |> List.iter walkExpr
+        | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr e
+        | J.EYield e -> e |> Option.iter walkExpr
+        | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) ->
+            walkExpr a
+            walkExpr b
+        | J.EConditional(c, t, e) ->
+            walkExpr c
+            walkExpr t
+            walkExpr e
+        | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> ()
+    and walkStmtForFunctions s =
+        match s with
+        | J.SFunctionDecl(_, fn) ->
+            events.AddRange(collectFunctionResultOriginEvents fn)
+            walkStmtsForFunctions fn.Body
+        | J.SExpr e | J.SReturn(Some e) | J.SThrow e | J.SExportDefault e -> walkExpr e
+        | J.SVarDecl decls -> decls |> List.iter (fun d -> d.Value |> Option.iter walkExpr)
+        | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmtsForFunctions body
+        | J.SIf(c, t, e) ->
+            walkExpr c
+            walkStmtsForFunctions t
+            e |> Option.iter walkStmtsForFunctions
+        | J.STry(body, catchClause, finallyBody) ->
+            walkStmtsForFunctions body
+            catchClause |> Option.iter (fun c -> walkStmtsForFunctions c.Body)
+            finallyBody |> Option.iter walkStmtsForFunctions
+        | J.SSwitch(e, cases) ->
+            walkExpr e
+            cases |> List.iter (fun c ->
+                c.Test |> Option.iter walkExpr
+                walkStmtsForFunctions c.Body)
+        | J.SLoop(_, init, cond, step, body) ->
+            init |> Option.iter walkStmtForFunctions
+            cond |> Option.iter walkExpr
+            walkStmtsForFunctions body
+            step |> Option.iter walkExpr
+        | J.SReturn None | J.SBreak _ | J.SContinue _ | J.SExportNamed _ -> ()
+    and walkStmtsForFunctions body =
+        body |> List.iter walkStmtForFunctions
+
+    walkStmtsForFunctions program.Body
+    events |> Seq.toList
+
 let collectFunctionSafepoints (program: J.Program) : Map<string, Safepoint list> =
+    collectAwaitSites program
+    |> Map.map (fun _ sites -> sites |> List.map (fun site -> site.Safepoint))
+
+let private collectLocalNamesFromFunction (fn: J.FuncDef) =
+    let rec expr acc e =
+        match e with
+        | J.EFunction _ -> acc
+        | J.EObject props -> props |> List.fold (fun a (_, v) -> expr a v) acc
+        | J.EArray items | J.ESequence items -> items |> List.fold expr acc
+        | J.ERead(b, J.Computed k, _) | J.EDelete(b, J.Computed k) -> expr (expr acc b) k
+        | J.ERead(b, _, _) | J.EDelete(b, _) -> expr acc b
+        | J.EWrite(b, J.Computed k, v, _) -> expr (expr (expr acc b) k) v
+        | J.EWrite(b, _, v, _) -> expr (expr acc b) v
+        | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
+            let acc = expr acc baseExpr
+            let acc = expr acc key
+            args |> List.fold expr acc
+        | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
+            let acc = expr acc baseExpr
+            args |> List.fold expr acc
+        | J.ECall(t, thisArg, args, _, _) ->
+            let acc = expr acc t
+            let acc = thisArg |> Option.map (expr acc) |> Option.defaultValue acc
+            args |> List.fold expr acc
+        | J.EBuiltinCall(_, args) -> args |> List.fold expr acc
+        | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> expr acc e
+        | J.EYield e -> e |> Option.map (expr acc) |> Option.defaultValue acc
+        | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) -> expr (expr acc a) b
+        | J.EConditional(c, t, e) -> expr (expr (expr acc c) t) e
+        | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> acc
+    let rec stmt acc s =
+        match s with
+        | J.SExpr e | J.SReturn(Some e) | J.SThrow e | J.SExportDefault e -> expr acc e
+        | J.SVarDecl decls ->
+            decls
+            |> List.fold (fun a d ->
+                let a = Set.add d.Name a
+                d.Value |> Option.map (expr a) |> Option.defaultValue a) acc
+        | J.SFunctionDecl(name, _) -> Set.add name acc
+        | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> body |> List.fold stmt acc
+        | J.SIf(c, t, e) ->
+            let acc = expr acc c
+            let acc = t |> List.fold stmt acc
+            e |> Option.map (List.fold stmt acc) |> Option.defaultValue acc
+        | J.STry(body, catchClause, finallyBody) ->
+            let acc = body |> List.fold stmt acc
+            let acc =
+                match catchClause with
+                | Some c ->
+                    let acc = c.Binding |> Option.map (fun b -> Set.add b acc) |> Option.defaultValue acc
+                    c.Body |> List.fold stmt acc
+                | None -> acc
+            finallyBody |> Option.map (List.fold stmt acc) |> Option.defaultValue acc
+        | J.SSwitch(e, cases) ->
+            let acc = expr acc e
+            cases |> List.fold (fun a c ->
+                let a = c.Test |> Option.map (expr a) |> Option.defaultValue a
+                c.Body |> List.fold stmt a) acc
+        | J.SLoop(_, init, cond, step, body) ->
+            let acc = init |> Option.map (stmt acc) |> Option.defaultValue acc
+            let acc = cond |> Option.map (expr acc) |> Option.defaultValue acc
+            let acc = body |> List.fold stmt acc
+            step |> Option.map (expr acc) |> Option.defaultValue acc
+        | J.SReturn None | J.SBreak _ | J.SContinue _ | J.SExportNamed _ -> acc
+    let initial =
+        Set.empty
+        |> Set.union (Set.ofList fn.Parameters)
+        |> fun s -> fn.RestParameter |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
+        |> fun s -> fn.SelfBinding |> Option.map (fun n -> Set.add n s) |> Option.defaultValue s
+        |> fun s -> fn.Name |> Option.map (fun n -> Set.add n s) |> Option.defaultValue s
+    fn.Body |> List.fold stmt initial
+
+let collectFunctionLocalNames (program: J.Program) : Map<string, Set<string>> =
     let rec walkExpr acc e =
         match e with
         | J.EFunction fn ->
             let acc =
                 match fn.Name with
-                | Some name -> Map.add name (analyzeFunction fn) acc
+                | Some name -> Map.add name (collectLocalNamesFromFunction fn) acc
                 | None -> acc
-            walkStmtsForFunctions acc fn.Body
+            walkStmts acc fn.Body
         | J.EObject props -> props |> List.fold (fun a (_, v) -> walkExpr a v) acc
         | J.EArray items | J.ESequence items -> items |> List.fold walkExpr acc
         | J.ERead(b, J.Computed k, _) | J.EDelete(b, J.Computed k) -> walkExpr (walkExpr acc b) k
         | J.ERead(b, _, _) | J.EDelete(b, _) -> walkExpr acc b
         | J.EWrite(b, J.Computed k, v, _) -> walkExpr (walkExpr (walkExpr acc b) k) v
         | J.EWrite(b, _, v, _) -> walkExpr (walkExpr acc b) v
+        | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
+            let acc = walkExpr acc baseExpr
+            let acc = walkExpr acc key
+            args |> List.fold walkExpr acc
+        | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
+            let acc = walkExpr acc baseExpr
+            args |> List.fold walkExpr acc
         | J.ECall(t, thisArg, args, _, _) ->
             let acc = walkExpr acc t
             let acc = thisArg |> Option.map (walkExpr acc) |> Option.defaultValue acc
             args |> List.fold walkExpr acc
-        | J.EBuiltinCall(_, args) ->
-            args |> List.fold walkExpr acc
+        | J.EBuiltinCall(_, args) -> args |> List.fold walkExpr acc
         | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr acc e
         | J.EYield e -> e |> Option.map (walkExpr acc) |> Option.defaultValue acc
         | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) -> walkExpr (walkExpr acc a) b
         | J.EConditional(c, t, e) -> walkExpr (walkExpr (walkExpr acc c) t) e
         | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> acc
-    and walkStmtForFunctions acc s =
+    and walkStmt acc s =
         match s with
+        | J.SFunctionDecl(name, fn) ->
+            let acc = Map.add name (collectLocalNamesFromFunction fn) acc
+            walkStmts acc fn.Body
         | J.SExpr e | J.SReturn(Some e) | J.SThrow e | J.SExportDefault e -> walkExpr acc e
         | J.SVarDecl decls -> decls |> List.fold (fun a d -> d.Value |> Option.map (walkExpr a) |> Option.defaultValue a) acc
-        | J.SFunctionDecl(name, fn) -> Map.add name (analyzeFunction fn) acc |> fun a -> walkStmtsForFunctions a fn.Body
-        | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmtsForFunctions acc body
+        | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmts acc body
         | J.SIf(c, t, e) ->
-            let acc = walkExpr acc c |> fun a -> walkStmtsForFunctions a t
-            e |> Option.map (walkStmtsForFunctions acc) |> Option.defaultValue acc
+            let acc = walkExpr acc c
+            let acc = walkStmts acc t
+            e |> Option.map (walkStmts acc) |> Option.defaultValue acc
         | J.STry(body, catchClause, finallyBody) ->
-            let acc = walkStmtsForFunctions acc body
-            let acc = catchClause |> Option.map (fun c -> walkStmtsForFunctions acc c.Body) |> Option.defaultValue acc
-            finallyBody |> Option.map (walkStmtsForFunctions acc) |> Option.defaultValue acc
+            let acc = walkStmts acc body
+            let acc = catchClause |> Option.map (fun c -> walkStmts acc c.Body) |> Option.defaultValue acc
+            finallyBody |> Option.map (walkStmts acc) |> Option.defaultValue acc
         | J.SSwitch(e, cases) ->
             let acc = walkExpr acc e
             cases |> List.fold (fun a c ->
                 let a = c.Test |> Option.map (walkExpr a) |> Option.defaultValue a
-                walkStmtsForFunctions a c.Body) acc
+                walkStmts a c.Body) acc
         | J.SLoop(_, init, cond, step, body) ->
-            let acc = init |> Option.map (walkStmtForFunctions acc) |> Option.defaultValue acc
+            let acc = init |> Option.map (walkStmt acc) |> Option.defaultValue acc
             let acc = cond |> Option.map (walkExpr acc) |> Option.defaultValue acc
-            let acc = walkStmtsForFunctions acc body
+            let acc = walkStmts acc body
             step |> Option.map (walkExpr acc) |> Option.defaultValue acc
         | J.SReturn None | J.SBreak _ | J.SContinue _ | J.SExportNamed _ -> acc
-    and walkStmtsForFunctions acc body = body |> List.fold walkStmtForFunctions acc
-    walkStmtsForFunctions Map.empty program.Body
+    and walkStmts acc body =
+        body |> List.fold walkStmt acc
+
+    walkStmts Map.empty program.Body
+
+let collectAwaitSafepointDescriptors (program: J.Program) : AwaitSafepointDescriptor list =
+    collectAwaitSites program
+    |> Seq.collect (fun kv -> kv.Value)
+    |> Seq.sortBy (fun site -> site.SiteId)
+    |> Seq.map (fun site ->
+        {
+            SiteId = Some site.SiteId
+            Ordinal = Some site.Ordinal
+            Pending = site.Safepoint.Pending
+            ResumeValue = site.Safepoint.ResumeValue
+            EvalStack = site.Safepoint.EvalStack
+            ControlStack = site.Safepoint.ControlStack
+        })
+    |> Seq.toList
 
 let rec formatOrigin = function
     | FrameThis -> "this"
@@ -354,7 +910,9 @@ let rec formatOrigin = function
     | FrameLocal n -> sprintf "local[%s]" n
     | FrameCapture i -> sprintf "capture[%d]" i
     | FrameEval i -> sprintf "eval[%d]" i
+    | FrameResult i -> sprintf "result[%d]" i
     | FrameControl i -> sprintf "control[%d]" i
+    | FrameCatch i -> sprintf "catch[%d]" i
     | FrameCompletionKind CompletionNormal -> "completionKind[normal]"
     | FrameCompletionKind CompletionReturn -> "completionKind[return]"
     | FrameCompletionKind CompletionThrow -> "completionKind[throw]"
@@ -366,6 +924,8 @@ let rec formatOrigin = function
     | FrameEnv -> "env"
     | FrameEnvSlot i -> sprintf "env[%d]" i
     | FrameAsyncPromise -> "asyncPromise"
+    | FrameAsyncResolve -> "asyncResolve"
+    | FrameAsyncReject -> "asyncReject"
     | FrameClosure(name, _) -> sprintf "closure(%s)" name
     | FrameBox(name, initial) -> sprintf "box(%s=%s)" name (formatOrigin initial)
     | FrameProperty(baseOrigin, name) -> sprintf "%s.%s" (formatOrigin baseOrigin) name
@@ -375,3 +935,6 @@ let formatSafepoint sp =
     let stack = sp.EvalStack |> List.mapi (fun i o -> sprintf "eval[%d]=%s" i (formatOrigin o)) |> String.concat ","
     let control = sp.ControlStack |> List.mapi (fun i o -> sprintf "control[%d]=%s" i (formatOrigin o)) |> String.concat ","
     sprintf "point=%d pending=%s resume=%s stack=[%s] control=[%s] shape=%s" sp.Id (formatOrigin sp.Pending) (formatOrigin sp.ResumeValue) stack control sp.Shape
+
+let formatAwaitSite site =
+    sprintf "site=%d fn=%s ordinal=%d %s" site.SiteId site.FunctionName site.Ordinal (formatSafepoint site.Safepoint)

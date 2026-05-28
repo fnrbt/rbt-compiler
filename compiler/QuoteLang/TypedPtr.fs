@@ -486,7 +486,7 @@ module JsArray =
         let newPacked = (packed &&& 0xFFFFu) ||| (uint32 len <<< 16)
         (hdr .*-> fun h -> h.Packed) *<- newPacked
 
-/// JS String accessors: [packed:4 = tag:8|magic:8|length:16][char0:2][char1:2]...
+/// JS String accessors: [packed:4 = tag:8|length:24][char0:2][char1:2]...
 module JsString =
     /// Get typed header pointer from raw address
     let inline header (p: int64) : Ptr<JsStringHeader> = ptr p
@@ -494,7 +494,7 @@ module JsString =
     /// Get chars array from header (uses length from packed header)
     let inline chars (hdr: Ptr<JsStringHeader>) : Arr<JsStringChar> =
         let packed = (hdr .*-> fun h -> h.Packed) |> deref
-        let len = int64 (packed >>> 16)
+        let len = int64 (packed >>> 8)
         tailArr<JsStringHeader, JsStringChar> hdr len
 
     /// Get chars array with explicit length
@@ -506,10 +506,10 @@ module JsString =
         let packed = (hdr .*-> fun h -> h.Packed) |> deref
         int32 (packed &&& 0xFFu)
 
-    /// Get length from packed header (bits 16-31)
+    /// Get length from packed header (bits 8-31)
     let inline length (hdr: Ptr<JsStringHeader>) : int32 =
         let packed = (hdr .*-> fun h -> h.Packed) |> deref
-        int32 (packed >>> 16)
+        int32 (packed >>> 8)
 
 /// JS Number accessors: [tag:4][bits:8]
 module JsNumber =

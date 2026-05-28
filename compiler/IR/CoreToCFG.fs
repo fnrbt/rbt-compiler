@@ -7,6 +7,7 @@ module Js.IR.CoreToCFG
 open Js.IR.Types
 open Js.IR.CfgIR
 open Js.IR.Ident
+module FrameState = Js.IR.FrameState
 
 /// Maps function label → number of lambda-lifted capture params.
 /// Set during CoreToCFG conversion, read by LowerToLowIR to adjust js_arg_count/js_args_base.
@@ -26,12 +27,15 @@ let private isThisParam (p: Ident) =
     || name.StartsWith("arrowThis")
 
 let private isEnvParam (p: Ident) =
-    let name = Ident.name p
-    name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
+    match FrameState.tryGet p with
+    | Some FrameState.FrameEnv -> true
+    | _ ->
+        let name = Ident.name p
+        name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
 
 let private hasEnvParam (ps: Ident list) =
     match ps with
-    | first :: second :: _ when isThisParam first -> isEnvParam second
+    | _ :: second :: _ when isEnvParam second -> true
     | first :: _ -> isEnvParam first
     | [] -> false
 
@@ -39,9 +43,11 @@ let private ensureEnvParam (ps: Ident list) =
     if hasEnvParam ps then
         ps
     else
+        let env = Ident.gen "env"
+        FrameState.set env FrameState.FrameEnv
         match ps with
-        | first :: rest when isThisParam first -> first :: Ident.gen "env" :: rest
-        | _ -> Ident.gen "env" :: ps
+        | first :: rest when isThisParam first -> first :: env :: rest
+        | _ -> env :: ps
 
 // ============================================================================
 // Fresh name / block ID generator

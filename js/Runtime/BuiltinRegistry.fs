@@ -152,6 +152,9 @@ let private allocInternedStringLiteral (value: string) =
     let symbol = Js.Runtime.NameSymbols.internName value
     int64 (Js.Runtime.NameSymbols.stringBits symbol)
 
+let private allocPermanentNumberLiteral (value: float) =
+    int64 (Js.Runtime.Heap.get().AllocPermanentNumberValue(value).Bits)
+
 /// Compile all pending builtins as a single HL.Module
 let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     if pendingBuiltins.Count = 0 then ()
@@ -176,6 +179,7 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     }
     LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
     Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
+    Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
     let cpsModule = Pipeline.compile hlModule
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule false false
@@ -488,10 +492,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let cont = load32i (absP + PromiseContinuationOffset)
                     if cont <> 0 then
                         store32i (absP + PromiseContinuationOffset) 0 |> ignore
+                        let args = Arr.create 2L
+                        Arr.set args 0L (mkSmi 0)
+                        Arr.set args 1L value
+                        let argsArray = Arr.finish args
                         let nodeAddr = allocPtr()
                         allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
                         store64i (nodeAddr + 0L) (int64 cont) |> ignore
-                        store64i (nodeAddr + 8L) 0L |> ignore
+                        store64i (nodeAddr + 8L) (int64 argsArray) |> ignore
                         store64i (nodeAddr + 16L) 0L |> ignore
                         let ctx = contextBase()
                         let tailNode = load64i (ctx + QueueOffsets.Tail)
@@ -520,10 +528,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let cont = load32i (absP + PromiseContinuationOffset)
                     if cont <> 0 then
                         store32i (absP + PromiseContinuationOffset) 0 |> ignore
+                        let args = Arr.create 2L
+                        Arr.set args 0L (mkSmi 2)
+                        Arr.set args 1L reason
+                        let argsArray = Arr.finish args
                         let nodeAddr = allocPtr()
                         allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
                         store64i (nodeAddr + 0L) (int64 cont) |> ignore
-                        store64i (nodeAddr + 8L) 0L |> ignore
+                        store64i (nodeAddr + 8L) (int64 argsArray) |> ignore
                         store64i (nodeAddr + 16L) 0L |> ignore
                         let ctx = contextBase()
                         let tailNode = load64i (ctx + QueueOffsets.Tail)
@@ -2224,7 +2236,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 // undefined (tag=3) and null (tag=2): write nothing (matches JS spec)
                 i <- i + 1L
             // Write uniform header with final length, then finalize
-            store32i strAddr (int32 (0x4201L ||| (writePos <<< 16))) |> ignore
+            store32i strAddr (int32 (1L ||| (writePos <<< 8))) |> ignore
             Str.finish strAddr
         @>
 
@@ -3757,7 +3769,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     k <- k + 1L
                         // null/undefined and unsupported element kinds stringify as empty
                         i <- i + 1L
-                    store32i strAddr (int32 (0x4201L ||| (writePos <<< 16))) |> ignore
+                    store32i strAddr (int32 (1L ||| (writePos <<< 8))) |> ignore
                     Str.finish strAddr
                 elif heapTag = 0L then
                     toOffset (numToStr absVal)
@@ -4521,10 +4533,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if groupTypeTop > 0L then
                             groupTypeTop <- groupTypeTop - 1L
                             grpNum <- int64 (load32i (groupTypeBase + groupTypeTop * 4L))
+                        let mutable groupAltTargetPc = bpos - 16L
                         if grpNum = 0x7F01L || grpNum = 0x7F02L then
                             // Lookahead group: emit ASSERT_END (inst 12, opcode = 48)
+                            let assertEndPc = bpos - 16L
                             store8i (regexpAddr + bpos) 48L |> ignore
                             bpos <- bpos + 1L
+                            groupAltTargetPc <- assertEndPc
                             // Patch ASSERT_START's afterPC to point here (after ASSERT_END)
                             if groupStartTop > 0L then
                                 let gsPos = int64 (load32i (groupStartBase + (groupStartTop - 1L) * 4L))
@@ -4561,8 +4576,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let mutable pi = grpFixupBase
                                 while pi < fixupTop do
                                     let gotoAddr = int64 (load32i (fixupBase + pi * 4L))
-                                    store8i (regexpAddr + gotoAddr + 1L) ((bpos - 16L) / 256L) |> ignore
-                                    store8i (regexpAddr + gotoAddr + 2L) ((bpos - 16L) &&& 0xFFL) |> ignore
+                                    store8i (regexpAddr + gotoAddr + 1L) (groupAltTargetPc / 256L) |> ignore
+                                    store8i (regexpAddr + gotoAddr + 2L) (groupAltTargetPc &&& 0xFFL) |> ignore
                                     pi <- pi + 1L
                                 fixupTop <- grpFixupBase  // remove patched entries
                         // Pop group start and set atomStart so quantifiers wrap the whole group
@@ -5095,6 +5110,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                         let cnt = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
                                         fp <- fp + 3L + cnt * 2L
                                     elif finst = 9L then fp <- fp + 3L  // BACKREF
+                                    elif finst = 11L then  // ASSERT_START: 3 bytes
+                                        let oldT = load8i (regexpAddr + fp + 1L) * 256L + load8i (regexpAddr + fp + 2L)
+                                        let oldAbs = oldT + 16L
+                                        if oldAbs >= atomStart && oldAbs <= atomStart + atomLen then
+                                            let newT = oldT + 5L
+                                            store8i (regexpAddr + fp + 1L) (newT / 256L) |> ignore
+                                            store8i (regexpAddr + fp + 2L) (newT &&& 0xFFL) |> ignore
+                                        fp <- fp + 3L
                                     elif finst = 13L then fp <- fp + 4L  // UCD_PROP
                                     else fp <- fp + 1L  // ANY, END, START, MATCH, WBOUND etc
                                 // Write SPLIT at atomStart
@@ -7240,6 +7263,39 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable i = 0L
             while i < capCount do
                 store32i (objAddr + 16L + i * 4L) (load32i (liveCaps + 8L + i * 4L)) |> ignore
+                i <- i + 1L
+            allocPtrSet objEnd |> ignore
+            toOffset objAddr
+        @>
+
+        // linearity_closure_create_env: allocate a Linearity/CPS closure with
+        // the modern call-metadata slot. Captures begin at offset 20.
+        define "linearity_closure_create_env" <@ fun (funcIdxSmi: Val) (nameVal: Val) (callMetaVal: Val) (capsArr: Val) ->
+            store64i (contextBase() + plainCtxValueOff) (int64 capsArr) |> ignore
+            let caps = Arr.open_ (int32 (load64i (contextBase() + plainCtxValueOff)))
+            let capCount = Arr.length caps
+            let slotCount = 4L + capCount
+            let objAddr0 = allocPtr()
+            let rawEnd0 = objAddr0 + 20L + capCount * 4L
+            let objEnd0 = (rawEnd0 + 7L) &&& -8L
+            let allocEnd0 = load64i(contextBase() + allocEndOffset)
+            let objAddr =
+                if objEnd0 > allocEnd0 then
+                    allocPtrSet objEnd0 |> ignore
+                    allocPtr()
+                else
+                    objAddr0
+            let rawEnd = objAddr + 20L + capCount * 4L
+            let objEnd = (rawEnd + 7L) &&& -8L
+            store32i objAddr (int32 (3L ||| (0x42L <<< 8) ||| (slotCount <<< 16))) |> ignore
+            store32i (objAddr + 4L) (int32 funcIdxSmi) |> ignore
+            store32i (objAddr + 8L) 3 |> ignore
+            store32i (objAddr + 12L) (int32 nameVal) |> ignore
+            store32i (objAddr + 16L) (int32 callMetaVal) |> ignore
+            let liveCaps = Arr.open_ (int32 (load64i (contextBase() + plainCtxValueOff)))
+            let mutable i = 0L
+            while i < capCount do
+                store32i (objAddr + 20L + i * 4L) (load32i (liveCaps + 8L + i * 4L)) |> ignore
                 i <- i + 1L
             allocPtrSet objEnd |> ignore
             toOffset objAddr

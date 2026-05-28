@@ -97,3 +97,10 @@ let setInnerHtml (_node: NodeHandle) (_html: HostBuffer.Chain) : int64 = failwit
 let insertAdjacentHtml (_node: NodeHandle) (_position: HostBuffer.Chain) (_html: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
 let parseHtml (_html: HostBuffer.Chain) : NodeHandle = failwith "QuoteLang marker"
 let setStyle (_node: NodeHandle) (_name: HostBuffer.Chain) (_value: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
+
+let mediaMseCreate () : int64 = failwith "QuoteLang marker"
+let mediaMseAttach (_node: NodeHandle) (_mseId: int64) : int64 = failwith "QuoteLang marker"
+let mediaMseAppend (_mseId: int64) (_bytes: HostBuffer.Chain) : int64 = failwith "QuoteLang marker"
+let mediaMseEnd (_mseId: int64) : int64 = failwith "QuoteLang marker"
+let mediaPlay (_node: NodeHandle) : int64 = failwith "QuoteLang marker"
+let mediaPause (_node: NodeHandle) : int64 = failwith "QuoteLang marker"

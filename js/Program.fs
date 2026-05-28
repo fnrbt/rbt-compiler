@@ -506,6 +506,10 @@ let saveRuntimeSnapshotWithQuoteLangExtension
                 eprintfn "[snapshot] QuoteLang runtime extension save failed: %s" ex.Message
 
 let resetEngineForTesting () =
+    match globalTestJit with
+    | Some jit -> (jit :> IDisposable).Dispose()
+    | None -> ()
+    Js.Asm.Jit.JitCompiler.ResetExecIntervals()
     globalTestJit <- None
     runtimeImage <- None
     loadedRuntimeExtension <- None
@@ -672,6 +676,10 @@ let ensureJitInitialized() =
         if not loadedRuntimeExtensionApplied then
             captureRuntimeImageFromCurrentWorld()
         newWorldFromRuntimeImage()
+        if loadedRuntimeExtensionApplied then
+            Js.Compile.Compile.initLazyCompilation jit
+            Js.Runtime.ObjectDef.refreshLazyCompilationGlobals jit
+            recaptureRuntimeImageForCurrentWorld ()
         globalTestJit <- Some jit
         jit
 
@@ -762,6 +770,22 @@ let private clearProgramRuntimeScratchRoots () =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot5) 0L
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot6) 0L
 
+let private takePendingJsExceptionBits () =
+    let bits =
+        try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ExceptionValue)
+        with _ -> 0L
+    if bits <> 0L then
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ExceptionValue) 0L
+        Some bits
+    else
+        None
+
+let private raisePendingJsException (label: string) =
+    match takePendingJsExceptionBits() with
+    | Some bits ->
+        raise (System.InvalidOperationException(sprintf "Uncaught JavaScript exception in %s: 0x%X" label (uint64 bits)))
+    | None -> ()
+
 let private runProgramStringThunk (label: string) (thunk: Js.Compile.Compile.CompiledFuncWithHeap) (roots: int64 array) =
     if roots.Length > 4 then
         invalidArg (nameof roots) "Program string thunks have four runtime scratch roots"
@@ -780,6 +804,7 @@ let private runProgramStringThunk (label: string) (thunk: Js.Compile.Compile.Com
                 | _ -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3
             Js.Runtime.Context.writeCtx64 (int offset) rooted.[i]
         Js.Compile.Compile.runWithHeapNamed label thunk |> ignore
+        raisePendingJsException label
         readProgramResultText() |> Option.defaultValue ""
     finally
         clearProgramRuntimeScratchRoots()
@@ -801,6 +826,7 @@ let private runProgramEffectThunk (label: string) (thunk: Js.Compile.Compile.Com
                 | _ -> Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3
             Js.Runtime.Context.writeCtx64 (int offset) rooted.[i]
         Js.Compile.Compile.runWithHeapNamed label thunk |> ignore
+        raisePendingJsException label
     finally
         clearProgramRuntimeScratchRoots()
         Js.Runtime.Roots.popTemporaryRoots rootStart
@@ -900,13 +926,15 @@ let private runBits (code: string) : int64 =
     let typeErrorBefore = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw()
     let typeErrorAbortBefore = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw()
     let throwBefore = Js.IR.LowCodeGen.getThrowWithUnwindCount()
-    let result = Js.Compile.Compile.runWithHeapNamed (sprintf "builtin-access len=%d" code.Length) func
+    let label = sprintf "builtin-access len=%d" code.Length
+    let result = Js.Compile.Compile.runWithHeapNamed label func
     let abortFT = Js.IR.LowCodeGen.getIcAbortFallthroughCount() - abortFtBefore
     let typeErrors = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw() - typeErrorBefore
     let typeErrorAborts = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw() - typeErrorAbortBefore
     let throws = Js.IR.LowCodeGen.getThrowWithUnwindCount() - throwBefore
     if abortFT > 0L || typeErrors > 0L || typeErrorAborts > 0L || throws > 0L then
         eprintfn "[post-run] icAbortFallthroughs=%d throwWithUnwind=%d typeErrors=%d typeErrorAborts=%d" abortFT throws typeErrors typeErrorAborts
+    raisePendingJsException label
     result))
 
 /// Run JavaScript code and stringify the result inside GC-mode QuoteLang.
@@ -923,7 +951,9 @@ let private runModuleBits (entryPath: string) : int64 =
     syncCoreGlobalsToGlobalThis ()
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-file %s" entryPath) func
+    let label = sprintf "module-file %s" entryPath
+    let result = Js.Compile.Compile.runWithHeapNamed label func
+    raisePendingJsException label
     result))
 
 let runModuleToString (entryPath: string) : string =
@@ -939,7 +969,9 @@ let private runModuleGraphCoreBits (syncCoreGlobals: bool) (modules: Js.Compile.
         syncCoreGlobalsToGlobalThis ()
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let result = Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph count=%d" modules.Length) func
+    let label = sprintf "module-graph count=%d" modules.Length
+    let result = Js.Compile.Compile.runWithHeapNamed label func
+    raisePendingJsException label
     result))
 
 let runModuleGraphToString (modules: Js.Compile.ModuleLoader.ResolvedModule list) : string =
@@ -952,7 +984,9 @@ let runModuleGraphForEffects (modules: Js.Compile.ModuleLoader.ResolvedModule li
     let func = Js.Compile.Compile.compileModuleGraph jit modules
     let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
     Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    Js.Compile.Compile.runWithHeapNamed (sprintf "module-graph/effects count=%d" modules.Length) func |> ignore))
+    let label = sprintf "module-graph/effects count=%d" modules.Length
+    Js.Compile.Compile.runWithHeapNamed label func |> ignore
+    raisePendingJsException label))
 
 /// Run a page script (no $builtin rewriting, safe for user code with $ variables).
 let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64 =
@@ -984,10 +1018,12 @@ let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript] exec-start len=%d elapsed=%dms" code.Length ms
-    let result = Js.Compile.Compile.runWithHeapNamed (sprintf "page-script len=%d" code.Length) func
+    let label = sprintf "page-script len=%d" code.Length
+    let result = Js.Compile.Compile.runWithHeapNamed label func
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript] exec-done len=%d elapsed=%dms" code.Length ms
+    raisePendingJsException label
     result))
 
 let runPageScriptToString (code: string) : string =
@@ -1025,7 +1061,9 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     if traceTiming then
         let ms = sw.Value.ElapsedMilliseconds
         eprintfn "[runPageScript/effects] exec-start len=%d elapsed=%dms" code.Length ms
-    Js.Compile.Compile.runWithHeapNamed (sprintf "page-script/effects len=%d" code.Length) func |> ignore
+    let label = sprintf "page-script/effects len=%d" code.Length
+    Js.Compile.Compile.runWithHeapNamed label func |> ignore
+    raisePendingJsException label
     let execDone = System.Diagnostics.Stopwatch.GetTimestamp()
     let shapeAfterExec = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
     let transitionsAfterExec = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
@@ -2223,6 +2261,7 @@ let testLevel17() =
 
     // Basic async function - just test it parses and returns something
     testAsync "Async function call" "async function test() { return 42; } test()"
+    test "Async descriptor pass supports exponent" "async function test() { return 1; } var data = [true, false, true]; data.reduce(function(sum, bit, idx) { return sum + (bit ? 2 ** idx : 0); }, 0)" "5"
 
     printfn "  Level 17: %d/%d passed" passed total
     (passed, total)
@@ -2351,6 +2390,9 @@ let testLevel19() =
     test "Template null" "`${null}`" "null"
     test "Template undef" "`${undefined}`" "undefined"
     test "Template mixed" "`${1} ${true} ${null}`" "1 true null"
+    test "Template adjacent numbers stringify" "`${1}${2}`" "12"
+    test "Template single substitution string receiver" "`${12}`.replace(/2/g, 'x')" "1x"
+    test "Template YouTube entries serializer coercion" "function f(z){var D=[];if(z)for(let [Q,T]of Object.entries(z)){z=Q;var E=T;if(E===void 0)continue;E=typeof E==='boolean'?`${+E}`:`${E}`.replace(/[:,=]/g,'_');D.push(`${z}.${E}`)}return D.join(';')} f({a:0,b:'x:y=z',c:true,d:void 0})" "a.0;b.x_y_z;c.1"
     // String.includes
     test "String includes true" "'hello world'.includes('world')" "true"
     test "String includes false" "'hello world'.includes('xyz')" "false"
@@ -2625,6 +2667,7 @@ let testLevel24() =
     test "Destruct assign" "var a, b; [a, b] = [1, 2]; a + b" "3"
     test "Destruct assign obj defaults" "var D, z; ({V1w:D=!1,Sk3:z=!0}={}); D + ':' + z" "false:true"
     test "Destruct assign obj values" "var D, z; ({V1w:D=!1,Sk3:z=!0}={V1w:1,Sk3:0}); D + ':' + z" "1:0"
+    test "Destruct assign preserves method this" "var o = { id: '18;xtag', run: function() { [this.itag, this.xtag] = this.id.split(';'); return this.itag + ':' + this.xtag; } }; o.run()" "18:xtag"
 
     printfn "  Level 24: %d/%d passed" passed total
     (passed, total)
@@ -2729,6 +2772,9 @@ let testLevel26() =
 
     // Word boundary
     test "Word boundary" "/\\bworld\\b/.test('hello world')" "true"
+    test "Regex lookahead alternation does not consume" "var m = /(?=\\/|$)(\\/x)/.exec('/x'); m ? m[1] : 'null'" "/x"
+    test "Regex closure URL parser optional authority lookahead path" """var Kb = RegExp("^(?:([^:/?#.]+):)?(?://(?:([^\\/?#]*)@)?([^\\/?#]*?)(?::([0-9]+))?(?=[\\/?#]|$))?([^?#]+)?(?:\\?([^#]*))?(?:#([\\s\\S]*))?$"); var m = "http://127.0.0.1:35993/s/_/ytembeds/_/js/k=x/m=y".match(Kb); (m ? m[5] : "null")""" "/s/_/ytembeds/_/js/k=x/m=y"
+    test "Regex closure URL parser module validation" """var Kb = RegExp("^(?:([^:/?#.]+):)?(?://(?:([^\\/?#]*)@)?([^\\/?#]*?)(?::([0-9]+))?(?=[\\/?#]|$))?([^?#]+)?(?:\\?([^#]*))?(?:#([\\s\\S]*))?$"); var m = "http://127.0.0.1:35993/s/_/ytembeds/_/js/k=x/m=y".match(Kb); var p = m ? m[5] : ""; String(!!m) + ":" + String(RegExp("(/_/js/)|(/_/ss/)", "g").test(p)) + ":" + String(/\/k=/.test(p))""" "true:true:true"
 
     // Unicode property escapes and literal braces in grouped token parsers
     test "Regex unicode prop N" "/\\p{N}/u.test('5') + ':' + /\\P{N}/u.test('5') + ':' + /\\P{N}/u.test('x') + ':' + /\\p{N}/u.test('\\u0661')" "true:false:true:true"
@@ -2894,6 +2940,12 @@ let testLevel31() =
     test "Object spread override" "var a = {x: 1, y: 2}; var b = {...a, y: 10}; b.y" "10"
     test "Object spread merge" "var a = {x: 1}; var b = {...a, y: 2}; b.x + b.y" "3"
     test "Object spread prefix" "var a = {y: 5}; var b = {x: 1, ...a}; b.x + b.y" "6"
+    test "Spread method call preserves outer this receiver" "class H { constructor(){ this.state = { A: { tag: 'inner', Iq: function(name, value){ return this.tag + ':' + name + ':' + value; } } }; } run(name, ...args){ return this.state.A.Iq(name, ...args); } } new H().run('ready', 'a')" "inner:ready:a"
+    test "Spread index method call preserves outer this receiver" "class H { constructor(){ this.key = 'Iq'; this.state = { A: { tag: 'inner', Iq: function(name, value){ return this.tag + ':' + name + ':' + value; } } }; } run(name, ...args){ return this.state.A[this.key](name, ...args); } } new H().run('ready', 'a')" "inner:ready:a"
+    test "Spread call argument preserves outer this" "class H { constructor(){ this.args = ['ready', 'a']; this.state = { A: { tag: 'inner', Iq: function(name, value){ return this.tag + ':' + name + ':' + value; } } }; } run(){ return this.state.A.Iq(...this.args); } } new H().run()" "inner:ready:a"
+    test "Array spread preserves outer this source" "class H { constructor(){ this.items = ['a', 'b']; } run(){ return ['start', ...this.items, 'end'].join(':'); } } new H().run()" "start:a:b:end"
+    test "Object spread preserves this source in method" "class H { constructor(){ this.j = {k:'x', am:'y', rs:'z'}; } clone(){ var a = {...this.j}; return Object.keys(a).sort().join(',') + ':' + a.k + ':' + a.am + ':' + a.rs; } } new H().clone()" "am,k,rs:x:y:z"
+    test "Object spread closure module URL clone" "class H { constructor(){ this.j = {k:'base', am:'sig', d:'1', rs:'rev', br:'1', m:'root,base'}; this.o = 'https://www.youtube.com/s/_/ytembeds/_/js/'; } clone(){ var a = new H; a.j = {...this.j}; a.o = this.o; return a; } toString(){ var b=[]; function c(o,d){ if(o.j[d] !== void 0) b.push(d + '=' + o.j[d]); } c(this,'k'); c(this,'am'); c(this,'d'); c(this,'exm'); if (this.j.exm) b.push('ed=1'); c(this,'br'); c(this,'rs'); c(this,'m'); return this.o + b.join('/'); } } function build(h){ h = h.clone(); delete h.j.m; h.j.d = '1'; h.j.exm = 'base,root'; h.j.m = 'r78Drb'; return h.toString(); } build(new H())" "https://www.youtube.com/s/_/ytembeds/_/js/k=base/am=sig/d=1/exm=base,root/ed=1/br=1/rs=rev/m=r78Drb"
 
     // Map.delete
     test "Map delete returns true" "var m = new Map(); m.set('x', 5); m.delete('x')" "true"
@@ -3103,6 +3155,8 @@ let testLevel36() =
 
     // Dynamic string-keyed get/set through function params
     test "dynamic str set" "function set(o, k, v) { o[k] = v; return o; } var obj = {}; set(obj, 'x', 99); obj.x" "99"
+    test "dynamic numeric cached child set" "function f() { var o = {}; o[4] = 8; return o[4] + ':' + Object.keys(o).join(','); } f(); f()" "8:4"
+    test "plain object numeric set after typed array metadata" "var ta = new Uint8Array(0); var holder = { a: ta, b: ta.length, c: ta.byteOffset, d: ta.buffer, e: ta.BYTES_PER_ELEMENT }; var o = {}; o[4] = 8; String(o[4]) + ':' + String(4 in o) + ':' + Object.keys(o).join(',')" "8:true:4"
 
     // Dynamic 2-prop set then read
     test "dyn 2-prop set" "var o = {}; o['a'] = 1; o['b'] = 2; o.a + o.b" "3"
@@ -4192,6 +4246,11 @@ let testLevel56() =
     test "instanceof" "class A {} class B extends A {} var b = new B(); (b instanceof B) + ',' + (b instanceof A)" "true,true"
     // Member-expression extends and new.target.prototype, both used by current YouTube player scripts
     test "member extends" "var ns = {A: class { constructor() { this.a = 1; } }}; class B extends ns.A { constructor() { super(); this.b = 2; } } var x = new B(); x.a + ':' + x.b + ':' + (x instanceof ns.A)" "1:2:true"
+    test "default derived forwards args" "class Base { constructor(app, state) { this.app = app; this.state = state; } Iq(name) { return this.state.A.Iq(name); } } class Mid extends Base { getInternalApi() { return this.state.K; } } class Sub extends Mid { constructor(app, state) { super(app, state); } } var state = {A:{Iq:function(name){return 'event:' + name;}}, K:{api:1}}; var s = new Sub('app', state); s.app + ':' + s.Iq('ready') + ':' + s.getInternalApi().api" "app:event:ready:1"
+    test "super spread args initializes fields" "class Root { constructor(app, state) { this.app = app; this.state = state; } } class Mid extends Root {} class State { constructor() { this.A = { Iq:function(name){ return 'event:' + name; } }; this.K = {api:2}; } } class Sub extends Mid { constructor(app, state) { super(...arguments); } Iq(name) { return this.state.A.Iq(name); } } var s = new Sub('app', new State()); s.app + ':' + s.Iq('ready') + ':' + s.state.K.api" "app:event:ready:2"
+    test "super method tail spread" "function Base(){} Base.prototype.Iq = function(name) { return name + ':' + Array.prototype.slice.call(arguments, 1).join(','); }; class K extends Base { Iq(name, ...args) { var queued = [args]; return super.Iq(name, ...queued.shift()); } } new K().Iq('ready', 'a', 'b')" "ready:a,b"
+    test "super method in try for tail spread" "function Base(){} Base.prototype.Iq = function(name) { return name + ':' + Array.prototype.slice.call(arguments, 1).join(','); }; class K extends Base { constructor() { super(); this.B = new Map; } Iq(name, ...args) { if (this.B.has(name)) return this.B.get(name).push(args), true; var ok = false; try { for (args = [args], this.B.set(name, args); args.length;) ok = super.Iq(name, ...args.shift()) === 'ready:a,b'; } finally { this.B.delete(name); } return ok; } } new K().Iq('ready', 'a', 'b')" "true"
+    test "class constructor destructuring assignment preserves this" "class Format { constructor(id) { this.id = id; [this.itag, this.xtag] = this.id.split(';'); } } var f = new Format('18;xtag'); f.itag + ':' + f.xtag + ':' + f.id" "18:xtag:18;xtag"
     test "new target prototype" "(function(){class A { constructor() { this.same = new.target.prototype === A.prototype; } } return new A().same;})()" "true"
     test "new target set prototype" "(function(){class E extends Error { constructor() { super('x'); Object.setPrototypeOf(this, new.target.prototype); } } return new E() instanceof E;})()" "true"
     // Class with computed method (DISABLED - segfaults)

@@ -169,7 +169,7 @@ let private stringBitsEqualText stringBits (text: string) =
     else
         let abs = heapBaseForTable + nativeint stringBits
         let header = Marshal.ReadInt32 abs
-        let length = (header >>> 16) &&& 0xFFFF
+        let length = header >>> 8
         if length <> text.Length then
             false
         else

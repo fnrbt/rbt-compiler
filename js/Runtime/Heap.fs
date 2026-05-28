@@ -66,6 +66,7 @@ type Heap(size: int) =
     // Permanent space starts after both semispaces
     let permBase = memory + nativeint size
     let mutable permFree = 0
+    let permNumberCache = System.Collections.Generic.Dictionary<int64, JsValue>()
 
     // Current semispace (0 or 1)
     let mutable currentSpace = 0
@@ -192,8 +193,8 @@ type Heap(size: int) =
     member this.AllocString(s: string) : nativeint =
         let numCodeUnits = s.Length
         let ptr = this.AllocRaw(4 + numCodeUnits * 2)  // 4 (uniform header) + code units * 2
-        // Write uniform header: [tag:8=1][magic:8=0x42][slotCount:16=numCodeUnits]
-        let header = 1 ||| 0x4200 ||| (numCodeUnits <<< 16)
+        // Write string header: [tag:8=1][length:24=numCodeUnits]
+        let header = 1 ||| (numCodeUnits <<< 8)
         Marshal.WriteInt32(ptr, header)
         // Write UTF-16 code units at offset 4
         for i = 0 to numCodeUnits - 1 do
@@ -219,7 +220,7 @@ type Heap(size: int) =
     member this.AllocPermanentString(s: string) : nativeint =
         let numCodeUnits = s.Length
         let ptr = this.AllocPermanent(4 + numCodeUnits * 2)
-        let header = 1 ||| 0x4200 ||| (numCodeUnits <<< 16)
+        let header = 1 ||| (numCodeUnits <<< 8)
         Marshal.WriteInt32(ptr, header)
         for i = 0 to numCodeUnits - 1 do
             Marshal.WriteInt16(ptr + nativeint (4 + i * 2), int16 s.[i])
@@ -230,12 +231,32 @@ type Heap(size: int) =
         let ptr = this.AllocPermanentString(s)
         ofString ptr
 
+    /// Allocate a heap number in permanent space (never collected by GC).
+    member this.AllocPermanentNumberBits(bits: int64) : nativeint =
+        let ptr = this.AllocPermanent(16)
+        Marshal.WriteInt32(ptr, 0x4200)  // uniform header: tag=0, magic=0x42, slotCount=0
+        Marshal.WriteInt64(ptr + 4n, bits)
+        ptr
+
+    /// Allocate or reuse a permanent heap number and return it as JsValue.
+    member this.AllocPermanentNumberValueBits(bits: int64) : JsValue =
+        match permNumberCache.TryGetValue(bits) with
+        | true, value -> value
+        | false, _ ->
+            let value = ofPointer (this.AllocPermanentNumberBits(bits))
+            permNumberCache.[bits] <- value
+            value
+
+    /// Allocate or reuse a permanent heap number and return it as JsValue.
+    member this.AllocPermanentNumberValue(d: float) : JsValue =
+        this.AllocPermanentNumberValueBits(System.BitConverter.DoubleToInt64Bits(d))
+
     /// Read a string from a string pointer
     /// Layout: [tag:4][cu0:2][cu1:2]...
     member _.ReadString(ptr: nativeint) : string =
-        // Read length from uniform header (upper 16 bits at offset 0)
+        // Read length from string header (bits 8-31 at offset 0)
         let header = Marshal.ReadInt32(ptr)
-        let numCodeUnits = (header >>> 16) &&& 0xFFFF
+        let numCodeUnits = header >>> 8
         let chars = Array.zeroCreate<char> numCodeUnits
         // Read UTF-16 code units starting at offset 4
         for i = 0 to numCodeUnits - 1 do
@@ -254,6 +275,7 @@ type Heap(size: int) =
         // Keep offset 0 reserved so compressed heap pointers never alias null.
         nextFree <- 8
         permFree <- 0
+        permNumberCache.Clear()
 
     interface IDisposable with
         member _.Dispose() =

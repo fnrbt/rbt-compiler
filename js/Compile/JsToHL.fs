@@ -1966,36 +1966,15 @@ and private compileObjectLiteral (ctx: CompileCtx) (props: (PropKey * Expr) list
             let (k, kpre) = compileExpr ctx keyExpr
             pre <- pre @ kpre @ emitPropSetDyn ctx (HL.Var objTmp) k v
         | PropSpread ->
-            // Spread: copy all props from value onto obj using for..in pattern
+            // Spread: copy enumerable own props from the source onto the object.
+            // Keep the source in a stable temporary before calling the native
+            // copy helper; direct member expressions such as `{...this.j}` must
+            // not be re-evaluated or lose their receiver context.
             let spreadSrc = fresh ctx "spsrc"
-            let spreadKeys = fresh ctx "spkeys"
-            let spreadLen = fresh ctx "splen"
-            let spreadIdx = fresh ctx "spidx"
-            let spreadKey = fresh ctx "spkey"
-            let spreadVal = fresh ctx "spval"
-            let one = HL.Const((1L <<< 3) ||| 1L)
-            let (lenExpr, lenPre) = emitPropGet ctx (HL.Var spreadKeys) "length"
-            let (keyExpr, keyGetPre) = emitPropGetDyn ctx (HL.Var spreadKeys) (HL.Var spreadIdx)
-            let (valExpr, valGetPre) = emitPropGetDyn ctx (HL.Var spreadSrc) (HL.Var spreadKey)
-            let setDynPre = emitPropSetDyn ctx (HL.Var objTmp) (HL.Var spreadKey) (HL.Var spreadVal)
+            let spreadResult = fresh ctx "spassign"
             pre <- pre @ [
                 HL.Set(spreadSrc, v)
-                HL.Set(spreadKeys, HL.Builtin("obj_keys_enum", [HL.Var spreadSrc]))
-            ] @ lenPre @ [
-                HL.Set(spreadLen, lenExpr)
-                HL.Set(spreadIdx, HL.Const((0L <<< 3) ||| 1L))
-                HL.Loop(HL.seqList [
-                    HL.If(HL.JsOp(JsLt, [HL.Var spreadIdx; HL.Var spreadLen]),
-                        HL.seqList (keyGetPre @ [
-                            HL.Set(spreadKey, keyExpr)
-                        ] @ valGetPre @ [
-                            HL.Set(spreadVal, valExpr)
-                        ] @ setDynPre @ [
-                            HL.Set(spreadIdx, HL.JsOp(JsAdd, [HL.Var spreadIdx; one]))
-                            HL.Continue 0
-                        ]),
-                        HL.Break(0, []))
-                ])
+                HL.Set(spreadResult, HL.Builtin("obj_assign", [HL.Var objTmp; HL.Var spreadSrc]))
             ]
     (HL.Var objTmp, pre)
 

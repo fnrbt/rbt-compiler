@@ -22,12 +22,16 @@
 ///
 ///   jit_segment_count : u32
 ///   per segment:
-///     exec_base       : u64   = address the segment must be remapped to on
-///                                load (absolute pointers inside the bytes
-///                                refer to this address space; the loader
-///                                MUST MAP_FIXED at this base or relocate)
+///     exec_base       : u64   = address the segment was originally emitted at
 ///     used_size       : u64
 ///     bytes           : used_size bytes
+///
+///   jit_relocation_count : u32
+///   per relocation:
+///     source_segment : u32
+///     source_offset  : u64   = byte offset of an embedded absolute JIT address
+///     target_segment : u32
+///     target_offset  : u64   = address target as segment-relative offset
 ///
 ///   external_call_target_count : u32
 ///   per target:
@@ -74,7 +78,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 9u
+let private VERSION = 10u
 
 type RuntimeThunkEntry =
     { Label: string
@@ -88,6 +92,12 @@ type RuntimeExtension =
 type private JitSegmentSnapshot =
     { ExecBase: nativeint
       Bytes: byte[] }
+
+type private JitRelocationSnapshot =
+    { SourceSegment: int
+      SourceOffset: int
+      TargetSegment: int
+      TargetOffset: int64 }
 
 type private ExternalCallTargetSnapshot =
     { Key: string
@@ -221,8 +231,50 @@ let private writeJitSegments (w: BinaryWriter) (segs: JitSegmentSnapshot[]) =
         if seg.Bytes.Length > 0 then
             writeBytes w seg.Bytes
 
+let private locateAddressInCapturedSegments (segs: JitSegmentSnapshot[]) (addr: int64) : (int * int64) option =
+    let mutable found = None
+    let mutable i = 0
+    while Option.isNone found && i < segs.Length do
+        let seg = segs.[i]
+        let segBase = int64 seg.ExecBase
+        let segEnd = segBase + int64 seg.Bytes.Length
+        if addr >= segBase && addr < segEnd then
+            found <- Some(i, addr - segBase)
+        i <- i + 1
+    found
+
+let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnapshot[] =
+    let relocs = System.Collections.Generic.List<JitRelocationSnapshot>()
+    for sourceIdx = 0 to segs.Length - 1 do
+        let bytes = segs.[sourceIdx].Bytes
+        if bytes.Length >= 8 then
+            for offset = 0 to bytes.Length - 8 do
+                let candidate = BitConverter.ToInt64(bytes, offset)
+                match locateAddressInCapturedSegments segs candidate with
+                | Some(targetIdx, targetOff) ->
+                    relocs.Add(
+                        { SourceSegment = sourceIdx
+                          SourceOffset = offset
+                          TargetSegment = targetIdx
+                          TargetOffset = targetOff })
+                | None -> ()
+    relocs.ToArray()
+
+let private writeJitRelocations (w: BinaryWriter) (relocs: JitRelocationSnapshot[]) =
+    writeU32 w (uint32 relocs.Length)
+    for reloc in relocs do
+        writeU32 w (uint32 reloc.SourceSegment)
+        writeU64 w (uint64 reloc.SourceOffset)
+        writeU32 w (uint32 reloc.TargetSegment)
+        writeU64 w (uint64 reloc.TargetOffset)
+
+let private snapshotExternalCallTargets () : (string * int64)[] =
+    Array.append
+        (Js.IR.LowCodeGen.snapshotExternalCallTargets())
+        (Js.Compile.Compile.snapshotExternalCallTargets())
+
 let private writeExternalCallTargets (w: BinaryWriter) (segments: JitSegmentSnapshot[]) =
-    let targets = Js.IR.LowCodeGen.snapshotExternalCallTargets()
+    let targets = snapshotExternalCallTargets()
     let locations: System.Collections.Generic.List<int * int>[] =
         Array.init targets.Length (fun _ -> System.Collections.Generic.List<int * int>())
     let targetIndexesByAddress = System.Collections.Generic.Dictionary<uint64, System.Collections.Generic.List<int>>()
@@ -265,7 +317,11 @@ let private patchExternalCallTargetsInSegments
     : int =
     let mutable patched = 0
     for target in targets do
-        match Js.IR.LowCodeGen.tryResolveSnapshotExternalCallTarget target.Key with
+        let resolved =
+            match Js.IR.LowCodeGen.tryResolveSnapshotExternalCallTarget target.Key with
+            | Some addr -> Some addr
+            | None -> Js.Compile.Compile.tryResolveSnapshotExternalCallTarget target.Key
+        match resolved with
         | Some currentAddr when target.SavedAddr <> 0L && currentAddr <> 0L && currentAddr <> target.SavedAddr ->
             let newBytes = BitConverter.GetBytes(currentAddr)
             for (segIdx, offset) in target.Locations do
@@ -276,6 +332,63 @@ let private patchExternalCallTargetsInSegments
                         patched <- patched + 1
         | _ -> ()
     patched
+
+let private relocateSavedAddress
+    (savedSegments: (nativeint * byte[])[])
+    (newSegmentBases: nativeint[])
+    (addr: int64)
+    : int64 =
+    if addr = 0L then
+        0L
+    else
+        let mutable relocated = addr
+        let mutable found = false
+        let mutable i = 0
+        while (not found) && i < savedSegments.Length && i < newSegmentBases.Length do
+            let (savedBaseNative, bytes) = savedSegments.[i]
+            let savedBase = int64 savedBaseNative
+            let savedEnd = savedBase + int64 bytes.Length
+            if addr >= savedBase && addr < savedEnd then
+                relocated <- int64 newSegmentBases.[i] + (addr - savedBase)
+                found <- true
+            i <- i + 1
+        relocated
+
+let private patchJitRelocationsInSegments
+    (relocs: JitRelocationSnapshot[])
+    (segData: (nativeint * byte[])[])
+    (newSegmentBases: nativeint[])
+    : int =
+    let mutable patched = 0
+    for reloc in relocs do
+        if reloc.SourceSegment >= 0
+           && reloc.SourceSegment < segData.Length
+           && reloc.TargetSegment >= 0
+           && reloc.TargetSegment < newSegmentBases.Length then
+            let (_, sourceBytes) = segData.[reloc.SourceSegment]
+            if reloc.SourceOffset >= 0 && reloc.SourceOffset <= sourceBytes.Length - 8 then
+                let newAddr = int64 newSegmentBases.[reloc.TargetSegment] + reloc.TargetOffset
+                Buffer.BlockCopy(BitConverter.GetBytes(newAddr), 0, sourceBytes, reloc.SourceOffset, 8)
+                patched <- patched + 1
+    patched
+
+let private relocateFuncTableSnapshot
+    (savedSegments: (nativeint * byte[])[])
+    (newSegmentBases: nativeint[])
+    (image: Js.Runtime.FuncTable.Snapshot)
+    : Js.Runtime.FuncTable.Snapshot =
+    if image.Bytes.Length < 8 then
+        image
+    else
+        let bytes = Array.copy image.Bytes
+        let mutable changed = false
+        for offset in 0 .. 8 .. (bytes.Length - 8) do
+            let oldAddr = BitConverter.ToInt64(bytes, offset)
+            let newAddr = relocateSavedAddress savedSegments newSegmentBases oldAddr
+            if newAddr <> oldAddr then
+                Buffer.BlockCopy(BitConverter.GetBytes(newAddr), 0, bytes, offset, 8)
+                changed <- true
+        if changed then { image with Bytes = bytes } else image
 
 // NOTE: This snapshot intentionally does NOT serialize heap content, the
 // Context struct, the shape table, or validity cells.  Those depend on
@@ -406,6 +519,7 @@ let saveWithRuntimeExtension
     // Body
     let jitSegments = captureJitSegments jit
     writeJitSegments w jitSegments
+    writeJitRelocations w (buildJitRelocations jitSegments)
     writeExternalCallTargets w jitSegments
     writeCompileTimeAddrs w
     writeBuiltinRegistry w jit
@@ -440,6 +554,14 @@ let private readExternalCallTargets (r: BinaryReader) : ExternalCallTargetSnapsh
                 let offset = int (readU64 r)
                 segIdx, offset)
         { Key = key; SavedAddr = savedAddr; Locations = locations })
+
+let private readJitRelocations (r: BinaryReader) : JitRelocationSnapshot[] =
+    let count = int (readU32 r)
+    Array.init count (fun _ ->
+        { SourceSegment = int (readU32 r)
+          SourceOffset = int (readU64 r)
+          TargetSegment = int (readU32 r)
+          TargetOffset = int64 (readU64 r) })
 
 let private readByteArray (r: BinaryReader) : byte[] =
     let len = int (readU32 r)
@@ -519,12 +641,10 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
     let currentHash = computeSourceHash repoRoot
     if not (System.Linq.Enumerable.SequenceEqual(savedHash, currentHash)) then
         failwith "Snapshot stale: source files changed since save (sha256 mismatch)"
-    // JIT segments — remap each saved segment at its original exec base via
-    // MAP_FIXED_NOREPLACE.  This keeps absolute pointers inside JIT code (and
-    // heap-stored function-object code pointers) valid across processes.
-    // If MAP_FIXED_NOREPLACE fails for any segment (address taken, kernel
-    // too old) we propagate the failure so the caller falls back to a slow
-    // init from scratch.
+    // JIT segments — map each saved segment at a fresh executable base, then
+    // relocate embedded absolute JIT addresses through the saved relocation
+    // table. The saved exec base remains only the coordinate system for
+    // decoding relocation targets.
     let segCount = int (readU32 r)
     // First pass: read headers + bytes into RAM so we know all desired bases
     // before constructing the JitCompiler.
@@ -534,35 +654,40 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
         let usedBytes = int (readU64 r)
         let bytes = if usedBytes > 0 then readBytes r usedBytes else [||]
         segData.[i] <- (nativeint (int64 savedExecBase), bytes)
+    let jitRelocations = readJitRelocations r
     let externalCallTargets = readExternalCallTargets r
-    let externalPatchCount = patchExternalCallTargetsInSegments externalCallTargets segData
-    if externalPatchCount > 0 then
-        eprintfn "[snapshot] patched %d process-local external call targets" externalPatchCount
     // Reserve enough room in each segment for the saved bytes plus headroom
     // for additional emissions (page scripts) that will be appended after
     // load.  The default region size matches the slow-init path.
     let regionSize = 256 * 1024 * 1024
     let segmentSizes =
         segData
-        |> Array.map (fun (base_, bytes) -> (max regionSize bytes.Length, base_))
+        |> Array.map (fun (_, bytes) -> (max regionSize bytes.Length, nativeint 0))
         |> Array.toList
     let jit = new Js.Asm.Jit.JitCompiler(regionSize, segmentSizes)
     let segBases = Array.zeroCreate<nativeint> segCount
     let segs = jit.Segments |> Seq.toArray
     for i = 0 to segCount - 1 do
+        segBases.[i] <- segs.[i].ExecPtr
+    let externalPatchCount = patchExternalCallTargetsInSegments externalCallTargets segData
+    if externalPatchCount > 0 then
+        eprintfn "[snapshot] patched %d process-local external call targets" externalPatchCount
+    let relocPatchCount = patchJitRelocationsInSegments jitRelocations segData segBases
+    if relocPatchCount > 0 then
+        eprintfn "[snapshot] relocated %d embedded JIT addresses" relocPatchCount
+    for i = 0 to segCount - 1 do
         let (_, bytes) = segData.[i]
         let seg = segs.[i]
         if bytes.Length > 0 then
-            seg.Write(bytes) |> ignore
-        segBases.[i] <- seg.ExecPtr
+            let execAddr = seg.Write(bytes)
+            Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 execAddr, bytes.Length)
     // Compile-time mutable cells (IC slow path, TypeError throw, GC
-    // trampoline, poly IC).  These addresses live inside the JIT region;
-    // MAP_FIXED keeps them valid across reload, so we just push the saved
-    // values back into LowCodeGen.
-    let icSlowAddr = readI64 r
-    let polyIcSlowAddr = readI64 r
-    let typeErrorAddr = readI64 r
-    let gcTrampAddr = readI64 r
+    // trampoline, poly IC).  These addresses live inside the saved JIT
+    // region, so relocate them through the same segment coordinate system.
+    let icSlowAddr = relocateSavedAddress segData segBases (readI64 r)
+    let polyIcSlowAddr = relocateSavedAddress segData segBases (readI64 r)
+    let typeErrorAddr = relocateSavedAddress segData segBases (readI64 r)
+    let gcTrampAddr = relocateSavedAddress segData segBases (readI64 r)
     if icSlowAddr <> 0L then Js.IR.LowCodeGen.setICSlowPath icSlowAddr
     if polyIcSlowAddr <> 0L then Js.IR.LowCodeGen.setPolyICSlowPath polyIcSlowAddr
     if typeErrorAddr <> 0L then Js.IR.LowCodeGen.setTypeErrorThrow typeErrorAddr
@@ -600,7 +725,7 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
             ()
     let runtimeExtension =
         if fs.Position < fs.Length && readU8 r <> 0uy then
-            let funcTable = readFuncTableSnapshot r
+            let funcTable = readFuncTableSnapshot r |> relocateFuncTableSnapshot segData segBases
             let runtimeImage = readRuntimeImage r
             let thunkCount = int (readU32 r)
             let thunks =
