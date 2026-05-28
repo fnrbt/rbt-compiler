@@ -60,6 +60,9 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue queue |> ignore
                 queue
 
+        and isEngineContinuationReaction (reaction: JsHeap.Value) =
+            JsHeap.kind (JsHeap.get reaction (JsHeap.nameLiteral "child")) = JsHeap.ValueKind.undefined
+
         and unhandledQueue () =
             let globalObj = ensureGlobalAliases()
             let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseUnhandledQueue
@@ -177,8 +180,12 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             |> ignore
             JsHeap.undefined()
 
+        and scheduleReactionDrain () =
+            HostTimer.enqueueMicrotask (JsHeap.functionValue drainPromiseReactions (JsHeap.nameLiteral "Promise.drainReactions")) |> ignore
+            JsHeap.undefined()
+
         and queueReaction (reaction: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
-            let isOsrReaction = JsHeap.kind (JsHeap.get reaction (JsHeap.nameLiteral "child")) = JsHeap.ValueKind.undefined
+            let isOsrReaction = isEngineContinuationReaction reaction
             if isOsrReaction then
                 bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueueOsr") |> ignore
                 setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueueOsrState") state |> ignore
@@ -190,23 +197,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueuedResolved9") |> ignore
             JsHeap.set reaction (JsHeap.nameLiteral "state") (JsHeap.int state) |> ignore
             JsHeap.set reaction (JsHeap.nameLiteral "value") value |> ignore
-            if isOsrReaction then
-                let handler =
-                    if state = 1L then
-                        JsHeap.get reaction (JsHeap.nameLiteral "onFulfilled")
-                    else
-                        JsHeap.get reaction (JsHeap.nameLiteral "onRejected")
-                if isFunction handler then
-                    let resumeState =
-                        if state = 1L then 0L
-                        elif state = 2L then 2L
-                        else 1L
-                    HostTimer.enqueueMicrotask2 handler (JsHeap.int resumeState) value |> ignore
-                else
-                    bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsrNonFunction") |> ignore
-            else
-                JsHeap.arrayPush (reactionQueue()) reaction |> ignore
-                HostTimer.enqueueMicrotask (JsHeap.functionValue drainPromiseReactions (JsHeap.nameLiteral "Promise.drainReactions")) |> ignore
+            JsHeap.arrayPush (reactionQueue()) reaction |> ignore
+            scheduleReactionDrain() |> ignore
             JsHeap.undefined()
 
         and runReaction (reaction: JsHeap.Value) =
@@ -221,7 +213,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.get reaction (JsHeap.nameLiteral "onFulfilled")
                 else
                     JsHeap.get reaction (JsHeap.nameLiteral "onRejected")
-            let isOsrReaction = JsHeap.kind child = JsHeap.ValueKind.undefined
+            let isOsrReaction = isEngineContinuationReaction reaction
             if isOsrReaction then
                 bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsr") |> ignore
                 setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsrState") state |> ignore
@@ -281,19 +273,40 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     settlePromise child state value |> ignore
             JsHeap.undefined()
 
+        and requeueReactionTailBeforePending (globalObj: JsHeap.Value) (queue: JsHeap.Value) (start: int64) (len: int64) =
+            if start < len then
+                let pending = reactionQueue()
+                let pendingLen = JsHeap.arrayLength pending
+                let merged = JsHeap.newArray 0L
+                let mutable j = start
+                while j < len do
+                    JsHeap.arrayPush merged (JsHeap.arrayGetIndex queue j) |> ignore
+                    j <- j + 1L
+                let mutable k = 0L
+                while k < pendingLen do
+                    JsHeap.arrayPush merged (JsHeap.arrayGetIndex pending k) |> ignore
+                    k <- k + 1L
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue merged |> ignore
+                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainOsrRequeueTail") |> ignore
+                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainOsrRequeueTailLen") (len - start) |> ignore
+                scheduleReactionDrain() |> ignore
+            JsHeap.undefined()
+
         and drainPromiseReactions (_thisArg: JsHeap.Value) =
             let globalObj = ensureGlobalAliases()
-            let mutable keepDraining = true
-            while keepDraining do
+            if JsHeap.kind (JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseReactionQueue) <> JsHeap.ValueKind.undefined then
                 let queue = reactionQueue()
                 let len = JsHeap.arrayLength queue
-                if len <= 0L then
-                    keepDraining <- false
-                else
-                    JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue (JsHeap.newArray 0L) |> ignore
-                    let mutable i = 0L
-                    while i < len do
-                        runReaction (JsHeap.arrayGetIndex queue i) |> ignore
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue (JsHeap.newArray 0L) |> ignore
+                let mutable i = 0L
+                while i < len do
+                    let reaction = JsHeap.arrayGetIndex queue i
+                    if isEngineContinuationReaction reaction then
+                        requeueReactionTailBeforePending globalObj queue (i + 1L) len |> ignore
+                        runReaction reaction |> ignore
+                        i <- len
+                    else
+                        runReaction reaction |> ignore
                         i <- i + 1L
             JsHeap.undefined()
 

@@ -15,6 +15,5 @@ let callbackEnter (_timerId: int64) (_kind: int64) : int64 = failwith "QuoteLang
 let callbackLeave (_timerId: int64) : int64 = failwith "QuoteLang marker"
 let microtaskCheckpoint () : int64 = failwith "QuoteLang marker"
 let enqueueMicrotask (_callback: Js.QuoteLang.JsHeap.Value) : Js.QuoteLang.JsHeap.Value = failwith "QuoteLang marker"
-let enqueueMicrotask2 (_callback: Js.QuoteLang.JsHeap.Value) (_arg0: Js.QuoteLang.JsHeap.Value) (_arg1: Js.QuoteLang.JsHeap.Value) : Js.QuoteLang.JsHeap.Value = failwith "QuoteLang marker"
 let runForCallback () : Js.QuoteLang.JsHeap.Value = failwith "QuoteLang marker"
 let setRunForCallback (_callback: Js.QuoteLang.JsHeap.Value) : Js.QuoteLang.JsHeap.Value = failwith "QuoteLang marker"

@@ -120,15 +120,11 @@ let private addAwaitResumeDescriptors (descriptors: AwaitResumeDescriptor list) 
         | None -> ())
 
 let private tryLookupAwaitResumeDescriptor (functionName: string) (canonicalSite: Js.Compile.JsIRFrameState.AwaitSite option) =
-    let bySite =
-        match canonicalSite with
-        | Some site ->
-            match awaitResumeDescriptorsBySite.TryGetValue site.SiteId with
-            | true, descriptor -> Some descriptor
-            | _ -> None
-        | None -> None
-    match bySite with
-    | Some descriptor -> Some descriptor
+    match canonicalSite with
+    | Some site ->
+        match awaitResumeDescriptorsBySite.TryGetValue site.SiteId with
+        | true, descriptor -> Some descriptor
+        | _ -> None
     | None ->
         let byFunction =
             match awaitResumeDescriptorsByFunction.TryGetValue functionName with

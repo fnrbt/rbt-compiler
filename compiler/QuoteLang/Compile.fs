@@ -3054,12 +3054,6 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (callbackImp, _, env') = compileExpr env callbackExpr
         (HL.Builtin("microtask_enqueue", [callbackImp]), TInt64, env')
 
-    | Call(None, mi, [callbackExpr; arg0Expr; arg1Expr]) when isModuleCall "HostTimer" mi && mi.Name = "enqueueMicrotask2" ->
-        let (callbackImp, _, env') = compileExpr env callbackExpr
-        let (arg0Imp, _, env'') = compileExpr env' arg0Expr
-        let (arg1Imp, _, env''') = compileExpr env'' arg1Expr
-        (HL.Builtin("microtask_enqueue2", [callbackImp; arg0Imp; arg1Imp]), TInt64, env''')
-
     | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "runForCallback" ->
         (HL.Builtin("browser_timer_run_for_get", []), TInt64, env)
 
