@@ -1236,7 +1236,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let a = Arr.open_ arr
                 let len = Arr.length a
                 if index < len then
-                    let value = int64 (load32i (a + 8L + index * 4L))
+                    // Arr.get discriminates small (+8) vs large (+12) element base.
+                    let value = int64 (Arr.get a index)
                     if value <> 7L then 1L else 0L
                 else
                     0L
