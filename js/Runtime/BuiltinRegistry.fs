@@ -1283,6 +1283,42 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if i < len then
                     // In-bounds write: safe, slot is already allocated
                     Arr.set a i value
+                elif ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = 0xFFFFL || (i + 1L) >= 0xFFFFL then
+                    // Large layout (already large, or extending past the 16-bit small
+                    // cap). Mirrors the push large path with hole-fill up to i.
+                    let aLarge = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                    let newLen = i + 1L
+                    let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
+                    if aLarge && newLen <= curCap then
+                        let mutable zi = len
+                        while zi < i do
+                            Arr.set a zi 7
+                            zi <- zi + 1L
+                        Arr.set a i value
+                        Arr.setLength a newLen
+                    else
+                        store64i (contextBase() + plainCtxValueOff) (int64 value) |> ignore
+                        let dbl = len * 2L
+                        let c0 = if dbl > newLen then dbl else newLen
+                        let newCap = if c0 < 16L then 16L else c0
+                        let newArr = Arr.create newCap
+                        let oldArr = Arr.open_ arr
+                        let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
+                        let mutable ci = 0L
+                        while ci < len do
+                            Arr.set newArr ci (Arr.get oldArr ci)
+                            ci <- ci + 1L
+                        while ci < i do
+                            Arr.set newArr ci 7
+                            ci <- ci + 1L
+                        Arr.set newArr i valueNow
+                        Arr.setLength newArr newLen
+                        let newEnd = newArr + 12L + newCap * 4L
+                        let newAligned = (newEnd + 7L) &&& -8L
+                        allocPtrSet newAligned |> ignore
+                        store32i oldArr (int32 7L) |> ignore
+                        let newOffset = int32 (newArr - heapBase())
+                        store32i (oldArr + 4L) newOffset |> ignore
                 else
                     // Extension write: check for collision like method_arr_push
                     let writePos = a + 8L + i * 4L
@@ -1728,9 +1764,38 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 store64i (ctx + ctxValueOff) (int64 valueLive) |> ignore
             let a = Arr.open_ arrLive
             let oldLen = Arr.length a
+            let newLen = oldLen + 1L
+            let aLarge = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) = 0xFFFFL
+            if aLarge || newLen >= 0xFFFFL then
+                let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
+                if aLarge && newLen <= curCap then
+                    Arr.set a oldLen valueLive
+                    Arr.setLength a newLen
+                    mkSmi (int32 newLen)
+                else
+                    store64i (contextBase() + plainCtxValueOff) (int64 valueLive) |> ignore
+                    let dbl = oldLen * 2L
+                    let c0 = if dbl > newLen then dbl else newLen
+                    let newCap = if c0 < 16L then 16L else c0
+                    let newArr = Arr.create newCap
+                    let oldArr = Arr.open_ arrLive
+                    let valueNow = int32 (load64i (contextBase() + plainCtxValueOff))
+                    let mutable ci = 0L
+                    while ci < oldLen do
+                        Arr.set newArr ci (Arr.get oldArr ci)
+                        ci <- ci + 1L
+                    Arr.set newArr oldLen valueNow
+                    Arr.setLength newArr newLen
+                    let newEnd = newArr + 12L + newCap * 4L
+                    let newAligned = (newEnd + 7L) &&& -8L
+                    allocPtrSet newAligned |> ignore
+                    store32i oldArr (int32 7L) |> ignore
+                    let newOffset = int32 (newArr - heapBase())
+                    store32i (oldArr + 4L) newOffset |> ignore
+                    mkSmi (int32 newLen)
+            else
             let writePos = a + 8L + oldLen * 4L
             let cur = allocPtr()
-            let newLen = oldLen + 1L
             let pastEnd = a + 8L + newLen * 4L
             let aligned = (pastEnd + 7L) &&& -8L
             let allocEnd = load64i(contextBase() + allocEndOffset)

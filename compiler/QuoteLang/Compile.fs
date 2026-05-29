@@ -4450,13 +4450,23 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let aVar = Ident.gen "__arrfin_a"
         let curVar = Ident.gen "__arrfin_cur"
         let aRef = HL.Var aVar
+        let sentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
+        let smallLen16 = HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
+        let isLarge = HL.Op(ICmp(W64, Eq), [smallLen16; HL.Lit (HL.LInt sentinel)])
+        // Small layout: len in bits 16-31, capacity (smi) @+4, elements @+8.
         let len = HL.Op(IShrU W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 16L)])
         let capRaw = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt 4L)]))
         let capValue = HL.Op(IShr W64, [capRaw; HL.Lit (HL.LInt 3L)])
         let hasCap = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [capRaw; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt 1L)])
         let capBeatsLen = HL.Op(ICmp(W64, Gt), [capValue; len])
         let reserveLen = HL.If(HL.Op(IAnd W64, [hasCap; capBeatsLen]), capValue, len)
-        let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [reserveLen; HL.Lit (HL.LInt 4L)])])
+        let smallTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [reserveLen; HL.Lit (HL.LInt 4L)])])
+        // Large layout: len32 @+4, capacity (raw) @+8, elements @+12.
+        let largeLen = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
+        let largeCap = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]))
+        let largeReserve = HL.If(HL.Op(ICmp(W64, Gt), [largeCap; largeLen]), largeCap, largeLen)
+        let largeTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData); HL.Op(IMul W64, [largeReserve; HL.Lit (HL.LInt 4L)])])
+        let total = HL.If(isLarge, largeTotal, smallTotal)
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let newEnd = HL.Op(IAdd W64, [aRef; aligned])
         let bump = HL.Let([curVar], HL.Builtin("AllocPtr", []),
@@ -4476,8 +4486,20 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (lenImp, _, e5) = compileExpr e4 lenExpr
         let iVar = "__arrcopy_i"
         let endVar = "__arrcopy_len"
-        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [HL.Op(IAdd W64, [srcIdxImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 4L)])])])
-        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [HL.Op(IAdd W64, [dstIdxImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 4L)])])])
+        let srcVar = "__arrcopy_src"
+        let dstVar = "__arrcopy_dst"
+        let sBaseVar = "__arrcopy_sbase"
+        let dBaseVar = "__arrcopy_dbase"
+        let srcRef = HL.Var (Ident.gen srcVar)
+        let dstRef = HL.Var (Ident.gen dstVar)
+        let sentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
+        // Each side's element base is 8 (small) or 12 (large), per its own sentinel.
+        let baseOf (r: HL.Expr) =
+            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, r); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)]); HL.Lit (HL.LInt sentinel)]),
+                  HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData),
+                  HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.ArrayData))
+        let srcAddr = HL.Op(IAdd W64, [srcRef; HL.Op(IAdd W64, [HL.Var (Ident.gen sBaseVar); HL.Op(IMul W64, [HL.Op(IAdd W64, [srcIdxImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 4L)])])])
+        let dstAddr = HL.Op(IAdd W64, [dstRef; HL.Op(IAdd W64, [HL.Var (Ident.gen dBaseVar); HL.Op(IMul W64, [HL.Op(IAdd W64, [dstIdxImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 4L)])])])
         let copyOne = HL.Store(W32, dstAddr, HL.Load(W32, srcAddr))
         let loopBody =
             HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen iVar); HL.Var (Ident.gen endVar)]),
@@ -4485,9 +4507,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                     HL.Seq(HL.Set(Ident.gen iVar, HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); HL.Lit (HL.LInt 1L)])),
                         HL.Continue 0)),
                 HL.Break(0, []))
-        (HL.Let([Ident.gen iVar], HL.Lit (HL.LInt 0L),
-            HL.Let([Ident.gen endVar], lenImp,
-                HL.Loop(loopBody))), TInt64, e5)
+        (HL.Let([Ident.gen srcVar], srcImp,
+            HL.Let([Ident.gen dstVar], dstImp,
+                HL.Let([Ident.gen sBaseVar], baseOf srcRef,
+                    HL.Let([Ident.gen dBaseVar], baseOf dstRef,
+                        HL.Let([Ident.gen iVar], HL.Lit (HL.LInt 0L),
+                            HL.Let([Ident.gen endVar], lenImp,
+                                HL.Loop(loopBody))))))), TInt64, e5)
 
     // ========================================================================
     // Num module: HeapNumber operations
