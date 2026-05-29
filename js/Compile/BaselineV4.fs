@@ -3894,11 +3894,20 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneNotArrayLengthFastPath = buf.Position - 4
     buf.Emit(X64.shrImm Reg.RCX 16)
-    // 0xFFFF length sentinel = large array (real 32-bit length lives in the flat
-    // large layout); bail to the semantic path which reads it correctly.
+    // 0xFFFF length sentinel = large array; real 32-bit length is in the flat
+    // large layout (+4). Jump to the inline large length path below.
     buf.Emit(X64.cmpImm32 Reg.RCX 0xFFFF)
     buf.Emit(X64.jeRel32 0)
     let jeArrayLengthSentinel = buf.Position - 4
+    // Small array: length already in RCX.
+    buf.Emit(X64.shlImm Reg.RCX 3)
+    buf.Emit(X64.orImm32 Reg.RCX 1)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RCX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    // Large array: read 32-bit length from the flat layout (+4), smi-encode.
+    patchRel32 buf jeArrayLengthSentinel buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
     buf.Emit(X64.shlImm Reg.RCX 3)
     buf.Emit(X64.orImm32 Reg.RCX 1)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RCX)
@@ -3906,7 +3915,6 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     let notArrayLengthFastPath = buf.Position
     patchRel32 buf jneNotArrayLengthFastPath notArrayLengthFastPath
-    patchRel32 buf jeArrayLengthSentinel notArrayLengthFastPath
     buf.Emit(X64.cmpImm32 Reg.RDX 1)
     buf.Emit(X64.jneRel32 0)
     let jneNotStringLengthFastPath = buf.Position - 4
@@ -5075,11 +5083,12 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     // length = (header >> 16) & 0xFFFF
     buf.Emit(X64.shrImm Reg.RCX 16)
     buf.Emit(andImm32 Reg.RCX 0xFFFF)
-    // 0xFFFF sentinel = large array (flat layout, elements @ +12); bail to the
-    // generic obj_get_by_val which reads the large layout correctly.
+    // 0xFFFF sentinel = large array (flat layout: len32 @ +4, elements @ +12);
+    // jump to the inline large fast path below.
     buf.Emit(X64.cmpImm32 Reg.RCX 0xFFFF)
     buf.Emit(X64.jeRel32 0)
-    slowPatches.Add(buf.Position - 4)
+    let jeLargeRead = buf.Position - 4
+    // --- Small array fast path (elements @ +8). ---
     // idx = rsi >> 3 (signed)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)
@@ -5093,6 +5102,21 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     slowPatches.Add(buf.Position - 4)
     // load element at R8 + RAX*4 + 8 (32-bit, zero-extends)
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RAX 4 8y)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    // --- Large array inline fast path (len32 @ +4, elements @ +12). ---
+    patchRel32 buf jeLargeRead buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)        // RCX = len32
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(X64.sarImm Reg.RAX 3)                      // idx
+    buf.Emit(X64.cmpImm32 Reg.RAX 0)
+    buf.Emit(X64.jlRel32 0)
+    slowPatches.Add(buf.Position - 4)
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jgeRel32 0)
+    slowPatches.Add(buf.Position - 4)
+    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RAX 4 12y)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -5255,9 +5279,12 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     slowPatch ()
     buf.Emit(X64.shrImm Reg.RCX 16)
     buf.Emit(andImm32 Reg.RCX 0xFFFF)
-    // 0xFFFF sentinel = large array (flat layout); bail to obj_set_by_val.
+    // 0xFFFF sentinel = large array (flat layout: len32 @ +4, elements @ +12);
+    // jump to the inline large write path below.
     buf.Emit(X64.cmpImm32 Reg.RCX 0xFFFF)
-    buf.Emit(X64.jeRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.Emit(X64.jeRel32 0)
+    let jeLargeWrite = buf.Position - 4
+    // --- Small array write (elements @ +8). ---
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)
     buf.Emit(X64.cmpImm32 Reg.RAX 0)
@@ -5267,6 +5294,19 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     // Store 32-bit value at R8 + RAX*4 + 8
     buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.RAX 4 8y Reg.RDX)
     // Push value as the assignment result.
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    // --- Large array inline write (len32 @ +4, elements @ +12). ---
+    patchRel32 buf jeLargeWrite buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    buf.Emit(X64.cmpImm32 Reg.RAX 0)
+    buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
+    buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.RAX 4 12y Reg.RDX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
