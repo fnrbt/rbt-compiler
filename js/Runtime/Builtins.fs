@@ -1669,8 +1669,16 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         startOff <- 8L
                         scanCount <- if slotCount > 0L then slotCount - 1L else 0L
                     elif tag = 4L then
-                        startOff <- 4L
-                        scanCount <- slotCount + 1L
+                        // Small array: length in header bits 16-31, scan companion(+4)
+                        // + elements(+8). Large array (length bits == 0xFFFF sentinel):
+                        // flat layout with raw length@+4 and capacity@+8 (not heap refs,
+                        // skipped), elements@+12.
+                        if slotCount = 0xFFFFL then
+                            startOff <- 12L
+                            scanCount <- (int64 (load32i (scanPtr + 4L))) &&& 0x7FFFFFFFL
+                        else
+                            startOff <- 4L
+                            scanCount <- slotCount + 1L
                     elif tag = 5L then
                         startOff <- 4L
                         scanCount <- 1L

@@ -3894,6 +3894,11 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneNotArrayLengthFastPath = buf.Position - 4
     buf.Emit(X64.shrImm Reg.RCX 16)
+    // 0xFFFF length sentinel = large array (real 32-bit length lives in the flat
+    // large layout); bail to the semantic path which reads it correctly.
+    buf.Emit(X64.cmpImm32 Reg.RCX 0xFFFF)
+    buf.Emit(X64.jeRel32 0)
+    let jeArrayLengthSentinel = buf.Position - 4
     buf.Emit(X64.shlImm Reg.RCX 3)
     buf.Emit(X64.orImm32 Reg.RCX 1)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RCX)
@@ -3901,6 +3906,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     let notArrayLengthFastPath = buf.Position
     patchRel32 buf jneNotArrayLengthFastPath notArrayLengthFastPath
+    patchRel32 buf jeArrayLengthSentinel notArrayLengthFastPath
     buf.Emit(X64.cmpImm32 Reg.RDX 1)
     buf.Emit(X64.jneRel32 0)
     let jneNotStringLengthFastPath = buf.Position - 4
@@ -5069,6 +5075,11 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     // length = (header >> 16) & 0xFFFF
     buf.Emit(X64.shrImm Reg.RCX 16)
     buf.Emit(andImm32 Reg.RCX 0xFFFF)
+    // 0xFFFF sentinel = large array (flat layout, elements @ +12); bail to the
+    // generic obj_get_by_val which reads the large layout correctly.
+    buf.Emit(X64.cmpImm32 Reg.RCX 0xFFFF)
+    buf.Emit(X64.jeRel32 0)
+    slowPatches.Add(buf.Position - 4)
     // idx = rsi >> 3 (signed)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)
@@ -5244,6 +5255,9 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     slowPatch ()
     buf.Emit(X64.shrImm Reg.RCX 16)
     buf.Emit(andImm32 Reg.RCX 0xFFFF)
+    // 0xFFFF sentinel = large array (flat layout); bail to obj_set_by_val.
+    buf.Emit(X64.cmpImm32 Reg.RCX 0xFFFF)
+    buf.Emit(X64.jeRel32 0); slowPatches.Add(buf.Position - 4)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)
     buf.Emit(X64.cmpImm32 Reg.RAX 0)

@@ -4424,13 +4424,23 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 HL.Lit (HL.LInt 4L),
                 countRef)
         let capSmi = HL.Op(IOr W64, [HL.Op(IShl W64, [cap; HL.Lit (HL.LInt 3L)]); HL.Lit (HL.LInt 1L)])
-        // header = tag(4) | magic(0x42<<8) | (count << 16)
-        let header = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4204L); HL.Op(IShl W64, [countRef; HL.Lit (HL.LInt 16L)])])
+        let sentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
+        let vRef = HL.Var v
+        // Small: header = tag(4)|magic(0x42<<8)|(count<<16); companion@+4 = capSmi.
+        let smallHeader = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4204L); HL.Op(IShl W64, [countRef; HL.Lit (HL.LInt 16L)])])
+        let smallInit =
+            HL.Seq(HL.Store(W32, vRef, smallHeader),
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt 4L)]), capSmi), vRef))
+        // Large (count >= sentinel): header length bits = sentinel; full len32@+4
+        // (transient, set by setLength); raw capacity@+8; elements@+12.
+        let largeHeader = HL.Lit (HL.LInt (0x4204L ||| (sentinel <<< 16)))
+        let largeInit =
+            HL.Seq(HL.Store(W32, vRef, largeHeader),
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]), countRef),
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]), cap), vRef)))
         (HL.Let([countVar], countImp,
             HL.Let([v], HL.Builtin("AllocPtr", []),
-            HL.Seq(HL.Store(W32, HL.Var v, header),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [HL.Var v; HL.Lit (HL.LInt 4L)]), capSmi),
-                    HL.Var v)))), TInt64, env')
+                HL.If(HL.Op(ICmp(W64, Ge), [countRef; HL.Lit (HL.LInt sentinel)]), largeInit, smallInit))), TInt64, env')
 
     // Arr.finish: int64 → int64 (reserve capacity, bump alloc, return offset)
     // Only bumps alloc pointer forward — never backward.  This prevents arr_push
