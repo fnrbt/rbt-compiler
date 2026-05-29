@@ -19,19 +19,25 @@ let objectAllocationAlignmentMask = objectAllocationAlignment - 1
 [<Literal>]
 let MAX_SLOTS = 256
 
-/// Calculate object size for a given number of slots
-let hiddenStorageSlotCount = 1
+/// Calculate object size for a given number of slots.
+/// Two trailing value slots are reserved, in order: the dynamic-property-map
+/// reference, then the engine-private hidden-storage reference.
+let reservedSlotCount = 2
+let hiddenStorageSlotCount = reservedSlotCount  // back-compat alias
 
 let storageSlotCount (publicSlotCount: int) =
-    publicSlotCount + hiddenStorageSlotCount
+    publicSlotCount + reservedSlotCount
 
 let publicSlotCapacityFromGcSlotCount (gcSlotCount: int) =
-    // gcSlotCount includes shape id plus value slots. One value slot is reserved
-    // for the engine-private hidden-storage reference.
-    max 0 (gcSlotCount - 2)
+    // gcSlotCount includes shape id plus value slots. Two value slots are reserved
+    // (dynamic-map ref, then hidden-storage ref).
+    max 0 (gcSlotCount - 3)
+
+let dynMapSlotIndexFromGcSlotCount (gcSlotCount: int) =
+    publicSlotCapacityFromGcSlotCount gcSlotCount
 
 let hiddenStorageSlotIndexFromGcSlotCount (gcSlotCount: int) =
-    publicSlotCapacityFromGcSlotCount gcSlotCount
+    publicSlotCapacityFromGcSlotCount gcSlotCount + 1
 
 let objectSize (publicSlotCount: int) =
     HEADER_SIZE + storageSlotCount publicSlotCount * SLOT_SIZE

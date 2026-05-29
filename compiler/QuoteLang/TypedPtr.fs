@@ -441,14 +441,19 @@ module JsObject =
         let slots = gcSlotCount hdr
         if slots > 0L then slots - 1L else 0L
 
-    /// Public property slots. The last value slot is engine-private hidden storage.
+    /// Public property slots. The final two value slots are reserved, in order:
+    /// the dynamic-map reference, then the engine-private hidden-storage reference.
     let inline publicSlotCapacity (hdr: Ptr<JsObjectHeader>) : int64 =
         let valueSlots = valueSlotCount hdr
-        if valueSlots > 0L then valueSlots - 1L else 0L
+        if valueSlots > 1L then valueSlots - 2L else 0L
+
+    /// Per-object dynamic-property map reference slot (0 = no dynamic props yet).
+    let inline dynMapSlot (hdr: Ptr<JsObjectHeader>) : Ptr<JsObjectSlot> =
+        tailPtr<JsObjectHeader, JsObjectSlot> hdr (publicSlotCapacity hdr)
 
     /// Engine-private hidden-storage reference slot.
     let inline hiddenStorageSlot (hdr: Ptr<JsObjectHeader>) : Ptr<JsObjectSlot> =
-        tailPtr<JsObjectHeader, JsObjectSlot> hdr (publicSlotCapacity hdr)
+        tailPtr<JsObjectHeader, JsObjectSlot> hdr (publicSlotCapacity hdr + 1L)
 
     /// Get pointer to object public slot i.
     let inline slotPtr (hdr: Ptr<JsObjectHeader>) (i: int64) : Ptr<JsObjectSlot> =
