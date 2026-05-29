@@ -10056,6 +10056,11 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createPromiseGetValueAnyBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createObjGetAccessorSetterBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetAccessorSetterBuiltin ctxAddr) 3 |> ignore
+    // Dict-mode builtins must be compiled before objGetShapeChain (read) and the
+    // objSetNamedObjectProp* write chain, which reference them.
+    compileSingleBuiltin jit (createObjDictGetBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjDictInsertBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjDictConvertBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetShapeChainBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjGetShapeOwnBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjGetProtoByNameBuiltin ctxAddr) 3 |> ignore
