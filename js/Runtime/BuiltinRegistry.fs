@@ -53,6 +53,9 @@ type CompiledBuiltin = {
 /// Using Dictionary instead of Map because MethodInfo doesn't support comparison
 let private builtinsByMethod = Dictionary<MethodInfo, CompiledBuiltin>()
 let mutable private builtinsByName: Map<string, CompiledBuiltin> = Map.empty
+/// JS_PERFMAP: full (label, absoluteAddress) table of the CPS-compiled builtin
+/// batch, captured at cold compile time.  Empty under a hot snapshot.
+let mutable private builtinBatchPerfSymbols : (string * int64) list = []
 let mutable private jit: JitCompiler option = None
 let mutable private backend: IBackend option = None
 let mutable private initialized = false
@@ -197,6 +200,13 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     let tCodegen = sw.ElapsedMilliseconds
     let codeBase = jitCompiler.WriteCode(code)
     let tWrite = sw.ElapsedMilliseconds
+    // JS_PERFMAP: retain the full per-label offset table of the CPS-compiled
+    // builtin batch.  getAllNames() exposes only top-level builtins; the bulk of
+    // hot runtime code lives in internal helper labels captured only here (and
+    // only on a cold compile — under a hot snapshot the batch is loaded, not
+    // recompiled, so profile cold for full builtin symbolization).
+    builtinBatchPerfSymbols <-
+        [ for KeyValue(label, off) in labelOffsets -> (label, int64 codeBase + int64 off) ]
     if profile then
         eprintfn
             "[builtin-compile] pending funcs=%d prep=%dms cps=%dms linearity=%dms lower=%dms codegen=%dms write=%dms total=%dms code=%d labels=%d"
@@ -9551,3 +9561,49 @@ let isBuiltin (name: string) : bool =
 /// Get all builtin names
 let getAllNames () : string list =
     builtinsByName |> Map.toList |> List.map fst
+
+/// Env-gated (`JS_PERFMAP=1`): append per-builtin symbol ranges to the
+/// `/tmp/perf-<pid>.map` file that `perf` consults for JIT symbol resolution
+/// (the same file `DOTNET_PerfMapEnabled` writes managed methods into).
+/// Builtins are CPS-compiled into the shared JIT region, so without this every
+/// `ic_slow_get`/shape/property-helper sample shows up as a raw `memfd:jit`
+/// address indistinguishable from generated JS code.  Sizes are reconstructed
+/// from the gap to the next builtin entry (contiguous within the batch).
+/// Extra JS-function (name, address) symbols contributed by the compiler at
+/// runtime; wired up by `Js.Compile.BaselineV4` to avoid a layer dependency.
+let mutable extraPerfMapSymbols : unit -> (string * int64) list = fun () -> []
+
+let dumpPerfMap () =
+    try
+        let builtinEntries =
+            builtinsByName
+            |> Map.toList
+            |> List.choose (fun (n, b) -> if b.Address > 0L then Some ("B_" + n, b.Address) else None)
+        // Full internal-helper labels of the CPS-compiled builtin batch (cold only).
+        let batchEntries =
+            builtinBatchPerfSymbols
+            |> List.choose (fun (n, a) -> if a > 0L then Some ("BR_" + n, a) else None)
+        let jsEntries =
+            extraPerfMapSymbols ()
+            |> List.filter (fun (_, a) -> a > 0L)
+        let entries =
+            builtinEntries @ batchEntries @ jsEntries
+            |> List.distinctBy snd
+            |> List.sortBy snd
+            |> List.toArray
+        let pid = System.Diagnostics.Process.GetCurrentProcess().Id
+        let path = sprintf "/tmp/perf-%d.map" pid
+        use w = new System.IO.StreamWriter(path, true)
+        for i in 0 .. entries.Length - 1 do
+            let (name, addr) = entries.[i]
+            let size =
+                if i + 1 < entries.Length then
+                    let (_, next) = entries.[i + 1]
+                    let d = next - addr
+                    if d > 0L && d < 1_000_000L then d else 4096L
+                else 4096L
+            w.WriteLine(sprintf "%x %x %s" addr size name)
+        eprintfn "[perfmap] wrote %d symbols (%d builtin, %d batch, %d js) to %s"
+            entries.Length builtinEntries.Length batchEntries.Length jsEntries.Length path
+    with ex ->
+        eprintfn "[perfmap] failed: %s" ex.Message

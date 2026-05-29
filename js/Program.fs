@@ -954,6 +954,9 @@ let private valueBitsToString (bits: int64) =
     let thunk = getProgramValueStringThunk jit
     runProgramStringThunk "program-value-to-string" thunk [| bits |]
 
+/// Public decoder for diagnostics (e.g. perf counter hot-name dumps in the browse path).
+let valueBitsToStringPublic (bits: int64) = valueBitsToString bits
+
 let private describeJsExceptionBits (bits: int64) =
     let jit = ensureJitInitialized()
     let thunk = getProgramExceptionStringThunk jit
@@ -1041,6 +1044,16 @@ let runHiddenShapeSelfTestForTesting () =
 let private runBits (code: string) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
+    let perfMap = System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1"
+    if perfMap then
+        Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- Js.Compile.Compile.perfMapSymbols
+        Js.Compile.BaselineV4.recordCodeBlockForPerfMap <- Some Js.Compile.Compile.recordExternalCodeBlock
+    let countBuiltins = System.Environment.GetEnvironmentVariable("JS_BUILTIN_COUNTERS") = "1"
+    let mutable shapeCountBefore = 0L
+    if countBuiltins then
+        Js.Runtime.Builtins.resetBuiltinPerfCounters()
+        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
+        shapeCountBefore <- Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
     withBaselineExecutionTimeout (sprintf "run len=%d" code.Length) (fun () ->
     let func = compileWithFunctions jit code
     syncCoreGlobalsToGlobalThis ()
@@ -1060,6 +1073,18 @@ let private runBits (code: string) : int64 =
     if abortFT > 0L || typeErrors > 0L || typeErrorAborts > 0L || throws > 0L then
         eprintfn "[post-run] icAbortFallthroughs=%d throwWithUnwind=%d typeErrors=%d typeErrorAborts=%d" abortFT throws typeErrors typeErrorAborts
     raisePendingJsException label
+    if perfMap then Js.Runtime.BuiltinRegistry.dumpPerfMap()
+    if countBuiltins then
+        let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
+        let shapeCountAfter = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        eprintfn "[builtin-counters] icSlowGet=%d objGetByName=%d objGetPropFlags=%d objSetProp=%d getLength=%d shapeDelta=%d"
+            c.IcSlowGet c.ObjGetByName c.ObjGetPropFlags c.ObjSetProp c.GetLength (shapeCountAfter - shapeCountBefore)
+        let decode bits = if bits = 0L then "<none>" else try valueBitsToString bits with _ -> sprintf "0x%X" bits
+        eprintfn "[obj-get-by-name hot names] 0:%s=%d 1:%s=%d 2:%s=%d 3:%s=%d"
+            (decode c.HotName0Bits) c.HotName0Count
+            (decode c.HotName1Bits) c.HotName1Count
+            (decode c.HotName2Bits) c.HotName2Count
+            (decode c.HotName3Bits) c.HotName3Count
     result))
 
 /// Run JavaScript code and stringify the result inside GC-mode QuoteLang.

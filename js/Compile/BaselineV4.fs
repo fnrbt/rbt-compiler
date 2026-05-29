@@ -198,6 +198,11 @@ type private BaselineV4LazyCompileDelegate = delegate of int32 * nativeint -> un
 type private BaselineV4GcTrampolineFunc = delegate of int64 * int64 -> int64
 
 let private pendingLazyFunctions = Dictionary<int, PendingLazyFunction>()
+/// JS_PERFMAP: optional sink to register a B4-compiled function's
+/// (codeBase, size, labelOffsets) for the perf symbol map.  Set by the host
+/// after compile-layer init to avoid a module-order dependency on
+/// Js.Compile.Compile.  None = perfmap disabled (no overhead on the hot path).
+let mutable recordCodeBlockForPerfMap : (int64 -> int -> Map<string, int> -> unit) option = None
 let mutable private baselineV4LazyCompileDelegate: BaselineV4LazyCompileDelegate = null
 let mutable private baselineV4LazyCompileHandle: System.Runtime.InteropServices.GCHandle option = None
 let mutable private installLazyStubsImpl: JitCompiler -> ResizeArray<string * int> -> unit = fun _ _ -> ()
@@ -3857,9 +3862,27 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     // use the slow builtin path.
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.addRegReg Reg.R8 Reg.R14)                // R8 = abs(obj)
-    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+
+    // Follow forwarding headers (heap tag 7).  Arrays grown via `push` relocate
+    // and leave a forwarding header at the old location while the holding
+    // variable keeps the stale pointer; without this every read on such an
+    // array bails to the obj_get_by_name slow builtin (measured ~100x slower
+    // for `.length`).  obj_get_by_name/fn_apply already follow forwarding; the
+    // inline IC must too.  Loop to chase multi-hop chains.  Updates RDI so the
+    // ic_slow_get slow path also sees the resolved object.
+    let fwdLoopPos = buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)          // RCX = header word
     buf.Emit(X64.movRegReg Reg.RDX Reg.RCX)
-    buf.Emit(andImm32 Reg.RDX 0xFF)
+    buf.Emit(andImm32 Reg.RDX 0xFF)                       // RDX = heap tag
+    buf.Emit(X64.cmpImm32 Reg.RDX 7)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotForwardedPatch = buf.Position - 4
+    buf.Emit([| 0x4Duy; 0x63uy; 0x58uy; 0x04uy |])        // movsxd r11, [r8+4] (forwarded offset)
+    buf.Emit(X64.movRegReg Reg.RDI Reg.R11)               // live obj offset
+    buf.Emit(X64.movRegReg Reg.R8 Reg.R11)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)                // R8 = abs(live obj)
+    buf.Emit(X64.jmpRel32 (fwdLoopPos - (buf.Position + 5)))
+    patchRel32 buf jneNotForwardedPatch buf.Position
 
     // Arrays and strings do not use ordinary object shapes, but `length` is a
     // dominant hot read on large bundles. Keep all other receivers on the
@@ -5022,10 +5045,25 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     // abs(obj) in R8, header in ECX
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    // Follow forwarding headers (heap tag 7): arrays grown via push relocate and
+    // leave a forwarding header at the old location; without this arr[i] on such
+    // an array bails to the generic obj_get_by_val (~13x slower). See
+    // compileNamedReadICWord. Leaves RAX = live heap tag, RCX = live header,
+    // R8 = abs(live), RDI = live offset.
+    let fwdLoopPos = buf.Position
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
-    // header low byte = heap tag; must be 4 (Array)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
     buf.Emit(andImm32 Reg.RAX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RAX 7)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotForwardedPatch = buf.Position - 4
+    buf.Emit([| 0x4Duy; 0x63uy; 0x58uy; 0x04uy |])        // movsxd r11, [r8+4]
+    buf.Emit(X64.movRegReg Reg.RDI Reg.R11)
+    buf.Emit(X64.movRegReg Reg.R8 Reg.R11)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(X64.jmpRel32 (fwdLoopPos - (buf.Position + 5)))
+    patchRel32 buf jneNotForwardedPatch buf.Position
+    // header low byte = heap tag; must be 4 (Array)
     buf.Emit(X64.cmpImm32 Reg.RAX 4)
     slowPatch ()
     // length = (header >> 16) & 0xFFFF
@@ -5185,9 +5223,23 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     slowPatch ()
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    // Follow forwarding headers (heap tag 7) so element writes to push-grown
+    // (relocated) arrays hit this inline store instead of bailing to the generic
+    // obj_set_by_val. See compileNamedReadICWord. RDX holds the value; use
+    // RAX/RCX/R11 as scratch. Leaves RAX = live tag, RCX = live header.
+    let fwdLoopPosW = buf.Position
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
     buf.Emit(andImm32 Reg.RAX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RAX 7)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotForwardedPatchW = buf.Position - 4
+    buf.Emit([| 0x4Duy; 0x63uy; 0x58uy; 0x04uy |])        // movsxd r11, [r8+4]
+    buf.Emit(X64.movRegReg Reg.RDI Reg.R11)
+    buf.Emit(X64.movRegReg Reg.R8 Reg.R11)
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+    buf.Emit(X64.jmpRel32 (fwdLoopPosW - (buf.Position + 5)))
+    patchRel32 buf jneNotForwardedPatchW buf.Position
     buf.Emit(X64.cmpImm32 Reg.RAX 4)
     slowPatch ()
     buf.Emit(X64.shrImm Reg.RCX 16)
@@ -6433,6 +6485,9 @@ let private binaryBuiltinSmiFastPath = function
     | "js_sub_slow"  -> Some emitSmiSmiSubFastPath
     | "jsLessThan"   -> Some emitSmiSmiLtFastPath
     | "strictEqual"  -> Some emitSmiSmiStrictEqFastPath
+    // For two smis, `==`/`!=` are identical to `===`/`!==` (both numeric value
+    // compare; smis are never NaN). Non-smi operands fall through to loose_eq.
+    | "loose_eq"     -> Some emitSmiSmiStrictEqFastPath
     | "js_bitand"    -> Some emitSmiSmiBitAndFastPath
     | "js_bitor"     -> Some emitSmiSmiBitOrFastPath
     | "js_bitxor"    -> Some emitSmiSmiBitXorFastPath
@@ -8314,6 +8369,9 @@ and private compileFunctionBodyIntoSlot
     let patches = List.ofSeq emitter.Patches
     let addr, writeTicks =
         measureTicks profileEnabled (fun () -> int64 (jit.WriteCodeWithPatches(code, patches)))
+    match recordCodeBlockForPerfMap with
+    | Some sink -> sink addr code.Length (Map.ofList [ emitter.FunctionName, 0 ])
+    | None -> ()
     profile
     |> Option.iter (fun p ->
         p.NestedFunctionCount <- p.NestedFunctionCount + 1

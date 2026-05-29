@@ -606,6 +606,13 @@ let private registerCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: M
 let recordExternalCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: Map<string, int>) =
     registerCodeBlock codeBase codeSize labelOffsets
 
+/// JS_PERFMAP support: flatten every registered code block into (symbolName,
+/// absoluteAddress) pairs so the perf symbol map can name generated JS code.
+let perfMapSymbols () : (string * int64) list =
+    [ for (codeBase, _, labels) in allCodeBlocks do
+        for KeyValue(label, off) in labels do
+            yield ("JS_" + label, codeBase + int64 off) ]
+
 let private dumpLinearityAwaitResumeMap (phase: string) (linearProg: Linearity.LProgram) =
     let infos = Linearity.collectAwaitResumeInfos linearProg
     if not infos.IsEmpty then
@@ -2406,6 +2413,7 @@ let private compileLowProgramModule (jit: JitCompiler) (prog: Low.Program) =
         let backend = X64Backend() :> IBackend
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) prog true
         let codeBase = jit.WriteCode(code)
+        registerCodeBlock (int64 codeBase) code.Length labelOffsets
         (codeBase, labelOffsets, code.Length)
     )
 
