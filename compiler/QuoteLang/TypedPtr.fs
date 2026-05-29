@@ -394,9 +394,18 @@ module Offsets =
     // Object layout: [packed][shapeId][slots...]. Prefer JsObject.slotPtr.
     let ObjectSlots = 8L       // Offset to first slot
 
-    // Array layout: [packed:4 = tag:8|magic:8|length:16][companion:4][elements...]
+    // Small array layout: [packed:4 = tag:8|magic:8|length:16][companion:4][elements...]
     let ArrayLength = 0L       // Length is packed in header word (bits 16-31)
     let ArrayData = 8L         // Offset to array elements (after companion)
+
+    // Large array layout (SAME heap tag 4, discriminated by the small-length
+    // field == LargeArrayLengthSentinel): [packed:4][length:4 full-32-bit]
+    // [capacity:4][elements...]. Used once an array passes the 16-bit small cap.
+    // Single source of truth so the layout lives in one place.
+    let LargeArrayLengthSentinel = 0xFFFFL  // packed bits 16-31 == this => large
+    let LargeArrayLength = 4L                // full 32-bit element count
+    let LargeArrayCapacity = 8L              // element capacity (raw int32)
+    let LargeArrayData = 12L                 // offset to first element
 
     // Number layout: [tag:4][float64:8]
     let NumberBits = 4L        // Offset to float64 bits

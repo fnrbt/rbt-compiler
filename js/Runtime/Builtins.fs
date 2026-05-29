@@ -1669,8 +1669,16 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         startOff <- 8L
                         scanCount <- if slotCount > 0L then slotCount - 1L else 0L
                     elif tag = 4L then
-                        startOff <- 4L
-                        scanCount <- slotCount + 1L
+                        // Small array: length in header bits 16-31, scan companion(+4)
+                        // + elements(+8). Large array (length bits == 0xFFFF sentinel):
+                        // flat layout with raw length@+4 and capacity@+8 (not heap refs,
+                        // skipped), elements@+12.
+                        if slotCount = 0xFFFFL then
+                            startOff <- 12L
+                            scanCount <- (int64 (load32i (scanPtr + 4L))) &&& 0x7FFFFFFFL
+                        else
+                            startOff <- 4L
+                            scanCount <- slotCount + 1L
                     elif tag = 5L then
                         startOff <- 4L
                         scanCount <- 1L
@@ -2180,8 +2188,12 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             else 0L
                         else 0L
                     let oldHeader = int64 (load32i rawAbsPtr)
-                    let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
-                    store32i rawAbsPtr (int32 newHeader) |> ignore
+                    // Large array (length-field sentinel set): length is the 32-bit
+                    // field at +4. Small: packed bits 16-31.
+                    if ((oldHeader >>> 16) &&& 0xFFFFL) = 0xFFFFL then
+                        store32i (rawAbsPtr + 4L) (int32 newLen) |> ignore
+                    else
+                        store32i rawAbsPtr (int32 ((oldHeader &&& 0xFFFFL) ||| (newLen <<< 16))) |> ignore
                     value
                 else
                 // Parse numeric index
@@ -2196,6 +2208,42 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     else valid <- 0L
                     pi <- pi + 1L
                 if valid = 1L then
+                    if (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL then
+                        // Large flat layout (len32@+4, cap@+8, elems@+12). Mirrors the
+                        // small path below but layout-aware, via the discriminating Arr.*.
+                        let arrLenL = int64 (load32i (rawAbsPtr + 4L))
+                        let curCapL = int64 (load32i (rawAbsPtr + 8L))
+                        let newLenL = if idx + 1L > arrLenL then idx + 1L else arrLenL
+                        if idx < arrLenL then
+                            Arr.set rawAbsPtr idx (int32 value)
+                        elif newLenL <= curCapL then
+                            let mutable zi = arrLenL
+                            while zi < idx do
+                                Arr.set rawAbsPtr zi 7
+                                zi <- zi + 1L
+                            Arr.set rawAbsPtr idx (int32 value)
+                            Arr.setLength rawAbsPtr newLenL
+                        else
+                            let dbl = arrLenL * 2L
+                            let c0 = if dbl > newLenL then dbl else newLenL
+                            let newCapL = if c0 < 16L then 16L else c0
+                            let newArrL = Arr.create newCapL
+                            let mutable ci = 0L
+                            while ci < arrLenL do
+                                Arr.set newArrL ci (Arr.get rawAbsPtr ci)
+                                ci <- ci + 1L
+                            while ci < idx do
+                                Arr.set newArrL ci 7
+                                ci <- ci + 1L
+                            Arr.set newArrL idx (int32 value)
+                            Arr.setLength newArrL newLenL
+                            let newEndL = newArrL + 12L + newCapL * 4L
+                            let newAlignedL = (newEndL + 7L) &&& -8L
+                            store64i (ctxAddr + allocPtrOffset) newAlignedL |> ignore
+                            store32i rawAbsPtr (int32 7L) |> ignore
+                            store32i (rawAbsPtr + 4L) (int32 (newArrL - QMarkers.heapBase())) |> ignore
+                        value
+                    else
                     // Numeric index: write element
                     let arrLen = (int64 (load32i rawAbsPtr)) >>> 16
                     if idx < arrLen then
@@ -7063,8 +7111,11 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                     else 0L
                 let arrAbs = Arr.open_ (int32 objBits)
                 let oldHeader = int64 (load32i arrAbs)
-                let newHeader = (oldHeader &&& 0xFFFFL) ||| (newLen <<< 16)
-                store32i arrAbs (int32 newHeader) |> ignore
+                // Large array (length-field sentinel): length is the 32-bit field @+4.
+                if ((oldHeader >>> 16) &&& 0xFFFFL) = 0xFFFFL then
+                    store32i (arrAbs + 4L) (int32 newLen) |> ignore
+                else
+                    store32i arrAbs (int32 ((oldHeader &&& 0xFFFFL) ||| (newLen <<< 16))) |> ignore
                 newValue
             let setArrayNamedProperty (objBits: int64) (nameBits: int64) (newValue: int64) =
                 let mutable arrAbs = toAbsolute (int32 objBits)
@@ -7074,6 +7125,13 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                     arrAbs <- toAbsolute (int32 fwd)
                     arrTag <- int64 (load32i arrAbs) &&& 0xFFL
                 if arrTag <> 4L then
+                    newValue
+                elif (((int64 (load32i arrAbs)) >>> 16) &&& 0xFFFFL) = 0xFFFFL then
+                    // Large arrays use slot +4/+8 for length/capacity (no companion
+                    // slot), so the small companion-expando path would corrupt them.
+                    // Expando named properties on >64k arrays are vanishingly rare;
+                    // route them to the dynamic property store instead of corrupting.
+                    dyn_prop_set_direct objBits nameBits newValue |> ignore
                     newValue
                 else
                     let companionRaw = int64 (load32i(arrAbs + 4L))
