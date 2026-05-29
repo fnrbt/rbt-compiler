@@ -2976,6 +2976,12 @@ let createObjGetShapeOwnBuiltin (ctxAddr: int64) : Builtin =
                 3L
             else
                 let shapeId = int64 (load32i(curAbs + 4L))
+                if (shapeId &&& 4L) <> 0L then
+                    // Dict-mode object (e.g. a function companion that grew past
+                    // the threshold): own-property lookup goes through the bucket
+                    // table. objDictGet sets PropertyLookupFound for us.
+                    objDictGet (curAbs - hb) nameStr
+                else
                 let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
                 let propCount = int64 (load32i descHdr)
                 let mutable found = 3L
