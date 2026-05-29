@@ -63,13 +63,12 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             if usable prototype then prototype else JsHeap.null_()
 
         and messageQueue () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.messageChannelQueue
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.messageChannelQueue
             if usable existing then
                 existing
             else
                 let queue = JsHeap.newArray 0L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.messageChannelQueue queue |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.messageChannelQueue queue |> ignore
                 queue
 
         and makeMessageEvent (data: JsHeap.Value) (target: JsHeap.Value) =
@@ -94,7 +93,7 @@ let messageGlobalsQuotation : Expr<JsHeap.Value> =
             let queue = messageQueue()
             let len = JsHeap.arrayLength queue
             setDebugCounterKey (JsHeap.nameLiteral "__messageDebugDrainLastLen") len |> ignore
-            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.messageChannelQueue (JsHeap.newArray 0L) |> ignore
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.messageChannelQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
                 let record = JsHeap.arrayGetIndex queue i

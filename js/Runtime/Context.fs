@@ -408,6 +408,8 @@ module ContextOffsets =
     let DomScriptDidLoadHandler = Js.IR.RuntimeContextLayout.DomScriptDidLoadHandler
     let TimerRunForFunction = Js.IR.RuntimeContextLayout.TimerRunForFunction
     let WebRtcDispatchHandler = 856L
+    let RuntimeContextHeapSlotsBase = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+    let RuntimeContextHeapSlotCount = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotCount
 /// Catch frame layout offsets (stack-allocated)
 module CatchFrameOffsets =
     let PreviousHandler = 0L   // Previous handler frame or 0

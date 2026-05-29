@@ -56,6 +56,7 @@ type CTerm =
 
 type CBlock = {
     Insns: ResizeArray<CInstr>
+    BlockRefs: ResizeArray<int>
     mutable Term: CTerm option
 }
 
@@ -80,7 +81,7 @@ type private LowerCtx = {
 
 let private newBlock (ctx: LowerCtx) =
     let idx = ctx.Blocks.Count
-    ctx.Blocks.Add({ Insns = ResizeArray(); Term = None })
+    ctx.Blocks.Add({ Insns = ResizeArray(); BlockRefs = ResizeArray(); Term = None })
     idx
 
 let private newDeadBlock (ctx: LowerCtx) = newBlock ctx
@@ -89,6 +90,11 @@ let private appendInstr (ctx: LowerCtx) (blockIdx: int) (instr: CInstr) =
     let block = ctx.Blocks.[blockIdx]
     if block.Term.IsSome then
         failwithf "Cannot emit after block terminated in %s" ctx.FuncName
+    match instr with
+    | CCallLabel target
+    | CLeaLabel(_, target) ->
+        block.BlockRefs.Add(target)
+    | _ -> ()
     block.Insns.Add(instr)
 
 let private setTerm (ctx: LowerCtx) (blockIdx: int) (term: CTerm) =
@@ -374,10 +380,8 @@ let private blockPlacement (func: CFunc) : BlockOrder =
                 order.Add(idx)
 
                 succs.Clear()
-                for insn in func.Blocks.[idx].Insns do
-                    match insn with
-                    | CCallLabel tgt | CLeaLabel(_, tgt) -> succs.Add(tgt)
-                    | _ -> ()
+                for tgt in func.Blocks.[idx].BlockRefs do
+                    succs.Add(tgt)
 
                 match func.Blocks.[idx].Term with
                 | Some (CJmp tgt) -> succs.Add(tgt)
@@ -470,11 +474,31 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
     let t0 = sw.ElapsedMilliseconds
     let ordering = blockPlacement func
     let t1 = sw.ElapsedMilliseconds
-    let code = ResizeArray<byte>(func.Blocks.Length * 16)  // Pre-size: ~16 bytes per block avg
     let blockOffsets = Array.create func.Blocks.Length -1
     let jumpPatches = ResizeArray<JumpPatch>()
     let callPatches = ResizeArray<CallPatch>()
     let addrPatches = ResizeArray<AddrCallPatch>()
+
+    let mutable estimatedCodeSize = 0
+    for i = 0 to ordering.Order.Length - 1 do
+        let block = func.Blocks.[ordering.Order.[i]]
+        for instr in block.Insns do
+            estimatedCodeSize <-
+                estimatedCodeSize +
+                match instr with
+                | CRaw bytes -> bytes.Length
+                | CCallSym _ -> 1
+                | CCallLabel _ -> 5
+                | CCallAddr _ -> 12
+                | CLeaLabel _ -> 7
+        estimatedCodeSize <-
+            estimatedCodeSize +
+            match block.Term with
+            | Some CRet -> 1
+            | Some (CJmp _) -> 5
+            | Some (CJcc _) -> 16
+            | None -> 1
+    let code = ResizeArray<byte>(max 1024 estimatedCodeSize)
 
     // Emit blocks in optimized order
     for i = 0 to ordering.Order.Length - 1 do

@@ -3088,6 +3088,12 @@ let getFuncExprJsName (label: string) : string option =
     | true, n -> Some n
     | false, _ -> None
 
+let resetProcessLocalStateForTesting () =
+    funcExprJsNames.Clear()
+    privateSymbolIdents.Clear()
+    permStringCache.Clear()
+    lastFuncTableIndices <- Map.empty
+
 /// Compile JS program to IR Module (functions + main)
 let compileProgramToIRWithRegistryWithOptions
     (allowGlobalConstFold: bool)

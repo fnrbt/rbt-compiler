@@ -160,6 +160,7 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     if pendingBuiltins.Count = 0 then ()
     else
     let sw = System.Diagnostics.Stopwatch.StartNew()
+    let profile = System.Environment.GetEnvironmentVariable("JS_BUILTIN_COMPILE_PROFILE") = "1"
     // Deduplicate: later registration overrides earlier (same name)
     let deduped =
         let seen = System.Collections.Generic.Dictionary<string, int>()
@@ -180,16 +181,35 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     LowerToLowIR.allocPermanentString <- allocInternedStringLiteral
     Js.IR.CpsEmit.allocPermanentString <- allocInternedStringLiteral
     Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
+    let tPrep = sw.ElapsedMilliseconds
     let cpsModule = Pipeline.compile hlModule
+    let tCps = sw.ElapsedMilliseconds
     let linearModule = Linearity.linearizeProgram cpsModule
+    let tLinear = sw.ElapsedMilliseconds
     let lowModule = LowerToLowIR.lowerProgram linearModule false false
+    let tLower = sw.ElapsedMilliseconds
     let registry =
         builtinsByName
         |> Map.map (fun _ b ->
             ({ Address = b.Address; Effect = callEffectOfMode b.Mode } : Js.IR.Types.BuiltinInfo))
         |> Js.IR.Types.BuiltinRegistry.fromInfoMap
     let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule false
+    let tCodegen = sw.ElapsedMilliseconds
     let codeBase = jitCompiler.WriteCode(code)
+    let tWrite = sw.ElapsedMilliseconds
+    if profile then
+        eprintfn
+            "[builtin-compile] pending funcs=%d prep=%dms cps=%dms linearity=%dms lower=%dms codegen=%dms write=%dms total=%dms code=%d labels=%d"
+            deduped.Length
+            tPrep
+            (tCps - tPrep)
+            (tLinear - tCps)
+            (tLower - tLinear)
+            (tCodegen - tLower)
+            (tWrite - tCodegen)
+            tWrite
+            code.Length
+            labelOffsets.Count
     match System.Environment.GetEnvironmentVariable("JS_DEBUG_ADDR") with
     | null
     | "" -> ()
@@ -268,7 +288,9 @@ let private registerBuiltinGroupWithMode (mode: QLang.BuiltinMode option) (quota
         failwithf "Expected let-bound function definitions in builtin group, got: %A" quotation
     let localFuncNames = defs |> List.map fst |> Set.ofList
     let funcFreeVars = defs |> List.map (fun (name, _) -> name, []) |> Map.ofList
+    let profile = System.Environment.GetEnvironmentVariable("JS_BUILTIN_COMPILE_PROFILE") = "1"
     for (name, lambdaExpr) in defs do
+        let sw = System.Diagnostics.Stopwatch.StartNew()
         let (parameters, body) = extractParams lambdaExpr
         let paramIds = parameters |> List.map (fun p -> p, Js.IR.Ident.gen p)
         let paramEnv : QLang.TypeEnv =
@@ -283,6 +305,18 @@ let private registerBuiltinGroupWithMode (mode: QLang.BuiltinMode option) (quota
             match mode with
             | Some mode -> QLang.compileStmtWithCtxOnCompilerStackWithMode mode name ctx body
             | None -> QLang.compileStmtWithCtxOnCompilerStack name ctx body
+        if profile then
+            let kind =
+                match mode with
+                | Some QLang.RuntimeGc -> "group-runtime-gc"
+                | Some QLang.LowLevelNoGc -> "group-low-no-gc"
+                | None -> "group"
+            eprintfn
+                "[builtin-quote] source=BuiltinRegistry kind=%s name=%s params=%d total=%dms"
+                kind
+                name
+                parameters.Length
+                sw.ElapsedMilliseconds
         pendingBuiltins.Add((name, parameters, stmt, None, mode))
 
 let private registerBuiltinGroup (quotation: Expr) =
@@ -306,6 +340,8 @@ let defineLowLevelBuiltins (quotation: Expr) =
 /// Register a builtin by its marker function quotation and implementation quotation
 /// The marker is the function signature, the impl is the actual code
 let registerBuiltinWithMode (mode: QLang.BuiltinMode option) (marker: Expr) (impl: Expr) =
+    let profile = System.Environment.GetEnvironmentVariable("JS_BUILTIN_COMPILE_PROFILE") = "1"
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     let mi = getMethodInfo marker
     let name = mi.Name
     let (parameters, body) = extractParams impl
@@ -313,6 +349,18 @@ let registerBuiltinWithMode (mode: QLang.BuiltinMode option) (marker: Expr) (imp
         match mode with
         | Some mode -> QLang.compileBuiltinQuotationOnCompilerStack mode name body
         | None -> QLang.compileTypedQuotationOnCompilerStack name body
+    if profile then
+        let kind =
+            match mode with
+            | Some QLang.RuntimeGc -> "runtime-gc"
+            | Some QLang.LowLevelNoGc -> "low-no-gc"
+            | None -> "raw"
+        eprintfn
+            "[builtin-quote] source=BuiltinRegistry kind=%s name=%s params=%d total=%dms"
+            kind
+            name
+            parameters.Length
+            sw.ElapsedMilliseconds
     pendingBuiltins.Add((name, parameters, hlBody, Some mi, mode))
     // Register with QuoteLang compiler for builtin call recognition
     QLang.registerBuiltinMethod mi
@@ -358,8 +406,16 @@ let getAddressByMethod (mi: MethodInfo) : int64 =
 
 /// Define a builtin by name.
 let private define (name: string) (quotation: Expr<_>) =
+    let profile = System.Environment.GetEnvironmentVariable("JS_BUILTIN_COMPILE_PROFILE") = "1"
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     let (parameters, body) = extractParams quotation.Raw
     let hlBody = QLang.compileTypedQuotationOnCompilerStack name body
+    if profile then
+        eprintfn
+            "[builtin-quote] source=BuiltinRegistry kind=define name=%s params=%d total=%dms"
+            name
+            parameters.Length
+            sw.ElapsedMilliseconds
     pendingBuiltins.Add((name, parameters, hlBody, None, None))
 
 /// Initialize the builtin registry
@@ -7741,6 +7797,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let shapeTableOffset2 = Js.Runtime.Context.ContextOffsets.ShapeTableBase
         let shapeCountOffset2 = Js.Runtime.Context.ContextOffsets.ShapeCount
         let validityCellBaseOffset2 = Js.Runtime.Context.ContextOffsets.ValidityCellBase
+        let globalThisOffset2 = Js.Runtime.Context.ContextOffsets.GlobalThis
         let emptyShapeId2 = int32 (Js.Object.Shape.registry.EmptyShape.Id)
         let propCountFieldOffset2 = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
         let objectSizeFieldOffset2 = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
@@ -7761,8 +7818,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
-                    let slotCountLow = load8i (absObj + 2L)
-                    if slotCountLow > 0L then
+                    let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                    let shapeId = int64 (load32i(absObj + 4L))
+                    let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                    let flags = int64 (load32i(descAddr + flagsFieldOffset2))
+                    if (flags &&& 1L) <> 0L then
                         let proto = load32i (absObj + 8L)
                         if proto <> 0 then proto else int32 (load64i(contextBase() + objectProtoOffset2))
                     else
@@ -7823,10 +7883,91 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         define "obj_set_prototype" <@ fun (obj: Val) (proto: Val) ->
             let tag = obj &&& 7
             if tag = 0 && obj <> 0 then
-                let absObj = toAbsolute obj
+                let mutable absObj = toAbsolute obj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
-                    store32i (absObj + 8L) proto |> ignore
+                    let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                    let curShapeId = int64 (load32i(absObj + 4L))
+                    let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
+                    let curFlags = int64 (load32i(curDescAddr + flagsFieldOffset2))
+                    if (curFlags &&& 1L) <> 0L then
+                        store32i (absObj + 8L) proto |> ignore
+                    else
+                        let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset2))
+                        let curGcSlotCount = int64 (load32i absObj) >>> 16
+                        let curValueCap = if curGcSlotCount > 1L then curGcSlotCount - 2L else 0L
+                        if curPropCount >= curValueCap then
+                            let newValueCap = if curValueCap * 2L > curPropCount + 1L then curValueCap * 2L else curPropCount + 17L
+                            let newObjSize = (8L + (newValueCap + 1L) * 4L + 7L) &&& ~~~7L
+                            let newGcSlotCount = (newObjSize - 4L) / 4L
+                            let oldObjSize = 4L + curGcSlotCount * 4L
+                            let newAbs = allocPtr()
+                            let mutable copyI = 0L
+                            while copyI < oldObjSize do
+                                store32i(newAbs + copyI) (load32i(absObj + copyI)) |> ignore
+                                copyI <- copyI + 4L
+                            while copyI < newObjSize do
+                                store32i(newAbs + copyI) 0 |> ignore
+                                copyI <- copyI + 4L
+                            let oldHeader = int64 (load32i absObj)
+                            store32i newAbs (int32 ((oldHeader &&& 0xFFFFL) ||| (newGcSlotCount <<< 16))) |> ignore
+                            let oldOff = toOffset absObj
+                            let newOff = toOffset newAbs
+                            store32i absObj 7 |> ignore
+                            store32i(absObj + 4L) newOff |> ignore
+                            if load32i(contextBase() + globalThisOffset2) = oldOff then
+                                store32i(contextBase() + globalThisOffset2) newOff |> ignore
+                            allocPtrSet (newAbs + newObjSize) |> ignore
+                            absObj <- newAbs
+                        let mutable shiftI = curPropCount
+                        while shiftI > 0L do
+                            store32i(absObj + 8L + shiftI * 4L) (load32i(absObj + 8L + (shiftI - 1L) * 4L)) |> ignore
+                            shiftI <- shiftI - 1L
+                        store32i (absObj + 8L) proto |> ignore
+                        let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
+                        store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
+                        let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                        let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize2
+                        store32i(newDescAddr + propCountFieldOffset2) (int32 curPropCount) |> ignore
+                        let rawSize = 8L + (curPropCount + 1L) * 4L
+                        store32i(newDescAddr + objectSizeFieldOffset2) (int32 ((rawSize + 7L) &&& ~~~7L)) |> ignore
+                        store32i(newDescAddr + flagsFieldOffset2) (int32 ((curFlags ||| 1L) &&& ~~~8L)) |> ignore
+                        store32i(newDescAddr + validityCellIdxFieldOffset2) 0 |> ignore
+                        let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset2))
+                        if oldCellIdx > 0L then
+                            store32i(load64i(contextBase() + validityCellBaseOffset2) + oldCellIdx) 0 |> ignore
+                        let mutable srcBlk = curDescAddr
+                        let mutable srcJ = 0L
+                        let mutable dstBlk = newDescAddr
+                        let mutable dstJ = 0L
+                        let mutable copyDescI = 0L
+                        while copyDescI < curPropCount do
+                            if srcJ >= maxPB2 then
+                                srcBlk <- load64i(srcBlk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                                srcJ <- 0L
+                            if dstJ >= maxPB2 then
+                                let ovIdx = load64i(contextBase() + shapeCountOffset2)
+                                store64i(contextBase() + shapeCountOffset2) (ovIdx + 1L) |> ignore
+                                let ovAddr = shapeTableBase + ovIdx * shapeDescSize2
+                                store64i(dstBlk + shapeHeaderSize2 + maxPB2 * propDescSize2) ovAddr |> ignore
+                                store32i ovAddr 0 |> ignore
+                                store32i(ovAddr + 4L) 0 |> ignore
+                                store32i(ovAddr + 8L) 0 |> ignore
+                                store32i(ovAddr + 12L) 0 |> ignore
+                                dstBlk <- ovAddr
+                                dstJ <- 0L
+                            let srcD = srcBlk + shapeHeaderSize2 + srcJ * propDescSize2
+                            let dstD = dstBlk + shapeHeaderSize2 + dstJ * propDescSize2
+                            store64i(dstD + descNameHashOffset2) (load64i(srcD + descNameHashOffset2)) |> ignore
+                            let rawSlot = int64 (load32i(srcD + descSlotIndexOffset2))
+                            let shiftedSlot = (rawSlot &&& 0xFFFF0000L) ||| ((rawSlot &&& 0xFFFFL) + 1L)
+                            store32i(dstD + descSlotIndexOffset2) (int32 shiftedSlot) |> ignore
+                            store32i(dstD + descNameStrOffset2) (load32i(srcD + descNameStrOffset2)) |> ignore
+                            store32i(dstD + descNameSymbolOffset2) (load32i(srcD + descNameSymbolOffset2)) |> ignore
+                            srcJ <- srcJ + 1L
+                            dstJ <- dstJ + 1L
+                            copyDescI <- copyDescI + 1L
+                        store32i(absObj + 4L) (int32 newShapeId) |> ignore
                     obj
                 else
                     obj
@@ -7847,8 +7988,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     heapTag0 <- load8i absObj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
-                    let slotCountLow = load8i (absObj + 2L)
-                    if slotCountLow > 0L then
+                    let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                    let shapeId = int64 (load32i(absObj + 4L))
+                    let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                    let flags = int64 (load32i(descAddr + flagsFieldOffset2))
+                    if (flags &&& 1L) <> 0L then
                         let proto = load32i (absObj + 8L)
                         if proto <> 0 then proto else int32 (load64i(contextBase() + objectProtoOffset2))
                     else
@@ -7912,7 +8056,88 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     heapTag0 <- load8i absObj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
-                    store32i (absObj + 8L) proto |> ignore
+                    let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                    let curShapeId = int64 (load32i(absObj + 4L))
+                    let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
+                    let curFlags = int64 (load32i(curDescAddr + flagsFieldOffset2))
+                    if (curFlags &&& 1L) <> 0L then
+                        store32i (absObj + 8L) proto |> ignore
+                    else
+                        let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset2))
+                        let curGcSlotCount = int64 (load32i absObj) >>> 16
+                        let curValueCap = if curGcSlotCount > 1L then curGcSlotCount - 2L else 0L
+                        if curPropCount >= curValueCap then
+                            let newValueCap = if curValueCap * 2L > curPropCount + 1L then curValueCap * 2L else curPropCount + 17L
+                            let newObjSize = (8L + (newValueCap + 1L) * 4L + 7L) &&& ~~~7L
+                            let newGcSlotCount = (newObjSize - 4L) / 4L
+                            let oldObjSize = 4L + curGcSlotCount * 4L
+                            let newAbs = allocPtr()
+                            let mutable copyI = 0L
+                            while copyI < oldObjSize do
+                                store32i(newAbs + copyI) (load32i(absObj + copyI)) |> ignore
+                                copyI <- copyI + 4L
+                            while copyI < newObjSize do
+                                store32i(newAbs + copyI) 0 |> ignore
+                                copyI <- copyI + 4L
+                            let oldHeader = int64 (load32i absObj)
+                            store32i newAbs (int32 ((oldHeader &&& 0xFFFFL) ||| (newGcSlotCount <<< 16))) |> ignore
+                            let oldOff = toOffset absObj
+                            let newOff = toOffset newAbs
+                            store32i absObj 7 |> ignore
+                            store32i(absObj + 4L) newOff |> ignore
+                            if load32i(contextBase() + globalThisOffset2) = oldOff then
+                                store32i(contextBase() + globalThisOffset2) newOff |> ignore
+                            allocPtrSet (newAbs + newObjSize) |> ignore
+                            absObj <- newAbs
+                        let mutable shiftI = curPropCount
+                        while shiftI > 0L do
+                            store32i(absObj + 8L + shiftI * 4L) (load32i(absObj + 8L + (shiftI - 1L) * 4L)) |> ignore
+                            shiftI <- shiftI - 1L
+                        store32i (absObj + 8L) proto |> ignore
+                        let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
+                        store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
+                        let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                        let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize2
+                        store32i(newDescAddr + propCountFieldOffset2) (int32 curPropCount) |> ignore
+                        let rawSize = 8L + (curPropCount + 1L) * 4L
+                        store32i(newDescAddr + objectSizeFieldOffset2) (int32 ((rawSize + 7L) &&& ~~~7L)) |> ignore
+                        store32i(newDescAddr + flagsFieldOffset2) (int32 ((curFlags ||| 1L) &&& ~~~8L)) |> ignore
+                        store32i(newDescAddr + validityCellIdxFieldOffset2) 0 |> ignore
+                        let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset2))
+                        if oldCellIdx > 0L then
+                            store32i(load64i(contextBase() + validityCellBaseOffset2) + oldCellIdx) 0 |> ignore
+                        let mutable srcBlk = curDescAddr
+                        let mutable srcJ = 0L
+                        let mutable dstBlk = newDescAddr
+                        let mutable dstJ = 0L
+                        let mutable copyDescI = 0L
+                        while copyDescI < curPropCount do
+                            if srcJ >= maxPB2 then
+                                srcBlk <- load64i(srcBlk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                                srcJ <- 0L
+                            if dstJ >= maxPB2 then
+                                let ovIdx = load64i(contextBase() + shapeCountOffset2)
+                                store64i(contextBase() + shapeCountOffset2) (ovIdx + 1L) |> ignore
+                                let ovAddr = shapeTableBase + ovIdx * shapeDescSize2
+                                store64i(dstBlk + shapeHeaderSize2 + maxPB2 * propDescSize2) ovAddr |> ignore
+                                store32i ovAddr 0 |> ignore
+                                store32i(ovAddr + 4L) 0 |> ignore
+                                store32i(ovAddr + 8L) 0 |> ignore
+                                store32i(ovAddr + 12L) 0 |> ignore
+                                dstBlk <- ovAddr
+                                dstJ <- 0L
+                            let srcD = srcBlk + shapeHeaderSize2 + srcJ * propDescSize2
+                            let dstD = dstBlk + shapeHeaderSize2 + dstJ * propDescSize2
+                            store64i(dstD + descNameHashOffset2) (load64i(srcD + descNameHashOffset2)) |> ignore
+                            let rawSlot = int64 (load32i(srcD + descSlotIndexOffset2))
+                            let shiftedSlot = (rawSlot &&& 0xFFFF0000L) ||| ((rawSlot &&& 0xFFFFL) + 1L)
+                            store32i(dstD + descSlotIndexOffset2) (int32 shiftedSlot) |> ignore
+                            store32i(dstD + descNameStrOffset2) (load32i(srcD + descNameStrOffset2)) |> ignore
+                            store32i(dstD + descNameSymbolOffset2) (load32i(srcD + descNameSymbolOffset2)) |> ignore
+                            srcJ <- srcJ + 1L
+                            dstJ <- dstJ + 1L
+                            copyDescI <- copyDescI + 1L
+                        store32i(absObj + 4L) (int32 newShapeId) |> ignore
                     obj
                 elif heapTag = 3L then
                     let mutable companionRaw = load32i(absObj + 8L)
@@ -8010,8 +8235,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     heapTag0 <- load8i absObj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
-                    let slotCountLow = load8i (absObj + 2L)
-                    if slotCountLow > 0L then
+                    let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                    let shapeId = int64 (load32i(absObj + 4L))
+                    let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                    let flags = int64 (load32i(descAddr + flagsFieldOffset2))
+                    if (flags &&& 1L) <> 0L then
                         let proto = load32i (absObj + 8L)
                         if proto <> 0 then proto else int32 (load64i(contextBase() + objectProtoOffset2))
                     else
@@ -8075,7 +8303,88 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     heapTag0 <- load8i absObj
                 let heapTag = load8i absObj
                 if heapTag = 2L then
-                    store32i (absObj + 8L) proto |> ignore
+                    let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                    let curShapeId = int64 (load32i(absObj + 4L))
+                    let curDescAddr = shapeTableBase + (curShapeId >>> 8) * shapeDescSize2
+                    let curFlags = int64 (load32i(curDescAddr + flagsFieldOffset2))
+                    if (curFlags &&& 1L) <> 0L then
+                        store32i (absObj + 8L) proto |> ignore
+                    else
+                        let curPropCount = int64 (load32i(curDescAddr + propCountFieldOffset2))
+                        let curGcSlotCount = int64 (load32i absObj) >>> 16
+                        let curValueCap = if curGcSlotCount > 1L then curGcSlotCount - 2L else 0L
+                        if curPropCount >= curValueCap then
+                            let newValueCap = if curValueCap * 2L > curPropCount + 1L then curValueCap * 2L else curPropCount + 17L
+                            let newObjSize = (8L + (newValueCap + 1L) * 4L + 7L) &&& ~~~7L
+                            let newGcSlotCount = (newObjSize - 4L) / 4L
+                            let oldObjSize = 4L + curGcSlotCount * 4L
+                            let newAbs = allocPtr()
+                            let mutable copyI = 0L
+                            while copyI < oldObjSize do
+                                store32i(newAbs + copyI) (load32i(absObj + copyI)) |> ignore
+                                copyI <- copyI + 4L
+                            while copyI < newObjSize do
+                                store32i(newAbs + copyI) 0 |> ignore
+                                copyI <- copyI + 4L
+                            let oldHeader = int64 (load32i absObj)
+                            store32i newAbs (int32 ((oldHeader &&& 0xFFFFL) ||| (newGcSlotCount <<< 16))) |> ignore
+                            let oldOff = toOffset absObj
+                            let newOff = toOffset newAbs
+                            store32i absObj 7 |> ignore
+                            store32i(absObj + 4L) newOff |> ignore
+                            if load32i(contextBase() + globalThisOffset2) = oldOff then
+                                store32i(contextBase() + globalThisOffset2) newOff |> ignore
+                            allocPtrSet (newAbs + newObjSize) |> ignore
+                            absObj <- newAbs
+                        let mutable shiftI = curPropCount
+                        while shiftI > 0L do
+                            store32i(absObj + 8L + shiftI * 4L) (load32i(absObj + 8L + (shiftI - 1L) * 4L)) |> ignore
+                            shiftI <- shiftI - 1L
+                        store32i (absObj + 8L) proto |> ignore
+                        let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
+                        store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
+                        let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                        let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize2
+                        store32i(newDescAddr + propCountFieldOffset2) (int32 curPropCount) |> ignore
+                        let rawSize = 8L + (curPropCount + 1L) * 4L
+                        store32i(newDescAddr + objectSizeFieldOffset2) (int32 ((rawSize + 7L) &&& ~~~7L)) |> ignore
+                        store32i(newDescAddr + flagsFieldOffset2) (int32 ((curFlags ||| 1L) &&& ~~~8L)) |> ignore
+                        store32i(newDescAddr + validityCellIdxFieldOffset2) 0 |> ignore
+                        let oldCellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset2))
+                        if oldCellIdx > 0L then
+                            store32i(load64i(contextBase() + validityCellBaseOffset2) + oldCellIdx) 0 |> ignore
+                        let mutable srcBlk = curDescAddr
+                        let mutable srcJ = 0L
+                        let mutable dstBlk = newDescAddr
+                        let mutable dstJ = 0L
+                        let mutable copyDescI = 0L
+                        while copyDescI < curPropCount do
+                            if srcJ >= maxPB2 then
+                                srcBlk <- load64i(srcBlk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                                srcJ <- 0L
+                            if dstJ >= maxPB2 then
+                                let ovIdx = load64i(contextBase() + shapeCountOffset2)
+                                store64i(contextBase() + shapeCountOffset2) (ovIdx + 1L) |> ignore
+                                let ovAddr = shapeTableBase + ovIdx * shapeDescSize2
+                                store64i(dstBlk + shapeHeaderSize2 + maxPB2 * propDescSize2) ovAddr |> ignore
+                                store32i ovAddr 0 |> ignore
+                                store32i(ovAddr + 4L) 0 |> ignore
+                                store32i(ovAddr + 8L) 0 |> ignore
+                                store32i(ovAddr + 12L) 0 |> ignore
+                                dstBlk <- ovAddr
+                                dstJ <- 0L
+                            let srcD = srcBlk + shapeHeaderSize2 + srcJ * propDescSize2
+                            let dstD = dstBlk + shapeHeaderSize2 + dstJ * propDescSize2
+                            store64i(dstD + descNameHashOffset2) (load64i(srcD + descNameHashOffset2)) |> ignore
+                            let rawSlot = int64 (load32i(srcD + descSlotIndexOffset2))
+                            let shiftedSlot = (rawSlot &&& 0xFFFF0000L) ||| ((rawSlot &&& 0xFFFFL) + 1L)
+                            store32i(dstD + descSlotIndexOffset2) (int32 shiftedSlot) |> ignore
+                            store32i(dstD + descNameStrOffset2) (load32i(srcD + descNameStrOffset2)) |> ignore
+                            store32i(dstD + descNameSymbolOffset2) (load32i(srcD + descNameSymbolOffset2)) |> ignore
+                            srcJ <- srcJ + 1L
+                            dstJ <- dstJ + 1L
+                            copyDescI <- copyDescI + 1L
+                        store32i(absObj + 4L) (int32 newShapeId) |> ignore
                     obj
                 elif heapTag = 3L then
                     let mutable companionRaw = load32i(absObj + 8L)
@@ -8327,12 +8636,33 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let fwd0 = load32i(rawAbsPtr + 4L)
                         rawAbsPtr <- toAbsolute fwd0
                         headerTag0 <- int64 (load32i rawAbsPtr) &&& 0xFFL
-                    if headerTag0 = 3L then
+                    if headerTag0 = 2L || headerTag0 = 5L then
+                        rawAbsPtr
+                    elif headerTag0 = 3L then
                         let companionRaw = load32i(rawAbsPtr + 8L)
                         if (companionRaw &&& 7) = 0 && companionRaw <> 0 then
-                            toAbsolute companionRaw
-                        else rawAbsPtr
-                    else rawAbsPtr
+                            let mutable companionAbs = toAbsolute companionRaw
+                            let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                            while companionTag = 7L do
+                                let fwd = load32i(companionAbs + 4L)
+                                store32i(rawAbsPtr + 8L) fwd |> ignore
+                                companionAbs <- toAbsolute fwd
+                                companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                            if companionTag = 2L then companionAbs else 0L
+                        else 0L
+                    elif headerTag0 = 4L then
+                        let companionRaw = load32i(rawAbsPtr + 4L)
+                        if (companionRaw &&& 7) = 0 && companionRaw <> 0 then
+                            let mutable companionAbs = toAbsolute companionRaw
+                            let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                            while companionTag = 7L do
+                                let fwd = load32i(companionAbs + 4L)
+                                store32i(rawAbsPtr + 4L) fwd |> ignore
+                                companionAbs <- toAbsolute fwd
+                                companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                            if companionTag = 2L then companionAbs else 0L
+                        else 0L
+                    else 0L
                 else
                     0L
 

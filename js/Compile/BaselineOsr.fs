@@ -52,6 +52,7 @@ and AwaitResumeDescriptor = {
     ContinuationFuncTableIndex: int
     AwaitPendingOrigin: FrameSlotOrigin option
     EnclosingEnvCaptureCount: int option
+    EnclosingEnvCaptureOrigins: FrameSlotOrigin list option
     EnclosingEnvResumeSlots: int list option
     CaptureOrigins: FrameSlotOrigin list
     HasEnvParam: bool
@@ -180,6 +181,10 @@ let getAwaitResumeDescriptorCount () =
 let getAwaitResumeDescriptorMaterializationCount () =
     awaitResumeDescriptorMaterializations
 
+let getAwaitResumeDescriptorsSnapshotForTesting () : AwaitResumeDescriptor list =
+    awaitResumeDescriptorsBySite.Values
+    |> Seq.toList
+
 let clearJsIrFrameSafepoints () =
     jsirAwaitSitesByFunction.Clear()
     jsirFrameSafepointCursor.Clear()
@@ -254,3 +259,7 @@ let clearOsrPoints () =
     osrPoints.Clear()
     nextOsrPointId <- 1
     clearAwaitResumeDescriptors()
+
+let resetProcessLocalStateForTesting () =
+    clearOsrPoints()
+    clearJsIrFrameSafepoints()

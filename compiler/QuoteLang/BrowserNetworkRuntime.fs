@@ -948,12 +948,12 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                     sent
 
         and fetchRoot () =
-            let root = JsHeap.hiddenGet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState
+            let root = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.browserFetchState
             if usable root then
                 root
             else
                 let created = JsHeap.newObject()
-                JsHeap.hiddenSet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState created |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.browserFetchState created |> ignore
                 created
 
         and fetchPending () =
@@ -1208,7 +1208,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         let fetchState = JsHeap.newObject()
         JsHeap.set fetchState (JsHeap.nameLiteral "pending") (JsHeap.newObject()) |> ignore
         JsHeap.hiddenSet fetchState JsHeap.HiddenSlot.browserFetchNextId (JsHeap.int 1L) |> ignore
-        JsHeap.hiddenSet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState fetchState |> ignore
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.browserFetchState fetchState |> ignore
         let headersProto =
             JsObjectDef.defineDefault<HeadersBrand> [
                 JsObjectDef.method_ (JsHeap.nameLiteral "get") headersGet
@@ -1555,12 +1555,12 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                     sent
 
         and fetchRoot () =
-            let root = JsHeap.hiddenGet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState
+            let root = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.browserFetchState
             if usable root then
                 root
             else
                 let created = JsHeap.newObject()
-                JsHeap.hiddenSet (JsHeap.globalThis()) JsHeap.HiddenSlot.browserFetchState created |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.browserFetchState created |> ignore
                 created
 
         and ensureFetchState () =

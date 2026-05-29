@@ -58,7 +58,6 @@ type FrameSlotOrigin =
 
 let private origins = Dictionary<Ident, FrameSlotOrigin>()
 let private preseeds = Dictionary<Ident, FrameSlotOrigin>()
-let private syntheticNameOrigins = Dictionary<string, FrameSlotOrigin>()
 type ContinuationCaptureDescriptor = {
     Index: int
     Origin: FrameSlotOrigin
@@ -130,21 +129,12 @@ let clearSeededMetadata () =
     currentFunctionFrameMetadataActive <- false
     currentJsResultQueuesByKind.Clear()
     jsResultQueuesByKind.Clear()
-    syntheticNameOrigins.Clear()
 
 let set (id: Ident) (origin: FrameSlotOrigin) =
     origins.[id] <- origin
 
 let preseed (id: Ident) (origin: FrameSlotOrigin) =
     preseeds.[id] <- origin
-
-let seedSyntheticNameOrigin (name: string) (origin: FrameSlotOrigin) =
-    syntheticNameOrigins.[name] <- origin
-
-let tryGetSyntheticNameOrigin (name: string) =
-    match syntheticNameOrigins.TryGetValue name with
-    | true, origin -> Some origin
-    | _ -> None
 
 let setAwaitControlStack (awaitResult: Ident) (controlStack: FrameSlotOrigin list) =
     awaitControlStacksByResult.[awaitResult] <- controlStack

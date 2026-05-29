@@ -542,6 +542,22 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             let payload = (int64 pc <<< 1) ||| (if hasEnv then 1L else 0L)
                             ((-(payload + 1L)) <<< 3) ||| 1L
                         | false, _ -> 3L
+                    if System.Environment.GetEnvironmentVariable("JS_TRACE_CLOSURE_CALL_META") = "1" then
+                        let userParamText =
+                            match funcUserParamCounts.TryGetValue(funcName) with
+                            | true, pc -> string pc
+                            | false, _ -> "-"
+                        let hasEnvText =
+                            match ctx.FuncEnvParams.TryGetValue(funcName) with
+                            | true, value -> string value
+                            | false, _ -> "-"
+                        eprintfn
+                            "[closure-meta] func=%s captures=%d userParams=%s hasEnv=%s callMeta=0x%X"
+                            funcLabel
+                            captures.Length
+                            userParamText
+                            hasEnvText
+                            (uint64 callMetaVal)
                     let nameVal =
                         match funcJsNames.TryGetValue(funcName) with
                         | true, "" -> 3L
@@ -906,6 +922,19 @@ and lowerNonLinear (_ctx: LowerCtx) (_e: LExpr) : Low.Expr =
 
 /// FuncTable indices to pre-seed before lowering (set before calling lowerProgram)
 let mutable preseedIndices: (string * int) list = []
+
+let resetProcessLocalStateForTesting () =
+    funcTableBaseAddr <- 0L
+    funcTableRegister <- fun _ -> 0
+    funcTablePatch <- fun _ _ -> ()
+    heapBaseAddr <- 0L
+    linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
+    funcUserParamCounts <- System.Collections.Generic.Dictionary<Ident, int>()
+    funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
+    preseedFunctionNames <- []
+    allocPermanentString <- fun _ -> 3L
+    lookupFuncExprJsName <- fun _ -> None
+    preseedIndices <- []
 
 /// Lower a linear program to LowIR
 let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: bool) : Low.Program =

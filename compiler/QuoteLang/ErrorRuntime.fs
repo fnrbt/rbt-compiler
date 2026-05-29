@@ -57,10 +57,19 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.toString message
 
+        and errorStackText (nameText: JsHeap.Value) (message: JsHeap.Value) =
+            let message = messageText message
+            if JsHeap.stringLength nameText = 0L then
+                message
+            elif JsHeap.stringLength message = 0L then
+                nameText
+            else
+                JsHeap.concat (JsHeap.concat nameText (JsHeap.stringLiteral ": ")) message
+
         and initError (target: JsHeap.Value) (nameText: JsHeap.Value) (message: JsHeap.Value) =
             define target (JsHeap.nameLiteral "name") nameText |> ignore
             define target (JsHeap.nameLiteral "message") (messageText message) |> ignore
-            define target (JsHeap.nameLiteral "stack") (JsHeap.stringLiteral "") |> ignore
+            define target (JsHeap.nameLiteral "stack") (errorStackText nameText message) |> ignore
             target
 
         and constructError (thisArg: JsHeap.Value) (ctorName: JsHeap.Name) (nameText: JsHeap.Value) (fallbackProto: JsHeap.Value) (message: JsHeap.Value) =

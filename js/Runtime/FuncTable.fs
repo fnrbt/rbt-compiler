@@ -109,26 +109,12 @@ let activationCountAddress () : nativeint =
 
 /// Reset (for testing)
 let reset () =
-    // Unmap old region
-    munmap(tablePtr, unativeint reservationSize) |> ignore
-    // Allocate new region
-    let p =
-        mmap(
-            nativeint preferredBase,
-            unativeint reservationSize,
-            PROT_READ ||| PROT_WRITE,
-            MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_FIXED_NOREPLACE,
-            -1,
-            0L)
-    let ptr =
-        if p <> nativeint -1 && p = nativeint preferredBase then p
-        else
-            if p <> nativeint -1 && p <> nativeint preferredBase then
-                munmap(p, unativeint reservationSize) |> ignore
-            mmap(nativeint 0, unativeint reservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS, -1, 0L)
-    if ptr = nativeint -1 then
-        failwithf "FuncTable mmap failed on reset: %d" (Marshal.GetLastWin32Error())
-    tablePtr <- ptr
-    capacity <- int (reservationSize / 8L)
+    // Keep the virtual reservation stable for the lifetime of the process.
+    // Generated code still embeds the FuncTable base in several paths; unmapping
+    // and remapping here can make old in-process stubs or snapshot-restored code
+    // observe a stale table base during repeated test resets.
+    if count > 0 then
+        for idx = 0 to count - 1 do
+            Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
     count <- 0
     Marshal.WriteInt64(activationCountPtr, 0L)

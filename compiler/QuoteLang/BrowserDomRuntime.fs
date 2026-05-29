@@ -16,6 +16,7 @@ module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
 
 type EventTargetBrand = EventTargetBrand
+type DOMExceptionBrand = DOMExceptionBrand
 type EventBrand = EventBrand
 type CustomEventBrand = CustomEventBrand
 type MouseEventBrand = MouseEventBrand
@@ -30,6 +31,8 @@ type TextBrand = TextBrand
 type CommentBrand = CommentBrand
 type DocumentFragmentBrand = DocumentFragmentBrand
 type ShadowRootBrand = ShadowRootBrand
+type RangeBrand = RangeBrand
+type SelectionBrand = SelectionBrand
 type DocumentBrand = DocumentBrand
 type DomStateBrand = DomStateBrand
 type DOMTokenListBrand = DOMTokenListBrand
@@ -45,6 +48,7 @@ type MediaCapabilitiesBrand = MediaCapabilitiesBrand
 type BatteryManagerBrand = BatteryManagerBrand
 type UserActivationBrand = UserActivationBrand
 type NodeFilterBrand = NodeFilterBrand
+type TreeWalkerBrand = TreeWalkerBrand
 type DomRectBrand = DomRectBrand
 type MutationObserverBrand = MutationObserverBrand
 type CustomElementRegistryBrand = CustomElementRegistryBrand
@@ -68,6 +72,7 @@ type FileReaderBrand = FileReaderBrand
 type FileReaderJobBrand = FileReaderJobBrand
 type DOMParserBrand = DOMParserBrand
 type XMLSerializerBrand = XMLSerializerBrand
+type DOMImplementationBrand = DOMImplementationBrand
 type ParsedDocumentBrand = ParsedDocumentBrand
 type ConsoleBrand = ConsoleBrand
 type StorageBrand = StorageBrand
@@ -167,14 +172,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and resetDomState () =
-            let globalObj = ensureGlobalAliases()
             let state = createDomState()
-            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.domState state |> ignore
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.domState state |> ignore
             state
 
         and domState () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.domState
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.domState
             if usable existing then
                 existing
             else
@@ -207,6 +210,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and currentShadowRootPrototype () =
             let prototype = prototypeForGlobal (JsHeap.nameLiteral "ShadowRoot")
             if usable prototype then prototype else currentDocumentFragmentPrototype()
+
+        and currentRangePrototype () =
+            prototypeForGlobal (JsHeap.nameLiteral "Range")
+
+        and currentSelectionPrototype () =
+            prototypeForGlobal (JsHeap.nameLiteral "Selection")
 
         and textChain (value: JsHeap.Value) =
             let text = JsHeap.toString value
@@ -827,13 +836,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and fileReaderQueue () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.fileReaderQueue
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.fileReaderQueue
             if JsHeap.kind existing = JsHeap.ValueKind.array then
                 existing
             else
                 let created = JsHeap.newArray 0L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.fileReaderQueue created |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.fileReaderQueue created |> ignore
                 created
 
         and dispatchFileReaderEvent (reader: JsHeap.Value) (eventType: JsHeap.Value) =
@@ -844,7 +852,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and drainFileReaderQueue (_thisArg: JsHeap.Value) =
             let queue = fileReaderQueue()
             let len = JsHeap.arrayLength queue
-            JsHeap.hiddenSet (ensureGlobalAliases()) JsHeap.HiddenSlot.fileReaderQueue (JsHeap.newArray 0L) |> ignore
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.fileReaderQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
                 let job = JsHeap.arrayGetIndex queue i
@@ -1991,408 +1999,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     let slot = raw &&& 0x3FFFL
                     let createdNodeObj = JsHeap.newObjectWithPrototype prototypeValue
-                    let nodeObj =
-                        JsObjectDef.ofValue<NodeBrand> createdNodeObj
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "addEventListener")
-                            (JsHeap.nameLiteral "EventTarget.addEventListener")
-                            eventTargetAddEventListener
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "removeEventListener")
-                            (JsHeap.nameLiteral "EventTarget.removeEventListener")
-                            eventTargetRemoveEventListener
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "dispatchEvent")
-                            (JsHeap.nameLiteral "EventTarget.dispatchEvent")
-                            eventTargetDispatchEvent
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "appendChild")
-                            (JsHeap.nameLiteral "Node.appendChild")
-                            nodeAppendChild
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "removeChild")
-                            (JsHeap.nameLiteral "Node.removeChild")
-                            nodeRemoveChild
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "insertBefore")
-                            (JsHeap.nameLiteral "Node.insertBefore")
-                            nodeInsertBefore
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "replaceChild")
-                            (JsHeap.nameLiteral "Node.replaceChild")
-                            nodeReplaceChild
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "cloneNode")
-                            (JsHeap.nameLiteral "Node.cloneNode")
-                            nodeCloneNode
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "contains")
-                            (JsHeap.nameLiteral "Node.contains")
-                            nodeContains
-                        |> JsObjectDef.defineNamedMethod
-                            (JsHeap.nameLiteral "getRootNode")
-                            (JsHeap.nameLiteral "Node.getRootNode")
-                            nodeGetRootNode
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "childNodes")
-                            (JsHeap.functionValue nodeChildNodesGetter (JsHeap.nameLiteral "Node.childNodes.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "parentNode")
-                            (JsHeap.functionValue nodeParentNodeGetter (JsHeap.nameLiteral "Node.parentNode.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "parentElement")
-                            (JsHeap.functionValue nodeParentElementGetter (JsHeap.nameLiteral "Node.parentElement.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "ownerDocument")
-                            (JsHeap.functionValue nodeOwnerDocumentGetter (JsHeap.nameLiteral "Node.ownerDocument.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "firstChild")
-                            (JsHeap.functionValue nodeFirstChildGetter (JsHeap.nameLiteral "Node.firstChild.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "lastChild")
-                            (JsHeap.functionValue nodeLastChildGetter (JsHeap.nameLiteral "Node.lastChild.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "nextSibling")
-                            (JsHeap.functionValue nodeNextSiblingGetter (JsHeap.nameLiteral "Node.nextSibling.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "previousSibling")
-                            (JsHeap.functionValue nodePreviousSiblingGetter (JsHeap.nameLiteral "Node.previousSibling.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "nodeType")
-                            (JsHeap.functionValue nodeTypeGetter (JsHeap.nameLiteral "Node.nodeType.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "nodeName")
-                            (JsHeap.functionValue nodeNameGetter (JsHeap.nameLiteral "Node.nodeName.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineGetter
-                            (JsHeap.nameLiteral "isConnected")
-                            (JsHeap.functionValue nodeIsConnectedGetter (JsHeap.nameLiteral "Node.isConnected.get"))
-                            true
-                            true
-                        |> JsObjectDef.defineAccessor
-                            (JsHeap.nameLiteral "textContent")
-                            (JsHeap.functionValue nodeTextContentGetter (JsHeap.nameLiteral "Node.textContent.get"))
-                            (JsHeap.functionValue nodeTextContentSetter (JsHeap.nameLiteral "Node.textContent.set"))
-                            true
-                            true
-                        |> JsObjectDef.value
                     let handledNodeObj =
                         if nodeKind = 1L || nodeKind = 11L then
-                            JsObjectDef.ofValue<ElementBrand> nodeObj
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "setAttribute")
-                                (JsHeap.nameLiteral "Element.setAttribute")
-                                elementSetAttribute
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "getAttribute")
-                                (JsHeap.nameLiteral "Element.getAttribute")
-                                elementGetAttribute
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "getAttributeNames")
-                                (JsHeap.nameLiteral "Element.getAttributeNames")
-                                elementGetAttributeNames
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "hasAttribute")
-                                (JsHeap.nameLiteral "Element.hasAttribute")
-                                elementHasAttribute
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "removeAttribute")
-                                (JsHeap.nameLiteral "Element.removeAttribute")
-                                elementRemoveAttribute
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "setStyle")
-                                (JsHeap.nameLiteral "Element.setStyle")
-                                elementSetStyle
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "querySelector")
-                                (JsHeap.nameLiteral "Element.querySelector")
-                                elementQuerySelector
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "querySelectorAll")
-                                (JsHeap.nameLiteral "Element.querySelectorAll")
-                                elementQuerySelectorAll
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "getElementsByClassName")
-                                (JsHeap.nameLiteral "Element.getElementsByClassName")
-                                elementGetElementsByClassName
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "getElementsByTagName")
-                                (JsHeap.nameLiteral "Element.getElementsByTagName")
-                                elementGetElementsByTagName
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "matches")
-                                (JsHeap.nameLiteral "Element.matches")
-                                elementMatches
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "closest")
-                                (JsHeap.nameLiteral "Element.closest")
-                                elementClosest
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "insertAdjacentHTML")
-                                (JsHeap.nameLiteral "Element.insertAdjacentHTML")
-                                elementInsertAdjacentHtml
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "getContext")
-                                (JsHeap.nameLiteral "HTMLCanvasElement.getContext")
-                                elementGetContext
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "animate")
-                                (JsHeap.nameLiteral "Element.animate")
-                                elementAnimate
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "getAnimations")
-                                (JsHeap.nameLiteral "Element.getAnimations")
-                                elementGetAnimations
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "attachShadow")
-                                (JsHeap.nameLiteral "Element.attachShadow")
-                                elementAttachShadow
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "id")
-                                (JsHeap.functionValue elementIdGetter (JsHeap.nameLiteral "Element.id.get"))
-                                (JsHeap.functionValue elementIdSetter (JsHeap.nameLiteral "Element.id.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "className")
-                                (JsHeap.functionValue elementClassNameGetter (JsHeap.nameLiteral "Element.className.get"))
-                                (JsHeap.functionValue elementClassNameSetter (JsHeap.nameLiteral "Element.className.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "src")
-                                (JsHeap.functionValue elementSrcGetter (JsHeap.nameLiteral "Element.src.get"))
-                                (JsHeap.functionValue elementSrcSetter (JsHeap.nameLiteral "Element.src.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "href")
-                                (JsHeap.functionValue elementHrefGetter (JsHeap.nameLiteral "Element.href.get"))
-                                (JsHeap.functionValue elementHrefSetter (JsHeap.nameLiteral "Element.href.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "value")
-                                (JsHeap.functionValue elementValueGetter (JsHeap.nameLiteral "Element.value.get"))
-                                (JsHeap.functionValue elementValueSetter (JsHeap.nameLiteral "Element.value.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "type")
-                                (JsHeap.functionValue elementTypeGetter (JsHeap.nameLiteral "Element.type.get"))
-                                (JsHeap.functionValue elementTypeSetter (JsHeap.nameLiteral "Element.type.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "rel")
-                                (JsHeap.functionValue elementRelGetter (JsHeap.nameLiteral "Element.rel.get"))
-                                (JsHeap.functionValue elementRelSetter (JsHeap.nameLiteral "Element.rel.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "name")
-                                (JsHeap.functionValue elementNameGetter (JsHeap.nameLiteral "Element.name.get"))
-                                (JsHeap.functionValue elementNameSetter (JsHeap.nameLiteral "Element.name.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "title")
-                                (JsHeap.functionValue elementTitleGetter (JsHeap.nameLiteral "Element.title.get"))
-                                (JsHeap.functionValue elementTitleSetter (JsHeap.nameLiteral "Element.title.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "alt")
-                                (JsHeap.functionValue elementAltGetter (JsHeap.nameLiteral "Element.alt.get"))
-                                (JsHeap.functionValue elementAltSetter (JsHeap.nameLiteral "Element.alt.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "placeholder")
-                                (JsHeap.functionValue elementPlaceholderGetter (JsHeap.nameLiteral "Element.placeholder.get"))
-                                (JsHeap.functionValue elementPlaceholderSetter (JsHeap.nameLiteral "Element.placeholder.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "disabled")
-                                (JsHeap.functionValue elementDisabledGetter (JsHeap.nameLiteral "Element.disabled.get"))
-                                (JsHeap.functionValue elementDisabledSetter (JsHeap.nameLiteral "Element.disabled.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "checked")
-                                (JsHeap.functionValue elementCheckedGetter (JsHeap.nameLiteral "Element.checked.get"))
-                                (JsHeap.functionValue elementCheckedSetter (JsHeap.nameLiteral "Element.checked.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "selected")
-                                (JsHeap.functionValue elementSelectedGetter (JsHeap.nameLiteral "Element.selected.get"))
-                                (JsHeap.functionValue elementSelectedSetter (JsHeap.nameLiteral "Element.selected.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "multiple")
-                                (JsHeap.functionValue elementMultipleGetter (JsHeap.nameLiteral "Element.multiple.get"))
-                                (JsHeap.functionValue elementMultipleSetter (JsHeap.nameLiteral "Element.multiple.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "required")
-                                (JsHeap.functionValue elementRequiredGetter (JsHeap.nameLiteral "Element.required.get"))
-                                (JsHeap.functionValue elementRequiredSetter (JsHeap.nameLiteral "Element.required.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "async")
-                                (JsHeap.functionValue elementAsyncGetter (JsHeap.nameLiteral "Element.async.get"))
-                                (JsHeap.functionValue elementAsyncSetter (JsHeap.nameLiteral "Element.async.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "defer")
-                                (JsHeap.functionValue elementDeferGetter (JsHeap.nameLiteral "Element.defer.get"))
-                                (JsHeap.functionValue elementDeferSetter (JsHeap.nameLiteral "Element.defer.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "hidden")
-                                (JsHeap.functionValue elementHiddenGetter (JsHeap.nameLiteral "Element.hidden.get"))
-                                (JsHeap.functionValue elementHiddenSetter (JsHeap.nameLiteral "Element.hidden.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "tagName")
-                                (JsHeap.functionValue elementTagNameGetter (JsHeap.nameLiteral "Element.tagName.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "localName")
-                                (JsHeap.functionValue elementLocalNameGetter (JsHeap.nameLiteral "Element.localName.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "namespaceURI")
-                                (JsHeap.functionValue elementNamespaceUriGetter (JsHeap.nameLiteral "Element.namespaceURI.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "prefix")
-                                (JsHeap.functionValue elementPrefixGetter (JsHeap.nameLiteral "Element.prefix.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "children")
-                                (JsHeap.functionValue elementChildrenGetter (JsHeap.nameLiteral "Element.children.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "firstElementChild")
-                                (JsHeap.functionValue elementFirstElementChildGetter (JsHeap.nameLiteral "Element.firstElementChild.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "lastElementChild")
-                                (JsHeap.functionValue elementLastElementChildGetter (JsHeap.nameLiteral "Element.lastElementChild.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "nextElementSibling")
-                                (JsHeap.functionValue elementNextElementSiblingGetter (JsHeap.nameLiteral "Element.nextElementSibling.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "previousElementSibling")
-                                (JsHeap.functionValue elementPreviousElementSiblingGetter (JsHeap.nameLiteral "Element.previousElementSibling.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "classList")
-                                (JsHeap.functionValue elementClassListGetter (JsHeap.nameLiteral "Element.classList.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "dataset")
-                                (JsHeap.functionValue elementDatasetGetter (JsHeap.nameLiteral "Element.dataset.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "attributes")
-                                (JsHeap.functionValue elementAttributesGetter (JsHeap.nameLiteral "Element.attributes.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "style")
-                                (JsHeap.functionValue elementStyleGetter (JsHeap.nameLiteral "Element.style.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "shadowRoot")
-                                (JsHeap.functionValue elementShadowRootGetter (JsHeap.nameLiteral "Element.shadowRoot.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "text")
-                                (JsHeap.functionValue elementTextGetter (JsHeap.nameLiteral "Element.text.get"))
-                                (JsHeap.functionValue elementTextSetter (JsHeap.nameLiteral "Element.text.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "clientWidth")
-                                (JsHeap.functionValue elementClientWidthGetter (JsHeap.nameLiteral "Element.clientWidth.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "clientHeight")
-                                (JsHeap.functionValue elementClientHeightGetter (JsHeap.nameLiteral "Element.clientHeight.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "offsetWidth")
-                                (JsHeap.functionValue elementOffsetWidthGetter (JsHeap.nameLiteral "Element.offsetWidth.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "offsetHeight")
-                                (JsHeap.functionValue elementOffsetHeightGetter (JsHeap.nameLiteral "Element.offsetHeight.get"))
-                                true
-                                true
+                            JsObjectDef.ofValue<ElementBrand> createdNodeObj
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.int 0L)
-                            |> JsObjectDef.defineAccessor
-                                (JsHeap.nameLiteral "innerHTML")
-                                (JsHeap.functionValue elementInnerHtmlGetter (JsHeap.nameLiteral "Element.innerHTML.get"))
-                                (JsHeap.functionValue elementInnerHtmlSetter (JsHeap.nameLiteral "Element.innerHTML.set"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "content")
-                                (JsHeap.functionValue templateContentGetter (JsHeap.nameLiteral "HTMLTemplateElement.content.get"))
-                                true
-                                true
-                            |> JsObjectDef.defineGetter
-                                (JsHeap.nameLiteral "outerHTML")
-                                (JsHeap.functionValue elementOuterHtmlGetter (JsHeap.nameLiteral "Element.outerHTML.get"))
-                                true
-                                true
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L)
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "duration") (JsHeap.int 0L)
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "paused") (JsHeap.bool true)
@@ -2423,37 +2033,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "disablePictureInPicture") (JsHeap.bool false)
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "webkitCurrentPlaybackTargetIsWireless") (JsHeap.bool false)
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "webkitPresentationMode") (JsHeap.stringLiteral "inline")
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "load")
-                                (JsHeap.nameLiteral "HTMLMediaElement.load")
-                                mediaElementLoad
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "play")
-                                (JsHeap.nameLiteral "HTMLMediaElement.play")
-                                mediaElementPlay
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "pause")
-                                (JsHeap.nameLiteral "HTMLMediaElement.pause")
-                                mediaElementPause
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "canPlayType")
-                                (JsHeap.nameLiteral "HTMLMediaElement.canPlayType")
-                                mediaElementCanPlayType
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "getVideoPlaybackQuality")
-                                (JsHeap.nameLiteral "HTMLVideoElement.getVideoPlaybackQuality")
-                                mediaElementGetVideoPlaybackQuality
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "webkitShowPlaybackTargetPicker")
-                                (JsHeap.nameLiteral "HTMLMediaElement.webkitShowPlaybackTargetPicker")
-                                mediaElementWebkitShowPlaybackTargetPicker
-                            |> JsObjectDef.defineNamedMethod
-                                (JsHeap.nameLiteral "webkitSetPresentationMode")
-                                (JsHeap.nameLiteral "HTMLMediaElement.webkitSetPresentationMode")
-                                mediaElementWebkitSetPresentationMode
                             |> JsObjectDef.value
                         else
-                            nodeObj
+                            createdNodeObj
                     JsHeap.hiddenSet handledNodeObj JsHeap.HiddenSlot.hostHandle (JsHeap.int raw) |> ignore
                     JsHeap.hiddenSet handledNodeObj JsHeap.HiddenSlot.domNodeType (JsHeap.int nodeKind) |> ignore
                     JsHeap.arraySet (objectCache()) slot handledNodeObj |> ignore
@@ -2688,23 +2270,22 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 init
 
         and postMessageQueue () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.postMessageQueue
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.postMessageQueue
             if JsHeap.kind existing = JsHeap.ValueKind.array then
                 existing
             else
                 let created = JsHeap.newArray 0L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.postMessageQueue created |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.postMessageQueue created |> ignore
                 created
 
         and drainPostMessageQueue (_taskThis: JsHeap.Value) =
-            let globalObj = JsHeap.globalThis()
-            let existingQueue = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.postMessageQueue
+            let globalObj = ensureGlobalAliases()
+            let existingQueue = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.postMessageQueue
             let queue =
                 if JsHeap.kind existingQueue = JsHeap.ValueKind.array then existingQueue
                 else JsHeap.newArray 0L
             let len = JsHeap.arrayLength queue
-            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.postMessageQueue (JsHeap.newArray 0L) |> ignore
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.postMessageQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
                 let record = JsHeap.arrayGetIndex queue i
@@ -3177,7 +2758,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             hiddenArraySlot target JsHeap.HiddenSlot.animationTargetAnimations
 
         and animationFinishQueue () =
-            hiddenArraySlot (ensureGlobalAliases()) JsHeap.HiddenSlot.animationFinishQueue
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.animationFinishQueue
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.animationFinishQueue created |> ignore
+                created
 
         and animationEffectTarget (animation: JsHeap.Value) =
             let effect = JsHeap.get animation (JsHeap.nameLiteral "effect")
@@ -3407,7 +2994,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let remaining = JsHeap.newArray 0L
             let mutable nextDue = 0L
             let len = JsHeap.arrayLength queue
-            JsHeap.hiddenSet (ensureGlobalAliases()) JsHeap.HiddenSlot.animationFinishQueue remaining |> ignore
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.animationFinishQueue remaining |> ignore
             let mutable i = 0L
             while i < len do
                 let job = JsHeap.arrayGetIndex queue i
@@ -3874,13 +3461,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             isObjectLike value && JsHeap.hiddenGet value JsHeap.HiddenSlot.mediaSource = JsHeap.bool true
 
         and objectUrlRegistry () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.objectUrlRegistry
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.objectUrlRegistry
             if isObjectLike existing then
                 existing
             else
                 let created = JsHeap.newObject()
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.objectUrlRegistry created |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.objectUrlRegistry created |> ignore
                 created
 
         and objectUrlTarget (urlValue: JsHeap.Value) =
@@ -4741,15 +4327,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.toString (JsHeap.get thisArg (JsHeap.nameLiteral "href"))
 
         and urlCreateObjectURL (_thisArg: JsHeap.Value) (objectValue: JsHeap.Value) =
-            let globalObj = ensureGlobalAliases()
-            let current = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.objectUrlNext
+            let current = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.objectUrlNext
             let nextId =
                 if JsHeap.kind current = JsHeap.ValueKind.number then
                     let raw = JsHeap.intValue current
                     if raw > 0L then raw else 1L
                 else
                     1L
-            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.objectUrlNext (JsHeap.int (nextId + 1L)) |> ignore
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.objectUrlNext (JsHeap.int (nextId + 1L)) |> ignore
             let url = JsHeap.concat (JsHeap.stringLiteral "blob:null/") (JsHeap.toString (JsHeap.int nextId))
             JsHeap.setByValue (objectUrlRegistry()) url objectValue |> ignore
             url
@@ -4789,11 +4374,17 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and parsedDocumentCreateElement (_thisArg: JsHeap.Value) (name: JsHeap.Value) =
             documentCreateElement (documentObject()) name
 
+        and parsedDocumentCreateElementNS (_thisArg: JsHeap.Value) (namespaceUri: JsHeap.Value) (name: JsHeap.Value) =
+            documentCreateElementNS (documentObject()) namespaceUri name
+
         and parsedDocumentCreateTextNode (_thisArg: JsHeap.Value) (text: JsHeap.Value) =
             documentCreateTextNode (documentObject()) text
 
         and parsedDocumentCreateDocumentFragment (_thisArg: JsHeap.Value) =
             documentCreateDocumentFragment (documentObject())
+
+        and parsedDocumentCreateTreeWalker (_thisArg: JsHeap.Value) (root: JsHeap.Value) (whatToShow: JsHeap.Value) (filter: JsHeap.Value) (entityReferenceExpansion: JsHeap.Value) =
+            documentCreateTreeWalker (documentObject()) root whatToShow filter entityReferenceExpansion
 
         and parsedDocumentAdoptNode (_thisArg: JsHeap.Value) (node: JsHeap.Value) =
             node
@@ -4841,6 +4432,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "ParsedDocument.createElement")
                 parsedDocumentCreateElement
             |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "createElementNS")
+                (JsHeap.nameLiteral "ParsedDocument.createElementNS")
+                parsedDocumentCreateElementNS
+            |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "createTextNode")
                 (JsHeap.nameLiteral "ParsedDocument.createTextNode")
                 parsedDocumentCreateTextNode
@@ -4848,6 +4443,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "createDocumentFragment")
                 (JsHeap.nameLiteral "ParsedDocument.createDocumentFragment")
                 parsedDocumentCreateDocumentFragment
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "createTreeWalker")
+                (JsHeap.nameLiteral "ParsedDocument.createTreeWalker")
+                parsedDocumentCreateTreeWalker
             |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "adoptNode")
                 (JsHeap.nameLiteral "ParsedDocument.adoptNode")
@@ -4860,6 +4459,28 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 documentObject()
             else
                 createParsedDocument (objectForAnyHandle rootHandle)
+
+        and documentImplementationCreateHTMLDocument (_thisArg: JsHeap.Value) (title: JsHeap.Value) =
+            let html =
+                JsHeap.concat
+                    (JsHeap.stringLiteral "<html><head><title>")
+                    (JsHeap.concat
+                        (JsHeap.toString title)
+                        (JsHeap.stringLiteral "</title></head><body></body></html>"))
+            let rootHandle = HostDom.parseHtml (textChain html)
+            if HostDom.id rootHandle <= 0L then documentObject() else createParsedDocument (objectForAnyHandle rootHandle)
+
+        and createDocumentImplementationObject () =
+            JsObjectDef.defineDefault<DOMImplementationBrand> [
+                JsObjectDef.namedMethod
+                    (JsHeap.nameLiteral "createHTMLDocument")
+                    (JsHeap.nameLiteral "DOMImplementation.createHTMLDocument")
+                    documentImplementationCreateHTMLDocument
+            ]
+            |> JsObjectDef.value
+
+        and documentImplementationGetter (_thisArg: JsHeap.Value) =
+            createDocumentImplementationObject()
 
         and xmlSerializerSerializeToString (_thisArg: JsHeap.Value) (node: JsHeap.Value) =
             let target =
@@ -4943,6 +4564,58 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let value = initValue init name fallback
             if isUndefinedOrNull value then fallback else JsHeap.toString value
 
+        and domExceptionCodeForName (nameText: JsHeap.Value) =
+            if stringValueEquals nameText (JsHeap.stringLiteral "IndexSizeError") then 1L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "DOMStringSizeError") then 2L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "HierarchyRequestError") then 3L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "WrongDocumentError") then 4L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "InvalidCharacterError") then 5L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "NoDataAllowedError") then 6L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "NoModificationAllowedError") then 7L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "NotFoundError") then 8L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "NotSupportedError") then 9L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "InUseAttributeError") then 10L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "InvalidStateError") then 11L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "SyntaxError") then 12L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "InvalidModificationError") then 13L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "NamespaceError") then 14L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "InvalidAccessError") then 15L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "ValidationError") then 16L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "TypeMismatchError") then 17L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "SecurityError") then 18L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "NetworkError") then 19L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "AbortError") then 20L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "URLMismatchError") then 21L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "QuotaExceededError") then 22L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "TimeoutError") then 23L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "InvalidNodeTypeError") then 24L
+            elif stringValueEquals nameText (JsHeap.stringLiteral "DataCloneError") then 25L
+            else 0L
+
+        and domExceptionCtor (thisArg: JsHeap.Value) (message: JsHeap.Value) (name: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "DOMException")
+            let messageText =
+                if JsHeap.kind message = JsHeap.ValueKind.undefined then JsHeap.stringLiteral ""
+                else JsHeap.toString message
+            let nameText =
+                if JsHeap.kind name = JsHeap.ValueKind.undefined then JsHeap.stringLiteral "Error"
+                else JsHeap.toString name
+            JsObjectDef.ofValue<DOMExceptionBrand> self
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "message") messageText false true true
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "name") nameText false true true
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "code") (JsHeap.int (domExceptionCodeForName nameText)) false true true
+            |> JsObjectDef.value
+
+        and domExceptionToString (thisArg: JsHeap.Value) =
+            let nameValue = JsHeap.get thisArg (JsHeap.nameLiteral "name")
+            let messageValue = JsHeap.get thisArg (JsHeap.nameLiteral "message")
+            let nameText = if usable nameValue then JsHeap.toString nameValue else JsHeap.stringLiteral "Error"
+            let messageText = if usable messageValue then JsHeap.toString messageValue else JsHeap.stringLiteral ""
+            if stringValueEquals messageText (JsHeap.stringLiteral "") then
+                nameText
+            else
+                JsHeap.concat (JsHeap.concat nameText (JsHeap.stringLiteral ": ")) messageText
+
         and eventCtor (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
             initializeEvent thisArg eventType init
 
@@ -5012,6 +4685,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and eventTargetCtor (thisArg: JsHeap.Value) =
+            thisArg
+
+        and windowCtor (thisArg: JsHeap.Value) =
             thisArg
 
         and nodeCtor (thisArg: JsHeap.Value) =
@@ -5187,8 +4863,220 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and nodeTypeGetter (thisArg: JsHeap.Value) =
             JsHeap.int (cachedNodeTypeOf thisArg)
 
+        and sameDomNode (left: JsHeap.Value) (right: JsHeap.Value) =
+            if left = right then
+                true
+            else
+                let leftHandle = handleOf left
+                let rightHandle = handleOf right
+                let leftId = HostDom.id leftHandle
+                let rightId = HostDom.id rightHandle
+                leftId > 0L && leftId = rightId
+
+        and treeWalkerRoot (walker: JsHeap.Value) =
+            let root = JsHeap.get walker (JsHeap.nameLiteral "root")
+            if usable root then root else documentObject()
+
+        and treeWalkerCurrent (walker: JsHeap.Value) =
+            let current = JsHeap.get walker (JsHeap.nameLiteral "currentNode")
+            if usable current then current else treeWalkerRoot walker
+
+        and treeWalkerMask (walker: JsHeap.Value) =
+            let raw = JsHeap.get walker (JsHeap.nameLiteral "whatToShow")
+            if JsHeap.kind raw = JsHeap.ValueKind.number then JsHeap.intValue raw else -1L
+
+        and treeWalkerNodeFlag (nodeType: int64) =
+            if nodeType = 1L then 1L
+            elif nodeType = 2L then 2L
+            elif nodeType = 3L then 4L
+            elif nodeType = 4L then 8L
+            elif nodeType = 5L then 16L
+            elif nodeType = 6L then 32L
+            elif nodeType = 7L then 64L
+            elif nodeType = 8L then 128L
+            elif nodeType = 9L then 256L
+            elif nodeType = 10L then 512L
+            elif nodeType = 11L then 1024L
+            elif nodeType = 12L then 2048L
+            else 0L
+
+        and treeWalkerAccepts (walker: JsHeap.Value) (node: JsHeap.Value) =
+            if not (usable node) then
+                false
+            else
+                let mask = treeWalkerMask walker
+                if mask < 0L then
+                    true
+                else
+                    let flag = treeWalkerNodeFlag (cachedNodeTypeOf node)
+                    flag <> 0L && ((mask &&& flag) <> 0L)
+
+        and treeWalkerSetCurrent (walker: JsHeap.Value) (node: JsHeap.Value) =
+            if usable node then
+                JsHeap.set walker (JsHeap.nameLiteral "currentNode") node |> ignore
+                node
+            else
+                JsHeap.null_()
+
+        and treeWalkerNodeFirstChild (node: JsHeap.Value) =
+            if node = documentObject() then documentDocumentElementGetter node else nodeFirstChildGetter node
+
+        and treeWalkerNodeLastChild (node: JsHeap.Value) =
+            if node = documentObject() then documentDocumentElementGetter node else nodeLastChildGetter node
+
+        and treeWalkerNodeNextSibling (node: JsHeap.Value) =
+            nodeNextSiblingGetter node
+
+        and treeWalkerNodePreviousSibling (node: JsHeap.Value) =
+            nodePreviousSiblingGetter node
+
+        and treeWalkerNodeParent (node: JsHeap.Value) =
+            let parent = nodeParentNodeGetter node
+            if usable parent then
+                parent
+            else
+                let handle = handleOf node
+                let documentElementHandle = cachedDocumentElementHandle()
+                if HostDom.id handle > 0L && HostDom.id handle = HostDom.id documentElementHandle then
+                    documentObject()
+                else
+                    JsHeap.null_()
+
+        and treeWalkerFirstVisibleChild (walker: JsHeap.Value) (parent: JsHeap.Value) =
+            let mutable candidate = treeWalkerNodeFirstChild parent
+            let mutable result = JsHeap.null_()
+            while not (usable result) && usable candidate do
+                if treeWalkerAccepts walker candidate then
+                    result <- candidate
+                else
+                    let child = treeWalkerFirstVisibleChild walker candidate
+                    if usable child then
+                        result <- child
+                    else
+                        candidate <- treeWalkerNodeNextSibling candidate
+            result
+
+        and treeWalkerLastVisibleChild (walker: JsHeap.Value) (parent: JsHeap.Value) =
+            let mutable candidate = treeWalkerNodeLastChild parent
+            let mutable result = JsHeap.null_()
+            while not (usable result) && usable candidate do
+                if treeWalkerAccepts walker candidate then
+                    result <- candidate
+                else
+                    let child = treeWalkerLastVisibleChild walker candidate
+                    if usable child then
+                        result <- child
+                    else
+                        candidate <- treeWalkerNodePreviousSibling candidate
+            result
+
+        and treeWalkerNextVisibleSibling (walker: JsHeap.Value) (node: JsHeap.Value) =
+            let mutable candidate = treeWalkerNodeNextSibling node
+            let mutable result = JsHeap.null_()
+            while not (usable result) && usable candidate do
+                if treeWalkerAccepts walker candidate then
+                    result <- candidate
+                else
+                    let child = treeWalkerFirstVisibleChild walker candidate
+                    if usable child then
+                        result <- child
+                    else
+                        candidate <- treeWalkerNodeNextSibling candidate
+            result
+
+        and treeWalkerPreviousVisibleSibling (walker: JsHeap.Value) (node: JsHeap.Value) =
+            let mutable candidate = treeWalkerNodePreviousSibling node
+            let mutable result = JsHeap.null_()
+            while not (usable result) && usable candidate do
+                if treeWalkerAccepts walker candidate then
+                    result <- candidate
+                else
+                    let child = treeWalkerLastVisibleChild walker candidate
+                    if usable child then
+                        result <- child
+                    else
+                        candidate <- treeWalkerNodePreviousSibling candidate
+            result
+
+        and treeWalkerParentNode (thisArg: JsHeap.Value) =
+            let root = treeWalkerRoot thisArg
+            let current = treeWalkerCurrent thisArg
+            if sameDomNode current root then
+                JsHeap.null_()
+            else
+                let mutable parent = treeWalkerNodeParent current
+                let mutable result = JsHeap.null_()
+                let mutable done_ = false
+                while not done_ && usable parent do
+                    if treeWalkerAccepts thisArg parent then
+                        result <- parent
+                        done_ <- true
+                    elif sameDomNode parent root then
+                        done_ <- true
+                    else
+                        parent <- treeWalkerNodeParent parent
+                treeWalkerSetCurrent thisArg result
+
+        and treeWalkerFirstChild (thisArg: JsHeap.Value) =
+            treeWalkerSetCurrent thisArg (treeWalkerFirstVisibleChild thisArg (treeWalkerCurrent thisArg))
+
+        and treeWalkerLastChild (thisArg: JsHeap.Value) =
+            treeWalkerSetCurrent thisArg (treeWalkerLastVisibleChild thisArg (treeWalkerCurrent thisArg))
+
+        and treeWalkerNextSibling (thisArg: JsHeap.Value) =
+            treeWalkerSetCurrent thisArg (treeWalkerNextVisibleSibling thisArg (treeWalkerCurrent thisArg))
+
+        and treeWalkerPreviousSibling (thisArg: JsHeap.Value) =
+            treeWalkerSetCurrent thisArg (treeWalkerPreviousVisibleSibling thisArg (treeWalkerCurrent thisArg))
+
+        and treeWalkerNextNode (thisArg: JsHeap.Value) =
+            let root = treeWalkerRoot thisArg
+            let current = treeWalkerCurrent thisArg
+            let firstChild = treeWalkerFirstVisibleChild thisArg current
+            if usable firstChild then
+                treeWalkerSetCurrent thisArg firstChild
+            else
+                let mutable candidate = current
+                let mutable result = JsHeap.null_()
+                while not (usable result) && usable candidate && not (sameDomNode candidate root) do
+                    let sibling = treeWalkerNextVisibleSibling thisArg candidate
+                    if usable sibling then
+                        result <- sibling
+                    else
+                        candidate <- treeWalkerNodeParent candidate
+                treeWalkerSetCurrent thisArg result
+
+        and createTreeWalkerObject (root: JsHeap.Value) (whatToShow: JsHeap.Value) (filter: JsHeap.Value) =
+            let mask = if JsHeap.kind whatToShow = JsHeap.ValueKind.number then JsHeap.intValue whatToShow else -1L
+            JsObjectDef.defineDefault<TreeWalkerBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "root") root
+                JsObjectDef.data (JsHeap.nameLiteral "currentNode") root
+                JsObjectDef.data (JsHeap.nameLiteral "whatToShow") (JsHeap.int mask)
+                JsObjectDef.data (JsHeap.nameLiteral "filter") filter
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "parentNode") (JsHeap.nameLiteral "TreeWalker.parentNode") treeWalkerParentNode
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "firstChild") (JsHeap.nameLiteral "TreeWalker.firstChild") treeWalkerFirstChild
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "lastChild") (JsHeap.nameLiteral "TreeWalker.lastChild") treeWalkerLastChild
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "previousSibling") (JsHeap.nameLiteral "TreeWalker.previousSibling") treeWalkerPreviousSibling
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "nextSibling") (JsHeap.nameLiteral "TreeWalker.nextSibling") treeWalkerNextSibling
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "nextNode") (JsHeap.nameLiteral "TreeWalker.nextNode") treeWalkerNextNode
+            ]
+            |> JsObjectDef.value
+
+        and documentCreateTreeWalker (_thisArg: JsHeap.Value) (root: JsHeap.Value) (whatToShow: JsHeap.Value) (filter: JsHeap.Value) (_entityReferenceExpansion: JsHeap.Value) =
+            createTreeWalkerObject (if usable root then root else documentObject()) whatToShow filter
+
         and nodeNameGetter (thisArg: JsHeap.Value) =
             textFromChainAndRelease (HostDom.nodeNameChain (handleOf thisArg))
+
+        and nodeValueGetter (thisArg: JsHeap.Value) =
+            let nodeType = cachedNodeTypeOf thisArg
+            if nodeType = 3L || nodeType = 8L then nodeTextContentGetter thisArg else JsHeap.null_()
+
+        and nodeValueSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let nodeType = cachedNodeTypeOf thisArg
+            if nodeType = 3L || nodeType = 8L then
+                nodeTextContentSetter thisArg value |> ignore
+            value
 
         and nodeIsConnectedGetter (thisArg: JsHeap.Value) =
             if thisArg = documentObject() then JsHeap.bool true
@@ -6076,6 +5964,404 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let handle = HostDom.createDocumentFragment()
             objectForHandleWithNodeType (currentDocumentFragmentPrototype()) handle 11L
 
+        and rangeStartContainerValue (range: JsHeap.Value) =
+            let value = JsHeap.hiddenGet range JsHeap.HiddenSlot.rangeStartContainer
+            if usable value then value else documentObject()
+
+        and rangeStartOffsetValue (range: JsHeap.Value) =
+            numericInt (JsHeap.hiddenGet range JsHeap.HiddenSlot.rangeStartOffset)
+
+        and rangeEndContainerValue (range: JsHeap.Value) =
+            let value = JsHeap.hiddenGet range JsHeap.HiddenSlot.rangeEndContainer
+            if usable value then value else documentObject()
+
+        and rangeEndOffsetValue (range: JsHeap.Value) =
+            numericInt (JsHeap.hiddenGet range JsHeap.HiddenSlot.rangeEndOffset)
+
+        and rangeSetBounds (range: JsHeap.Value) (startNode: JsHeap.Value) (startOffset: int64) (endNode: JsHeap.Value) (endOffset: int64) =
+            JsHeap.hiddenSet range JsHeap.HiddenSlot.rangeStartContainer startNode |> ignore
+            JsHeap.hiddenSet range JsHeap.HiddenSlot.rangeStartOffset (JsHeap.int startOffset) |> ignore
+            JsHeap.hiddenSet range JsHeap.HiddenSlot.rangeEndContainer endNode |> ignore
+            JsHeap.hiddenSet range JsHeap.HiddenSlot.rangeEndOffset (JsHeap.int endOffset) |> ignore
+            range
+
+        and rangeInitialize (range: JsHeap.Value) =
+            rangeSetBounds range (documentObject()) 0L (documentObject()) 0L
+
+        and rangeCtor (thisArg: JsHeap.Value) =
+            rangeInitialize (constructorTarget thisArg (JsHeap.nameLiteral "Range"))
+
+        and documentCreateRange (_thisArg: JsHeap.Value) =
+            rangeInitialize (JsHeap.newObjectWithPrototype (currentRangePrototype()))
+
+        and nodeTextLength (node: JsHeap.Value) =
+            let handle = handleOf node
+            if HostDom.id handle > 0L then
+                JsHeap.stringLength (textFromChainAndRelease (HostDom.textContentChain handle))
+            else
+                0L
+
+        and nodeBoundaryLength (node: JsHeap.Value) =
+            if cachedNodeTypeOf node = 3L then nodeTextLength node
+            else
+                let handle = handleOf node
+                if HostDom.id handle > 0L then HostDom.childNodesCount handle else 0L
+
+        and nodeChildIndex (node: JsHeap.Value) =
+            let parent = nodeParentNodeGetter node
+            if not (usable parent) then
+                0L
+            else
+                let parentHandle = handleOf parent
+                let nodeHandle = handleOf node
+                let count = HostDom.childNodesCount parentHandle
+                let mutable i = 0L
+                let mutable result = -1L
+                while result < 0L && i < count do
+                    if HostDom.id (HostDom.childNodesNth parentHandle i) = HostDom.id nodeHandle then
+                        result <- i
+                    i <- i + 1L
+                if result < 0L then 0L else result
+
+        and childIndexUnderAncestor (ancestor: JsHeap.Value) (node: JsHeap.Value) =
+            let mutable current = node
+            let mutable parent = nodeParentNodeGetter current
+            let mutable result = nodeChildIndex current
+            let mutable guard = 0L
+            let mutable done_ = false
+            while not done_ && usable parent && guard < 1024L do
+                if sameDomNode parent ancestor then
+                    result <- nodeChildIndex current
+                    done_ <- true
+                else
+                    current <- parent
+                    parent <- nodeParentNodeGetter current
+                guard <- guard + 1L
+            result
+
+        and nodeContainsOrSame (parent: JsHeap.Value) (child: JsHeap.Value) =
+            sameDomNode parent child || (HostDom.contains (handleOf parent) (handleOf child) <> 0L)
+
+        and pushNodePathReverse (node: JsHeap.Value) (target: JsHeap.Value) =
+            let mutable current = node
+            let mutable keepGoing = usable current && HostDom.id (handleOf current) > 0L
+            let mutable guard = 0L
+            while keepGoing && guard < 1024L do
+                JsHeap.arrayPush target (JsHeap.int (nodeChildIndex current)) |> ignore
+                let parent = nodeParentNodeGetter current
+                if usable parent then current <- parent else keepGoing <- false
+                guard <- guard + 1L
+            target
+
+        and compareNodeOrder (left: JsHeap.Value) (right: JsHeap.Value) =
+            if sameDomNode left right then
+                0L
+            else
+                let leftPath = pushNodePathReverse left (JsHeap.newArray 0L)
+                let rightPath = pushNodePathReverse right (JsHeap.newArray 0L)
+                let mutable li = numericInt (JsHeap.get leftPath (JsHeap.nameLiteral "length")) - 1L
+                let mutable ri = numericInt (JsHeap.get rightPath (JsHeap.nameLiteral "length")) - 1L
+                let mutable samePrefix = true
+                while samePrefix && li >= 0L && ri >= 0L do
+                    let l = numericInt (JsHeap.getByValue leftPath (JsHeap.int li))
+                    let r = numericInt (JsHeap.getByValue rightPath (JsHeap.int ri))
+                    if l = r then
+                        li <- li - 1L
+                        ri <- ri - 1L
+                    else
+                        samePrefix <- false
+                if li < 0L && ri < 0L then 0L
+                elif li < 0L then -1L
+                elif ri < 0L then 1L
+                else
+                    let l = numericInt (JsHeap.getByValue leftPath (JsHeap.int li))
+                    let r = numericInt (JsHeap.getByValue rightPath (JsHeap.int ri))
+                    if l < r then -1L else 1L
+
+        and compareBoundaryPointsRaw (leftNode: JsHeap.Value) (leftOffset: int64) (rightNode: JsHeap.Value) (rightOffset: int64) =
+            if sameDomNode leftNode rightNode then
+                if leftOffset < rightOffset then -1L elif leftOffset > rightOffset then 1L else 0L
+            elif nodeContainsOrSame leftNode rightNode then
+                let childIndex = childIndexUnderAncestor leftNode rightNode
+                if leftOffset <= childIndex then -1L else 1L
+            elif nodeContainsOrSame rightNode leftNode then
+                let childIndex = childIndexUnderAncestor rightNode leftNode
+                if childIndex < rightOffset then -1L else 1L
+            else
+                compareNodeOrder leftNode rightNode
+
+        and rangeNormalizeEndAfterStart (range: JsHeap.Value) =
+            let cmp =
+                compareBoundaryPointsRaw
+                    (rangeStartContainerValue range)
+                    (rangeStartOffsetValue range)
+                    (rangeEndContainerValue range)
+                    (rangeEndOffsetValue range)
+            if cmp > 0L then
+                rangeSetBounds range (rangeStartContainerValue range) (rangeStartOffsetValue range) (rangeStartContainerValue range) (rangeStartOffsetValue range)
+            else
+                range
+
+        and rangeStartContainerGetter (thisArg: JsHeap.Value) =
+            rangeStartContainerValue thisArg
+
+        and rangeStartOffsetGetter (thisArg: JsHeap.Value) =
+            JsHeap.int (rangeStartOffsetValue thisArg)
+
+        and rangeEndContainerGetter (thisArg: JsHeap.Value) =
+            rangeEndContainerValue thisArg
+
+        and rangeEndOffsetGetter (thisArg: JsHeap.Value) =
+            JsHeap.int (rangeEndOffsetValue thisArg)
+
+        and rangeCollapsedGetter (thisArg: JsHeap.Value) =
+            JsHeap.bool (sameDomNode (rangeStartContainerValue thisArg) (rangeEndContainerValue thisArg) && rangeStartOffsetValue thisArg = rangeEndOffsetValue thisArg)
+
+        and rangeCommonAncestorGetter (thisArg: JsHeap.Value) =
+            let startNode = rangeStartContainerValue thisArg
+            let endNode = rangeEndContainerValue thisArg
+            if sameDomNode startNode endNode then
+                startNode
+            elif nodeContainsOrSame startNode endNode then
+                startNode
+            elif nodeContainsOrSame endNode startNode then
+                endNode
+            else
+                let mutable current = nodeParentNodeGetter startNode
+                let mutable result = documentObject()
+                let mutable done_ = false
+                let mutable guard = 0L
+                while not done_ && usable current && guard < 1024L do
+                    if nodeContainsOrSame current endNode then
+                        result <- current
+                        done_ <- true
+                    else
+                        current <- nodeParentNodeGetter current
+                    guard <- guard + 1L
+                result
+
+        and rangeSetStart (thisArg: JsHeap.Value) (node: JsHeap.Value) (offset: JsHeap.Value) =
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.rangeStartContainer node |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.rangeStartOffset (JsHeap.int (numericInt offset)) |> ignore
+            rangeNormalizeEndAfterStart thisArg
+
+        and rangeSetEnd (thisArg: JsHeap.Value) (node: JsHeap.Value) (offset: JsHeap.Value) =
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.rangeEndContainer node |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.rangeEndOffset (JsHeap.int (numericInt offset)) |> ignore
+            rangeNormalizeEndAfterStart thisArg
+
+        and rangeSetStartBefore (thisArg: JsHeap.Value) (node: JsHeap.Value) =
+            let parent = nodeParentNodeGetter node
+            if usable parent then rangeSetStart thisArg parent (JsHeap.int (nodeChildIndex node)) else thisArg
+
+        and rangeSetStartAfter (thisArg: JsHeap.Value) (node: JsHeap.Value) =
+            let parent = nodeParentNodeGetter node
+            if usable parent then rangeSetStart thisArg parent (JsHeap.int (nodeChildIndex node + 1L)) else thisArg
+
+        and rangeSetEndBefore (thisArg: JsHeap.Value) (node: JsHeap.Value) =
+            let parent = nodeParentNodeGetter node
+            if usable parent then rangeSetEnd thisArg parent (JsHeap.int (nodeChildIndex node)) else thisArg
+
+        and rangeSetEndAfter (thisArg: JsHeap.Value) (node: JsHeap.Value) =
+            let parent = nodeParentNodeGetter node
+            if usable parent then rangeSetEnd thisArg parent (JsHeap.int (nodeChildIndex node + 1L)) else thisArg
+
+        and rangeSelectNode (thisArg: JsHeap.Value) (node: JsHeap.Value) =
+            let parent = nodeParentNodeGetter node
+            if usable parent then
+                let index = nodeChildIndex node
+                rangeSetBounds thisArg parent index parent (index + 1L)
+            else
+                thisArg
+
+        and rangeSelectNodeContents (thisArg: JsHeap.Value) (node: JsHeap.Value) =
+            rangeSetBounds thisArg node 0L node (nodeBoundaryLength node)
+
+        and rangeCollapse (thisArg: JsHeap.Value) (toStart: JsHeap.Value) =
+            if truthyForReflectedAttribute toStart then
+                rangeSetBounds thisArg (rangeStartContainerValue thisArg) (rangeStartOffsetValue thisArg) (rangeStartContainerValue thisArg) (rangeStartOffsetValue thisArg)
+            else
+                rangeSetBounds thisArg (rangeEndContainerValue thisArg) (rangeEndOffsetValue thisArg) (rangeEndContainerValue thisArg) (rangeEndOffsetValue thisArg)
+
+        and rangeCloneRange (thisArg: JsHeap.Value) =
+            rangeSetBounds
+                (JsHeap.newObjectWithPrototype (currentRangePrototype()))
+                (rangeStartContainerValue thisArg)
+                (rangeStartOffsetValue thisArg)
+                (rangeEndContainerValue thisArg)
+                (rangeEndOffsetValue thisArg)
+
+        and rangeCompareBoundaryPoints (thisArg: JsHeap.Value) (how: JsHeap.Value) (sourceRange: JsHeap.Value) =
+            let mode = numericInt how
+            let leftNode =
+                if mode = 2L || mode = 3L then rangeEndContainerValue thisArg else rangeStartContainerValue thisArg
+            let leftOffset =
+                if mode = 2L || mode = 3L then rangeEndOffsetValue thisArg else rangeStartOffsetValue thisArg
+            let rightNode =
+                if mode = 1L || mode = 2L then rangeEndContainerValue sourceRange else rangeStartContainerValue sourceRange
+            let rightOffset =
+                if mode = 1L || mode = 2L then rangeEndOffsetValue sourceRange else rangeStartOffsetValue sourceRange
+            JsHeap.int (compareBoundaryPointsRaw leftNode leftOffset rightNode rightOffset)
+
+        and rangeIsPointInRange (thisArg: JsHeap.Value) (node: JsHeap.Value) (offset: JsHeap.Value) =
+            let pointOffset = numericInt offset
+            let afterStart =
+                compareBoundaryPointsRaw (rangeStartContainerValue thisArg) (rangeStartOffsetValue thisArg) node pointOffset <= 0L
+            let beforeEnd =
+                compareBoundaryPointsRaw node pointOffset (rangeEndContainerValue thisArg) (rangeEndOffsetValue thisArg) <= 0L
+            JsHeap.bool (afterStart && beforeEnd)
+
+        and rangeCreateContextualFragment (_thisArg: JsHeap.Value) (html: JsHeap.Value) =
+            let fragment = documentCreateDocumentFragment (documentObject())
+            let tempHandle = HostDom.createElement (textChain (JsHeap.stringLiteral "div"))
+            HostDom.setInnerHtml tempHandle (textChain html) |> ignore
+            let fragmentHandle = handleOf fragment
+            let mutable count = HostDom.childNodesCount tempHandle
+            while count > 0L do
+                let child = HostDom.childNodesNth tempHandle 0L
+                HostDom.removeChild tempHandle child |> ignore
+                HostDom.appendChild fragmentHandle child |> ignore
+                count <- HostDom.childNodesCount tempHandle
+            fragment
+
+        and rangeExtractContents (thisArg: JsHeap.Value) =
+            let fragment = documentCreateDocumentFragment (documentObject())
+            let fragmentHandle = handleOf fragment
+            let startNode = rangeStartContainerValue thisArg
+            let endNode = rangeEndContainerValue thisArg
+            let startOffset = rangeStartOffsetValue thisArg
+            let endOffset = rangeEndOffsetValue thisArg
+            if sameDomNode startNode endNode && cachedNodeTypeOf startNode <> 3L then
+                let containerHandle = handleOf startNode
+                let mutable remaining = endOffset - startOffset
+                while remaining > 0L && startOffset < HostDom.childNodesCount containerHandle do
+                    let child = HostDom.childNodesNth containerHandle startOffset
+                    HostDom.removeChild containerHandle child |> ignore
+                    HostDom.appendChild fragmentHandle child |> ignore
+                    remaining <- remaining - 1L
+            elif sameDomNode startNode endNode && cachedNodeTypeOf startNode = 3L then
+                let text = textFromChainAndRelease (HostDom.textContentChain (handleOf startNode))
+                if JsHeap.stringLength text > 0L then
+                    HostDom.appendChild fragmentHandle (HostDom.createTextNode (textChain text)) |> ignore
+                    HostDom.setTextContent (handleOf startNode) (textChain (JsHeap.stringLiteral "")) |> ignore
+            rangeCollapse thisArg (JsHeap.bool true) |> ignore
+            fragment
+
+        and rangeDeleteContents (thisArg: JsHeap.Value) =
+            rangeExtractContents thisArg |> ignore
+            JsHeap.undefined()
+
+        and rangeInsertNode (thisArg: JsHeap.Value) (node: JsHeap.Value) =
+            let container = rangeStartContainerValue thisArg
+            let offset = rangeStartOffsetValue thisArg
+            let containerHandle = handleOf container
+            let insertHandle = handleOf node
+            if cachedNodeTypeOf container = 3L then
+                let parent = nodeParentNodeGetter container
+                if usable parent then
+                    HostDom.insertBefore (handleOf parent) insertHandle (HostDom.nextSibling (handleOf container)) |> ignore
+            else
+                let count = HostDom.childNodesCount containerHandle
+                if offset >= 0L && offset < count then
+                    HostDom.insertBefore containerHandle insertHandle (HostDom.childNodesNth containerHandle offset) |> ignore
+                else
+                    HostDom.appendChild containerHandle insertHandle |> ignore
+            JsHeap.undefined()
+
+        and rangeGetBoundingClientRect (_thisArg: JsHeap.Value) =
+            domRect 0L 0L
+
+        and rangeGetClientRects (_thisArg: JsHeap.Value) =
+            JsHeap.newArray 0L
+
+        and rangeToString (thisArg: JsHeap.Value) =
+            let node = rangeCommonAncestorGetter thisArg
+            if usable node && HostDom.id (handleOf node) > 0L then
+                textFromChainAndRelease (HostDom.textContentChain (handleOf node))
+            else
+                JsHeap.stringLiteral ""
+
+        and selectionInitialize (selection: JsHeap.Value) =
+            JsHeap.hiddenSet selection JsHeap.HiddenSlot.selectionRanges (JsHeap.newArray 0L) |> ignore
+            selection
+
+        and selectionCtor (thisArg: JsHeap.Value) =
+            selectionInitialize (constructorTarget thisArg (JsHeap.nameLiteral "Selection"))
+
+        and selectionRanges (selection: JsHeap.Value) =
+            let ranges = JsHeap.hiddenGet selection JsHeap.HiddenSlot.selectionRanges
+            if usable ranges then
+                ranges
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.hiddenSet selection JsHeap.HiddenSlot.selectionRanges created |> ignore
+                created
+
+        and selectionFirstRange (selection: JsHeap.Value) =
+            let ranges = selectionRanges selection
+            if numericInt (JsHeap.get ranges (JsHeap.nameLiteral "length")) > 0L then
+                JsHeap.getByValue ranges (JsHeap.int 0L)
+            else
+                JsHeap.null_()
+
+        and selectionRangeCountGetter (thisArg: JsHeap.Value) =
+            JsHeap.int (numericInt (JsHeap.get (selectionRanges thisArg) (JsHeap.nameLiteral "length")))
+
+        and selectionAnchorNodeGetter (thisArg: JsHeap.Value) =
+            let range = selectionFirstRange thisArg
+            if usable range then rangeStartContainerValue range else JsHeap.null_()
+
+        and selectionAnchorOffsetGetter (thisArg: JsHeap.Value) =
+            let range = selectionFirstRange thisArg
+            JsHeap.int (if usable range then rangeStartOffsetValue range else 0L)
+
+        and selectionFocusNodeGetter (thisArg: JsHeap.Value) =
+            let range = selectionFirstRange thisArg
+            if usable range then rangeEndContainerValue range else JsHeap.null_()
+
+        and selectionFocusOffsetGetter (thisArg: JsHeap.Value) =
+            let range = selectionFirstRange thisArg
+            JsHeap.int (if usable range then rangeEndOffsetValue range else 0L)
+
+        and selectionIsCollapsedGetter (thisArg: JsHeap.Value) =
+            let range = selectionFirstRange thisArg
+            if usable range then rangeCollapsedGetter range else JsHeap.bool true
+
+        and selectionGetRangeAt (thisArg: JsHeap.Value) (index: JsHeap.Value) =
+            let ranges = selectionRanges thisArg
+            let i = numericInt index
+            if i >= 0L && i < numericInt (JsHeap.get ranges (JsHeap.nameLiteral "length")) then
+                JsHeap.getByValue ranges (JsHeap.int i)
+            else
+                JsHeap.null_()
+
+        and selectionRemoveAllRanges (thisArg: JsHeap.Value) =
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.selectionRanges (JsHeap.newArray 0L) |> ignore
+            JsHeap.undefined()
+
+        and selectionAddRange (thisArg: JsHeap.Value) (range: JsHeap.Value) =
+            JsHeap.arrayPush (selectionRanges thisArg) range |> ignore
+            JsHeap.undefined()
+
+        and selectionCollapse (thisArg: JsHeap.Value) (node: JsHeap.Value) (offset: JsHeap.Value) =
+            selectionRemoveAllRanges thisArg |> ignore
+            let range = documentCreateRange (documentObject())
+            rangeSetBounds range node (numericInt offset) node (numericInt offset) |> ignore
+            selectionAddRange thisArg range
+
+        and selectionSetBaseAndExtent (thisArg: JsHeap.Value) (anchorNode: JsHeap.Value) (anchorOffset: JsHeap.Value) (focusNode: JsHeap.Value) (focusOffset: JsHeap.Value) =
+            selectionRemoveAllRanges thisArg |> ignore
+            let range = documentCreateRange (documentObject())
+            rangeSetBounds range anchorNode (numericInt anchorOffset) focusNode (numericInt focusOffset) |> ignore
+            selectionAddRange thisArg range
+
+        and selectionToString (thisArg: JsHeap.Value) =
+            let range = selectionFirstRange thisArg
+            if usable range then rangeToString range else JsHeap.stringLiteral ""
+
+        and windowGetSelection (_thisArg: JsHeap.Value) =
+            selectionInitialize (JsHeap.newObjectWithPrototype (currentSelectionPrototype()))
+
         and documentImportNode (_thisArg: JsHeap.Value) (node: JsHeap.Value) (deep: JsHeap.Value) =
             nodeCloneNode node deep
 
@@ -6323,6 +6609,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsClass.classPrototype
             |> JsClass.prototypeValue
 
+        let windowClass =
+            JsClass.defineClass<WindowBrand, _> (JsHeap.nameLiteral "Window") windowCtor eventTargetPrototypeValue
+
+        let windowPrototypeValue =
+            windowClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
         JsObjectDef.ofValue<EventTargetBrand> eventTargetPrototypeValue
         |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "addEventListener")
@@ -6336,6 +6630,72 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "dispatchEvent")
             (JsHeap.nameLiteral "EventTarget.dispatchEvent")
             eventTargetDispatchEvent
+        |> JsObjectDef.value
+        |> ignore
+
+        let domExceptionClass =
+            JsClass.defineClass<DOMExceptionBrand, _> (JsHeap.nameLiteral "DOMException") domExceptionCtor objectPrototype
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "INDEX_SIZE_ERR") (JsHeap.int 1L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "DOMSTRING_SIZE_ERR") (JsHeap.int 2L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "HIERARCHY_REQUEST_ERR") (JsHeap.int 3L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "WRONG_DOCUMENT_ERR") (JsHeap.int 4L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "INVALID_CHARACTER_ERR") (JsHeap.int 5L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "NO_DATA_ALLOWED_ERR") (JsHeap.int 6L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "NO_MODIFICATION_ALLOWED_ERR") (JsHeap.int 7L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "NOT_FOUND_ERR") (JsHeap.int 8L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "NOT_SUPPORTED_ERR") (JsHeap.int 9L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "INUSE_ATTRIBUTE_ERR") (JsHeap.int 10L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "INVALID_STATE_ERR") (JsHeap.int 11L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "SYNTAX_ERR") (JsHeap.int 12L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "INVALID_MODIFICATION_ERR") (JsHeap.int 13L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "NAMESPACE_ERR") (JsHeap.int 14L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "INVALID_ACCESS_ERR") (JsHeap.int 15L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "VALIDATION_ERR") (JsHeap.int 16L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "TYPE_MISMATCH_ERR") (JsHeap.int 17L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "SECURITY_ERR") (JsHeap.int 18L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "NETWORK_ERR") (JsHeap.int 19L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "ABORT_ERR") (JsHeap.int 20L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "URL_MISMATCH_ERR") (JsHeap.int 21L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "QUOTA_EXCEEDED_ERR") (JsHeap.int 22L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "TIMEOUT_ERR") (JsHeap.int 23L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "INVALID_NODE_TYPE_ERR") (JsHeap.int 24L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "DATA_CLONE_ERR") (JsHeap.int 25L)
+
+        let domExceptionPrototypeValue =
+            domExceptionClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<DOMExceptionBrand> domExceptionPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "toString")
+            (JsHeap.nameLiteral "DOMException.toString")
+            domExceptionToString
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "INDEX_SIZE_ERR") (JsHeap.int 1L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "DOMSTRING_SIZE_ERR") (JsHeap.int 2L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "HIERARCHY_REQUEST_ERR") (JsHeap.int 3L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "WRONG_DOCUMENT_ERR") (JsHeap.int 4L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "INVALID_CHARACTER_ERR") (JsHeap.int 5L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "NO_DATA_ALLOWED_ERR") (JsHeap.int 6L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "NO_MODIFICATION_ALLOWED_ERR") (JsHeap.int 7L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "NOT_FOUND_ERR") (JsHeap.int 8L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "NOT_SUPPORTED_ERR") (JsHeap.int 9L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "INUSE_ATTRIBUTE_ERR") (JsHeap.int 10L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "INVALID_STATE_ERR") (JsHeap.int 11L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "SYNTAX_ERR") (JsHeap.int 12L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "INVALID_MODIFICATION_ERR") (JsHeap.int 13L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "NAMESPACE_ERR") (JsHeap.int 14L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "INVALID_ACCESS_ERR") (JsHeap.int 15L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "VALIDATION_ERR") (JsHeap.int 16L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "TYPE_MISMATCH_ERR") (JsHeap.int 17L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "SECURITY_ERR") (JsHeap.int 18L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "NETWORK_ERR") (JsHeap.int 19L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "ABORT_ERR") (JsHeap.int 20L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "URL_MISMATCH_ERR") (JsHeap.int 21L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "QUOTA_EXCEEDED_ERR") (JsHeap.int 22L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "TIMEOUT_ERR") (JsHeap.int 23L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "INVALID_NODE_TYPE_ERR") (JsHeap.int 24L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "DATA_CLONE_ERR") (JsHeap.int 25L)
         |> JsObjectDef.value
         |> ignore
 
@@ -7220,6 +7580,12 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue nodeNameGetter (JsHeap.nameLiteral "Node.nodeName.get"))
             true
             true
+        |> JsObjectDef.defineAccessor
+            (JsHeap.nameLiteral "nodeValue")
+            (JsHeap.functionValue nodeValueGetter (JsHeap.nameLiteral "Node.nodeValue.get"))
+            (JsHeap.functionValue nodeValueSetter (JsHeap.nameLiteral "Node.nodeValue.set"))
+            true
+            true
         |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "isConnected")
             (JsHeap.functionValue nodeIsConnectedGetter (JsHeap.nameLiteral "Node.isConnected.get"))
@@ -7630,6 +7996,21 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "querySelectorAll")
             (JsHeap.nameLiteral "DocumentFragment.querySelectorAll")
             elementQuerySelectorAll
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "children")
+            (JsHeap.functionValue elementChildrenGetter (JsHeap.nameLiteral "DocumentFragment.children.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "firstElementChild")
+            (JsHeap.functionValue elementFirstElementChildGetter (JsHeap.nameLiteral "DocumentFragment.firstElementChild.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "lastElementChild")
+            (JsHeap.functionValue elementLastElementChildGetter (JsHeap.nameLiteral "DocumentFragment.lastElementChild.get"))
+            true
+            true
         |> JsObjectDef.value
         |> ignore
 
@@ -7652,6 +8033,127 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue shadowRootModeGetter (JsHeap.nameLiteral "ShadowRoot.mode.get"))
             true
             true
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getSelection")
+            (JsHeap.nameLiteral "ShadowRoot.getSelection")
+            windowGetSelection
+        |> JsObjectDef.value
+        |> ignore
+
+        let rangeClass =
+            JsClass.defineClass<RangeBrand, _> (JsHeap.nameLiteral "Range") rangeCtor objectPrototype
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "START_TO_START") (JsHeap.int 0L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "START_TO_END") (JsHeap.int 1L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "END_TO_END") (JsHeap.int 2L)
+            |> JsClass.defineStaticValue (JsHeap.nameLiteral "END_TO_START") (JsHeap.int 3L)
+
+        let rangePrototypeValue =
+            rangeClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<RangeBrand> rangePrototypeValue
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "START_TO_START") (JsHeap.int 0L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "START_TO_END") (JsHeap.int 1L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "END_TO_END") (JsHeap.int 2L)
+        |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "END_TO_START") (JsHeap.int 3L)
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "startContainer")
+            (JsHeap.functionValue rangeStartContainerGetter (JsHeap.nameLiteral "Range.startContainer.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "startOffset")
+            (JsHeap.functionValue rangeStartOffsetGetter (JsHeap.nameLiteral "Range.startOffset.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "endContainer")
+            (JsHeap.functionValue rangeEndContainerGetter (JsHeap.nameLiteral "Range.endContainer.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "endOffset")
+            (JsHeap.functionValue rangeEndOffsetGetter (JsHeap.nameLiteral "Range.endOffset.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "collapsed")
+            (JsHeap.functionValue rangeCollapsedGetter (JsHeap.nameLiteral "Range.collapsed.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "commonAncestorContainer")
+            (JsHeap.functionValue rangeCommonAncestorGetter (JsHeap.nameLiteral "Range.commonAncestorContainer.get"))
+            true
+            true
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setStart") (JsHeap.nameLiteral "Range.setStart") rangeSetStart
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setEnd") (JsHeap.nameLiteral "Range.setEnd") rangeSetEnd
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setStartBefore") (JsHeap.nameLiteral "Range.setStartBefore") rangeSetStartBefore
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setStartAfter") (JsHeap.nameLiteral "Range.setStartAfter") rangeSetStartAfter
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setEndBefore") (JsHeap.nameLiteral "Range.setEndBefore") rangeSetEndBefore
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setEndAfter") (JsHeap.nameLiteral "Range.setEndAfter") rangeSetEndAfter
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "selectNode") (JsHeap.nameLiteral "Range.selectNode") rangeSelectNode
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "selectNodeContents") (JsHeap.nameLiteral "Range.selectNodeContents") rangeSelectNodeContents
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "collapse") (JsHeap.nameLiteral "Range.collapse") rangeCollapse
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "cloneRange") (JsHeap.nameLiteral "Range.cloneRange") rangeCloneRange
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "compareBoundaryPoints") (JsHeap.nameLiteral "Range.compareBoundaryPoints") rangeCompareBoundaryPoints
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "isPointInRange") (JsHeap.nameLiteral "Range.isPointInRange") rangeIsPointInRange
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createContextualFragment") (JsHeap.nameLiteral "Range.createContextualFragment") rangeCreateContextualFragment
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "extractContents") (JsHeap.nameLiteral "Range.extractContents") rangeExtractContents
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "deleteContents") (JsHeap.nameLiteral "Range.deleteContents") rangeDeleteContents
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "insertNode") (JsHeap.nameLiteral "Range.insertNode") rangeInsertNode
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getBoundingClientRect") (JsHeap.nameLiteral "Range.getBoundingClientRect") rangeGetBoundingClientRect
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getClientRects") (JsHeap.nameLiteral "Range.getClientRects") rangeGetClientRects
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "Range.toString") rangeToString
+        |> JsObjectDef.value
+        |> ignore
+
+        let selectionClass =
+            JsClass.defineClass<SelectionBrand, _> (JsHeap.nameLiteral "Selection") selectionCtor objectPrototype
+
+        let selectionPrototypeValue =
+            selectionClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        JsObjectDef.ofValue<SelectionBrand> selectionPrototypeValue
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "rangeCount")
+            (JsHeap.functionValue selectionRangeCountGetter (JsHeap.nameLiteral "Selection.rangeCount.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "anchorNode")
+            (JsHeap.functionValue selectionAnchorNodeGetter (JsHeap.nameLiteral "Selection.anchorNode.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "anchorOffset")
+            (JsHeap.functionValue selectionAnchorOffsetGetter (JsHeap.nameLiteral "Selection.anchorOffset.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "focusNode")
+            (JsHeap.functionValue selectionFocusNodeGetter (JsHeap.nameLiteral "Selection.focusNode.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "focusOffset")
+            (JsHeap.functionValue selectionFocusOffsetGetter (JsHeap.nameLiteral "Selection.focusOffset.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "isCollapsed")
+            (JsHeap.functionValue selectionIsCollapsedGetter (JsHeap.nameLiteral "Selection.isCollapsed.get"))
+            true
+            true
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getRangeAt") (JsHeap.nameLiteral "Selection.getRangeAt") selectionGetRangeAt
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addRange") (JsHeap.nameLiteral "Selection.addRange") selectionAddRange
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeAllRanges") (JsHeap.nameLiteral "Selection.removeAllRanges") selectionRemoveAllRanges
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "collapse") (JsHeap.nameLiteral "Selection.collapse") selectionCollapse
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setBaseAndExtent") (JsHeap.nameLiteral "Selection.setBaseAndExtent") selectionSetBaseAndExtent
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "Selection.toString") selectionToString
         |> JsObjectDef.value
         |> ignore
 
@@ -7685,6 +8187,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "Document.createDocumentFragment")
             documentCreateDocumentFragment
         |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "createTreeWalker")
+            (JsHeap.nameLiteral "Document.createTreeWalker")
+            documentCreateTreeWalker
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "createRange")
+            (JsHeap.nameLiteral "Document.createRange")
+            documentCreateRange
+        |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "importNode")
             (JsHeap.nameLiteral "Document.importNode")
             documentImportNode
@@ -7712,6 +8222,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "hasFocus")
             (JsHeap.nameLiteral "Document.hasFocus")
             documentHasFocus
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getSelection")
+            (JsHeap.nameLiteral "Document.getSelection")
+            windowGetSelection
         |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "URL")
             (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.URL.get"))
@@ -7725,6 +8239,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "location")
             (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "implementation")
+            (JsHeap.functionValue documentImplementationGetter (JsHeap.nameLiteral "Document.implementation.get"))
             true
             true
         |> JsObjectDef.defineAccessor
@@ -7847,6 +8366,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "Document.createDocumentFragment")
             documentCreateDocumentFragment
         |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "createTreeWalker")
+            (JsHeap.nameLiteral "Document.createTreeWalker")
+            documentCreateTreeWalker
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "createRange")
+            (JsHeap.nameLiteral "Document.createRange")
+            documentCreateRange
+        |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "importNode")
             (JsHeap.nameLiteral "Document.importNode")
             documentImportNode
@@ -7874,6 +8401,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "hasFocus")
             (JsHeap.nameLiteral "Document.hasFocus")
             documentHasFocus
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getSelection")
+            (JsHeap.nameLiteral "Document.getSelection")
+            windowGetSelection
         |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "URL")
             (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.URL.get"))
@@ -7887,6 +8418,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "location")
             (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get"))
+            true
+            true
+        |> JsObjectDef.defineGetter
+            (JsHeap.nameLiteral "implementation")
+            (JsHeap.functionValue documentImplementationGetter (JsHeap.nameLiteral "Document.implementation.get"))
             true
             true
         |> JsObjectDef.defineAccessor
@@ -7987,6 +8523,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "scrollY") (JsHeap.int 0L) |> ignore
         JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "pageXOffset") (JsHeap.int 0L) |> ignore
         JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "pageYOffset") (JsHeap.int 0L) |> ignore
+        JsHeap.setPrototype globalObj windowPrototypeValue |> ignore
         JsObjectDef.ofValue<WindowBrand> globalObj
         |> JsObjectDef.defineGetter
             (JsHeap.nameLiteral "innerWidth")
@@ -8014,8 +8551,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "scrollTo") scrollToValue |> ignore
         publish (JsHeap.nameLiteral "scroll") scrollToValue |> ignore
         publish (JsHeap.nameLiteral "scrollBy") (JsHeap.functionValue windowScrollBy (JsHeap.nameLiteral "Window.scrollBy")) |> ignore
+        publish (JsHeap.nameLiteral "getSelection") (JsHeap.functionValue windowGetSelection (JsHeap.nameLiteral "Window.getSelection")) |> ignore
 
+        publish (JsHeap.nameLiteral "Window") (JsClass.classConstructor windowClass) |> ignore
         publish (JsHeap.nameLiteral "EventTarget") (JsClass.classConstructor eventTargetClass) |> ignore
+        publish (JsHeap.nameLiteral "DOMException") (JsClass.classConstructor domExceptionClass) |> ignore
         publish (JsHeap.nameLiteral "Event") (JsClass.classConstructor eventClass) |> ignore
         publish (JsHeap.nameLiteral "CustomEvent") (JsClass.classConstructor customEventClass) |> ignore
         publish (JsHeap.nameLiteral "MouseEvent") (JsClass.classConstructor mouseEventClass) |> ignore
@@ -8023,6 +8563,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "MessageEvent") (JsClass.classConstructor messageEventClass) |> ignore
         publish (JsHeap.nameLiteral "InputEvent") (JsClass.classConstructor inputEventClass) |> ignore
         publish (JsHeap.nameLiteral "WheelEvent") (JsClass.classConstructor wheelEventClass) |> ignore
+        publish (JsHeap.nameLiteral "Range") (JsClass.classConstructor rangeClass) |> ignore
+        publish (JsHeap.nameLiteral "Selection") (JsClass.classConstructor selectionClass) |> ignore
         publish (JsHeap.nameLiteral "MutationObserver") (JsClass.classConstructor mutationObserverClass) |> ignore
         publish (JsHeap.nameLiteral "CustomElementRegistry") (JsClass.classConstructor customElementRegistryClass) |> ignore
         publish (JsHeap.nameLiteral "customElements") customElementsObject |> ignore
@@ -8095,6 +8637,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "SVGElement") (JsClass.classConstructor elementClass) |> ignore
         publish (JsHeap.nameLiteral "Text") (JsClass.classConstructor textClass) |> ignore
         publish (JsHeap.nameLiteral "Comment") (JsClass.classConstructor commentClass) |> ignore
+        publish (JsHeap.nameLiteral "CharacterData") (JsClass.classConstructor textClass) |> ignore
+        publish (JsHeap.nameLiteral "CDATASection") (JsClass.classConstructor textClass) |> ignore
+        publish (JsHeap.nameLiteral "ProcessingInstruction") (JsClass.classConstructor textClass) |> ignore
         publish (JsHeap.nameLiteral "DocumentFragment") (JsClass.classConstructor documentFragmentClass) |> ignore
         publish (JsHeap.nameLiteral "ShadowRoot") (JsClass.classConstructor shadowRootClass) |> ignore
         publish (JsHeap.nameLiteral "Document") (JsClass.classConstructor documentClass) |> ignore

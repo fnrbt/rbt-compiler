@@ -126,6 +126,9 @@ let private withCompilerStack (name: string) (compile: unit -> 'T) =
             error.Throw()
         result
 
+let runOnCompilerStack (name: string) (compile: unit -> 'T) : 'T =
+    withCompilerStack name compile
+
 let private requireRawMemory (name: string) =
     match (currentOptions()).MemoryAccess with
     | RawMemory -> ()
@@ -2071,6 +2074,32 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "runtimeScratchInt3" ->
         (HL.Builtin("runtime_scratch_root3", []), TInt64, env)
+
+    | Call(None, mi, [slotExpr]) when isModuleCall "JsHeap" mi && mi.Name = "runtimeContextGet" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        let slotAddr =
+            HL.Op(
+                IAdd W64,
+                [
+                    ctxAddrExpr Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+                    HL.Op(IMul W64, [slotImp; intLit 8L])
+                ])
+        (HL.Load(W64, slotAddr), TInt64, env')
+
+    | Call(None, mi, [slotExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "runtimeContextSet" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        let (valueImp, _, env'') = compileExpr env' valueExpr
+        let body slotRef =
+            bindExpr "__runtime_context_slot_value" valueImp (fun valueRef ->
+                let slotAddr =
+                    HL.Op(
+                        IAdd W64,
+                        [
+                            ctxAddrExpr Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+                            HL.Op(IMul W64, [slotRef; intLit 8L])
+                        ])
+                HL.Seq(HL.Store(W64, slotAddr, valueRef), valueRef))
+        (bindExpr "__runtime_context_slot_id" slotImp body, TInt64, env'')
 
     | Call(None, mi, [functionExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" ->
         match functionExpr, tryNameLiteralExpr nameExpr with
@@ -5039,29 +5068,60 @@ let rec private lowerRestrictedLocalHelpers (expr: Expr) : Expr =
     | ShapeVar _ ->
         expr
 
-let compileTypedQuotationWithOptions (options: CompileOptions) (expr: Expr) : HL.Expr =
+let private qlangCompileProfileEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BUILTIN_COMPILE_PROFILE") = "1"
+
+let private compileTypedQuotationWithOptionsNamed (name: string) (options: CompileOptions) (expr: Expr) : HL.Expr =
     withOptions options (fun () ->
+        let profile = qlangCompileProfileEnabled()
+        let sw = System.Diagnostics.Stopwatch.StartNew()
         let lowered = lowerRestrictedLocalHelpers expr
+        let tLower = sw.ElapsedMilliseconds
         let (result, _, _) = compileExpr emptyTypeEnv lowered
+        let tCompile = sw.ElapsedMilliseconds
+        if profile then
+            eprintfn
+                "[qlang-compile] kind=expr name=%s lower=%dms compile=%dms total=%dms"
+                name
+                tLower
+                (tCompile - tLower)
+                tCompile
+        result)
+
+let compileTypedQuotationWithOptions (options: CompileOptions) (expr: Expr) : HL.Expr =
+    compileTypedQuotationWithOptionsNamed "<anon>" options expr
+
+let private compileStmtWithCtxWithOptionsNamed (name: string) (options: CompileOptions) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
+    withOptions options (fun () ->
+        let profile = qlangCompileProfileEnabled()
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        let result = compileStmtWithCtx ctx expr
+        let tCompile = sw.ElapsedMilliseconds
+        if profile then
+            eprintfn
+                "[qlang-compile] kind=stmt name=%s lower=0ms compile=%dms total=%dms"
+                name
+                tCompile
+                tCompile
         result)
 
 let compileStmtWithCtxWithOptions (options: CompileOptions) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
-    withOptions options (fun () -> compileStmtWithCtx ctx expr)
+    compileStmtWithCtxWithOptionsNamed "<stmt>" options ctx expr
 
 let compileTypedQuotationOnCompilerStack (name: string) (expr: Expr) : HL.Expr =
-    withCompilerStack name (fun () -> compileTypedQuotationWithOptions rawMemoryOptions expr)
+    withCompilerStack name (fun () -> compileTypedQuotationWithOptionsNamed name rawMemoryOptions expr)
 
 let compileBuiltinQuotationOnCompilerStack (mode: BuiltinMode) (name: string) (expr: Expr) : HL.Expr =
-    withCompilerStack name (fun () -> compileTypedQuotationWithOptions (optionsForBuiltinMode mode) expr)
+    withCompilerStack name (fun () -> compileTypedQuotationWithOptionsNamed name (optionsForBuiltinMode mode) expr)
 
 let compileStmtWithCtxOnCompilerStack (name: string) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
-    withCompilerStack name (fun () -> compileStmtWithCtx ctx expr)
+    withCompilerStack name (fun () -> compileStmtWithCtxWithOptionsNamed name (currentOptions()) ctx expr)
 
 let compileStmtWithCtxOnCompilerStackWithMode (mode: BuiltinMode) (name: string) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
-    withCompilerStack name (fun () -> compileStmtWithCtxWithOptions (optionsForBuiltinMode mode) ctx expr)
+    withCompilerStack name (fun () -> compileStmtWithCtxWithOptionsNamed name (optionsForBuiltinMode mode) ctx expr)
 
 let compileGcQuotation (expr: Expr) : HL.Expr =
-    withCompilerStack "quotelang-gc" (fun () -> compileTypedQuotationWithOptions gcSafeOptions expr)
+    withCompilerStack "quotelang-gc" (fun () -> compileTypedQuotationWithOptionsNamed "quotelang-gc" gcSafeOptions expr)
 
 let compileTypedUnsafeQuotation (expr: Expr) : HL.Expr =
     compileTypedQuotationWithOptions typedUnsafeOptions expr

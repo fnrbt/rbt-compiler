@@ -4385,9 +4385,13 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             ctx.RootKinds.[vr] <- true
             acc.Add(genPrimop ctx builtins (LowBuiltin "arr_alloc") [smiLit elems.Length])
             acc.Add(storeTo ctx loc)
-            let arrAtom = Vreg vr
             for i = 0 to elems.Length - 1 do
-                acc.Add(genPrimop ctx builtins (LowBuiltin "arr_set") [arrAtom; smiLit i; elems.[i]])
+                acc.Add(seqList [
+                    loadAtomTo ctx (Vreg vr) Reg.RAX
+                    Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                    loadAtomTo ctx elems.[i] Reg.RCX
+                    Instr(movMemDisp32Reg32 Reg.RAX (8 + i * 4) Reg.RCX)
+                ])
             current <- body
         | LetJsNewObject(vr, _, body) ->
             let loc = allocate ctx vr
@@ -5837,7 +5841,7 @@ type JitCfg = {
 
 let private jitNewBlock (cfg: JitCfg) : int =
     let idx = cfg.Blocks.Count
-    cfg.Blocks.Add({ Insns = ResizeArray(); Term = None })
+    cfg.Blocks.Add({ Insns = ResizeArray(); BlockRefs = ResizeArray(); Term = None })
     idx
 
 let private jitScopedLabelKey (name: string) =
@@ -5845,7 +5849,13 @@ let private jitScopedLabelKey (name: string) =
     else currentCompileFuncName + "::" + name
 
 let private jitEmit (cfg: JitCfg) (block: int) (instr: CInstr) =
-    cfg.Blocks.[block].Insns.Add(instr)
+    let b = cfg.Blocks.[block]
+    match instr with
+    | CCallLabel target
+    | CLeaLabel(_, target) ->
+        b.BlockRefs.Add(target)
+    | _ -> ()
+    b.Insns.Add(instr)
 
 let private jitTerm (cfg: JitCfg) (block: int) (term: CTerm) =
     let b = cfg.Blocks.[block]
@@ -6306,9 +6316,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             ctx.RootKinds.[vr] <- true
             block <- jitFlattenS cfg block (genPrimop ctx builtins (LowBuiltin "arr_alloc") [smiLit elems.Length])
             block <- jitFlattenS cfg block (storeTo ctx loc)
-            let arrAtom = Vreg vr
             for i = 0 to elems.Length - 1 do
-                block <- jitFlattenS cfg block (genPrimop ctx builtins (LowBuiltin "arr_set") [arrAtom; smiLit i; elems.[i]])
+                block <- jitFlattenS cfg block (seqList [
+                    loadAtomTo ctx (Vreg vr) Reg.RAX
+                    Instr(leaRegSib Reg.RAX Reg.R14 Reg.RAX 1)
+                    loadAtomTo ctx elems.[i] Reg.RCX
+                    Instr(movMemDisp32Reg32 Reg.RAX (8 + i * 4) Reg.RCX)
+                ])
             current <- body
         | LetJsNewObject(vr, _, body) ->
             let loc = allocate ctx vr

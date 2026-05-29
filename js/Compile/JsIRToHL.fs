@@ -51,6 +51,9 @@ let private bindLabel name target (ctx: LowerCtx) =
 
 let mutable private asyncCapabilityCounter = 0
 
+let resetProcessLocalStateForTesting () =
+    asyncCapabilityCounter <- 0
+
 let private freshAsyncCapabilityIdent prefix =
     let n = System.Threading.Interlocked.Increment(&asyncCapabilityCounter)
     gen (sprintf "%s_%d" prefix n)
@@ -575,7 +578,7 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
         HL.Seq(lowerStmtListNested ctx body, rest)
     | SVarDecl decls ->
         for decl in decls do
-            FrameState.preseed (id decl.Name) (FrameState.FrameLocal decl.Name)
+            FrameState.preseed (id decl.Name) (decl.FrameOrigin |> Option.defaultValue (FrameState.FrameLocal decl.Name))
         decls
         |> List.rev
         |> List.fold (fun body decl ->

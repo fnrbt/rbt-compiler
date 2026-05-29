@@ -661,24 +661,6 @@ let private collectLinearityEnvParams (prog: LProgram) =
     let acc = prog.Functions |> List.fold (fun a f -> walk a f.Body) Set.empty
     walk acc prog.Main
 
-let rec private resolveSyntheticFrameOrigin origin =
-    match origin with
-    | FrameLocal name as localOrigin ->
-        FrameState.tryGetSyntheticNameOrigin name
-        |> Option.defaultValue localOrigin
-    | FrameProperty(FrameGlobalThis, name) as propertyOrigin ->
-        FrameState.tryGetSyntheticNameOrigin name
-        |> Option.defaultValue propertyOrigin
-    | FrameCompletionValue valueOrigin ->
-        FrameCompletionValue(resolveSyntheticFrameOrigin valueOrigin)
-    | FrameClosure(name, captures) ->
-        FrameClosure(name, captures |> List.map resolveSyntheticFrameOrigin)
-    | FrameBox(name, initialOrigin) ->
-        FrameBox(name, resolveSyntheticFrameOrigin initialOrigin)
-    | FrameProperty(baseOrigin, name) ->
-        FrameProperty(resolveSyntheticFrameOrigin baseOrigin, name)
-    | other -> other
-
 let describeCaptureValuesWithOrigins (values: LValue list) (priorOrigins: Map<string, FrameSlotOrigin>) : ContinuationCaptureInfo =
     let originOfValue = function
         | LConst bits -> FrameConst bits
@@ -688,7 +670,6 @@ let describeCaptureValuesWithOrigins (values: LValue list) (priorOrigins: Map<st
             priorOrigins
             |> Map.tryFind label
             |> Option.defaultValue origin
-            |> resolveSyntheticFrameOrigin
     let labels = values |> List.map (function LVar id -> Ident.toLabel id | LConst bits -> sprintf "#const:0x%X" (uint64 bits))
     let descriptors = values |> List.mapi (fun i value -> { FrameState.Index = i; FrameState.Origin = originOfValue value })
     { Values = values; Labels = labels; Descriptors = descriptors }
@@ -1349,6 +1330,57 @@ let private dropUnusedContinuations expr =
         | expr -> mapOsrChildren go expr
     go expr
 
+let private collectOneShotContinuationDefs (prog: LProgram) =
+    let defs = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
+    let rec walk = function
+        | LLetCont(name, pars, OneShot, contBody, body) ->
+            defs.[name] <- (pars, contBody)
+            walk contBody
+            walk body
+        | expr ->
+            mapOsrChildren (fun child -> walk child; child) expr |> ignore
+    prog.Functions |> List.iter (fun f -> walk f.Body)
+    walk prog.Main
+    defs |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+
+let private continuationDefsInExpr expr =
+    let defs = System.Collections.Generic.HashSet<Ident>()
+    let rec walk = function
+        | LLetCont(name, _, _, contBody, body) ->
+            defs.Add name |> ignore
+            walk contBody
+            walk body
+        | expr ->
+            mapOsrChildren (fun child -> walk child; child) expr |> ignore
+    walk expr
+    defs |> Seq.toList |> Set.ofList
+
+let private inlineExternalOneShotContinuationApps (oneShotDefs: Map<Ident, Ident list * LExpr>) expr =
+    let localDefs = continuationDefsInExpr expr
+    let freshContinuation name pars contBody =
+        match freshenBinders (LLetCont(name, pars, OneShot, contBody, LHalt(LConst Js.IR.Types.Tag.Undefined))) with
+        | LLetCont(_, pars', _, contBody', _) -> pars', contBody'
+        | other -> pars, other
+    let bindArgs pars args body =
+        let argAt i =
+            args
+            |> List.tryItem i
+            |> Option.defaultValue (LConst Js.IR.Types.Tag.Undefined)
+        ((pars |> List.mapi (fun i p -> p, argAt i)), body)
+        ||> List.foldBack (fun (p, arg) acc -> LLetVal(p, arg, acc))
+    let rec go active = function
+        | LAppCont(cont, args) as expr when not (Set.contains cont localDefs) ->
+            match Map.tryFind cont oneShotDefs with
+            | Some(pars, contBody)
+                when not (Set.contains cont active)
+                     && not (Set.contains cont (continuationRefs contBody)) ->
+                let pars', contBody' = freshContinuation cont pars contBody
+                bindArgs pars' args contBody'
+                |> go (Set.add cont active)
+            | _ -> expr
+        | expr -> mapOsrChildren (go active) expr
+    go Set.empty expr
+
 let private rewriteClosureCallsThroughFnApply expr =
     let rec go = function
         | LClosureCall(var, closure, args, body) ->
@@ -1448,6 +1480,7 @@ let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LP
     let resumeValueParam = input.ResumeValueParam
     let throwMarkerBits = input.ThrowMarkerBits
     let rejectedContName = input.RejectedContName
+    let oneShotContinuationDefs = collectOneShotContinuationDefs prog
     let existingTargetCaptures = tryFindClosureCaptureValues contName prog |> Option.defaultValue []
     let existingTargetCaptureIds =
         existingTargetCaptures
@@ -1523,6 +1556,7 @@ let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LP
     let rec mapExpr = function
         | LLetCont(n, pars, AwaitResume, contBody, body) when n = contName ->
             let contBody', _ = replaceAwait contBody
+            let contBody' = inlineExternalOneShotContinuationApps oneShotContinuationDefs contBody'
             let contBody' = rewriteClosureCallsThroughFnApply contBody'
             let pars' = pars @ [outcomeTagParam; resumeValueParam]
             let contBody' =
@@ -1545,6 +1579,7 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
     let undefinedBits = Js.IR.Types.Tag.Undefined
     let traceResumeArgs = System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_DEBUG_ARGS") = "1"
     let requiredCaptures = System.Collections.Generic.Dictionary<Ident, FrameSlotOrigin list>()
+    let oneShotContinuationDefs = collectOneShotContinuationDefs prog
 
     let rememberRequiredCaptureOrigin cont origin =
         match requiredCaptures.TryGetValue cont with
@@ -1747,9 +1782,12 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
     let requiredOriginsForContinuation visible kind =
         match kind with
         | AwaitResume ->
-            match requiredAsyncReject visible with
-            | Some _ -> [FrameAsyncReject]
-            | None -> []
+            [ match requiredAsyncResolve visible with
+              | Some _ -> yield FrameAsyncResolve
+              | None -> ()
+              match requiredAsyncReject visible with
+              | Some _ -> yield FrameAsyncReject
+              | None -> () ]
         | _ -> []
 
     let rec collectRequiredOriginsForNestedContinuations visible expr =
@@ -1778,15 +1816,21 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
             let contBodyForReplace = mapExpr contVisible contBody
             let contBody', _ = replaceFirstAwait asyncResolve asyncReject reactionStateParam reactionValueParam contBodyForReplace
             let contBody' = dropUnusedContinuations contBody'
+            let contBody' = inlineExternalOneShotContinuationApps oneShotContinuationDefs contBody'
+            let contBody' = dropUnusedContinuations contBody'
             let contBody' = rewriteClosureCallsThroughFnApply contBody'
             let contBody' = traceAwaitResumeArgs reactionStateParam reactionValueParam contBody'
             let captures0 = tryFindClosureCaptureValuesInExpr n body |> Option.defaultValue [] |> appendRequiredCaptures visible n
-            let parsWithoutNewEnv =
+            let existingEnvParam =
                 match pars with
-                | envParam :: rest when isEnvParam envParam -> envParam :: reactionStateParam :: reactionValueParam :: rest
-                | _ -> reactionStateParam :: reactionValueParam :: pars
+                | envParam :: _ when isEnvParam envParam -> Some envParam
+                | _ -> None
+            let compactPars =
+                match existingEnvParam with
+                | Some envParam -> [envParam; reactionStateParam; reactionValueParam]
+                | None -> [reactionStateParam; reactionValueParam]
             let freeCaptureIds =
-                Set.difference (freeVarsL contBody') (Set.ofList (n :: parsWithoutNewEnv))
+                Set.difference (freeVarsL contBody') (Set.ofList (n :: compactPars))
                 |> Set.toList
             let captures = captures0 |> appendMissingIdentCaptures visible freeCaptureIds
             let envLoads =
@@ -1794,22 +1838,24 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
                 |> List.choose (fun id ->
                     captureSlotForIdentOrOrigin id captures
                     |> Option.map (fun slot -> id, slot))
-            let pars' =
-                match pars with
-                | envParam :: rest when isEnvParam envParam -> envParam :: reactionStateParam :: reactionValueParam :: rest
-                | _ ->
+            let envParamOpt, pars' =
+                match existingEnvParam with
+                | Some envParam ->
+                    Some envParam, [envParam; reactionStateParam; reactionValueParam]
+                | None ->
                     match envLoads with
                     | _ :: _ ->
                         let envParam = osrFreshName "env"
                         FrameState.set envParam FrameEnv
-                        envParam :: reactionStateParam :: reactionValueParam :: pars
-                    | [] -> reactionStateParam :: reactionValueParam :: pars
+                        Some envParam, [envParam; reactionStateParam; reactionValueParam]
+                    | [] ->
+                        None, [reactionStateParam; reactionValueParam]
             let contBody' =
-                match pars' with
-                | envParam :: _ when isEnvParam envParam ->
+                match envParamOpt with
+                | Some envParam ->
                     (envLoads, contBody')
                     ||> List.foldBack (fun (id, slot) body -> LLetEnvGet(id, envParam, slot, body))
-                | _ -> contBody'
+                | None -> contBody'
             let body' =
                 mapExpr visible body
                 |> replaceClosureCaptures n captures
@@ -2218,7 +2264,6 @@ let collectAwaitResumeInfos (prog: LProgram) : AwaitResumeInfo list =
                             | _ when asyncRejectId = Some id -> FrameAsyncReject
                             | _ -> origin
                         else origin
-                    let origin = resolveSyntheticFrameOrigin origin
                     let origin =
                         match origin with
                         | FrameUnknown _ when not isRequiredRuntimeCapture ->

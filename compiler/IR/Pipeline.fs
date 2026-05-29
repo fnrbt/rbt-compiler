@@ -8,6 +8,9 @@ open Js.IR.Ident
 
 module HL = Js.IR.HighLang
 
+let private traceEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_CPS_TRACE") = "1"
+
 // ============================================================================
 // Exception edge helpers
 // ============================================================================
@@ -81,26 +84,27 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 let compileToCfg (m: HL.Module) : CfgIR.CoreModule =
     // Lower HighLang → Core (tree) → CFG (flat)
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    eprintfn "[cps] hlUniquify start..."
+    let trace = traceEnabled()
+    if trace then eprintfn "[cps] hlUniquify start..."
     // HLUniquify still overflows on very large real-world modules (e.g. YouTube's
     // player bundles). Keep CoreUniquify as the active safety net in the runtime
     // pipeline until HLUniquify is rewritten to be fully iterative.
     let hl = m
     let t0 = sw.ElapsedMilliseconds
-    eprintfn "[cps] hlToCore start..."
+    if trace then eprintfn "[cps] hlToCore start..."
     let core = HLToCore.convert hl
     let t1 = sw.ElapsedMilliseconds
     // Temporary safety net: remove this once HL lowering/uniquify guarantees
     // all source binders are uniquely identified before Core.
     let core = CoreUniquify.convert core
     let t1b = sw.ElapsedMilliseconds
-    eprintfn "[cps] hlUniquify done in %dms, hlToCore done in %dms, coreUniquify done in %dms, closureConvert start..." t0 (t1-t0) (t1b-t1)
+    if trace then eprintfn "[cps] hlUniquify done in %dms, hlToCore done in %dms, coreUniquify done in %dms, closureConvert start..." t0 (t1-t0) (t1b-t1)
     let core = ClosureConvert.convert core
     let t2 = sw.ElapsedMilliseconds
-    eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1b)
+    if trace then eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1b)
     let cfg = CoreToCFG.convert core
     let t3 = sw.ElapsedMilliseconds
-    eprintfn "[cps] coreToCfg done in %dms, %d functions to compile..." (t3-t2) cfg.Functions.Length
+    if trace then eprintfn "[cps] coreToCfg done in %dms, %d functions to compile..." (t3-t2) cfg.Functions.Length
     cfg
 
 let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
@@ -113,7 +117,7 @@ let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
         let tfn = sfn.ElapsedMilliseconds
         if tfn > 100L then
             eprintfn "[cps-func] '%s' compiled in %dms (blocks=%d)" (Ident.toLabel f.Name) tfn (List.length f.Blocks)
-        if (Ident.toLabel f.Name).StartsWith("gen_body_") then
+        if System.Environment.GetEnvironmentVariable("JS_CPS_DIAG_GEN_BODY") = "1" && (Ident.toLabel f.Name).StartsWith("gen_body_") then
             eprintfn "[cps-diag] fun=%s\n%s" (Ident.toLabel f.Name) (CpsConvert.prettyProgram { Functions = [result]; Main = CpsConvert.CpsHalt (CpsConvert.CpsConst 0L) })
         result)
     let t4 = sw.ElapsedMilliseconds

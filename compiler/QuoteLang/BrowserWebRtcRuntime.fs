@@ -110,13 +110,12 @@ let webRtcGlobalsQuotation : Expr<JsHeap.Value> =
         // --- per-PC registry, event listener plumbing ---
 
         and rtcRegistry () =
-            let root = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RTCPeerConnection")
-            let existing = JsHeap.hiddenGet root JsHeap.HiddenSlot.webRtcRegistry
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.webRtcRegistry
             if usable existing then
                 existing
             else
                 let created = JsHeap.newObject()
-                JsHeap.hiddenSet root JsHeap.HiddenSlot.webRtcRegistry created |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.webRtcRegistry created |> ignore
                 created
 
         and rtcAddEventListener (arrowThis: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) =
@@ -355,7 +354,7 @@ let webRtcGlobalsQuotation : Expr<JsHeap.Value> =
         let pcCtorValue = JsHeap.functionValue rtcPeerConnectionCtor (JsHeap.nameLiteral "RTCPeerConnection")
         JsHeap.defineOwnData pcCtorValue (JsHeap.nameLiteral "prototype") pcProto |> ignore
         JsHeap.defineOwnData pcProto (JsHeap.nameLiteral "constructor") pcCtorValue |> ignore
-        JsHeap.hiddenSet pcCtorValue JsHeap.HiddenSlot.webRtcRegistry (JsHeap.newObject()) |> ignore
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.webRtcRegistry (JsHeap.newObject()) |> ignore
         publish (JsHeap.nameLiteral "RTCPeerConnection") pcCtorValue |> ignore
         HostWebRtc.setDispatchHandler (JsHeap.functionValue browserRtcDispatch (JsHeap.nameLiteral "__browserRtcDispatch")) |> ignore
         JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RTCPeerConnection")

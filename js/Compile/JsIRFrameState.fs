@@ -31,8 +31,14 @@ type Safepoint = {
 type AwaitSite = {
     SiteId: int
     FunctionName: string
+    FunctionOrdinal: int option
     Ordinal: int
     Safepoint: Safepoint
+}
+
+type FunctionInfo = {
+    Ordinal: int
+    Name: string
 }
 
 type ResultOriginEvent = {
@@ -70,6 +76,18 @@ let private pop st =
     match List.rev st.Stack with
     | top :: restRev -> top, { st with Stack = List.rev restRev }
     | [] -> FrameUnknown "<empty-eval-stack>", st
+
+let rec private popN n st =
+    if n <= 0 then st
+    else
+        let _, st = pop st
+        popN (n - 1) st
+
+let private evalAndPushAll evalExpr st exprs =
+    exprs
+    |> List.fold (fun st expr ->
+        let origin, st = evalExpr st expr
+        push origin st) st
 
 let private literalOrigin = function
     | J.LUndefined -> FrameConst Js.Value.Tagged.Tag.Undefined
@@ -216,15 +234,7 @@ let rec private evalExpr (st: WalkState) (expr: J.Expr) : FrameSlotOrigin * Walk
             | _ -> ResultPropGet
         let callee, st = freshEvalKind propKind st
         let st = push callee st |> push baseVal
-        let st =
-            args |> List.fold (fun st arg ->
-                let av, st = evalExpr st arg
-                push av st) st
-        let rec popN n st =
-            if n <= 0 then st
-            else
-                let _, st = pop st
-                popN (n - 1) st
+        let st = evalAndPushAll evalExpr st args
         let st = popN (2 + args.Length) st
         freshEvalKind ResultCall st
     | J.ECall(target, thisArg, args, _, _) ->
@@ -236,28 +246,12 @@ let rec private evalExpr (st: WalkState) (expr: J.Expr) : FrameSlotOrigin * Walk
                 let thisVal, st = evalExpr st t
                 push thisVal st
             | None -> st
-        let st =
-            args |> List.fold (fun st arg ->
-                let av, st = evalExpr st arg
-                push av st) st
-        let rec popN n st =
-            if n <= 0 then st
-            else
-                let _, st = pop st
-                popN (n - 1) st
+        let st = evalAndPushAll evalExpr st args
         let popCount = 1 + args.Length + (if thisArg.IsSome then 1 else 0)
         let st = popN popCount st
         freshEvalKind ResultCall st
     | J.EBuiltinCall(_, args) ->
-        let st =
-            args |> List.fold (fun st arg ->
-                let av, st = evalExpr st arg
-                push av st) st
-        let rec popN n st =
-            if n <= 0 then st
-            else
-                let _, st = pop st
-                popN (n - 1) st
+        let st = evalAndPushAll evalExpr st args
         let st = popN args.Length st
         freshEvalKind ResultCall st
     | J.EObject props ->
@@ -471,21 +465,32 @@ let private collectChildFunctions body =
     body |> List.iter walkStmt
     childFns.ToArray()
 
-let buildCanonicalFunctionNameMap (program: J.Program) =
-    let names = Dictionary<J.FuncDef, string>(HashIdentity.Reference)
+let buildCanonicalFunctionInfoMap (program: J.Program) =
+    let infos = Dictionary<J.FuncDef, FunctionInfo>(HashIdentity.Reference)
     let nextId = ref 1
     let rec assignFunction (fn: J.FuncDef) =
         let id = nextId.Value
         nextId.Value <- id + 1
-        names.[fn] <- fn.Name |> Option.defaultValue (sprintf "<b4-fn-%d>" id)
+        infos.[fn] <- { Ordinal = id; Name = fn.Name |> Option.defaultValue (sprintf "<b4-fn-%d>" id) }
         collectChildFunctions fn.Body |> Array.iter assignFunction
     collectChildFunctions program.Body |> Array.iter assignFunction
+    infos
+
+let buildCanonicalFunctionNameMap (program: J.Program) =
+    let names = Dictionary<J.FuncDef, string>(HashIdentity.Reference)
+    for KeyValue(fn, info) in buildCanonicalFunctionInfoMap program do
+        names.[fn] <- info.Name
     names
 
 let private canonicalFunctionName (names: Dictionary<J.FuncDef, string>) (fn: J.FuncDef) =
     match names.TryGetValue fn with
     | true, name -> name
     | false, _ -> fn.Name |> Option.defaultValue "<anonymous>"
+
+let private canonicalFunctionInfo (infos: Dictionary<J.FuncDef, FunctionInfo>) (fn: J.FuncDef) =
+    match infos.TryGetValue fn with
+    | true, info -> info
+    | false, _ -> { Ordinal = -1; Name = fn.Name |> Option.defaultValue "<anonymous>" }
 
 let collectFunctionFrameMetadataScopesForCps (program: J.Program) : FunctionFrameMetadataScope list =
     let functionNames = buildCanonicalFunctionNameMap program
@@ -574,20 +579,21 @@ let collectFunctionFrameMetadataScopesForCps (program: J.Program) : FunctionFram
         scopes.Add(metadataScopeFromState "<script>" 1 scriptState)
     scopes |> Seq.toList
 
-let private addAwaitSites functionName (nextSite: int) (points: Safepoint list) =
+let private addAwaitSites functionName functionOrdinal (nextSite: int) (points: Safepoint list) =
     let sites =
         points
         |> List.mapi (fun i point ->
             {
                 SiteId = nextSite + i
                 FunctionName = functionName
+                FunctionOrdinal = functionOrdinal
                 Ordinal = i
                 Safepoint = point
             })
     nextSite + sites.Length, sites
 
 let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
-    let functionNames = buildCanonicalFunctionNameMap program
+    let functionInfos = buildCanonicalFunctionInfoMap program
     let addSitesToMap (functionName: string) (sites: AwaitSite list) (acc: Map<string, AwaitSite list>) =
         if sites.IsEmpty then acc
         else
@@ -596,9 +602,9 @@ let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
     let rec walkExpr nextSite acc e =
         match e with
         | J.EFunction fn ->
-            let functionName = canonicalFunctionName functionNames fn
-            let nextSite, sites = addAwaitSites functionName nextSite (analyzeFunction fn)
-            let acc = addSitesToMap functionName sites acc
+            let functionInfo = canonicalFunctionInfo functionInfos fn
+            let nextSite, sites = addAwaitSites functionInfo.Name (Some functionInfo.Ordinal) nextSite (analyzeFunction fn)
+            let acc = addSitesToMap functionInfo.Name sites acc
             walkStmtsForFunctions nextSite acc fn.Body
         | J.EObject props -> props |> List.fold (fun (n, a) (_, v) -> walkExpr n a v) (nextSite, acc)
         | J.EArray items | J.ESequence items -> items |> List.fold (fun (n, a) item -> walkExpr n a item) (nextSite, acc)
@@ -641,9 +647,9 @@ let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
         | J.SVarDecl decls ->
             decls |> List.fold (fun (n, a) d -> d.Value |> Option.map (fun value -> walkExpr n a value) |> Option.defaultValue (n, a)) (nextSite, acc)
         | J.SFunctionDecl(name, fn) ->
-            let functionName = canonicalFunctionName functionNames fn
-            let nextSite, sites = addAwaitSites functionName nextSite (analyzeFunction fn)
-            let acc = addSitesToMap functionName sites acc
+            let functionInfo = canonicalFunctionInfo functionInfos fn
+            let nextSite, sites = addAwaitSites functionInfo.Name (Some functionInfo.Ordinal) nextSite (analyzeFunction fn)
+            let acc = addSitesToMap functionInfo.Name sites acc
             walkStmtsForFunctions nextSite acc fn.Body
         | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmtsForFunctions nextSite acc body
         | J.SIf(c, t, e) ->
@@ -669,7 +675,7 @@ let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
     and walkStmtsForFunctions nextSite acc body =
         body |> List.fold (fun (n, a) stmt -> walkStmtForFunctions n a stmt) (nextSite, acc)
 
-    let nextSite, scriptSites = addAwaitSites "<script>" 1 (analyzeProgram program)
+    let nextSite, scriptSites = addAwaitSites "<script>" (Some 0) 1 (analyzeProgram program)
     let acc = if scriptSites.IsEmpty then Map.empty else Map.add "<script>" scriptSites Map.empty
     snd (walkStmtsForFunctions nextSite acc program.Body)
 
@@ -937,4 +943,9 @@ let formatSafepoint sp =
     sprintf "point=%d pending=%s resume=%s stack=[%s] control=[%s] shape=%s" sp.Id (formatOrigin sp.Pending) (formatOrigin sp.ResumeValue) stack control sp.Shape
 
 let formatAwaitSite site =
-    sprintf "site=%d fn=%s ordinal=%d %s" site.SiteId site.FunctionName site.Ordinal (formatSafepoint site.Safepoint)
+    sprintf "site=%d fn=%s fnOrdinal=%s ordinal=%d %s"
+        site.SiteId
+        site.FunctionName
+        (site.FunctionOrdinal |> Option.map string |> Option.defaultValue "-")
+        site.Ordinal
+        (formatSafepoint site.Safepoint)

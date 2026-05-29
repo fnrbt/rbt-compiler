@@ -52,7 +52,9 @@ let private programResultTexts = System.Collections.Generic.Dictionary<int, stri
 let mutable private programResultPrimitiveBuiltinsRegistered = false
 let mutable private programValueStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
 let mutable private programGlobalStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
+let mutable private programExceptionStringThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
 let mutable private programDomScriptDidLoadThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
+let mutable private describeJsExceptionBitsImpl: (int64 -> string) option = None
 
 let private withSerializedJsExecution (body: unit -> 'T) : 'T =
     body()
@@ -467,6 +469,32 @@ let tryGetLoadedRuntimeThunkAddresses () : (string * int64)[] option =
 let hasLoadedRuntimeExtension () =
     loadedRuntimeExtension.IsSome
 
+let private makeRuntimeExtensionSnapshot (thunks: (string * int64)[]) : Js.Runtime.Snapshot.RuntimeExtension =
+    { FuncTable = Js.Runtime.FuncTable.snapshot()
+      RuntimeImage = currentRuntimeImageSnapshot()
+      Thunks =
+        thunks
+        |> Array.map (fun (label, address) ->
+            { Label = label
+              Address = address }) }
+
+let private saveRuntimeExtensionSnapshot
+    (snapPath: string)
+    (jit: JitCompiler)
+    (repoRoot: string)
+    (thunks: (string * int64)[])
+    (label: string)
+    : Js.Runtime.Snapshot.RuntimeExtension option =
+    try
+        let extension = makeRuntimeExtensionSnapshot thunks
+        let bytes = saveSnapshotAtomicallyWithRuntimeExtension snapPath jit repoRoot extension
+        eprintfn "[snapshot] wrote %s runtime extension (%d thunks, %d bytes) to %s"
+            label thunks.Length bytes snapPath
+        Some extension
+    with ex ->
+        eprintfn "[snapshot] %s runtime extension save failed: %s" label ex.Message
+        None
+
 let saveRuntimeSnapshotWithQuoteLangExtension
     (jit: JitCompiler)
     (thunks: (string * int64)[])
@@ -476,7 +504,11 @@ let saveRuntimeSnapshotWithQuoteLangExtension
         | null
         | "" -> None
         | path -> Some path
-    if Option.isNone explicitPath && loadedRuntimeExtensionApplied then
+    let loadedThunkCount =
+        loadedRuntimeExtension
+        |> Option.map (fun extension -> extension.Thunks.Length)
+        |> Option.defaultValue 0
+    if Option.isNone explicitPath && loadedRuntimeExtensionApplied && thunks.Length <= loadedThunkCount then
         ()
     else
         let path =
@@ -488,22 +520,11 @@ let saveRuntimeSnapshotWithQuoteLangExtension
         match path with
         | None -> ()
         | Some snapPath ->
-            try
-                let extension: Js.Runtime.Snapshot.RuntimeExtension =
-                    { FuncTable = Js.Runtime.FuncTable.snapshot()
-                      RuntimeImage = currentRuntimeImageSnapshot()
-                      Thunks =
-                        thunks
-                        |> Array.map (fun (label, address) ->
-                            { Label = label
-                              Address = address }) }
-                let bytes = saveSnapshotAtomicallyWithRuntimeExtension snapPath jit (snapshotRepoRoot()) extension
+            match saveRuntimeExtensionSnapshot snapPath jit (snapshotRepoRoot()) thunks "QuoteLang" with
+            | None -> ()
+            | Some extension ->
                 loadedRuntimeExtension <- Some extension
                 loadedRuntimeExtensionApplied <- true
-                eprintfn "[snapshot] wrote QuoteLang runtime extension (%d thunks, %d bytes) to %s"
-                    thunks.Length bytes snapPath
-            with ex ->
-                eprintfn "[snapshot] QuoteLang runtime extension save failed: %s" ex.Message
 
 let resetEngineForTesting () =
     match globalTestJit with
@@ -520,18 +541,26 @@ let resetEngineForTesting () =
     programResultPrimitiveBuiltinsRegistered <- false
     programValueStringThunk <- None
     programGlobalStringThunk <- None
+    programExceptionStringThunk <- None
+    programDomScriptDidLoadThunk <- None
     match Js.Runtime.Heap.globalHeap with
     | Some heap -> heap.Reset()
     | None -> ()
     Js.Runtime.NameSymbols.resetForCurrentWorld()
     Js.Object.Shape.registry <- Js.Object.Shape.ShapeRegistry()
     Js.Runtime.FuncTable.reset()
+    Js.IR.FrameState.clear()
+    Js.IR.FrameState.clearSeededMetadata()
+    Js.IR.LowerToLowIR.resetProcessLocalStateForTesting()
+    Js.Compile.JsAstToJsIR.resetProcessLocalStateForTesting()
+    Js.Compile.JsIRToHL.resetProcessLocalStateForTesting()
+    Js.Compile.JsToHL.resetProcessLocalStateForTesting()
+    Js.Compile.BaselineOsr.resetProcessLocalStateForTesting()
     Js.Runtime.BuiltinRegistry.resetForTesting()
     Js.Compile.Compile.resetLazyCompilationForTesting()
     Js.Compile.Compile.resetProcessLocalRuntimeAdaptersForTesting()
     Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
     Js.Compile.Compile.clearPropNameStringCache()
-    Js.Compile.JsToHL.clearPermanentStringCacheForTesting()
     Js.Runtime.ObjectDef.clearCachesForTesting()
     Js.Runtime.ObjectDef.resetRegisteredPrototypesForTesting()
     Js.Runtime.RuntimeWorld.clearNativeRootTableForNewWorld()
@@ -595,7 +624,8 @@ let ensureJitInitialized() =
             Js.Runtime.SpecBuiltins.initTypeofStrings (Js.Runtime.Heap.get())
         if snapshotLoaded.IsNone && not useLoadedRuntimeExtension then
             // Initialize builtin registry (all builtins compiled in one batch)
-            Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register
+            Js.QuoteLang.Compile.runOnCompilerStack "builtin-registry-initialize" (fun () ->
+                Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register)
         let t1 = sw.ElapsedMilliseconds
 
         // Initialize TypeError throw stub (property access on null/undefined)
@@ -604,7 +634,8 @@ let ensureJitInitialized() =
         if snapshotLoaded.IsNone then
             Js.Compile.Compile.initTypeErrorThrow jit
             // Initialize IC slow path (needed for dynamic property access)
-            Js.Compile.Compile.initializeIC jit
+            Js.QuoteLang.Compile.runOnCompilerStack "initialize-ic" (fun () ->
+                Js.Compile.Compile.initializeIC jit)
         if not useLoadedRuntimeExtension then
             // Initialize lazy compilation (stubs + compiledCountNative builtin)
             Js.Compile.Compile.initLazyCompilation jit
@@ -637,15 +668,16 @@ let ensureJitInitialized() =
         // would otherwise have to be pickled into the snapshot and replayed,
         // which is brittle.  So we always run it, snapshot or not.
         if not useLoadedRuntimeExtension then
-            Js.Runtime.RuntimeWorld.initGlobalThis() |> ignore
-            Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
-            Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
-            Js.Runtime.ObjectDef.installRegisteredPrototypes jit
-            // Callback-bearing Array methods must execute on the JIT side;
-            // managed callback re-entry for these methods is gone.
-            Js.Runtime.ObjectDef.installArrayPushOverride jit
-            syncCoreGlobalsToGlobalThis ()
-            Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit
+            Js.QuoteLang.Compile.runOnCompilerStack "runtime-prelude" (fun () ->
+                Js.Runtime.RuntimeWorld.initGlobalThis() |> ignore
+                Js.Runtime.ObjectDef.bootstrapCoreRuntime jit
+                Js.Runtime.ObjectDef.registerCorePrototypeOverrides()
+                Js.Runtime.ObjectDef.installRegisteredPrototypes jit
+                // Callback-bearing Array methods must execute on the JIT side;
+                // managed callback re-entry for these methods is gone.
+                Js.Runtime.ObjectDef.installArrayPushOverride jit
+                syncCoreGlobalsToGlobalThis ()
+                Js.Runtime.ObjectDef.installQuoteLangPrototypeRuntime jit)
         // Publish native root-table context fields for temporary/persistent roots.
         Js.Runtime.Roots.publishNativeRootTableToContext()
         let t3 = sw.ElapsedMilliseconds
@@ -661,26 +693,32 @@ let ensureJitInitialized() =
             eprintfn "[snapshot] restored QuoteLang runtime extension thunks=%d" extension.Thunks.Length
         | None -> ()
 
-        // Save a post-init code snapshot for the next process. Explicit
-        // JS_SNAPSHOT_SAVE wins; otherwise only populate the automatic cache
-        // after a slow init or stale/missing auto-load path.
+        // Save a post-init runtime-extension snapshot after the base runtime
+        // image exists.  Plain code snapshots still leave loaded runs rebuilding
+        // the QuoteLang prelude through CPS; the extension carries the prepared
+        // heap/context/shape image so reset/navigation can clone it directly.
         let usedAutoLoadPath =
             match snapshotLoadPath with
             | Some (path, true) -> Some path
             | _ -> None
-        match configuredSnapshotSavePath snapshotLoaded.IsSome usedAutoLoadPath with
-        | None -> ()
-        | Some snapPath ->
-            try
-                let bytes = saveSnapshotAtomically snapPath jit repoRoot
-                eprintfn "[snapshot] wrote %d bytes to %s" bytes snapPath
-            with ex ->
-                eprintfn "[snapshot] save failed: %s" ex.Message
+        let runtimeExtensionSavePath =
+            match Environment.GetEnvironmentVariable("JS_SNAPSHOT_SAVE") with
+            | null
+            | "" ->
+                match snapshotLoaded, loadedRuntimeExtension, usedAutoLoadPath with
+                | None, _, Some path -> Some path
+                | Some _, None, Some path -> Some path
+                | _ -> None
+            | path -> Some path
 
         // Capture the initialized runtime image. Page worlds clone this image;
         // compiled builtin/trampoline code is shared outside the JS heap.
         if not loadedRuntimeExtensionApplied then
             captureRuntimeImageFromCurrentWorld()
+            match runtimeExtensionSavePath with
+            | None -> ()
+            | Some snapPath ->
+                saveRuntimeExtensionSnapshot snapPath jit repoRoot [||] "base" |> ignore
         newWorldFromRuntimeImage()
         if loadedRuntimeExtensionApplied then
             Js.Compile.Compile.initLazyCompilation jit
@@ -748,6 +786,71 @@ let private getProgramGlobalStringThunk (jit: JitCompiler) =
         programGlobalStringThunk <- Some thunk
         thunk
 
+let private getProgramExceptionStringThunk (jit: JitCompiler) =
+    match programExceptionStringThunk with
+    | Some thunk -> thunk
+    | None ->
+        let valueExpr =
+            <@
+                let value = Js.QuoteLang.JsHeap.runtimeScratchRoot0()
+                let kind = Js.QuoteLang.JsHeap.kind value
+                let objectLike =
+                    kind = Js.QuoteLang.JsHeap.ValueKind.object
+                    || kind = Js.QuoteLang.JsHeap.ValueKind.array
+                    || kind = Js.QuoteLang.JsHeap.ValueKind.function_
+                let nameValue =
+                    if objectLike then Js.QuoteLang.JsHeap.get value (Js.QuoteLang.JsHeap.nameLiteral "name")
+                    else Js.QuoteLang.JsHeap.undefined()
+                let messageValue =
+                    if objectLike then Js.QuoteLang.JsHeap.get value (Js.QuoteLang.JsHeap.nameLiteral "message")
+                    else Js.QuoteLang.JsHeap.undefined()
+                let missingValue =
+                    if objectLike then Js.QuoteLang.JsHeap.get value (Js.QuoteLang.JsHeap.nameLiteral "missingGlobalName")
+                    else Js.QuoteLang.JsHeap.undefined()
+                let stackValue =
+                    if objectLike then Js.QuoteLang.JsHeap.get value (Js.QuoteLang.JsHeap.nameLiteral "stack")
+                    else Js.QuoteLang.JsHeap.undefined()
+                let stackText0 = Js.QuoteLang.JsHeap.toString stackValue
+                let stackText =
+                    if Js.QuoteLang.JsHeap.stringLength stackText0 > 512L then
+                        Js.QuoteLang.JsHeap.stringSlice stackText0 0L 512L
+                    else
+                        stackText0
+                let mutable result =
+                    Js.QuoteLang.JsHeap.concat
+                        (Js.QuoteLang.JsHeap.stringLiteral "detail=value=")
+                        (Js.QuoteLang.JsHeap.toString value)
+                result <-
+                    Js.QuoteLang.JsHeap.concat
+                        result
+                        (Js.QuoteLang.JsHeap.concat
+                            (Js.QuoteLang.JsHeap.stringLiteral " name=")
+                            (Js.QuoteLang.JsHeap.toString nameValue))
+                result <-
+                    Js.QuoteLang.JsHeap.concat
+                        result
+                        (Js.QuoteLang.JsHeap.concat
+                            (Js.QuoteLang.JsHeap.stringLiteral " message=")
+                            (Js.QuoteLang.JsHeap.toString messageValue))
+                result <-
+                    Js.QuoteLang.JsHeap.concat
+                        result
+                        (Js.QuoteLang.JsHeap.concat
+                            (Js.QuoteLang.JsHeap.stringLiteral " missingGlobalName=")
+                            (Js.QuoteLang.JsHeap.toString missingValue))
+                result <-
+                    Js.QuoteLang.JsHeap.concat
+                        result
+                        (Js.QuoteLang.JsHeap.concat
+                            (Js.QuoteLang.JsHeap.stringLiteral " stack=")
+                            stackText)
+                result
+            @>
+        let quotation = emitProgramResultTextQuotation valueExpr
+        let thunk = compileProgramThunk jit "program-exception-to-string" quotation
+        programExceptionStringThunk <- Some thunk
+        thunk
+
 let private getProgramDomScriptDidLoadThunk (jit: JitCompiler) =
     match programDomScriptDidLoadThunk with
     | Some thunk -> thunk
@@ -789,7 +892,16 @@ let private takePendingJsExceptionBits () =
 let private raisePendingJsException (label: string) =
     match takePendingJsExceptionBits() with
     | Some bits ->
-        raise (System.InvalidOperationException(sprintf "Uncaught JavaScript exception in %s: 0x%X" label (uint64 bits)))
+        let detail =
+            if label = "program-exception-to-string" then ""
+            else
+                match describeJsExceptionBitsImpl with
+                | Some describe ->
+                    try describe bits
+                    with _ -> ""
+                | None -> ""
+        let suffix = if System.String.IsNullOrWhiteSpace detail then "" else " " + detail
+        raise (System.InvalidOperationException(sprintf "Uncaught JavaScript exception in %s: 0x%X%s" label (uint64 bits) suffix))
     | None -> ()
 
 let private runProgramStringThunk (label: string) (thunk: Js.Compile.Compile.CompiledFuncWithHeap) (roots: int64 array) =
@@ -841,6 +953,13 @@ let private valueBitsToString (bits: int64) =
     let jit = ensureJitInitialized()
     let thunk = getProgramValueStringThunk jit
     runProgramStringThunk "program-value-to-string" thunk [| bits |]
+
+let private describeJsExceptionBits (bits: int64) =
+    let jit = ensureJitInitialized()
+    let thunk = getProgramExceptionStringThunk jit
+    runProgramStringThunk "program-exception-to-string" thunk [| bits |]
+
+describeJsExceptionBitsImpl <- Some describeJsExceptionBits
 
 let globalPropertyToString (name: string) =
     let jit = ensureJitInitialized()

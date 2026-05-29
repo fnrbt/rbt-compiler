@@ -11,6 +11,9 @@ let private unsupported fmt =
 
 let mutable private nextSyntheticId = 0
 
+let resetProcessLocalStateForTesting () =
+    nextSyntheticId <- 0
+
 let private freshSynthetic prefix =
     let id = nextSyntheticId
     nextSyntheticId <- nextSyntheticId + 1
@@ -690,7 +693,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
     let loweredBody =
         match thisAlias with
         | Some alias ->
-            JIR.SVarDecl [{ Name = alias; Kind = JIR.BindingKind.Var; Value = Some JIR.EThis }] :: loweredBody
+            JIR.SVarDecl [{ Name = alias; Kind = JIR.BindingKind.Var; Value = Some JIR.EThis; FrameOrigin = None }] :: loweredBody
         | None -> loweredBody
     {
         Name = name
@@ -705,11 +708,11 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
 and private lowerForDecl (scope: LowerScope) (decl: AST.ForVarDecl) : JIR.Stmt =
     match decl with
     | AST.ForVar name ->
-        JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Var; Value = None }]
+        JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Var; Value = None; FrameOrigin = None }]
     | AST.ForLet name ->
-        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Let; Value = None }]
+        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Let; Value = None; FrameOrigin = None }]
     | AST.ForConst name ->
-        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Const; Value = None }]
+        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Const; Value = None; FrameOrigin = None }]
     | AST.ForExisting name ->
         match resolveLocalName scope name with
         | Some localName -> JIR.SExpr(JIR.EVar localName)
@@ -718,11 +721,11 @@ and private lowerForDecl (scope: LowerScope) (decl: AST.ForVarDecl) : JIR.Stmt =
 and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
     match stmt with
     | AST.SVar(name, init) ->
-        JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Var; Value = init |> Option.map (lowerExpr scope) }]
+        JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Var; Value = init |> Option.map (lowerExpr scope); FrameOrigin = None }]
     | AST.SLet(name, init) ->
-        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Let; Value = init |> Option.map (lowerExpr scope) }]
+        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Let; Value = init |> Option.map (lowerExpr scope); FrameOrigin = None }]
     | AST.SConst(name, init) ->
-        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Const; Value = Some(lowerExpr scope init) }]
+        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Const; Value = Some(lowerExpr scope init); FrameOrigin = None }]
     | AST.SExpr expr ->
         JIR.SExpr(lowerExpr scope expr)
     | AST.SBlock body ->
@@ -802,7 +805,7 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
         let withVarName = freshSynthetic "with"
         let rewrittenBody = AST.desugarWithBody withVarName (Set.union scope.Bound (scope.Lexical |> Map.toSeq |> Seq.map fst |> Set.ofSeq)) body
         JIR.SBlock [
-            JIR.SVarDecl [{ Name = withVarName; Kind = JIR.BindingKind.Let; Value = Some(lowerExpr scope expr) }]
+            JIR.SVarDecl [{ Name = withVarName; Kind = JIR.BindingKind.Let; Value = Some(lowerExpr scope expr); FrameOrigin = None }]
             JIR.SBlock(lowerStmtList ({ scope with Bound = Set.add withVarName scope.Bound } |> withLexicalBindings (lexicalNamesInStmtList rewrittenBody)) rewrittenBody)
         ]
     | AST.SImport _ ->
@@ -817,7 +820,7 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
     | AST.SExportDefault expr ->
         JIR.SExportDefault(lowerExpr scope expr)
     | AST.SPrivateSymbolDecl id ->
-        JIR.SVarDecl [{ Name = sprintf "__private_%d" id; Kind = JIR.BindingKind.Const; Value = Some(JIR.ELiteral(JIR.LNumber(float id))) }]
+        JIR.SVarDecl [{ Name = sprintf "__private_%d" id; Kind = JIR.BindingKind.Const; Value = Some(JIR.ELiteral(JIR.LNumber(float id))); FrameOrigin = None }]
 
 and private lowerStmtMany (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt list =
     match stmt with
@@ -870,7 +873,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
     let loweredBody =
         match thisAlias with
         | Some alias ->
-            JIR.SVarDecl [{ Name = alias; Kind = JIR.BindingKind.Var; Value = Some JIR.EThis }] :: loweredBody
+            JIR.SVarDecl [{ Name = alias; Kind = JIR.BindingKind.Var; Value = Some JIR.EThis; FrameOrigin = None }] :: loweredBody
         | None -> loweredBody
     {
         Kind =

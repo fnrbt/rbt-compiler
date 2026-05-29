@@ -220,13 +220,18 @@ let private baselineV4ProfileEnabled () =
 let private baselineV4StackCacheEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_STACK_CACHE") = "1"
 
-/// Per-name monomorphic IC for global var read/write.  This is intentionally
-/// opt-in: runtime surface installation mutates globalThis heavily, and stale
-/// global binding slots can diverge from ordinary property reads.  The slow
-/// path is JIT-only, but the cache itself still needs stronger invalidation
-/// before it can be a default path again.
+/// Per-name monomorphic IC for global var read/write. Global reads share a slot
+/// by property name because every emitted site reads from the same globalThis
+/// object. Misses populate through the same IC slow path as ordinary named
+/// reads, so stable own data globals hit by shape/offset while accessors keep
+/// canonical getter semantics.
 let private globalICEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_GLOBAL_IC") = "1"
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_GLOBAL_IC") with
+    | "0" -> false
+    | "false"
+    | "False"
+    | "FALSE" -> false
+    | _ -> true
 
 /// Ordinary named-property monomorphic IC. Keep an opt-out while validating
 /// less common object/prototype mutation paths, but use the IC by default for
@@ -487,16 +492,19 @@ let private formatEmitNodeStats (stats: EmitNodeStats) =
 type private TracePositionDelegate = delegate of int64 * int64 * int64 -> int64
 type private RestTraceDelegate = delegate of int64 * int64 * int64 * int64 * int64 -> int64
 type private MethodValueTraceDelegate = delegate of int64 * int64 * int64 * int64 * int64 * int64 -> int64
+type private GlobalValueTraceDelegate = delegate of int64 * int64 * int64 * int64 * int64 * int64 -> int64
 
 let mutable private tracePositionDelegate: TracePositionDelegate = null
 let mutable private restTraceDelegate: RestTraceDelegate = null
 let mutable private methodValueTraceDelegate: MethodValueTraceDelegate = null
+let mutable private globalValueTraceDelegate: GlobalValueTraceDelegate = null
 
 let private contextSize = Js.Runtime.Context.ContextSize
 let private globalThisDisp = int32 (Js.Runtime.Context.ContextOffsets.GlobalThis - int64 contextSize)
 let private allocPtrDisp = int32 (Js.Runtime.Context.ContextOffsets.AllocPtr - int64 contextSize)
 let private allocEndDisp = int32 (Js.Runtime.Context.ContextOffsets.AllocEnd - int64 contextSize)
 let private exceptionValueDisp = int32 (Js.Runtime.Context.ContextOffsets.ExceptionValue - int64 contextSize)
+let private propertyLookupFoundDisp = int32 (Js.Runtime.Context.ContextOffsets.PropertyLookupFound - int64 contextSize)
 let private entryRBPDisp = int32 (Js.Runtime.Context.ContextOffsets.EntryRBP - int64 contextSize)
 let private exceptionHandlerChainDisp = int32 (Js.Runtime.Context.ContextOffsets.ExceptionHandlerChain - int64 contextSize)
 let private gcRootSpillBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.GcRootSpillBase - int64 contextSize)
@@ -533,15 +541,22 @@ let private maxPropsPerShapeBlock = Js.Runtime.Context.MaxPropsPerBlock
 let private shapeOverflowLinkOffset = shapeHeaderSize + maxPropsPerShapeBlock * propDescriptorSize
 let private descSlotIndexOffset = 8
 let private descNameSymbolOffset = 16
-/// IC slot layout for global binding read (matches compileGlobalBindingReadICWord).
-///   [icSlot+8]  shape ID (i32)
-///   [icSlot+16] byte offset within obj (i32)
-///   [icSlot+20] proto validity cell index (i32; 0 = own property)
-///   [icSlot+24] receiver prototype guard for inherited property hits (i32)
+/// Named IC payload layout. Own data-property reads use the four PolyIC entries:
+///   [icSlot+0]  entry count
+///   [icSlot+4]  state
+///   [icSlot+8]  entry0 shape ID
+///   [icSlot+16] entry0 byte offset within obj
+///   [icSlot+20] entry0 proto validity cell index (0 = own property)
+///   [icSlot+24] entry1 shape ID
+/// Inherited-property caches remain conservative and use only entry0; the
+/// receiver prototype guard is stored at +24 while entry count is 1.
+let private icSlotEntryCountOffset = 0y
+let private icSlotStateOffset = 4y
 let private icSlotShapeIdOffset = 8y
 let private icSlotByteOffsetOffset = 16y
 let private icSlotProtoValidityOffset = 20y
 let private icSlotReceiverProtoOffset = 24y
+let private icSlotEntrySize = 16
 let private stringPrimitiveProtoICGuardId = Js.Runtime.Context.ICGuardSentinel.StringPrimitivePrototype
 /// GETTER flag in PropDescriptor.SlotIndex high byte (bits 16-23).
 /// Bit 3 (value 8) = accessor / getter property.
@@ -2041,10 +2056,15 @@ let private allocNamedWriteICSlot (name: string) : int64 =
 let invalidateAllICSlots () =
     for slotAddr in allNamedICSlots do
         let addr = nativeint slotAddr
-        Marshal.WriteInt64(addr + 8n, 0xDEADBEEFL)
-        Marshal.WriteInt32(addr + 20n, 0)
+        Marshal.WriteInt32(addr + 0n, 0)
+        Marshal.WriteInt32(addr + 4n, 0)
+        for entryOffset in [ 8n; 24n; 40n; 56n ] do
+            Marshal.WriteInt64(addr + entryOffset, 0xDEADBEEFL)
+            Marshal.WriteInt32(addr + entryOffset + 8n, 0)
+            Marshal.WriteInt32(addr + entryOffset + 12n, 0)
 
 let resetProcessLocalCachesForTesting () =
+    pendingLazyFunctions.Clear()
     builtinAddrCache.Clear()
     binaryWordAddrCache.Clear()
     unaryWordAddrCache.Clear()
@@ -2072,6 +2092,7 @@ let resetProcessLocalCachesForTesting () =
     wordBuiltinCall1RaxAddr <- 0L
     wordBuiltinCall2RdiRsiAddr <- 0L
     wordBuiltinCall3RdiRsiRdxAddr <- 0L
+    wordBuiltinCall4RdiRsiRdxRcxAddr <- 0L
     wordUnsupportedAddr <- 0L
     wordJumpAddr <- 0L
     wordJumpIfFalseAddr <- 0L
@@ -2116,6 +2137,9 @@ let resetProcessLocalCachesForTesting () =
     wordPushNumberAddr <- 0L
     wordForceMinorGcAddr <- 0L
     wordObjectGetOwnPropertyDescriptorAddr <- 0L
+
+let builtinCall4WordAddressForTesting () =
+    wordBuiltinCall4RdiRsiRdxRcxAddr
 
 let private getBuiltinAddr (name: string) =
     match builtinAddrCache.TryGetValue name with
@@ -2279,6 +2303,7 @@ let private traceKindName kind =
     | 19 -> "Export"
     | 20 -> "ExprNode"
     | 21 -> "ExprDone"
+    | 22 -> "Hoist"
     | _ -> "?"
 
 let private baselineV4TraceExecKindMatches kind =
@@ -2425,6 +2450,83 @@ let private getMethodValueTraceCallbackPtr () =
         methodValueTraceDelegate <- MethodValueTraceDelegate(methodValueTraceCallback)
     int64 (Marshal.GetFunctionPointerForDelegate(methodValueTraceDelegate))
 
+let private globalValueTraceCallback (nameSymbol: int64) (globalThis: int64) (value: int64) (found: int64) (exceptionValue: int64) (heapBase: int64) =
+    let nameBits =
+        try int64 (Js.Runtime.NameSymbols.stringBits (int nameSymbol))
+        with _ -> 0L
+    let nameText =
+        try
+            if nameBits <> 0L && (nameBits &&& 7L) = 0L then
+                let abs = nativeint (heapBase + nameBits)
+                let header = Marshal.ReadInt32 abs
+                let length = header >>> 8
+                let chars = Array.zeroCreate<char> length
+                for i = 0 to length - 1 do
+                    chars.[i] <- char (uint16 (Marshal.ReadInt16(abs + nativeint (4 + i * 2))))
+                System.String(chars)
+            else
+                "<non-string>"
+        with _ ->
+            "<read-error>"
+    let matches =
+        let raw = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_GLOBAL_NAME")
+        if System.String.IsNullOrWhiteSpace raw then false
+        else
+            raw.Split([|','; ' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+            |> Array.exists (fun part ->
+                let part = part.Trim()
+                part = "*" || System.String.Equals(part, nameText, System.StringComparison.Ordinal))
+    if matches then
+        let describeValue (bits: int64) =
+            try
+                if bits = int64 Js.Value.Tagged.jsUndefined then
+                    "undefined"
+                elif bits = int64 Js.Value.Tagged.jsNull then
+                    "null"
+                elif (bits &&& 7L) <> 0L || bits = 0L then
+                    sprintf "imm(0x%X,tag=%d)" (uint64 bits) (bits &&& 7L)
+                else
+                    let abs = nativeint (heapBase + bits)
+                    let header = int64 (Marshal.ReadInt32 abs)
+                    let tag = header &&& 0xFFL
+                    let slot4 = int64 (Marshal.ReadInt32(abs + nativeint 4))
+                    let slot8 =
+                        try int64 (Marshal.ReadInt32(abs + nativeint 8))
+                        with _ -> 0L
+                    let slot12 =
+                        try int64 (Marshal.ReadInt32(abs + nativeint 12))
+                        with _ -> 0L
+                    let slot16 =
+                        try int64 (Marshal.ReadInt32(abs + nativeint 16))
+                        with _ -> 0L
+                    sprintf
+                        "heap(0x%X,tag=%d,header=0x%X,len=%d,slot4=0x%X,slot8=0x%X,slot12=0x%X,slot16=0x%X)"
+                        (uint64 bits)
+                        tag
+                        (uint64 header)
+                        (if tag = 1L then header >>> 8 else header >>> 16)
+                        (uint64 slot4)
+                        (uint64 slot8)
+                        (uint64 slot12)
+                        (uint64 slot16)
+            with ex ->
+                sprintf "read-error(0x%X,%s)" (uint64 bits) ex.Message
+        eprintfn
+            "[b4-global-value] name=%s sym=%d nameBits=0x%X globalThis=%s value=%s found=%d exception=0x%X"
+            nameText
+            nameSymbol
+            (uint64 nameBits)
+            (describeValue globalThis)
+            (describeValue value)
+            found
+            (uint64 exceptionValue)
+    0L
+
+let private getGlobalValueTraceCallbackPtr () =
+    if isNull globalValueTraceDelegate then
+        globalValueTraceDelegate <- GlobalValueTraceDelegate(globalValueTraceCallback)
+    int64 (Marshal.GetFunctionPointerForDelegate(globalValueTraceDelegate))
+
 let private rejectRemovedBaselineV4RawCallTraceFlag () =
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_RAW_CALL") with
     | "1"
@@ -2504,6 +2606,14 @@ let private previewTraceDetail (detail: string) =
             | _ -> 360
     if singleLine.Length > maxLength then singleLine.Substring(0, maxLength) + "..." else singleLine
 
+let private baselineV4TraceHoistEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_HOIST") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" -> true
+    | _ -> false
+
 let private allocateCallSite (emitter: ThreadedEmitter) (kind: CallKind) (target: Expr) (argCount: int) =
     let site = emitter.NextCallSite
     emitter.NextCallSite <- site + 1
@@ -2558,6 +2668,13 @@ let private emitTracePositionInlineDetail (emitter: ThreadedEmitter) kind detail
 let private emitTracePositionInline (emitter: ThreadedEmitter) kind =
     emitTracePositionInlineDetail emitter kind None
 
+let private emitTraceHoistIfNeeded (emitter: ThreadedEmitter) (phase: string) (name: string) (childIndex: int) =
+    if emitter.TraceExec && baselineV4TraceHoistEnabled () then
+        emitTracePositionInlineDetail
+            emitter
+            22L
+            (Some(fun () -> sprintf "hoist %s child=%d name=%s" phase childIndex name))
+
 let private baselineV4TraceMethodNameMatches (name: string) =
     let raw = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_METHOD_NAME")
     if System.String.IsNullOrWhiteSpace raw then false
@@ -2569,6 +2686,14 @@ let private baselineV4TraceMethodNameMatches (name: string) =
 
 let private baselineV4TraceMethodRuntimeEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_METHOD_RUNTIME") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" -> true
+    | _ -> false
+
+let private baselineV4TraceGlobalRuntimeEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_GLOBAL_RUNTIME") with
     | "1"
     | "true"
     | "True"
@@ -3543,8 +3668,10 @@ let private compileSemanticWord (jit: JitCompiler) (popCount: int) (pushUndefine
 let private compileNamedReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
+    let prototypeSymbol = getNameSymbol "prototype"
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
@@ -3560,6 +3687,32 @@ let private compileNamedReadWord (jit: JitCompiler) =
     buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsNull))
     buf.Emit(X64.jeRel32 0)
     let jeNullPatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RDX prototypeSymbol)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotPrototypePatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RDI)
+    buf.Emit(andImm32 Reg.RCX 7)
+    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.jneRel32 0)
+    let jnePrototypeNonHeapPatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RCX 0)
+    buf.Emit(andImm32 Reg.RCX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RCX 3)
+    buf.Emit(X64.jneRel32 0)
+    let jnePrototypeNonFunctionPatch = buf.Position - 4
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 8 2 "objGetFunctionByName"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitInvokeAccessorGetterIfNeeded buf 8
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    let genericGetPos = buf.Position
+    patchRel32 buf jneNotPrototypePatch genericGetPos
+    patchRel32 buf jnePrototypeNonHeapPatch genericGetPos
+    patchRel32 buf jnePrototypeNonFunctionPatch genericGetPos
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 8 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -3669,6 +3822,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
     let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
     let lengthSymbol = getNameSymbol "length"
+    let prototypeSymbol = getNameSymbol "prototype"
     if icSlowGetAddr = 0L then
         failwith "BaselineV4 IC: ic_slow_get not yet compiled"
 
@@ -3737,6 +3891,10 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     patchRel32 buf jneNotLengthFastPath notLengthFastPath
     patchRel32 buf jneNotStringLengthFastPath notLengthFastPath
 
+    buf.Emit(X64.cmpImm32 Reg.RAX prototypeSymbol)
+    buf.Emit(X64.jeRel32 0)
+    let jePrototypeSkipCompanionICPatch = buf.Position - 4
+
     let stringProtoICMissPatches =
         emitStringPrimitiveProtoICFastPath buf (fun () ->
             buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -3748,32 +3906,95 @@ let private compileNamedReadICWord (jit: JitCompiler) =
             buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
             buf.Emit(X64.addImm32 Reg.R13 8)
             buf.Emit(X64.ret()))
+    patchRel32 buf jePrototypeSkipCompanionICPatch buf.Position
 
     buf.Emit(X64.cmpImm32 Reg.RDX 2)
     buf.Emit(X64.jneRel32 0)
     let jneNonOrdinaryHeapPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)          // RCX = shape ID (also kills tag=7 case)
 
-    // --- Compare shape against cached low-32-bits. ---
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 8)
-    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.RDX)
-    buf.Emit(X64.jneRel32 0)
-    let jneShapeMissPatch = buf.Position - 4
+    // --- Polymorphic own-data IC search. Entry0 may also hold the conservative
+    // inherited-property cache; entries 1-3 are own-data only.
+    let icMissPatches = ResizeArray<int>()
+    let entryShapeOffset entry = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
+    let entryByteOffset entry = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
+    let entryProtoOffset entry = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
 
-    // --- ProtoValidity == 0 → own property; otherwise it's the validity-
-    // cell index for an inherited property (the cached "byteOffset" then
-    // holds the value itself, not an offset). ---
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 20)
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (int32 icSlotEntryCountOffset))
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jeRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryShapeOffset 0))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry0Patch = buf.Position - 4
+
+    buf.Emit(X64.cmpImm32 Reg.RDX 1)
+    buf.Emit(X64.jleRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryShapeOffset 1))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry1Patch = buf.Position - 4
+
+    buf.Emit(X64.cmpImm32 Reg.RDX 2)
+    buf.Emit(X64.jleRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryShapeOffset 2))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry2Patch = buf.Position - 4
+
+    buf.Emit(X64.cmpImm32 Reg.RDX 3)
+    buf.Emit(X64.jleRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryShapeOffset 3))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry3Patch = buf.Position - 4
+    buf.Emit(X64.jmpRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+
+    let emitOwnEntryHit entry =
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset entry))
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jneRel32 0)
+        let jneProtoPatch = buf.Position - 4
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset entry))
+        buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
+        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.R13 8)
+        buf.Emit(X64.ret())
+        jneProtoPatch
+
+    let entry0Pos = buf.Position
+    patchRel32 buf jeEntry0Patch entry0Pos
+
+    // --- ProtoValidity == 0 -> own property; otherwise entry0 is the
+    // conservative inherited-property cache and byteOffset holds the cached
+    // value, not an object offset.
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset 0))
     buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
     buf.Emit(X64.jneRel32 0)
     let jneNotOwnPatch = buf.Position - 4
-
-    // --- Own-property hit: load byte offset, load value at obj+offset. ---
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 16)         // RDX = byteOffset
-    buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)       // EAX = obj[byteOffset]
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset 0))
+    buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
+
+    let entry1Pos = buf.Position
+    patchRel32 buf jeEntry1Patch entry1Pos
+    icMissPatches.Add(emitOwnEntryHit 1)
+
+    let entry2Pos = buf.Position
+    patchRel32 buf jeEntry2Patch entry2Pos
+    icMissPatches.Add(emitOwnEntryHit 2)
+
+    let entry3Pos = buf.Position
+    patchRel32 buf jeEntry3Patch entry3Pos
+    icMissPatches.Add(emitOwnEntryHit 3)
 
     // --- Inherited-property path: check validity cell at base+RDX.  If
     // the cell is non-zero, the cached value at slot+16 is still good. ---
@@ -3844,7 +4065,8 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     // Call ic_slow_get(obj, propHash, ic_slot_addr).  The builtin updates
     // the slot.
     let icSlowPos = buf.Position
-    patchRel32 buf jneShapeMissPatch icSlowPos
+    for patch in icMissPatches do
+        patchRel32 buf patch icSlowPos
     patchRel32 buf jeMissingProtoGuardPatch icSlowPos
     patchRel32 buf jneProtoGuardPatch icSlowPos
     patchRel32 buf jeInvalidCellPatch icSlowPos
@@ -3985,6 +4207,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
     let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
+    let prototypeSymbol = getNameSymbol "prototype"
     if icSlowGetAddr = 0L then
         failwith "BaselineV4 method IC: ic_slow_get not yet compiled"
 
@@ -4029,31 +4252,98 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
     buf.Emit(X64.movRegReg Reg.RDX Reg.RCX)
     buf.Emit(andImm32 Reg.RDX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RAX prototypeSymbol)
+    buf.Emit(X64.jeRel32 0)
+    let jePrototypeSkipCompanionICPatch = buf.Position - 4
+
     let stringProtoICMissPatches =
         emitStringPrimitiveProtoICFastPath buf (fun () -> emitResultWithReceiver ())
     let functionCompanionICMissPatches =
         emitFunctionCompanionOwnICFastPath buf (fun () -> emitResultWithReceiver ())
+    patchRel32 buf jePrototypeSkipCompanionICPatch buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 2)
     buf.Emit(X64.jneRel32 0)
     let jneNonOrdinaryHeapPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
 
-    // --- Compare against cached shape. ---
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 8)
-    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.RDX)
-    buf.Emit(X64.jneRel32 0)
-    let jneShapeMissPatch = buf.Position - 4
+    // --- Polymorphic own-data IC search. Entry0 may also be the conservative
+    // inherited-property cache; entries 1-3 are own-data only.
+    let icMissPatches = ResizeArray<int>()
+    let entryShapeOffset entry = int32 icSlotShapeIdOffset + entry * icSlotEntrySize
+    let entryByteOffset entry = int32 icSlotByteOffsetOffset + entry * icSlotEntrySize
+    let entryProtoOffset entry = int32 icSlotProtoValidityOffset + entry * icSlotEntrySize
+
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (int32 icSlotEntryCountOffset))
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jeRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryShapeOffset 0))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry0Patch = buf.Position - 4
+
+    buf.Emit(X64.cmpImm32 Reg.RDX 1)
+    buf.Emit(X64.jleRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryShapeOffset 1))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry1Patch = buf.Position - 4
+
+    buf.Emit(X64.cmpImm32 Reg.RDX 2)
+    buf.Emit(X64.jleRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryShapeOffset 2))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry2Patch = buf.Position - 4
+
+    buf.Emit(X64.cmpImm32 Reg.RDX 3)
+    buf.Emit(X64.jleRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryShapeOffset 3))
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry3Patch = buf.Position - 4
+    buf.Emit(X64.jmpRel32 0)
+    icMissPatches.Add(buf.Position - 4)
+
+    let emitOwnEntryHit entry =
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset entry))
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jneRel32 0)
+        let jneProtoPatch = buf.Position - 4
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset entry))
+        buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
+        emitResultWithReceiver ()
+        jneProtoPatch
+
+    let entry0Pos = buf.Position
+    patchRel32 buf jeEntry0Patch entry0Pos
 
     // --- ProtoValidity: 0 = own, non-zero = validity-cell-cached value. ---
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 20)
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset 0))
     buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
     buf.Emit(X64.jneRel32 0)
     let jneNotOwnPatch = buf.Position - 4
 
     // --- Own-property hit: load value at obj+byteOffset. ---
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 16)
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset 0))
     buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
     emitResultWithReceiver ()
+
+    let entry1Pos = buf.Position
+    patchRel32 buf jeEntry1Patch entry1Pos
+    icMissPatches.Add(emitOwnEntryHit 1)
+
+    let entry2Pos = buf.Position
+    patchRel32 buf jeEntry2Patch entry2Pos
+    icMissPatches.Add(emitOwnEntryHit 2)
+
+    let entry3Pos = buf.Position
+    patchRel32 buf jeEntry3Patch entry3Pos
+    icMissPatches.Add(emitOwnEntryHit 3)
 
     // --- Inherited-property hit via validity cell. ---
     let inheritedPos = buf.Position
@@ -4119,7 +4409,8 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
 
     // --- Ordinary object slow path: call ic_slow_get to look up + populate IC. ---
     let icSlowPos = buf.Position
-    patchRel32 buf jneShapeMissPatch icSlowPos
+    for patch in icMissPatches do
+        patchRel32 buf patch icSlowPos
     patchRel32 buf jeMissingProtoGuardPatch icSlowPos
     patchRel32 buf jneProtoGuardPatch icSlowPos
     patchRel32 buf jeInvalidCellPatch icSlowPos
@@ -4300,6 +4591,34 @@ let private emitReferenceErrorIfMissingGlobal (buf: CodeBuffer) =
 
 let private compileGlobalBindingReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
+    let traceGlobalRuntime = baselineV4TraceGlobalRuntimeEnabled ()
+    let globalTraceCallbackPtr =
+        if traceGlobalRuntime then getGlobalValueTraceCallbackPtr () else 0L
+    let emitGlobalTraceAfterLookup () =
+        if traceGlobalRuntime then
+            buf.Emit(X64.push Reg.RAX)
+            buf.Emit(X64.push Reg.RCX)
+            buf.Emit(X64.push Reg.RDX)
+            buf.Emit(X64.push Reg.R8)
+            buf.Emit(X64.push Reg.R9)
+            buf.Emit(X64.push Reg.RBX)
+            buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+            buf.Emit(andImm32 Reg.RSP -16)
+            buf.Emit(movRegMemDisp32 Reg.RDI Reg.R14 currentNameSymbolDisp)
+            buf.Emit(movRegMemDisp32 Reg.RSI Reg.R14 globalThisDisp)
+            buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+            buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 propertyLookupFoundDisp)
+            buf.Emit(movRegMemDisp32 Reg.R8 Reg.R14 exceptionValueDisp)
+            buf.Emit(X64.movRegReg Reg.R9 Reg.R14)
+            buf.Emit(X64.movImm64 Reg.RAX (uint64 globalTraceCallbackPtr))
+            buf.Emit(X64.callReg Reg.RAX)
+            buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+            buf.Emit(X64.pop Reg.RBX)
+            buf.Emit(X64.pop Reg.R9)
+            buf.Emit(X64.pop Reg.R8)
+            buf.Emit(X64.pop Reg.RDX)
+            buf.Emit(X64.pop Reg.RCX)
+            buf.Emit(X64.pop Reg.RAX)
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
     buf.Emit(X64.addImm32 Reg.R10 4)
@@ -4313,6 +4632,7 @@ let private compileGlobalBindingReadWord (jit: JitCompiler) =
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitGlobalTraceAfterLookup ()
     emitInvokeAccessorGetterIfNeeded buf 0
     emitReferenceErrorIfMissingGlobal buf
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -4363,18 +4683,31 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
 
     // Slow path: resolve on globalThis in JIT code. Managed must not inspect
-    // globalThis or return heap words from the side global store.
+    // globalThis or return heap words from the side global store. Use the IC
+    // slow path so own data globals populate the same shape/offset cache as
+    // ordinary named reads; accessor globals still return the getter sentinel
+    // and are invoked below.
     let slowPos = buf.Position
     patchRel32 buf jneShapeMissPatch slowPos
     patchRel32 buf jneNotOwnPatch slowPos
-    // Set up RSI = nameStr from the name table (RAX still holds symbol_idx).
-    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 nameTableBaseDisp)
-    buf.Emit(X64.shlImm Reg.RAX 4)
-    buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
-    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.R11 nameEntryStringBitsOffset)
-    // RDI = globalThis offset (already loaded above for fast path).
+    // Set CurrentNameSymbol and call ic_slow_get(obj=rdi, propHash=rsi,
+    // icSlotAddr=rdx). RDI is still the globalThis offset loaded above.
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
+    buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_name"
+    emitPushValueStackRootFrame buf 0
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCallNativeAddr buf icSlowGetAddr
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 24)
+    buf.Emit(X64.pop Reg.R13)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitInvokeAccessorGetterIfNeeded buf 0
     emitReferenceErrorIfMissingGlobal buf
@@ -6834,8 +7167,15 @@ let private emitLoadFrameOriginToRdx (emitter: ThreadedEmitter) origin =
             | None ->
                 emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
         | Js.IR.FrameState.FrameLocal name ->
-            emitLoadBindingToRax emitter name
-            emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+            match bindingRef emitter name with
+            | Global ->
+                emitThreadedCall emitter (getGlobalBindingReadWord emitter.Jit)
+                emitI32 emitter (getNameSymbol name)
+                emitter.Buffer.Emit(X64.subImm32 Reg.R13 8)
+                emitter.Buffer.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
+            | _ ->
+                emitLoadBindingToRax emitter name
+                emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
         | Js.IR.FrameState.FrameCapture idx ->
             match sortedSnapshotCaptureNames emitter |> List.tryItem idx with
             | Some name ->
@@ -6952,10 +7292,8 @@ let private emitLoadNameInline jit emitter name =
     | ParentEnv(depth, slot) ->
         emitLoadEnvSlotInline emitter depth slot
     | Global ->
-        // Global IC requires safe slot population on miss (ic_slow_get triggers
-        // accessor re-entry that overflowed in the YT prelude — disabled until
-        // a non-accessor-triggering populate path lands).  Gated by env var:
-        // JS_BASELINE_V4_GLOBAL_IC=1 enables the IC word.
+        // Global binding ICs are enabled by default and can be disabled with
+        // JS_BASELINE_V4_GLOBAL_IC=0 for isolation.
         if globalICEnabled() then
             let icSlotAddr = getOrAllocGlobalICSlot name
             emitThreadedCall emitter (getGlobalBindingReadICWord jit)
@@ -7246,6 +7584,8 @@ let private emitB4CatchRestoreStub (buf: CodeBuffer) =
     buf.Emit(movRegMemDisp8 Reg.R14 Reg.RSP 40y)
     buf.Emit(movRegMemDisp8 Reg.R15 Reg.RSP 48y)
     buf.Emit(movRegMemDisp8 Reg.R8 Reg.RSP 56y)
+    buf.Emit(X64.xorRegReg Reg.RDX Reg.RDX)
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RDX)
     buf.Emit(jmpReg Reg.R8)
 
 let private emitPushExceptionHandlerInline emitter =
@@ -7626,15 +7966,21 @@ let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineO
                     | _ -> false
             if isAwaitedPromiseCapture then
                 emitLoadTempToRegInline emitter awaitedTemp Reg.RDX
-            elif origin = Js.IR.FrameState.FrameEnv && desc.EnclosingEnvCaptureCount.IsSome then
+            elif origin = Js.IR.FrameState.FrameEnv
+                 && desc.EnclosingEnvCaptureCount.IsSome
+                 && emitter.Layout.EnvSlots.Count = 0 then
                 let envCapsTemp = "$b4$osr_resume_env_caps"
                 let envTemp = "$b4$osr_resume_env"
                 let envCaptureCount = desc.EnclosingEnvCaptureCount.Value
+                let envCaptureOrigins = desc.EnclosingEnvCaptureOrigins |> Option.defaultValue []
+                let requestedSlots =
+                    desc.EnclosingEnvResumeSlots
+                    |> Option.map Set.ofList
                 let envSlotToFrameCapture =
                     match desc.EnclosingEnvResumeSlots with
                     | Some slots when not (List.isEmpty slots) ->
                         slots
-                        |> List.mapi (fun frameCaptureIdx envSlot -> envSlot, frameCaptureIdx)
+                        |> List.map (fun envSlot -> envSlot, envSlot)
                         |> Map.ofList
                     | _ ->
                         [ 0 .. envCaptureCount - 1 ]
@@ -7642,11 +7988,21 @@ let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineO
                         |> Map.ofList
                 emitAllocArrayToTemp emitter envCapsTemp envCaptureCount
                 for envIdx in 0 .. envCaptureCount - 1 do
-                    match Map.tryFind envIdx envSlotToFrameCapture with
-                    | Some frameCaptureIdx ->
-                        emitLoadFrameOriginToRdx emitter (Js.IR.FrameState.FrameCapture frameCaptureIdx)
-                    | None ->
+                    let shouldPopulate =
+                        requestedSlots
+                        |> Option.map (Set.contains envIdx)
+                        |> Option.defaultValue true
+                    if not shouldPopulate then
                         emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+                    else
+                        match envCaptureOrigins |> List.tryItem envIdx with
+                        | Some origin -> emitLoadResumeOriginToRdx 0 origin
+                        | None ->
+                            match Map.tryFind envIdx envSlotToFrameCapture with
+                            | Some frameCaptureIdx ->
+                                emitLoadFrameOriginToRdx emitter (Js.IR.FrameState.FrameCapture frameCaptureIdx)
+                            | None ->
+                                emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
                     emitArraySetFromRdx emitter envCapsTemp envIdx
                 emitter.Buffer.Emit(X64.movImm64 Reg.RDI (uint64 Js.Value.Tagged.jsUndefined))
                 emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 Js.Value.Tagged.jsUndefined))
@@ -7680,32 +8036,10 @@ let rec private emitAwaitOsrInline jit emitter awaited =
             0
             emitter.IsAsyncFunction
     let awaitedTemp = "$b4$awaited"
-    let snapshotTemp = "$b4$osr_snapshot"
     let resumeClosureTemp = "$b4$osr_resume_closure"
     let pointInfo = Js.Compile.BaselineOsr.tryGetOsrPointInfo osrPointId
     emitExpr jit emitter awaited
     emitStoreTopToTempInline emitter awaitedTemp
-    if emitter.IsAsyncFunction then
-        match pointInfo with
-        | Some info when info.AwaitResume.IsSome ->
-            // Proper await tier-up always suspends the async function and lets
-            // one promise/value continuation primitive re-enter the canonical
-            // resume closure with an explicit outcome tag and value.
-            emitBuildAwaitResumeClosure emitter info awaitedTemp resumeClosureTemp
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter (EVar "Promise"))
-            emitMethodNamedReadInline emitter (getNameSymbol "__setContinuationAny")
-            emitPushTempInline emitter awaitedTemp
-            emitPushTempInline emitter resumeClosureTemp
-            emitCallFromStackInline
-                emitter
-                2
-                Method
-                (ERead(EVar "Promise", Named "__setContinuationAny", false))
-            emitDropInline emitter
-            emitLoadTempToRegInline emitter asyncPromiseTemp Reg.RAX
-            emitPopActiveExceptionHandlersInline emitter
-            emitReturnRaxWithEpilogue emitter
-        | _ -> ()
     emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
     emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_state_any")
     emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StateResolved)
@@ -7947,6 +8281,7 @@ and private compileFunctionBodyIntoSlot
             if emitter.DeferFunctionBodies then Set.empty
             else collectEscapingFunctionRefs fn.Body
         for name, hoistedFn, childIndex in hoistedDecls do
+            emitTraceHoistIfNeeded emitter "before" name childIndex
             emitFunctionObjectWithLayout
                 jit
                 emitter
@@ -7954,6 +8289,7 @@ and private compileFunctionBodyIntoSlot
                 (childLayoutForFunction emitter hoistedFn childIndex)
                 (emitter.DeferFunctionBodies || Set.contains name escapingFunctionRefs)
             emitStoreLocalAndDropInline jit emitter name
+            emitTraceHoistIfNeeded emitter "after" name childIndex
 
     for stmt in fn.Body do
         emitStmt jit emitter stmt
@@ -8853,6 +9189,7 @@ let compileProgramWithOptions
                     if emitter.DeferFunctionBodies then Set.empty
                     else collectEscapingFunctionRefs program.Body
                 for name, hoistedFn, childIndex in hoistedDecls do
+                    emitTraceHoistIfNeeded emitter "before" name childIndex
                     emitFunctionObjectWithLayout
                         jit
                         emitter
@@ -8862,7 +9199,8 @@ let compileProgramWithOptions
                     emitStoreLocalInline emitter name
                     if program.Kind = Script then emitGlobalNamedStore jit emitter name
                     else emitGlobalNamedStoreIfNeeded jit emitter name
-                    emitDropInline emitter)
+                    emitDropInline emitter
+                    emitTraceHoistIfNeeded emitter "after" name childIndex)
 
     let bodyTicks =
         measureUnitTicks profileEnabled (fun () ->

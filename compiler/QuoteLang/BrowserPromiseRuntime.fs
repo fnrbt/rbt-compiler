@@ -51,26 +51,24 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             value
 
         and reactionQueue () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseReactionQueue
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionQueue
             if usable existing then
                 existing
             else
                 let queue = JsHeap.newArray 0L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue queue |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue queue |> ignore
                 queue
 
         and isEngineContinuationReaction (reaction: JsHeap.Value) =
             JsHeap.kind (JsHeap.get reaction (JsHeap.nameLiteral "child")) = JsHeap.ValueKind.undefined
 
         and unhandledQueue () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseUnhandledQueue
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseUnhandledQueue
             if usable existing then
                 existing
             else
                 let queue = JsHeap.newArray 0L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseUnhandledQueue queue |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseUnhandledQueue queue |> ignore
                 queue
 
         and stateOf (promise: JsHeap.Value) =
@@ -161,10 +159,9 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and drainUnhandledRejections (_thisArg: JsHeap.Value) =
-            let globalObj = ensureGlobalAliases()
             let queue = unhandledQueue()
             let len = JsHeap.arrayLength queue
-            JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseUnhandledQueue (JsHeap.newArray 0L) |> ignore
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseUnhandledQueue (JsHeap.newArray 0L) |> ignore
             let mutable i = 0L
             while i < len do
                 dispatchUnhandledRejection (JsHeap.arrayGetIndex queue i) |> ignore
@@ -181,13 +178,12 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and reactionDrainCallback () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseReactionDrain
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionDrain
             if usable existing then
                 existing
             else
                 let callback = JsHeap.functionValue drainPromiseReactions (JsHeap.nameLiteral "Promise.drainReactions")
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionDrain callback |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionDrain callback |> ignore
                 callback
 
         and scheduleReactionDrain () =
@@ -298,7 +294,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 while k < pendingLen do
                     JsHeap.arrayPush merged (JsHeap.arrayGetIndex pending k) |> ignore
                     k <- k + 1L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue merged |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue merged |> ignore
                 bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainOsrRequeueTail") |> ignore
                 setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainOsrRequeueTailLen") (len - start) |> ignore
                 scheduleReactionDrain() |> ignore
@@ -307,11 +303,11 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and drainPromiseReactions (_thisArg: JsHeap.Value) =
             let globalObj = ensureGlobalAliases()
             bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainReactions") |> ignore
-            if JsHeap.kind (JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseReactionQueue) <> JsHeap.ValueKind.undefined then
+            if JsHeap.kind (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionQueue) <> JsHeap.ValueKind.undefined then
                 let queue = reactionQueue()
                 let len = JsHeap.arrayLength queue
                 setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainReactionsLastLen") len |> ignore
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue (JsHeap.newArray 0L) |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue (JsHeap.newArray 0L) |> ignore
                 let mutable i = 0L
                 while i < len do
                     let reaction = JsHeap.arrayGetIndex queue i
@@ -732,7 +728,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsClass.prototypeValue
 
         promisePrototype |> ignore
-        JsHeap.hiddenSet (ensureGlobalAliases()) JsHeap.HiddenSlot.promiseReactionDrain (reactionDrainCallback()) |> ignore
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionDrain (reactionDrainCallback()) |> ignore
         publish (JsHeap.nameLiteral "Promise") (JsClass.classConstructor promiseClass) |> ignore
         publish
             (JsHeap.nameLiteral "dynamicImportImpl")
@@ -756,17 +752,16 @@ let promiseDeferTimerReactionsQuotation : Expr<JsHeap.Value> =
             globalObj
 
         and deferredReactionQueue () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseDeferredReactionQueue
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseDeferredReactionQueue
             if usable existing then
                 existing
             else
                 let queue = JsHeap.newArray 0L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseDeferredReactionQueue queue |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseDeferredReactionQueue queue |> ignore
                 queue
 
         let globalObj = ensureGlobalAliases()
-        let queue = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseReactionQueue
+        let queue = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionQueue
         if usable queue then
             let len = JsHeap.arrayLength queue
             if len > 0L then
@@ -775,7 +770,7 @@ let promiseDeferTimerReactionsQuotation : Expr<JsHeap.Value> =
                 while i < len do
                     JsHeap.arrayPush deferred (JsHeap.arrayGetIndex queue i) |> ignore
                     i <- i + 1L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue (JsHeap.newArray 0L) |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue (JsHeap.newArray 0L) |> ignore
         JsHeap.undefined()
     @>
 
@@ -796,17 +791,16 @@ let promiseRestoreTimerReactionsQuotation : Expr<JsHeap.Value> =
             globalObj
 
         and reactionQueue () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseReactionQueue
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionQueue
             if usable existing then
                 existing
             else
                 let queue = JsHeap.newArray 0L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseReactionQueue queue |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue queue |> ignore
                 queue
 
         let globalObj = ensureGlobalAliases()
-        let deferred = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.promiseDeferredReactionQueue
+        let deferred = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseDeferredReactionQueue
         if usable deferred then
             let len = JsHeap.arrayLength deferred
             if len > 0L then
@@ -815,6 +809,6 @@ let promiseRestoreTimerReactionsQuotation : Expr<JsHeap.Value> =
                 while i < len do
                     JsHeap.arrayPush queue (JsHeap.arrayGetIndex deferred i) |> ignore
                     i <- i + 1L
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.promiseDeferredReactionQueue (JsHeap.newArray 0L) |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseDeferredReactionQueue (JsHeap.newArray 0L) |> ignore
         JsHeap.undefined()
     @>

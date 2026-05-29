@@ -70,12 +70,11 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and timerState () =
-            let globalObj = ensureGlobalAliases()
-            let existing = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.browserTimerState
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.browserTimerState
             if usable existing then existing
             else
                 let state = makeTimerState()
-                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.browserTimerState state |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.browserTimerState state |> ignore
                 state
 
         and callbacks () =

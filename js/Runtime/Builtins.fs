@@ -70,6 +70,19 @@ type Builtin = {
     Mode: QLang.BuiltinMode option
 }
 
+let private quoteCompileProfileEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BUILTIN_COMPILE_PROFILE") = "1"
+
+let private logQuoteCompile (source: string) (kind: string) (name: string) (paramCount: int) (elapsedMs: int64) =
+    if quoteCompileProfileEnabled() then
+        eprintfn
+            "[builtin-quote] source=%s kind=%s name=%s params=%d total=%dms"
+            source
+            kind
+            name
+            paramCount
+            elapsedMs
+
 /// Extract parameters from nested lambdas
 let rec extractParams (expr: Expr) : string list * Expr =
     match expr with
@@ -80,19 +93,25 @@ let rec extractParams (expr: Expr) : string list * Expr =
 
 /// Define a builtin from a quotation using consolidated compiler
 let defineBuiltin (name: string) (quotation: Expr) : Builtin =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     let (parameters, body) = extractParams quotation
     // Use consolidated QuoteLang compiler with TypedPtr support
     let impBody = QLang.compileTypedQuotationOnCompilerStack name body
+    logQuoteCompile "Builtins" "raw" name parameters.Length sw.ElapsedMilliseconds
     { Name = name; Parameters = parameters; Body = impBody; Mode = None }
 
 let defineRuntimeBuiltin (name: string) (quotation: Expr) : Builtin =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     let (parameters, body) = extractParams quotation
     let impBody = QLang.compileBuiltinQuotationOnCompilerStack QLang.RuntimeGc name body
+    logQuoteCompile "Builtins" "runtime-gc" name parameters.Length sw.ElapsedMilliseconds
     { Name = name; Parameters = parameters; Body = impBody; Mode = Some QLang.RuntimeGc }
 
 let defineLowLevelBuiltin (name: string) (quotation: Expr) : Builtin =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     let (parameters, body) = extractParams quotation
     let impBody = QLang.compileBuiltinQuotationOnCompilerStack QLang.LowLevelNoGc name body
+    logQuoteCompile "Builtins" "low-no-gc" name parameters.Length sw.ElapsedMilliseconds
     { Name = name; Parameters = parameters; Body = impBody; Mode = Some QLang.LowLevelNoGc }
 
 /// Extract sibling let-bound function definitions from a quotation group.
@@ -116,6 +135,7 @@ let defineBuiltins (quotation: Expr) : Builtin list =
     let funcFreeVars = defs |> List.map (fun (name, _) -> name, []) |> Map.ofList
     defs
     |> List.map (fun (name, lambdaExpr) ->
+        let sw = System.Diagnostics.Stopwatch.StartNew()
         let (parameters, body) = extractParams lambdaExpr
         let paramIds = parameters |> List.map (fun p -> p, Js.IR.Ident.gen p)
         let paramEnv : QLang.TypeEnv =
@@ -127,6 +147,7 @@ let defineBuiltins (quotation: Expr) : Builtin list =
               LocalFuncs = localFuncNames
               FuncFreeVars = funcFreeVars }
         let (stmt, _) = QLang.compileStmtWithCtxOnCompilerStack name ctx body
+        logQuoteCompile "Builtins" "group" name parameters.Length sw.ElapsedMilliseconds
         { Name = name; Parameters = parameters; Body = stmt; Mode = None })
 
 // ============================================================================
@@ -343,6 +364,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let icByteOffsetOffset = 16L  // PolyICData.Entry0.ByteOffset
     let icProtoValidityOffset = 20L  // PolyICData.Entry0.ProtoValidity
     let icReceiverProtoOffset = 24L  // MonoIC inherited-hit receiver [[Prototype]] guard
+    let icEntryCountOffset = 0L
+    let icStateOffset = 4L
+    let icEntry0Offset = 8L
+    let icEntrySize = 16L
     let shapeDescSize = int64 ShapeDescriptorSize
     let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
@@ -400,7 +425,56 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             let icDataBase = load64i(ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i(ctxAddr + icSlotCountOffset)
             let icDataEnd = icDataBase + icSlotCount * icDataSlotSize
-            let icAddrOk = if icDataAddr >= icDataBase && (icDataAddr + 24L) <= icDataEnd then 1L else 0L
+            let icAddrOk = if icDataAddr >= icDataBase && (icDataAddr + icDataSlotSize) <= icDataEnd then 1L else 0L
+
+            let cacheOwnData (shapeId: int64) (byteOffset: int64) =
+                if icAddrOk <> 0L then
+                    let mutable entryCount = int64 (load32i(icDataAddr + icEntryCountOffset))
+                    if entryCount < 0L || entryCount > 4L then entryCount <- 0L
+
+                    let mutable foundIndex = -1L
+                    let mutable scanIndex = 0L
+                    while scanIndex < entryCount && foundIndex < 0L do
+                        let scanAddr = icDataAddr + icEntry0Offset + scanIndex * icEntrySize
+                        if load64i scanAddr = shapeId then
+                            foundIndex <- scanIndex
+                        scanIndex <- scanIndex + 1L
+
+                    if foundIndex <> 0L then
+                        let mutable shiftIndex =
+                            if foundIndex > 0L then foundIndex
+                            elif entryCount < 4L then entryCount
+                            else 3L
+                        while shiftIndex > 0L do
+                            let dst = icDataAddr + icEntry0Offset + shiftIndex * icEntrySize
+                            let src = icDataAddr + icEntry0Offset + (shiftIndex - 1L) * icEntrySize
+                            store64i dst (load64i src) |> ignore
+                            store32i(dst + 8L) (load32i(src + 8L)) |> ignore
+                            store32i(dst + 12L) (load32i(src + 12L)) |> ignore
+                            shiftIndex <- shiftIndex - 1L
+                        if foundIndex < 0L && entryCount < 4L then
+                            entryCount <- entryCount + 1L
+                            store32i(icDataAddr + icEntryCountOffset) (int32 entryCount) |> ignore
+
+                    let entry0 = icDataAddr + icEntry0Offset
+                    store64i entry0 shapeId |> ignore
+                    store32i(entry0 + 8L) (int32 byteOffset) |> ignore
+                    store32i(entry0 + 12L) 0 |> ignore
+                    let state =
+                        if entryCount <= 0L then 0L
+                        elif entryCount = 1L then 1L
+                        elif entryCount < 4L then 2L
+                        else 3L
+                    store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
+
+            let cacheEntry0 (shapeId: int64) (byteOrValue: int64) (protoValidity: int64) (receiverProto: int64) =
+                if icAddrOk <> 0L then
+                    store32i(icDataAddr + icEntryCountOffset) 1 |> ignore
+                    store32i(icDataAddr + icStateOffset) 1 |> ignore
+                    store64i(icDataAddr + icShapeIdOffset) shapeId |> ignore
+                    store32i(icDataAddr + icByteOffsetOffset) (int32 byteOrValue) |> ignore
+                    store32i(icDataAddr + icProtoValidityOffset) (int32 protoValidity) |> ignore
+                    store32i(icDataAddr + icReceiverProtoOffset) (int32 receiverProto) |> ignore
 
             // Phase 1: Determine prototype offset or early result
             // protoOff >= 0 means scan the prototype at that context offset
@@ -512,10 +586,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                             compBj <- compBj + 1L
                                             compI <- compI + 1L
                                         if cacheByteOff >= 0L then
-                                            store64i(icDataAddr + icShapeIdOffset) compShapeId |> ignore
-                                            store32i(icDataAddr + icByteOffsetOffset) (int32 cacheByteOff) |> ignore
-                                            store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
-                                            store32i(icDataAddr + icReceiverProtoOffset) 0 |> ignore
+                                            cacheEntry0 compShapeId cacheByteOff 0L 0L
                         protoOff <- -1L
                     else
                         protoOff <- functionProtoOffset
@@ -603,10 +674,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                         store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
                                         store32i(vcBase + cellIdx) 1 |> ignore
                                         store32i(curDescAddr + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
-                                    store64i(icDataAddr + icShapeIdOffset) protoCacheGuardId |> ignore
-                                    store32i(icDataAddr + icByteOffsetOffset) (int32 pFound) |> ignore
-                                    store32i(icDataAddr + icProtoValidityOffset) (int32 cellIdx) |> ignore
-                                    store32i(icDataAddr + icReceiverProtoOffset) 0 |> ignore
+                                    cacheEntry0 protoCacheGuardId pFound cellIdx 0L
                             chainWalking <- 0L
                         else
                             // Check if this proto has __proto__ (HAS_PROTO flag)
@@ -648,11 +716,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 if (shapeFlags &&& 1L) = 1L then int64 (load32i(ptr + 8L)) else 0L
             if propHash = protoNameHash && (shapeFlags &&& 1L) = 1L then
                 let protoVal = int64 (load32i(ptr + 8L))
-                if icAddrOk <> 0L then
-                    store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                    store32i(icDataAddr + icByteOffsetOffset) 8 |> ignore
-                    store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
-                    store32i(icDataAddr + icReceiverProtoOffset) 0 |> ignore
+                cacheOwnData shapeIdRaw 8L
                 protoVal
             elif (shapeFlags &&& 2L) <> 0L then
                 // PROXY object: dispatch to handler.get trap
@@ -713,11 +777,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     0x7L  // accessor sentinel (tag 7, Reserved2)
                 else
                     // Cache as own-property IC hit
-                    if icAddrOk <> 0L then
-                        store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                        store32i(icDataAddr + icByteOffsetOffset) (int32 ownByteOff) |> ignore
-                        store32i(icDataAddr + icProtoValidityOffset) 0 |> ignore
-                        store32i(icDataAddr + icReceiverProtoOffset) 0 |> ignore
+                    cacheOwnData shapeIdRaw ownByteOff
                     ownFound
             else
                 // Walk prototype chain iteratively (N levels deep)
@@ -790,11 +850,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                         store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
                                         store32i(vcBase + cellIdx) 1 |> ignore
                                         store32i(nextDescA + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
-                                    if icAddrOk <> 0L then
-                                        store64i(icDataAddr + icShapeIdOffset) shapeIdRaw |> ignore
-                                        store32i(icDataAddr + icByteOffsetOffset) (int32 pf) |> ignore
-                                        store32i(icDataAddr + icProtoValidityOffset) (int32 cellIdx) |> ignore
-                                        store32i(icDataAddr + icReceiverProtoOffset) (int32 receiverProtoGuard) |> ignore
+                                    cacheEntry0 shapeIdRaw pf cellIdx receiverProtoGuard
                                     protoResult <- pf
                                     walking <- 0L
                             else
@@ -946,6 +1002,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let protoNameHash = hashPropertyName "__proto__"
     let prototypeHash2 = hashPropertyName "prototype"
     let objectProtoOffset2 = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
+    let prototypeRootOffset2 = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot4"))
     let allocPtrOffset2 = 0L
     let protoBaseShapeId2 = int64 (Js.Object.Shape.registry.ProtoBaseShape.Id)
     let protoCtorShapeId2 = int64 (Js.Object.Shape.registry.ProtoCtorShape.Id)
@@ -1103,6 +1160,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         store32i (protoAllocPtr2 + 12L) (int32 obj) |> ignore  // constructor = this function
                         let hb2 = load64i(ctxAddr + heapBaseOffset)
                         let protoObjOff2 = protoAllocPtr2 - hb2
+                        store64i(ctxAddr + prototypeRootOffset2) protoObjOff2 |> ignore
                         if hasExistingComp2 = 0L then
                             // No companion — allocate new companion with {prototype} shape
                             let afterProto2 = protoAllocPtr2 + 512L
@@ -1112,7 +1170,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             while czi3 < companionObjSize2 do
                                 store64i (afterProto2 + czi3) 0L |> ignore
                                 czi3 <- czi3 + 8L
-                            store32i (afterProto2 + 8L) (int32 protoObjOff2) |> ignore
+                            store32i (afterProto2 + 8L) (int32 (load64i(ctxAddr + prototypeRootOffset2))) |> ignore
                             let compOff2 = afterProto2 - hb2
                             store32i (ptr2 + 8L) (int32 compOff2) |> ignore
                             store64i(ctxAddr + allocPtrOffset2) (afterProto2 + companionObjSize2) |> ignore
@@ -1132,7 +1190,7 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             if cachedIdx2 >= 0L then
                                 let childShapeId2 = (cachedIdx2 <<< 8) ||| 2L
                                 store32i(compAbs3 + 4L) (int32 childShapeId2) |> ignore
-                                store32i(compAbs3 + 8L + newSlotIdx3 * 4L) (int32 protoObjOff2) |> ignore
+                                store32i(compAbs3 + 8L + newSlotIdx3 * 4L) (int32 (load64i(ctxAddr + prototypeRootOffset2))) |> ignore
                             else
                                 let newShapeCounter2 = load64i(ctxAddr + shapeCountOffset2)
                                 store64i(ctxAddr + shapeCountOffset2) (newShapeCounter2 + 1L) |> ignore
@@ -1159,9 +1217,10 @@ let createPolyICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 store32i(newPropDesc2 + descNameStrOffset2) 0 |> ignore
                                 store32i(newPropDesc2 + descNameSymbolOffset2) 0 |> ignore
                                 store32i(compAbs3 + 4L) (int32 newShapeId2) |> ignore
-                                store32i(compAbs3 + 8L + newSlotIdx3 * 4L) (int32 protoObjOff2) |> ignore
+                                store32i(compAbs3 + 8L + newSlotIdx3 * 4L) (int32 (load64i(ctxAddr + prototypeRootOffset2))) |> ignore
                                 shape_transition_record compTableIdx3 prototypeHash2 newShapeCounter2 |> ignore
-                        earlyResult2 <- protoObjOff2
+                        earlyResult2 <- load64i(ctxAddr + prototypeRootOffset2)
+                        store64i(ctxAddr + prototypeRootOffset2) 0L |> ignore
                         protoOff2 <- -1L
                     else
                         protoOff2 <- functionProtoOffset
@@ -1490,6 +1549,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let domHostHandleOfFunctionOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DomHostHandleOfFunction"))
     let domScriptDidLoadHandlerOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DomScriptDidLoadHandler"))
     let timerRunForFunctionOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TimerRunForFunction"))
+    let runtimeContextHeapSlotsBaseOffset = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+    let runtimeContextHeapSlotCount = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotCount
     let shapeTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
@@ -1598,14 +1659,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     let mutable scanCount = 0L
                     if tag = 2L then
                         startOff <- 8L
-                        // Object gcSlotCount includes the reserved hidden-storage
-                        // slot after public slots.  It is a real compressed heap
-                        // pointer and must be traced; otherwise hidden-slot
-                        // queues on long-lived globals/promises disappear across
-                        // the minor collection that can happen before microtasks
-                        // run.  Function objects still skip their raw funcIdx
-                        // slot below, but plain objects start after shapeId.
-                        scanCount <- slotCount
+                        // Object gcSlotCount includes the shape id plus value
+                        // slots.  Starting at offset 8 skips the shape id, so
+                        // scan valueSlotCount = slotCount - 1.  The final value
+                        // slot is the engine-private hidden-storage reference
+                        // and is included in that range.
+                        scanCount <- if slotCount > 0L then slotCount - 1L else 0L
                     elif tag = 3L then
                         startOff <- 8L
                         scanCount <- if slotCount > 0L then slotCount - 1L else 0L
@@ -1702,6 +1761,19 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     else timerRunForFunctionOffset
                 rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
                 bridgeCallbackIdx <- bridgeCallbackIdx + 1L
+
+            let mutable contextSlotIdx = 0L
+            while contextSlotIdx < runtimeContextHeapSlotCount do
+                rewriteRoot64
+                    heapBase
+                    youngFromBase
+                    youngFromEnd
+                    freePtrAddr
+                    youngToEnd
+                    oldAllocPtrAddr
+                    oldGenEnd
+                    (ctxAddr + runtimeContextHeapSlotsBaseOffset + contextSlotIdx * 8L)
+                contextSlotIdx <- contextSlotIdx + 1L
 
             let nativeRootBase = load64i (ctxAddr + nativeRootTableBaseOffset)
             let nativeRootCount = load64i (ctxAddr + nativeRootCountOffset)
@@ -2994,7 +3066,9 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let prototypeRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot4"))
     let propCountOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
     let descNameHashOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
@@ -3071,7 +3145,90 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                     store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                     3L
             if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L && existingProto <> 0L then
-                existingProto
+                let mutable existingProtoLive = existingProto
+                if (existingProtoLive &&& 7L) = 0L then
+                    let mutable existingProtoAbs0 = existingProtoLive + hb
+                    let mutable existingProtoTag0 = int64 (load32i existingProtoAbs0) &&& 0xFFL
+                    while existingProtoTag0 = 7L do
+                        existingProtoLive <- int64 (load32i(existingProtoAbs0 + 4L))
+                        existingProtoAbs0 <- existingProtoLive + hb
+                        existingProtoTag0 <- int64 (load32i existingProtoAbs0) &&& 0xFFL
+                let existingProtoIsSelfNameString =
+                    if (existingProtoLive &&& 7L) = 0L then
+                        let existingProtoAbs = existingProtoLive + hb
+                        if (int64 (load32i existingProtoAbs) &&& 0xFFL) = 1L then
+                            let ps = Str.open_ (int32 existingProtoLive)
+                            Str.length ps = 9L &&
+                            Str.get ps 0L = 0x70L &&
+                            Str.get ps 1L = 0x72L &&
+                            Str.get ps 2L = 0x6FL &&
+                            Str.get ps 3L = 0x74L &&
+                            Str.get ps 4L = 0x6FL &&
+                            Str.get ps 5L = 0x74L &&
+                            Str.get ps 6L = 0x79L &&
+                            Str.get ps 7L = 0x70L &&
+                            Str.get ps 8L = 0x65L
+                        else
+                            false
+                    else
+                        false
+                if existingProtoIsSelfNameString then
+                    let objProtoVal = load64i(ctxAddr + objectProtoOffset)
+                    let mutable ctorAbs = obj + hb
+                    let mutable ctorTag = int64 (load32i ctorAbs) &&& 0xFFL
+                    while ctorTag = 7L do
+                        let fwd = int64 (load32i(ctorAbs + 4L))
+                        ctorAbs <- fwd + hb
+                        ctorTag <- int64 (load32i ctorAbs) &&& 0xFFL
+                    let ctorObj = ctorAbs - hb
+                    let protoAllocPtr = load64i(ctxAddr + allocPtrOffset)
+                    store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (126L <<< 16))) |> ignore
+                    store32i (protoAllocPtr + 4L) (int32 protoCtorShapeId) |> ignore
+                    let mutable pzi = 8L
+                    while pzi < 512L do
+                        store64i (protoAllocPtr + pzi) 0L |> ignore
+                        pzi <- pzi + 8L
+                    if objProtoVal <> 0L && (objProtoVal &&& 7L) = 0L then
+                        store32i (protoAllocPtr + 8L) (int32 objProtoVal) |> ignore
+                    else
+                        store32i (protoAllocPtr + 8L) 2 |> ignore
+                    store32i (protoAllocPtr + 12L) (int32 ctorObj) |> ignore
+                    store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + 512L) |> ignore
+                    let protoObj = protoAllocPtr - hb
+                    store64i(ctxAddr + prototypeRootOffset) protoObj |> ignore
+                    let liveProtoObj = load64i(ctxAddr + prototypeRootOffset)
+                    let mutable companionLive = companionRaw
+                    let mutable companionLiveAbs = companionLive + hb
+                    let mutable companionLiveTag = int64 (load32i companionLiveAbs) &&& 0xFFL
+                    while companionLiveTag = 7L do
+                        companionLive <- int64 (load32i(companionLiveAbs + 4L))
+                        store32i(ctorAbs + 8L) (int32 companionLive) |> ignore
+                        companionLiveAbs <- companionLive + hb
+                        companionLiveTag <- int64 (load32i companionLiveAbs) &&& 0xFFL
+                    if companionLiveTag = 2L then
+                        let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
+                        let companionShapeId = int64 (load32i(companionLiveAbs + 4L))
+                        let companionDescHdr = shapeTableBase2 + (companionShapeId >>> 8) * shapeDescSize
+                        let companionPropCount = int64 (load32i(companionDescHdr + propCountOffset))
+                        let mutable pblk = companionDescHdr
+                        let mutable pbj = 0L
+                        let mutable pi = 0L
+                        let mutable patchedPrototype = 0L
+                        while pi < companionPropCount && patchedPrototype = 0L do
+                            if pbj >= maxPB then
+                                pblk <- load64i(pblk + shapeHeaderSize + maxPB * propDescSize)
+                                pbj <- 0L
+                            let pd = pblk + shapeHeaderSize + pbj * propDescSize
+                            if load64i(pd + descNameHashOffset) = prototypeHash then
+                                let psi = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
+                                store32i(companionLiveAbs + 8L + psi * 4L) (int32 liveProtoObj) |> ignore
+                                patchedPrototype <- 1L
+                            pbj <- pbj + 1L
+                            pi <- pi + 1L
+                    store64i(ctxAddr + prototypeRootOffset) 0L |> ignore
+                    liveProtoObj
+                else
+                    existingProtoLive
             else
                 let objProtoVal = load64i(ctxAddr + objectProtoOffset)
                 let mutable ctorAbs = obj + hb
@@ -3094,6 +3251,7 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                     store32i (protoAllocPtr + 8L) 2 |> ignore
                 store32i (protoAllocPtr + 12L) (int32 ctorObj) |> ignore
                 let protoObj = protoAllocPtr - hb
+                let mutable resultProtoObj = protoObj
                 let companionObj =
                     let existingCompanion = companionRaw
                     if (existingCompanion &&& 7L) = 0L && existingCompanion <> 0L then
@@ -3115,9 +3273,43 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                 if companionObj <> 0L && (companionObj &&& 7L) = 0L && companionObj = int64 (load32i(ctorAbs + 8L)) && companionObj <> companionRaw0 then
                     ()
                 elif companionObj <> 0L && (companionObj &&& 7L) = 0L then
-                    objSetNamedObjectProp companionObj (int64 (Str.literal "prototype")) protoObj |> ignore
+                    store64i(ctxAddr + prototypeRootOffset) protoObj |> ignore
+                    let mutable companionLive = companionObj
+                    let mutable companionLiveAbs = companionLive + hb
+                    let mutable companionLiveTag = int64 (load32i companionLiveAbs) &&& 0xFFL
+                    while companionLiveTag = 7L do
+                        companionLive <- int64 (load32i(companionLiveAbs + 4L))
+                        store32i(ctorAbs + 8L) (int32 companionLive) |> ignore
+                        companionLiveAbs <- companionLive + hb
+                        companionLiveTag <- int64 (load32i companionLiveAbs) &&& 0xFFL
+                    if companionLiveTag = 2L then
+                        let prototypeName = int64 (Str.literal "prototype")
+                        let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
+                        let companionShapeId = int64 (load32i(companionLiveAbs + 4L))
+                        let companionDescHdr = shapeTableBase2 + (companionShapeId >>> 8) * shapeDescSize
+                        let companionPropCount = int64 (load32i(companionDescHdr + propCountOffset))
+                        let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
+                        store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
+                        let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                        let newDescAddr = shapeTableBase2 + newShapeCounter * shapeDescSize
+                        objSetNamedObjectPropInitNewShape companionDescHdr newDescAddr companionPropCount |> ignore
+                        let newSlotIdx =
+                            objSetNamedObjectPropFillNewShape
+                                companionDescHdr
+                                newDescAddr
+                                companionPropCount
+                                prototypeHash
+                                prototypeName
+                        companionLive <- objSetNamedObjectPropEnsureCapacity companionLive companionLiveAbs companionLive newSlotIdx 0L
+                        if companionLive <> companionObj then
+                            store32i(ctorAbs + 8L) (int32 companionLive) |> ignore
+                        let liveProtoObj = load64i(ctxAddr + prototypeRootOffset)
+                        objSetNamedObjectPropCommit liveProtoObj companionLive companionLive newShapeId newSlotIdx |> ignore
+                        objSetNamedObjectPropRecordTransition companionDescHdr 0L companionPropCount prototypeHash newShapeCounter |> ignore
+                        resultProtoObj <- liveProtoObj
+                    store64i(ctxAddr + prototypeRootOffset) 0L |> ignore
                 store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                protoObj
+                resultProtoObj
     @>
     defineBuiltin "objGetFunctionPrototype" quot.Raw
 
@@ -4215,7 +4407,12 @@ let createObjSetNamedObjectPropFillNewShapeBuiltin (ctxAddr: int64) : Builtin =
             let hasProtoSlot =
                 int64 (load32i(curDescAddr + 8L)) &&& 1L
             let curFlags = int64 (load32i(curDescAddr + flagsFieldOffset))
-            let canShareTail = curPropCount >= maxPB && (curFlags &&& tailSharedClaimedFlag) = 0L
+            // Do not share overflow descriptor tails between runtime-created
+            // shapes. Extending a child shape appends into the selected tail;
+            // when that tail is shared with a long-lived ancestor, later
+            // global hoist pressure can corrupt old descriptor chains and
+            // make core bindings such as Promise disappear.
+            let canShareTail = false
             let mutable dstBlk = newDescAddr
             let mutable dstJ = 0L
             if canShareTail then
@@ -4486,6 +4683,19 @@ let createObjSetNamedObjectPropBuiltin (ctxAddr: int64) : Builtin =
                         hash = prototypeHash
                     else
                         false
+                if not isPrototypeName then
+                    objGetFunctionPrototype (absPtr - hb) |> ignore
+                    companionRaw <- int64 (load32i(absPtr + 8L))
+                    if companionRaw <> 0L && (companionRaw &&& 7L) = 0L then
+                        let mutable companionAbs = companionRaw + hb
+                        let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                        while companionTag = 7L do
+                            companionRaw <- int64 (load32i(companionAbs + 4L))
+                            store32i(absPtr + 8L) (int32 companionRaw) |> ignore
+                            companionAbs <- companionRaw + hb
+                            companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                        if companionTag <> 2L then
+                            companionRaw <- 0L
                 let companionOff =
                     if companionRaw <> 0L && (companionRaw &&& 7L) = 0L then
                         companionRaw
@@ -4742,7 +4952,24 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                     absPtr <- fwd + QMarkers.heapBase()
                     heapTag <- load8i absPtr
                 let liveObj = absPtr - QMarkers.heapBase()
-                if heapTag = 1L then
+                if heapTag = 3L then
+                    let sFn = Str.open_ (int32 liveNameStr)
+                    let nFn = Str.length sFn
+                    if nFn = 9L
+                       && Str.get sFn 0L = 112L
+                       && Str.get sFn 1L = 114L
+                       && Str.get sFn 2L = 111L
+                       && Str.get sFn 3L = 116L
+                       && Str.get sFn 4L = 111L
+                       && Str.get sFn 5L = 116L
+                       && Str.get sFn 6L = 121L
+                       && Str.get sFn 7L = 112L
+                       && Str.get sFn 8L = 101L then
+                        store64i(ctxAddr + propertyLookupFoundOffset3) 1L |> ignore
+                        objGetFunctionPrototype liveObj
+                    else
+                        objGetFunctionByName liveObj liveNameStr
+                elif heapTag = 1L then
                     // String: check for "length" or numeric index
                     let s = Str.open_ (int32 liveNameStr)
                     let strLen = Str.length s
@@ -5791,8 +6018,12 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
     let promiseStateSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseState
     let promiseValueSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseValue
     let promiseHandlersSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseHandlers
-    let reactionQueueSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseReactionQueue
-    let reactionDrainSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseReactionDrain
+    let reactionQueueContextOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+        + Js.QuoteLang.JsHeap.RuntimeContextSlot.promiseReactionQueue * 8L
+    let reactionDrainContextOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+        + Js.QuoteLang.JsHeap.RuntimeContextSlot.promiseReactionDrain * 8L
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let promiseRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot0"))
     let valueRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot1"))
@@ -5891,12 +6122,13 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
                 let emptyHandlersAbs = Arr.create 0L
                 let emptyHandlers = int64 (Arr.finish emptyHandlersAbs)
                 hidden_slot_set (load64i promiseRoot) promiseHandlersSlot emptyHandlers |> ignore
-                let mutable queue = hidden_slot_get globalThis reactionQueueSlot
+                let queueSlotAddr = ctxAddr + reactionQueueContextOffset
+                let mutable queue = load64i queueSlotAddr
                 if queue = int64 jsUndefined || queue = 0L || (queue &&& 7L) <> 0L then
                     let queueAbs = Arr.create 0L
                     queue <- int64 (Arr.finish queueAbs)
                     store64i queueRoot queue |> ignore
-                    hidden_slot_set globalThis reactionQueueSlot (load64i queueRoot) |> ignore
+                    store64i queueSlotAddr (load64i queueRoot) |> ignore
                     queue <- load64i queueRoot
                 else
                     store64i queueRoot queue |> ignore
@@ -5913,7 +6145,7 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
                         method_arr_push (load64i queueRoot) (load64i reactionRoot) |> ignore
                     i <- i + 1L
                 if len > 0L then
-                    let drain = hidden_slot_get globalThis reactionDrainSlot
+                    let drain = load64i (ctxAddr + reactionDrainContextOffset)
                     if drain <> int64 jsUndefined && drain <> 0L && (drain &&& 7L) = 0L then
                         store64i drainRoot drain |> ignore
                         enqueueClosure (load64i drainRoot)
@@ -6132,6 +6364,25 @@ let createObjGetAccessorSetterBuiltin (_ctxAddr: int64) : Builtin =
             if obj = 0L || (obj &&& 7L) <> 0L || nameStr = 0L || (nameStr &&& 7L) <> 0L then
                 int64 jsUndefined
             else
+                let mutable targetObj = obj
+                let mutable targetAbs = targetObj + QMarkers.heapBase()
+                let mutable targetTag = int64 (load32i targetAbs) &&& 0xFFL
+                while targetTag = 7L do
+                    targetObj <- int64 (load32i(targetAbs + 4L))
+                    targetAbs <- targetObj + QMarkers.heapBase()
+                    targetTag <- int64 (load32i targetAbs) &&& 0xFFL
+                if targetTag = 3L then
+                    let mutable companionRaw = int64 (load32i(targetAbs + 8L))
+                    if companionRaw <> 0L && (companionRaw &&& 7L) = 0L then
+                        let mutable companionAbs = companionRaw + QMarkers.heapBase()
+                        let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                        while companionTag = 7L do
+                            companionRaw <- int64 (load32i(companionAbs + 4L))
+                            store32i(targetAbs + 8L) (int32 companionRaw) |> ignore
+                            companionAbs <- companionRaw + QMarkers.heapBase()
+                            companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                        if companionTag = 2L then
+                            targetObj <- companionRaw
                 let str = Str.open_ (int32 nameStr)
                 let strLen = Str.length str
                 let mutable hashI = 0L
@@ -6140,7 +6391,7 @@ let createObjGetAccessorSetterBuiltin (_ctxAddr: int64) : Builtin =
                     hash <- (hash ^^^ (Str.get str hashI)) * 0x100000001b3L
                     hashI <- hashI + 1L
                 let slotId = (hash &&& 0x0000FFFFFFFFFFFFL) ||| 0x1000000000000L
-                hidden_slot_get obj slotId
+                hidden_slot_get targetObj slotId
     @>
     defineBuiltin "obj_get_accessor_setter" quot.Raw
 
@@ -6156,6 +6407,25 @@ let createObjSetAccessorSetterBuiltin (ctxAddr: int64) : Builtin =
                 store64i(ctxAddr + targetRootOffset) obj |> ignore
                 store64i(ctxAddr + nameRootOffset) nameStr |> ignore
                 store64i(ctxAddr + setterRootOffset) setter |> ignore
+                let mutable targetObj = load64i(ctxAddr + targetRootOffset)
+                let mutable targetAbs = targetObj + QMarkers.heapBase()
+                let mutable targetTag = int64 (load32i targetAbs) &&& 0xFFL
+                while targetTag = 7L do
+                    targetObj <- int64 (load32i(targetAbs + 4L))
+                    targetAbs <- targetObj + QMarkers.heapBase()
+                    targetTag <- int64 (load32i targetAbs) &&& 0xFFL
+                if targetTag = 3L then
+                    let mutable companionRaw = int64 (load32i(targetAbs + 8L))
+                    if companionRaw <> 0L && (companionRaw &&& 7L) = 0L then
+                        let mutable companionAbs = companionRaw + QMarkers.heapBase()
+                        let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                        while companionTag = 7L do
+                            companionRaw <- int64 (load32i(companionAbs + 4L))
+                            store32i(targetAbs + 8L) (int32 companionRaw) |> ignore
+                            companionAbs <- companionRaw + QMarkers.heapBase()
+                            companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                        if companionTag = 2L then
+                            store64i(ctxAddr + targetRootOffset) companionRaw |> ignore
                 let name = Str.open_ (int32 (load64i(ctxAddr + nameRootOffset)))
                 let nameLen = Str.length name
                 let mutable hashI = 0L
@@ -8996,9 +9266,18 @@ let createJsObjectDescriptorBuiltins
                     hdrTag <- int64 (load32i rawAbsPtr) &&& 0xFFL
                 let targetObj =
                     if hdrTag = 3L then
-                        objGetFunctionPrototype obj |> ignore
-                        let companionRaw = int64 (load32i(rawAbsPtr + 8L))
-                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then companionRaw else obj
+                        let mutable companionRaw = int64 (load32i(rawAbsPtr + 8L))
+                        if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
+                            let mutable companionAbs = companionRaw + QMarkers.heapBase()
+                            let mutable companionTag = int64 (load32i companionAbs) &&& 0xFFL
+                            while companionTag = 7L do
+                                companionRaw <- int64 (load32i(companionAbs + 4L))
+                                store32i(rawAbsPtr + 8L) (int32 companionRaw) |> ignore
+                                companionAbs <- companionRaw + QMarkers.heapBase()
+                                companionTag <- int64 (load32i companionAbs) &&& 0xFFL
+                            if companionTag = 2L then companionRaw else obj
+                        else
+                            obj
                     else
                         obj
                 store64i (ctxAddr + targetRootOffset) targetObj |> ignore
