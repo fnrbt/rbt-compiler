@@ -3805,8 +3805,11 @@ let private emitFunctionCompanionOwnICFastPath (buf: CodeBuffer) (emitHit: unit 
     buf.Emit(X64.jneRel32 0)
     missPatches.Add(buf.Position - 4)
 
-    buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 16)         // byteOffset
-    buf.Emit(movReg32MemSib Reg.RAX Reg.R11 Reg.R10)
+    buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 16)         // old object byteOffset = 8 + slot*4
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R11 8)         // companion Props ref
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)               // RAX = props abs
+    buf.Emit(X64.subImm32 Reg.R10 4)                      // props slot offset = 4 + slot*4
+    buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.R10)
     emitHit()
 
     let notFunctionPos = buf.Position
@@ -3999,7 +4002,10 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.jneRel32 0)
         let jneProtoPatch = buf.Position - 4
         buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset entry))
-        buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
+        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+        buf.Emit(X64.subImm32 Reg.RDX 4)
+        buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
         buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
         buf.Emit(X64.addImm32 Reg.R13 8)
         buf.Emit(X64.ret())
@@ -4016,7 +4022,10 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneNotOwnPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset 0))
-    buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    buf.Emit(X64.subImm32 Reg.RDX 4)
+    buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -4042,6 +4051,8 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeMissingProtoGuardPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 8)
+    buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RCX 4)
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jneRel32 0)
     let jneProtoGuardPatch = buf.Position - 4
@@ -4352,7 +4363,10 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.jneRel32 0)
         let jneProtoPatch = buf.Position - 4
         buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset entry))
-        buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
+        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+        buf.Emit(X64.subImm32 Reg.RDX 4)
+        buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
         emitResultWithReceiver ()
         jneProtoPatch
 
@@ -4367,7 +4381,10 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
 
     // --- Own-property hit: load value at obj+byteOffset. ---
     buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset 0))
-    buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    buf.Emit(X64.subImm32 Reg.RDX 4)
+    buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
     emitResultWithReceiver ()
 
     let entry1Pos = buf.Position
@@ -4390,6 +4407,8 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeMissingProtoGuardPatch = buf.Position - 4
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 8)
+    buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RCX 4)
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jneRel32 0)
     let jneProtoGuardPatch = buf.Position - 4
@@ -4712,9 +4731,12 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
     buf.Emit(X64.jneRel32 0)
     let jneNotOwnPatch = buf.Position - 4
-    // Fast hit: load value at obj+byteOffset, push to stack, return.
+    // Fast hit: load value at props+(byteOffset-4), push to stack, return.
     buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 16)
-    buf.Emit(movReg32MemSib Reg.RAX Reg.R8 Reg.RDX)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    buf.Emit(X64.subImm32 Reg.RDX 4)
+    buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -4787,9 +4809,12 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
     buf.Emit(X64.jneRel32 0)
     let jneNotOwnPatch = buf.Position - 4
-    // Hit: store value at obj+byteOffset.
+    // Hit: store value at props+(byteOffset-4).
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 16)
-    buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.R11 1 0y Reg.RDX)
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    buf.Emit(X64.subImm32 Reg.R11 4)
+    buf.Emit(movMemSibDisp8Reg32 Reg.RAX Reg.R11 1 0y Reg.RDX)
     // Push value as the assignment result.
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -4931,9 +4956,12 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneInheritedPatch = buf.Position - 4
 
-    // --- Hit: store value to obj + byteOffset. ---
-    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 16)         // byteOffset
-    buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.R11 1 0y Reg.RDX)  // [R8 + R11 + 0] = EDX
+    // --- Hit: store value to props + (byteOffset - 4). ---
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 16)         // old object byteOffset = 8 + slot*4
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)          // Props ref
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)               // props abs
+    buf.Emit(X64.subImm32 Reg.R11 4)                      // props slot offset = 4 + slot*4
+    buf.Emit(movMemSibDisp8Reg32 Reg.RAX Reg.R11 1 0y Reg.RDX)
     // Push value as the assignment result.
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -5105,9 +5133,9 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    // --- Large array inline fast path (len32 @ +4, elements @ +12). ---
+    // --- Large array inline fast path (struct-derived offsets). ---
     patchRel32 buf jeLargeRead buf.Position
-    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)        // RCX = len32
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength))  // RCX = len32
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)                      // idx
     buf.Emit(X64.cmpImm32 Reg.RAX 0)
@@ -5116,7 +5144,7 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
     buf.Emit(X64.jgeRel32 0)
     slowPatches.Add(buf.Position - 4)
-    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RAX 4 12y)
+    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.LargeArrayData))
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -5297,16 +5325,16 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    // --- Large array inline write (len32 @ +4, elements @ +12). ---
+    // --- Large array inline write (struct-derived offsets). ---
     patchRel32 buf jeLargeWrite buf.Position
-    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength))
     buf.Emit(X64.movRegReg Reg.RAX Reg.RSI)
     buf.Emit(X64.sarImm Reg.RAX 3)
     buf.Emit(X64.cmpImm32 Reg.RAX 0)
     buf.Emit(X64.jlRel32 0); slowPatches.Add(buf.Position - 4)
     buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
     buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
-    buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.RAX 4 12y Reg.RDX)
+    buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.LargeArrayData) Reg.RDX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -5341,6 +5369,14 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     buf.Emit(X64.cmpImm32 Reg.RCX 1)
     jumpGenericSetIfNotEqual ()
 
+    // Syntax-directed signal: this is a computed o[expr] write with a runtime
+    // string key. Set the computed-key-write flag so obj_set_prop (reached via
+    // baseline_named_set) routes a brand-new key to the per-object dynamic map
+    // instead of churning a new shape. obj_set_prop reads+resets it at entry.
+    // RAX/RCX are scratch here (baseline_named_set re-reads its args from R13).
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
+    buf.Emit(X64.movImm64 Reg.RCX 1UL)
+    buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 24 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -5371,26 +5407,39 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
 
 let private compileCreateObjectWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let objectSize = 512
-    let objectSlots = 126
-    let objectHeader = 2L ||| (0x42L <<< 8) ||| (int64 objectSlots <<< 16)
+    // New layout: fixed 24-byte object [packed][shapeId][Props][DynMap][Hidden] (gc=4)
+    // + out-of-line props array (cap=16). proto = props[0]. RDX=objAddr, RAX=objOff.
+    let cap = 16
+    let propsBytes = align8 (4 + cap * 4)   // 72
+    let totalSize = 24 + propsBytes          // 96
+    let objectHeader = 2L ||| (0x42L <<< 8) ||| (4L <<< 16)
+    let propsHeader = 8L ||| (0x42L <<< 8) ||| (int64 cap <<< 16)
     let protoBaseShapeId = int64 Js.Object.Shape.registry.ProtoBaseShape.Id
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
-    buf.Emit(subRegReg Reg.RAX Reg.R14)
+    buf.Emit(subRegReg Reg.RAX Reg.R14)                          // RAX = objOff
     buf.Emit(X64.movImm64 Reg.RCX (uint64 objectHeader))
     buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
     buf.Emit(X64.movImm64 Reg.RCX (uint64 protoBaseShapeId))
     buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)
+    // Props = objOff + 24
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RCX 24)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 8 Reg.RCX)
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-    for offset in 8 .. 4 .. objectSize - 4 do
-        buf.Emit(movMemDisp32Reg Reg.RDX offset Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 12 Reg.RCX)               // DynMap = 0
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 16 Reg.RCX)               // Hidden = 0
+    buf.Emit(X64.movImm64 Reg.RCX (uint64 propsHeader))
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 24 Reg.RCX)               // props array header
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    for offset in 28 .. 4 .. (24 + propsBytes - 4) do
+        buf.Emit(movMemDisp32Reg32 Reg.RDX offset Reg.RCX)       // zero props slots
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 objectProtoDisp)
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     buf.Emit(X64.movImm64 Reg.R11 (uint64 Js.Value.Tagged.jsNull))
     buf.Emit(X64.cmove Reg.RCX Reg.R11)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 8 Reg.RCX)
-    buf.Emit(X64.addImm32 Reg.R12 objectSize)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 28 Reg.RCX)               // props[0] = proto
+    buf.Emit(X64.addImm32 Reg.R12 totalSize)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -5797,38 +5846,55 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
 
 let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     let buf = CodeBuffer()
+    let minPropsCapacity = 16
+    let objectHeader = 2L ||| (0x42L <<< 8) ||| (4L <<< 16)
+    let propsHeaderBase = 8L ||| (0x42L <<< 8)
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(movRegMemDisp32 Reg.R8 Reg.R10 0)
     buf.Emit(X64.addImm32 Reg.R10 8)
     buf.Emit(X64.push Reg.R10)
 
-    // objectSize = align8(object prefix + public slots + hidden-storage ref)
+    // cap = max(shape.SlotCount, 16); propsBytes = align8(4 + cap * 4)
     buf.Emit(mov32RegMemDisp32 Reg.R9 Reg.R8 4)
-    buf.Emit(X64.shlImm Reg.R9 2)
-    buf.Emit(X64.addImm32 Reg.R9 Js.Object.JsObject.objectSizeOverheadBeforeAlign)
-    buf.Emit(andImm32 Reg.R9 -8)
+    buf.Emit(X64.cmpImm32 Reg.R9 minPropsCapacity)
+    buf.Emit(X64.jgeRel32 0)
+    let capOkPatch = buf.Position - 4
+    buf.Emit(X64.movImm64 Reg.R9 (uint64 minPropsCapacity))
+    patchRel32 buf capOkPatch buf.Position
+    buf.Emit(X64.movRegReg Reg.R11 Reg.R9)
+    buf.Emit(X64.shlImm Reg.R11 2)
+    buf.Emit(X64.addImm32 Reg.R11 11)
+    buf.Emit(andImm32 Reg.R11 -8)
 
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
-    buf.Emit(X64.movRegReg Reg.R11 Reg.R9)
-    buf.Emit(X64.subImm32 Reg.R11 4)
-    buf.Emit(X64.shrImm Reg.R11 2)
-    buf.Emit(X64.shlImm Reg.R11 16)
-    buf.Emit(X64.orImm32 Reg.R11 0x4202)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.R11)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
+    buf.Emit(subRegReg Reg.RAX Reg.R14)
+    buf.Emit(X64.movImm64 Reg.RCX (uint64 objectHeader))
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 0)
     buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.R11)
-
-    // Clear every GC-scanned 32-bit data slot, including alignment padding.
-    buf.Emit(X64.movRegReg Reg.R11 Reg.R9)
-    buf.Emit(X64.subImm32 Reg.R11 8)
-    buf.Emit(X64.shrImm Reg.R11 2)
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RCX 24)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 8 Reg.RCX)
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-    buf.Emit(X64.xorRegReg Reg.R15 Reg.R15)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 12 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 16 Reg.RCX)
+
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.R10 24)
+    buf.Emit(X64.movRegReg Reg.RCX Reg.R9)
+    buf.Emit(X64.shlImm Reg.RCX 16)
+    buf.Emit(X64.orImm32 Reg.RCX (int propsHeaderBase))
+    buf.Emit(movMemDisp32Reg32 Reg.R10 0 Reg.RCX)
+
+    // Initialize props slots to undefined.
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.R15 (uint64 Js.Value.Tagged.jsUndefined))
     let zeroLoopPos = buf.Position
-    buf.Emit(X64.cmpRegReg Reg.R11 Reg.RCX)
+    buf.Emit(X64.cmpRegReg Reg.R9 Reg.RCX)
     buf.Emit(X64.jleRel32 0)
     let zeroDonePatch = buf.Position - 4
-    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.R15)
+    buf.Emit(movMemSibDisp8Reg32 Reg.R10 Reg.RCX 4 4y Reg.R15)
     buf.Emit(X64.addImm32 Reg.RCX 1)
     let zeroBackPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -5839,32 +5905,37 @@ let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     buf.Emit(X64.movImm64 Reg.R15 (uint64 Js.Value.Tagged.jsNull))
     buf.Emit(X64.cmove Reg.RCX Reg.R15)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 8 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.R10 4 Reg.RCX)
 
-    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 8)
-    buf.Emit(X64.movRegReg Reg.R15 Reg.R11)
-    buf.Emit(X64.shlImm Reg.R15 3)
+    buf.Emit(mov32RegMemDisp32 Reg.R15 Reg.R8 8)
     buf.Emit(X64.movRegReg Reg.RSI Reg.R13)
-    buf.Emit(subRegReg Reg.RSI Reg.R15)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R15)
+    buf.Emit(X64.shlImm Reg.RAX 3)
+    buf.Emit(subRegReg Reg.RSI Reg.RAX)
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
     let fillLoopPos = buf.Position
-    buf.Emit(X64.cmpRegReg Reg.R11 Reg.RCX)
+    buf.Emit(X64.cmpRegReg Reg.R15 Reg.RCX)
     buf.Emit(X64.jleRel32 0)
     let fillDonePatch = buf.Position - 4
-    buf.Emit(movReg32MemSibDisp8 Reg.R15 Reg.R8 Reg.RCX 4 16y)
-    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RSI Reg.RCX 8 0y)
-    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.R15 4 8y Reg.RAX)
+    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RCX 4 16y)
+    buf.Emit(movReg32MemSibDisp8 Reg.RDI Reg.RSI Reg.RCX 8 0y)
+    buf.Emit(movMemSibDisp8Reg32 Reg.R10 Reg.RAX 4 4y Reg.RDI)
     buf.Emit(X64.addImm32 Reg.RCX 1)
     let fillBackPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
     patchRel32 buf (fillBackPatch + 1) fillLoopPos
     patchRel32 buf fillDonePatch buf.Position
 
-    buf.Emit(X64.addRegReg Reg.R12 Reg.R9)
+    buf.Emit(X64.movRegReg Reg.R11 Reg.R9)
+    buf.Emit(X64.shlImm Reg.R11 2)
+    buf.Emit(X64.addImm32 Reg.R11 11)
+    buf.Emit(andImm32 Reg.R11 -8)
+    buf.Emit(X64.addImm32 Reg.R11 24)
+    buf.Emit(X64.addRegReg Reg.R12 Reg.R11)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
     buf.Emit(subRegReg Reg.RAX Reg.R14)
-    buf.Emit(X64.movRegReg Reg.RCX Reg.R11)
+    buf.Emit(X64.movRegReg Reg.RCX Reg.R15)
     buf.Emit(X64.shlImm Reg.RCX 3)
     buf.Emit(subRegReg Reg.R13 Reg.RCX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -6029,14 +6100,18 @@ let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.subImm32 Reg.RSP 8)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf builtinName
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
+    match builtinName with
+    | "to_number_runtime" ->
+        emitRootedRawBuiltinCall buf 8 1 builtinName
+    | _ ->
+        buf.Emit(X64.subImm32 Reg.RSP 8)
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.RDI)
+        emitRawCall buf builtinName
+        buf.Emit(X64.truncate32 Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
+        buf.Emit(X64.pop Reg.R13)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -6067,6 +6142,10 @@ let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (i
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     match builtinName with
+    | "js_sub_slow_runtime"
+    | "js_mul_slow_runtime"
+    | "js_div_slow_runtime"
+    | "js_mod_slow_runtime"
     | "array_spread_append"
     | "method_arr_push"
     | "arr_push" ->
@@ -6101,14 +6180,18 @@ let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: strin
     else
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.subImm32 Reg.RSP 8)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf builtinName
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
+    match builtinName with
+    | "to_number_runtime" ->
+        emitRootedRawBuiltinCall buf 0 1 builtinName
+    | _ ->
+        buf.Emit(X64.subImm32 Reg.RSP 8)
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.RDI)
+        emitRawCall buf builtinName
+        buf.Emit(X64.truncate32 Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
+        buf.Emit(X64.pop Reg.R13)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     if depth >= 2 then
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 -16y)
@@ -6146,6 +6229,10 @@ let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: stri
 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     match builtinName with
+    | "js_sub_slow_runtime"
+    | "js_mul_slow_runtime"
+    | "js_div_slow_runtime"
+    | "js_mod_slow_runtime"
     | "array_spread_append"
     | "method_arr_push"
     | "arr_push" ->
@@ -6437,13 +6524,20 @@ let private compileBinaryBuiltinWordWithFastPath
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf builtinName
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 16)
-    buf.Emit(X64.pop Reg.R13)
+    match builtinName with
+    | "js_sub_slow_runtime"
+    | "js_mul_slow_runtime"
+    | "js_div_slow_runtime"
+    | "js_mod_slow_runtime" ->
+        emitRootedRawBuiltinCall buf 16 2 builtinName
+    | _ ->
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.RSI)
+        buf.Emit(X64.push Reg.RDI)
+        emitRawCall buf builtinName
+        buf.Emit(X64.truncate32 Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     if invertBool then
         buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkBool true)))
@@ -6503,13 +6597,20 @@ let private compileBinaryBuiltinCachedWordWithFastPath
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf builtinName
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 16)
-    buf.Emit(X64.pop Reg.R13)
+    match builtinName with
+    | "js_sub_slow_runtime"
+    | "js_mul_slow_runtime"
+    | "js_div_slow_runtime"
+    | "js_mod_slow_runtime" ->
+        emitRootedRawBuiltinCall buf 0 2 builtinName
+    | _ ->
+        buf.Emit(X64.push Reg.R13)
+        buf.Emit(X64.push Reg.RSI)
+        buf.Emit(X64.push Reg.RDI)
+        emitRawCall buf builtinName
+        buf.Emit(X64.truncate32 Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     if invertBool then
         buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkBool true)))
@@ -6536,7 +6637,8 @@ let private getTypeofWord jit =
     wordTypeofAddr
 
 let private binaryBuiltinSmiFastPath = function
-    | "js_sub_slow"  -> Some emitSmiSmiSubFastPath
+    | "js_sub_slow"
+    | "js_sub_slow_runtime" -> Some emitSmiSmiSubFastPath
     | "jsLessThan"   -> Some emitSmiSmiLtFastPath
     | "strictEqual"  -> Some emitSmiSmiStrictEqFastPath
     // For two smis, `==`/`!=` are identical to `===`/`!==` (both numeric value
@@ -6626,10 +6728,10 @@ let private tryGetUnaryBuiltinSpec = function
     | _ -> None
 
 let private tryGetBinaryBuiltinSpec = function
-    | Js.Lang.Ast.Sub -> Some("js_sub_slow", false, false)
-    | Js.Lang.Ast.Mul -> Some("js_mul_slow", false, false)
-    | Js.Lang.Ast.Div -> Some("js_div_slow", false, false)
-    | Js.Lang.Ast.Mod -> Some("js_mod_slow", false, false)
+    | Js.Lang.Ast.Sub -> Some("js_sub_slow_runtime", false, false)
+    | Js.Lang.Ast.Mul -> Some("js_mul_slow_runtime", false, false)
+    | Js.Lang.Ast.Div -> Some("js_div_slow_runtime", false, false)
+    | Js.Lang.Ast.Mod -> Some("js_mod_slow_runtime", false, false)
     | Js.Lang.Ast.Exp -> Some("math_pow", false, false)
     | Js.Lang.Ast.Eq -> Some("loose_eq", false, false)
     | Js.Lang.Ast.Ne -> Some("loose_eq", true, false)
@@ -6657,10 +6759,10 @@ let private tryGetUnaryWordForOp jit = function
 
 let private tryGetBinaryWordForOp jit = function
     | Js.Lang.Ast.Add -> Some(getAddWord jit)
-    | Js.Lang.Ast.Sub -> Some(getBinaryBuiltinWord jit "js_sub_slow" false)
-    | Js.Lang.Ast.Mul -> Some(getBinaryBuiltinWord jit "js_mul_slow" false)
-    | Js.Lang.Ast.Div -> Some(getBinaryBuiltinWord jit "js_div_slow" false)
-    | Js.Lang.Ast.Mod -> Some(getBinaryBuiltinWord jit "js_mod_slow" false)
+    | Js.Lang.Ast.Sub -> Some(getBinaryBuiltinWord jit "js_sub_slow_runtime" false)
+    | Js.Lang.Ast.Mul -> Some(getBinaryBuiltinWord jit "js_mul_slow_runtime" false)
+    | Js.Lang.Ast.Div -> Some(getBinaryBuiltinWord jit "js_div_slow_runtime" false)
+    | Js.Lang.Ast.Mod -> Some(getBinaryBuiltinWord jit "js_mod_slow_runtime" false)
     | Js.Lang.Ast.Exp -> Some(getBinaryBuiltinWord jit "math_pow" false)
     | Js.Lang.Ast.Eq -> Some(getBinaryBuiltinWord jit "loose_eq" false)
     | Js.Lang.Ast.Ne -> Some(getBinaryBuiltinWord jit "loose_eq" true)
@@ -8751,10 +8853,10 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | EUnary(Js.Lang.Ast.Neg, inner) ->
         emitPushBits jit emitter (int64 (Js.Value.Tagged.mkSmi 0))
         emitExpr jit emitter inner
-        emitBinaryBuiltinInline emitter "js_sub_slow" false false
+        emitBinaryBuiltinInline emitter "js_sub_slow_runtime" false false
     | EUnary(Js.Lang.Ast.Pos, inner) ->
         emitExpr jit emitter inner
-        emitUnaryBuiltinInline emitter "to_number"
+        emitUnaryBuiltinInline emitter "to_number_runtime"
     | EUnary(Js.Lang.Ast.Void, inner) ->
         emitExpr jit emitter inner
         emitDropPushUndefinedInline emitter

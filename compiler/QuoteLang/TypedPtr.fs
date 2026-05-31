@@ -148,16 +148,51 @@ type JsArrayHeader =
 type JsArrayElem =
     val mutable Value: int32
 
-/// JS Object header: [packed:4 = tag:8|magic:8|gcSlotCount:16][shape:4]
+/// Large array (heap tag 4, discriminated by packed bits 16-31 == 0xFFFF sentinel):
+/// flat layout [packed:4][length:4 full-32-bit][capacity:4][mapRef:4][elements...].
+/// MapRef = per-object dynamic-map ref (0 = none); GC-traced. Offsets/element base
+/// re-derive from this struct via Marshal.OffsetOf/SizeOf — never hand-maintained.
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type JsLargeArrayHeader =
+    val mutable Packed: uint32      // [tag:8|magic:8|0xFFFF sentinel]
+    val mutable Length: int32       // full 32-bit element count
+    val mutable Capacity: int32     // element capacity
+    val mutable MapRef: int32       // per-object dynamic-map ref (0 = none); GC-traced
+
+/// JS Object: FIXED 20-byte struct [packed:4][shapeId:4][props*:4][dynMap*:4][hidden*:4].
+/// Named-prop VALUES live out-of-line in the JsPropsArray that Props points to (slot 0 = proto
+/// when present), indexed by the shape's slot index. Adding props reallocs the props array,
+/// not the object. gcSlotCount is always 4 (shapeId + 3 refs).
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsObjectHeader =
     val mutable Packed: int32
     val mutable ShapeId: int32
+    val mutable Props: int32     // -> JsPropsArray (compressed offset; 0 = no props)
+    val mutable DynMap: int32    // -> per-object dynamic-key map (0 = none)
+    val mutable Hidden: int32    // -> hidden-storage companion (0 = none)
 
 /// JS Object slot (compressed pointer)
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsObjectSlot =
     val mutable Value: int32
+
+/// Out-of-line property values store: [packed:4 = tag:8|magic:8|capacity:16][slot0][slot1]...
+/// Heap tag = PropsArrayTag (8). Indexed by the shape's slot index. Reallocated on growth.
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type JsPropsArrayHeader =
+    val mutable Packed: uint32      // [tag:8|magic:8|capacity:16]
+
+/// Per-object dynamic-property map: [packed][reserved][reserved][countSmi][capacitySmi][buckets*].
+/// Heap tag = DynMapTag (9). Buckets points at a GC-managed JS array buffer whose
+/// even slots are key strings and odd slots are values.
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type JsDynMapHeader =
+    val mutable Packed: uint32
+    val mutable Reserved0: int32
+    val mutable Reserved1: int32
+    val mutable CountSmi: int32
+    val mutable CapacitySmi: int32
+    val mutable Buckets: int32
 
 /// JS Function header: [packed:4 = tag:8|magic:8|gcSlotCount:16]
 /// followed by [funcIdx][companion][name][captures...].
@@ -391,8 +426,22 @@ module Offsets =
     let StringLength = 0L      // Length is packed in header word (bits 16-31)
     let StringData = 4L        // Offset to string data (UTF-16 code units)
 
-    // Object layout: [packed][shapeId][slots...]. Prefer JsObject.slotPtr.
-    let ObjectSlots = 8L       // Offset to first slot
+    // Object layout: [packed:4][shapeId:4][props*:4][dynMap*:4][hidden*:4] (fixed 20 bytes).
+    let ObjectSlots = 8L       // legacy alias (= ObjPropsRef)
+    let ObjPropsRef = 8L       // -> JsPropsArray (0 = none)
+    let ObjDynMapRef = 12L     // -> per-object dynamic-key map (0 = none)
+    let ObjHiddenRef = 16L     // -> hidden-storage companion (0 = none)
+    let ObjectFixedSize = 20L  // header(4)+shapeId(4)+props(4)+dynMap(4)+hidden(4)
+    // Props array: [packed:4 = tag|magic|capacity:16][slot0][slot1]...
+    let PropsArrayCapShift = 16L
+    let PropsArrayData = int64 (Marshal.SizeOf<JsPropsArrayHeader>())  // = 4, first slot
+    let PropsArrayTag = 8L
+    // Dynamic-property side map. Offsets derive from JsDynMapHeader.
+    let DynMapTag = 9L
+    let DynMapSize = int64 (Marshal.SizeOf<JsDynMapHeader>())
+    let DynMapCountSmi = int64 (Marshal.OffsetOf<JsDynMapHeader>("CountSmi"))
+    let DynMapCapacitySmi = int64 (Marshal.OffsetOf<JsDynMapHeader>("CapacitySmi"))
+    let DynMapBuckets = int64 (Marshal.OffsetOf<JsDynMapHeader>("Buckets"))
 
     // Small array layout: [packed:4 = tag:8|magic:8|length:16][companion:4][elements...]
     let ArrayLength = 0L       // Length is packed in header word (bits 16-31)
@@ -403,9 +452,12 @@ module Offsets =
     // [capacity:4][elements...]. Used once an array passes the 16-bit small cap.
     // Single source of truth so the layout lives in one place.
     let LargeArrayLengthSentinel = 0xFFFFL  // packed bits 16-31 == this => large
-    let LargeArrayLength = 4L                // full 32-bit element count
-    let LargeArrayCapacity = 8L              // element capacity (raw int32)
-    let LargeArrayData = 12L                 // offset to first element
+    // Derived from JsLargeArrayHeader's struct layout — never hand-maintained.
+    // Adding/moving a field re-derives these automatically.
+    let LargeArrayLength = int64 (Marshal.OffsetOf<JsLargeArrayHeader>("Length"))
+    let LargeArrayCapacity = int64 (Marshal.OffsetOf<JsLargeArrayHeader>("Capacity"))
+    let LargeArrayMapRef = int64 (Marshal.OffsetOf<JsLargeArrayHeader>("MapRef"))
+    let LargeArrayData = int64 (Marshal.SizeOf<JsLargeArrayHeader>())
 
     // Number layout: [tag:4][float64:8]
     let NumberBits = 4L        // Offset to float64 bits
@@ -416,13 +468,38 @@ module Offsets =
 // ============================================================================
 
 /// JS Object accessors: [packed][shapeId][slot0][slot1]...
+/// Out-of-line property values store: [packed:4 = tag|magic|capacity:16][slot0][slot1]...
+module JsPropsArray =
+    let inline header (p: int64) : Ptr<JsPropsArrayHeader> = ptr p
+    let inline ofObjectField (compressed: int64) : Ptr<JsPropsArrayHeader> =
+        heapPtr<JsPropsArrayHeader> compressed
+    let inline packed (ph: Ptr<JsPropsArrayHeader>) : uint32 =
+        (ph .*-> fun h -> h.Packed) |> deref
+    /// Capacity (number of value slots) packed in header bits 16-31.
+    let inline capacity (ph: Ptr<JsPropsArrayHeader>) : int64 =
+        (int64 (packed ph) &&& 0xFFFFFFFFL) >>> 16
+    /// Pointer to value slot i within the props array.
+    let inline slotPtr (ph: Ptr<JsPropsArrayHeader>) (i: int64) : Ptr<JsObjectSlot> =
+        tailPtr<JsPropsArrayHeader, JsObjectSlot> ph i
+    let inline slots (ph: Ptr<JsPropsArrayHeader>) (n: int64) : Arr<JsObjectSlot> =
+        tailArr<JsPropsArrayHeader, JsObjectSlot> ph n
+
+module JsDynMap =
+    let inline header (p: int64) : Ptr<JsDynMapHeader> = ptr p
+    let inline ofHeapRef (compressed: int64) : Ptr<JsDynMapHeader> =
+        heapPtr<JsDynMapHeader> compressed
+    let inline packed (hdr: Ptr<JsDynMapHeader>) : uint32 =
+        (hdr .*-> fun h -> h.Packed) |> deref
+    let inline countSmiPtr (hdr: Ptr<JsDynMapHeader>) : Ptr<int32> =
+        hdr .*-> fun h -> h.CountSmi
+    let inline capacitySmiPtr (hdr: Ptr<JsDynMapHeader>) : Ptr<int32> =
+        hdr .*-> fun h -> h.CapacitySmi
+    let inline bucketsPtr (hdr: Ptr<JsDynMapHeader>) : Ptr<int32> =
+        hdr .*-> fun h -> h.Buckets
+
 module JsObject =
     /// Get typed header pointer from raw address
     let inline header (p: int64) : Ptr<JsObjectHeader> = ptr p
-
-    /// Get slots array from header (n = number of slots)
-    let inline slots (hdr: Ptr<JsObjectHeader>) (n: int64) : Arr<JsObjectSlot> =
-        tailArr<JsObjectHeader, JsObjectSlot> hdr n
 
     /// Get shapeId from header
     let inline shapeId (hdr: Ptr<JsObjectHeader>) : int32 =
@@ -432,32 +509,39 @@ module JsObject =
     let inline packed (hdr: Ptr<JsObjectHeader>) : int32 =
         (hdr .*-> fun h -> h.Packed) |> deref
 
-    /// Number of 32-bit GC slots after the heap header word.
+    /// Number of 32-bit GC slots (always 4: shapeId+props+dynMap+hidden).
     let inline gcSlotCount (hdr: Ptr<JsObjectHeader>) : int64 =
         (int64 (packed hdr) &&& 0xFFFFFFFFL) >>> 16
 
-    /// Number of object value slots after the shape id.
-    let inline valueSlotCount (hdr: Ptr<JsObjectHeader>) : int64 =
-        let slots = gcSlotCount hdr
-        if slots > 0L then slots - 1L else 0L
+    /// Read/write the Props compressed-offset field itself.
+    let inline propsRefPtr (hdr: Ptr<JsObjectHeader>) : Ptr<int32> =
+        hdr .*-> fun h -> h.Props
+    let inline propsRef (hdr: Ptr<JsObjectHeader>) : int32 =
+        (hdr .*-> fun h -> h.Props) |> deref
 
-    /// Public property slots. The final two value slots are reserved, in order:
-    /// the dynamic-map reference, then the engine-private hidden-storage reference.
+    /// Resolve the out-of-line props array (caller ensures Props <> 0).
+    let inline propsArray (hdr: Ptr<JsObjectHeader>) : Ptr<JsPropsArrayHeader> =
+        JsPropsArray.ofObjectField (int64 (propsRef hdr))
+
+    /// Public property capacity = the props array's capacity (0 if no array).
     let inline publicSlotCapacity (hdr: Ptr<JsObjectHeader>) : int64 =
-        let valueSlots = valueSlotCount hdr
-        if valueSlots > 1L then valueSlots - 2L else 0L
+        if propsRef hdr = 0 then 0L else JsPropsArray.capacity (propsArray hdr)
 
-    /// Per-object dynamic-property map reference slot (0 = no dynamic props yet).
+    /// Per-object dynamic-property map reference (0 = none). Fixed header field.
     let inline dynMapSlot (hdr: Ptr<JsObjectHeader>) : Ptr<JsObjectSlot> =
-        tailPtr<JsObjectHeader, JsObjectSlot> hdr (publicSlotCapacity hdr)
+        cast<int32, JsObjectSlot> (hdr .*-> fun h -> h.DynMap)
 
-    /// Engine-private hidden-storage reference slot.
+    /// Engine-private hidden-storage reference. Fixed header field.
     let inline hiddenStorageSlot (hdr: Ptr<JsObjectHeader>) : Ptr<JsObjectSlot> =
-        tailPtr<JsObjectHeader, JsObjectSlot> hdr (publicSlotCapacity hdr + 1L)
+        cast<int32, JsObjectSlot> (hdr .*-> fun h -> h.Hidden)
 
-    /// Get pointer to object public slot i.
+    /// Pointer to public property slot i, in the out-of-line props array.
     let inline slotPtr (hdr: Ptr<JsObjectHeader>) (i: int64) : Ptr<JsObjectSlot> =
-        tailPtr<JsObjectHeader, JsObjectSlot> hdr i
+        JsPropsArray.slotPtr (propsArray hdr) i
+
+    /// Props value slots as an array.
+    let inline slots (hdr: Ptr<JsObjectHeader>) (n: int64) : Arr<JsObjectSlot> =
+        JsPropsArray.slots (propsArray hdr) n
 
 /// JS Function accessors: [packed][funcIdx][companion][name][captures...].
 module JsFunction =

@@ -68,6 +68,7 @@ type private LowerScope = {
     Lexical: Map<string, string>
     ThisAlias: string option
     InArrow: bool
+    SyntheticVars: ResizeArray<string>
 }
 
 let private sanitizeSyntheticPart (name: string) =
@@ -95,6 +96,26 @@ let private withLexicalBindings (names: seq<string>) (scope: LowerScope) =
         lexical <- Map.add name renamed lexical
         bound <- Set.add renamed bound
     { scope with Bound = bound; Lexical = lexical }
+
+let private freshSyntheticVar (scope: LowerScope) prefix =
+    let name = freshSynthetic prefix
+    scope.SyntheticVars.Add name
+    name
+
+let private prependSyntheticVarDecls (synthetics: ResizeArray<string>) body =
+    if synthetics.Count = 0 then
+        body
+    else
+        let decls =
+            synthetics
+            |> Seq.distinct
+            |> Seq.map (fun name ->
+                ({ Name = name
+                   Kind = JIR.BindingKind.Var
+                   Value = None
+                   FrameOrigin = None }: JIR.VarInit))
+            |> Seq.toList
+        JIR.SVarDecl decls :: body
 
 let rec private arrowBodyUsesThisInExpr (expr: AST.Expr) =
     match expr with
@@ -518,9 +539,27 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
         | None -> JIR.EVar name
     | AST.EUnary(AST.Neg, AST.ENumber n) -> JIR.ELiteral(JIR.LNumber -n)
     | AST.EUnary(AST.Pos, AST.ENumber n) -> JIR.ELiteral(JIR.LNumber n)
-    | AST.EUnary((AST.PreInc | AST.PostInc), inner) ->
+    | AST.EUnary(AST.PreInc, inner) ->
         lowerAssign scope inner (AST.EBinary(AST.BinOp.Add, lhsReadForCompound inner, AST.ENumber 1.0))
-    | AST.EUnary((AST.PreDec | AST.PostDec), inner) ->
+    | AST.EUnary(AST.PreDec, inner) ->
+        lowerAssign scope inner (AST.EBinary(AST.BinOp.Sub, lhsReadForCompound inner, AST.ENumber 1.0))
+    | AST.EUnary((AST.PostInc | AST.PostDec) as op, (AST.EVar _ as inner)) ->
+        let oldName = freshSyntheticVar scope "postUpdateOld"
+        let binOp =
+            match op with
+            | AST.PostInc -> AST.BinOp.Add
+            | AST.PostDec -> AST.BinOp.Sub
+            | _ -> failwith "unreachable"
+        let oldRead = AST.EVar oldName
+        let numericOldRead = AST.EUnary(AST.Pos, oldRead)
+        JIR.ESequence [
+            JIR.EAssign(JIR.EVar oldName, lowerExpr scope inner)
+            lowerAssign scope inner (AST.EBinary(binOp, numericOldRead, AST.ENumber 1.0))
+            JIR.EVar oldName
+        ]
+    | AST.EUnary(AST.PostInc, inner) ->
+        lowerAssign scope inner (AST.EBinary(AST.BinOp.Add, lhsReadForCompound inner, AST.ENumber 1.0))
+    | AST.EUnary(AST.PostDec, inner) ->
         lowerAssign scope inner (AST.EBinary(AST.BinOp.Sub, lhsReadForCompound inner, AST.ENumber 1.0))
     | AST.EUnary(AST.Delete, AST.EProperty(obj, name)) ->
         JIR.EDelete(lowerExpr scope obj, JIR.Named name)
@@ -679,6 +718,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
     let selfName = selfBinding |> Option.map Set.singleton |> Option.defaultValue Set.empty
     let thisName = thisAlias |> Option.map Set.singleton |> Option.defaultValue Set.empty
     let localNames = Set.unionMany [paramNames; functionScopedNames; selfName; thisName]
+    let syntheticVars = ResizeArray<string>()
     let bodyScope =
         {
             Bound = Set.union enclosingScope.Bound localNames
@@ -687,6 +727,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
                 |> Seq.fold (fun lexical localName -> Map.remove localName lexical) enclosingScope.Lexical
             ThisAlias = if isArrow then enclosingScope.ThisAlias else thisAlias
             InArrow = isArrow
+            SyntheticVars = syntheticVars
         }
         |> withLexicalBindings (lexicalNamesInStmtList body)
     let loweredBody = lowerStmtList bodyScope body
@@ -695,6 +736,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
         | Some alias ->
             JIR.SVarDecl [{ Name = alias; Kind = JIR.BindingKind.Var; Value = Some JIR.EThis; FrameOrigin = None }] :: loweredBody
         | None -> loweredBody
+        |> prependSyntheticVarDecls syntheticVars
     {
         Name = name
         SelfBinding = selfBinding
@@ -858,6 +900,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
     let thisAlias =
         if bodyNeedsArrowThisCapture program then Some(freshSynthetic "arrowThis")
         else None
+    let syntheticVars = ResizeArray<string>()
     let topScope =
         {
             Bound =
@@ -867,6 +910,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
             Lexical = Map.empty
             ThisAlias = thisAlias
             InArrow = false
+            SyntheticVars = syntheticVars
         }
         |> withLexicalBindings (lexicalNamesInStmtList program)
     let loweredBody = lowerStmtList topScope program
@@ -875,6 +919,7 @@ let compileProgram (program: AST.Program) : JIR.Program =
         | Some alias ->
             JIR.SVarDecl [{ Name = alias; Kind = JIR.BindingKind.Var; Value = Some JIR.EThis; FrameOrigin = None }] :: loweredBody
         | None -> loweredBody
+        |> prependSyntheticVarDecls syntheticVars
     {
         Kind =
             match AST.classifySource program with

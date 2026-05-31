@@ -14,7 +14,7 @@
 /// File layout (single binary file, little-endian):
 ///
 ///   magic         : 8 bytes  = "BLV4SNAP"
-///   version       : u32      = 6
+///   version       : u32      = 11
 ///   created_unix  : i64      = unix epoch seconds (for staleness checks)
 ///   source_hash   : 32 bytes = SHA-256 over key source files; if the loader
 ///                              recomputes a different hash, the snapshot is
@@ -44,6 +44,9 @@
 ///     poly_ic_slow    : i64
 ///     type_error      : i64
 ///     gc_trampoline   : i64
+///     fn_apply        : i64
+///     to_prim_string  : i64
+///     to_prim_number  : i64
 ///
 ///   builtin_count : u32
 ///   per builtin:
@@ -78,7 +81,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 10u
+let private VERSION = 11u
 
 type RuntimeThunkEntry =
     { Label: string
@@ -425,6 +428,9 @@ let private writeCompileTimeAddrs (w: BinaryWriter) =
     writeI64 w (Js.IR.LowCodeGen.getPolyICSlowPath())
     writeI64 w (Js.IR.LowCodeGen.getTypeErrorThrow())
     writeI64 w (Js.IR.LowCodeGen.getGcTrampoline())
+    writeI64 w (Js.IR.LowCodeGen.getFnApply())
+    writeI64 w (Js.IR.LowCodeGen.getToPrimStr())
+    writeI64 w (Js.IR.LowCodeGen.getToPrimNum())
 
 /// Snapshot the builtin registry as (name, segment_index, offset, paramCount,
 /// isManaged, mode) tuples.  Storing offsets instead of absolute addresses keeps
@@ -688,10 +694,16 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
     let polyIcSlowAddr = relocateSavedAddress segData segBases (readI64 r)
     let typeErrorAddr = relocateSavedAddress segData segBases (readI64 r)
     let gcTrampAddr = relocateSavedAddress segData segBases (readI64 r)
+    let fnApplyAddr = relocateSavedAddress segData segBases (readI64 r)
+    let toPrimStrAddr = relocateSavedAddress segData segBases (readI64 r)
+    let toPrimNumAddr = relocateSavedAddress segData segBases (readI64 r)
     if icSlowAddr <> 0L then Js.IR.LowCodeGen.setICSlowPath icSlowAddr
     if polyIcSlowAddr <> 0L then Js.IR.LowCodeGen.setPolyICSlowPath polyIcSlowAddr
     if typeErrorAddr <> 0L then Js.IR.LowCodeGen.setTypeErrorThrow typeErrorAddr
     if gcTrampAddr <> 0L then Js.IR.LowCodeGen.setGcTrampoline gcTrampAddr
+    if fnApplyAddr <> 0L then Js.IR.LowCodeGen.setFnApply fnApplyAddr
+    if toPrimStrAddr <> 0L then Js.IR.LowCodeGen.setToPrimStr toPrimStrAddr
+    if toPrimNumAddr <> 0L then Js.IR.LowCodeGen.setToPrimNum toPrimNumAddr
     // BuiltinRegistry.initialize normally sets this after compiling the
     // builtin batch. Snapshot loading restores the batch from bytes instead.
     Js.Runtime.BuiltinRegistry.markInitializedForSnapshot ()

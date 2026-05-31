@@ -185,6 +185,28 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
             if a < 0L || b < 0L || c < 0L || d < 0L then invalidDateSentinel()
             else ((a * 10L + b) * 10L + c) * 10L + d
 
+        and parseTimezoneOffsetMs (text: JsHeap.Value) (index: int64) =
+            let len = JsHeap.stringLength text
+            if index >= len then
+                0L
+            else
+                let marker = codeAtOr text index 0L
+                if marker = 90L then
+                    0L
+                elif (marker = 43L || marker = 45L)
+                     && index + 5L < len
+                     && codeAtOr text (index + 3L) 0L = 58L then
+                    let hours = parse2 text (index + 1L)
+                    let minutes = parse2 text (index + 4L)
+                    if hours = invalidDateSentinel() || minutes = invalidDateSentinel()
+                       || hours > 23L || minutes > 59L then
+                        invalidDateSentinel()
+                    else
+                        let total = (hours * 60L + minutes) * msPerMinute()
+                        if marker = 43L then total else -total
+                else
+                    0L
+
         and parseIsoDateMs (value: JsHeap.Value) =
             let text = JsHeap.toString value
             let len = JsHeap.stringLength text
@@ -206,12 +228,21 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
                             parse3 text 20L
                         else
                             0L
+                    let zoneIndex =
+                        if hasTime && len >= 23L && codeAtOr text 19L 0L = 46L then
+                            23L
+                        elif hasTime then
+                            19L
+                        else
+                            10L
+                    let zoneOffset = parseTimezoneOffsetMs text zoneIndex
                     if month < 1L || month > 12L || day < 1L || day > 31L
                        || hour = invalidDateSentinel() || minute = invalidDateSentinel()
-                       || second = invalidDateSentinel() || millis = invalidDateSentinel() then
+                       || second = invalidDateSentinel() || millis = invalidDateSentinel()
+                       || zoneOffset = invalidDateSentinel() then
                         invalidDateSentinel()
                     else
-                        makeUtcMillis year (month - 1L) day hour minute second millis
+                        makeUtcMillis year (month - 1L) day hour minute second millis - zoneOffset
 
         and dateMsFromValues
             (arg0: JsHeap.Value)

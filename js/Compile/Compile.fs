@@ -10056,17 +10056,22 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createPromiseGetValueAnyBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createObjGetAccessorSetterBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetAccessorSetterBuiltin ctxAddr) 3 |> ignore
-    // Dict-mode builtins must be compiled before objGetShapeChain (read) and the
-    // objSetNamedObjectProp* write chain, which reference them.
-    compileSingleBuiltin jit (createObjDictGetBuiltin ctxAddr) 2 |> ignore
+    // objDictInsert backs the per-object dynamic map (objDynMapSet); it must be
+    // compiled before objGetShapeChain (read) and the objSetNamedObjectProp* write
+    // chain / objDynMap* builtins, which reference it.
     compileSingleBuiltin jit (createObjDictInsertBuiltin ctxAddr) 3 |> ignore
-    compileSingleBuiltin jit (createObjDictConvertBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjDynMapGetBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjDynMapSetBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjDynMapLiveCountBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjDynMapEntryAtBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetShapeChainBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjGetShapeOwnBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjGetProtoByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetArrayByNameBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropProtoWriteBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropExistingBuiltin ctxAddr) 3 |> ignore
+    // objSetComputedKey routes computed writes: shape (Existing) first, else map.
+    compileSingleBuiltin jit (createObjSetComputedKeyBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropProtoSetterBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropFrontBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropCachedChildBuiltin ctxAddr) 3 |> ignore
@@ -10213,8 +10218,17 @@ let initializeIC (jit: JitCompiler) =
     // Compile to_primitive_number (walks prototype chain, returns valueOf closure or 0)
     let toPrimNumAddr = compileSingleBuiltin jit (createToPrimitiveNumberBuiltin ctxAddr) 1
     Js.IR.LowCodeGen.setToPrimNum toPrimNumAddr
+    let toNumberAddr = Js.Runtime.BuiltinRegistry.getAddress "to_number"
+    compileSingleBuiltin jit (createJsToNumberRuntimeBuiltin fnApplyAddr toNumberAddr) 1 |> ignore
     let jsAddSlowAddr = Js.Runtime.BuiltinRegistry.getAddress "js_add_slow"
     compileSingleBuiltin jit (createJsAddSlowRuntimeBuiltin fnApplyAddr jsAddSlowAddr) 2 |> ignore
+    for runtimeName, slowName in
+        [ "js_sub_slow_runtime", "js_sub_slow"
+          "js_mul_slow_runtime", "js_mul_slow"
+          "js_div_slow_runtime", "js_div_slow"
+          "js_mod_slow_runtime", "js_mod_slow" ] do
+        let slowAddr = Js.Runtime.BuiltinRegistry.getAddress slowName
+        compileSingleBuiltin jit (createJsNumericSlowRuntimeBuiltin runtimeName fnApplyAddr slowAddr) 2 |> ignore
 
 // ============================================================================
 // Demo

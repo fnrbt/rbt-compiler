@@ -954,6 +954,14 @@ let private valueBitsToString (bits: int64) =
     let thunk = getProgramValueStringThunk jit
     runProgramStringThunk "program-value-to-string" thunk [| bits |]
 
+let private describeTypeErrorPropertyHash (propHash: int64) =
+    if propHash = 0L then
+        "<none>"
+    else
+        match Js.Runtime.StructuredClone.tryGetPropertyName propHash with
+        | Some name -> name
+        | None -> sprintf "hash=0x%X" (uint64 propHash)
+
 /// Public decoder for diagnostics (e.g. perf counter hot-name dumps in the browse path).
 let valueBitsToStringPublic (bits: int64) = valueBitsToString bits
 
@@ -1072,6 +1080,28 @@ let private runBits (code: string) : int64 =
     let throws = Js.IR.LowCodeGen.getThrowWithUnwindCount() - throwBefore
     if abortFT > 0L || typeErrors > 0L || typeErrorAborts > 0L || throws > 0L then
         eprintfn "[post-run] icAbortFallthroughs=%d throwWithUnwind=%d typeErrors=%d typeErrorAborts=%d" abortFT throws typeErrors typeErrorAborts
+        if typeErrors > 0L && System.Environment.GetEnvironmentVariable("JS_RUN_TRACE_TYPEERROR_DIAG") = "1" then
+            let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+            let propName = describeTypeErrorPropertyHash propHash
+            let aux = Js.IR.LowCodeGen.getTypeErrorAux()
+            let auxValue =
+                if aux = 0L then
+                    "<none>"
+                else
+                    try valueBitsToString aux
+                    with _ -> sprintf "0x%X" (uint64 aux)
+            let callSiteRaw = Js.IR.LowCodeGen.getTypeErrorCallSite()
+            let callSite = if callSiteRaw > 0L then callSiteRaw - 1L else -1L
+            eprintfn
+                "[post-run-typeerror] prop='%s' propHash=0x%X reason=%d aux=0x%X auxValue=%s ft=%d callSite=%d retAddr=0x%X"
+                propName
+                (uint64 propHash)
+                (Js.IR.LowCodeGen.getTypeErrorReason())
+                (uint64 aux)
+                auxValue
+                (Js.IR.LowCodeGen.getTypeErrorFtIdx())
+                callSite
+                (uint64 (Js.IR.LowCodeGen.getTypeErrorRetAddr()))
     raisePendingJsException label
     if perfMap then Js.Runtime.BuiltinRegistry.dumpPerfMap()
     if countBuiltins then

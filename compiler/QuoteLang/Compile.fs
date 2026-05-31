@@ -931,6 +931,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         | null -> (HL.Lit(HL.LInt 0L), TInt64, env)
         | :? int64 as n -> (HL.Lit(HL.LInt n), TInt64, env)
         | :? int32 as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
+        | :? uint64 as n -> (HL.Lit(HL.LInt (int64 n)), TInt64, env)
+        | :? uint32 as n -> (HL.Lit(HL.LInt (int64 n)), TInt32, env)
         | :? bool as b -> (HL.Lit(HL.LInt (if b then 1L else 0L)), TInt64, env)
         | :? char as c -> (HL.Lit(HL.LInt (int64 c)), TInt64, env)
         | :? string as s -> (HL.Lit(HL.LString s), TInt64, env)
@@ -1439,6 +1441,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let shifted = HL.Op(IShl W64, [argImp; HL.Lit (HL.LInt 32L)])
         (HL.Op(IShr W64, [shifted; HL.Lit (HL.LInt 32L)]), TInt32, env')
 
+    // uint32: 'T -> uint32 (type conversion; stored with W32 width)
+    | Call(None, mi, [arg]) when mi.Name = "ToUInt32" || (mi.Name = "op_Explicit" && mi.ReturnType = typeof<uint32>) ->
+        let (argImp, _, env') = compileExpr env arg
+        (HL.Op(IAnd W64, [argImp; HL.Lit (HL.LInt 0xFFFFFFFFL)]), TInt32, env')
+
     // ========================================================================
     // Typed pointer functions (from TypedPtr module)
     // ========================================================================
@@ -1846,11 +1853,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (ptrImp, _, env') = compileExpr env ptrExpr
         (ptrImp, TInt64, env')
 
-    // cast<'U>(ptr) - cast pointer type
+    // cast<'T,'U>(ptr) / Ptr<'T>.cast<'U>() - cast pointer type
     | Call(None, mi, [ptrExpr]) when mi.Name = "cast" ->
         requireTypedPointerMemory mi.Name
         let (ptrImp, _, env') = compileExpr env ptrExpr
-        let targetType = mi.GetGenericArguments().[0]  // First generic arg is target type
+        let genericArgs = mi.GetGenericArguments()
+        let targetType = genericArgs.[genericArgs.Length - 1]
         let targetLayout = typeToLayout targetType
         let resultType = match targetLayout with
                          | Struct s -> TStructPtr s
@@ -2991,6 +2999,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (mseIdImp, _, env') = compileExpr env mseIdExpr
         (HL.Builtin("browser_media_mse_end", [mkSmiExpr mseIdImp]) |> decodeSmiExpr, TInt64, env')
 
+    | Call(None, mi, [nodeExpr; urlExpr]) when isModuleCall "HostDom" mi && mi.Name = "mediaLoadSrc" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (urlImp, _, env'') = compileExpr env' urlExpr
+        (HL.Builtin("browser_media_load_src", [mkSmiExpr nodeImp; mkSmiExpr urlImp]) |> decodeSmiExpr, TInt64, env'')
+
     | Call(None, mi, [nodeExpr]) when isModuleCall "HostDom" mi && mi.Name = "mediaPlay" ->
         let (nodeImp, _, env') = compileExpr env nodeExpr
         (HL.Builtin("browser_media_play", [mkSmiExpr nodeImp]) |> decodeSmiExpr, TInt64, env')
@@ -3612,10 +3625,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         requireTypedPointerMemory "JsObject.slots"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (_, _, env'') = compileExpr env' nExpr  // n is for type info only
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        let propsOff =
+            match findField layout "Props" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Props field not found on JsObjectHeader"
+        let propsRefAddr =
+            if propsOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
+        let propsAbs = jsHeapAbsExpr (HL.Load(W32, propsRefAddr))
         let slotsAddr =
             HL.Op(
                 IAdd W64,
-                [hdrImp; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>))))])
+                [propsAbs; HL.Lit(HL.LInt(int64 (layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>))))])
         (slotsAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)), env'')
 
     // JsObject.shapeId: Ptr<JsObjectHeader> -> int32
@@ -3651,16 +3673,24 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let packed = zext32To64 (HL.Load(W32, hdrImp))
         (HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)]), TInt64, env')
 
-    // JsObject.valueSlotCount: Ptr<JsObjectHeader> -> int64
+    // JsObject.valueSlotCount is legacy; public data slots now live in Props.
     | Call(None, mi, [hdrExpr]) when mi.Name = "valueSlotCount" && mi.DeclaringType.Name = "JsObject" ->
         requireTypedPointerMemory "JsObject.valueSlotCount"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let packed = zext32To64 (HL.Load(W32, hdrImp))
-        let gcSlotCount = HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)])
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        let propsOff =
+            match findField layout "Props" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Props field not found on JsObjectHeader"
+        let propsRefAddr =
+            if propsOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
+        let propsRef = HL.Load(W32, propsRefAddr)
+        let propsPacked = zext32To64 (HL.Load(W32, jsHeapAbsExpr propsRef))
         (HL.If(
-            HL.Op(ICmp(W64, Gt), [gcSlotCount; HL.Lit(HL.LInt 0L)]),
-            HL.Op(ISub W64, [gcSlotCount; HL.Lit(HL.LInt 1L)]),
-            HL.Lit(HL.LInt 0L)),
+            HL.Op(ICmp(W64, Eq), [zext32To64 propsRef; HL.Lit(HL.LInt 0L)]),
+            HL.Lit(HL.LInt 0L),
+            HL.Op(IShrU W64, [propsPacked; HL.Lit(HL.LInt 16L)])),
          TInt64,
          env')
 
@@ -3668,32 +3698,91 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [hdrExpr]) when mi.Name = "publicSlotCapacity" && mi.DeclaringType.Name = "JsObject" ->
         requireTypedPointerMemory "JsObject.publicSlotCapacity"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let packed = zext32To64 (HL.Load(W32, hdrImp))
-        let gcSlotCount = HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)])
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        let propsOff =
+            match findField layout "Props" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Props field not found on JsObjectHeader"
+        let propsRefAddr =
+            if propsOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
+        let propsRef = HL.Load(W32, propsRefAddr)
+        let propsPacked = zext32To64 (HL.Load(W32, jsHeapAbsExpr propsRef))
         (HL.If(
-            HL.Op(ICmp(W64, Gt), [gcSlotCount; HL.Lit(HL.LInt 1L)]),
-            HL.Op(ISub W64, [gcSlotCount; HL.Lit(HL.LInt 2L)]),
-            HL.Lit(HL.LInt 0L)),
+            HL.Op(ICmp(W64, Eq), [zext32To64 propsRef; HL.Lit(HL.LInt 0L)]),
+            HL.Lit(HL.LInt 0L),
+            HL.Op(IShrU W64, [propsPacked; HL.Lit(HL.LInt 16L)])),
          TInt64,
          env')
+
+    // JsObject.propsRefPtr: Ptr<JsObjectHeader> -> Ptr<int32>
+    | Call(None, mi, [hdrExpr]) when mi.Name = "propsRefPtr" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.propsRefPtr"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        let propsOff =
+            match findField layout "Props" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Props field not found on JsObjectHeader"
+        let addr =
+            if propsOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
+        (addr, TPtr, env')
+
+    // JsObject.propsRef: Ptr<JsObjectHeader> -> int32
+    | Call(None, mi, [hdrExpr]) when mi.Name = "propsRef" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.propsRef"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        let propsOff =
+            match findField layout "Props" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Props field not found on JsObjectHeader"
+        let addr =
+            if propsOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
+        (HL.Load(W32, addr), TInt32, env')
+
+    // JsObject.propsArray: Ptr<JsObjectHeader> -> Ptr<JsPropsArrayHeader>
+    | Call(None, mi, [hdrExpr]) when mi.Name = "propsArray" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.propsArray"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        let propsOff =
+            match findField layout "Props" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Props field not found on JsObjectHeader"
+        let addr =
+            if propsOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
+        (jsHeapAbsExpr (HL.Load(W32, addr)), TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>), env')
+
+    // JsObject.dynMapSlot: Ptr<JsObjectHeader> -> Ptr<JsObjectSlot>
+    | Call(None, mi, [hdrExpr]) when mi.Name = "dynMapSlot" && mi.DeclaringType.Name = "JsObject" ->
+        requireTypedPointerMemory "JsObject.dynMapSlot"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        let dynOff =
+            match findField layout "DynMap" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "DynMap field not found on JsObjectHeader"
+        let addr =
+            if dynOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt dynOff)])
+        (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>), env')
 
     // JsObject.hiddenStorageSlot: Ptr<JsObjectHeader> -> Ptr<JsObjectSlot>
     | Call(None, mi, [hdrExpr]) when mi.Name = "hiddenStorageSlot" && mi.DeclaringType.Name = "JsObject" ->
         requireTypedPointerMemory "JsObject.hiddenStorageSlot"
         let (hdrImp, _, env') = compileExpr env hdrExpr
-        let packed = zext32To64 (HL.Load(W32, hdrImp))
-        let gcSlotCount = HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)])
-        let publicCapacity =
-            HL.If(
-                HL.Op(ICmp(W64, Gt), [gcSlotCount; HL.Lit(HL.LInt 1L)]),
-                HL.Op(ISub W64, [gcSlotCount; HL.Lit(HL.LInt 2L)]),
-                HL.Lit(HL.LInt 0L))
-        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>)
-        let elemSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)
-        let baseAddr =
-            if headerSize = 0 then hdrImp
-            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
-        let addr = HL.Op(IAdd W64, [baseAddr; HL.Op(IMul W64, [publicCapacity; HL.Lit(HL.LInt(int64 elemSize))])])
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        let hiddenOff =
+            match findField layout "Hidden" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Hidden field not found on JsObjectHeader"
+        let addr =
+            if hiddenOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt hiddenOff)])
         (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>), env')
 
     // JsObject.slotPtr: Ptr<JsObjectHeader> -> int64 -> Ptr<JsObjectSlot>
@@ -3701,13 +3790,87 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         requireTypedPointerMemory "JsObject.slotPtr"
         let (hdrImp, _, env') = compileExpr env hdrExpr
         let (idxImp, _, env'') = compileExpr env' idxExpr
-        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>)
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectHeader>
+        let propsOff =
+            match findField layout "Props" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Props field not found on JsObjectHeader"
+        let propsRefAddr =
+            if propsOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
+        let propsAbs = jsHeapAbsExpr (HL.Load(W32, propsRefAddr))
+        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>)
+        let elemSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)
+        let baseAddr =
+            if headerSize = 0 then propsAbs
+            else HL.Op(IAdd W64, [propsAbs; HL.Lit(HL.LInt(int64 headerSize))])
+        let addr = HL.Op(IAdd W64, [baseAddr; HL.Op(IMul W64, [idxImp; HL.Lit(HL.LInt(int64 elemSize))])])
+        (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>), env'')
+
+    // JsPropsArray.header: int64 -> Ptr<JsPropsArrayHeader>
+    | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsPropsArray" ->
+        requireTypedPointerMemory "JsPropsArray.header"
+        let (addrImp, _, env') = compileExpr env addrExpr
+        (addrImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>), env')
+
+    // JsPropsArray.ofObjectField: int64 -> Ptr<JsPropsArrayHeader>
+    | Call(None, mi, [refExpr]) when mi.Name = "ofObjectField" && mi.DeclaringType.Name = "JsPropsArray" ->
+        requireTypedPointerMemory "JsPropsArray.ofObjectField"
+        let (refImp, _, env') = compileExpr env refExpr
+        (jsHeapAbsExpr refImp, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>), env')
+
+    // JsPropsArray.packed: Ptr<JsPropsArrayHeader> -> uint32
+    | Call(None, mi, [hdrExpr]) when mi.Name = "packed" && mi.DeclaringType.Name = "JsPropsArray" ->
+        requireTypedPointerMemory "JsPropsArray.packed"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>
+        let packedOff =
+            match findField layout "Packed" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Packed field not found on JsPropsArrayHeader"
+        let addr =
+            if packedOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt packedOff)])
+        (HL.Load(W32, addr), TInt32, env')
+
+    // JsPropsArray.capacity: Ptr<JsPropsArrayHeader> -> int64
+    | Call(None, mi, [hdrExpr]) when mi.Name = "capacity" && mi.DeclaringType.Name = "JsPropsArray" ->
+        requireTypedPointerMemory "JsPropsArray.capacity"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let layout = getStructLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>
+        let packedOff =
+            match findField layout "Packed" with
+            | Some field -> int64 field.Offset
+            | None -> failwith "Packed field not found on JsPropsArrayHeader"
+        let packedAddr =
+            if packedOff = 0L then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt packedOff)])
+        let packed = zext32To64 (HL.Load(W32, packedAddr))
+        (HL.Op(IShrU W64, [packed; HL.Lit(HL.LInt 16L)]), TInt64, env')
+
+    // JsPropsArray.slotPtr: Ptr<JsPropsArrayHeader> -> int64 -> Ptr<JsObjectSlot>
+    | Call(None, mi, [hdrExpr; idxExpr]) when mi.Name = "slotPtr" && mi.DeclaringType.Name = "JsPropsArray" ->
+        requireTypedPointerMemory "JsPropsArray.slotPtr"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (idxImp, _, env'') = compileExpr env' idxExpr
+        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>)
         let elemSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)
         let baseAddr =
             if headerSize = 0 then hdrImp
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
         let addr = HL.Op(IAdd W64, [baseAddr; HL.Op(IMul W64, [idxImp; HL.Lit(HL.LInt(int64 elemSize))])])
         (addr, TStructPtr (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>), env'')
+
+    // JsPropsArray.slots: Ptr<JsPropsArrayHeader> -> int64 -> Arr<JsObjectSlot>
+    | Call(None, mi, [hdrExpr; nExpr]) when mi.Name = "slots" && mi.DeclaringType.Name = "JsPropsArray" ->
+        requireTypedPointerMemory "JsPropsArray.slots"
+        let (hdrImp, _, env') = compileExpr env hdrExpr
+        let (_, _, env'') = compileExpr env' nExpr
+        let headerSize = layoutSize (typeToLayout typeof<Js.QuoteLang.TypedPtr.JsPropsArrayHeader>)
+        let baseAddr =
+            if headerSize = 0 then hdrImp
+            else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt(int64 headerSize))])
+        (baseAddr, TArrayPtr (Struct (getStructLayout typeof<Js.QuoteLang.TypedPtr.JsObjectSlot>)), env'')
 
     // JsArray.header: int64 -> Ptr<JsArrayHeader>
     | Call(None, mi, [addrExpr]) when mi.Name = "header" && mi.DeclaringType.Name = "JsArray" ->
@@ -4437,7 +4600,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let largeInit =
             HL.Seq(HL.Store(W32, vRef, largeHeader),
                 HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]), countRef),
-                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]), cap), vRef)))
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]), cap),
+                HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef)]), HL.Lit (HL.LInt 0L)), vRef))))
         (HL.Let([countVar], countImp,
             HL.Let([v], HL.Builtin("AllocPtr", []),
                 HL.If(HL.Op(ICmp(W64, Ge), [countRef; HL.Lit (HL.LInt sentinel)]), largeInit, smallInit))), TInt64, env')

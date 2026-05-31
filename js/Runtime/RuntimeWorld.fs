@@ -12,10 +12,11 @@ let initGlobalThis () : int64 =
         int64 existing
     else
         let heap = Heap.get()
-        let size = objectSize globalThisPublicSlotCapacity
-        let objPtr = heap.AllocRaw(size)
-        initObject objPtr ((size - 4) / 4)
-        initSlots objPtr globalThisPublicSlotCapacity
+        let objPtr = heap.AllocRaw(OBJECT_FIXED_SIZE)
+        initObject objPtr 0
+        let propsPtr = heap.AllocRaw(alignedPropsArrayBytes globalThisPublicSlotCapacity)
+        initPropsArray propsPtr globalThisPublicSlotCapacity
+        writePropsRef objPtr (Js.Value.Tagged.heapOffsetOfAbsolute propsPtr)
         let offset = Js.Value.Tagged.heapOffsetOfAbsolute objPtr
         Context.writeCtx32 (int Context.ContextOffsets.GlobalThis) offset
         Context.writeCtx (int Context.ContextOffsets.AllocPtr) (heap.FreePtr())

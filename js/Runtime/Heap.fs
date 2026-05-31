@@ -172,15 +172,15 @@ type Heap(size: int) =
         currentSpace <- 1 - currentSpace
         nextFree <- newFree
 
-    /// Allocate a JavaScript object with given initial slot capacity
+    /// Allocate a JavaScript object (fixed 20-byte struct) plus an out-of-line props
+    /// array of the given initial capacity; links object.Props to it.
     member this.AllocObject(initialSlots: int) : nativeint =
-        let actualSlots = max 64 initialSlots
-        let size = objectSize actualSlots
-        let ptr = this.AllocRaw(size)
-        // gcSlotCount = (size - 4) / 4: everything after the 4-byte uniform header, measured in 4-byte units
-        let gcSlotCount = (size - 4) / 4
-        initObject ptr gcSlotCount
-        initSlots ptr actualSlots
+        let cap = max 8 initialSlots
+        let ptr = this.AllocRaw(OBJECT_FIXED_SIZE)
+        initObject ptr 0
+        let propsPtr = this.AllocRaw(alignedPropsArrayBytes cap)
+        initPropsArray propsPtr cap
+        writePropsRef ptr (Js.Value.Tagged.heapOffsetOfAbsolute propsPtr)
         ptr
 
     /// Allocate a JavaScript object and return as JsValue

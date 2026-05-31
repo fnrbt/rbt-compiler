@@ -79,6 +79,8 @@ type StorageBrand = StorageBrand
 type CacheStorageBrand = CacheStorageBrand
 type CacheBrand = CacheBrand
 type CryptoBrand = CryptoBrand
+type TrustedTypesBrand = TrustedTypesBrand
+type TrustedTypePolicyBrand = TrustedTypePolicyBrand
 type TextEncoderBrand = TextEncoderBrand
 type TextDecoderBrand = TextDecoderBrand
 type TextEncodeIntoResultBrand = TextEncodeIntoResultBrand
@@ -108,6 +110,33 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and isFunction (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.function_
+
+        and domStringValue (value: JsHeap.Value) =
+            if isObjectLike value then
+                let toStringFn = JsHeap.get value (JsHeap.nameLiteral "toString")
+                if isFunction toStringFn then
+                    let result = JsHeap.call0 toStringFn value
+                    if isObjectLike result then
+                        let valueOfFn = JsHeap.get value (JsHeap.nameLiteral "valueOf")
+                        if isFunction valueOfFn then
+                            let valueOfResult = JsHeap.call0 valueOfFn value
+                            if isObjectLike valueOfResult then
+                                JsHeap.toString value
+                            else
+                                JsHeap.toString valueOfResult
+                        else
+                            JsHeap.toString value
+                    else
+                        JsHeap.toString result
+                else
+                    let valueOfFn = JsHeap.get value (JsHeap.nameLiteral "valueOf")
+                    if isFunction valueOfFn then
+                        let valueOfResult = JsHeap.call0 valueOfFn value
+                        if isObjectLike valueOfResult then JsHeap.toString value else JsHeap.toString valueOfResult
+                    else
+                        JsHeap.toString value
+            else
+                JsHeap.toString value
 
         and ensureGlobalAliases () =
             let globalObj = JsHeap.globalThis()
@@ -218,7 +247,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             prototypeForGlobal (JsHeap.nameLiteral "Selection")
 
         and textChain (value: JsHeap.Value) =
-            let text = JsHeap.toString value
+            let text = domStringValue value
             let builder = HostBuffer.beginBuilder()
             let len = JsHeap.stringLength text
             let mutable ok = 1L
@@ -426,7 +455,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 0L
 
         and lowerText (value: JsHeap.Value) =
-            let text = JsHeap.toString value
+            let text = domStringValue value
             let len = JsHeap.stringLength text
             let mutable out = JsHeap.stringLiteral ""
             let mutable i = 0L
@@ -1255,6 +1284,67 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsObjectDef.defineDefault<CryptoBrand> [
                 JsObjectDef.namedMethod (JsHeap.nameLiteral "getRandomValues") (JsHeap.nameLiteral "crypto.getRandomValues") cryptoGetRandomValues
                 JsObjectDef.namedMethod (JsHeap.nameLiteral "randomUUID") (JsHeap.nameLiteral "crypto.randomUUID") cryptoRandomUuid
+            ]
+            |> JsObjectDef.value
+
+        and trustedResourceWrappedValue (value: JsHeap.Value) =
+            if isObjectLike value then
+                let trustedResource = JsHeap.get value (JsHeap.nameLiteral "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue")
+                if usable trustedResource then
+                    trustedResource
+                else
+                    let safeScript = JsHeap.get value (JsHeap.nameLiteral "privateDoNotAccessOrElseSafeScriptWrappedValue")
+                    if usable safeScript then
+                        safeScript
+                    else
+                        let safeHtml = JsHeap.get value (JsHeap.nameLiteral "privateDoNotAccessOrElseSafeHtmlWrappedValue")
+                        if usable safeHtml then safeHtml else value
+            else
+                value
+
+        and trustedTypePolicyApply (thisArg: JsHeap.Value) (methodName: JsHeap.Value) (value: JsHeap.Value) =
+            let rules = JsHeap.get thisArg (JsHeap.nameLiteral "__trustedTypesRules")
+            let callback = if isObjectLike rules then JsHeap.getByValue rules methodName else JsHeap.undefined()
+            let input = domStringValue (trustedResourceWrappedValue value)
+            let result =
+                if isFunction callback then
+                    JsHeap.call1 callback rules input
+                else
+                    input
+            domStringValue (trustedResourceWrappedValue result)
+
+        and trustedTypePolicyCreateHtml (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            trustedTypePolicyApply thisArg (JsHeap.stringLiteral "createHTML") value
+
+        and trustedTypePolicyCreateScript (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            trustedTypePolicyApply thisArg (JsHeap.stringLiteral "createScript") value
+
+        and trustedTypePolicyCreateScriptUrl (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            trustedTypePolicyApply thisArg (JsHeap.stringLiteral "createScriptURL") value
+
+        and createTrustedTypePolicyObject () =
+            JsObjectDef.defineDefault<TrustedTypePolicyBrand> [
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "createHTML") (JsHeap.nameLiteral "TrustedTypePolicy.createHTML") trustedTypePolicyCreateHtml
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "createScript") (JsHeap.nameLiteral "TrustedTypePolicy.createScript") trustedTypePolicyCreateScript
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "createScriptURL") (JsHeap.nameLiteral "TrustedTypePolicy.createScriptURL") trustedTypePolicyCreateScriptUrl
+            ]
+            |> JsObjectDef.value
+
+        and trustedTypesCreatePolicy (_thisArg: JsHeap.Value) (_name: JsHeap.Value) (rules: JsHeap.Value) =
+            let policy = createTrustedTypePolicyObject()
+            JsHeap.defineOwnData policy (JsHeap.nameLiteral "__trustedTypesRules") rules |> ignore
+            JsHeap.defineOwnData policy (JsHeap.nameLiteral "name") (domStringValue _name) |> ignore
+            policy
+
+        and trustedTypesIsTypedValue (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
+            JsHeap.bool false
+
+        and createTrustedTypesObject () =
+            JsObjectDef.defineDefault<TrustedTypesBrand> [
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "createPolicy") (JsHeap.nameLiteral "trustedTypes.createPolicy") trustedTypesCreatePolicy
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "isHTML") (JsHeap.nameLiteral "trustedTypes.isHTML") trustedTypesIsTypedValue
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "isScript") (JsHeap.nameLiteral "trustedTypes.isScript") trustedTypesIsTypedValue
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "isScriptURL") (JsHeap.nameLiteral "trustedTypes.isScriptURL") trustedTypesIsTypedValue
             ]
             |> JsObjectDef.value
 
@@ -3869,12 +3959,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and urlSearchParamsSetEntries (thisArg: JsHeap.Value) (entries: JsHeap.Value) =
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.urlSearchParamsEntries entries |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.arrayLength entries)) |> ignore
+            urlSearchParamsSyncOwner thisArg |> ignore
             entries
 
         and urlSearchParamsAppendText (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
             let entries = urlSearchParamsEntries thisArg
             JsHeap.arrayPush entries (urlSearchParamsPair name value) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.arrayLength entries)) |> ignore
+            urlSearchParamsSyncOwner thisArg |> ignore
             JsHeap.undefined()
 
         and urlSearchParamsParseString (thisArg: JsHeap.Value) (init: JsHeap.Value) =
@@ -4076,6 +4168,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                         JsHeap.arraySet entries (j + 1L) left |> ignore
                     j <- j + 1L
                 i <- i + 1L
+            urlSearchParamsSyncOwner thisArg |> ignore
             JsHeap.undefined()
 
         and formDataPair (name: JsHeap.Value) (value: JsHeap.Value) =
@@ -4289,42 +4382,236 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             out
 
-        and urlCtor (thisArg: JsHeap.Value) (urlValue: JsHeap.Value) (_base: JsHeap.Value) =
-            let self = constructorTarget thisArg (JsHeap.nameLiteral "URL")
-            let href = JsHeap.toString urlValue
-            let hrefLen = JsHeap.stringLength href
-            let hashStart = stringIndexOfCharFrom href 35L 0L
-            let queryStart = stringIndexOfCharFrom href 63L 0L
-            let pathEnd = if hashStart >= 0L then hashStart else hrefLen
+        and urlFirstPathQueryHashFrom (text: JsHeap.Value) (start: int64) =
+            let len = JsHeap.stringLength text
+            let mutable i = if start < 0L then 0L else start
+            let mutable found = len
+            while i < len && found = len do
+                let code = JsHeap.stringCharCodeAt text i
+                if code = 47L || code = 63L || code = 35L then
+                    found <- i
+                i <- i + 1L
+            found
+
+        and urlFirstQueryHashFrom (text: JsHeap.Value) (start: int64) =
+            let len = JsHeap.stringLength text
+            let mutable i = if start < 0L then 0L else start
+            let mutable found = len
+            while i < len && found = len do
+                let code = JsHeap.stringCharCodeAt text i
+                if code = 63L || code = 35L then
+                    found <- i
+                i <- i + 1L
+            found
+
+        and urlMinPositiveOrLen (a: int64) (b: int64) (len: int64) =
+            let aa = if a >= 0L then a else len
+            let bb = if b >= 0L then b else len
+            if aa < bb then aa else bb
+
+        and urlProtocolOfHref (href: JsHeap.Value) =
+            let colon = stringIndexOfCharFrom href 58L 0L
+            if colon > 0L then
+                JsHeap.stringSlice href 0L (colon + 1L)
+            else
+                JsHeap.stringLiteral ""
+
+        and urlOriginFromParts (protocol: JsHeap.Value) (host: JsHeap.Value) =
+            if JsHeap.stringLength protocol > 0L && JsHeap.stringLength host > 0L then
+                JsHeap.concat (JsHeap.concat protocol (JsHeap.stringLiteral "//")) host
+            else
+                JsHeap.stringLiteral ""
+
+        and urlHrefFromParts (thisArg: JsHeap.Value) =
+            let stored = JsHeap.toString (JsHeap.get thisArg (JsHeap.nameLiteral "href"))
+            let protocol = JsHeap.toString (JsHeap.get thisArg (JsHeap.nameLiteral "protocol"))
+            let host = JsHeap.toString (JsHeap.get thisArg (JsHeap.nameLiteral "host"))
+            let pathname = JsHeap.toString (JsHeap.get thisArg (JsHeap.nameLiteral "pathname"))
+            let hash = JsHeap.toString (JsHeap.get thisArg (JsHeap.nameLiteral "hash"))
+            let searchParams = JsHeap.get thisArg (JsHeap.nameLiteral "searchParams")
+            let paramsText =
+                if isObjectLike searchParams then
+                    urlSearchParamsToString searchParams
+                else
+                    JsHeap.stringLiteral ""
             let search =
-                if queryStart >= 0L && queryStart < pathEnd then
-                    JsHeap.stringSlice href queryStart (pathEnd - queryStart)
+                if JsHeap.stringLength paramsText > 0L then
+                    JsHeap.concat (JsHeap.stringLiteral "?") paramsText
+                else
+                    JsHeap.toString (JsHeap.get thisArg (JsHeap.nameLiteral "search"))
+            if JsHeap.stringLength protocol > 0L && JsHeap.stringLength host > 0L then
+                JsHeap.concat
+                    (JsHeap.concat (JsHeap.concat (JsHeap.concat protocol (JsHeap.stringLiteral "//")) host) pathname)
+                    (JsHeap.concat search hash)
+            elif stringValueStartsWith stored (JsHeap.stringLiteral "blob:")
+                 || stringValueStartsWith stored (JsHeap.stringLiteral "data:")
+                 || stringValueStartsWith stored (JsHeap.stringLiteral "about:") then
+                stored
+            else
+                JsHeap.concat (JsHeap.concat protocol pathname) (JsHeap.concat search hash)
+
+        and urlUpdateHrefFromParts (thisArg: JsHeap.Value) =
+            let href = urlHrefFromParts thisArg
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "href") href |> ignore
+            href
+
+        and urlSearchParamsSyncOwner (thisArg: JsHeap.Value) =
+            let owner = JsHeap.get thisArg (JsHeap.nameLiteral "__urlOwner")
+            if isObjectLike owner then
+                let paramText = urlSearchParamsToString thisArg
+                let search =
+                    if JsHeap.stringLength paramText > 0L then
+                        JsHeap.concat (JsHeap.stringLiteral "?") paramText
+                    else
+                        JsHeap.stringLiteral ""
+                JsHeap.defineOwnData owner (JsHeap.nameLiteral "search") search |> ignore
+                urlUpdateHrefFromParts owner |> ignore
+            JsHeap.undefined()
+
+        and urlResolveInput (rawValue: JsHeap.Value) (baseValue: JsHeap.Value) =
+            let raw = domStringValue rawValue
+            if JsHeap.stringLength raw = 0L
+               || stringValueStartsWith raw (JsHeap.stringLiteral "http://")
+               || stringValueStartsWith raw (JsHeap.stringLiteral "https://")
+               || stringValueStartsWith raw (JsHeap.stringLiteral "file://")
+               || stringValueStartsWith raw (JsHeap.stringLiteral "blob:")
+               || stringValueStartsWith raw (JsHeap.stringLiteral "data:")
+               || stringValueStartsWith raw (JsHeap.stringLiteral "about:") then
+                raw
+            else
+                let baseHref =
+                    if usable baseValue then
+                        urlResolveInput baseValue (JsHeap.undefined())
+                    else
+                        locationComponent 1L
+                let baseProtocol = urlProtocolOfHref baseHref
+                let baseOrigin =
+                    let parsedBase = JsHeap.newObject()
+                    urlInitObject parsedBase baseHref |> ignore
+                    JsHeap.get parsedBase (JsHeap.nameLiteral "origin")
+                if stringValueStartsWith raw (JsHeap.stringLiteral "//") then
+                    JsHeap.concat baseProtocol raw
+                elif stringValueStartsWith raw (JsHeap.stringLiteral "/") then
+                    JsHeap.concat baseOrigin raw
+                else
+                    let hrefLen = JsHeap.stringLength baseHref
+                    let queryStart = stringIndexOfCharFrom baseHref 63L 0L
+                    let hashStart = stringIndexOfCharFrom baseHref 35L 0L
+                    let pathEnd = urlMinPositiveOrLen queryStart hashStart hrefLen
+                    let slash = stringLastIndexOfCharUntil baseHref 47L pathEnd
+                    let baseText =
+                        if slash >= 0L then
+                            JsHeap.stringSlice baseHref 0L (slash + 1L)
+                        elif JsHeap.stringLength baseOrigin > 0L then
+                            JsHeap.concat baseOrigin (JsHeap.stringLiteral "/")
+                        else
+                            JsHeap.stringLiteral ""
+                    JsHeap.concat baseText raw
+
+        and urlInitObject (self: JsHeap.Value) (href: JsHeap.Value) =
+            let hrefLen = JsHeap.stringLength href
+            let protocolEnd = stringIndexOfCharFrom href 58L 0L
+            let hasSlashedAuthority =
+                protocolEnd >= 0L
+                && protocolEnd + 2L < hrefLen
+                && JsHeap.stringCharCodeAt href (protocolEnd + 1L) = 47L
+                && JsHeap.stringCharCodeAt href (protocolEnd + 2L) = 47L
+            let protocol =
+                if protocolEnd > 0L then
+                    JsHeap.stringSlice href 0L (protocolEnd + 1L)
+                else
+                    JsHeap.stringLiteral ""
+            let authorityStart =
+                if hasSlashedAuthority then
+                    protocolEnd + 3L
+                elif stringValueStartsWith href (JsHeap.stringLiteral "//") then
+                    2L
+                else
+                    -1L
+            let pathStart =
+                if authorityStart >= 0L then
+                    urlFirstPathQueryHashFrom href authorityStart
+                elif protocolEnd >= 0L then
+                    protocolEnd + 1L
+                else
+                    0L
+            let authority =
+                if authorityStart >= 0L then
+                    JsHeap.stringSlice href authorityStart (pathStart - authorityStart)
+                else
+                    JsHeap.stringLiteral ""
+            let authorityLen = JsHeap.stringLength authority
+            let userAt = stringLastIndexOfCharUntil authority 64L authorityLen
+            let hostPortStart = if userAt >= 0L then userAt + 1L else 0L
+            let host =
+                if hostPortStart > 0L then
+                    JsHeap.stringSlice authority hostPortStart (authorityLen - hostPortStart)
+                else
+                    authority
+            let hostLen = JsHeap.stringLength host
+            let colon = stringLastIndexOfCharUntil host 58L hostLen
+            let bracket = stringLastIndexOfCharUntil host 93L hostLen
+            let hasPort = colon > 0L && colon > bracket
+            let hostname =
+                if hasPort then
+                    JsHeap.stringSlice host 0L colon
+                else
+                    host
+            let port =
+                if hasPort && colon + 1L < hostLen then
+                    JsHeap.stringSlice host (colon + 1L) (hostLen - colon - 1L)
+                else
+                    JsHeap.stringLiteral ""
+            let queryStart = stringIndexOfCharFrom href 63L pathStart
+            let hashStart = stringIndexOfCharFrom href 35L pathStart
+            let pathEnd = urlMinPositiveOrLen queryStart hashStart hrefLen
+            let rawPath =
+                if pathEnd > pathStart then
+                    JsHeap.stringSlice href pathStart (pathEnd - pathStart)
                 else
                     JsHeap.stringLiteral ""
             let pathname =
-                if queryStart >= 0L then JsHeap.stringSlice href 0L queryStart
-                elif hashStart >= 0L then JsHeap.stringSlice href 0L hashStart
-                else href
+                if authorityStart >= 0L && JsHeap.stringLength rawPath = 0L then
+                    JsHeap.stringLiteral "/"
+                else
+                    rawPath
             let hash =
-                if hashStart >= 0L then JsHeap.stringSlice href hashStart (hrefLen - hashStart)
-                else JsHeap.stringLiteral ""
+                if hashStart >= 0L then
+                    JsHeap.stringSlice href hashStart (hrefLen - hashStart)
+                else
+                    JsHeap.stringLiteral ""
+            let searchEnd = if hashStart >= 0L then hashStart else hrefLen
+            let search =
+                if queryStart >= 0L && queryStart < searchEnd then
+                    JsHeap.stringSlice href queryStart (searchEnd - queryStart)
+                else
+                    JsHeap.stringLiteral ""
             let searchParams = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "URLSearchParams"))
             urlSearchParamsInit searchParams search |> ignore
+            JsHeap.defineOwnData searchParams (JsHeap.nameLiteral "__urlOwner") self |> ignore
+            JsHeap.setOwnPropertyFlagsByValue searchParams (JsHeap.stringLiteral "__urlOwner") 5L |> ignore
             JsObjectDef.ofValue<URLBrand> self
             |> JsObjectDef.defineData (JsHeap.nameLiteral "href") href
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "protocol") (JsHeap.stringLiteral "")
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "host") (JsHeap.stringLiteral "")
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "hostname") (JsHeap.stringLiteral "")
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "port") (JsHeap.stringLiteral "")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "protocol") protocol
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "host") host
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "hostname") hostname
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "port") port
             |> JsObjectDef.defineData (JsHeap.nameLiteral "pathname") pathname
             |> JsObjectDef.defineData (JsHeap.nameLiteral "search") search
             |> JsObjectDef.defineData (JsHeap.nameLiteral "searchParams") searchParams
             |> JsObjectDef.defineData (JsHeap.nameLiteral "hash") hash
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "origin") (JsHeap.stringLiteral "")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "origin") (urlOriginFromParts protocol host)
             |> JsObjectDef.value
+            |> ignore
+            urlUpdateHrefFromParts self |> ignore
+            self
+
+        and urlCtor (thisArg: JsHeap.Value) (urlValue: JsHeap.Value) (baseValue: JsHeap.Value) =
+            let self = constructorTarget thisArg (JsHeap.nameLiteral "URL")
+            urlInitObject self (urlResolveInput urlValue baseValue)
 
         and urlToString (thisArg: JsHeap.Value) =
-            JsHeap.toString (JsHeap.get thisArg (JsHeap.nameLiteral "href"))
+            urlUpdateHrefFromParts thisArg
 
         and urlCreateObjectURL (_thisArg: JsHeap.Value) (objectValue: JsHeap.Value) =
             let current = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.objectUrlNext
@@ -5091,13 +5378,34 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and elementSetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
             let attrName = lowerText name
+            let attrValue = domStringValue value
             let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
-            HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain value) |> ignore
-            customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.toString value) |> ignore
+            HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain attrValue) |> ignore
+            customElementMaybeAttributeChanged thisArg attrName oldValue attrValue |> ignore
+            JsHeap.undefined()
+
+        and namespacedAttributeName (qualifiedName: JsHeap.Value) =
+            let raw = domStringValue qualifiedName
+            let colon = stringValueIndexOf raw (JsHeap.stringLiteral ":")
+            let len = JsHeap.stringLength raw
+            if colon >= 0L && colon + 1L < len then
+                JsHeap.stringSlice raw (colon + 1L) (len - colon - 1L)
+            else
+                raw
+
+        and elementSetAttributeNS (thisArg: JsHeap.Value) (_namespaceUri: JsHeap.Value) (qualifiedName: JsHeap.Value) (value: JsHeap.Value) =
+            let attrName = namespacedAttributeName qualifiedName
+            let attrValue = domStringValue value
+            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
+            HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain attrValue) |> ignore
+            customElementMaybeAttributeChanged thisArg attrName oldValue attrValue |> ignore
             JsHeap.undefined()
 
         and elementGetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
             nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain name))
+
+        and elementGetAttributeNS (thisArg: JsHeap.Value) (_namespaceUri: JsHeap.Value) (localName: JsHeap.Value) =
+            nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain (namespacedAttributeName localName)))
 
         and elementGetAttributeNames (thisArg: JsHeap.Value) =
             attributeNamesArray (handleOf thisArg)
@@ -5105,8 +5413,18 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementHasAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
             JsHeap.bool (HostDom.hasAttribute (handleOf thisArg) (textChain name) <> 0L)
 
+        and elementHasAttributeNS (thisArg: JsHeap.Value) (_namespaceUri: JsHeap.Value) (localName: JsHeap.Value) =
+            JsHeap.bool (HostDom.hasAttribute (handleOf thisArg) (textChain (namespacedAttributeName localName)) <> 0L)
+
         and elementRemoveAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
             let attrName = lowerText name
+            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
+            HostDom.removeAttribute (handleOf thisArg) (textChain attrName) |> ignore
+            customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.null_()) |> ignore
+            JsHeap.undefined()
+
+        and elementRemoveAttributeNS (thisArg: JsHeap.Value) (_namespaceUri: JsHeap.Value) (localName: JsHeap.Value) =
+            let attrName = namespacedAttributeName localName
             let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
             HostDom.removeAttribute (handleOf thisArg) (textChain attrName) |> ignore
             customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.null_()) |> ignore
@@ -5178,8 +5496,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.stringLiteral ""
 
         and reflectedStringAttributeSetter (thisArg: JsHeap.Value) (attrName: JsHeap.Value) (value: JsHeap.Value) =
-            HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain value) |> ignore
-            value
+            let text = domStringValue value
+            HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain text) |> ignore
+            text
 
         and reflectedBoolAttributeGetter (thisArg: JsHeap.Value) (attrName: JsHeap.Value) =
             JsHeap.bool (HostDom.hasAttribute (handleOf thisArg) (textChain attrName) <> 0L)
@@ -5203,7 +5522,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             value
 
         and resolveUrlAttributeValue (rawValue: JsHeap.Value) =
-            let raw = JsHeap.toString rawValue
+            let raw = domStringValue rawValue
             let len = JsHeap.stringLength raw
             if len = 0L
                || stringValueStartsWith raw (JsHeap.stringLiteral "http://")
@@ -5242,10 +5561,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementSrcSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
             let previousText = reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src")
             let previousLinked = objectUrlTarget previousText
-            let text = JsHeap.toString value
-            reflectedStringAttributeSetter thisArg (JsHeap.stringLiteral "src") text |> ignore
+            let rawText = domStringValue value
+            let text = resolveUrlAttributeValue rawText
+            reflectedStringAttributeSetter thisArg (JsHeap.stringLiteral "src") rawText |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "currentSrc") text |> ignore
-            let linked = objectUrlTarget text
+            let linked = objectUrlTarget rawText
             if isMediaSource previousLinked && previousLinked <> linked then
                 JsHeap.hiddenSet previousLinked JsHeap.HiddenSlot.mediaSourceDetached (JsHeap.bool true) |> ignore
                 JsHeap.set previousLinked (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "closed") |> ignore
@@ -5258,6 +5578,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaPendingPlay = JsHeap.bool true then
                         HostDom.mediaPlay (handleOf thisArg) |> ignore
                 mediaSourceOpen linked |> ignore
+            else
+                let tag = lowerText (textFromChainAndRelease (HostDom.tagNameChain (handleOf thisArg)))
+                if stringValueEquals tag (JsHeap.stringLiteral "video") || stringValueEquals tag (JsHeap.stringLiteral "audio") then
+                    HostDom.mediaLoadSrc (handleOf thisArg) (textChain text) |> ignore
             text
 
         and elementHrefGetter (thisArg: JsHeap.Value) =
@@ -7630,9 +7954,17 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "Element.setAttribute")
             elementSetAttribute
         |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "setAttributeNS")
+            (JsHeap.nameLiteral "Element.setAttributeNS")
+            elementSetAttributeNS
+        |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "getAttribute")
             (JsHeap.nameLiteral "Element.getAttribute")
             elementGetAttribute
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getAttributeNS")
+            (JsHeap.nameLiteral "Element.getAttributeNS")
+            elementGetAttributeNS
         |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "getAttributeNames")
             (JsHeap.nameLiteral "Element.getAttributeNames")
@@ -7642,9 +7974,17 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "Element.hasAttribute")
             elementHasAttribute
         |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "hasAttributeNS")
+            (JsHeap.nameLiteral "Element.hasAttributeNS")
+            elementHasAttributeNS
+        |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "removeAttribute")
             (JsHeap.nameLiteral "Element.removeAttribute")
             elementRemoveAttribute
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "removeAttributeNS")
+            (JsHeap.nameLiteral "Element.removeAttributeNS")
+            elementRemoveAttributeNS
         |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "setStyle")
             (JsHeap.nameLiteral "Element.setStyle")
@@ -8789,6 +9129,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "structuredClone") (JsHeap.functionValue identity1 (JsHeap.nameLiteral "window.structuredClone")) |> ignore
         publish (JsHeap.nameLiteral "getComputedStyle") (JsHeap.functionValue windowGetComputedStyle (JsHeap.nameLiteral "window.getComputedStyle")) |> ignore
         publish (JsHeap.nameLiteral "crypto") (createCryptoObject()) |> ignore
+        publish (JsHeap.nameLiteral "trustedTypes") (createTrustedTypesObject()) |> ignore
         publish (JsHeap.nameLiteral "matchMedia") (JsHeap.functionValue windowMatchMedia (JsHeap.nameLiteral "window.matchMedia")) |> ignore
         publish (JsHeap.nameLiteral "ytcsi") (createYtcsiObject()) |> ignore
         publish (JsHeap.nameLiteral "Intl") (createIntlObject()) |> ignore
