@@ -522,7 +522,11 @@ let mutable private lastAwaitResumeDescriptorTotalMs = 0L
 let mutable private lastAwaitResumeDescriptorCodeSize = 0
 let mutable lastCodeBase : int64 = 0L
 let mutable lastLabelOffsets : Map<string, int> = Map.empty
+let private codeBlocksLock = obj()
 let allCodeBlocks = System.Collections.Generic.List<int64 * int * Map<string,int>>()
+
+let private codeBlockSnapshot () =
+    lock codeBlocksLock (fun () -> allCodeBlocks.ToArray())
 
 let awaitResumeDescriptorNodeCountsForTesting () =
     lastAwaitResumeDescriptorOriginalNodeCount, lastAwaitResumeDescriptorMaterializedNodeCount
@@ -593,9 +597,10 @@ let private getBaselineLazyCallbackDiscoveredPrefix () =
         | _ -> 32
 
 let private registerCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: Map<string, int>) =
-    lastCodeBase <- codeBase
-    lastLabelOffsets <- labelOffsets
-    allCodeBlocks.Add(codeBase, codeSize, labelOffsets)
+    lock codeBlocksLock (fun () ->
+        lastCodeBase <- codeBase
+        lastLabelOffsets <- labelOffsets
+        allCodeBlocks.Add(codeBase, codeSize, labelOffsets))
     match System.Environment.GetEnvironmentVariable("JS_DEBUG_ADDR") with
     | null
     | "" -> ()
@@ -620,7 +625,7 @@ let recordExternalCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: Map
 /// JS_PERFMAP support: flatten every registered code block into (symbolName,
 /// absoluteAddress) pairs so the perf symbol map can name generated JS code.
 let perfMapSymbols () : (string * int64) list =
-    [ for (codeBase, _, labels) in allCodeBlocks do
+    [ for (codeBase, _, labels) in codeBlockSnapshot () do
         for KeyValue(label, off) in labels do
             yield ("JS_" + label, codeBase + int64 off) ]
 
@@ -673,7 +678,7 @@ let findLabelForAddress (addr: int64) =
     let mutable bestBlockBase = 0L
     let mutable bestOffset = -1
     let mutable bestDelta = 0
-    for (codeBase, codeSize, labels) in allCodeBlocks do
+    for (codeBase, codeSize, labels) in codeBlockSnapshot () do
         let offset = int (addr - codeBase)
         if offset >= 0 && offset < codeSize then
             for KeyValue(label, labelOff) in labels do
@@ -691,7 +696,7 @@ let findFuncLabelForAddress (addr: int64) =
     let mutable bestBlockBase = 0L
     let mutable bestOffset = -1
     let mutable bestDelta = 0
-    for (codeBase, codeSize, labels) in allCodeBlocks do
+    for (codeBase, codeSize, labels) in codeBlockSnapshot () do
         let offset = int (addr - codeBase)
         if offset >= 0 && offset < codeSize then
             for KeyValue(label, labelOff) in labels do
