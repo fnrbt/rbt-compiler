@@ -3071,27 +3071,63 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let js_add_slow (a: Val) (b: Val) =
                 let tagA = a &&& 7
                 let tagB = b &&& 7
+                let mutable absA = 0L
+                let mutable htA = -1L
+                let mutable absB = 0L
+                let mutable htB = -1L
                 let mutable isStrA = 0L
                 let mutable isStrB = 0L
                 if tagA = 0 && a <> 0 then
-                    let mutable absA = toAbsolute a
-                    let mutable htA = int64 (JsString.tag (JsString.header absA))
+                    absA <- toAbsolute a
+                    htA <- int64 (JsString.tag (JsString.header absA))
                     while htA = 7L do
                         let fwdA = JsForwarding.forwarded (JsForwarding.header absA)
                         absA <- toAbsolute fwdA
                         htA <- int64 (JsString.tag (JsString.header absA))
                     if htA <> 0L then isStrA <- 1L
                 if tagB = 0 && b <> 0 then
-                    let mutable absB = toAbsolute b
-                    let mutable htB = int64 (JsString.tag (JsString.header absB))
+                    absB <- toAbsolute b
+                    htB <- int64 (JsString.tag (JsString.header absB))
                     while htB = 7L do
                         let fwdB = JsForwarding.forwarded (JsForwarding.header absB)
                         absB <- toAbsolute fwdB
                         htB <- int64 (JsString.tag (JsString.header absB))
                     if htB <> 0L then isStrB <- 1L
                 if isStrA = 1L || isStrB = 1L then
-                    let strA = js_add_value_to_string a
-                    let strB = js_add_value_to_string b
+                    let strA =
+                        if tagA = 0 && a <> 0 then
+                            if htA = 1L then absA
+                            elif htA = 0L then numToStr absA
+                            else js_add_value_to_string a
+                        elif tagA = 1 then
+                            js_add_smi_to_string a
+                        elif a = 5 then
+                            Str.open_ (Str.literal "true")
+                        elif a = 4 then
+                            Str.open_ (Str.literal "false")
+                        elif a = 2 then
+                            Str.open_ (Str.literal "null")
+                        elif a = 3 then
+                            Str.open_ (Str.literal "undefined")
+                        else
+                            Str.open_ (Str.literal "undefined")
+                    let strB =
+                        if tagB = 0 && b <> 0 then
+                            if htB = 1L then absB
+                            elif htB = 0L then numToStr absB
+                            else js_add_value_to_string b
+                        elif tagB = 1 then
+                            js_add_smi_to_string b
+                        elif b = 5 then
+                            Str.open_ (Str.literal "true")
+                        elif b = 4 then
+                            Str.open_ (Str.literal "false")
+                        elif b = 2 then
+                            Str.open_ (Str.literal "null")
+                        elif b = 3 then
+                            Str.open_ (Str.literal "undefined")
+                        else
+                            Str.open_ (Str.literal "undefined")
                     let lenA = Str.length strA
                     let lenB = Str.length strB
                     let newStr = Str.create (lenA + lenB)
@@ -3104,12 +3140,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if tagA = 1 then
                         fa <- FloatI.fromInt (int64 (decodeSmi a))
                     elif tagA = 0 && a <> 0 then
-                        let mutable absA = toAbsolute a
-                        let mutable htA = int64 (JsString.tag (JsString.header absA))
-                        while htA = 7L do
-                            let fwdA = JsForwarding.forwarded (JsForwarding.header absA)
-                            absA <- toAbsolute fwdA
-                            htA <- int64 (JsString.tag (JsString.header absA))
                         fa <- JsNumber.bits (JsNumber.header absA)
                     elif a = 5 then
                         fa <- FloatI.fromInt 1L
@@ -3120,12 +3150,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if tagB = 1 then
                         fb <- FloatI.fromInt (int64 (decodeSmi b))
                     elif tagB = 0 && b <> 0 then
-                        let mutable absB = toAbsolute b
-                        let mutable htB = int64 (JsString.tag (JsString.header absB))
-                        while htB = 7L do
-                            let fwdB = JsForwarding.forwarded (JsForwarding.header absB)
-                            absB <- toAbsolute fwdB
-                            htB <- int64 (JsString.tag (JsString.header absB))
                         fb <- JsNumber.bits (JsNumber.header absB)
                     elif b = 5 then
                         fb <- FloatI.fromInt 1L
