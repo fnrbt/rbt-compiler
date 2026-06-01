@@ -6616,16 +6616,127 @@ let private emitSmiSmiLtFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit
 let private emitSmiSmiLeFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
     emitSmiSmiCompareFastPath setle buf recordSlowPatch
 
-/// Emit a Smi===Smi fast path. Returns jsTrue if RDI==RSI, jsFalse otherwise.
-/// This only applies when both operands are Smi (or both are immediate non-
-/// heap values with the same tag pattern); the slow path handles strings and
-/// heap numbers where bit-equality is too coarse.
-let private emitSmiSmiStrictEqFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
-    emitSmiSmiTagCheck buf recordSlowPatch
-    buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX)
+/// Conservative strict-equality fast path.  Strings and heap numbers still go
+/// to the slow builtin because strings compare by contents and numbers need
+/// NaN/+0/-0 handling; immediate values and object identity can be decided here.
+let private emitStrictEqFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    let truePatches = ResizeArray<int>()
+    let falsePatches = ResizeArray<int>()
+    let jmpTo (patches: ResizeArray<int>) =
+        buf.Emit(X64.jmpRel32 0)
+        patches.Add(buf.Position - 4)
+
+    // Stack slots store compressed 32-bit JS values; upper halves can be stale
+    // when a producer used a 32-bit store. Normalize before comparing or adding
+    // the heap base.
+    buf.Emit(X64.truncate32 Reg.RDI)
+    buf.Emit(X64.truncate32 Reg.RSI)
+
     buf.Emit(X64.cmpRegReg32 Reg.RDI Reg.RSI)
-    buf.Emit(sete Reg.RAX)
-    buf.Emit(X64.orImm32 Reg.RAX 4)
+    buf.Emit(X64.jneRel32 0)
+    let jneNotSamePatch = buf.Position - 4
+
+    // Same bits: true for immediates and same heap object/string.  Same heap
+    // number can be NaN, so leave that one to the slow path.
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 0)
+    buf.Emit(X64.jneRel32 0)
+    truePatches.Add(buf.Position - 4)
+    buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
+    buf.Emit(X64.jeRel32 0)
+    truePatches.Add(buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RAX 0)
+    buf.Emit(andImm32 Reg.RCX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
+    jmpTo truePatches
+
+    let notSamePos = buf.Position
+    patchRel32 buf jneNotSamePatch notSamePos
+
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)                    // tagA
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RSI)
+    buf.Emit(andImm32 Reg.RCX 7)                    // tagB
+    buf.Emit(X64.cmpRegReg32 Reg.RAX Reg.RCX)
+    buf.Emit(X64.jeRel32 0)
+    let jeSameTagPatch = buf.Position - 4
+
+    // Different tags are false except Smi-vs-heap-number, which needs the
+    // numeric slow path to decide e.g. 1 === 1.0.
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    buf.Emit(X64.jneRel32 0)
+    let jneTagANotSmiPatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
+    jmpTo falsePatches
+
+    let tagANotSmiPos = buf.Position
+    patchRel32 buf jneTagANotSmiPatch tagANotSmiPos
+    buf.Emit(X64.cmpImm32 Reg.RAX 0)
+    buf.Emit(X64.jneRel32 0)
+    let jneTagANotHeapPatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
+    jmpTo falsePatches
+    let tagANotHeapPos = buf.Position
+    patchRel32 buf jneTagANotHeapPatch tagANotHeapPos
+    jmpTo falsePatches
+
+    let sameTagPos = buf.Position
+    patchRel32 buf jeSameTagPatch sameTagPos
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    buf.Emit(X64.jeRel32 0)
+    falsePatches.Add(buf.Position - 4)
+    buf.Emit(X64.cmpImm32 Reg.RAX 0)
+    buf.Emit(X64.jneRel32 0)
+    falsePatches.Add(buf.Position - 4)
+
+    // Different heap references.  Forwarded pointers, strings, and numbers
+    // need slow handling; other heap values compare by identity and are false.
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RDX 0)
+    buf.Emit(andImm32 Reg.RDX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RDX 7)
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RSI)
+    buf.Emit(X64.addRegReg Reg.R10 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R10 0)
+    buf.Emit(andImm32 Reg.R10 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.R10 7)
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.cmpRegReg32 Reg.RDX Reg.R10)
+    buf.Emit(X64.jneRel32 0)
+    falsePatches.Add(buf.Position - 4)
+    buf.Emit(X64.cmpImm32 Reg.RDX 0)
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.cmpImm32 Reg.RDX 1)
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
+    jmpTo falsePatches
+
+    let truePos = buf.Position
+    for p in truePatches do patchRel32 buf p truePos
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkBool true)))
+    buf.Emit(X64.jmpRel32 0)
+    let doneFromTruePatch = buf.Position - 4
+
+    let falsePos = buf.Position
+    for p in falsePatches do patchRel32 buf p falsePos
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkBool false)))
+
+    let donePos = buf.Position
+    patchRel32 buf doneFromTruePatch donePos
 
 /// Smi & Smi: a = (av<<3)|1, b = (bv<<3)|1.  a & b = ((av&bv)<<3) | 1,
 /// already the right encoding.
@@ -6924,10 +7035,10 @@ let private binaryBuiltinSmiFastPath = function
     | "js_sub_slow"
     | "js_sub_slow_runtime" -> Some emitSmiSmiSubFastPath
     | "jsLessThan"   -> Some emitSmiSmiLtFastPath
-    | "strictEqual"  -> Some emitSmiSmiStrictEqFastPath
+    | "strictEqual"  -> Some emitStrictEqFastPath
     // For two smis, `==`/`!=` are identical to `===`/`!==` (both numeric value
     // compare; smis are never NaN). Non-smi operands fall through to loose_eq.
-    | "loose_eq"     -> Some emitSmiSmiStrictEqFastPath
+    | "loose_eq"     -> Some (emitSmiSmiCompareFastPath sete)
     | "js_bitand"    -> Some emitSmiSmiBitAndFastPath
     | "js_bitor"     -> Some emitSmiSmiBitOrFastPath
     | "js_bitxor"    -> Some emitSmiSmiBitXorFastPath
