@@ -4072,32 +4072,25 @@ let private compileNamedReadICWord (jit: JitCompiler) =
 
     let emitOwnDynMapEntryHit entry =
         let dynMissPatches = ResizeArray<int>()
+        let dynHashProbePatches = ResizeArray<int>()
 
-        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R8 objDynMapRefDisp)
-        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 objDynMapRefDisp)
+        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
         buf.Emit(X64.jeRel32 0)
         dynMissPatches.Add(buf.Position - 4)
-        buf.Emit(X64.movRegReg Reg.R11 Reg.RDX)
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
         buf.Emit(andImm32 Reg.R11 7)
         buf.Emit(X64.jneRel32 0)
         dynMissPatches.Add(buf.Position - 4)
 
-        buf.Emit(X64.addRegReg Reg.RDX Reg.R14)                // RDX = dyn-map abs
-        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 0)
+        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)                // RAX = dyn-map abs
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RAX 0)
         buf.Emit(andImm32 Reg.R11 0xFF)
         buf.Emit(X64.cmpImm32 Reg.R11 dynMapTag)
         buf.Emit(X64.jneRel32 0)
         dynMissPatches.Add(buf.Position - 4)
 
-        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 (entryByteOffset entry)) // cached bucket pair index
-        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX dynMapCapacitySmiDisp)
-        buf.Emit(X64.shrImm Reg.R11 3)
-        buf.Emit(X64.shlImm Reg.R11 1)
-        buf.Emit(X64.cmpRegReg Reg.RCX Reg.R11)
-        buf.Emit(X64.jgeRel32 0)
-        dynMissPatches.Add(buf.Position - 4)
-
-        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RDX dynMapBucketsDisp)
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RAX dynMapBucketsDisp)
         buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
         buf.Emit(X64.jeRel32 0)
         dynMissPatches.Add(buf.Position - 4)
@@ -4119,12 +4112,54 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         dynMissPatches.Add(buf.Position - 4)
 
         buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 ((entryShapeOffset entry) + 4))
+        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 (entryByteOffset entry)) // cached bucket pair index
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RAX dynMapCapacitySmiDisp)
+        buf.Emit(X64.shrImm Reg.R11 3)
+        buf.Emit(X64.shlImm Reg.R11 1)
+        buf.Emit(X64.cmpRegReg Reg.RCX Reg.R11)
+        buf.Emit(X64.jgeRel32 0)
+        dynHashProbePatches.Add(buf.Position - 4)
+
         buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RDX Reg.RCX 4 arrayDataDisp)
         buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
         buf.Emit(X64.jneRel32 0)
-        dynMissPatches.Add(buf.Position - 4)
+        dynHashProbePatches.Add(buf.Position - 4)
         buf.Emit(X64.addImm32 Reg.RCX 1)
         buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RCX 4 arrayDataDisp)
+        buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.R13 8)
+        buf.Emit(X64.ret())
+
+        let hashProbePos = buf.Position
+        for patch in dynHashProbePatches do
+            patchRel32 buf patch hashProbePos
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX dynMapCapacitySmiDisp)
+        buf.Emit(X64.shrImm Reg.RAX 3)
+        buf.Emit(X64.subImm32 Reg.RAX 1)                  // RAX = bucket mask
+        buf.Emit(movRegMemDisp8 Reg.RCX Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
+        buf.Emit(andRegReg Reg.RCX Reg.RAX)               // RCX = bucket index
+        let probeLoopPos = buf.Position
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
+        buf.Emit(X64.shlImm Reg.R11 1)                    // pair index = bucket * 2
+        buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RDX Reg.R11 4 arrayDataDisp)
+        buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
+        buf.Emit(X64.jeRel32 0)
+        let jeHashKeyFoundPatch = buf.Position - 4
+        buf.Emit(X64.addImm32 Reg.RCX 1)
+        buf.Emit(andRegReg Reg.RCX Reg.RAX)
+        buf.Emit(X64.jmpRel32 (probeLoopPos - (buf.Position + 5)))
+        let hashKeyFoundPos = buf.Position
+        patchRel32 buf jeHashKeyFoundPatch hashKeyFoundPos
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
+        buf.Emit(X64.shlImm Reg.R11 1)
+        buf.Emit(X64.addImm32 Reg.R11 1)
+        buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.R11 4 arrayDataDisp)
         buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
         buf.Emit(X64.jeRel32 0)
         dynMissPatches.Add(buf.Position - 4)
@@ -4562,32 +4597,25 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
 
     let emitOwnDynMapEntryHit entry =
         let dynMissPatches = ResizeArray<int>()
+        let dynHashProbePatches = ResizeArray<int>()
 
-        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R8 objDynMapRefDisp)
-        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 objDynMapRefDisp)
+        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
         buf.Emit(X64.jeRel32 0)
         dynMissPatches.Add(buf.Position - 4)
-        buf.Emit(X64.movRegReg Reg.R11 Reg.RDX)
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
         buf.Emit(andImm32 Reg.R11 7)
         buf.Emit(X64.jneRel32 0)
         dynMissPatches.Add(buf.Position - 4)
 
-        buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
-        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 0)
+        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RAX 0)
         buf.Emit(andImm32 Reg.R11 0xFF)
         buf.Emit(X64.cmpImm32 Reg.R11 dynMapTag)
         buf.Emit(X64.jneRel32 0)
         dynMissPatches.Add(buf.Position - 4)
 
-        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 (entryByteOffset entry))
-        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX dynMapCapacitySmiDisp)
-        buf.Emit(X64.shrImm Reg.R11 3)
-        buf.Emit(X64.shlImm Reg.R11 1)
-        buf.Emit(X64.cmpRegReg Reg.RCX Reg.R11)
-        buf.Emit(X64.jgeRel32 0)
-        dynMissPatches.Add(buf.Position - 4)
-
-        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RDX dynMapBucketsDisp)
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RAX dynMapBucketsDisp)
         buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
         buf.Emit(X64.jeRel32 0)
         dynMissPatches.Add(buf.Position - 4)
@@ -4609,12 +4637,52 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         dynMissPatches.Add(buf.Position - 4)
 
         buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 ((entryShapeOffset entry) + 4))
+        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 (entryByteOffset entry))
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RAX dynMapCapacitySmiDisp)
+        buf.Emit(X64.shrImm Reg.R11 3)
+        buf.Emit(X64.shlImm Reg.R11 1)
+        buf.Emit(X64.cmpRegReg Reg.RCX Reg.R11)
+        buf.Emit(X64.jgeRel32 0)
+        dynHashProbePatches.Add(buf.Position - 4)
+
         buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RDX Reg.RCX 4 arrayDataDisp)
         buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
         buf.Emit(X64.jneRel32 0)
-        dynMissPatches.Add(buf.Position - 4)
+        dynHashProbePatches.Add(buf.Position - 4)
         buf.Emit(X64.addImm32 Reg.RCX 1)
         buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RCX 4 arrayDataDisp)
+        buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        emitResultWithReceiver ()
+
+        let hashProbePos = buf.Position
+        for patch in dynHashProbePatches do
+            patchRel32 buf patch hashProbePos
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX dynMapCapacitySmiDisp)
+        buf.Emit(X64.shrImm Reg.RAX 3)
+        buf.Emit(X64.subImm32 Reg.RAX 1)
+        buf.Emit(movRegMemDisp8 Reg.RCX Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
+        buf.Emit(andRegReg Reg.RCX Reg.RAX)
+        let probeLoopPos = buf.Position
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
+        buf.Emit(X64.shlImm Reg.R11 1)
+        buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RDX Reg.R11 4 arrayDataDisp)
+        buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
+        buf.Emit(X64.jeRel32 0)
+        let jeHashKeyFoundPatch = buf.Position - 4
+        buf.Emit(X64.addImm32 Reg.RCX 1)
+        buf.Emit(andRegReg Reg.RCX Reg.RAX)
+        buf.Emit(X64.jmpRel32 (probeLoopPos - (buf.Position + 5)))
+        let hashKeyFoundPos = buf.Position
+        patchRel32 buf jeHashKeyFoundPatch hashKeyFoundPos
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
+        buf.Emit(X64.shlImm Reg.R11 1)
+        buf.Emit(X64.addImm32 Reg.R11 1)
+        buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.R11 4 arrayDataDisp)
         buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
         buf.Emit(X64.jeRel32 0)
         dynMissPatches.Add(buf.Position - 4)
