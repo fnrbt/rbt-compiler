@@ -5057,6 +5057,12 @@ let private compileGlobalBindingReadWord (jit: JitCompiler) =
 let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
+    let objDynMapRefDisp = int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
+    let dynMapCapacitySmiDisp = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapCapacitySmi
+    let dynMapBucketsDisp = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapBuckets
+    let arrayDataDisp = sbyte Js.QuoteLang.TypedPtr.Offsets.ArrayData
+    let dynMapTag = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let largeArrayLengthSentinel = int32 Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
     if icSlowGetAddr = 0L then
         failwith "BaselineV4 global IC: ic_slow_get not yet compiled"
 
@@ -5072,23 +5078,140 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
     buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
-    // Shape ID at [R8+4] vs cached at [R9+8].
+    // Shape ID at [R8+4] vs cached at [R9+8].  Entry0 may also be an
+    // own dynamic-map entry; those are valid even after a global shape miss.
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
     buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 8)
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.RDX)
-    buf.Emit(X64.jneRel32 0)
-    let jneShapeMissPatch = buf.Position - 4
-    // ProtoValidity at [R9+20] must be 0 (own property; globalThis own props are typical).
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry0Patch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 20)
+    buf.Emit(X64.cmpImm32 Reg.RDX ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeDynMapShapeMissPatch = buf.Position - 4
+    buf.Emit(X64.jmpRel32 0)
+    let jmpShapeMissSlowPatch = buf.Position - 4
+
+    let entry0Pos = buf.Position
+    patchRel32 buf jeEntry0Patch entry0Pos
+    // ProtoValidity at [R9+20] must be 0 (own shape property) or the
+    // dynamic-map sentinel.
     buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 20)
     buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-    buf.Emit(X64.jneRel32 0)
-    let jneNotOwnPatch = buf.Position - 4
+    buf.Emit(X64.jeRel32 0)
+    let jeOwnShapePatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RDX ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeDynMapPatch = buf.Position - 4
+    buf.Emit(X64.jmpRel32 0)
+    let jmpNotOwnSlowPatch = buf.Position - 4
+
     // Fast hit: load value at props+(byteOffset-4), push to stack, return.
+    let ownShapePos = buf.Position
+    patchRel32 buf jeOwnShapePatch ownShapePos
     buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 16)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
     buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
     buf.Emit(X64.subImm32 Reg.RDX 4)
     buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    let dynMissPatches = ResizeArray<int>()
+    let dynHashProbePatches = ResizeArray<int>()
+    let dynMapPos = buf.Position
+    patchRel32 buf jeDynMapShapeMissPatch dynMapPos
+    patchRel32 buf jeDynMapPatch dynMapPos
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 objDynMapRefDisp)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    buf.Emit(X64.jeRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
+    buf.Emit(andImm32 Reg.R11 7)
+    buf.Emit(X64.jneRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)                // RAX = dyn-map abs
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RAX 0)
+    buf.Emit(andImm32 Reg.R11 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.R11 dynMapTag)
+    buf.Emit(X64.jneRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RAX dynMapBucketsDisp)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jeRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.R11 Reg.RDX)
+    buf.Emit(andImm32 Reg.R11 7)
+    buf.Emit(X64.jneRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+    buf.Emit(X64.addRegReg Reg.RDX Reg.R14)                // RDX = bucket array abs
+
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 0)
+    buf.Emit(X64.movRegReg Reg.R10 Reg.R11)
+    buf.Emit(andImm32 Reg.R10 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.R10 4)
+    buf.Emit(X64.jneRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+    buf.Emit(X64.shrImm Reg.R11 16)
+    buf.Emit(X64.cmpImm32 Reg.R11 largeArrayLengthSentinel)
+    buf.Emit(X64.jeRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+
+    buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 12)          // cached key pointer
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 16)          // cached bucket pair index
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RAX dynMapCapacitySmiDisp)
+    buf.Emit(X64.shrImm Reg.R11 3)
+    buf.Emit(X64.shlImm Reg.R11 1)
+    buf.Emit(X64.cmpRegReg Reg.RCX Reg.R11)
+    buf.Emit(X64.jgeRel32 0)
+    dynHashProbePatches.Add(buf.Position - 4)
+
+    buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RDX Reg.RCX 4 arrayDataDisp)
+    buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
+    buf.Emit(X64.jneRel32 0)
+    dynHashProbePatches.Add(buf.Position - 4)
+    buf.Emit(X64.addImm32 Reg.RCX 1)
+    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RCX 4 arrayDataDisp)
+    buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+    buf.Emit(X64.jeRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    let hashProbePos = buf.Position
+    for patch in dynHashProbePatches do
+        patchRel32 buf patch hashProbePos
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX dynMapCapacitySmiDisp)
+    buf.Emit(X64.shrImm Reg.RAX 3)
+    buf.Emit(X64.subImm32 Reg.RAX 1)                       // RAX = bucket mask
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
+    buf.Emit(andRegReg Reg.RCX Reg.RAX)                    // RCX = bucket index
+    let probeLoopPos = buf.Position
+    buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
+    buf.Emit(X64.shlImm Reg.R11 1)
+    buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RDX Reg.R11 4 arrayDataDisp)
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
+    buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
+    buf.Emit(X64.jeRel32 0)
+    let jeHashKeyFoundPatch = buf.Position - 4
+    buf.Emit(X64.addImm32 Reg.RCX 1)
+    buf.Emit(andRegReg Reg.RCX Reg.RAX)
+    buf.Emit(X64.jmpRel32 (probeLoopPos - (buf.Position + 5)))
+    let hashKeyFoundPos = buf.Position
+    patchRel32 buf jeHashKeyFoundPatch hashKeyFoundPos
+    buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
+    buf.Emit(X64.shlImm Reg.R11 1)
+    buf.Emit(X64.addImm32 Reg.R11 1)
+    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.R11 4 arrayDataDisp)
+    buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+    buf.Emit(X64.jeRel32 0)
+    dynMissPatches.Add(buf.Position - 4)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -5099,11 +5222,13 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     // ordinary named reads; accessor globals still return the getter sentinel
     // and are invoked below.
     let slowPos = buf.Position
-    patchRel32 buf jneShapeMissPatch slowPos
-    patchRel32 buf jneNotOwnPatch slowPos
-    // Set CurrentNameSymbol and call ic_slow_get(obj=rdi, propHash=rsi,
-    // icSlotAddr=rdx). RDI is still the globalThis offset loaded above.
-    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    patchRel32 buf jmpShapeMissSlowPatch slowPos
+    patchRel32 buf jmpNotOwnSlowPatch slowPos
+    for patch in dynMissPatches do
+        patchRel32 buf patch slowPos
+    // Call ic_slow_get(obj=rdi, propHash=rsi, icSlotAddr=rdx). RDI is still
+    // the globalThis offset loaded above; CurrentNameSymbol was set before the
+    // fast path and must not be recovered from clobbered scratch registers.
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
     buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
