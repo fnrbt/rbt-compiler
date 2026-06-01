@@ -2075,6 +2075,11 @@ let private allocNamedReadICSlot (name: string) : int64 =
 let private allocNamedWriteICSlot (name: string) : int64 =
     allocNamedICSlot name
 
+let private allocDynamicReadICSlot () : int64 =
+    let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+    allNamedICSlots.Add addr
+    addr
+
 /// Invalidate all monomorphic IC slots — called when the world is reset
 /// (JS_RUNTEST_RESET_WORLD, navigation) since shape IDs get re-used and a
 /// cached shape ID from the previous world can spuriously match a different
@@ -5652,6 +5657,7 @@ let private compileGlobalNamedWriteWord (jit: JitCompiler) =
 
 let private compilePropertyReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
+    let computedStringDynMapICSlotAddr = allocDynamicReadICSlot()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
     buf.Emit(X64.addImm32 Reg.R10 4)
@@ -5778,9 +5784,11 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(X64.cmpImm32 Reg.RCX 1)
     jumpGenericGetIfNotEqual ()
 
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 computedStringDynMapICSlotAddr))
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 16 2 "baseline_named_get"
+    emitRootedRawBuiltinCall buf 16 3 "computed_string_dynmap_get_ic"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitInvokeAccessorGetterIfNeeded buf 16
     buf.Emit(X64.jmpRel32 0)
     let namedGetDonePatch = buf.Position - 4
 

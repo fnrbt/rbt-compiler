@@ -5522,6 +5522,233 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "objDynMapGet" quot.Raw
 
+/// Computed string reads (`obj[key]` where key is a runtime string) cannot use
+/// normal named shape IC entries because one call site can see many different
+/// keys. Cache only own dynamic-map hits, where the runtime key is validated
+/// against the cached bucket key before returning.
+let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let flagsOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
+    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
+    let icDataBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICDataBase"))
+    let icSlotCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICSlotCount"))
+    let icDataSlotSize = int64 ICDataSlotSize
+    let icEntryCountOffset = 0L
+    let icStateOffset = 4L
+    let icEntry0Offset = 8L
+    let icEntrySize = 16L
+    let icEntryShapeIdOffset = 0L
+    let icEntryPairIndexOffset = 8L
+    let icEntryProtoOffset = 12L
+    let icNameStrOffset = int64 ICDataNameStrOffset
+    let icNameMagicOffset = int64 ICDataNameMagicOffset
+    let icPropHashOffset = int64 ICDataPropHashOffset
+    let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
+    let protoHash = hashPropertyName "__proto__"
+
+    let quot = <@
+        fun (obj: int64) (keyStr: int64) (icDataAddr: int64) ->
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let hb = load64i(ctxAddr + heapBaseOffset)
+                    let mutable live = bits
+                    let mutable abs = live + hb
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    while tag = 7L do
+                        live <- int64 (load32i(abs + 4L))
+                        abs <- live + hb
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    live
+
+            let stringHash (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                let len = Str.length s
+                let mutable i = 0L
+                let mutable h = ~~~0x340d631b7bdddcdaL
+                while i < len do
+                    h <- (h ^^^ (Str.get s i)) * 0x100000001b3L
+                    i <- i + 1L
+                h
+
+            let stringEquals (aBits: int64) (bBits: int64) =
+                let aLive = normalizeHeapBits aBits
+                let bLive = normalizeHeapBits bBits
+                if aLive = bLive then
+                    true
+                elif aLive = 0L || bLive = 0L || (aLive &&& 7L) <> 0L || (bLive &&& 7L) <> 0L then
+                    false
+                else
+                    let hb = load64i(ctxAddr + heapBaseOffset)
+                    let aAbs = aLive + hb
+                    let bAbs = bLive + hb
+                    let aTag = int64 (load32i aAbs) &&& 0xFFL
+                    let bTag = int64 (load32i bAbs) &&& 0xFFL
+                    if aTag <> 1L || bTag <> 1L then
+                        false
+                    else
+                        let a = Str.open_ (int32 aLive)
+                        let b = Str.open_ (int32 bLive)
+                        let len = Str.length a
+                        if len <> Str.length b then
+                            false
+                        else
+                            let mutable i = 0L
+                            let mutable ok = true
+                            while i < len && ok do
+                                if Str.get a i <> Str.get b i then ok <- false
+                                i <- i + 1L
+                            ok
+
+            let liveKey = normalizeHeapBits keyStr
+            if liveKey = 0L || (liveKey &&& 7L) <> 0L then
+                obj_get_by_name obj keyStr
+            else
+                let hb = load64i(ctxAddr + heapBaseOffset)
+                let keyAbs = liveKey + hb
+                if (int64 (load32i keyAbs) &&& 0xFFL) <> 1L then
+                    obj_get_by_name obj liveKey
+                else
+                    let propHash = stringHash liveKey
+                    let icDataBase = load64i(ctxAddr + icDataBaseOffset)
+                    let icSlotCount = load64i(ctxAddr + icSlotCountOffset)
+                    let icDataEnd = icDataBase + icSlotCount * icDataSlotSize
+                    let icAddrOk =
+                        if icDataAddr >= icDataBase && (icDataAddr + icDataSlotSize) <= icDataEnd then 1L else 0L
+                    if icAddrOk <> 0L then
+                        store32i(icDataAddr + icNameStrOffset) (int32 liveKey) |> ignore
+                        store32i(icDataAddr + icNameMagicOffset) 0x344E4943 |> ignore
+                        store64i(icDataAddr + icPropHashOffset) propHash |> ignore
+
+                    store64i(ctxAddr + currentNameSymbolOffset) (name_symbol_try_find_by_string liveKey) |> ignore
+
+                    let liveObj = normalizeHeapBits obj
+                    if liveObj = 0L || (liveObj &&& 7L) <> 0L then
+                        obj_get_by_name obj liveKey
+                    else
+                        let objAbs = liveObj + hb
+                        let objTag = int64 (load32i objAbs) &&& 0xFFL
+                        if objTag <> 2L || propHash = protoHash then
+                            obj_get_by_name liveObj liveKey
+                        else
+                            let shapeId = int64 (load32i(objAbs + 4L))
+                            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                            let descHdr = shapeTableBase + (shapeId >>> 8) * shapeDescSize
+                            let shapeFlags = int64 (load32i(descHdr + flagsOffset))
+                            if (shapeFlags &&& 2L) <> 0L then
+                                obj_get_by_name liveObj liveKey
+                            else
+                                let objHdr = ptr<JsObjectHeader> objAbs
+                                let tryCachedDynMap () =
+                                    let mutable found = 0L
+                                    let mutable result = 3L
+                                    if icAddrOk <> 0L then
+                                        let mutable entryCount = int64 (load32i(icDataAddr + icEntryCountOffset))
+                                        if entryCount < 0L || entryCount > 4L then entryCount <- 0L
+                                        let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                                        if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                                            let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                            let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                            if mapTag = dynMapTag then
+                                                let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                                                let buckets = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                                let mutable i = 0L
+                                                while i < entryCount && found = 0L do
+                                                    let entry = icDataAddr + icEntry0Offset + i * icEntrySize
+                                                    let entryProto = int64 (load32i(entry + icEntryProtoOffset))
+                                                    let entryShape = load64i(entry + icEntryShapeIdOffset) &&& 0xFFFFFFFFL
+                                                    if entryProto = ownDynMapICGuardId && entryShape = (shapeId &&& 0xFFFFFFFFL) then
+                                                        let pairIndex = int64 (load32i(entry + icEntryPairIndexOffset))
+                                                        if pairIndex >= 0L && pairIndex + 1L < cap * 2L then
+                                                            let bucketKey = int64 (Arr.get buckets pairIndex)
+                                                            if bucketKey <> 0L && stringEquals liveKey bucketKey then
+                                                                let bucketValue = int64 (Arr.get buckets (pairIndex + 1L))
+                                                                if bucketValue <> 7L then
+                                                                    store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                                                                    result <- normalizeHeapBits bucketValue
+                                                                    found <- 1L
+                                                    i <- i + 1L
+                                    if found <> 0L then result else 0x7L
+
+                                let cacheOwnDynMap (pairIndex: int64) =
+                                    if icAddrOk <> 0L && pairIndex >= 0L then
+                                        let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                                        if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                                            let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                            let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                            if mapTag = dynMapTag then
+                                                let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                                                if pairIndex + 1L < cap * 2L then
+                                                    let buckets = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                                    writeBarrier (ptr<JsArrayHeader> buckets) liveKey
+                                                    Arr.set buckets pairIndex (int32 liveKey)
+
+                                                    let packedShapeId =
+                                                        (shapeId &&& 0xFFFFFFFFL) ||| ((liveKey &&& 0xFFFFFFFFL) <<< 32)
+                                                    let mutable entryCount = int64 (load32i(icDataAddr + icEntryCountOffset))
+                                                    if entryCount < 0L || entryCount > 4L then entryCount <- 0L
+                                                    let mutable foundIndex = -1L
+                                                    let mutable scanIndex = 0L
+                                                    while scanIndex < entryCount && foundIndex < 0L do
+                                                        let scan = icDataAddr + icEntry0Offset + scanIndex * icEntrySize
+                                                        let scanPacked = load64i(scan + icEntryShapeIdOffset)
+                                                        let scanPair = int64 (load32i(scan + icEntryPairIndexOffset))
+                                                        let scanProto = int64 (load32i(scan + icEntryProtoOffset))
+                                                        if scanProto = ownDynMapICGuardId
+                                                           && (scanPacked &&& 0xFFFFFFFFL) = (shapeId &&& 0xFFFFFFFFL)
+                                                           && scanPair = pairIndex then
+                                                            foundIndex <- scanIndex
+                                                        scanIndex <- scanIndex + 1L
+
+                                                    if foundIndex <> 0L then
+                                                        let mutable shiftIndex =
+                                                            if foundIndex > 0L then foundIndex
+                                                            elif entryCount < 4L then entryCount
+                                                            else 3L
+                                                        while shiftIndex > 0L do
+                                                            let dst = icDataAddr + icEntry0Offset + shiftIndex * icEntrySize
+                                                            let src = icDataAddr + icEntry0Offset + (shiftIndex - 1L) * icEntrySize
+                                                            store64i dst (load64i src) |> ignore
+                                                            store32i(dst + 8L) (load32i(src + 8L)) |> ignore
+                                                            store32i(dst + 12L) (load32i(src + 12L)) |> ignore
+                                                            shiftIndex <- shiftIndex - 1L
+                                                        if foundIndex < 0L && entryCount < 4L then
+                                                            entryCount <- entryCount + 1L
+                                                            store32i(icDataAddr + icEntryCountOffset) (int32 entryCount) |> ignore
+
+                                                    let entry0 = icDataAddr + icEntry0Offset
+                                                    store64i entry0 packedShapeId |> ignore
+                                                    store32i(entry0 + 8L) (int32 pairIndex) |> ignore
+                                                    store32i(entry0 + 12L) (int32 ownDynMapICGuardId) |> ignore
+                                                    let state =
+                                                        if entryCount <= 0L then 0L
+                                                        elif entryCount = 1L then 1L
+                                                        elif entryCount < 4L then 2L
+                                                        else 3L
+                                                    store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
+
+                                let cached = tryCachedDynMap()
+                                if cached <> 0x7L then
+                                    cached
+                                else
+                                    let ownShape = objGetShapeOwn objAbs propHash liveObj liveKey
+                                    if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
+                                        ownShape
+                                    else
+                                        let ownDyn = objDynMapGet liveObj liveKey
+                                        if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
+                                            cacheOwnDynMap (load64i dynMapGetLastPairIndexCounterAddr)
+                                            ownDyn
+                                        else
+                                            obj_get_by_name liveObj liveKey
+    @>
+    defineBuiltin "computed_string_dynmap_get_ic" quot.Raw
+
 let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let allocPtrOffset = 0L

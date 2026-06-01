@@ -10230,6 +10230,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjGetByHashBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createNameSymbolTryFindByStringBuiltin ctxAddr) 1 |> ignore
     let objGetByNameAddr = compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2
+    compileSingleBuiltin jit (createComputedStringDynMapGetICBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createDynPropSetBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetByValBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createJsInBuiltin ctxAddr) 2 |> ignore
