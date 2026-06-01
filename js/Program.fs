@@ -2562,6 +2562,9 @@ let testLevel19() =
     test "OptChain null" "var o = null; o?.x" "undefined"
     test "OptChain undefined" "var o = undefined; o?.x" "undefined"
     test "OptChain combo" "var o = null; o?.x ?? 99" "99"
+    test "OptChain tail null" "var o = null; o?.x.y" "undefined"
+    test "OptChain tail undefined" "var o = {}; o.x?.y.z" "undefined"
+    test "OptChain youtube itag tail" "var s = {Z:{N:undefined,C:{info:{itag:22}}}}; (Number(s.Z.N?.info.itag)||0) + ':' + (Number(s.Z.C?.info.itag)||0)" "0:22"
     // For-of (array iteration via indexed loop - for-of now uses iterator protocol)
     test "For-of sum" "var arr = [1, 2, 3]; var s = 0; for (var i = 0; i < arr.length; i++) { s = s + arr[i]; } s" "6"
     test "For-of let" "var arr = [10, 20]; var s = 0; for (var i = 0; i < arr.length; i++) { var x = arr[i]; s = s + x; } s" "30"
@@ -4191,6 +4194,8 @@ let testLevel50() =
     test "opt chain null" "var o = {a: null}; o?.a?.b" "undefined"
     // Optional chaining - undefined root
     test "opt chain undef" "var o = undefined; o?.a?.b" "undefined"
+    test "opt chain guarded tail" "var o = {a: null}; o.a?.b.c" "undefined"
+    test "opt call guarded tail" "var o = {m: null}; o.m?.().x" "undefined"
     // Minified ternary with decimal literals must not lex as optional chaining
     test "ternary decimal no optchain" "var x = true; x?.5:.25" "0.5"
     test "ternary decimal no optchain false" "var x = false; x?.5:.25" "0.25"

@@ -925,7 +925,78 @@ and private parseCall state =
                 | SLabel(label, body) -> SLabel(label, rs body)
                 | SExport(ExportDecl decl) -> SExport(ExportDecl(rs decl))
                 | _ -> stmt
+            let rec consumePlainPostfixTail current =
+                match peek state with
+                | TLParen ->
+                    let args = parseCallArgs()
+                    consumePlainPostfixTail (ECall(current, args))
+                | TDot ->
+                    advance state |> ignore
+                    let tok = advance state
+                    let next =
+                        match tok with
+                        | TPrivateIdent name -> EIndex(current, resolvePrivateIdent name)
+                        | _ ->
+                            let prop =
+                                match tok with
+                                | TIdent p -> Some p
+                                | TReturn -> Some "return"
+                                | TDelete -> Some "delete"
+                                | TNew -> Some "new"
+                                | TThis -> Some "this"
+                                | TTypeOf -> Some "typeof"
+                                | TVoid -> Some "void"
+                                | TVar -> Some "var"
+                                | TLet -> Some "let"
+                                | TConst -> Some "const"
+                                | TFunction -> Some "function"
+                                | TIf -> Some "if"
+                                | TElse -> Some "else"
+                                | TWhile -> Some "while"
+                                | TFor -> Some "for"
+                                | TDo -> Some "do"
+                                | TIn -> Some "in"
+                                | TOf -> Some "of"
+                                | TTrue -> Some "true"
+                                | TFalse -> Some "false"
+                                | TNull -> Some "null"
+                                | TUndefined -> Some "undefined"
+                                | TThrow -> Some "throw"
+                                | TTry -> Some "try"
+                                | TCatch -> Some "catch"
+                                | TFinally -> Some "finally"
+                                | TBreak -> Some "break"
+                                | TContinue -> Some "continue"
+                                | TSwitch -> Some "switch"
+                                | TCase -> Some "case"
+                                | TDefault -> Some "default"
+                                | TClass -> Some "class"
+                                | TExtends -> Some "extends"
+                                | TSuper -> Some "super"
+                                | TStatic -> Some "static"
+                                | TInstanceOf -> Some "instanceof"
+                                | TYield -> Some "yield"
+                                | TAsync -> Some "async"
+                                | TAwait -> Some "await"
+                                | TFrom -> Some "from"
+                                | TAs -> Some "as"
+                                | TImport -> Some "import"
+                                | TExport -> Some "export"
+                                | _ -> None
+                            match prop with
+                            | Some name -> EProperty(current, name)
+                            | None -> failwithf "Expected property name after '.', got %A" tok
+                    consumePlainPostfixTail next
+                | TLBracket ->
+                    advance state |> ignore
+                    let index = parseExpr state
+                    expect state TRBracket
+                    consumePlainPostfixTail (EIndex(current, index))
+                | _ ->
+                    current
+
             let optionalChainResult body =
+                let body = consumePlainPostfixTail body
                 if exprContainsAwait body then
                     let directBody = replaceExprVar tmpName expr body
                     ETernary(EBinary(Eq, expr, ENull), EUndefined, directBody)
@@ -942,7 +1013,12 @@ and private parseCall state =
                         [tmpName],
                         [
                             SVar(fnName, Some memberExpr)
-                            SReturn(Some(ETernary(fnNullish, EUndefined, ECall(EProperty(fnVar, "call"), tmpVar :: args))))
+                            SReturn(
+                                Some(
+                                    ETernary(
+                                        fnNullish,
+                                        EUndefined,
+                                        consumePlainPostfixTail (ECall(EProperty(fnVar, "call"), tmpVar :: args)))))
                         ]),
                     [obj])
             let keywordPropertyName () =
@@ -1017,7 +1093,12 @@ and private parseCall state =
                                 [tmpName; keyName],
                                 [
                                     SVar(fnName, Some(EIndex(tmpVar, keyVar)))
-                                    SReturn(Some(ETernary(fnNullish, EUndefined, ECall(EProperty(fnVar, "call"), tmpVar :: args))))
+                                    SReturn(
+                                        Some(
+                                            ETernary(
+                                                fnNullish,
+                                                EUndefined,
+                                                consumePlainPostfixTail (ECall(EProperty(fnVar, "call"), tmpVar :: args)))))
                                 ]),
                             [obj; key])
                 | _ ->
