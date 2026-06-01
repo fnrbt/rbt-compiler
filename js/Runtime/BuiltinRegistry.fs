@@ -9851,7 +9851,7 @@ let isBuiltin (name: string) : bool =
 let getAllNames () : string list =
     builtinsByName |> Map.toList |> List.map fst
 
-/// Env-gated (`JS_PERFMAP=1`): append per-builtin symbol ranges to the
+/// Env-gated (`JS_PERFMAP=1`): write per-builtin symbol ranges to the
 /// `/tmp/perf-<pid>.map` file that `perf` consults for JIT symbol resolution
 /// (the same file `DOTNET_PerfMapEnabled` writes managed methods into).
 /// Builtins are CPS-compiled into the shared JIT region, so without this every
@@ -9861,6 +9861,16 @@ let getAllNames () : string list =
 /// Extra JS-function (name, address) symbols contributed by the compiler at
 /// runtime; wired up by `Js.Compile.BaselineV4` to avoid a layer dependency.
 let mutable extraPerfMapSymbols : unit -> (string * int64) list = fun () -> []
+
+let private perfMapDumpLock = obj()
+let mutable private perfMapLastFingerprint : (int * uint64) option = None
+
+let private perfMapFingerprint (entries: (string * int64) array) =
+    let mutable hash = 1469598103934665603UL
+    for (name, addr) in entries do
+        hash <- (hash ^^^ uint64 addr) * 1099511628211UL
+        hash <- (hash ^^^ uint64 name.Length) * 1099511628211UL
+    (entries.Length, hash)
 
 let dumpPerfMap () =
     try
@@ -9882,17 +9892,24 @@ let dumpPerfMap () =
             |> List.toArray
         let pid = System.Diagnostics.Process.GetCurrentProcess().Id
         let path = sprintf "/tmp/perf-%d.map" pid
-        use w = new System.IO.StreamWriter(path, true)
-        for i in 0 .. entries.Length - 1 do
-            let (name, addr) = entries.[i]
-            let size =
-                if i + 1 < entries.Length then
-                    let (_, next) = entries.[i + 1]
-                    let d = next - addr
-                    if d > 0L && d < 1_000_000L then d else 4096L
-                else 4096L
-            w.WriteLine(sprintf "%x %x %s" addr size name)
-        eprintfn "[perfmap] wrote %d symbols (%d builtin, %d batch, %d js) to %s"
-            entries.Length builtinEntries.Length batchEntries.Length jsEntries.Length path
+        let fingerprint = perfMapFingerprint entries
+        lock perfMapDumpLock (fun () ->
+            if perfMapLastFingerprint <> Some fingerprint then
+                let tmpPath = path + ".tmp"
+                use w = new System.IO.StreamWriter(tmpPath, false)
+                for i in 0 .. entries.Length - 1 do
+                    let (name, addr) = entries.[i]
+                    let size =
+                        if i + 1 < entries.Length then
+                            let (_, next) = entries.[i + 1]
+                            let d = next - addr
+                            if d > 0L && d < 1_000_000L then d else 4096L
+                        else 4096L
+                    w.WriteLine(sprintf "%x %x %s" addr size name)
+                w.Flush()
+                System.IO.File.Move(tmpPath, path, true)
+                perfMapLastFingerprint <- Some fingerprint
+                eprintfn "[perfmap] wrote %d symbols (%d builtin, %d batch, %d js) to %s"
+                    entries.Length builtinEntries.Length batchEntries.Length jsEntries.Length path)
     with ex ->
         eprintfn "[perfmap] failed: %s" ex.Message
