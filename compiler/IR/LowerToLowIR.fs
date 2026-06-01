@@ -761,9 +761,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         ctx.PendingConts.[name] <- (pars, contBody)
                         push ctx body (fun lowBody -> deliver itemCont (applyFrames lowBody frames)))
             | LLetAwait(_var, promise, asyncPromise, resumeCont, _resumeBody) ->
-                // Runtime promise state ABI used by promise_get_state_any:
-                // resolved=0, pending=1, rejected=2.
-                let promiseStatePending = 1L
                 let promiseAtom = lowerValue ctx promise
                 let promiseReg = fresh ctx
                 let asyncPromiseReg =
@@ -774,16 +771,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         ctx.Vars.[asyncPromise] <- reg
                         reg
                 let resumeClosureAtom = lowerValue ctx (LVar resumeCont)
-                let awaitStateReg = fresh ctx
-                let awaitValueReg = fresh ctx
-                let isPendingReg = fresh ctx
                 let attachResultReg = fresh ctx
                 let attachMissStateReg = fresh ctx
                 let attachMissValueReg = fresh ctx
-                let awaitStateShiftedReg = fresh ctx
-                let awaitStateTaggedReg = fresh ctx
-                let argsReg = fresh ctx
-                let callResultReg = fresh ctx
                 let attachMissStateShiftedReg = fresh ctx
                 let attachMissStateTaggedReg = fresh ctx
                 let attachMissArgsReg = fresh ctx
@@ -805,8 +795,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                     Low.LowBuiltin "fn_apply",
                                     [resumeClosureAtom; Low.Lit Js.IR.Types.Tag.Undefined; Low.Vreg argsReg],
                                     Low.Return(Low.Vreg asyncPromiseReg)))))
-                let continueNow =
-                    continueWith awaitStateReg awaitValueReg awaitStateShiftedReg awaitStateTaggedReg argsReg callResultReg
                 let continueAfterAttachMiss =
                     Low.LetPrim(
                         attachMissStateReg,
@@ -817,7 +805,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             Low.LowBuiltin "promise_get_value_any",
                             [Low.Vreg promiseReg],
                             continueWith attachMissStateReg attachMissValueReg attachMissStateShiftedReg attachMissStateTaggedReg attachMissArgsReg attachMissCallResultReg))
-                let suspendPending =
+                let suspendAwait =
                     Low.LetPrim(
                         attachResultReg,
                         Low.LowBuiltin "promise_set_continuation_any",
@@ -827,14 +815,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             Low.Return(Low.Vreg asyncPromiseReg),
                             continueAfterAttachMiss))
                 let low =
-                    Low.LetAtom(promiseReg, promiseAtom,
-                        Low.LetPrim(awaitStateReg, Low.LowBuiltin "promise_get_state_any", [Low.Vreg promiseReg],
-                            Low.LetPrim(awaitValueReg, Low.LowBuiltin "promise_get_value_any", [Low.Vreg promiseReg],
-                                Low.LetPrim(
-                                    isPendingReg,
-                                    Low.LowOp(ICmp(W64, Eq)),
-                                    [Low.Vreg awaitStateReg; Low.Lit promiseStatePending],
-                                    Low.Case(Low.Vreg isPendingReg, suspendPending, continueNow)))))
+                    Low.LetAtom(promiseReg, promiseAtom, suspendAwait)
                 deliver itemCont (applyFrames low frames)
             | LAppCont(cont, args) ->
                 match ctx.LoopConts.TryGetValue(cont) with

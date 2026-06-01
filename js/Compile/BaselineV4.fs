@@ -9198,30 +9198,50 @@ let rec private emitAwaitOsrInline jit emitter awaited =
     let pointInfo = Js.Compile.BaselineOsr.tryGetOsrPointInfo osrPointId
     emitExpr jit emitter awaited
     emitStoreTopToTempInline emitter awaitedTemp
-    emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
-    emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_state_any")
-    emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StateResolved)
-    emitter.Buffer.Emit(X64.jeRel32 0)
-    let resolvedPatch = emitter.Buffer.Position - 4
-    emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StatePending)
-    emitter.Buffer.Emit(X64.jeRel32 0)
-    let pendingPatch = emitter.Buffer.Position - 4
 
-    emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
-    emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_value_any")
-    emitPushRaxInline emitter
-    emitThreadedCall emitter (getSemanticThrowWord jit)
-    let throwDonePatch = emitJumpInline emitter
+    let emitLegacyAwaitFallback () =
+        emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
+        emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_state_any")
+        emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StateResolved)
+        emitter.Buffer.Emit(X64.jeRel32 0)
+        let resolvedPatch = emitter.Buffer.Position - 4
+        emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StatePending)
+        emitter.Buffer.Emit(X64.jeRel32 0)
+        let pendingPatch = emitter.Buffer.Position - 4
 
-    let resolvedPos = emitter.Buffer.Position
-    patchRel32 emitter.Buffer resolvedPatch resolvedPos
-    emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
-    emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_value_any")
-    emitPushRaxInline emitter
-    let resolvedDonePatch = emitJumpInline emitter
+        emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
+        emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_value_any")
+        emitPushRaxInline emitter
+        emitThreadedCall emitter (getSemanticThrowWord jit)
+        let throwDonePatch = emitJumpInline emitter
 
-    let pendingPos = emitter.Buffer.Position
-    patchRel32 emitter.Buffer pendingPatch pendingPos
+        let resolvedPos = emitter.Buffer.Position
+        patchRel32 emitter.Buffer resolvedPatch resolvedPos
+        emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
+        emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_value_any")
+        emitPushRaxInline emitter
+        let resolvedDonePatch = emitJumpInline emitter
+
+        let pendingPos = emitter.Buffer.Position
+        patchRel32 emitter.Buffer pendingPatch pendingPos
+        if emitter.IsAsyncFunction then
+            match pointInfo with
+            | Some info when info.AwaitResume.IsSome ->
+                emitBuildAwaitResumeClosure emitter info awaitedTemp resumeClosureTemp
+                emitLoadTempToRegInline emitter awaitedTemp Reg.RDI
+                emitLoadTempToRegInline emitter resumeClosureTemp Reg.RSI
+                emitBuiltinCall2RdiRsi emitter (getBuiltinAddr "promise_set_continuation_any")
+            | _ -> ()
+            emitLoadTempToRegInline emitter asyncPromiseTemp Reg.RAX
+            emitPopActiveExceptionHandlersInline emitter
+        else
+            emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+        emitReturnRaxWithEpilogue emitter
+
+        let donePos = emitter.Buffer.Position
+        patchRel32FromAfterOperand emitter throwDonePatch donePos
+        patchRel32FromAfterOperand emitter resolvedDonePatch donePos
+
     if emitter.IsAsyncFunction then
         match pointInfo with
         | Some info when info.AwaitResume.IsSome ->
@@ -9229,16 +9249,13 @@ let rec private emitAwaitOsrInline jit emitter awaited =
             emitLoadTempToRegInline emitter awaitedTemp Reg.RDI
             emitLoadTempToRegInline emitter resumeClosureTemp Reg.RSI
             emitBuiltinCall2RdiRsi emitter (getBuiltinAddr "promise_set_continuation_any")
-        | _ -> ()
-        emitLoadTempToRegInline emitter asyncPromiseTemp Reg.RAX
-        emitPopActiveExceptionHandlersInline emitter
+            emitLoadTempToRegInline emitter asyncPromiseTemp Reg.RAX
+            emitPopActiveExceptionHandlersInline emitter
+            emitReturnRaxWithEpilogue emitter
+        | _ ->
+            emitLegacyAwaitFallback ()
     else
-        emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-    emitReturnRaxWithEpilogue emitter
-
-    let donePos = emitter.Buffer.Position
-    patchRel32FromAfterOperand emitter throwDonePatch donePos
-    patchRel32FromAfterOperand emitter resolvedDonePatch donePos
+        emitLegacyAwaitFallback ()
 
 and private childLayoutForFunction (emitter: ThreadedEmitter) (fn: FuncDef) fallbackIndex =
     match emitter.Layout.ChildByFunction.TryGetValue fn with

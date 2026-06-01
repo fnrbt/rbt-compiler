@@ -7437,7 +7437,13 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                 else
                     debugBump (int64 (Str.literal "__promiseDebugLowHiddenStateMissing"))
             if attached = 0L then
-                debugBump (int64 (Str.literal "__promiseDebugLowAttachMiss"))
+                // `await` always resumes asynchronously, even for plain values.
+                // Treat non-promise inputs as an already-fulfilled awaitable and
+                // queue the resume closure instead of letting callers continue
+                // inline.
+                debugBump (int64 (Str.literal "__promiseDebugLowAttachValue"))
+                enqueueContinuation (int64 Js.Runtime.Promise.StateResolved) (load64i promiseRoot)
+                attached <- 1L
             store64i promiseRoot 0L |> ignore
             store64i contRoot 0L |> ignore
             store64i handlersRoot 0L |> ignore
