@@ -3978,6 +3978,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeEntry0Patch = buf.Position - 4
 
+    let entry1SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 1)
     buf.Emit(X64.jleRel32 0)
     icMissPatches.Add(buf.Position - 4)
@@ -3986,6 +3987,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeEntry1Patch = buf.Position - 4
 
+    let entry2SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 2)
     buf.Emit(X64.jleRel32 0)
     icMissPatches.Add(buf.Position - 4)
@@ -3994,6 +3996,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeEntry2Patch = buf.Position - 4
 
+    let entry3SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 3)
     buf.Emit(X64.jleRel32 0)
     icMissPatches.Add(buf.Position - 4)
@@ -4013,6 +4016,13 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
         buf.Emit(X64.addImm32 Reg.R13 8)
         buf.Emit(X64.ret())
+
+    let dynMapContinueSearchPos entry =
+        match entry with
+        | 0 -> Some entry1SearchPos
+        | 1 -> Some entry2SearchPos
+        | 2 -> Some entry3SearchPos
+        | _ -> None
 
     let emitOwnDynMapEntryHit entry =
         let dynMissPatches = ResizeArray<int>()
@@ -4076,8 +4086,18 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.addImm32 Reg.R13 8)
         buf.Emit(X64.ret())
 
-        for patch in dynMissPatches do
-            icMissPatches.Add patch
+        match dynMapContinueSearchPos entry with
+        | Some continueSearchPos ->
+            let resumeSearchPos = buf.Position
+            for patch in dynMissPatches do
+                patchRel32 buf patch resumeSearchPos
+            buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (int32 icSlotEntryCountOffset))
+            buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
+            buf.Emit(X64.jmpRel32 0)
+            patchRel32 buf (buf.Position - 4) continueSearchPos
+        | None ->
+            for patch in dynMissPatches do
+                icMissPatches.Add patch
 
     let emitEntryHit entry inheritedForEntry0 =
         buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset entry))
@@ -4422,6 +4442,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeEntry0Patch = buf.Position - 4
 
+    let entry1SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 1)
     buf.Emit(X64.jleRel32 0)
     icMissPatches.Add(buf.Position - 4)
@@ -4430,6 +4451,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeEntry1Patch = buf.Position - 4
 
+    let entry2SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 2)
     buf.Emit(X64.jleRel32 0)
     icMissPatches.Add(buf.Position - 4)
@@ -4438,6 +4460,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jeRel32 0)
     let jeEntry2Patch = buf.Position - 4
 
+    let entry3SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 3)
     buf.Emit(X64.jleRel32 0)
     icMissPatches.Add(buf.Position - 4)
@@ -4455,6 +4478,13 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.subImm32 Reg.RDX 4)
         buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
         emitResultWithReceiver ()
+
+    let dynMapContinueSearchPos entry =
+        match entry with
+        | 0 -> Some entry1SearchPos
+        | 1 -> Some entry2SearchPos
+        | 2 -> Some entry3SearchPos
+        | _ -> None
 
     let emitOwnDynMapEntryHit entry =
         let dynMissPatches = ResizeArray<int>()
@@ -4516,8 +4546,18 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         dynMissPatches.Add(buf.Position - 4)
         emitResultWithReceiver ()
 
-        for patch in dynMissPatches do
-            icMissPatches.Add patch
+        match dynMapContinueSearchPos entry with
+        | Some continueSearchPos ->
+            let resumeSearchPos = buf.Position
+            for patch in dynMissPatches do
+                patchRel32 buf patch resumeSearchPos
+            buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (int32 icSlotEntryCountOffset))
+            buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
+            buf.Emit(X64.jmpRel32 0)
+            patchRel32 buf (buf.Position - 4) continueSearchPos
+        | None ->
+            for patch in dynMissPatches do
+                icMissPatches.Add patch
 
     let emitEntryHit entry inheritedForEntry0 =
         buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset entry))
