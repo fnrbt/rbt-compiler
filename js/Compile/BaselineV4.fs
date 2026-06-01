@@ -7025,6 +7025,7 @@ let private emitSmiSmiAddFastPath (buf: CodeBuffer) (recordSlowPatch: int -> uni
     buf.Emit(X64.joRel32 0); recordSlowPatch (buf.Position - 4)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
     buf.Emit(X64.subImm32 Reg.RAX 1)
+    buf.Emit(X64.movsxd Reg.RAX)
 
 /// Emit a Smi-Smi fast path for `-`. Operands in RDI and RSI; result in RAX.
 /// a - b = (av<<3 | 1) - (bv<<3 | 1) = (av - bv) << 3. Restore tag with `+ 1`.
@@ -7035,6 +7036,7 @@ let private emitSmiSmiSubFastPath (buf: CodeBuffer) (recordSlowPatch: int -> uni
     buf.Emit(X64.joRel32 0); recordSlowPatch (buf.Position - 4)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
     buf.Emit(X64.addImm32 Reg.RAX 1)
+    buf.Emit(X64.movsxd Reg.RAX)
 
 /// Emit a Smi-Smi fast path for a signed comparison.  Both operands must be
 /// Smi; the result is jsTrue/jsFalse based on `setccByte(rdi cmp rsi)`.
@@ -7267,6 +7269,7 @@ let private emitSmiSmiShlFastPath (buf: CodeBuffer) (recordSlowPatch: int -> uni
     buf.Emit(X64.sarImm Reg.RCX 3)
     buf.Emit(andImm32 Reg.RCX 31)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.movsxd Reg.RAX)
     buf.Emit(X64.sarImm Reg.RAX 3)
     buf.Emit(shlRegCl32 Reg.RAX)
     buf.Emit(X64.movsxd Reg.RAX)
@@ -7279,6 +7282,7 @@ let private emitSmiSmiShrFastPath (buf: CodeBuffer) (recordSlowPatch: int -> uni
     buf.Emit(X64.sarImm Reg.RCX 3)
     buf.Emit(andImm32 Reg.RCX 31)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.movsxd Reg.RAX)
     buf.Emit(X64.sarImm Reg.RAX 3)
     buf.Emit(sarRegCl32 Reg.RAX)
     buf.Emit(X64.movsxd Reg.RAX)
@@ -7294,6 +7298,7 @@ let private emitSmiSmiUShrFastPath (buf: CodeBuffer) (recordSlowPatch: int -> un
     buf.Emit(X64.sarImm Reg.RCX 3)
     buf.Emit(andImm32 Reg.RCX 31)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.movsxd Reg.RAX)
     buf.Emit(X64.sarImm Reg.RAX 3)
     // Truncate to uint32 before the shift so SHR produces a logical right
     // shift of the unsigned representation.  movsxd-ing av first means

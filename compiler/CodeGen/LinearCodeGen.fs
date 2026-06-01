@@ -361,7 +361,7 @@ let compilePrim (ctx: Context) (prim: Prim) (args: Value list) : S =
         let result = seqList [
             loadToReg ctx a Reg.RAX
             loadToReg ctx b Reg.RCX
-            Instr(shrRegCl Reg.RAX)
+            Instr(sarRegCl Reg.RAX)
         ]
         freeArgs args; result
 
