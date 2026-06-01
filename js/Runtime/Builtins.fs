@@ -2387,6 +2387,8 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let objSetPropComputedCounterAddr = objSetPropComputedAddr
     let shapeAllocCompanionNewCounterAddr = shapeAllocCompanionNewAddr
     let shapeAllocCompanionOverflowCounterAddr = shapeAllocCompanionOverflowAddr
+    let largeArrayLengthSentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
+    let largeArrayMapRefOffset = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("MapRef"))
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
@@ -2610,6 +2612,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             while ci < arrLenL do
                                 Arr.set newArrL ci (Arr.get rawAbsPtr ci)
                                 ci <- ci + 1L
+                            store32i (newArrL + largeArrayMapRefOffset) (load32i(rawAbsPtr + largeArrayMapRefOffset)) |> ignore
                             while ci < idx do
                                 Arr.set newArrL ci 7
                                 ci <- ci + 1L
@@ -2676,6 +2679,11 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             if aligned > cur then
                                 store64i(ctxAddr + allocPtrOffset) aligned |> ignore
                     value
+                else
+                if (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = largeArrayLengthSentinel then
+                    // Large-array +4 is Length, not a companion object. Named
+                    // expandos live in the per-object dynamic map at MapRef.
+                    objDynMapSet liveObjOff liveNameStr value
                 else
                     // Non-numeric key: store on per-array companion object at +4.
                     let companionRaw = int64 (load32i(rawAbsPtr + 4L))
