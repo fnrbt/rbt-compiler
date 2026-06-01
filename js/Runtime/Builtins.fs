@@ -9654,39 +9654,82 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                                     (currentGlobalLiveOff &&& 7L) = 0L &&
                                     liveObjOff = currentGlobalLiveOff
 
-                                let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
-                                store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
-                                store64i shapeAllocDefinePropertyFlagsCounterAddr (load64i shapeAllocDefinePropertyFlagsCounterAddr + 1L) |> ignore
-                                let newShapeId = (newShapeCounter <<< 8) ||| 2L
-                                let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
-                                objSetNamedObjectPropInitNewShape (raw curHdr) newDescAddr curPropCount |> ignore
-                                let newSlotIdx = objSetNamedObjectPropFillNewShape curDescAddr newDescAddr curPropCount hash liveNameStr
+                                let descriptorTransitionHash =
+                                    if descriptorFlags = 7L then
+                                        hash
+                                    else
+                                        hash ^^^ ((descriptorFlags + 1L) * 1099511628211L) ^^^ 0x51D7348D2B3BL
+                                let hasProtoSlot = int64 (Shape.flagsPtr curHdr |> deref) &&& 1L
+                                let expectedSlotIdx = curPropCount + hasProtoSlot
+                                let cachedChildIdx = shape_transition_lookup curTableIdxRaw descriptorTransitionHash
+                                let mutable cachedLiveForWrite = 0L
+                                if cachedChildIdx >= 0L && cachedChildIdx < shapeCount then
+                                    let childHdr = Shape.header (shapeTableBase + cachedChildIdx * shapeDescSize)
+                                    let childPropCount = int64 (Shape.propCountPtr childHdr |> deref)
+                                    if childPropCount = curPropCount + 1L then
+                                        let mutable childBlk = childHdr
+                                        let mutable childJ = curPropCount
+                                        while childJ >= maxPB do
+                                            childBlk <- Shape.nextBlockPtr childBlk |> deref |> Shape.header
+                                            childJ <- childJ - maxPB
+                                        let childDesc = Shape.propPtr childBlk childJ
+                                        let childRawSlotIndex = int64 (ShapeProp.slotIndexPtr childDesc |> deref)
+                                        let childSlotIdx = childRawSlotIndex &&& 0xFFFFL
+                                        let childRawFlags = (childRawSlotIndex >>> 16) &&& 0xFFL
+                                        let childEffectiveFlags =
+                                            if (childRawFlags &&& 0x80L) <> 0L then childRawFlags &&& 0x7FL
+                                            else 7L
+                                        if (ShapeProp.nameHashPtr childDesc |> deref) = hash
+                                           && childSlotIdx = expectedSlotIdx
+                                           && childEffectiveFlags = descriptorFlags then
+                                            let childShapeId = (cachedChildIdx <<< 8) ||| 2L
+                                            let liveForWrite =
+                                                objSetNamedObjectPropEnsureCapacity
+                                                    liveObjOff
+                                                    rawAbsPtr
+                                                    liveObjOff
+                                                    childSlotIdx
+                                                    (if isGlobalThis then 1L else 0L)
+                                                    1L
+                                            objSetNamedObjectPropCommit value liveForWrite liveForWrite childShapeId childSlotIdx |> ignore
+                                            cachedLiveForWrite <- liveForWrite
+                                if cachedLiveForWrite <> 0L then
+                                    if (descriptorFlags &&& 0x10L) <> 0L then
+                                        obj_set_accessor_setter cachedLiveForWrite liveNameStr setter |> ignore
+                                    int64 jsTrue
+                                else
+                                    let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
+                                    store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
+                                    store64i shapeAllocDefinePropertyFlagsCounterAddr (load64i shapeAllocDefinePropertyFlagsCounterAddr + 1L) |> ignore
+                                    let newShapeId = (newShapeCounter <<< 8) ||| 2L
+                                    let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
+                                    objSetNamedObjectPropInitNewShape (raw curHdr) newDescAddr curPropCount |> ignore
+                                    let newSlotIdx = objSetNamedObjectPropFillNewShape curDescAddr newDescAddr curPropCount hash liveNameStr
 
-                                let mutable flagBlk = Shape.header newDescAddr
-                                let mutable flagJ = curPropCount
-                                while flagJ >= maxPB do
-                                    flagBlk <- Shape.nextBlockPtr flagBlk |> deref |> Shape.header
-                                    flagJ <- flagJ - maxPB
-                                let newDesc = Shape.propPtr flagBlk flagJ
-                                let rawSlotIndex = int64 (ShapeProp.slotIndexPtr newDesc |> deref)
-                                let slotIndex = rawSlotIndex &&& 0xFFFFL
-                                let rawFlags = descriptorFlags ||| 0x80L
-                                ShapeProp.slotIndexPtr newDesc *<- int32 (slotIndex ||| (rawFlags <<< 16))
+                                    let mutable flagBlk = Shape.header newDescAddr
+                                    let mutable flagJ = curPropCount
+                                    while flagJ >= maxPB do
+                                        flagBlk <- Shape.nextBlockPtr flagBlk |> deref |> Shape.header
+                                        flagJ <- flagJ - maxPB
+                                    let newDesc = Shape.propPtr flagBlk flagJ
+                                    let rawSlotIndex = int64 (ShapeProp.slotIndexPtr newDesc |> deref)
+                                    let slotIndex = rawSlotIndex &&& 0xFFFFL
+                                    let rawFlags = descriptorFlags ||| 0x80L
+                                    ShapeProp.slotIndexPtr newDesc *<- int32 (slotIndex ||| (rawFlags <<< 16))
 
-                                let liveForWrite =
-                                    objSetNamedObjectPropEnsureCapacity
-                                        liveObjOff
-                                        rawAbsPtr
-                                        liveObjOff
-                                        newSlotIdx
-                                        (if isGlobalThis then 1L else 0L)
-                                        1L
-                                objSetNamedObjectPropCommit value liveForWrite liveForWrite newShapeId newSlotIdx |> ignore
-                                if (descriptorFlags &&& 0x18L) = 0L && descriptorFlags = 7L then
-                                    objSetNamedObjectPropRecordTransition (raw curHdr) 0L curPropCount hash newShapeCounter |> ignore
-                                if (descriptorFlags &&& 0x10L) <> 0L then
-                                    obj_set_accessor_setter liveForWrite liveNameStr setter |> ignore
-                                int64 jsTrue
+                                    let liveForWrite =
+                                        objSetNamedObjectPropEnsureCapacity
+                                            liveObjOff
+                                            rawAbsPtr
+                                            liveObjOff
+                                            newSlotIdx
+                                            (if isGlobalThis then 1L else 0L)
+                                            1L
+                                    objSetNamedObjectPropCommit value liveForWrite liveForWrite newShapeId newSlotIdx |> ignore
+                                    objSetNamedObjectPropRecordTransition (raw curHdr) 0L curPropCount descriptorTransitionHash newShapeCounter |> ignore
+                                    if (descriptorFlags &&& 0x10L) <> 0L then
+                                        obj_set_accessor_setter liveForWrite liveNameStr setter |> ignore
+                                    int64 jsTrue
     @>
     defineBuiltin "objDefineOwnPropertyByNameFlags" quot.Raw
 
