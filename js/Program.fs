@@ -3339,6 +3339,7 @@ let testLevel36() =
 
     // Switch with string cases
     test "switch string" "function f(x) { switch(x) { case 1: return 'one'; case 2: return 'two'; default: return 'other'; } } f(2)" "two"
+    test "switch default middle fallthrough" "function f(){var P=64,E=[];for(; ++P - E.length - 32;) switch(P){case 46:P=95;default:E.push(String.fromCharCode(P));case 94:case 95:case 96:break;case 123:P-=76;case 92:case 93:continue;case 58:P=44;case 91:}return E.length + ':' + E.join('');} f()" "64:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
     // Ternary with string concat
     test "ternary string" "var x = true; var r = 'result: ' + (x ? 'yes' : 'no'); r" "result: yes"

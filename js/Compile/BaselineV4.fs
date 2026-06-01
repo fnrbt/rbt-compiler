@@ -10208,7 +10208,6 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         emitStoreTopToTempInline emitter switchTemp
         let switchDisp = localRootDisp emitter switchTemp
         let caseEntries = ResizeArray<SwitchCase * int option>()
-        let mutable defaultPatch : int option = None
         for case in cases do
             match case.Test with
             | Some test ->
@@ -10219,8 +10218,6 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
                 let matchPatch = emitJumpIfTrueInline emitter
                 caseEntries.Add(case, Some matchPatch)
             | None ->
-                let patch = emitJumpInline emitter
-                defaultPatch <- Some patch
                 caseEntries.Add(case, None)
         let noMatchPatch = emitJumpInline emitter
         let mutable defaultCasePos : int option = None
@@ -10231,13 +10228,8 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             | None -> defaultCasePos <- Some casePos
             for stmt in case.Body do emitStmt jit emitter stmt
         let donePos = emitter.Buffer.Position
-        match defaultPatch with
-        | Some patch ->
-            let target = defaultCasePos |> Option.defaultValue donePos
-            patchRel32FromAfterOperand emitter patch target
-            patchRel32FromAfterOperand emitter noMatchPatch target
-        | None ->
-            patchRel32FromAfterOperand emitter noMatchPatch donePos
+        let noMatchTarget = defaultCasePos |> Option.defaultValue donePos
+        patchRel32FromAfterOperand emitter noMatchPatch noMatchTarget
         patchJumpTarget emitter switchBreakTarget donePos
         emitter.BreakStack <- List.tail emitter.BreakStack
         restoreLabel ()
