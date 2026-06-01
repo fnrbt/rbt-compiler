@@ -758,6 +758,8 @@ module ICGuardSentinel =
     let StringPrimitivePrototype = 0x53545201L
     [<Literal>]
     let OwnDynMapEntry = 0x444D5901L
+    [<Literal>]
+    let FunctionPrototype = 0x46504E01L
 
 /// IC state constants
 module ICState =

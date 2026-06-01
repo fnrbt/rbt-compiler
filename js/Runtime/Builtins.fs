@@ -548,6 +548,7 @@ let tryGetPropertyNameByHash (hash: int64) : string option =
 /// Forward stub: the per-object dynamic-map lookup. Declared here (before
 /// ic_slow_get) so the named-read slow path can fall back to the dynamic map.
 let objDynMapGet (obj: int64) (nameStr: int64) : int64 = builtinStub "objDynMapGet"
+let objGetShapeOwn (startAbs: int64) (nameHash: int64) (receiver: int64) (nameStr: int64) : int64 = builtinStub "objGetShapeOwn"
 let objSetNamedObjectProp (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectProp"
 let obj_create (proto: int64) : int64 = builtinStub "obj_create"
 let obj_create_default (dummy: int64) : int64 = builtinStub "obj_create_default"
@@ -596,6 +597,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let lengthHash = hashPropertyName "length"
     let protoNameHash = hashPropertyName "__proto__"
     let prototypeHash = hashPropertyName "prototype"
+    let nameHash = hashPropertyName "name"
     let objectProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ObjectProtoAddr"))
     let allocPtrOffset1 = 0L  // ContextOffsets.AllocPtr
     let protoBaseShapeId1 = int64 (Js.Object.Shape.registry.ProtoBaseShape.Id)
@@ -614,6 +616,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let icSlowNonOrdinaryCounterAddr = icSlowNonOrdinaryAddr
     let stringPrimitiveProtoGuardId = ICGuardSentinel.StringPrimitivePrototype
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let functionPrototypeICGuardId = ICGuardSentinel.FunctionPrototype
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
 
@@ -836,6 +839,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 fnTag <- int64 (load32i fnAbs) &&& 0xFFL
                             if fnTag = 3L then
                                 let mutable companionRaw = int64 (load32i(fnAbs + 8L))
+                                let mutable hasHeapCompanion = 0L
                                 if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
                                     let mutable compAbs = companionRaw + heapBaseF
                                     let mutable compTag = int64 (load32i compAbs) &&& 0xFFL
@@ -845,6 +849,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                         compAbs <- companionRaw + heapBaseF
                                         compTag <- int64 (load32i compAbs) &&& 0xFFL
                                     if compTag = 2L then
+                                        hasHeapCompanion <- 1L
                                         let compShapeId = int64 (load32i(compAbs + 4L))
                                         let compTableIdx = compShapeId >>> 8
                                         let compShapeTable = load64i(ctxAddr + shapeTableOffset)
@@ -870,7 +875,40 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                             compI <- compI + 1L
                                         if cacheByteOff >= 0L then
                                             cacheEntry0 compShapeId cacheByteOff 0L 0L
-                        protoOff <- -1L
+                                if hasHeapCompanion = 0L
+                                   && propHash <> prototypeHash
+                                   && propHash <> protoNameHash
+                                   && propHash <> nameHash
+                                   && earlyResult <> 7L
+                                   && load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
+                                    let fnProtoRaw = load64i(ctxAddr + functionProtoOffset)
+                                    if fnProtoRaw <> 0L && (fnProtoRaw &&& 7L) = 0L then
+                                        let mutable fnProtoAbs = fnProtoRaw + heapBaseF
+                                        let mutable fnProtoTag = int64 (load32i fnProtoAbs) &&& 0xFFL
+                                        while fnProtoTag = 7L do
+                                            let fwd = int64 (load32i(fnProtoAbs + 4L))
+                                            fnProtoAbs <- fwd + heapBaseF
+                                            fnProtoTag <- int64 (load32i fnProtoAbs) &&& 0xFFL
+                                        if fnProtoTag = 2L then
+                                            let fnProtoShapeId = int64 (load32i(fnProtoAbs + 4L))
+                                            let fnProtoDescAddr = load64i(ctxAddr + shapeTableOffset) + (fnProtoShapeId >>> 8) * shapeDescSize
+                                            let protoOwn = objGetShapeOwn fnProtoAbs propHash obj propNameStr
+                                            if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L
+                                               && protoOwn <> 7L
+                                               && protoOwn = earlyResult then
+                                                let mutable cellIdx = int64 (load32i(fnProtoDescAddr + validityCellIdxFieldOffset))
+                                                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                                                let cellVal =
+                                                    if cellIdx > 0L then int64 (load32i(vcBase + cellIdx))
+                                                    else 0L
+                                                if cellVal <= 0L then
+                                                    cellIdx <- load64i(ctxAddr + nextValidityCellOffset)
+                                                    store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
+                                                    store32i(vcBase + cellIdx) 1 |> ignore
+                                                    store32i(fnProtoDescAddr + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
+                                                bumpCounter icSlowProtoShapeHitCounterAddr
+                                                cacheEntry0 functionPrototypeICGuardId protoOwn cellIdx 0L
+                            protoOff <- -1L
                     else
                         protoOff <- functionProtoOffset
                 elif tag = 1L then
@@ -2886,7 +2924,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
 
 /// Marker for shared object/prototype-chain named lookup.
 let objGetShapeChain (startAbs: int64) (nameHash: int64) (receiver: int64) (nameStr: int64) : int64 = builtinStub "objGetShapeChain"
-let objGetShapeOwn (startAbs: int64) (nameHash: int64) (receiver: int64) (nameStr: int64) : int64 = builtinStub "objGetShapeOwn"
 let objGetProtoByName (protoObj: int64) (receiver: int64) (nameStr: int64) : int64 = builtinStub "objGetProtoByName"
 let objGetArrayByName (obj: int64) (nameStr: int64) : int64 = builtinStub "objGetArrayByName"
 let objGetFunctionPrototype (obj: int64) : int64 = builtinStub "objGetFunctionPrototype"
