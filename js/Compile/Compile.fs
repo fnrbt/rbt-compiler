@@ -9918,6 +9918,9 @@ let private emitNativeMicrotaskCheckpointBody
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
     let fnApplyAddr = uint64 (Js.Runtime.BuiltinRegistry.getAddress "fn_apply")
     let undefinedBits = uint64 (int64 Js.Value.Tagged.jsUndefined)
+    let nodeCallbackDisp = sbyte (Js.QuoteLang.TypedPtr.Offsets.ArrayData + Js.Runtime.Microtask.NodeSlots.Callback * 4L)
+    let nodeArgsDisp = sbyte (Js.QuoteLang.TypedPtr.Offsets.ArrayData + Js.Runtime.Microtask.NodeSlots.Args * 4L)
+    let nodeNextDisp = sbyte (Js.QuoteLang.TypedPtr.Offsets.ArrayData + Js.Runtime.Microtask.NodeSlots.Next * 4L)
     let patchCond (pos: int) (target: int) =
         buf.PatchInt32(pos + 2, target - (pos + 6))
     let patchJmp (pos: int) (target: int) =
@@ -9925,6 +9928,7 @@ let private emitNativeMicrotaskCheckpointBody
     let loopBackCondPatches = ResizeArray<int>()
     let loopBackJmpPatches = ResizeArray<int>()
     let doneCondPatches = ResizeArray<int>()
+    let clearQueueCondPatches = ResizeArray<int>()
 
     buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX)
     buf.Emit(movMemDisp8Reg Reg.RBP localDisp Reg.RAX)
@@ -9946,9 +9950,45 @@ let private emitNativeMicrotaskCheckpointBody
     buf.Emit(X64.addImm32 Reg.RAX 1)
     buf.Emit(movMemDisp8Reg Reg.RBP localDisp Reg.RAX)
 
-    buf.Emit(movRegMem Reg.RBX Reg.RDX)                 // callback heap offset
-    buf.Emit(movRegMemDisp8 Reg.R15 Reg.RDX 8y)         // args array heap offset, or 0 for none
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RDX 16y)        // next node absolute pointer
+    // Queue head is a compressed heap value pointing at a small JS array node:
+    // [callback, argsArrayOrZero, nextNodeOrZero]. Follow any forwarding cell
+    // before reading its slots.
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jneBadNodeTag = buf.Position
+    buf.Emit(X64.jneRel32 0)
+    clearQueueCondPatches.Add(jneBadNodeTag)
+
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RDX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    let nodeFwdCheckPos = buf.Position
+    buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])            // cmp byte ptr [rsi], 7
+    let jneNodeNotFwdPos = buf.Position
+    buf.Emit(X64.jneRel32 0)
+    buf.Emit(movReg32MemDisp8 Reg.RDX Reg.RSI 4y)     // edx = forwarded heap offset
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    let jzBadNodeFwd = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    clearQueueCondPatches.Add(jzBadNodeFwd)
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RDX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    let jmpNodeFwdCheckPos = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    let nodeNotFwdPos = buf.Position
+    patchCond jneNodeNotFwdPos nodeNotFwdPos
+    patchJmp jmpNodeFwdCheckPos nodeFwdCheckPos
+
+    buf.Emit(movReg32Mem Reg.RAX Reg.RSI)
+    buf.Emit(andImm32 Reg.RAX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RAX 4)
+    let jneBadNodeHeapTag = buf.Position
+    buf.Emit(X64.jneRel32 0)
+    clearQueueCondPatches.Add(jneBadNodeHeapTag)
+
+    buf.Emit(movReg32MemDisp8 Reg.RBX Reg.RSI nodeCallbackDisp) // callback heap offset
+    buf.Emit(movReg32MemDisp8 Reg.R15 Reg.RSI nodeArgsDisp)     // args array heap offset, or 0 for none
+    buf.Emit(movReg32MemDisp8 Reg.RCX Reg.RSI nodeNextDisp)     // next node heap offset
     buf.Emit(movMemDisp32Reg Reg.R14 headDisp Reg.RCX)
     buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
     let jneTailOkPos = buf.Position
@@ -10034,10 +10074,19 @@ let private emitNativeMicrotaskCheckpointBody
     buf.Emit(X64.jmpRel32 0)
     loopBackJmpPatches.Add(jmpLoopAfterCall)
 
+    let clearQueuePos = buf.Position
+    for pos in clearQueueCondPatches do patchCond pos clearQueuePos
+    buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 headDisp Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 tailDisp Reg.RAX)
+    let jmpDoneAfterClear = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
     let donePos = buf.Position
     for pos in doneCondPatches do patchCond pos donePos
     for pos in loopBackCondPatches do patchCond pos loopPos
     for pos in loopBackJmpPatches do patchJmp pos loopPos
+    patchJmp jmpDoneAfterClear donePos
     buf.Emit(movMemDisp32Reg Reg.R14 allocDisp Reg.R12)
     if returnUndefined then
         buf.Emit(X64.movImm64 Reg.RAX undefinedBits)

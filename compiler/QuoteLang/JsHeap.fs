@@ -103,6 +103,8 @@ module RuntimeContextSlot =
     let objectUrlRegistry = 11L
     let objectUrlNext = 12L
     let webRtcRegistry = 13L
+    let nativeMicrotaskDeferredHead = 14L
+    let nativeMicrotaskDeferredTail = 15L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 let runtimeContextSet (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"

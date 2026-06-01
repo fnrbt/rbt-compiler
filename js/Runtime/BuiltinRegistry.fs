@@ -562,19 +562,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         Arr.set args 0L (mkSmi 0)
                         Arr.set args 1L value
                         let argsArray = Arr.finish args
-                        let nodeAddr = allocPtr()
-                        allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
-                        store64i (nodeAddr + 0L) (int64 cont) |> ignore
-                        store64i (nodeAddr + 8L) (int64 argsArray) |> ignore
-                        store64i (nodeAddr + 16L) 0L |> ignore
+                        let nodeAbs = Arr.create NodeSlots.Count
+                        Arr.set nodeAbs NodeSlots.Callback cont
+                        Arr.set nodeAbs NodeSlots.Args argsArray
+                        Arr.set nodeAbs NodeSlots.Next 0
+                        let node = Arr.finish nodeAbs
                         let ctx = contextBase()
                         let tailNode = load64i (ctx + QueueOffsets.Tail)
                         if tailNode = 0L then
-                            store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
-                            store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                            store64i (ctx + QueueOffsets.Head) (int64 node) |> ignore
+                            store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
                         else
-                            store64i (tailNode + 16L) nodeAddr |> ignore
-                            store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                            Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
+                            store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
             3  // undefined
         @>
 
@@ -598,19 +598,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         Arr.set args 0L (mkSmi 2)
                         Arr.set args 1L reason
                         let argsArray = Arr.finish args
-                        let nodeAddr = allocPtr()
-                        allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
-                        store64i (nodeAddr + 0L) (int64 cont) |> ignore
-                        store64i (nodeAddr + 8L) (int64 argsArray) |> ignore
-                        store64i (nodeAddr + 16L) 0L |> ignore
+                        let nodeAbs = Arr.create NodeSlots.Count
+                        Arr.set nodeAbs NodeSlots.Callback cont
+                        Arr.set nodeAbs NodeSlots.Args argsArray
+                        Arr.set nodeAbs NodeSlots.Next 0
+                        let node = Arr.finish nodeAbs
                         let ctx = contextBase()
                         let tailNode = load64i (ctx + QueueOffsets.Tail)
                         if tailNode = 0L then
-                            store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
-                            store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                            store64i (ctx + QueueOffsets.Head) (int64 node) |> ignore
+                            store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
                         else
-                            store64i (tailNode + 16L) nodeAddr |> ignore
-                            store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                            Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
+                            store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
             3  // undefined
         @>
 
@@ -707,22 +707,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Microtask queue enqueue
         // =========================================================================
 
-        // Enqueue a closure onto the native microtask queue (context offsets 120/128)
-        // Allocates a 24-byte queue node: [callback:8][arg:8][next:8]
+        // Enqueue a closure onto the native microtask queue (context offsets 120/128).
+        // Nodes are normal arrays: [callback, argsOrZero, nextNodeOrZero].
         define "microtask_enqueue" <@ fun (closure: Val) ->
-            let nodeAddr = allocPtr()
-            allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
-            store64i (nodeAddr + 0L) (int64 closure) |> ignore   // Callback = closure heap offset
-            store64i (nodeAddr + 8L) 0L |> ignore                // Arg (unused)
-            store64i (nodeAddr + 16L) 0L |> ignore               // Next = null
+            let nodeAbs = Arr.create NodeSlots.Count
+            Arr.set nodeAbs NodeSlots.Callback closure
+            Arr.set nodeAbs NodeSlots.Args 0
+            Arr.set nodeAbs NodeSlots.Next 0
+            let node = Arr.finish nodeAbs
             let ctx = contextBase()
             let tailNode = load64i (ctx + QueueOffsets.Tail)
             if tailNode = 0L then
-                store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
-                store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                store64i (ctx + QueueOffsets.Head) (int64 node) |> ignore
+                store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
             else
-                store64i (tailNode + 16L) nodeAddr |> ignore     // old tail.Next = new node
-                store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
+                store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
             3  // undefined
         @>
 

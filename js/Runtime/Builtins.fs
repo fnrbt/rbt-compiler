@@ -1836,6 +1836,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let dirtyCardMaxOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMax"))
     let gcRootSpillBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GcRootSpillBase"))
     let gcRootSpillCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GcRootSpillCount"))
+    let microtaskQueueHeadOffset = int64 (Marshal.OffsetOf<RuntimeContext>("MicrotaskQueueHead"))
+    let microtaskQueueTailOffset = int64 (Marshal.OffsetOf<RuntimeContext>("MicrotaskQueueTail"))
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
     let functionProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FunctionProtoAddr"))
@@ -2048,6 +2050,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 dirty
 
             rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + globalThisOffset)
+            rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + microtaskQueueHeadOffset)
+            rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + microtaskQueueTailOffset)
 
             let mutable protoIdx = 0L
             while protoIdx < 11L do
@@ -7374,42 +7378,42 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
             store64i drainRoot 0L |> ignore
 
             let enqueueClosure (closure: int64) =
-                let nodeAddr = allocPtr()
-                allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
-                store64i (nodeAddr + 0L) closure |> ignore
-                store64i (nodeAddr + 8L) 0L |> ignore
-                store64i (nodeAddr + 16L) 0L |> ignore
+                let nodeAbs = Arr.create NodeSlots.Count
+                Arr.set nodeAbs NodeSlots.Callback (int32 closure)
+                Arr.set nodeAbs NodeSlots.Args 0
+                Arr.set nodeAbs NodeSlots.Next 0
+                let node = Arr.finish nodeAbs
                 let ctx = contextBase()
                 let tailNode = load64i (ctx + QueueOffsets.Tail)
                 if tailNode = 0L then
-                    store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
-                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                    store64i (ctx + QueueOffsets.Head) (int64 node) |> ignore
+                    store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
                 else
-                    store64i (tailNode + 16L) nodeAddr |> ignore
-                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                    Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
+                    store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
 
             let enqueueContinuation (state: int64) (settledValue: int64) =
                 let argsAbs = Arr.create 2L
                 Arr.set argsAbs 0L (mkSmi (int32 state))
                 Arr.set argsAbs 1L (int32 settledValue)
                 let argsArray = int64 (Arr.finish argsAbs)
-                let nodeAddr = allocPtr()
-                allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
                 let livePromise = load64i promiseRoot
                 let promiseHdr = heapPtr<JsObjectHeader> livePromise
                 let contSlot = JsObject.slotPtr promiseHdr 2L
                 let cont = int64 ((contSlot .*-> fun slot -> slot.Value) |> deref)
-                store64i (nodeAddr + 0L) cont |> ignore
-                store64i (nodeAddr + 8L) argsArray |> ignore
-                store64i (nodeAddr + 16L) 0L |> ignore
+                let nodeAbs = Arr.create NodeSlots.Count
+                Arr.set nodeAbs NodeSlots.Callback (int32 cont)
+                Arr.set nodeAbs NodeSlots.Args (int32 argsArray)
+                Arr.set nodeAbs NodeSlots.Next 0
+                let node = Arr.finish nodeAbs
                 let ctx = contextBase()
                 let tailNode = load64i (ctx + QueueOffsets.Tail)
                 if tailNode = 0L then
-                    store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
-                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                    store64i (ctx + QueueOffsets.Head) (int64 node) |> ignore
+                    store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
                 else
-                    store64i (tailNode + 16L) nodeAddr |> ignore
-                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                    Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
+                    store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
 
             let liveGlobalThis () =
                 let mutable globalThis = int64 (load32i(ctxAddr + globalThisOffset))
@@ -7585,19 +7589,19 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                 Arr.set argsAbs 0L (mkSmi (int32 state))
                 Arr.set argsAbs 1L (int32 value)
                 let argsArray = int64 (Arr.finish argsAbs)
-                let nodeAddr = allocPtr()
-                allocPtrSet (nodeAddr + MicrotaskNodeSize) |> ignore
-                store64i (nodeAddr + 0L) (load64i contRoot) |> ignore
-                store64i (nodeAddr + 8L) argsArray |> ignore
-                store64i (nodeAddr + 16L) 0L |> ignore
+                let nodeAbs = Arr.create NodeSlots.Count
+                Arr.set nodeAbs NodeSlots.Callback (int32 (load64i contRoot))
+                Arr.set nodeAbs NodeSlots.Args (int32 argsArray)
+                Arr.set nodeAbs NodeSlots.Next 0
+                let node = Arr.finish nodeAbs
                 let ctx = contextBase()
                 let tailNode = load64i (ctx + QueueOffsets.Tail)
                 if tailNode = 0L then
-                    store64i (ctx + QueueOffsets.Head) nodeAddr |> ignore
-                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                    store64i (ctx + QueueOffsets.Head) (int64 node) |> ignore
+                    store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
                 else
-                    store64i (tailNode + 16L) nodeAddr |> ignore
-                    store64i (ctx + QueueOffsets.Tail) nodeAddr |> ignore
+                    Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
+                    store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
             let mutable attached = 0L
             debugBump (int64 (Str.literal "__promiseDebugLowSetContinuationAny"))
             if (livePromise &&& 7L) = 0L && livePromise <> 0L then

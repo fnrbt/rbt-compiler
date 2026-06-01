@@ -9,14 +9,13 @@ open Js.QuoteLang.TypedPtr
 // Microtask Queue Node Structure
 // ============================================================================
 
-/// Microtask queue node: [callback:8][arg:8][next:8] = 24 bytes
-[<Struct; StructLayout(LayoutKind.Sequential)>]
-type MicrotaskNode =
-    val mutable Callback: int64
-    val mutable Arg: int64
-    val mutable Next: int64
-
-let MicrotaskNodeSize = int64 (Marshal.SizeOf<MicrotaskNode>())
+/// Microtask queue node stored as a normal JS array so the moving collector can
+/// trace and rewrite callbacks, args arrays, and linked nodes.
+module NodeSlots =
+    let Callback = 0L
+    let Args = 1L
+    let Next = 2L
+    let Count = 3L
 
 /// Queue offsets within RuntimeContext (used by JIT)
 module QueueOffsets =
