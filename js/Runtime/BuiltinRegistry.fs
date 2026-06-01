@@ -1216,7 +1216,29 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let mutable absValue = toAbsolute value
                         let mutable heapTag = load8i absValue
                         while heapTag = 7L do
-                            value <- int32 (load32i (absValue + 4L))
+                            value <- JsForwarding.forwarded (JsForwarding.header absValue)
+                            absValue <- toAbsolute value
+                            heapTag <- load8i absValue
+                    value
+                else
+                    3
+        @>
+
+        // Get element from array when the caller already has a decoded integer index.
+        define "arr_get_index" <@ fun (arr: Val) (index: int64) ->
+            if index < 0L then 3
+            else
+                let a = Arr.open_ arr
+                let len = Arr.length a
+                if index < len then
+                    let mutable value = int32 (Arr.get a index)
+                    if value = 7 then
+                        value <- 3
+                    elif value &&& 7 = 0 && value <> 0 then
+                        let mutable absValue = toAbsolute value
+                        let mutable heapTag = load8i absValue
+                        while heapTag = 7L do
+                            value <- JsForwarding.forwarded (JsForwarding.header absValue)
                             absValue <- toAbsolute value
                             heapTag <- load8i absValue
                     value

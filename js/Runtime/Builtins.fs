@@ -2317,6 +2317,7 @@ let arr_is_array (obj: int64) : int64 = builtinStub "arr_is_array"
 let proxy_get_target (obj: int64) : int64 = builtinStub "proxy_get_target"
 let arr_len_smi (arr: int64) : int64 = builtinStub "arr_len_smi"
 let arr_get (arr: int64) (idx: int64) : int64 = builtinStub "arr_get"
+let arr_get_index (arr: int64) (idx: int64) : int64 = builtinStub "arr_get_index"
 let arr_set (arr: int64) (idx: int64) (value: int64) : int64 = builtinStub "arr_set"
 let method_arr_push (arr: int64) (value: int64) : int64 = builtinStub "method_arr_push"
 let js_object_define_property (_this: int64) (obj: int64) (nameStr: int64) (desc: int64) : int64 = builtinStub "js_object_define_property"
@@ -2979,6 +2980,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ proxy_get_target @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_len_smi @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_get @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_get_index @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ arr_set @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ method_arr_push @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_create @>)
@@ -7223,7 +7225,7 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
                 debugSet (int64 (Str.literal "__promiseDebugLowSettleHandlersLen")) len
                 let mutable i = 0L
                 while i < len do
-                    let reaction = arr_get (load64i handlersRoot) (int64 (mkSmi (int32 i)))
+                    let reaction = arr_get_index (load64i handlersRoot) i
                     if reaction <> int64 jsUndefined && reaction <> 0L && (reaction &&& 7L) = 0L then
                         store64i reactionRoot reaction |> ignore
                         objSetNamedObjectProp (load64i reactionRoot) (int64 (Str.literal "state")) (int64 (mkSmi (int32 browserState))) |> ignore
@@ -11181,8 +11183,7 @@ let createJsObjectDescriptorBuiltins
                     else 0L
                 let mutable i = 0L
                 while i < len do
-                    let idx = int64 (mkSmi (int32 i))
-                    let key = arr_get keys idx
+                    let key = arr_get_index keys i
                     let desc = obj_get_by_name props key
                     js_object_define_property (int64 jsUndefined) obj key desc |> ignore
                     i <- i + 1L
@@ -11198,8 +11199,7 @@ let createJsObjectDescriptorBuiltins
                     else 0L
                 let mutable i = 0L
                 while i < len do
-                    let idx = int64 (mkSmi (int32 i))
-                    let key = arr_get keys idx
+                    let key = arr_get_index keys i
                     let desc = obj_get_by_name props key
                     js_object_define_property (int64 jsUndefined) obj key desc |> ignore
                     i <- i + 1L
@@ -11215,8 +11215,7 @@ let createJsObjectDescriptorBuiltins
                     else 0L
                 let mutable i = 0L
                 while i < len do
-                    let idx = int64 (mkSmi (int32 i))
-                    let key = arr_get keys idx
+                    let key = arr_get_index keys i
                     let desc = obj_get_by_name props key
                     js_object_define_property (int64 jsUndefined) obj key desc |> ignore
                     i <- i + 1L
@@ -11498,8 +11497,7 @@ let createJsObjectDefinePropertiesBuiltin () : Builtin =
                     else 0L
                 let mutable i = 0L
                 while i < len do
-                    let idx = int64 (mkSmi (int32 i))
-                    let key = arr_get keys idx
+                    let key = arr_get_index keys i
                     let desc = obj_get_by_name props key
                     js_object_define_property (int64 jsUndefined) obj key desc |> ignore
                     i <- i + 1L
@@ -11518,8 +11516,7 @@ let createJsObjectDefinePropertiesStaticBuiltin () : Builtin =
                     else 0L
                 let mutable i = 0L
                 while i < len do
-                    let idx = int64 (mkSmi (int32 i))
-                    let key = arr_get keys idx
+                    let key = arr_get_index keys i
                     let desc = obj_get_by_name props key
                     js_object_define_property (int64 jsUndefined) obj key desc |> ignore
                     i <- i + 1L
@@ -12319,7 +12316,7 @@ let createJsTypedArraySetBuiltin () : Builtin =
             let tmpBits = int64 (Arr.finish tmp)
             i <- 0L
             while i < length do
-                let value = arr_get tmpBits (int64 (mkSmi (int32 i)))
+                let value = arr_get_index tmpBits i
                 obj_set_by_val thisArg (int64 (mkSmi (int32 (offset + i)))) value |> ignore
                 i <- i + 1L
             int64 jsUndefined
@@ -12374,8 +12371,7 @@ let createJsObjectCreateBuiltin () : Builtin =
                     else 0L
                 let mutable i = 0L
                 while i < len do
-                    let idx = int64 (mkSmi (int32 i))
-                    let key = arr_get keys idx
+                    let key = arr_get_index keys i
                     let desc = obj_get_by_name props key
                     js_object_define_property (int64 jsUndefined) obj key desc |> ignore
                     i <- i + 1L
@@ -12395,8 +12391,7 @@ let createJsObjectCreateStaticBuiltin (_ctxAddr: int64) : Builtin =
                     else 0L
                 let mutable i = 0L
                 while i < len do
-                    let idx = int64 (mkSmi (int32 i))
-                    let key = arr_get keys idx
+                    let key = arr_get_index keys i
                     let desc = obj_get_by_name props key
                     js_object_define_property (int64 jsUndefined) obj key desc |> ignore
                     i <- i + 1L
@@ -12414,15 +12409,14 @@ let createJsObjectFromEntriesBuiltin () : Builtin =
                 else 0L
             let mutable i = 0L
             while i < len do
-                let idx = int64 (mkSmi (int32 i))
-                let entry = arr_get iterable idx
+                let entry = arr_get_index iterable i
                 let entryLenSmi = arr_len_smi entry
                 let entryLen =
                     if (entryLenSmi &&& 7L) = 1L then entryLenSmi >>> 3
                     else 0L
                 if entryLen >= 2L then
-                    let key = arr_get entry (int64 (mkSmi 0))
-                    let value = arr_get entry (int64 (mkSmi 1))
+                    let key = arr_get_index entry 0L
+                    let value = arr_get_index entry 1L
                     if (key &&& 7L) = 0L && key <> 0L then
                         objSetComputedKey obj key value |> ignore
                 i <- i + 1L
@@ -12449,8 +12443,7 @@ let createJsObjectAssignBuiltin (ctxAddr: int64) (objSetPropAddr: int64) : Built
                     else 0L
                 let mutable i = 0L
                 while i < len do
-                    let idx = int64 (mkSmi (int32 i))
-                    let key = arr_get (load64i (ctxAddr + keysRootOffset)) idx
+                    let key = arr_get_index (load64i (ctxAddr + keysRootOffset)) i
                     let value = obj_get_by_name (load64i (ctxAddr + sourceRootOffset)) key
                     store64i computedFlagAddr 1L |> ignore
                     callIndirect3 objSetPropAddr (load64i (ctxAddr + targetRootOffset)) key value |> ignore
@@ -12928,7 +12921,7 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
                         else 0L
                     let mutable i = 0L
                     while i < len do
-                        let key = arr_get keys (int64 (mkSmi (int32 i)))
+                        let key = arr_get_index keys i
                         let resultNow = Arr.open_ resultVal
                         Arr.set resultNow outIdx (int32 key)
                         outIdx <- outIdx + 1L
@@ -12949,15 +12942,14 @@ let createJsObjectEnumerationBuiltins (ctxAddr: int64) (objGetByNameAddr: int64)
                 else 0L
             let mutable i = 0L
             while i < len do
-                let idx = int64 (mkSmi (int32 i))
-                let entry = arr_get iterable idx
+                let entry = arr_get_index iterable i
                 let entryLenSmi = arr_len_smi entry
                 let entryLen =
                     if (entryLenSmi &&& 7L) = 1L then entryLenSmi >>> 3
                     else 0L
                 if entryLen >= 2L then
-                    let key = arr_get entry (int64 (mkSmi 0))
-                    let value = arr_get entry (int64 (mkSmi 1))
+                    let key = arr_get_index entry 0L
+                    let value = arr_get_index entry 1L
                     if (key &&& 7L) = 0L && key <> 0L then
                         objSetComputedKey obj key value |> ignore
                 i <- i + 1L
@@ -13024,7 +13016,7 @@ let createJsObjectGetOwnPropertySymbolsBuiltin () : Builtin =
                 let mutable i = 0L
                 while i < len do
                     let idx = int64 (mkSmi (int32 i))
-                    let key = arr_get keyStrs idx
+                    let key = arr_get_index keyStrs i
                     let mutable sym = int32 jsUndefined
                     if (key &&& 7L) = 0L && key <> 0L then
                         let mutable keyBits = key
@@ -13506,7 +13498,7 @@ let createObjKeysEnumProtoBuiltin () : Builtin =
                         else 0L
                     let mutable i = 0L
                     while i < len do
-                        let key = arr_get keys (int64 (mkSmi (int32 i)))
+                        let key = arr_get_index keys i
                         let resultNow = Arr.open_ resultVal
                         Arr.set resultNow outIdx (int32 key)
                         outIdx <- outIdx + 1L
@@ -14490,7 +14482,7 @@ let createJsArrayGetIndexBuiltin () : Builtin =
     let quot = <@
         fun (arrayValue: int64) (index: int64) ->
             if index >= 0L && index <= 0x0FFFFFFFL then
-                arr_get arrayValue (int64 (mkSmi (int32 index)))
+                arr_get_index arrayValue index
             else
                 int64 jsUndefined
     @>
