@@ -615,7 +615,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let stringPrimitiveProtoGuardId = ICGuardSentinel.StringPrimitivePrototype
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
-    let dynMapGetLastKeyStrCounterAddr = dynMapGetLastKeyStrAddr
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
 
     let maxPB = int64 MaxPropsPerBlock  // max properties per block before link
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
@@ -688,8 +688,21 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         else 3L
                     store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
 
-            let cacheOwnDynMap (shapeId: int64) (pairIndex: int64) =
-                let keyStr = load64i dynMapGetLastKeyStrCounterAddr
+            let canonicalizeOwnDynMapKey (objAbs: int64) (pairIndex: int64) (keyStr: int64) =
+                if pairIndex >= 0L && keyStr <> 0L then
+                    let objHdr = ptr<JsObjectHeader> objAbs
+                    let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                    if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                        let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                        let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                        if mapTag = dynMapTag then
+                            let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                            if pairIndex < cap * 2L then
+                                let buckets = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                writeBarrier (ptr<JsArrayHeader> buckets) keyStr
+                                Arr.set buckets pairIndex (int32 keyStr)
+
+            let cacheOwnDynMap (shapeId: int64) (pairIndex: int64) (keyStr: int64) =
                 if icAddrOk <> 0L && pairIndex >= 0L && keyStr <> 0L then
                     let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((keyStr &&& 0xFFFFFFFFL) <<< 32)
                     let mutable entryCount = int64 (load32i(icDataAddr + icEntryCountOffset))
@@ -697,9 +710,13 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
 
                     let mutable foundIndex = -1L
                     let mutable scanIndex = 0L
+                    let cachedKey = packedShapeId >>> 32
                     while scanIndex < entryCount && foundIndex < 0L do
                         let scanAddr = icDataAddr + icEntry0Offset + scanIndex * icEntrySize
-                        if load64i scanAddr = packedShapeId then
+                        let scanPacked = load64i scanAddr
+                        let scanPairIndex = int64 (load32i(scanAddr + 8L))
+                        let scanProto = int64 (load32i(scanAddr + 12L))
+                        if scanProto = ownDynMapICGuardId && (scanPacked >>> 32) = cachedKey && scanPairIndex = pairIndex then
                             foundIndex <- scanIndex
                         scanIndex <- scanIndex + 1L
 
@@ -1068,7 +1085,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 let icPropNameStr = int64 (load32i(icDataAddr + icNameStrOffset))
                 let dynOwn = objDynMapGet obj icPropNameStr
                 if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
-                    cacheOwnDynMap shapeIdRaw (load64i dynMapGetLastPairIndexCounterAddr)
+                    let ownDynPairIndex = load64i dynMapGetLastPairIndexCounterAddr
+                    canonicalizeOwnDynMapKey ptr ownDynPairIndex icPropNameStr
+                    cacheOwnDynMap shapeIdRaw ownDynPairIndex icPropNameStr
                     bumpCounter icSlowOwnDynHitCounterAddr
                     dynOwn
                 else

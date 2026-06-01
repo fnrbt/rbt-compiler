@@ -3977,6 +3977,10 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeEntry0Patch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryProtoOffset 0))
+    buf.Emit(X64.cmpImm32 Reg.R11 ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry0DynMapShapeMissPatch = buf.Position - 4
 
     let entry1SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 1)
@@ -3986,6 +3990,10 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeEntry1Patch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryProtoOffset 1))
+    buf.Emit(X64.cmpImm32 Reg.R11 ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry1DynMapShapeMissPatch = buf.Position - 4
 
     let entry2SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 2)
@@ -3995,6 +4003,10 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeEntry2Patch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryProtoOffset 2))
+    buf.Emit(X64.cmpImm32 Reg.R11 ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry2DynMapShapeMissPatch = buf.Position - 4
 
     let entry3SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 3)
@@ -4004,6 +4016,10 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeEntry3Patch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryProtoOffset 3))
+    buf.Emit(X64.cmpImm32 Reg.R11 ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry3DynMapShapeMissPatch = buf.Position - 4
     buf.Emit(X64.jmpRel32 0)
     icMissPatches.Add(buf.Position - 4)
 
@@ -4023,6 +4039,16 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         | 1 -> Some entry2SearchPos
         | 2 -> Some entry3SearchPos
         | _ -> None
+
+    let patchDynMapShapeMiss entry dynMapPos =
+        let patch =
+            match entry with
+            | 0 -> jeEntry0DynMapShapeMissPatch
+            | 1 -> jeEntry1DynMapShapeMissPatch
+            | 2 -> jeEntry2DynMapShapeMissPatch
+            | 3 -> jeEntry3DynMapShapeMissPatch
+            | _ -> failwith "invalid IC entry"
+        patchRel32 buf patch dynMapPos
 
     let emitOwnDynMapEntryHit entry =
         let dynMissPatches = ResizeArray<int>()
@@ -4115,6 +4141,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
             emitOwnShapeEntryHit entry
             let dynMapPos = buf.Position
             patchRel32 buf jeDynMapPatch dynMapPos
+            patchDynMapShapeMiss entry dynMapPos
             emitOwnDynMapEntryHit entry
             Some inheritedPatch
         else
@@ -4125,6 +4152,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
             emitOwnShapeEntryHit entry
             let dynMapPos = buf.Position
             patchRel32 buf jeDynMapPatch dynMapPos
+            patchDynMapShapeMiss entry dynMapPos
             emitOwnDynMapEntryHit entry
             None
 
@@ -4441,6 +4469,10 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeEntry0Patch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryProtoOffset 0))
+    buf.Emit(X64.cmpImm32 Reg.R11 ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry0DynMapShapeMissPatch = buf.Position - 4
 
     let entry1SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 1)
@@ -4450,6 +4482,10 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeEntry1Patch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryProtoOffset 1))
+    buf.Emit(X64.cmpImm32 Reg.R11 ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry1DynMapShapeMissPatch = buf.Position - 4
 
     let entry2SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 2)
@@ -4459,6 +4495,10 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeEntry2Patch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryProtoOffset 2))
+    buf.Emit(X64.cmpImm32 Reg.R11 ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry2DynMapShapeMissPatch = buf.Position - 4
 
     let entry3SearchPos = buf.Position
     buf.Emit(X64.cmpImm32 Reg.RDX 3)
@@ -4468,6 +4508,10 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jeEntry3Patch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (entryProtoOffset 3))
+    buf.Emit(X64.cmpImm32 Reg.R11 ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeEntry3DynMapShapeMissPatch = buf.Position - 4
     buf.Emit(X64.jmpRel32 0)
     icMissPatches.Add(buf.Position - 4)
 
@@ -4485,6 +4529,16 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         | 1 -> Some entry2SearchPos
         | 2 -> Some entry3SearchPos
         | _ -> None
+
+    let patchDynMapShapeMiss entry dynMapPos =
+        let patch =
+            match entry with
+            | 0 -> jeEntry0DynMapShapeMissPatch
+            | 1 -> jeEntry1DynMapShapeMissPatch
+            | 2 -> jeEntry2DynMapShapeMissPatch
+            | 3 -> jeEntry3DynMapShapeMissPatch
+            | _ -> failwith "invalid IC entry"
+        patchRel32 buf patch dynMapPos
 
     let emitOwnDynMapEntryHit entry =
         let dynMissPatches = ResizeArray<int>()
@@ -4575,6 +4629,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
             emitOwnShapeEntryHit entry
             let dynMapPos = buf.Position
             patchRel32 buf jeDynMapPatch dynMapPos
+            patchDynMapShapeMiss entry dynMapPos
             emitOwnDynMapEntryHit entry
             Some inheritedPatch
         else
@@ -4585,6 +4640,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
             emitOwnShapeEntryHit entry
             let dynMapPos = buf.Position
             patchRel32 buf jeDynMapPatch dynMapPos
+            patchDynMapShapeMiss entry dynMapPos
             emitOwnDynMapEntryHit entry
             None
 
