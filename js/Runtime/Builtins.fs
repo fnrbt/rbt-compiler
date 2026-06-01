@@ -5217,6 +5217,7 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
             else
                 let mutable cap = (int64 ((dictHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                 let count = (int64 ((dictHdr .*-> fun h -> h.CountSmi) |> deref)) >>> 3
+                let mutable liveCount = (int64 ((dictHdr .*-> fun h -> h.Reserved0) |> deref)) >>> 3
                 let mutable bucketsAbs = Arr.open_ ((dictHdr .*-> fun h -> h.Buckets) |> deref)
                 let s = Str.open_ (int32 nameStr)
                 let n = Str.length s
@@ -5245,8 +5246,16 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                                 if Str.get sk j <> Str.get s j then eq <- 0L
                                 j <- j + 1L
                         if eq = 1L then
+                            let valueSlot = idx * 2L + 1L
+                            let oldValue = int64 (Arr.get bucketsAbs valueSlot)
                             writeBarrier (ptr<JsArrayHeader> bucketsAbs) value
-                            Arr.set bucketsAbs (idx * 2L + 1L) (int32 value)
+                            Arr.set bucketsAbs valueSlot (int32 value)
+                            if oldValue = 7L && value <> 7L then
+                                liveCount <- liveCount + 1L
+                                (dictHdr .*-> fun h -> h.Reserved0) *<- int32 ((liveCount <<< 3) ||| 1L)
+                            elif oldValue <> 7L && value = 7L then
+                                liveCount <- if liveCount > 0L then liveCount - 1L else 0L
+                                (dictHdr .*-> fun h -> h.Reserved0) *<- int32 ((liveCount <<< 3) ||| 1L)
                             phase <- 1L
                         else
                             idx <- (idx + 1L) &&& mask
@@ -5333,6 +5342,9 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         else
                             idx2 <- (idx2 + 1L) &&& mask
                     (dictHdr .*-> fun h -> h.CountSmi) *<- int32 (((count + 1L) <<< 3) ||| 1L)
+                    if vCur <> 7L then
+                        liveCount <- liveCount + 1L
+                        (dictHdr .*-> fun h -> h.Reserved0) *<- int32 ((liveCount <<< 3) ||| 1L)
                     if perfEnabled then
                         store64i dynMapSetInsertCounterAddr (load64i dynMapSetInsertCounterAddr + 1L) |> ignore
                         store64i dynMapSetProbesCounterAddr (load64i dynMapSetProbesCounterAddr + probeCount) |> ignore
@@ -5510,7 +5522,7 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
                         let mAbs = load64i(ctxAddr + allocPtrOffset)
                         let mHdr = ptr<JsDynMapHeader> mAbs
                         (mHdr .*-> fun h -> h.Packed) *<- uint32 (dynMapTag ||| (0x42L <<< 8))
-                        (mHdr .*-> fun h -> h.Reserved0) *<- 0
+                        (mHdr .*-> fun h -> h.Reserved0) *<- int32 1L
                         (mHdr .*-> fun h -> h.Reserved1) *<- 0
                         (mHdr .*-> fun h -> h.CountSmi) *<- int32 1L
                         (mHdr .*-> fun h -> h.CapacitySmi) *<- int32 ((cap <<< 3) ||| 1L)
@@ -5570,16 +5582,7 @@ let createObjDynMapLiveCountBuiltin (ctxAddr: int64) : Builtin =
                     let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
                     if mapTag <> dynMapTag then 0L
                     else
-                        let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
-                        let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
-                        let mutable idx = 0L
-                        let mutable count = 0L
-                        while idx < cap do
-                            let k = int64 (Arr.get bucketsAbs (idx * 2L))
-                            let v = int64 (Arr.get bucketsAbs (idx * 2L + 1L))
-                            if k <> 0L && v <> 7L then count <- count + 1L
-                            idx <- idx + 1L
-                        count
+                        (int64 ((mapHdr .*-> fun h -> h.Reserved0) |> deref)) >>> 3
     @>
     defineBuiltin "objDynMapLiveCount" quot.Raw
 
