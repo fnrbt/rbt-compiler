@@ -3105,6 +3105,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "asyncReady" ->
         (HL.Builtin("browser_host_async_ready", []) |> decodeSmiExpr, TInt64, env)
 
+    | Call(None, mi, []) when isModuleCall "HostTimer" mi && mi.Name = "callbackDebugEnabled" ->
+        (HL.Builtin("browser_host_timer_callback_debug_enabled", []) |> decodeSmiExpr, TInt64, env)
+
+    | Call(None, mi, [timerIdExpr; nameChainExpr]) when isModuleCall "HostTimer" mi && mi.Name = "callbackRegisterName" ->
+        let (timerIdImp, _, env') = compileExpr env timerIdExpr
+        let (nameChainImp, _, env'') = compileExpr env' nameChainExpr
+        (HL.Builtin("browser_host_timer_callback_register_name", [mkSmiExpr timerIdImp; mkSmiExpr nameChainImp]) |> decodeSmiExpr, TInt64, env'')
+
+    | Call(None, mi, [timerIdExpr; callbackExpr]) when isModuleCall "HostTimer" mi && mi.Name = "callbackRegisterValue" ->
+        let (timerIdImp, _, env') = compileExpr env timerIdExpr
+        let (callbackImp, _, env'') = compileExpr env' callbackExpr
+        (HL.Builtin("browser_host_timer_callback_register_value", [mkSmiExpr timerIdImp; callbackImp]), TInt64, env'')
+
     | Call(None, mi, [timerIdExpr; kindExpr]) when isModuleCall "HostTimer" mi && mi.Name = "callbackEnter" ->
         let (timerIdImp, _, env') = compileExpr env timerIdExpr
         let (kindImp, _, env'') = compileExpr env' kindExpr

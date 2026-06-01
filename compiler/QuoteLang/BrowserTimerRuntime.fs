@@ -6,6 +6,7 @@
 module Js.QuoteLang.BrowserTimerRuntime
 
 open Microsoft.FSharp.Quotations
+module HostBuffer = Js.QuoteLang.HostBuffer
 module HostTimer = Js.QuoteLang.HostTimer
 module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
@@ -55,6 +56,34 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
             let win = JsHeap.get globalObj (JsHeap.nameLiteral "window")
             if usable win then JsHeap.defineOwnData win name value |> ignore
             value
+
+        and buildTextChainLimited (textValue: JsHeap.Value) (maxLen: int64) =
+            let text = JsHeap.toString textValue
+            let builder = HostBuffer.beginBuilder()
+            let rawLen = JsHeap.stringLength text
+            let len = if rawLen > maxLen then maxLen else rawLen
+            let mutable ok = 1L
+            let mutable i = 0L
+            while i < len && ok <> 0L do
+                ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt text i)
+                i <- i + 1L
+            if ok = 0L then
+                HostBuffer.abortBuilder builder |> ignore
+                HostBuffer.none()
+            else
+                HostBuffer.commitBuilder builder
+
+        and traceTimerCallbackRegistration (timerId: int64) (cb: JsHeap.Value) =
+            if HostTimer.callbackDebugEnabled() <> 0L then
+                let nameValue = JsHeap.get cb (JsHeap.nameLiteral "name")
+                let nameText = if usable nameValue then JsHeap.toString nameValue else JsHeap.stringLiteral ""
+                let nameChain =
+                    if JsHeap.stringLength nameText > 0L then
+                        buildTextChainLimited nameText 160L
+                    else
+                        buildTextChainLimited cb 240L
+                HostTimer.callbackRegisterName timerId nameChain |> ignore
+                HostTimer.callbackRegisterValue timerId cb |> ignore
 
         and makeTimerState () =
             JsObjectDef.defineDefault<TimerStateBrand> [
@@ -168,6 +197,7 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                 putById (idles()) scheduledTimerId (JsHeap.bool idle)
                 putById (delays()) scheduledTimerId (JsHeap.int ms)
                 putById (times()) scheduledTimerId (JsHeap.int due)
+                traceTimerCallbackRegistration scheduledTimerId cb
                 let timerKind = if raf then 1L elif idle then 2L else 0L
                 HostTimer.armTimer scheduledTimerId due timerKind |> ignore
                 JsHeap.int scheduledTimerId
