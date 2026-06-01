@@ -8535,12 +8535,13 @@ let createJsAddSlowRuntimeBuiltin (fnApplyAddr: int64) (jsAddSlowAddr: int64) : 
                 if bits = 0L || (bits &&& 7L) <> 0L then bits
                 else
                     let mutable live = bits
-                    let mutable abs = live + QMarkers.heapBase()
-                    let mutable tag = int64 (load8i abs)
+                    let mutable abs = toAbsolute (int32 live)
+                    let mutable tag = int64 (JsString.tag (JsString.header abs))
                     while tag = 7L do
-                        live <- int64 (load32i(abs + 4L))
-                        abs <- live + QMarkers.heapBase()
-                        tag <- int64 (load8i abs)
+                        let fwd = JsForwarding.forwarded (JsForwarding.header abs)
+                        live <- int64 fwd
+                        abs <- toAbsolute fwd
+                        tag <- int64 (JsString.tag (JsString.header abs))
                     live
 
             let heapTagOf (bits: int64) =
@@ -8548,7 +8549,7 @@ let createJsAddSlowRuntimeBuiltin (fnApplyAddr: int64) (jsAddSlowAddr: int64) : 
                 if live = 0L || (live &&& 7L) <> 0L then
                     -1L
                 else
-                    int64 (load8i(live + QMarkers.heapBase()))
+                    int64 (JsString.tag (JsString.header (toAbsolute (int32 live))))
 
             let isCallable (value: int64) =
                 let live = normalizeHeapBits value
@@ -8584,7 +8585,24 @@ let createJsAddSlowRuntimeBuiltin (fnApplyAddr: int64) (jsAddSlowAddr: int64) : 
                 else
                     value
 
-            callIndirect2 jsAddSlowAddr (toPrimitiveDefault a) (toPrimitiveDefault b)
+            let liveA = normalizeHeapBits a
+            let liveB = normalizeHeapBits b
+            if liveA <> 0L && (liveA &&& 7L) = 0L && liveB <> 0L && (liveB &&& 7L) = 0L then
+                let absA = toAbsolute (int32 liveA)
+                let absB = toAbsolute (int32 liveB)
+                let hdrA = JsString.header absA
+                let hdrB = JsString.header absB
+                if int64 (JsString.tag hdrA) = 1L && int64 (JsString.tag hdrB) = 1L then
+                    let lenA = int64 (JsString.length hdrA)
+                    let lenB = int64 (JsString.length hdrB)
+                    let newStr = Str.create (lenA + lenB)
+                    Str.copy newStr 0L absA 0L lenA
+                    Str.copy newStr lenA absB 0L lenB
+                    int64 (Str.finish newStr)
+                else
+                    callIndirect2 jsAddSlowAddr (toPrimitiveDefault a) (toPrimitiveDefault b)
+            else
+                callIndirect2 jsAddSlowAddr (toPrimitiveDefault a) (toPrimitiveDefault b)
     @>
     defineBuiltin "js_add_slow_runtime" quot.Raw
 
