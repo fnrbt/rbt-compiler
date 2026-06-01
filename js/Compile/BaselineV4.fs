@@ -6667,11 +6667,27 @@ let private emitStrictEqFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit
     let jeSameTagPatch = buf.Position - 4
 
     // Different tags are false except Smi-vs-heap-number, which needs the
-    // numeric slow path to decide e.g. 1 === 1.0.
+    // numeric slow path to decide e.g. 1 === 1.0.  Smi-vs-non-number-heap is
+    // common in framework probes and can be decided without entering the
+    // generic builtin.
     buf.Emit(X64.cmpImm32 Reg.RAX 1)
     buf.Emit(X64.jneRel32 0)
     let jneTagANotSmiPatch = buf.Position - 4
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
+    buf.Emit(X64.jeRel32 0)
+    let jeSmiVsHeapPatch = buf.Position - 4
+    jmpTo falsePatches
+
+    let smiVsHeapPos = buf.Position
+    patchRel32 buf jeSmiVsHeapPatch smiVsHeapPos
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RSI)
+    buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RDX 0)
+    buf.Emit(andImm32 Reg.RDX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RDX 7)
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.cmpImm32 Reg.RDX 0)
     buf.Emit(X64.jeRel32 0)
     recordSlowPatch (buf.Position - 4)
     jmpTo falsePatches
@@ -6683,8 +6699,23 @@ let private emitStrictEqFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit
     let jneTagANotHeapPatch = buf.Position - 4
     buf.Emit(X64.cmpImm32 Reg.RCX 1)
     buf.Emit(X64.jeRel32 0)
+    let jeHeapVsSmiPatch = buf.Position - 4
+    jmpTo falsePatches
+
+    let heapVsSmiPos = buf.Position
+    patchRel32 buf jeHeapVsSmiPatch heapVsSmiPos
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RDX 0)
+    buf.Emit(andImm32 Reg.RDX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RDX 7)
+    buf.Emit(X64.jeRel32 0)
+    recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.cmpImm32 Reg.RDX 0)
+    buf.Emit(X64.jeRel32 0)
     recordSlowPatch (buf.Position - 4)
     jmpTo falsePatches
+
     let tagANotHeapPos = buf.Position
     patchRel32 buf jneTagANotHeapPatch tagANotHeapPos
     jmpTo falsePatches
@@ -6722,8 +6753,27 @@ let private emitStrictEqFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit
     recordSlowPatch (buf.Position - 4)
     buf.Emit(X64.cmpImm32 Reg.RDX 1)
     buf.Emit(X64.jeRel32 0)
-    recordSlowPatch (buf.Position - 4)
+    let jeBothStringsPatch = buf.Position - 4
     jmpTo falsePatches
+
+    let bothStringsPos = buf.Position
+    patchRel32 buf jeBothStringsPatch bothStringsPos
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RCX 0)
+    buf.Emit(X64.shrImm Reg.RCX 8)
+    buf.Emit(X64.movRegReg Reg.R11 Reg.RSI)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R11 0)
+    buf.Emit(X64.shrImm Reg.R11 8)
+    buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+    buf.Emit(X64.jneRel32 0)
+    falsePatches.Add(buf.Position - 4)
+    buf.Emit(X64.testRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.jeRel32 0)
+    truePatches.Add(buf.Position - 4)
+    buf.Emit(X64.jmpRel32 0)
+    recordSlowPatch (buf.Position - 4)
 
     let truePos = buf.Position
     for p in truePatches do patchRel32 buf p truePos
