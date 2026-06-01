@@ -624,6 +624,7 @@ let mutable private wordMethodNamedReadICAddr = 0L
 let mutable private wordMethodValueReadAddr = 0L
 let mutable private wordGlobalBindingReadAddr = 0L
 let mutable private wordGlobalBindingReadICAddr = 0L
+let mutable private wordGlobalBindingTypeofReadICAddr = 0L
 let mutable private wordGlobalVarDeclareAddr = 0L
 let mutable private wordSemanticNamedWriteAddr = 0L
 let mutable private wordSemanticGlobalNamedWriteAddr = 0L
@@ -2138,6 +2139,7 @@ let resetProcessLocalCachesForTesting () =
     wordMethodValueReadAddr <- 0L
     wordGlobalBindingReadAddr <- 0L
     wordGlobalBindingReadICAddr <- 0L
+    wordGlobalBindingTypeofReadICAddr <- 0L
     wordGlobalVarDeclareAddr <- 0L
     wordSemanticNamedWriteAddr <- 0L
     wordSemanticGlobalNamedWriteAddr <- 0L
@@ -5048,13 +5050,14 @@ let private compileGlobalBindingReadWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
-/// IC-aware global binding read.  Call-stream layout:
+/// IC-aware global binding read core.  Call-stream layout:
 ///   <symbol_idx: 4 bytes> <ic_slot_addr: 8 bytes>
 /// Fast path: load globalThis, compare its shape to the cached shape (slot+8),
 /// require ProtoValidity==0 (own property), and read value at globalThis+ByteOffset.
 /// Slow path: call ic_slow_get on globalThis to populate the IC; missing
-/// bindings throw ReferenceError after a JIT-side `in` check.
-let private compileGlobalBindingReadICWord (jit: JitCompiler) =
+/// bindings throw ReferenceError after a JIT-side `in` check unless this is the
+/// `typeof` variant, where missing globals must produce undefined.
+let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitCompiler) =
     let buf = CodeBuffer()
     let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
     let objDynMapRefDisp = int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
@@ -5246,11 +5249,18 @@ let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitInvokeAccessorGetterIfNeeded buf 0
-    emitReferenceErrorIfMissingGlobal buf
+    if throwIfMissing then
+        emitReferenceErrorIfMissingGlobal buf
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileGlobalBindingReadICWord (jit: JitCompiler) =
+    compileGlobalBindingReadICWordCore true jit
+
+let private compileGlobalBindingTypeofReadICWord (jit: JitCompiler) =
+    compileGlobalBindingReadICWordCore false jit
 
 /// IC-aware global named write.  Call-stream layout:
 ///   <symbol_idx: 4 bytes> <ic_slot_addr: 8 bytes>
@@ -7806,6 +7816,10 @@ let private getGlobalBindingReadICWord jit =
     if wordGlobalBindingReadICAddr = 0L then wordGlobalBindingReadICAddr <- compileGlobalBindingReadICWord jit
     wordGlobalBindingReadICAddr
 
+let private getGlobalBindingTypeofReadICWord jit =
+    if wordGlobalBindingTypeofReadICAddr = 0L then wordGlobalBindingTypeofReadICAddr <- compileGlobalBindingTypeofReadICWord jit
+    wordGlobalBindingTypeofReadICAddr
+
 let private getGlobalVarDeclareWord jit =
     if wordGlobalVarDeclareAddr = 0L then wordGlobalVarDeclareAddr <- compileGlobalVarDeclareWord jit
     wordGlobalVarDeclareAddr
@@ -9486,9 +9500,15 @@ and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter)
     | EVar name ->
         match bindingRef emitter name with
         | Global ->
-            withStackCacheSuppressed emitter (fun () -> emitPushGlobalThisInline emitter)
-            emitThreadedCall emitter (getSemanticNamedReadWord jit)
-            emitI32 emitter (getNameSymbol name)
+            if globalICEnabled() then
+                let icSlotAddr = getOrAllocGlobalICSlot name
+                emitThreadedCall emitter (getGlobalBindingTypeofReadICWord jit)
+                emitI32 emitter (getNameSymbol name)
+                emitI64 emitter icSlotAddr
+            else
+                withStackCacheSuppressed emitter (fun () -> emitPushGlobalThisInline emitter)
+                emitThreadedCall emitter (getSemanticNamedReadWord jit)
+                emitI32 emitter (getNameSymbol name)
         | _ ->
             emitExpr jit emitter inner
     | _ ->
