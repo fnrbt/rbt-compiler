@@ -3419,6 +3419,109 @@ let private descriptorJsIrForAwaitSite (_siteId: int) (program: JIR.Program) : J
                 (Set.empty, [])
             |> snd
 
+        let functionCaptureShellsFromPrefix prefix =
+            let funcs = ResizeArray<JIR.FuncDef>()
+            let rec walkExpr expr =
+                match expr with
+                | JIR.EFunction fn ->
+                    funcs.Add fn
+                | JIR.EObject props ->
+                    props |> List.iter (fun (key, value) ->
+                        match key with
+                        | JIR.Computed keyExpr -> walkExpr keyExpr
+                        | _ -> ()
+                        walkExpr value)
+                | JIR.EArray items
+                | JIR.ESequence items ->
+                    items |> List.iter walkExpr
+                | JIR.ERead(baseExpr, JIR.Computed key, _)
+                | JIR.EDelete(baseExpr, JIR.Computed key) ->
+                    walkExpr baseExpr
+                    walkExpr key
+                | JIR.ERead(baseExpr, _, _)
+                | JIR.EDelete(baseExpr, _) ->
+                    walkExpr baseExpr
+                | JIR.EWrite(baseExpr, JIR.Computed key, value, _) ->
+                    walkExpr baseExpr
+                    walkExpr key
+                    walkExpr value
+                | JIR.EWrite(baseExpr, _, value, _) ->
+                    walkExpr baseExpr
+                    walkExpr value
+                | JIR.ECall(targetExpr, thisArg, args, _, _) ->
+                    walkExpr targetExpr
+                    thisArg |> Option.iter walkExpr
+                    args |> List.iter walkExpr
+                | JIR.EBuiltinCall(_, args) ->
+                    args |> List.iter walkExpr
+                | JIR.EAwait inner
+                | JIR.EUnary(_, inner)
+                | JIR.ETypeOf inner ->
+                    walkExpr inner
+                | JIR.EYield inner ->
+                    inner |> Option.iter walkExpr
+                | JIR.EBinary(_, a, b)
+                | JIR.EAssign(a, b)
+                | JIR.EInstanceOf(a, b)
+                | JIR.EIn(a, b) ->
+                    walkExpr a
+                    walkExpr b
+                | JIR.EConditional(cond, thn, els) ->
+                    walkExpr cond
+                    walkExpr thn
+                    walkExpr els
+                | JIR.ELiteral _
+                | JIR.EVar _
+                | JIR.EThis
+                | JIR.EGlobalThis -> ()
+            let rec walkStmt stmt =
+                match stmt with
+                | JIR.SFunctionDecl(_, fn) ->
+                    funcs.Add fn
+                | JIR.SExpr expr
+                | JIR.SThrow expr
+                | JIR.SExportDefault expr ->
+                    walkExpr expr
+                | JIR.SReturn value ->
+                    value |> Option.iter walkExpr
+                | JIR.SVarDecl decls ->
+                    decls |> List.iter (fun decl -> decl.Value |> Option.iter walkExpr)
+                | JIR.SBlock body
+                | JIR.SLabel(_, body)
+                | JIR.SWith(_, body) ->
+                    body |> List.iter walkStmt
+                | JIR.SIf(cond, thn, els) ->
+                    walkExpr cond
+                    thn |> List.iter walkStmt
+                    els |> Option.iter (List.iter walkStmt)
+                | JIR.STry(body, catchClause, finallyBody) ->
+                    body |> List.iter walkStmt
+                    catchClause |> Option.iter (fun c -> c.Body |> List.iter walkStmt)
+                    finallyBody |> Option.iter (List.iter walkStmt)
+                | JIR.SSwitch(expr, cases) ->
+                    walkExpr expr
+                    cases |> List.iter (fun c ->
+                        c.Test |> Option.iter walkExpr
+                        c.Body |> List.iter walkStmt)
+                | JIR.SLoop(_, init, cond, step, body) ->
+                    init |> Option.iter walkStmt
+                    cond |> Option.iter walkExpr
+                    body |> List.iter walkStmt
+                    step |> Option.iter walkExpr
+                | JIR.SReturn None
+                | JIR.SBreak _
+                | JIR.SContinue _
+                | JIR.SExportNamed _ -> ()
+            prefix |> List.iter walkStmt
+            funcs
+            |> Seq.mapi (fun i fn ->
+                JIR.SVarDecl
+                    [{ Name = sprintf "$b4$osr_prefix_fn_%d" i
+                       Kind = JIR.BindingKind.Var
+                       Value = Some(JIR.EFunction fn)
+                       FrameOrigin = None }])
+            |> Seq.toList
+
         let rec slicePrefixAtAwaitOrdinalWithDecls ordinal next expr =
             let sequenceOnly () =
                 JIR.Traversal.sliceSequencePrefixAtAwaitOrdinal ordinal next expr, []
@@ -3514,13 +3617,15 @@ let private descriptorJsIrForAwaitSite (_siteId: int) (program: JIR.Program) : J
                 stmt, []
 
         let declarationShellsFromPrefix prefix =
-            prefix
-            |> List.collect (function
-                | JIR.SVarDecl decls ->
-                    decls |> List.map (fun decl -> { decl with Value = None }) |> fun decls -> [JIR.SVarDecl decls]
-                | JIR.SFunctionDecl(name, _) ->
-                    [JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Var; Value = None; FrameOrigin = Some(Js.IR.FrameState.FrameLocal name) }]]
-                | _ -> [])
+            let declShells =
+                prefix
+                |> List.collect (function
+                    | JIR.SVarDecl decls ->
+                        decls |> List.map (fun decl -> { decl with Value = None }) |> fun decls -> [JIR.SVarDecl decls]
+                    | JIR.SFunctionDecl(name, _) ->
+                        [JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Var; Value = None; FrameOrigin = Some(Js.IR.FrameState.FrameLocal name) }]]
+                    | _ -> [])
+            declShells @ functionCaptureShellsFromPrefix prefix
 
         let sliceTargetBody body =
             let rec loop prefix next remaining =
@@ -4064,14 +4169,17 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                     "[baseline-await-osr] lazy materialize site=%s ordinal=%s"
                     (canonicalSiteId |> Option.map string |> Option.defaultValue "-")
                     (canonicalSiteOrdinal |> Option.map string |> Option.defaultValue "-")
-            let requestedFunctionName =
+            let requestedAwaitSite =
                 canonicalSiteId
                 |> Option.bind (fun siteId ->
                     Js.Compile.JsIRFrameState.collectAwaitSites jsir0
                     |> Seq.tryPick (fun kv ->
                         kv.Value
                         |> List.tryFind (fun site -> site.SiteId = siteId)
-                        |> Option.map (fun site -> site.FunctionName)))
+                        |> Option.map id))
+            let requestedFunctionName =
+                requestedAwaitSite
+                |> Option.map (fun site -> site.FunctionName)
             let originalNodeCount = Js.Compile.JsIR.Analysis.stmtListNodeCount jsir0.Body
             let descriptorJsir =
                 match canonicalSiteId with
@@ -4171,16 +4279,65 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                         match canonicalSiteOrdinal with
                         | Some ordinal -> info.CanonicalSiteOrdinal = Some ordinal
                         | None -> true
+                let rec originShapeEq a b =
+                    match a, b with
+                    | Js.IR.FrameState.FrameResult _, Js.IR.FrameState.FrameResult _ -> true
+                    | Js.IR.FrameState.FrameThis, Js.IR.FrameState.FrameThis
+                    | Js.IR.FrameState.FrameGlobalThis, Js.IR.FrameState.FrameGlobalThis
+                    | Js.IR.FrameState.FrameEnv, Js.IR.FrameState.FrameEnv
+                    | Js.IR.FrameState.FrameAsyncPromise, Js.IR.FrameState.FrameAsyncPromise
+                    | Js.IR.FrameState.FrameAsyncResolve, Js.IR.FrameState.FrameAsyncResolve
+                    | Js.IR.FrameState.FrameAsyncReject, Js.IR.FrameState.FrameAsyncReject -> true
+                    | Js.IR.FrameState.FrameArg a, Js.IR.FrameState.FrameArg b
+                    | Js.IR.FrameState.FrameCapture a, Js.IR.FrameState.FrameCapture b
+                    | Js.IR.FrameState.FrameEval a, Js.IR.FrameState.FrameEval b
+                    | Js.IR.FrameState.FrameControl a, Js.IR.FrameState.FrameControl b
+                    | Js.IR.FrameState.FrameCatch a, Js.IR.FrameState.FrameCatch b
+                    | Js.IR.FrameState.FrameEnvSlot a, Js.IR.FrameState.FrameEnvSlot b -> a = b
+                    | Js.IR.FrameState.FrameLocal a, Js.IR.FrameState.FrameLocal b -> a = b
+                    | Js.IR.FrameState.FrameConst a, Js.IR.FrameState.FrameConst b -> a = b
+                    | Js.IR.FrameState.FrameCompletionKind a, Js.IR.FrameState.FrameCompletionKind b -> a = b
+                    | Js.IR.FrameState.FrameCompletionValue a, Js.IR.FrameState.FrameCompletionValue b -> originShapeEq a b
+                    | Js.IR.FrameState.FrameClosure(_, aCaptures), Js.IR.FrameState.FrameClosure(_, bCaptures) ->
+                        aCaptures.Length = bCaptures.Length
+                        && List.forall2 originShapeEq aCaptures bCaptures
+                    | Js.IR.FrameState.FrameBox(_, aInitial), Js.IR.FrameState.FrameBox(_, bInitial) -> originShapeEq aInitial bInitial
+                    | Js.IR.FrameState.FrameProperty(aBase, aName), Js.IR.FrameState.FrameProperty(bBase, bName) ->
+                        aName = bName && originShapeEq aBase bBase
+                    | Js.IR.FrameState.FrameUnknown _, Js.IR.FrameState.FrameUnknown _ -> true
+                    | _ -> false
+                let originListShapeEq (a: Js.IR.FrameState.FrameSlotOrigin list) (b: Js.IR.FrameState.FrameSlotOrigin list) =
+                    a.Length = b.Length && List.forall2 originShapeEq a b
+                let matchesRequestedSafepoint (site: Js.Compile.JsIRFrameState.AwaitSite) (info: Linearity.AwaitResumeInfo) =
+                    let sp = site.Safepoint
+                    let pendingMatches =
+                        info.AwaitPendingOrigin
+                        |> Option.exists (fun pending -> originShapeEq pending sp.Pending)
+                    pendingMatches
+                    && originListShapeEq info.AwaitEvalStack sp.EvalStack
+                    && originListShapeEq info.AwaitControlStack sp.ControlStack
                 let descriptorInfos =
                     let filtered = descriptorInfos |> List.filter matchesRequestedSite
                     if not filtered.IsEmpty then
                         filtered
-                    elif canonicalSiteId.IsSome && descriptorInfos.Length = 1 then
-                        // descriptorJsIrForAwaitSite structurally prunes the source
-                        // down to the requested await owner. That can renumber or
-                        // drop the original await-site metadata, but a singleton
-                        // descriptor is still the canonical requested resume point.
-                        descriptorInfos
+                    elif canonicalSiteId.IsSome then
+                        let safepointFiltered =
+                            requestedAwaitSite
+                            |> Option.map (fun site -> descriptorInfos |> List.filter (matchesRequestedSafepoint site))
+                            |> Option.defaultValue []
+                        if safepointFiltered.Length = 1 then
+                            safepointFiltered
+                        elif descriptorInfos.Length = 1 then
+                            // descriptorJsIrForAwaitSite structurally prunes the source
+                            // down to the requested await owner. That can renumber or
+                            // drop the original await-site metadata, but a singleton
+                            // descriptor is still the canonical requested resume point.
+                            descriptorInfos
+                        else
+                            failwithf
+                                "baseline await OSR missing descriptor for canonical site=%s ordinal=%s"
+                                (canonicalSiteId |> Option.map string |> Option.defaultValue "-")
+                                (canonicalSiteOrdinal |> Option.map string |> Option.defaultValue "-")
                     elif canonicalSiteId.IsSome || canonicalSiteOrdinal.IsSome then
                         failwithf
                             "baseline await OSR missing descriptor for canonical site=%s ordinal=%s"
