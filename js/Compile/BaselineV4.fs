@@ -213,8 +213,27 @@ let private unaryWordAddrCache = System.Collections.Generic.Dictionary<string, i
 let private nullaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private binaryCachedWordAddrCache = System.Collections.Generic.Dictionary<string * bool * bool * int, int64>()
 let private unaryCachedWordAddrCache = System.Collections.Generic.Dictionary<string * int, int64>()
+let private typeofCompareWordAddrCache = System.Collections.Generic.Dictionary<int * bool * int, int64>()
 let private stackCacheWordAddrCache = System.Collections.Generic.Dictionary<string * int, int64>()
 let private rootDispTableCache = Dictionary<int64, ResizeArray<int32 list * nativeint>>()
+
+let [<Literal>] private typeofUndefinedCode = 0
+let [<Literal>] private typeofObjectCode = 1
+let [<Literal>] private typeofBooleanCode = 2
+let [<Literal>] private typeofNumberCode = 3
+let [<Literal>] private typeofStringCode = 4
+let [<Literal>] private typeofFunctionCode = 5
+let [<Literal>] private typeofSymbolCode = 6
+
+let private tryTypeofLiteralCode = function
+    | "undefined" -> Some typeofUndefinedCode
+    | "object" -> Some typeofObjectCode
+    | "boolean" -> Some typeofBooleanCode
+    | "number" -> Some typeofNumberCode
+    | "string" -> Some typeofStringCode
+    | "function" -> Some typeofFunctionCode
+    | "symbol" -> Some typeofSymbolCode
+    | _ -> None
 
 let private baselineV4ActivationStubsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LAZY_THRESHOLD") = "0"
@@ -2078,6 +2097,7 @@ let resetProcessLocalCachesForTesting () =
     nullaryWordAddrCache.Clear()
     binaryCachedWordAddrCache.Clear()
     unaryCachedWordAddrCache.Clear()
+    typeofCompareWordAddrCache.Clear()
     stackCacheWordAddrCache.Clear()
     rootDispTableCache.Clear()
     globalICSlotByName.Clear()
@@ -6539,6 +6559,129 @@ let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: stri
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
 
+let private emitTypeofCodeReturn (buf: CodeBuffer) (donePatches: ResizeArray<int>) code =
+    buf.Emit(X64.movImm32 Reg.RAX (uint32 code))
+    buf.Emit(X64.jmpRel32 0)
+    donePatches.Add(buf.Position - 4)
+
+let private emitTypeofCodeFromRdi (buf: CodeBuffer) =
+    let donePatches = ResizeArray<int>()
+    buf.Emit(X64.truncate32 Reg.RDI)
+    buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX) // default: "undefined"
+    buf.Emit(X64.movRegReg Reg.RCX Reg.RDI)
+    buf.Emit(andImm32 Reg.RCX 7)
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.jneRel32 0)
+    let notSmiPatch = buf.Position - 4
+    emitTypeofCodeReturn buf donePatches typeofNumberCode
+
+    patchRel32 buf notSmiPatch buf.Position
+    buf.Emit(X64.cmpImm32 Reg.RCX 2)
+    buf.Emit(X64.jneRel32 0)
+    let notNullPatch = buf.Position - 4
+    emitTypeofCodeReturn buf donePatches typeofObjectCode
+
+    patchRel32 buf notNullPatch buf.Position
+    buf.Emit(X64.cmpImm32 Reg.RCX 3)
+    buf.Emit(X64.jeRel32 0)
+    donePatches.Add(buf.Position - 4)
+
+    buf.Emit(X64.cmpImm32 Reg.RCX 4)
+    buf.Emit(X64.jeRel32 0)
+    let falseBoolPatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RCX 5)
+    buf.Emit(X64.jneRel32 0)
+    let notBoolPatch = buf.Position - 4
+    patchRel32 buf falseBoolPatch buf.Position
+    emitTypeofCodeReturn buf donePatches typeofBooleanCode
+
+    patchRel32 buf notBoolPatch buf.Position
+    buf.Emit(X64.cmpImm32 Reg.RCX 6)
+    buf.Emit(X64.jneRel32 0)
+    let notImmediateSymbolPatch = buf.Position - 4
+    emitTypeofCodeReturn buf donePatches typeofSymbolCode
+
+    patchRel32 buf notImmediateSymbolPatch buf.Position
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
+    buf.Emit(X64.jneRel32 0)
+    donePatches.Add(buf.Position - 4)
+    buf.Emit(X64.testRegReg Reg.RDI Reg.RDI)
+    buf.Emit(X64.jeRel32 0)
+    donePatches.Add(buf.Position - 4)
+
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
+    let heapLoopPos = buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RDX 0)
+    buf.Emit(andImm32 Reg.RCX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RCX 7)
+    buf.Emit(X64.jneRel32 0)
+    let heapResolvedPatch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RDX 4)
+    buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
+    buf.Emit(X64.jmpRel32 0)
+    patchRel32 buf (buf.Position - 4) heapLoopPos
+
+    patchRel32 buf heapResolvedPatch buf.Position
+    buf.Emit(X64.cmpImm32 Reg.RCX 0)
+    buf.Emit(X64.jneRel32 0)
+    let heapNotNumberPatch = buf.Position - 4
+    emitTypeofCodeReturn buf donePatches typeofNumberCode
+
+    patchRel32 buf heapNotNumberPatch buf.Position
+    buf.Emit(X64.cmpImm32 Reg.RCX 1)
+    buf.Emit(X64.jneRel32 0)
+    let heapNotStringPatch = buf.Position - 4
+    emitTypeofCodeReturn buf donePatches typeofStringCode
+
+    patchRel32 buf heapNotStringPatch buf.Position
+    buf.Emit(X64.cmpImm32 Reg.RCX 3)
+    buf.Emit(X64.jneRel32 0)
+    let heapNotFunctionPatch = buf.Position - 4
+    emitTypeofCodeReturn buf donePatches typeofFunctionCode
+
+    patchRel32 buf heapNotFunctionPatch buf.Position
+    buf.Emit(X64.cmpImm32 Reg.RCX 5)
+    buf.Emit(X64.jneRel32 0)
+    let heapNotSymbolPatch = buf.Position - 4
+    emitTypeofCodeReturn buf donePatches typeofSymbolCode
+
+    patchRel32 buf heapNotSymbolPatch buf.Position
+    buf.Emit(X64.movImm32 Reg.RAX (uint32 typeofObjectCode))
+
+    let donePos = buf.Position
+    for patch in donePatches do
+        patchRel32 buf patch donePos
+
+let private emitTypeofCompareFromRdi (buf: CodeBuffer) expectedCode invertBool =
+    emitTypeofCodeFromRdi buf
+    buf.Emit(X64.cmpImm32 Reg.RAX expectedCode)
+    buf.Emit(X64.movImm32 Reg.RAX 0u)
+    buf.Emit((if invertBool then setne else sete) Reg.RAX)
+    buf.Emit(X64.orImm32 Reg.RAX 4)
+
+let private compileTypeofCompareWord (jit: JitCompiler) expectedCode invertBool =
+    let buf = CodeBuffer()
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    emitTypeofCompareFromRdi buf expectedCode invertBool
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
+let private compileTypeofCompareCachedWord (jit: JitCompiler) expectedCode invertBool depth =
+    let depth = min 2 (max 0 depth)
+    let buf = CodeBuffer()
+    if depth >= 1 then
+        buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
+    else
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
+    emitTypeofCompareFromRdi buf expectedCode invertBool
+    buf.Emit(X64.ret())
+    int64 (jit.WriteCode(buf.ToArray()))
+
 let private compileTypeofWord (jit: JitCompiler) =
     compileUnaryBuiltinWord jit "js_typeof"
 
@@ -7081,6 +7224,25 @@ let private getTypeofWord jit =
         wordTypeofAddr <- compileTypeofWord jit
     wordTypeofAddr
 
+let private getTypeofCompareWord jit expectedCode invertBool =
+    let key = (expectedCode, invertBool, -1)
+    match typeofCompareWordAddrCache.TryGetValue key with
+    | true, addr -> addr
+    | _ ->
+        let addr = compileTypeofCompareWord jit expectedCode invertBool
+        typeofCompareWordAddrCache.[key] <- addr
+        addr
+
+let private getTypeofCompareCachedWord jit expectedCode invertBool depth =
+    let depth = min 2 (max 0 depth)
+    let key = (expectedCode, invertBool, depth)
+    match typeofCompareWordAddrCache.TryGetValue key with
+    | true, addr -> addr
+    | _ ->
+        let addr = compileTypeofCompareCachedWord jit expectedCode invertBool depth
+        typeofCompareWordAddrCache.[key] <- addr
+        addr
+
 let private binaryBuiltinSmiFastPath = function
     | "js_sub_slow"
     | "js_sub_slow_runtime" -> Some emitSmiSmiSubFastPath
@@ -7225,6 +7387,33 @@ let private tryGetBinaryWordForOp jit = function
     | Js.Lang.Ast.UShr -> Some(getBinaryBuiltinWord jit "js_ushr" false)
     | Js.Lang.Ast.In -> Some(getBinaryBuiltinWord jit "js_in" false)
     | Js.Lang.Ast.InstanceOf -> Some(getBinaryBuiltinWord jit "js_instanceof" false)
+    | _ -> None
+
+let private tryTypeofOperand = function
+    | EUnary(Js.Lang.Ast.TypeOf, inner) -> Some inner
+    | ETypeOf inner -> Some inner
+    | _ -> None
+
+let private tryTypeofLiteralCompare op left right =
+    let invert =
+        match op with
+        | Js.Lang.Ast.StrictEq
+        | Js.Lang.Ast.Eq -> Some false
+        | Js.Lang.Ast.StrictNe
+        | Js.Lang.Ast.Ne -> Some true
+        | _ -> None
+    match invert with
+    | None -> None
+    | Some invertBool ->
+        match tryTypeofOperand left, right, tryTypeofOperand right, left with
+        | Some inner, ELiteral(LString expected), _, _
+        | _, _, Some inner, ELiteral(LString expected) ->
+            tryTypeofLiteralCode expected
+            |> Option.map (fun expectedCode -> inner, expectedCode, invertBool)
+        | _ -> None
+
+let private (|TypeofLiteralCompare|_|) = function
+    | EBinary(op, left, right) -> tryTypeofLiteralCompare op left right
     | _ -> None
 
 let private compileForInKeysWord (jit: JitCompiler) =
@@ -7588,6 +7777,14 @@ let private emitBinaryBuiltinInline emitter builtinName invertBool swapOperands 
             else
                 getBinaryBuiltinWord emitter.Jit builtinName invertBool
         emitThreadedCall emitter word
+
+let private emitTypeofCompareInline emitter expectedCode invertBool =
+    if stackCacheActive emitter then
+        let oldDepth = emitter.StackCacheDepth
+        emitThreadedCallStackCacheAware emitter (getTypeofCompareCachedWord emitter.Jit expectedCode invertBool oldDepth)
+        emitter.StackCacheDepth <- max 1 oldDepth
+    else
+        emitThreadedCall emitter (getTypeofCompareWord emitter.Jit expectedCode invertBool)
 
 let private emitObjectGetOwnPropertyDescriptorInline emitter =
     emitThreadedCall emitter (getObjectGetOwnPropertyDescriptorWord emitter.Jit)
@@ -9083,6 +9280,19 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         withEmitNode emitter (exprEmitNodeKind expr) (fun () ->
             emitExprBody jit emitter expr)
 
+and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter) (inner: Expr) =
+    match inner with
+    | EVar name ->
+        match bindingRef emitter name with
+        | Global ->
+            withStackCacheSuppressed emitter (fun () -> emitPushGlobalThisInline emitter)
+            emitThreadedCall emitter (getSemanticNamedReadWord jit)
+            emitI32 emitter (getNameSymbol name)
+        | _ ->
+            emitExpr jit emitter inner
+    | _ ->
+        emitExpr jit emitter inner
+
 and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
     let traceExpr =
         emitter.TraceExec &&
@@ -9307,14 +9517,8 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | EUnary(Js.Lang.Ast.Void, inner) ->
         emitExpr jit emitter inner
         emitDropPushUndefinedInline emitter
-    | EUnary(Js.Lang.Ast.TypeOf, EVar name) ->
-        match bindingRef emitter name with
-        | Global ->
-            withStackCacheSuppressed emitter (fun () -> emitPushGlobalThisInline emitter)
-            emitThreadedCall emitter (getSemanticNamedReadWord jit)
-            emitI32 emitter (getNameSymbol name)
-        | _ ->
-            emitExpr jit emitter (EVar name)
+    | EUnary(Js.Lang.Ast.TypeOf, inner) ->
+        emitTypeofOperandValue jit emitter inner
         emitThreadedCall emitter (getTypeofWord jit)
     | EUnary(op, inner) ->
         match tryGetUnaryBuiltinSpec op with
@@ -9343,6 +9547,9 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         let keepLeftPatch = emitNullishKeepInline emitter
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter b)
         patchRel32FromAfterOperand emitter keepLeftPatch emitter.Buffer.Position
+    | TypeofLiteralCompare(inner, expectedCode, invertBool) ->
+        emitTypeofOperandValue jit emitter inner
+        emitTypeofCompareInline emitter expectedCode invertBool
     | EBinary(Js.Lang.Ast.Add, a, b) ->
         emitExpr jit emitter a
         emitExpr jit emitter b
@@ -9427,17 +9634,7 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | EYield(Some inner) ->
         emitExpr jit emitter inner
     | ETypeOf inner ->
-        match inner with
-        | EVar name ->
-            match bindingRef emitter name with
-            | Global ->
-                withStackCacheSuppressed emitter (fun () -> emitPushGlobalThisInline emitter)
-                emitThreadedCall emitter (getSemanticNamedReadWord jit)
-                emitI32 emitter (getNameSymbol name)
-            | _ ->
-                emitExpr jit emitter inner
-        | _ ->
-            emitExpr jit emitter inner
+        emitTypeofOperandValue jit emitter inner
         emitThreadedCall emitter (getTypeofWord jit)
     | EYield None ->
         emitPushUndefinedInline emitter
