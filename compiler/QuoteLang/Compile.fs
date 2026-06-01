@@ -2383,12 +2383,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [arrayExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayGet" ->
         let (arrayImp, _, env') = compileExpr env arrayExpr
         let (indexImp, _, env'') = compileExpr env' indexExpr
-        (HL.Builtin("js_array_get_index", [arrayImp; indexImp]), TInt64, env'')
+        (HL.Builtin("arr_get_index", [arrayImp; indexImp]), TInt64, env'')
 
     | Call(None, mi, [arrayExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayGetIndex" ->
         let (arrayImp, _, env') = compileExpr env arrayExpr
         let (indexImp, _, env'') = compileExpr env' indexExpr
-        (HL.Builtin("js_array_get_index", [arrayImp; indexImp]), TInt64, env'')
+        (HL.Builtin("arr_get_index", [arrayImp; indexImp]), TInt64, env'')
 
     | Call(None, mi, [arrayExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayHasIndex" ->
         let (arrayImp, _, env') = compileExpr env arrayExpr
