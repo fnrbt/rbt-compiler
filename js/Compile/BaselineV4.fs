@@ -4837,6 +4837,9 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 8 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -4881,6 +4884,14 @@ let private compileGlobalVarDeclareWord (jit: JitCompiler) =
 
 let private compileNamedWriteWord (jit: JitCompiler) =
     let buf = CodeBuffer()
+    let emitClearNamedWriteSiteState () =
+        buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
+        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.namedWriteSiteFlagAddr))
+        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.activeNamedWriteSiteAddr))
+        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
     buf.Emit(X64.addImm32 Reg.R10 4)
@@ -4893,9 +4904,11 @@ let private compileNamedWriteWord (jit: JitCompiler) =
     buf.Emit(X64.subImm32 Reg.R13 16)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 8y)
+    emitClearNamedWriteSiteState()
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 16 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitClearNamedWriteSiteState()
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 8y)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -4914,6 +4927,14 @@ let private compileNamedWriteWord (jit: JitCompiler) =
 ///   <ic_slot_addr: 8 bytes>
 let private compileNamedWriteICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
+    let emitClearNamedWriteSiteState () =
+        buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
+        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.namedWriteSiteFlagAddr))
+        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.activeNamedWriteSiteAddr))
+        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
 
     // --- Read 12 bytes of immediates. ---
     buf.Emit(X64.pop Reg.R10)
@@ -4985,10 +5006,16 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     // value, so it should not be part of the GC root frame.
     buf.Emit(X64.subImm32 Reg.RSP 16)
     buf.Emit(movMemReg Reg.RSP Reg.R9)
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
+    buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.namedWriteSiteFlagAddr))
+    buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.R9)
 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 16 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    emitClearNamedWriteSiteState()
 
     // The setter path is authoritative. After it returns, cache only the
     // resulting own-data slot, if one exists for this receiver/name pair.
@@ -5049,6 +5076,9 @@ let private compileGlobalNamedWriteWord (jit: JitCompiler) =
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(mov32RegMemDisp32 Reg.RDI Reg.R14 globalThisDisp)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 8 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -8687,14 +8717,21 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             for (key, value) in props do
                 emitDupInline emitter
                 match key with
+                | Named name when baselineV4MonoICEnabled () ->
+                    let icSlotAddr = allocNamedWriteICSlot name
+                    withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
+                    emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
+                    emitI32 emitter (propertyKeyOperand key)
+                    emitI64 emitter icSlotAddr
                 | Named _ ->
                     withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
                     emitThreadedCall emitter (getSemanticNamedWriteWord jit)
                     emitI32 emitter (propertyKeyOperand key)
-                | Computed(ELiteral(LString name)) ->
+                | Computed((ELiteral(LString _)) as keyExpr) ->
+                    withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
                     withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
-                    emitThreadedCall emitter (getSemanticNamedWriteWord jit)
-                    emitI32 emitter (getNameSymbol name)
+                    emitThreadedCall emitter (getSemanticWriteWord jit)
+                    emitI32 emitter (propertyKeyOperand key)
                 | Computed keyExpr ->
                     withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
                     withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
@@ -8742,25 +8779,20 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | EWrite(baseExpr, key, value, _isStrict) ->
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
         match key with
-        | Computed(ELiteral(LString _)) -> ()
+        | Computed((ELiteral(LString _)) as keyExpr) -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
         | Computed keyExpr -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
         | Named _ -> ()
         | _ -> withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
         match key with
-        | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
-            let icSlotAddr = allocNamedWriteICSlot name
-            emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
-            emitI32 emitter (getNameSymbol name)
-            emitI64 emitter icSlotAddr
+        | Computed(ELiteral(LString _)) ->
+            emitThreadedCall emitter (getSemanticWriteWord jit)
+            emitI32 emitter (propertyKeyOperand key)
         | Named name when baselineV4MonoICEnabled () ->
             let icSlotAddr = allocNamedWriteICSlot name
             emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
             emitI32 emitter (propertyKeyOperand key)
             emitI64 emitter icSlotAddr
-        | Computed(ELiteral(LString name)) ->
-            emitThreadedCall emitter (getSemanticNamedWriteWord jit)
-            emitI32 emitter (getNameSymbol name)
         | Named _ ->
             emitThreadedCall emitter (getSemanticNamedWriteWord jit)
             emitI32 emitter (propertyKeyOperand key)
@@ -8950,15 +8982,20 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | EAssign(ERead(baseExpr, key, _), value) ->
         emitExpr jit emitter baseExpr
         match key with
-        | Computed(ELiteral(LString _)) -> ()
+        | Computed((ELiteral(LString _)) as keyExpr) -> emitExpr jit emitter keyExpr
         | Computed keyExpr -> emitExpr jit emitter keyExpr
         | Named _ -> ()
         | _ -> emitPushBits jit emitter (propertyKeyBits key)
         emitExpr jit emitter value
         match key with
-        | Computed(ELiteral(LString name)) ->
-            emitThreadedCall emitter (getSemanticNamedWriteWord jit)
-            emitI32 emitter (getNameSymbol name)
+        | Computed(ELiteral(LString _)) ->
+            emitThreadedCall emitter (getSemanticWriteWord jit)
+            emitI32 emitter (propertyKeyOperand key)
+        | Named name when baselineV4MonoICEnabled () ->
+            let icSlotAddr = allocNamedWriteICSlot name
+            emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
+            emitI32 emitter (propertyKeyOperand key)
+            emitI64 emitter icSlotAddr
         | Named _ ->
             emitThreadedCall emitter (getSemanticNamedWriteWord jit)
             emitI32 emitter (propertyKeyOperand key)
@@ -9485,14 +9522,20 @@ let private baselineV4LazyTraceEnabled () =
 type BaselineV4LazyCompileMetrics = {
     Count: int64
     Ticks: int64
+    ShapeCountDelta: int64
+    ShapeTransitionDelta: int64
 }
 
 let mutable private baselineV4LazyCompileCount = 0L
 let mutable private baselineV4LazyCompileTicks = 0L
+let mutable private baselineV4LazyShapeCountDelta = 0L
+let mutable private baselineV4LazyShapeTransitionDelta = 0L
 
 let readBaselineV4LazyCompileMetrics () =
     { Count = System.Threading.Interlocked.Read(&baselineV4LazyCompileCount)
-      Ticks = System.Threading.Interlocked.Read(&baselineV4LazyCompileTicks) }
+      Ticks = System.Threading.Interlocked.Read(&baselineV4LazyCompileTicks)
+      ShapeCountDelta = System.Threading.Interlocked.Read(&baselineV4LazyShapeCountDelta)
+      ShapeTransitionDelta = System.Threading.Interlocked.Read(&baselineV4LazyShapeTransitionDelta) }
 
 let lazyCompileTicksToMs ticks =
     ticks * 1000L / Stopwatch.Frequency
@@ -9505,6 +9548,10 @@ let private baselineV4LazyCompile (ftIdx: int32) (framePtr: nativeint) =
         | true, pending ->
             Js.Runtime.Heap.syncWithJitAllocPtr
                 (Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr))
+            let shapeCountBefore =
+                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+            let shapeTransitionBefore =
+                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
             let startShapeCounter =
                 pending.LazyShapeRegistry
                 |> Option.map (fun registry ->
@@ -9532,6 +9579,10 @@ let private baselineV4LazyCompile (ftIdx: int32) (framePtr: nativeint) =
             match pending.LazyShapeRegistry, pending.LazySyncShapeTable, startShapeCounter with
             | Some registry, Some sync, Some start when registry.NextCounter <> start -> sync registry
             | _ -> ()
+            let shapeCountAfter =
+                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+            let shapeTransitionAfter =
+                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
             installLazyStubsImpl pending.LazyJit childLazyStubs
             pendingLazyFunctions.Remove idx |> ignore
             let activationCounterAddr = Js.Runtime.FuncTable.activationCountAddress()
@@ -9544,14 +9595,18 @@ let private baselineV4LazyCompile (ftIdx: int32) (framePtr: nativeint) =
             refreshLazyJsCallFrameHeapPointers framePtr
             System.Threading.Interlocked.Increment(&baselineV4LazyCompileCount) |> ignore
             System.Threading.Interlocked.Add(&baselineV4LazyCompileTicks, sw.ElapsedTicks) |> ignore
+            System.Threading.Interlocked.Add(&baselineV4LazyShapeCountDelta, shapeCountAfter - shapeCountBefore) |> ignore
+            System.Threading.Interlocked.Add(&baselineV4LazyShapeTransitionDelta, shapeTransitionAfter - shapeTransitionBefore) |> ignore
             if baselineV4LazyTraceEnabled() then
                 let name = pending.Fn.Name |> Option.defaultValue (sprintf "<b4-lazy-%d>" pending.LazyLayout.Id)
                 eprintfn
-                    "[baseline-v4-lazy] compiled ftIdx=%d name=%s elapsed=%dms childStubs=%d"
+                    "[baseline-v4-lazy] compiled ftIdx=%d name=%s elapsed=%dms childStubs=%d shapes=+%d transitions=+%d"
                     idx
                     name
                     sw.ElapsedMilliseconds
                     childLazyStubs.Count
+                    (shapeCountAfter - shapeCountBefore)
+                    (shapeTransitionAfter - shapeTransitionBefore)
     with ex ->
         eprintfn "[baseline-v4-lazy] fatal ftIdx=%d: %s" idx (ex.ToString())
         System.Environment.FailFast(sprintf "BaselineV4 lazy compile failed for ftIdx=%d" idx, ex)

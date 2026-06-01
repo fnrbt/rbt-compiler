@@ -77,6 +77,8 @@ type PageScriptExecutionTiming = {
     TotalMs: int64
     LazyCompileMs: int64
     LazyCompileCount: int64
+    LazyShapeCountDelta: int64
+    LazyShapeTransitionDelta: int64
     ShapeBefore: int64
     ShapeAfterCompile: int64
     ShapeAfterExec: int64
@@ -396,6 +398,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CardTableBase) (int64 Js.Runtime.Gc.cardTableBase)
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
+    Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
     Js.Runtime.Context.initConsoleOutput()
     Js.Runtime.Context.initRegexScratch()
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
@@ -420,6 +423,7 @@ let private cloneRuntimeImage () =
         Js.Runtime.Context.initNativeDynamicPropertyTable()
         Js.Runtime.Context.initNativeHiddenShapeTable()
         Js.Runtime.Context.initNativeShapeTransitionTable()
+        Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
         rebindRuntimeImageContextFields image
         if image.HeapBytes.Length > 0 then
             let heapBase = Js.Value.Tagged.heapBase + nativeint image.HeapBytesOffset
@@ -557,6 +561,7 @@ let resetEngineForTesting () =
     Js.Compile.JsToHL.resetProcessLocalStateForTesting()
     Js.Compile.BaselineOsr.resetProcessLocalStateForTesting()
     Js.Runtime.BuiltinRegistry.resetForTesting()
+    Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
     Js.Compile.Compile.resetLazyCompilationForTesting()
     Js.Compile.Compile.resetProcessLocalRuntimeAdaptersForTesting()
     Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
@@ -1107,8 +1112,10 @@ let private runBits (code: string) : int64 =
     if countBuiltins then
         let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
         let shapeCountAfter = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
-        eprintfn "[builtin-counters] icSlowGet=%d objGetByName=%d objGetPropFlags=%d objSetProp=%d getLength=%d shapeDelta=%d"
-            c.IcSlowGet c.ObjGetByName c.ObjGetPropFlags c.ObjSetProp c.GetLength (shapeCountAfter - shapeCountBefore)
+        eprintfn "[builtin-counters] icSlowGet=%d objGetByName=%d objGetPropFlags=%d objSetProp=%d objSetPropComputed=%d getLength=%d shapeDelta=%d"
+            c.IcSlowGet c.ObjGetByName c.ObjGetPropFlags c.ObjSetProp c.ObjSetPropComputed c.GetLength (shapeCountAfter - shapeCountBefore)
+        eprintfn "[shape-origins] builtin=%d catchup=%d named=%d namedOverflow=%d companion=%d companionOverflow=%d fnPrototype=%d propFlags=%d defineFlags=%d preventExt=%d"
+            c.ShapeAllocBuiltin c.ShapeAllocCatchup c.ShapeAllocNamedNew c.ShapeAllocNamedOverflow c.ShapeAllocCompanionNew c.ShapeAllocCompanionOverflow c.ShapeAllocFunctionPrototype c.ShapeAllocPropFlags c.ShapeAllocDefinePropertyFlags c.ShapeAllocPreventExtensions
         let decode bits = if bits = 0L then "<none>" else try valueBitsToString bits with _ -> sprintf "0x%X" bits
         eprintfn "[obj-get-by-name hot names] 0:%s=%d 1:%s=%d 2:%s=%d 3:%s=%d"
             (decode c.HotName0Bits) c.HotName0Count
@@ -1259,6 +1266,8 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
         TotalMs = (execDone - totalStart) * 1000L / freq
         LazyCompileMs = Js.Compile.BaselineV4.lazyCompileTicksToMs lazyCompileTicks
         LazyCompileCount = lazyAfterExec.Count - lazyBeforeExec.Count
+        LazyShapeCountDelta = lazyAfterExec.ShapeCountDelta - lazyBeforeExec.ShapeCountDelta
+        LazyShapeTransitionDelta = lazyAfterExec.ShapeTransitionDelta - lazyBeforeExec.ShapeTransitionDelta
         ShapeBefore = shapeBefore
         ShapeAfterCompile = shapeAfterCompile
         ShapeAfterExec = shapeAfterExec

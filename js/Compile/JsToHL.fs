@@ -662,6 +662,11 @@ let private emitPropSet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) (value: 
               HL.Builtin("invoke_accessor_setter", [HL.Const 3L]),
               HL.Const 3L))]
 
+let private emitComputedObjSetProp (obj: HL.Expr) (key: HL.Expr) (value: HL.Expr) =
+    HL.Seq(
+        HL.Store(W64, HL.Const Js.Runtime.Builtins.computedKeyWriteFlagAddr, HL.Const 1L),
+        HL.Builtin("obj_set_prop", [obj; key; value]))
+
 /// Emit key-to-string conversion for dynamic property access.
 /// JS semantics: obj[expr] stringifies non-symbol keys. Symbol keys are handled
 /// by the runtime get/set-by-value path so user strings cannot alias them.
@@ -753,7 +758,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
             HL.Set(tmp,
                 HL.If(HL.Op(ICmp(W64, Ne), [arrCheck; HL.Const(SpecialValues.falseValue())]),
                       HL.Builtin("arr_set", [HL.Var objTmp; smiIdx; value]),
-                      HL.Builtin("obj_set_prop", [HL.Var objTmp; strKey; value])))
+                      emitComputedObjSetProp (HL.Var objTmp) strKey value))
             HL.Set(setterTmp, HL.Const 3L)
         ]
     | None ->
@@ -761,7 +766,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
         let (strKey, keyPre) = emitKeyToString ctx key
         keyPre @ [HL.Set(objTmp, obj)
                   HL.If(isNullish, (emitNullishThrow ctx "dyn-set" (HL.prettyPrint key) objTmp objExprText typeErrorObj), HL.Const 0L)
-                  HL.Set(tmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; strKey; value]))
+                  HL.Set(tmp, emitComputedObjSetProp (HL.Var objTmp) strKey value)
                   HL.Set(setterTmp,
                     HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
                           HL.Builtin("invoke_accessor_setter", [HL.Const 3L]),
@@ -1280,16 +1285,12 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
             let nameOffset = getPermanentPropString prop
             let flagsTmp = fresh ctx "dflg"
             let resultTmp = fresh ctx "delr"
+            let fastTmp = fresh ctx "delfast"
             let trash1 = fresh ctx "_"
             let trash2 = fresh ctx "_"
             let smiNegOne = int64 ((-1 <<< 3) ||| 1)
             let configurableBitSmi = 32L
-            (HL.Var resultTmp,
-             pre @ [
-                HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()));
-                HL.Set(trash1, HL.Const 0L);
-                HL.Set(trash2, HL.Const 0L);
-                HL.Set(flagsTmp, HL.Builtin("obj_get_prop_flags", [o; HL.Const nameOffset]));
+            let oldDelete =
                 HL.If(HL.Op(ICmp(W64, Eq), [HL.Var flagsTmp; HL.Const smiNegOne]),
                     HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())),
                     HL.If(HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Var flagsTmp; HL.Const configurableBitSmi]); HL.Const 0L]),
@@ -1298,6 +1299,18 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
                             HL.Set(trash2, HL.Builtin("obj_set_prop", [o; HL.Const nameOffset; HL.Const deletedSentinel]));
                             HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))],
                         HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))))
+            (HL.Var resultTmp,
+             pre @ [
+                HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()));
+                HL.Set(trash1, HL.Const 0L);
+                HL.Set(trash2, HL.Const 0L);
+                HL.Set(fastTmp, HL.Builtin("objDeleteOwnByNameFast", [o; HL.Const nameOffset]));
+                HL.If(HL.Op(ICmp(W64, Ne), [HL.Var fastTmp; HL.Const 0L]),
+                    HL.Set(resultTmp, HL.Var fastTmp),
+                    HL.seqList [
+                        HL.Set(flagsTmp, HL.Builtin("obj_get_prop_flags", [o; HL.Const nameOffset]));
+                        oldDelete
+                    ])
              ])
         | EIndex(obj, idx) ->
             let (o, pre1) = compileExpr ctx obj
@@ -1309,6 +1322,7 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
             let trash1 = fresh ctx "_"
             let trash2 = fresh ctx "_"
             let trash3 = fresh ctx "_"
+            let fastTmp = fresh ctx "delfast"
             let smiNegOne = int64 ((-1 <<< 3) ||| 1)
             let configurableBitSmi = 32L
             let (strKey, keyPre) = emitKeyToString ctx i
@@ -1322,15 +1336,20 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
             ]
             let doDelete =
                 HL.seqList [
-                    HL.Set(flagsTmp, HL.Builtin("obj_get_prop_flags", [HL.Var objTmp; HL.Var strKeyTmp]));
-                    HL.If(HL.Op(ICmp(W64, Eq), [HL.Var flagsTmp; HL.Const smiNegOne]),
-                        HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())),
-                        HL.If(HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Var flagsTmp; HL.Const configurableBitSmi]); HL.Const 0L]),
-                            HL.seqList [
-                                HL.Set(trash2, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Var strKeyTmp; HL.Const(int64 ((7 <<< 3) ||| 1))]));
-                                HL.Set(trash3, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var strKeyTmp; HL.Const deletedSentinel]));
-                                HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))],
-                            HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))))
+                    HL.Set(fastTmp, HL.Builtin("objDeleteOwnByNameFast", [HL.Var objTmp; HL.Var strKeyTmp]));
+                    HL.If(HL.Op(ICmp(W64, Ne), [HL.Var fastTmp; HL.Const 0L]),
+                        HL.Set(resultTmp, HL.Var fastTmp),
+                        HL.seqList [
+                            HL.Set(flagsTmp, HL.Builtin("obj_get_prop_flags", [HL.Var objTmp; HL.Var strKeyTmp]));
+                            HL.If(HL.Op(ICmp(W64, Eq), [HL.Var flagsTmp; HL.Const smiNegOne]),
+                                HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())),
+                                HL.If(HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Var flagsTmp; HL.Const configurableBitSmi]); HL.Const 0L]),
+                                    HL.seqList [
+                                        HL.Set(trash2, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Var strKeyTmp; HL.Const(int64 ((7 <<< 3) ||| 1))]));
+                                        HL.Set(trash3, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var strKeyTmp; HL.Const deletedSentinel]));
+                                        HL.Set(resultTmp, HL.Const(SpecialValues.trueValue()))],
+                                    HL.Set(resultTmp, HL.Const(SpecialValues.falseValue()))))
+                        ])
                 ]
             (HL.Var resultTmp,
              pre1 @ pre2 @ [
@@ -1930,14 +1949,19 @@ and private compileObjectLiteral (ctx: CompileCtx) (props: (PropKey * Expr) list
         | PropName name ->
             pre <- pre @ emitPropSet ctx (HL.Var objTmp) name v
         | PropGetter name ->
-            // Set the getter function as the property value, then mark it as getter via flags
-            pre <- pre @ emitPropSet ctx (HL.Var objTmp) name v
             let nameOffset = getPermanentPropString name
             // Raw flags 15: bits 0-2=7 (writable,enumerable,configurable), bit 3=8 (getter)
             // Smi(15) = (15 << 3) | 1 = 121
             let flagsSmi = HL.Const 121L
             let fTmp = fresh ctx "gsf"
-            pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
+            pre <-
+                pre @ [
+                    HL.Set(
+                        fTmp,
+                        HL.Builtin(
+                            "objDefineOwnPropertyByNameFlags",
+                            [HL.Var objTmp; HL.Const nameOffset; v; HL.Lit HL.LUndefined; flagsSmi]))
+                ]
         | PropSetter name ->
             // Check if getter was already defined for this property (it would be earlier in the prop list)
             let hasGetter = props |> List.exists (fun (k, _) -> match k with PropGetter n when n = name -> true | _ -> false)
@@ -1953,15 +1977,17 @@ and private compileObjectLiteral (ctx: CompileCtx) (props: (PropKey * Expr) list
                 pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
             else
                 // Setter-only accessor: visible get value is undefined; setter stays hidden.
-                pre <- pre @ emitPropSet ctx (HL.Var objTmp) name (HL.Lit HL.LUndefined)
-                pre <-
-                    pre @ [
-                        HL.Set(fresh ctx "_", HL.Builtin("obj_set_accessor_setter", [HL.Var objTmp; HL.Const nameOffset; v]))
-                    ]
                 // Raw flags 23: setter(16) + w+e+c(7). Smi(23) = 185
                 let flagsSmi = HL.Const 185L
                 let fTmp = fresh ctx "ssf"
-                pre <- pre @ [HL.Set(fTmp, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Const nameOffset; flagsSmi]))]
+                pre <-
+                    pre @ [
+                        HL.Set(
+                            fTmp,
+                            HL.Builtin(
+                                "objDefineOwnPropertyByNameFlags",
+                                [HL.Var objTmp; HL.Const nameOffset; HL.Lit HL.LUndefined; v; flagsSmi]))
+                    ]
         | PropExpr keyExpr ->
             let (k, kpre) = compileExpr ctx keyExpr
             pre <- pre @ kpre @ emitPropSetDyn ctx (HL.Var objTmp) k v

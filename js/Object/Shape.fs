@@ -45,6 +45,7 @@ type ShapeRegistry() =
     let mutable nextCounter = 1L  // Counter for unique shape IDs (0 = empty shape)
     let shapes = Dictionary<int64, Shape>()
     let staticProtoShapes = Dictionary<string, Shape>(StringComparer.Ordinal)
+    let overflowBlocks = Dictionary<int64, struct (int64 * int)>()
 
     /// The empty shape (root of all transition trees)
     /// ID = (0 << 8) | 2 = 2, so readHeapTag returns HeapTag.Object
@@ -250,6 +251,7 @@ type ShapeRegistry() =
                 | Some parent, Some propName ->
                     parent.Transitions.Remove(propName) |> ignore
                 | _ -> ()
+                overflowBlocks.Remove(id) |> ignore
                 shapes.Remove(id) |> ignore
             | _ -> ()
 
@@ -270,12 +272,21 @@ type ShapeRegistry() =
                 | Some parent, Some propName ->
                     parent.Transitions.Remove(propName) |> ignore
                 | _ -> ()
+                overflowBlocks.Remove(id) |> ignore
                 shapes.Remove(id) |> ignore
             | _ -> ()
 
     /// Get the current counter value (next table index that would be allocated).
     /// Used by syncShapeTable to set ShapeCount correctly.
     member _.NextCounter = nextCounter
+
+    member _.TryGetOverflowBlocks(shapeId: int64) =
+        match overflowBlocks.TryGetValue(shapeId) with
+        | true, blocks -> Some blocks
+        | false, _ -> None
+
+    member _.SetOverflowBlocks(shapeId: int64, startIndex: int64, blockCount: int) =
+        overflowBlocks.[shapeId] <- struct (startIndex, blockCount)
 
     member _.GetShape(id: int64) =
         match shapes.TryGetValue(id) with

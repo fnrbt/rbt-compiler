@@ -513,11 +513,38 @@ let private defineDataPropertyWithFlagsExpr target name value flags =
             HL.Builtin("obj_define_own_data_by_name", [target; name; value]),
             value)
     | _ ->
-        HL.Seq(
-            HL.Builtin("obj_define_own_data_by_name", [target; name; value]),
-            HL.Seq(
-                HL.Builtin("obj_set_prop_flags", [target; name; flags]),
-                value))
+        let targetId = freshIdent "__js_define_target"
+        let nameId = freshIdent "__js_define_name"
+        let valueId = freshIdent "__js_define_value"
+        let flagsId = freshIdent "__js_define_flags"
+        let fusedOk = freshIdent "__js_define_flags_ok"
+        let targetRef = HL.Var targetId
+        let nameRef = HL.Var nameId
+        let valueRef = HL.Var valueId
+        let flagsRef = HL.Var flagsId
+        HL.Let(
+            [targetId],
+            target,
+            HL.Let(
+                [nameId],
+                name,
+                HL.Let(
+                    [valueId],
+                    value,
+                    HL.Let(
+                        [flagsId],
+                        flags,
+                        HL.Let(
+                            [fusedOk],
+                            HL.Builtin("objDefineOwnPropertyByNameFlags", [targetRef; nameRef; valueRef; HL.Lit HL.LUndefined; flagsRef]),
+                            HL.If(
+                                HL.Op(ICmp(W64, Eq), [HL.Var fusedOk; intLit 5L]),
+                                valueRef,
+                                HL.Seq(
+                                    HL.Builtin("obj_define_own_data_by_name", [targetRef; nameRef; valueRef]),
+                                    HL.Seq(
+                                        HL.Builtin("obj_set_prop_flags", [targetRef; nameRef; flagsRef]),
+                                        valueRef))))))))
 
 let private defineBootstrapDataPropertyExpr target name value =
     HL.Seq(
@@ -550,10 +577,8 @@ let private defineDataPropertyExpr target name value =
 
 let private defineMethodPropertyExpr target name value =
     HL.Seq(
-        defineBootstrapDataPropertyExpr target name value,
-        HL.Seq(
-            HL.Builtin("obj_set_prop_flags", [target; name; intLit 5L]),
-            target))
+        defineDataPropertyWithFlagsExpr target name value (intLit 5L),
+        target)
 
 let private bindExpr name value body =
     let id = freshIdent name

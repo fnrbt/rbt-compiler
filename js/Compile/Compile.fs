@@ -326,16 +326,23 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
     // Reserve shape-table space above the highest allocated/reserved shape index, then
     // place compile-time overflow blocks after that reserved prefix.
     let baseEntries = max nextCounter currentCount
-    // First pass: count total entries needed (reserved shape slots + overflow blocks)
+    // First pass: count total entries needed (reserved shape slots + overflow
+    // blocks). Overflow blocks are native descriptor-table entries, not shape
+    // IDs, so they must be assigned once per shape and then reused on later
+    // syncs of the same registry.
     let mutable totalEntries = baseEntries
     for shape in allShapes do
         let propCount = shape.PropertyMap |> Seq.length
         if propCount > MaxPropsPerBlock then
-            // Need (propCount - 1) / MaxPropsPerBlock overflow blocks
-            totalEntries <- totalEntries + (propCount - 1) / MaxPropsPerBlock
+            let overflowCount = (propCount - 1) / MaxPropsPerBlock
+            match shapeRegistry.TryGetOverflowBlocks(shape.Id) with
+            | Some(struct (startIndex, blockCount)) when blockCount = overflowCount ->
+                totalEntries <- max totalEntries (int startIndex + blockCount)
+            | _ ->
+                let startIndex = totalEntries
+                shapeRegistry.SetOverflowBlocks(shape.Id, int64 startIndex, overflowCount)
+                totalEntries <- totalEntries + overflowCount
     ensureShapeCapacity totalEntries
-    // Track the next free overflow entry index (starts after reserved shape entries)
-    let mutable overflowIdx = baseEntries
     for shape in allShapes do
         let tableIndex = shape.Id >>> 8
         // Registry-owned shapes may occupy low table indexes that already exist
@@ -364,6 +371,10 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
             else
                 // Multi-block: write linked chain
                 let mainAddr = nativeint (shapeTableBase + tableIndex * int64 ShapeDescriptorSize)
+                let mutable overflowIdx =
+                    match shapeRegistry.TryGetOverflowBlocks(shape.Id) with
+                    | Some(struct (startIndex, _)) -> int startIndex
+                    | None -> failwithf "missing overflow block assignment for shape 0x%X" shape.Id
                 // Write header on main block
                 Marshal.WriteInt32(mainAddr, propCount)
                 let rawSize = Js.Object.JsObject.objectSize shape.SlotCount
@@ -10070,10 +10081,11 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjGetArrayByNameBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropProtoWriteBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropExistingBuiltin ctxAddr) 3 |> ignore
-    // objSetComputedKey routes computed writes: shape (Existing) first, else map.
-    compileSingleBuiltin jit (createObjSetComputedKeyBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropProtoSetterBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropFrontBuiltin ctxAddr) 3 |> ignore
+    // objSetComputedKey routes computed writes through the semantic front path,
+    // then maps ordinary new own data properties.
+    compileSingleBuiltin jit (createObjSetComputedKeyBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropCachedChildBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropCommitBuiltin ctxAddr) 5 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropFillNewShapeBuiltin ctxAddr) 5 |> ignore
@@ -10092,6 +10104,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createPromiseSettleAnyBuiltin ctxAddr "promise_reject_any" (int64 Js.Runtime.Promise.StateRejected) 2L) 2 |> ignore
     compileSingleBuiltin jit (createPromiseSetContinuationAnyBuiltin ctxAddr) 2 |> ignore
     let objSetPropFlagsAddr = compileSingleBuiltin jit (createObjSetPropFlagsBuiltin ctxAddr) 3
+    compileSingleBuiltin jit (createObjDefineOwnPropertyByNameFlagsBuiltin ctxAddr) 5 |> ignore
+    compileSingleBuiltin jit (createObjDeleteOwnByNameFastBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjGetFunctionFallbackByHashBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetFunctionCompanionByHashBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetFunctionByNameBuiltin ctxAddr) 2 |> ignore
@@ -10165,7 +10179,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjKeysBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjKeysEnumBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjKeysEnumProtoBuiltin()) 1 |> ignore
-    compileSingleBuiltin jit (createJsObjectAssignBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createJsObjectAssignBuiltin ctxAddr objSetPropAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjSymbolKeysBuiltin ctxAddr) 1 |> ignore
@@ -10312,6 +10326,7 @@ let initHeapState () =
     Js.Runtime.Context.initNativeDynamicPropertyTable()
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
+    Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
     // Static registry shapes occupy reserved low table indexes. Seed them before
     // runtime allocation so JIT-created shapes cannot overwrite base descriptors.
     syncShapeTable Js.Object.Shape.registry
@@ -10349,6 +10364,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     Js.Runtime.Context.initNativeDynamicPropertyTable()
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
+    Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
     syncShapeTable Js.Object.Shape.registry
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
