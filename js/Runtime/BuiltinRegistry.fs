@@ -2960,261 +2960,187 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
-        // JS + operator slow path: handles string concat and float add
-        // Called when at least one operand is not a Smi
-        define "js_add_slow" <@ fun (a: Val) (b: Val) ->
-            let tagA = a &&& 7
-            let tagB = b &&& 7
-            // Check if either operand is a heap string or non-Number object
-            // (arrays/objects need ToPrimitive which calls toString)
-            let mutable isStrA = 0L
-            let mutable isStrB = 0L
-            if tagA = 0 && a <> 0 then
-                let htA = load8i (toAbsolute a)
-                if htA <> 0L then isStrA <- 1L  // any non-Number heap type
-            if tagB = 0 && b <> 0 then
-                let htB = load8i (toAbsolute b)
-                if htB <> 0L then isStrB <- 1L  // any non-Number heap type
-            if isStrA = 1L || isStrB = 1L then
-                // String concatenation path
-                // Convert a to string if needed
-                let mutable strA = 0L
-                if tagA = 0 && a <> 0 && (load8i (toAbsolute a)) = 1L then
-                    strA <- toAbsolute a  // A is a heap string, use directly
-                elif tagA = 1 then
-                    // Smi: convert to decimal string
-                    let num = int64 (decodeSmi a)
-                    let isNeg = num < 0L
-                    let mutable n = if isNeg then -num else num
-                    let mutable dc = 0L
-                    let mutable tmp = n
-                    if tmp = 0L then dc <- 1L
-                    else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
-                    let sl = if isNeg then dc + 1L else dc
-                    let ns = Str.create sl
-                    let mutable pos = sl - 1L
-                    if n = 0L then Str.set ns 0L 48L
-                    else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
-                    if isNeg then Str.set ns 0L 45L
-                    strA <- ns
-                    // Bump alloc ptr but don't return offset — we need abs ptr
-                    let totalA = 4L + sl * 2L
-                    let alignA = (totalA + 7L) &&& -8L
-                    allocPtrSet (ns + alignA) |> ignore
-                elif a = 5 then strA <- Str.open_ (Str.literal "true")
-                elif a = 4 then strA <- Str.open_ (Str.literal "false")
-                elif a = 2 then strA <- Str.open_ (Str.literal "null")
-                elif a = 3 then strA <- Str.open_ (Str.literal "undefined")
-                elif tagA = 0 && a <> 0 then
-                    // Follow forwarding pointers (tag=7 means relocated object)
+        // JS + operator slow path: keep the hot numeric slow path separate from
+        // the bulky string/array conversion helpers.
+        defineBuiltins <@
+            let js_add_smi_to_string (value: Val) =
+                let num = int64 (decodeSmi value)
+                let isNeg = num < 0L
+                let mutable n = if isNeg then -num else num
+                let mutable dc = 0L
+                let mutable tmp = n
+                if tmp = 0L then dc <- 1L
+                else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
+                let sl = if isNeg then dc + 1L else dc
+                let ns = Str.create sl
+                let mutable pos = sl - 1L
+                if n = 0L then Str.set ns 0L 48L
+                else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
+                if isNeg then Str.set ns 0L 45L
+                Str.open_ (Str.finish ns)
+
+            let js_add_array_elem_to_string (elem: Val) =
+                let elemTag = elem &&& 7
+                if elemTag = 1 then
+                    js_add_smi_to_string elem
+                elif elem = 3 || elem = 2 then
+                    Str.open_ (Str.literal "")
+                elif elem = 5 then
+                    Str.open_ (Str.literal "true")
+                elif elem = 4 then
+                    Str.open_ (Str.literal "false")
+                elif elemTag = 0 && elem <> 0 then
+                    let mutable absElem = toAbsolute elem
+                    let mutable elemHeapTag = int64 (JsString.tag (JsString.header absElem))
+                    while elemHeapTag = 7L do
+                        let fwd = JsForwarding.forwarded (JsForwarding.header absElem)
+                        absElem <- toAbsolute fwd
+                        elemHeapTag <- int64 (JsString.tag (JsString.header absElem))
+                    if elemHeapTag = 0L then
+                        numToStr absElem
+                    elif elemHeapTag = 1L then
+                        absElem
+                    else
+                        Str.open_ (Str.literal "[object Object]")
+                else
+                    Str.open_ (Str.literal "")
+
+            let js_add_array_to_string (arrayValue: Val) =
+                let mutable absArr = toAbsolute arrayValue
+                let mutable arrHeapTag = int64 (JsString.tag (JsString.header absArr))
+                while arrHeapTag = 7L do
+                    let fwd = JsForwarding.forwarded (JsForwarding.header absArr)
+                    absArr <- toAbsolute fwd
+                    arrHeapTag <- int64 (JsString.tag (JsString.header absArr))
+                let arrLen = Arr.length absArr
+                if arrLen = 0L then
+                    Str.open_ (Str.literal "")
+                else
+                    let mutable totalLen = arrLen - 1L
+                    let mutable ei = 0L
+                    while ei < arrLen do
+                        let elemStr = js_add_array_elem_to_string (Arr.get absArr ei)
+                        totalLen <- totalLen + Str.length elemStr
+                        ei <- ei + 1L
+                    let result = Str.create totalLen
+                    let mutable pos = 0L
+                    let mutable ei2 = 0L
+                    while ei2 < arrLen do
+                        if ei2 > 0L then
+                            Str.set result pos 44L
+                            pos <- pos + 1L
+                        let elemStr = js_add_array_elem_to_string (Arr.get absArr ei2)
+                        let elemLen = Str.length elemStr
+                        Str.copy result pos elemStr 0L elemLen
+                        pos <- pos + elemLen
+                        ei2 <- ei2 + 1L
+                    Str.open_ (Str.finish result)
+
+            let js_add_value_to_string (value: Val) =
+                let tag = value &&& 7
+                if tag = 0 && value <> 0 then
+                    let mutable absValue = toAbsolute value
+                    let mutable heapTag = int64 (JsString.tag (JsString.header absValue))
+                    while heapTag = 7L do
+                        let fwd = JsForwarding.forwarded (JsForwarding.header absValue)
+                        absValue <- toAbsolute fwd
+                        heapTag <- int64 (JsString.tag (JsString.header absValue))
+                    if heapTag = 1L then
+                        absValue
+                    elif heapTag = 0L then
+                        numToStr absValue
+                    elif heapTag = 4L then
+                        js_add_array_to_string value
+                    elif heapTag = 3L then
+                        Str.open_ (Str.literal "function() { [native code] }")
+                    else
+                        Str.open_ (Str.literal "[object Object]")
+                elif tag = 1 then
+                    js_add_smi_to_string value
+                elif value = 5 then
+                    Str.open_ (Str.literal "true")
+                elif value = 4 then
+                    Str.open_ (Str.literal "false")
+                elif value = 2 then
+                    Str.open_ (Str.literal "null")
+                elif value = 3 then
+                    Str.open_ (Str.literal "undefined")
+                else
+                    Str.open_ (Str.literal "undefined")
+
+            let js_add_slow (a: Val) (b: Val) =
+                let tagA = a &&& 7
+                let tagB = b &&& 7
+                let mutable isStrA = 0L
+                let mutable isStrB = 0L
+                if tagA = 0 && a <> 0 then
                     let mutable absA = toAbsolute a
-                    let mutable htA2 = load8i absA
-                    while htA2 = 7L do
-                        let fwdOfsA = load32i(absA + 4L)
-                        absA <- toAbsolute (int32 fwdOfsA)
-                        htA2 <- load8i absA
-                    if htA2 = 0L then
-                        strA <- numToStr absA
-                    elif htA2 = 4L then
-                        // Array: join elements with comma (like Array.toString)
-                        let arrLen = (int64 (load32i absA)) >>> 16
-                        if arrLen = 0L then
-                            strA <- Str.open_ (Str.literal "")
-                        else
-                            // Reserve space for element string pointers (8 bytes each)
-                            let elemBuf = allocPtr()
-                            allocPtrSet (elemBuf + arrLen * 8L) |> ignore
-                            let mutable totalLen = 0L
-                            let mutable ei = 0L
-                            while ei < arrLen do
-                                let elem = int64 (load32i(absA + 8L + ei * 4L))
-                                let elemTag = elem &&& 7L
-                                let mutable elemStr = 0L
-                                if elemTag = 1L then
-                                    let num = int64 (decodeSmi (int32 elem))
-                                    let isNeg = num < 0L
-                                    let mutable n = if isNeg then -num else num
-                                    let mutable dc = 0L
-                                    let mutable tmp = n
-                                    if tmp = 0L then dc <- 1L
-                                    else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
-                                    let sl = if isNeg then dc + 1L else dc
-                                    let ns = Str.create sl
-                                    let mutable pos = sl - 1L
-                                    if n = 0L then Str.set ns 0L 48L
-                                    else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
-                                    if isNeg then Str.set ns 0L 45L
-                                    elemStr <- ns
-                                    let alignE = (8L + sl * 2L + 7L) &&& -8L
-                                    allocPtrSet (ns + alignE) |> ignore
-                                elif elem = 3L || elem = 2L then
-                                    elemStr <- Str.open_ (Str.literal "")
-                                elif elem = 5L then elemStr <- Str.open_ (Str.literal "true")
-                                elif elem = 4L then elemStr <- Str.open_ (Str.literal "false")
-                                elif elemTag = 0L && elem <> 0L then
-                                    let htE = load8i (toAbsolute (int32 elem))
-                                    if htE = 0L then elemStr <- numToStr (toAbsolute (int32 elem))
-                                    elif htE = 1L then elemStr <- toAbsolute (int32 elem)
-                                    else elemStr <- Str.open_ (Str.literal "[object Object]")
-                                else
-                                    elemStr <- Str.open_ (Str.literal "")
-                                store64i (elemBuf + ei * 8L) elemStr |> ignore
-                                totalLen <- totalLen + Str.length elemStr
-                                ei <- ei + 1L
-                            // Add commas between elements
-                            totalLen <- totalLen + arrLen - 1L
-                            let result = Str.create totalLen
-                            let mutable pos = 0L
-                            let mutable ei2 = 0L
-                            while ei2 < arrLen do
-                                if ei2 > 0L then
-                                    Str.set result pos 44L  // comma
-                                    pos <- pos + 1L
-                                let eStr = load64i (elemBuf + ei2 * 8L)
-                                let eLen = Str.length eStr
-                                Str.copy result pos eStr 0L eLen
-                                pos <- pos + eLen
-                                ei2 <- ei2 + 1L
-                            strA <- result
-                            let alignR = (8L + totalLen * 2L + 7L) &&& -8L
-                            allocPtrSet (result + alignR) |> ignore
-                    elif htA2 = 3L then
-                        strA <- Str.open_ (Str.literal "function() { [native code] }")
-                    else
-                        strA <- Str.open_ (Str.literal "[object Object]")
-                else
-                    strA <- Str.open_ (Str.literal "undefined")
-                // Convert b to string if needed
-                let mutable strB = 0L
-                if tagB = 0 && b <> 0 && (load8i (toAbsolute b)) = 1L then
-                    strB <- toAbsolute b  // B is a heap string, use directly
-                elif tagB = 1 then
-                    let num = int64 (decodeSmi b)
-                    let isNeg = num < 0L
-                    let mutable n = if isNeg then -num else num
-                    let mutable dc = 0L
-                    let mutable tmp = n
-                    if tmp = 0L then dc <- 1L
-                    else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
-                    let sl = if isNeg then dc + 1L else dc
-                    let ns = Str.create sl
-                    let mutable pos = sl - 1L
-                    if n = 0L then Str.set ns 0L 48L
-                    else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
-                    if isNeg then Str.set ns 0L 45L
-                    strB <- ns
-                    let totalB = 4L + sl * 2L
-                    let alignB = (totalB + 7L) &&& -8L
-                    allocPtrSet (ns + alignB) |> ignore
-                elif b = 5 then strB <- Str.open_ (Str.literal "true")
-                elif b = 4 then strB <- Str.open_ (Str.literal "false")
-                elif b = 2 then strB <- Str.open_ (Str.literal "null")
-                elif b = 3 then strB <- Str.open_ (Str.literal "undefined")
-                elif tagB = 0 && b <> 0 then
-                    // Follow forwarding pointers (tag=7 means relocated object)
+                    let mutable htA = int64 (JsString.tag (JsString.header absA))
+                    while htA = 7L do
+                        let fwdA = JsForwarding.forwarded (JsForwarding.header absA)
+                        absA <- toAbsolute fwdA
+                        htA <- int64 (JsString.tag (JsString.header absA))
+                    if htA <> 0L then isStrA <- 1L
+                if tagB = 0 && b <> 0 then
                     let mutable absB = toAbsolute b
-                    let mutable htB2 = load8i absB
-                    while htB2 = 7L do
-                        let fwdOfsB = load32i(absB + 4L)
-                        absB <- toAbsolute (int32 fwdOfsB)
-                        htB2 <- load8i absB
-                    if htB2 = 0L then
-                        strB <- numToStr absB
-                    elif htB2 = 4L then
-                        // Array: join elements with comma
-                        let arrLen = (int64 (load32i absB)) >>> 16
-                        if arrLen = 0L then
-                            strB <- Str.open_ (Str.literal "")
-                        else
-                            // Reserve space for element string pointers
-                            let elemBuf = allocPtr()
-                            allocPtrSet (elemBuf + arrLen * 8L) |> ignore
-                            let mutable totalLen = 0L
-                            let mutable ei = 0L
-                            while ei < arrLen do
-                                let elem = int64 (load32i(absB + 8L + ei * 4L))
-                                let elemTag = elem &&& 7L
-                                let mutable elemStr = 0L
-                                if elemTag = 1L then
-                                    let num = int64 (decodeSmi (int32 elem))
-                                    let isNeg = num < 0L
-                                    let mutable n = if isNeg then -num else num
-                                    let mutable dc = 0L
-                                    let mutable tmp = n
-                                    if tmp = 0L then dc <- 1L
-                                    else while tmp > 0L do dc <- dc + 1L; tmp <- tmp / 10L
-                                    let sl = if isNeg then dc + 1L else dc
-                                    let ns = Str.create sl
-                                    let mutable pos = sl - 1L
-                                    if n = 0L then Str.set ns 0L 48L
-                                    else while n > 0L do Str.set ns pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
-                                    if isNeg then Str.set ns 0L 45L
-                                    elemStr <- ns
-                                    let alignE = (8L + sl * 2L + 7L) &&& -8L
-                                    allocPtrSet (ns + alignE) |> ignore
-                                elif elem = 3L || elem = 2L then
-                                    elemStr <- Str.open_ (Str.literal "")
-                                elif elem = 5L then elemStr <- Str.open_ (Str.literal "true")
-                                elif elem = 4L then elemStr <- Str.open_ (Str.literal "false")
-                                elif elemTag = 0L && elem <> 0L then
-                                    let htE = load8i (toAbsolute (int32 elem))
-                                    if htE = 0L then elemStr <- numToStr (toAbsolute (int32 elem))
-                                    elif htE = 1L then elemStr <- toAbsolute (int32 elem)
-                                    else elemStr <- Str.open_ (Str.literal "[object Object]")
-                                else
-                                    elemStr <- Str.open_ (Str.literal "")
-                                store64i (elemBuf + ei * 8L) elemStr |> ignore
-                                totalLen <- totalLen + Str.length elemStr
-                                ei <- ei + 1L
-                            totalLen <- totalLen + arrLen - 1L
-                            let result = Str.create totalLen
-                            let mutable pos = 0L
-                            let mutable ei2 = 0L
-                            while ei2 < arrLen do
-                                if ei2 > 0L then
-                                    Str.set result pos 44L
-                                    pos <- pos + 1L
-                                let eStr = load64i (elemBuf + ei2 * 8L)
-                                let eLen = Str.length eStr
-                                Str.copy result pos eStr 0L eLen
-                                pos <- pos + eLen
-                                ei2 <- ei2 + 1L
-                            strB <- result
-                            let alignR = (8L + totalLen * 2L + 7L) &&& -8L
-                            allocPtrSet (result + alignR) |> ignore
-                    elif htB2 = 3L then
-                        strB <- Str.open_ (Str.literal "function() { [native code] }")
+                    let mutable htB = int64 (JsString.tag (JsString.header absB))
+                    while htB = 7L do
+                        let fwdB = JsForwarding.forwarded (JsForwarding.header absB)
+                        absB <- toAbsolute fwdB
+                        htB <- int64 (JsString.tag (JsString.header absB))
+                    if htB <> 0L then isStrB <- 1L
+                if isStrA = 1L || isStrB = 1L then
+                    let strA = js_add_value_to_string a
+                    let strB = js_add_value_to_string b
+                    let lenA = Str.length strA
+                    let lenB = Str.length strB
+                    let newStr = Str.create (lenA + lenB)
+                    Str.copy newStr 0L strA 0L lenA
+                    Str.copy newStr lenA strB 0L lenB
+                    Str.finish newStr
+                else
+                    let mutable fa = 0L
+                    let mutable fb = 0L
+                    if tagA = 1 then
+                        fa <- FloatI.fromInt (int64 (decodeSmi a))
+                    elif tagA = 0 && a <> 0 then
+                        let mutable absA = toAbsolute a
+                        let mutable htA = int64 (JsString.tag (JsString.header absA))
+                        while htA = 7L do
+                            let fwdA = JsForwarding.forwarded (JsForwarding.header absA)
+                            absA <- toAbsolute fwdA
+                            htA <- int64 (JsString.tag (JsString.header absA))
+                        fa <- JsNumber.bits (JsNumber.header absA)
+                    elif a = 5 then
+                        fa <- FloatI.fromInt 1L
+                    elif a = 4 || a = 2 then
+                        fa <- FloatI.fromInt 0L
                     else
-                        strB <- Str.open_ (Str.literal "[object Object]")
-                else
-                    strB <- Str.open_ (Str.literal "undefined")
-                // Concatenate the two strings
-                let lenA = Str.length strA
-                let lenB = Str.length strB
-                let newStr = Str.create (lenA + lenB)
-                Str.copy newStr 0L strA 0L lenA
-                Str.copy newStr lenA strB 0L lenB
-                Str.finish newStr
-            else
-                // Numeric add path
-                let mutable fa = 0L
-                let mutable fb = 0L
-                if tagA = 1 then fa <- FloatI.fromInt (int64 (decodeSmi a))
-                elif tagA = 0 && a <> 0 then fa <- Num.bits (toAbsolute a)
-                elif a = 5 then fa <- FloatI.fromInt 1L
-                elif a = 4 || a = 2 then fa <- FloatI.fromInt 0L
-                else fa <- 0x7FF8000000000000L // undefined → NaN
-                if tagB = 1 then fb <- FloatI.fromInt (int64 (decodeSmi b))
-                elif tagB = 0 && b <> 0 then fb <- Num.bits (toAbsolute b)
-                elif b = 5 then fb <- FloatI.fromInt 1L
-                elif b = 4 || b = 2 then fb <- FloatI.fromInt 0L
-                else fb <- 0x7FF8000000000000L // undefined → NaN
-                let resultBits = FloatI.add fa fb
-                let ri = FloatI.toInt resultBits
-                if FloatI.fromInt ri = resultBits && ri >= -268435456L && ri <= 268435455L then
-                    mkSmi (int32 ri)
-                else
-                    Num.create resultBits
+                        fa <- 0x7FF8000000000000L
+                    if tagB = 1 then
+                        fb <- FloatI.fromInt (int64 (decodeSmi b))
+                    elif tagB = 0 && b <> 0 then
+                        let mutable absB = toAbsolute b
+                        let mutable htB = int64 (JsString.tag (JsString.header absB))
+                        while htB = 7L do
+                            let fwdB = JsForwarding.forwarded (JsForwarding.header absB)
+                            absB <- toAbsolute fwdB
+                            htB <- int64 (JsString.tag (JsString.header absB))
+                        fb <- JsNumber.bits (JsNumber.header absB)
+                    elif b = 5 then
+                        fb <- FloatI.fromInt 1L
+                    elif b = 4 || b = 2 then
+                        fb <- FloatI.fromInt 0L
+                    else
+                        fb <- 0x7FF8000000000000L
+                    let resultBits = FloatI.add fa fb
+                    let ri = FloatI.toInt resultBits
+                    if FloatI.fromInt ri = resultBits && ri >= -268435456L && ri <= 268435455L then
+                        mkSmi (int32 ri)
+                    else
+                        Num.create resultBits
+
+            js_add_slow
         @>
 
         // Arithmetic slow paths for sub/mul/div/mod — handle string-to-number coercion
