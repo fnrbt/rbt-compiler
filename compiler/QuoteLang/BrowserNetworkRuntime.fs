@@ -2398,6 +2398,37 @@ let ringEventDispatchQuotation : Expr<JsHeap.Value> =
             let wsDispatch = HostWebSocket.dispatchHandler()
             if isFunction wsDispatch then
                 JsHeap.call5 wsDispatch (JsHeap.undefined()) (JsHeap.int wsId) (JsHeap.int wsSubtype) (JsHeap.int wsOpcode) (JsHeap.int wsCode) (JsHeap.int wsChain) |> ignore
+        elif typ = 100L then
+            let target = wrapHandle (HostEvent.i32 0L)
+            if usable target then
+                let eventCode = HostEvent.u16 4L
+                let readyState = HostEvent.i32 6L
+                let networkState = HostEvent.i32 10L
+                let errorCode = HostEvent.i32 14L
+                let message = payloadUtf8 18L
+                if readyState >= 0L then
+                    JsHeap.defineOwnData target (JsHeap.nameLiteral "readyState") (JsHeap.int readyState) |> ignore
+                if networkState >= 0L then
+                    JsHeap.set target (JsHeap.nameLiteral "networkState") (JsHeap.int networkState) |> ignore
+                if errorCode > 0L then
+                    let errorObj = JsHeap.newObject()
+                    JsHeap.set errorObj (JsHeap.nameLiteral "code") (JsHeap.int errorCode) |> ignore
+                    JsHeap.set errorObj (JsHeap.nameLiteral "message") message |> ignore
+                    JsHeap.set errorObj (JsHeap.nameLiteral "MEDIA_ERR_ABORTED") (JsHeap.int 1L) |> ignore
+                    JsHeap.set errorObj (JsHeap.nameLiteral "MEDIA_ERR_NETWORK") (JsHeap.int 2L) |> ignore
+                    JsHeap.set errorObj (JsHeap.nameLiteral "MEDIA_ERR_DECODE") (JsHeap.int 3L) |> ignore
+                    JsHeap.set errorObj (JsHeap.nameLiteral "MEDIA_ERR_SRC_NOT_SUPPORTED") (JsHeap.int 4L) |> ignore
+                    JsHeap.defineOwnData target (JsHeap.nameLiteral "error") errorObj |> ignore
+                    JsHeap.set target (JsHeap.nameLiteral "paused") (JsHeap.bool true) |> ignore
+                let eventType =
+                    if eventCode = 2L then JsHeap.stringLiteral "loadstart"
+                    elif eventCode = 3L then JsHeap.stringLiteral "loadedmetadata"
+                    elif eventCode = 4L then JsHeap.stringLiteral "loadeddata"
+                    elif eventCode = 5L then JsHeap.stringLiteral "canplay"
+                    elif eventCode = 6L then JsHeap.stringLiteral "playing"
+                    elif eventCode = 7L then JsHeap.stringLiteral "stalled"
+                    else JsHeap.stringLiteral "error"
+                dispatch target (makeEvent (JsHeap.nameLiteral "Event") eventType (eventInit false false)) |> ignore
         JsHeap.undefined()
     @>
 
