@@ -7605,54 +7605,66 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                             if objTag <> 2L then
                                 3L
                             else
-                                let elemBytesBits = extend32 (int64 (load32i (objAbs + 8L + 5L * 4L)))
-                                let elemBytes = if (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
-                                if elemBytes <> 1L && elemBytes <> 2L && elemBytes <> 4L && elemBytes <> 8L then
+                                let objHdr = JsObject.header objAbs
+                                let readObjectSlot hdr slotIndex =
+                                    extend32 (int64 (((JsObject.slotPtr hdr slotIndex) .*-> fun s -> s.Value) |> deref))
+                                let typedArrayLengthSlot = 1L
+                                let typedArrayByteOffsetSlot = 3L
+                                let typedArrayBufferSlot = 4L
+                                let typedArrayElementBytesSlot = 5L
+                                let arrayBufferDataSlot = 2L
+                                if JsObject.publicSlotCapacity objHdr <= typedArrayElementBytesSlot then
                                     3L
                                 else
-                                    let lengthBits = extend32 (int64 (load32i (objAbs + 8L + 1L * 4L)))
-                                    let length = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
-                                    let byteOffsetBits = extend32 (int64 (load32i (objAbs + 8L + 3L * 4L)))
-                                    let byteOffset = if (byteOffsetBits &&& 7L) = 1L then byteOffsetBits >>> 3 else 0L
-                                    let bufferBits = normalizeHeapBits (extend32 (int64 (load32i (objAbs + 8L + 4L * 4L))))
-                                    if (bufferBits &&& 7L) <> 0L || bufferBits = 0L then
-                                        store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+                                    let elemBytesBits = readObjectSlot objHdr typedArrayElementBytesSlot
+                                    let elemBytes = if (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
+                                    if elemBytes <> 1L && elemBytes <> 2L && elemBytes <> 4L && elemBytes <> 8L then
                                         3L
                                     else
-                                        let mutable bufferAbs = toAbsolute (int32 bufferBits)
-                                        let mutable bufferTag = int64 (load32i bufferAbs) &&& 0xFFL
-                                        while bufferTag = 7L do
-                                            let fwd = int64 (load32i (bufferAbs + 4L))
-                                            bufferAbs <- toAbsolute (int32 fwd)
-                                            bufferTag <- int64 (load32i bufferAbs) &&& 0xFFL
-                                        if bufferTag <> 2L then
+                                        let lengthBits = readObjectSlot objHdr typedArrayLengthSlot
+                                        let length = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
+                                        let byteOffsetBits = readObjectSlot objHdr typedArrayByteOffsetSlot
+                                        let byteOffset = if (byteOffsetBits &&& 7L) = 1L then byteOffsetBits >>> 3 else 0L
+                                        let bufferBits = normalizeHeapBits (readObjectSlot objHdr typedArrayBufferSlot)
+                                        if (bufferBits &&& 7L) <> 0L || bufferBits = 0L then
                                             store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                                             3L
                                         else
-                                            let dataBits = normalizeHeapBits (extend32 (int64 (load32i (bufferAbs + 8L + 2L * 4L))))
-                                            if objectHeapTag dataBits <> 4L then
+                                            let mutable bufferAbs = toAbsolute (int32 bufferBits)
+                                            let mutable bufferTag = int64 (load32i bufferAbs) &&& 0xFFL
+                                            while bufferTag = 7L do
+                                                let fwd = int64 (load32i (bufferAbs + 4L))
+                                                bufferAbs <- toAbsolute (int32 fwd)
+                                                bufferTag <- int64 (load32i bufferAbs) &&& 0xFFL
+                                            let bufferHdr = JsObject.header bufferAbs
+                                            if bufferTag <> 2L || JsObject.publicSlotCapacity bufferHdr <= arrayBufferDataSlot then
                                                 store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                                                 3L
                                             else
-                                                store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                                                if idx >= length then
+                                                let dataBits = normalizeHeapBits (readObjectSlot bufferHdr arrayBufferDataSlot)
+                                                if objectHeapTag dataBits <> 4L then
+                                                    store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                                                     3L
                                                 else
-                                                    let byteIndex = byteOffset + idx * elemBytes
-                                                    let dataArr = Arr.open_ (int32 dataBits)
-                                                    let readByte (off: int64) =
-                                                        let raw = int64 (Arr.get dataArr off)
-                                                        if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                                                    let value =
-                                                        if elemBytes = 1L then
-                                                            readByte byteIndex
-                                                        elif elemBytes = 2L then
-                                                            readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8)
-                                                        elif elemBytes = 4L then
-                                                            readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8) ||| (readByte (byteIndex + 2L) <<< 16) ||| (readByte (byteIndex + 3L) <<< 24)
-                                                        else
-                                                            readByte byteIndex
-                                                    if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
+                                                    store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                                                    if idx >= length then
+                                                        3L
+                                                    else
+                                                        let byteIndex = byteOffset + idx * elemBytes
+                                                        let dataArr = Arr.open_ (int32 dataBits)
+                                                        let readByte (off: int64) =
+                                                            let raw = int64 (Arr.get dataArr off)
+                                                            if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
+                                                        let value =
+                                                            if elemBytes = 1L then
+                                                                readByte byteIndex
+                                                            elif elemBytes = 2L then
+                                                                readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8)
+                                                            elif elemBytes = 4L then
+                                                                readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8) ||| (readByte (byteIndex + 2L) <<< 16) ||| (readByte (byteIndex + 3L) <<< 24)
+                                                            else
+                                                                readByte byteIndex
+                                                        if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
                     let fastResult = tryFast ()
                     if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                         fastResult
@@ -7987,53 +7999,65 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                             if objTag <> 2L then
                                 0L
                             else
-                                let elemBytesBits = extend32 (int64 (load32i (objAbs + 8L + 5L * 4L)))
-                                let elemBytes = if (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
-                                if elemBytes <> 1L && elemBytes <> 2L && elemBytes <> 4L && elemBytes <> 8L then
+                                let objHdr = JsObject.header objAbs
+                                let readObjectSlot hdr slotIndex =
+                                    extend32 (int64 (((JsObject.slotPtr hdr slotIndex) .*-> fun s -> s.Value) |> deref))
+                                let typedArrayLengthSlot = 1L
+                                let typedArrayByteOffsetSlot = 3L
+                                let typedArrayBufferSlot = 4L
+                                let typedArrayElementBytesSlot = 5L
+                                let arrayBufferDataSlot = 2L
+                                if JsObject.publicSlotCapacity objHdr <= typedArrayElementBytesSlot then
                                     0L
                                 else
-                                    let lengthBits = extend32 (int64 (load32i (objAbs + 8L + 1L * 4L)))
-                                    let length = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
-                                    let byteOffsetBits = extend32 (int64 (load32i (objAbs + 8L + 3L * 4L)))
-                                    let byteOffset = if (byteOffsetBits &&& 7L) = 1L then byteOffsetBits >>> 3 else 0L
-                                    let bufferBits = normalizeHeapBits (extend32 (int64 (load32i (objAbs + 8L + 4L * 4L))))
-                                    if (bufferBits &&& 7L) <> 0L || bufferBits = 0L then
+                                    let elemBytesBits = readObjectSlot objHdr typedArrayElementBytesSlot
+                                    let elemBytes = if (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
+                                    if elemBytes <> 1L && elemBytes <> 2L && elemBytes <> 4L && elemBytes <> 8L then
                                         0L
                                     else
-                                        let mutable bufferAbs = toAbsolute (int32 bufferBits)
-                                        let mutable bufferTag = int64 (load32i bufferAbs) &&& 0xFFL
-                                        while bufferTag = 7L do
-                                            let fwd = int64 (load32i (bufferAbs + 4L))
-                                            bufferAbs <- toAbsolute (int32 fwd)
-                                            bufferTag <- int64 (load32i bufferAbs) &&& 0xFFL
-                                        if bufferTag <> 2L then
+                                        let lengthBits = readObjectSlot objHdr typedArrayLengthSlot
+                                        let length = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
+                                        let byteOffsetBits = readObjectSlot objHdr typedArrayByteOffsetSlot
+                                        let byteOffset = if (byteOffsetBits &&& 7L) = 1L then byteOffsetBits >>> 3 else 0L
+                                        let bufferBits = normalizeHeapBits (readObjectSlot objHdr typedArrayBufferSlot)
+                                        if (bufferBits &&& 7L) <> 0L || bufferBits = 0L then
                                             0L
                                         else
-                                            let dataBits = normalizeHeapBits (extend32 (int64 (load32i (bufferAbs + 8L + 2L * 4L))))
-                                            if objectHeapTag dataBits <> 4L then
+                                            let mutable bufferAbs = toAbsolute (int32 bufferBits)
+                                            let mutable bufferTag = int64 (load32i bufferAbs) &&& 0xFFL
+                                            while bufferTag = 7L do
+                                                let fwd = int64 (load32i (bufferAbs + 4L))
+                                                bufferAbs <- toAbsolute (int32 fwd)
+                                                bufferTag <- int64 (load32i bufferAbs) &&& 0xFFL
+                                            let bufferHdr = JsObject.header bufferAbs
+                                            if bufferTag <> 2L || JsObject.publicSlotCapacity bufferHdr <= arrayBufferDataSlot then
                                                 0L
                                             else
-                                                if idx >= length then
-                                                    1L
+                                                let dataBits = normalizeHeapBits (readObjectSlot bufferHdr arrayBufferDataSlot)
+                                                if objectHeapTag dataBits <> 4L then
+                                                    0L
                                                 else
-                                                    let dataArr = Arr.open_ (int32 dataBits)
-                                                    let writeByte (off: int64) (b: int64) =
-                                                        Arr.set dataArr off (mkSmi (int32 (b &&& 0xFFL)))
-                                                    let byteIndex = byteOffset + idx * elemBytes
-                                                    let v = valueToInt newValue
-                                                    if elemBytes = 1L then
-                                                        writeByte byteIndex v
-                                                    elif elemBytes = 2L then
-                                                        writeByte byteIndex v
-                                                        writeByte (byteIndex + 1L) (v >>> 8)
-                                                    elif elemBytes = 4L then
-                                                        writeByte byteIndex v
-                                                        writeByte (byteIndex + 1L) (v >>> 8)
-                                                        writeByte (byteIndex + 2L) (v >>> 16)
-                                                        writeByte (byteIndex + 3L) (v >>> 24)
+                                                    if idx >= length then
+                                                        1L
                                                     else
-                                                        writeByte byteIndex v
-                                                    1L
+                                                        let dataArr = Arr.open_ (int32 dataBits)
+                                                        let writeByte (off: int64) (b: int64) =
+                                                            Arr.set dataArr off (mkSmi (int32 (b &&& 0xFFL)))
+                                                        let byteIndex = byteOffset + idx * elemBytes
+                                                        let v = valueToInt newValue
+                                                        if elemBytes = 1L then
+                                                            writeByte byteIndex v
+                                                        elif elemBytes = 2L then
+                                                            writeByte byteIndex v
+                                                            writeByte (byteIndex + 1L) (v >>> 8)
+                                                        elif elemBytes = 4L then
+                                                            writeByte byteIndex v
+                                                            writeByte (byteIndex + 1L) (v >>> 8)
+                                                            writeByte (byteIndex + 2L) (v >>> 16)
+                                                            writeByte (byteIndex + 3L) (v >>> 24)
+                                                        else
+                                                            writeByte byteIndex v
+                                                        1L
                     let fastFound = tryFast ()
                     if fastFound <> 0L then
                         1L
