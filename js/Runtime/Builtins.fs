@@ -9983,7 +9983,6 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 while hashI < strLen do
                     hash <- (hash ^^^ (Str.get s hashI)) * 0x100000001b3L
                     hashI <- hashI + 1L
-
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 // Follow forwarding pointers (tag=7) for relocated objects
                 let mutable rawAbsPtr = obj + QMarkers.heapBase()
@@ -10078,6 +10077,7 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
     let descSlotIndexOffset = int64 (Marshal.OffsetOf<PropDescriptor>("SlotIndex"))
     let descNameStrOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
     let descNameSymbolOffset = int64 (Marshal.OffsetOf<PropDescriptor>("NameSymbol"))
+    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let maxPB = int64 MaxPropsPerBlock
     let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
     let enumerableHash = hashPropertyName "enumerable"
@@ -10092,10 +10092,51 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
 
     let quot = <@
         fun (_this: int64) (obj: int64) (nameStr: int64) ->
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let mutable live = bits
+                    let mutable abs = toAbsolute (int32 live)
+                    let mutable heapTag = int64 (JsString.tag (JsString.header abs))
+                    while heapTag = 7L do
+                        let fwd = JsForwarding.forwarded (JsForwarding.header abs)
+                        live <- int64 fwd
+                        abs <- toAbsolute fwd
+                        heapTag <- int64 (JsString.tag (JsString.header abs))
+                    live
+            let stringEquals (leftBits: int64) (rightBits: int64) =
+                let leftLive = normalizeHeapBits leftBits
+                let rightLive = normalizeHeapBits rightBits
+                if leftLive = rightLive then
+                    true
+                elif leftLive = 0L || rightLive = 0L || (leftLive &&& 7L) <> 0L || (rightLive &&& 7L) <> 0L then
+                    false
+                else
+                    let leftAbs = toAbsolute (int32 leftLive)
+                    let rightAbs = toAbsolute (int32 rightLive)
+                    let leftTag = int64 (JsString.tag (JsString.header leftAbs))
+                    let rightTag = int64 (JsString.tag (JsString.header rightAbs))
+                    if leftTag <> 1L || rightTag <> 1L then
+                        false
+                    else
+                        let left = Str.open_ (int32 leftLive)
+                        let right = Str.open_ (int32 rightLive)
+                        let len = Str.length left
+                        if len <> Str.length right then
+                            false
+                        else
+                            let mutable matches = true
+                            let mutable k = 0L
+                            while k < len && matches do
+                                if Str.get left k <> Str.get right k then
+                                    matches <- false
+                                k <- k + 1L
+                            matches
             let objTag = obj &&& 7L
-            let keyTag = nameStr &&& 7L
-            if objTag = 0L && obj <> 0L && keyTag = 0L && nameStr <> 0L then
-                let s = Str.open_ (int32 nameStr)
+            let liveNameStr = normalizeHeapBits nameStr
+            let keyTag = liveNameStr &&& 7L
+            if objTag = 0L && obj <> 0L && keyTag = 0L && liveNameStr <> 0L then
+                let s = Str.open_ (int32 liveNameStr)
                 let strLen = Str.length s
                 let isFunctionInternalProtoName =
                     strLen = 9L &&
@@ -10108,54 +10149,50 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                     Str.get s 6L = 0x6FL &&
                     Str.get s 7L = 0x5FL &&
                     Str.get s 8L = 0x5FL
-                let mutable hashI = 0L
-                let mutable hash = ~~~0x340d631b7bdddcdaL
-                while hashI < strLen do
-                    hash <- (hash ^^^ (Str.get s hashI)) * 0x100000001b3L
-                    hashI <- hashI + 1L
-
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 let mutable targetObj = obj
-                let mutable absPtr = targetObj + QMarkers.heapBase()
-                let mutable hdrTag = int64 (load32i absPtr) &&& 0xFFL
+                let mutable absPtr = toAbsolute (int32 targetObj)
+                let mutable hdrTag = int64 (JsString.tag (JsString.header absPtr))
                 while hdrTag = 7L do
-                    let fwd = int64 (load32i(absPtr + 4L))
+                    let fwd = int64 (JsForwarding.forwarded (JsForwarding.header absPtr))
                     targetObj <- fwd
-                    absPtr <- fwd + QMarkers.heapBase()
-                    hdrTag <- int64 (load32i absPtr) &&& 0xFFL
+                    absPtr <- toAbsolute (int32 fwd)
+                    hdrTag <- int64 (JsString.tag (JsString.header absPtr))
                 let hideFunctionInternalProto = hdrTag = 3L && isFunctionInternalProtoName
                 if hdrTag = 3L then
                     objGetFunctionPrototype targetObj |> ignore
-                    let companionRaw = int64 (load32i(absPtr + 8L))
+                    let fnHdr = JsFunction.header absPtr
+                    let companionRaw = int64 ((fnHdr .*-> fun h -> h.Companion) |> deref)
                     if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then
                         targetObj <- companionRaw
-                        absPtr <- companionRaw + QMarkers.heapBase()
-                        hdrTag <- int64 (load32i absPtr) &&& 0xFFL
+                        absPtr <- toAbsolute (int32 companionRaw)
+                        hdrTag <- int64 (JsString.tag (JsString.header absPtr))
                         while hdrTag = 7L do
-                            let fwd = int64 (load32i(absPtr + 4L))
+                            let fwd = int64 (JsForwarding.forwarded (JsForwarding.header absPtr))
                             targetObj <- fwd
-                            absPtr <- fwd + QMarkers.heapBase()
-                            hdrTag <- int64 (load32i absPtr) &&& 0xFFL
-                let curShapeId = int64 (load32i(absPtr + 4L))
+                            absPtr <- toAbsolute (int32 fwd)
+                            hdrTag <- int64 (JsString.tag (JsString.header absPtr))
+                let targetHdr = JsObject.header absPtr
+                let curShapeId = int64 (JsObject.shapeId targetHdr)
                 let curTableIdx = curShapeId >>> 8
                 let curBlk0 = shapeTableBase + curTableIdx * shapeDescSize
-                let curPropCount = int64 (load32i(curBlk0 + propCountFieldOffset))
+                let curPropCount = int64 (Shape.propCountPtr (Shape.header curBlk0) |> deref)
 
                 let mutable foundFlags = -1L
                 let mutable foundValue = 3L
-                let mutable blk = curBlk0
+                let mutable blk = Shape.header curBlk0
                 let mutable bj = 0L
                 let mutable j = 0L
                 while j < curPropCount && foundFlags = -1L && not hideFunctionInternalProto do
                     if bj >= maxPB then
-                        blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
+                        blk <- Shape.nextBlockPtr blk |> deref |> Shape.header
                         bj <- 0L
-                    let desc = blk + shapeHeaderSize + bj * propDescSize
-                    let h = load64i(desc + descNameHashOffset)
-                    if h = hash then
-                        let rawSI = int64 (load32i(desc + descSlotIndexOffset))
+                    let desc = Shape.propPtr blk bj
+                    let descName = int64 (ShapeProp.nameStrPtr desc |> deref)
+                    if stringEquals descName liveNameStr then
+                        let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
                         let si = rawSI &&& 0xFFFFL
-                        let slotVal = int64 (load32i(int64 (load32i(absPtr + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
+                        let slotVal = int64 ((JsObject.slotPtr targetHdr si .*-> fun s -> s.Value) |> deref)
                         let rawFlags = (rawSI >>> 16) &&& 0xFFL
                         let effFlags =
                             if (rawFlags &&& 0x80L) <> 0L then rawFlags &&& 0x7FL else 7L
@@ -10165,6 +10202,14 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                             foundValue <- slotVal
                     bj <- bj + 1L
                     j <- j + 1L
+
+                if foundFlags = -1L then
+                    let mapValue = objDynMapGet targetObj liveNameStr
+                    if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
+                        foundFlags <- 7L
+                        foundValue <- mapValue
+                    else
+                        ()
 
                 if foundFlags = -1L then
                     3L
@@ -10216,7 +10261,7 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                         let getterVal =
                             if hasGetter then foundValue else undefinedVal
                         let setterVal =
-                            if hasSetter then obj_get_accessor_setter targetObj nameStr else undefinedVal
+                            if hasSetter then obj_get_accessor_setter targetObj liveNameStr else undefinedVal
                         let getterSlot = JsPropsArray.slotPtr propsHdr 3L
                         let setterSlot = JsPropsArray.slotPtr propsHdr 4L
                         writeBarrier propsHdr getterVal
