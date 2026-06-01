@@ -5378,6 +5378,47 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     let slowPatch () =
         buf.Emit(X64.jneRel32 0)
         slowPatches.Add(buf.Position - 4)
+    let emitReturnLoadedArrayElement () =
+        let donePatches = System.Collections.Generic.List<int>()
+        let jumpDone () =
+            buf.Emit(X64.jmpRel32 0)
+            donePatches.Add(buf.Position - 4)
+
+        // Match arr_get semantics for inline array slots: holes read as
+        // undefined, and heap values may point at forwarding cells after GC.
+        buf.Emit(X64.cmpImm32 Reg.RAX 7)
+        buf.Emit(X64.jneRel32 0)
+        let jneNotHolePatch = buf.Position - 4
+        buf.Emit(X64.movImm32 Reg.RAX (uint32 Js.Value.Tagged.jsUndefined))
+        jumpDone ()
+        patchRel32 buf jneNotHolePatch buf.Position
+
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
+        buf.Emit(andImm32 Reg.R11 7)
+        buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+        buf.Emit(X64.jneRel32 0)
+        donePatches.Add(buf.Position - 4)
+        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+        buf.Emit(X64.jeRel32 0)
+        donePatches.Add(buf.Position - 4)
+
+        let valueForwardLoopPos = buf.Position
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RAX)
+        buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
+        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 0)
+        buf.Emit(andImm32 Reg.RCX 0xFF)
+        buf.Emit(X64.cmpImm32 Reg.RCX 7)
+        buf.Emit(X64.jneRel32 0)
+        donePatches.Add(buf.Position - 4)
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R11 4)
+        buf.Emit(X64.jmpRel32 (valueForwardLoopPos - (buf.Position + 5)))
+
+        let donePos = buf.Position
+        for p in donePatches do patchRel32 buf p donePos
+        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.R13 8)
+        buf.Emit(X64.ret())
+
     // obj must be heap (low 3 bits 000)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
     buf.Emit(andImm32 Reg.RAX 7)
@@ -5434,9 +5475,7 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     slowPatches.Add(buf.Position - 4)
     // load element at R8 + RAX*4 + 8 (32-bit, zero-extends)
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RAX 4 8y)
-    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.R13 8)
-    buf.Emit(X64.ret())
+    emitReturnLoadedArrayElement ()
     // --- Large array inline fast path (struct-derived offsets). ---
     patchRel32 buf jeLargeRead buf.Position
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength))  // RCX = len32
@@ -5449,9 +5488,7 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(X64.jgeRel32 0)
     slowPatches.Add(buf.Position - 4)
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.LargeArrayData))
-    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.R13 8)
-    buf.Emit(X64.ret())
+    emitReturnLoadedArrayElement ()
 
     // --- Slow path: generic obj_get_by_val. ---
     let slowPos = buf.Position
