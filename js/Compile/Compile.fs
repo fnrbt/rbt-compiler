@@ -10326,7 +10326,7 @@ let initHeapState () =
     Js.Runtime.Context.initNativeDynamicPropertyTable()
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
-    Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
+    Js.Runtime.Builtins.resetNamedShapeFanoutTable()
     // Static registry shapes occupy reserved low table indexes. Seed them before
     // runtime allocation so JIT-created shapes cannot overwrite base descriptors.
     syncShapeTable Js.Object.Shape.registry
@@ -10364,7 +10364,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     Js.Runtime.Context.initNativeDynamicPropertyTable()
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
-    Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
+    Js.Runtime.Builtins.resetNamedShapeFanoutTable()
     syncShapeTable Js.Object.Shape.registry
     writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
     writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())

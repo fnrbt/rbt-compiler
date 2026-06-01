@@ -756,6 +756,8 @@ type NamedICData =
 module ICGuardSentinel =
     [<Literal>]
     let StringPrimitivePrototype = 0x53545201L
+    [<Literal>]
+    let OwnDynMapEntry = 0x444D5901L
 
 /// IC state constants
 module ICState =

@@ -215,13 +215,31 @@ type BuiltinPerfSnapshot = {
     FlagHotName3Count: int64
     FlagHotName3FtIdx: int64
     ObjSetPropComputed: int64
+    IcSlowOwnShapeHit: int64
+    IcSlowOwnDynHit: int64
+    IcSlowProtoShapeHit: int64
+    IcSlowProtoDynHit: int64
+    IcSlowAccessorHit: int64
+    IcSlowMissing: int64
+    IcSlowNonOrdinary: int64
+    DynMapGet: int64
+    DynMapGetWithMap: int64
+    DynMapGetNoMap: int64
+    DynMapGetHit: int64
+    DynMapGetProbes: int64
+    DynMapSet: int64
+    DynMapSetCreated: int64
+    DynMapSetUpdate: int64
+    DynMapSetInsert: int64
+    DynMapSetGrow: int64
+    DynMapSetProbes: int64
 }
 
 // Snapshot reload requires this buffer's absolute address to be the same
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 64
+let private builtinPerfSlotCount = 96
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -229,8 +247,8 @@ let private builtinPerfEnabledSlot = 36
 // so its address can be baked as an int64 immediate into compiled JIT bytes (and
 // the snapshot). Untouched by resetBuiltinPerfCounters (which only clears 0-35,37).
 let private computedKeyWriteFlagSlot = 38
-let private namedWriteSiteFlagSlot = 39
-let private activeNamedWriteSiteSlot = 40
+// Slots 39-40 were previously used for per-code-site named-shape throttling.
+// Keep them reserved so existing shape/perf counter slot numbers stay stable.
 let private shapeAllocBuiltinSlot = 41
 let private shapeAllocCatchupSlot = 42
 let private shapeAllocNamedNewSlot = 43
@@ -254,6 +272,26 @@ let private flagHotName1FtIdxSlot = 60
 let private flagHotName2FtIdxSlot = 61
 let private flagHotName3FtIdxSlot = 62
 let private objSetPropComputedSlot = 63
+let private icSlowOwnShapeHitSlot = 64
+let private icSlowOwnDynHitSlot = 65
+let private icSlowProtoShapeHitSlot = 66
+let private icSlowProtoDynHitSlot = 67
+let private icSlowAccessorHitSlot = 68
+let private icSlowMissingSlot = 69
+let private icSlowNonOrdinarySlot = 70
+let private dynMapGetSlot = 71
+let private dynMapGetWithMapSlot = 72
+let private dynMapGetNoMapSlot = 73
+let private dynMapGetHitSlot = 74
+let private dynMapGetProbesSlot = 75
+let private dynMapSetSlot = 76
+let private dynMapSetCreatedSlot = 77
+let private dynMapSetUpdateSlot = 78
+let private dynMapSetInsertSlot = 79
+let private dynMapSetGrowSlot = 80
+let private dynMapSetProbesSlot = 81
+let private dynMapGetLastPairIndexSlot = 82
+let private dynMapGetLastKeyStrSlot = 83
 let private builtinPerfBuf =
     Js.Asm.Memory.StableAlloc.allocFixed 0x500100800000L (builtinPerfSlotCount * 8)
 do
@@ -264,8 +302,6 @@ let private builtinPerfAddr (slot: int) = int64 (builtinPerfBuf + nativeint (slo
 let private builtinPerfEnabledAddr = builtinPerfAddr builtinPerfEnabledSlot
 /// Stable address of the computed-key-write signal flag (see slot comment above).
 let computedKeyWriteFlagAddr = builtinPerfAddr computedKeyWriteFlagSlot
-let namedWriteSiteFlagAddr = builtinPerfAddr namedWriteSiteFlagSlot
-let activeNamedWriteSiteAddr = builtinPerfAddr activeNamedWriteSiteSlot
 let private shapeAllocBuiltinAddr = builtinPerfAddr shapeAllocBuiltinSlot
 let private shapeAllocCatchupAddr = builtinPerfAddr shapeAllocCatchupSlot
 let private shapeAllocNamedNewAddr = builtinPerfAddr shapeAllocNamedNewSlot
@@ -289,24 +325,33 @@ let private flagHotName1FtIdxAddr = builtinPerfAddr flagHotName1FtIdxSlot
 let private flagHotName2FtIdxAddr = builtinPerfAddr flagHotName2FtIdxSlot
 let private flagHotName3FtIdxAddr = builtinPerfAddr flagHotName3FtIdxSlot
 let private objSetPropComputedAddr = builtinPerfAddr objSetPropComputedSlot
+let private icSlowOwnShapeHitAddr = builtinPerfAddr icSlowOwnShapeHitSlot
+let private icSlowOwnDynHitAddr = builtinPerfAddr icSlowOwnDynHitSlot
+let private icSlowProtoShapeHitAddr = builtinPerfAddr icSlowProtoShapeHitSlot
+let private icSlowProtoDynHitAddr = builtinPerfAddr icSlowProtoDynHitSlot
+let private icSlowAccessorHitAddr = builtinPerfAddr icSlowAccessorHitSlot
+let private icSlowMissingAddr = builtinPerfAddr icSlowMissingSlot
+let private icSlowNonOrdinaryAddr = builtinPerfAddr icSlowNonOrdinarySlot
+let private dynMapGetAddr = builtinPerfAddr dynMapGetSlot
+let private dynMapGetWithMapAddr = builtinPerfAddr dynMapGetWithMapSlot
+let private dynMapGetNoMapAddr = builtinPerfAddr dynMapGetNoMapSlot
+let private dynMapGetHitAddr = builtinPerfAddr dynMapGetHitSlot
+let private dynMapGetProbesAddr = builtinPerfAddr dynMapGetProbesSlot
+let private dynMapSetAddr = builtinPerfAddr dynMapSetSlot
+let private dynMapSetCreatedAddr = builtinPerfAddr dynMapSetCreatedSlot
+let private dynMapSetUpdateAddr = builtinPerfAddr dynMapSetUpdateSlot
+let private dynMapSetInsertAddr = builtinPerfAddr dynMapSetInsertSlot
+let private dynMapSetGrowAddr = builtinPerfAddr dynMapSetGrowSlot
+let private dynMapSetProbesAddr = builtinPerfAddr dynMapSetProbesSlot
+let private dynMapGetLastPairIndexAddr = builtinPerfAddr dynMapGetLastPairIndexSlot
+let private dynMapGetLastKeyStrAddr = builtinPerfAddr dynMapGetLastKeyStrSlot
 let private builtinPerfEnabledPtr = builtinPerfBuf + nativeint (builtinPerfEnabledSlot * 8)
-
-[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
-type NamedShapeTransitionSiteEntry =
-    val mutable SiteId: int64
-    val mutable TransitionCount: int64
 
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
 type NamedShapeParentFanoutEntry =
     val mutable ParentShapeIdx: int64
     val mutable TransitionCount: int64
 
-let private namedShapeTransitionSiteCapacity = 1 <<< 16
-let private namedShapeTransitionSiteEntrySize = Marshal.SizeOf<NamedShapeTransitionSiteEntry>()
-let private namedShapeTransitionSiteBuf =
-    Js.Asm.Memory.StableAlloc.allocFixed
-        0x500100900000L
-        (namedShapeTransitionSiteCapacity * namedShapeTransitionSiteEntrySize)
 let private namedShapeParentFanoutCapacity = 1 <<< 18
 let private namedShapeParentFanoutEntrySize = Marshal.SizeOf<NamedShapeParentFanoutEntry>()
 let private namedShapeParentFanoutBuf =
@@ -314,19 +359,13 @@ let private namedShapeParentFanoutBuf =
         0x500101000000L
         (namedShapeParentFanoutCapacity * namedShapeParentFanoutEntrySize)
 
-let resetNamedShapeMegamorphicTable () =
-    Marshal.WriteInt64(nativeint namedWriteSiteFlagAddr, 0L)
-    Marshal.WriteInt64(nativeint activeNamedWriteSiteAddr, 0L)
-    for i in 0 .. namedShapeTransitionSiteCapacity - 1 do
-        let entry = namedShapeTransitionSiteBuf + nativeint (i * namedShapeTransitionSiteEntrySize)
-        Marshal.WriteInt64(entry, 0L)
-        Marshal.WriteInt64(entry + 8n, 0L)
+let resetNamedShapeFanoutTable () =
     for i in 0 .. namedShapeParentFanoutCapacity - 1 do
         let entry = namedShapeParentFanoutBuf + nativeint (i * namedShapeParentFanoutEntrySize)
         Marshal.WriteInt64(entry, 0L)
         Marshal.WriteInt64(entry + 8n, 0L)
 
-do resetNamedShapeMegamorphicTable()
+do resetNamedShapeFanoutTable()
 
 let setBuiltinPerfCountersEnabled (enabled: bool) =
     Marshal.WriteInt64(builtinPerfEnabledPtr, if enabled then 1L else 0L)
@@ -402,6 +441,24 @@ let readBuiltinPerfCounters () : BuiltinPerfSnapshot =
         FlagHotName3Count = Marshal.ReadInt64(nativeint flagHotName3CountAddr)
         FlagHotName3FtIdx = Marshal.ReadInt64(nativeint flagHotName3FtIdxAddr)
         ObjSetPropComputed = Marshal.ReadInt64(nativeint objSetPropComputedAddr)
+        IcSlowOwnShapeHit = Marshal.ReadInt64(nativeint icSlowOwnShapeHitAddr)
+        IcSlowOwnDynHit = Marshal.ReadInt64(nativeint icSlowOwnDynHitAddr)
+        IcSlowProtoShapeHit = Marshal.ReadInt64(nativeint icSlowProtoShapeHitAddr)
+        IcSlowProtoDynHit = Marshal.ReadInt64(nativeint icSlowProtoDynHitAddr)
+        IcSlowAccessorHit = Marshal.ReadInt64(nativeint icSlowAccessorHitAddr)
+        IcSlowMissing = Marshal.ReadInt64(nativeint icSlowMissingAddr)
+        IcSlowNonOrdinary = Marshal.ReadInt64(nativeint icSlowNonOrdinaryAddr)
+        DynMapGet = Marshal.ReadInt64(nativeint dynMapGetAddr)
+        DynMapGetWithMap = Marshal.ReadInt64(nativeint dynMapGetWithMapAddr)
+        DynMapGetNoMap = Marshal.ReadInt64(nativeint dynMapGetNoMapAddr)
+        DynMapGetHit = Marshal.ReadInt64(nativeint dynMapGetHitAddr)
+        DynMapGetProbes = Marshal.ReadInt64(nativeint dynMapGetProbesAddr)
+        DynMapSet = Marshal.ReadInt64(nativeint dynMapSetAddr)
+        DynMapSetCreated = Marshal.ReadInt64(nativeint dynMapSetCreatedAddr)
+        DynMapSetUpdate = Marshal.ReadInt64(nativeint dynMapSetUpdateAddr)
+        DynMapSetInsert = Marshal.ReadInt64(nativeint dynMapSetInsertAddr)
+        DynMapSetGrow = Marshal.ReadInt64(nativeint dynMapSetGrowAddr)
+        DynMapSetProbes = Marshal.ReadInt64(nativeint dynMapSetProbesAddr)
     }
 
 // Shared property-name registry for hash-based call sites that need to recover
@@ -548,7 +605,17 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
     let companionObjSize1 = (8L + companionSlots1 * 4L + 7L) &&& ~~~7L
     let icSlowCounterAddr = builtinPerfAddr 0
     let perfEnabledAddr = builtinPerfEnabledAddr
+    let icSlowOwnShapeHitCounterAddr = icSlowOwnShapeHitAddr
+    let icSlowOwnDynHitCounterAddr = icSlowOwnDynHitAddr
+    let icSlowProtoShapeHitCounterAddr = icSlowProtoShapeHitAddr
+    let icSlowProtoDynHitCounterAddr = icSlowProtoDynHitAddr
+    let icSlowAccessorHitCounterAddr = icSlowAccessorHitAddr
+    let icSlowMissingCounterAddr = icSlowMissingAddr
+    let icSlowNonOrdinaryCounterAddr = icSlowNonOrdinaryAddr
     let stringPrimitiveProtoGuardId = ICGuardSentinel.StringPrimitivePrototype
+    let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
+    let dynMapGetLastKeyStrCounterAddr = dynMapGetLastKeyStrAddr
 
     let maxPB = int64 MaxPropsPerBlock  // max properties per block before link
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
@@ -572,6 +639,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
         fun (obj: int64) (propHash: int64) (icDataAddr: int64) ->
             if load64i perfEnabledAddr <> 0L then
                 store64i icSlowCounterAddr (load64i icSlowCounterAddr + 1L) |> ignore
+            let bumpCounter (counterAddr: int64) =
+                if load64i perfEnabledAddr <> 0L then
+                    store64i counterAddr (load64i counterAddr + 1L) |> ignore
             let objTag = obj &&& 7L
             let icDataBase = load64i(ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i(ctxAddr + icSlotCountOffset)
@@ -618,6 +688,48 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         else 3L
                     store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
 
+            let cacheOwnDynMap (shapeId: int64) (pairIndex: int64) =
+                let keyStr = load64i dynMapGetLastKeyStrCounterAddr
+                if icAddrOk <> 0L && pairIndex >= 0L && keyStr <> 0L then
+                    let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((keyStr &&& 0xFFFFFFFFL) <<< 32)
+                    let mutable entryCount = int64 (load32i(icDataAddr + icEntryCountOffset))
+                    if entryCount < 0L || entryCount > 4L then entryCount <- 0L
+
+                    let mutable foundIndex = -1L
+                    let mutable scanIndex = 0L
+                    while scanIndex < entryCount && foundIndex < 0L do
+                        let scanAddr = icDataAddr + icEntry0Offset + scanIndex * icEntrySize
+                        if load64i scanAddr = packedShapeId then
+                            foundIndex <- scanIndex
+                        scanIndex <- scanIndex + 1L
+
+                    if foundIndex <> 0L then
+                        let mutable shiftIndex =
+                            if foundIndex > 0L then foundIndex
+                            elif entryCount < 4L then entryCount
+                            else 3L
+                        while shiftIndex > 0L do
+                            let dst = icDataAddr + icEntry0Offset + shiftIndex * icEntrySize
+                            let src = icDataAddr + icEntry0Offset + (shiftIndex - 1L) * icEntrySize
+                            store64i dst (load64i src) |> ignore
+                            store32i(dst + 8L) (load32i(src + 8L)) |> ignore
+                            store32i(dst + 12L) (load32i(src + 12L)) |> ignore
+                            shiftIndex <- shiftIndex - 1L
+                        if foundIndex < 0L && entryCount < 4L then
+                            entryCount <- entryCount + 1L
+                            store32i(icDataAddr + icEntryCountOffset) (int32 entryCount) |> ignore
+
+                    let entry0 = icDataAddr + icEntry0Offset
+                    store64i entry0 packedShapeId |> ignore
+                    store32i(entry0 + 8L) (int32 pairIndex) |> ignore
+                    store32i(entry0 + 12L) (int32 ownDynMapICGuardId) |> ignore
+                    let state =
+                        if entryCount <= 0L then 0L
+                        elif entryCount = 1L then 1L
+                        elif entryCount < 4L then 2L
+                        else 3L
+                    store32i(icDataAddr + icStateOffset) (int32 state) |> ignore
+
             let cacheEntry0 (shapeId: int64) (byteOrValue: int64) (protoValidity: int64) (receiverProto: int64) =
                 if icAddrOk <> 0L then
                     store32i(icDataAddr + icEntryCountOffset) 1 |> ignore
@@ -636,6 +748,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             let mutable earlyResult = 3L
 
             if objTag <> 0L then
+                bumpCounter icSlowNonOrdinaryCounterAddr
                 // Non-heap value: dispatch to prototype by tag
                 if objTag = 1L then protoOff <- numberProtoOffset      // Smi → Number
                 elif objTag = 4L || objTag = 5L then protoOff <- booleanProtoOffset  // Bool
@@ -652,6 +765,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     headerWord <- int64 (load32i ptr)
                     tag <- headerWord &&& 0xFFL
                 if tag = 4L then
+                    bumpCounter icSlowNonOrdinaryCounterAddr
                     // Array: check for .length intrinsic, then Array.prototype
                     if propHash = lengthHash then
                         // Array header is packed: [tag:16|length:16] at offset 0.
@@ -691,6 +805,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                     ci <- ci + 1L
                         if found = 1L then protoOff <- -1L else protoOff <- arrayProtoOffset
                 elif tag = 3L then
+                    bumpCounter icSlowNonOrdinaryCounterAddr
                     let propNameStr = int64 (load32i(icDataAddr + icNameStrOffset))
                     if propNameStr <> 0L then
                         earlyResult <- obj_get_by_name obj propNameStr
@@ -742,6 +857,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     else
                         protoOff <- functionProtoOffset
                 elif tag = 1L then
+                    bumpCounter icSlowNonOrdinaryCounterAddr
                     // String: check for .length intrinsic, then String.prototype
                     if propHash = lengthHash then
                         let strLen = headerWord >>> 8
@@ -751,8 +867,10 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                         protoCacheGuardId <- stringPrimitiveProtoGuardId
                         protoOff <- stringProtoOffset
                 elif tag = 0L then
+                    bumpCounter icSlowNonOrdinaryCounterAddr
                     protoOff <- numberProtoOffset  // HeapNumber
                 elif tag = 6L then
+                    bumpCounter icSlowNonOrdinaryCounterAddr
                     let propNameStr = int64 (load32i(icDataAddr + icNameStrOffset))
                     if propNameStr <> 0L then
                         earlyResult <- obj_get_by_name obj propNameStr
@@ -773,6 +891,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     let stBaseP = load64i(ctxAddr + shapeTableOffset)
                     // Walk prototype chain iteratively
                     let mutable chainResult = 3L
+                    let mutable chainFound = 0L
                     let mutable curProtoAbs = protoRaw + heapBaseP
                     let mutable chainWalking = 1L
                     while chainWalking > 0L do
@@ -809,11 +928,15 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 pi <- pi + 1L
                         if pFound >= 0L then
                             if pfIsGetter <> 0L then
+                                bumpCounter icSlowAccessorHitCounterAddr
                                 store64i(ctxAddr + accessorGetterFnOffset) pFound |> ignore
                                 store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
                                 chainResult <- 0x7L
+                                chainFound <- 1L
                             else
+                                bumpCounter icSlowProtoShapeHitCounterAddr
                                 chainResult <- pFound
+                                chainFound <- 1L
                                 if icAddrOk <> 0L && protoCacheGuardId <> 0L then
                                     let mutable cellIdx = int64 (load32i(curDescAddr + validityCellIdxFieldOffset))
                                     let vcBase = load64i(ctxAddr + validityCellBaseOffset)
@@ -840,8 +963,12 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                     chainWalking <- 0L
                                 else
                                     curProtoAbs <- nextPVal + heapBaseP
+                    if chainFound = 0L then
+                        bumpCounter icSlowMissingCounterAddr
                     chainResult
-                else 3L
+                else
+                    bumpCounter icSlowMissingCounterAddr
+                    3L
             elif protoOff = -1L then
                 earlyResult
             else
@@ -868,6 +995,7 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
             if propHash = protoNameHash && (shapeFlags &&& 1L) = 1L then
                 let protoVal = int64 (load32i(int64 (load32i(ptr + 8L)) + QMarkers.heapBase() + 4L))
                 cacheOwnData shapeIdRaw 8L
+                bumpCounter icSlowOwnShapeHitCounterAddr
                 protoVal
             elif (shapeFlags &&& 2L) <> 0L then
                 // PROXY object: dispatch to handler.get trap
@@ -884,9 +1012,11 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     store64i(ctxAddr + proxyTargetOffset) target |> ignore
                     store64i(ctxAddr + proxyPropKeyOffset) propNameStr |> ignore
                     store64i(ctxAddr + proxyReceiverOffset) obj |> ignore
+                    bumpCounter icSlowAccessorHitCounterAddr
                     0x7L  // accessor sentinel → triggers getter trampoline
                 else
                     // No get trap: access property on target directly
+                    bumpCounter icSlowMissingCounterAddr
                     3L  // undefined (simplified — full Reflect.get not implemented)
             else
 
@@ -925,20 +1055,26 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                     store64i(ctxAddr + accessorGetterFnOffset) ownFound |> ignore
                     store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
                     // DON'T cache IC for getter properties
+                    bumpCounter icSlowAccessorHitCounterAddr
                     0x7L  // accessor sentinel (tag 7, Reserved2)
                 else
                     // Cache as own-property IC hit
                     cacheOwnData shapeIdRaw ownByteOff
+                    bumpCounter icSlowOwnShapeHitCounterAddr
                     ownFound
             else
                 // Own shape miss: named reads must also see the per-object dynamic
                 // map (dynamic keys live there, not the shape). Not IC-cacheable.
                 let icPropNameStr = int64 (load32i(icDataAddr + icNameStrOffset))
                 let dynOwn = objDynMapGet obj icPropNameStr
-                if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then dynOwn
+                if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
+                    cacheOwnDynMap shapeIdRaw (load64i dynMapGetLastPairIndexCounterAddr)
+                    bumpCounter icSlowOwnDynHitCounterAddr
+                    dynOwn
                 else
                 // Walk prototype chain iteratively (N levels deep)
                 let mutable protoResult = 3L  // undefined
+                let mutable protoFound = 0L
                 let mutable curDA = shapeDescAddr
                 let mutable curAbs = ptr
                 let mutable walking = 1L
@@ -996,6 +1132,8 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                     store64i(ctxAddr + accessorGetterFnOffset) pf |> ignore
                                     store64i(ctxAddr + accessorThisObjOffset) obj |> ignore
                                     protoResult <- 0x7L  // accessor sentinel (tag 7, Reserved2)
+                                    protoFound <- 1L
+                                    bumpCounter icSlowAccessorHitCounterAddr
                                     walking <- 0L
                                 else
                                     // Found on this proto — cache with validity cell
@@ -1009,17 +1147,23 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                         store32i(nextDescA + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
                                     cacheEntry0 shapeIdRaw pf cellIdx receiverProtoGuard
                                     protoResult <- pf
+                                    protoFound <- 1L
+                                    bumpCounter icSlowProtoShapeHitCounterAddr
                                     walking <- 0L
                             else
                                 // Not found in this proto's shape — check its dynamic map.
                                 let dynP = objDynMapGet (nextAbs - hb) icPropNameStr
                                 if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
                                     protoResult <- dynP
+                                    protoFound <- 1L
+                                    bumpCounter icSlowProtoDynHitCounterAddr
                                     walking <- 0L
                                 else
                                     // Advance to next proto level
                                     curAbs <- nextAbs
                                     curDA <- nextDescA
+                if protoFound = 0L then
+                    bumpCounter icSlowMissingCounterAddr
                 protoResult
     @>
     defineBuiltin "ic_slow_get" quot.Raw
@@ -2175,8 +2319,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let dirtyCardMinOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMin"))
     let dirtyCardMaxOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMax"))
     let computedFlagAddr = computedKeyWriteFlagAddr
-    let namedSiteFlagAddr = namedWriteSiteFlagAddr
-    let activeNamedSiteAddr = activeNamedWriteSiteAddr
     let objSetPropCounterAddr = builtinPerfAddr 3
     let setLengthCounterAddr = builtinPerfAddr 5
     let setYtCounterAddr = builtinPerfAddr 7
@@ -2202,9 +2344,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             store64i computedFlagAddr 0L |> ignore
             if perfEnabled && computedKeyWrite <> 0L then
                 store64i objSetPropComputedCounterAddr (load64i objSetPropComputedCounterAddr + 1L) |> ignore
-            let namedWriteSite = load64i namedSiteFlagAddr
-            store64i namedSiteFlagAddr 0L |> ignore
-            store64i activeNamedSiteAddr namedWriteSite |> ignore
             let mutable liveNameStr = nameStr
             let isHeapStringKey =
                 if (nameStr &&& 7L) <> 0L || nameStr = 0L then
@@ -4606,15 +4745,10 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
     let maxTransitionsL = 0L
     let maxPropsForTransCacheL = -1L
     let namedShapeMapThreshold = 64L
-    let namedShapeSiteMegamorphicThreshold = 64L
-    let namedShapeTransitionSiteBase = int64 namedShapeTransitionSiteBuf
-    let namedShapeTransitionSiteCapacityL = int64 namedShapeTransitionSiteCapacity
-    let namedShapeTransitionSiteProbeLimit = 64L
     let namedShapeParentFanoutThreshold = 32L
     let namedShapeParentFanoutBase = int64 namedShapeParentFanoutBuf
     let namedShapeParentFanoutCapacityL = int64 namedShapeParentFanoutCapacity
     let namedShapeParentFanoutProbeLimit = 64L
-    let activeNamedSiteAddr = activeNamedWriteSiteAddr
     let prototypeHash = hashPropertyName "prototype"
     let protoNameHash = hashPropertyName "__proto__"
     let shapeAllocCatchupCounterAddr = shapeAllocCatchupAddr
@@ -4622,51 +4756,10 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
             let liveValue = value
-            let namedTransitionSiteEntries =
-                arr<NamedShapeTransitionSiteEntry> namedShapeTransitionSiteBase namedShapeTransitionSiteCapacityL
             let namedParentFanoutEntries =
                 arr<NamedShapeParentFanoutEntry> namedShapeParentFanoutBase namedShapeParentFanoutCapacityL
-            let namedTransitionSiteSlot (siteId: int64) =
-                ((siteId >>> 3) ^^^ (siteId >>> 19)) &&& (namedShapeTransitionSiteCapacityL - 1L)
             let namedParentFanoutSlot (parentShapeIdx: int64) =
                 ((parentShapeIdx * 1099511628211L) ^^^ (parentShapeIdx >>> 23)) &&& (namedShapeParentFanoutCapacityL - 1L)
-            let namedTransitionSiteIsMegamorphic (siteId: int64) =
-                let mutable slot = namedTransitionSiteSlot siteId
-                let mutable probes = 0L
-                let mutable hot = 0L
-                let mutable keepGoing = true
-                while keepGoing && probes < namedShapeTransitionSiteProbeLimit do
-                    let entry = namedTransitionSiteEntries .@. slot
-                    let count = (entry .*-> fun e -> e.TransitionCount) |> deref
-                    if count = 0L then
-                        keepGoing <- false
-                    elif ((entry .*-> fun e -> e.SiteId) |> deref) = siteId then
-                        if count >= namedShapeSiteMegamorphicThreshold then
-                            hot <- 1L
-                        keepGoing <- false
-                    else
-                        slot <- (slot + 1L) &&& (namedShapeTransitionSiteCapacityL - 1L)
-                        probes <- probes + 1L
-                hot
-            let namedTransitionSiteRecord (siteId: int64) =
-                let mutable slot = namedTransitionSiteSlot siteId
-                let mutable probes = 0L
-                let mutable keepGoing = true
-                while keepGoing && probes < namedShapeTransitionSiteProbeLimit do
-                    let entry = namedTransitionSiteEntries .@. slot
-                    let count = (entry .*-> fun e -> e.TransitionCount) |> deref
-                    if count = 0L then
-                        (entry .*-> fun e -> e.SiteId) *<- siteId
-                        (entry .*-> fun e -> e.TransitionCount) *<- 1L
-                        keepGoing <- false
-                    elif ((entry .*-> fun e -> e.SiteId) |> deref) = siteId then
-                        if count < 0x3FFFFFFFL then
-                            (entry .*-> fun e -> e.TransitionCount) *<- (count + 1L)
-                        keepGoing <- false
-                    else
-                        slot <- (slot + 1L) &&& (namedShapeTransitionSiteCapacityL - 1L)
-                        probes <- probes + 1L
-                0L
             let namedParentFanoutCount (parentShapeIdx: int64) =
                 let mutable slot = namedParentFanoutSlot parentShapeIdx
                 let mutable probes = 0L
@@ -4748,7 +4841,6 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
             let curDescAddr = shapeTableBase + curTableIdx * shapeDescSize
             let curHdr = Shape.header curDescAddr
             let curPropCount = int64 (Shape.propCountPtr curHdr |> deref)
-            let activeNamedWriteSite = load64i activeNamedSiteAddr
             // This is the authoritative fallback after the cached-child fast
             // path declined. Do not trust a raw transition-cache hit here:
             // cache entries are hints and must not suppress property creation
@@ -4768,12 +4860,7 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
                 (not isGlobalThis &&
                  hash <> prototypeHash &&
                  hash <> protoNameHash &&
-                 namedParentFanoutCount curTableIdx >= namedShapeParentFanoutThreshold) ||
-                (not isGlobalThis &&
-                 hash <> prototypeHash &&
-                 hash <> protoNameHash &&
-                 activeNamedWriteSite <> 0L &&
-                 namedTransitionSiteIsMegamorphic activeNamedWriteSite <> 0L)
+                 namedParentFanoutCount curTableIdx >= namedShapeParentFanoutThreshold)
             if useMapForNewNamedShape then
                 objDynMapSet liveObjOff nameStr liveValue
             else
@@ -4788,8 +4875,6 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
                 objSetNamedObjectPropCommit liveValue liveObjOff liveObjOff newShapeId newSlotIdx |> ignore
                 objSetNamedObjectPropRecordTransition (raw curHdr) 0L curPropCount hash newShapeCounter |> ignore
                 namedParentFanoutRecord curTableIdx |> ignore
-                if activeNamedWriteSite <> 0L then
-                    namedTransitionSiteRecord activeNamedWriteSite |> ignore
                 liveValue
     @>
     defineBuiltin "objSetNamedObjectPropNewShape" quot.Raw
@@ -5091,8 +5176,14 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
     let largeBucketLengthOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("Length"))
     let largeBucketCapacityOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("Capacity"))
     let largeBucketMapRefOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("MapRef"))
+    let perfEnabledAddr = builtinPerfEnabledAddr
+    let dynMapSetUpdateCounterAddr = dynMapSetUpdateAddr
+    let dynMapSetInsertCounterAddr = dynMapSetInsertAddr
+    let dynMapSetGrowCounterAddr = dynMapSetGrowAddr
+    let dynMapSetProbesCounterAddr = dynMapSetProbesAddr
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
+            let perfEnabled = load64i perfEnabledAddr <> 0L
             let hb = load64i(ctxAddr + heapBaseOffset)
             let mutable dictRef = obj
             let mutable dictHdr = heapPtr<JsDynMapHeader> dictRef
@@ -5119,7 +5210,9 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                 let mutable mask = cap - 1L
                 let mutable idx = h &&& mask
                 let mutable phase = 0L     // 0 = probing, 1 = updated existing, 2 = found empty
+                let mutable probeCount = 0L
                 while phase = 0L do
+                    probeCount <- probeCount + 1L
                     let k = int64 (Arr.get bucketsAbs (idx * 2L))
                     if k = 0L then
                         phase <- 2L
@@ -5139,6 +5232,9 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         else
                             idx <- (idx + 1L) &&& mask
                 if phase = 1L then
+                    if perfEnabled then
+                        store64i dynMapSetUpdateCounterAddr (load64i dynMapSetUpdateCounterAddr + 1L) |> ignore
+                        store64i dynMapSetProbesCounterAddr (load64i dynMapSetProbesCounterAddr + probeCount) |> ignore
                     value
                 else
                     let mutable vCur = value
@@ -5146,6 +5242,8 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                     // Grow when the load factor would exceed 0.5. Raw-bump the new
                     // bucket buffer (no GC, so dictAbs/value/nameStr stay valid).
                     if (count + 1L) * 2L > cap then
+                        if perfEnabled then
+                            store64i dynMapSetGrowCounterAddr (load64i dynMapSetGrowCounterAddr + 1L) |> ignore
                         let newCap = cap * 2L
                         let nnb = newCap * 2L
                         let newBucketsAbs = load64i(ctxAddr + allocPtrOffset)
@@ -5206,6 +5304,7 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                     let mutable idx2 = h2 &&& mask
                     let mutable placing = 1L
                     while placing = 1L do
+                        probeCount <- probeCount + 1L
                         if int64 (Arr.get bucketsAbs (idx2 * 2L)) = 0L then
                             writeBarrier (ptr<JsArrayHeader> bucketsAbs) nameCur
                             writeBarrier (ptr<JsArrayHeader> bucketsAbs) vCur
@@ -5215,6 +5314,9 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         else
                             idx2 <- (idx2 + 1L) &&& mask
                     (dictHdr .*-> fun h -> h.CountSmi) *<- int32 (((count + 1L) <<< 3) ||| 1L)
+                    if perfEnabled then
+                        store64i dynMapSetInsertCounterAddr (load64i dynMapSetInsertCounterAddr + 1L) |> ignore
+                        store64i dynMapSetProbesCounterAddr (load64i dynMapSetProbesCounterAddr + probeCount) |> ignore
                     vCur
     @>
     defineBuiltin "objDictInsert" quot.Raw
@@ -5230,8 +5332,21 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let perfEnabledAddr = builtinPerfEnabledAddr
+    let dynMapGetCounterAddr = dynMapGetAddr
+    let dynMapGetWithMapCounterAddr = dynMapGetWithMapAddr
+    let dynMapGetNoMapCounterAddr = dynMapGetNoMapAddr
+    let dynMapGetHitCounterAddr = dynMapGetHitAddr
+    let dynMapGetProbesCounterAddr = dynMapGetProbesAddr
+    let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
+    let dynMapGetLastKeyStrCounterAddr = dynMapGetLastKeyStrAddr
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
+            let perfEnabled = load64i perfEnabledAddr <> 0L
+            store64i dynMapGetLastPairIndexCounterAddr -1L |> ignore
+            store64i dynMapGetLastKeyStrCounterAddr 0L |> ignore
+            if perfEnabled then
+                store64i dynMapGetCounterAddr (load64i dynMapGetCounterAddr + 1L) |> ignore
             let hb = load64i(ctxAddr + heapBaseOffset)
             let mutable abs = obj + hb
             let mutable t = int64 (load32i abs) &&& 0xFFL
@@ -5252,18 +5367,26 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                 hasDynSlot <- 1L
             if (obj &&& 7L) <> 0L || obj = 0L || hasDynSlot = 0L then
                 store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+                if perfEnabled then
+                    store64i dynMapGetNoMapCounterAddr (load64i dynMapGetNoMapCounterAddr + 1L) |> ignore
                 3L
             else
                 if (mapRef &&& 7L) <> 0L || mapRef = 0L then
                     store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+                    if perfEnabled then
+                        store64i dynMapGetNoMapCounterAddr (load64i dynMapGetNoMapCounterAddr + 1L) |> ignore
                     3L
                 else
                     let mapHdr = heapPtr<JsDynMapHeader> mapRef
                     let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
                     if mapTag <> dynMapTag then
                         store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
+                        if perfEnabled then
+                            store64i dynMapGetNoMapCounterAddr (load64i dynMapGetNoMapCounterAddr + 1L) |> ignore
                         3L
                     else
+                        if perfEnabled then
+                            store64i dynMapGetWithMapCounterAddr (load64i dynMapGetWithMapCounterAddr + 1L) |> ignore
                         let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                         let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
                         let s = Str.open_ (int32 nameStr)
@@ -5277,8 +5400,11 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                         let mutable idx = h &&& mask
                         let mutable result = 3L
                         let mutable searching = 1L
+                        let mutable probeCount = 0L
+                        let mutable found = 0L
                         store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                         while searching = 1L do
+                            probeCount <- probeCount + 1L
                             let k = int64 (Arr.get bucketsAbs (idx * 2L))
                             if k = 0L then
                                 searching <- 0L
@@ -5297,10 +5423,17 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                                         searching <- 0L   // deleted sentinel: absent
                                     else
                                         result <- vv
+                                        found <- 1L
+                                        store64i dynMapGetLastPairIndexCounterAddr (idx * 2L) |> ignore
+                                        store64i dynMapGetLastKeyStrCounterAddr k |> ignore
                                         store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
                                         searching <- 0L
                                 else
                                     idx <- (idx + 1L) &&& mask
+                        if perfEnabled then
+                            if found <> 0L then
+                                store64i dynMapGetHitCounterAddr (load64i dynMapGetHitCounterAddr + 1L) |> ignore
+                            store64i dynMapGetProbesCounterAddr (load64i dynMapGetProbesCounterAddr + probeCount) |> ignore
                         result
     @>
     defineBuiltin "objDynMapGet" quot.Raw
@@ -5310,8 +5443,14 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
     let allocPtrOffset = 0L
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let dynMapSize = (Js.QuoteLang.TypedPtr.Offsets.DynMapSize + 7L) &&& ~~~7L
+    let perfEnabledAddr = builtinPerfEnabledAddr
+    let dynMapSetCounterAddr = dynMapSetAddr
+    let dynMapSetCreatedCounterAddr = dynMapSetCreatedAddr
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
+            let perfEnabled = load64i perfEnabledAddr <> 0L
+            if perfEnabled then
+                store64i dynMapSetCounterAddr (load64i dynMapSetCounterAddr + 1L) |> ignore
             let hb = load64i(ctxAddr + heapBaseOffset)
             let mutable abs = obj + hb
             let mutable t = int64 (load32i abs) &&& 0xFFL
@@ -5334,6 +5473,8 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
             else
                 let mapRef =
                     if (mapRef0 &&& 7L) <> 0L || mapRef0 = 0L then
+                        if perfEnabled then
+                            store64i dynMapSetCreatedCounterAddr (load64i dynMapSetCreatedCounterAddr + 1L) |> ignore
                         let cap = 16L
                         let nb = cap * 2L
                         let bAbs = load64i(ctxAddr + allocPtrOffset)

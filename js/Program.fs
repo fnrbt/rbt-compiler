@@ -398,7 +398,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CardTableBase) (int64 Js.Runtime.Gc.cardTableBase)
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
-    Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
+    Js.Runtime.Builtins.resetNamedShapeFanoutTable()
     Js.Runtime.Context.initConsoleOutput()
     Js.Runtime.Context.initRegexScratch()
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
@@ -423,7 +423,7 @@ let private cloneRuntimeImage () =
         Js.Runtime.Context.initNativeDynamicPropertyTable()
         Js.Runtime.Context.initNativeHiddenShapeTable()
         Js.Runtime.Context.initNativeShapeTransitionTable()
-        Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
+        Js.Runtime.Builtins.resetNamedShapeFanoutTable()
         rebindRuntimeImageContextFields image
         if image.HeapBytes.Length > 0 then
             let heapBase = Js.Value.Tagged.heapBase + nativeint image.HeapBytesOffset
@@ -561,7 +561,7 @@ let resetEngineForTesting () =
     Js.Compile.JsToHL.resetProcessLocalStateForTesting()
     Js.Compile.BaselineOsr.resetProcessLocalStateForTesting()
     Js.Runtime.BuiltinRegistry.resetForTesting()
-    Js.Runtime.Builtins.resetNamedShapeMegamorphicTable()
+    Js.Runtime.Builtins.resetNamedShapeFanoutTable()
     Js.Compile.Compile.resetLazyCompilationForTesting()
     Js.Compile.Compile.resetProcessLocalRuntimeAdaptersForTesting()
     Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
@@ -1114,6 +1114,10 @@ let private runBits (code: string) : int64 =
         let shapeCountAfter = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
         eprintfn "[builtin-counters] icSlowGet=%d objGetByName=%d objGetPropFlags=%d objSetProp=%d objSetPropComputed=%d getLength=%d shapeDelta=%d"
             c.IcSlowGet c.ObjGetByName c.ObjGetPropFlags c.ObjSetProp c.ObjSetPropComputed c.GetLength (shapeCountAfter - shapeCountBefore)
+        eprintfn "[lookup-breakdown] icOwnShape=%d icOwnDyn=%d icProtoShape=%d icProtoDyn=%d icAccessor=%d icMissing=%d icNonOrd=%d dynGet=%d dynGetWithMap=%d dynGetNoMap=%d dynGetHit=%d dynGetProbes=%d dynSet=%d dynSetCreated=%d dynSetUpdate=%d dynSetInsert=%d dynSetGrow=%d dynSetProbes=%d"
+            c.IcSlowOwnShapeHit c.IcSlowOwnDynHit c.IcSlowProtoShapeHit c.IcSlowProtoDynHit c.IcSlowAccessorHit c.IcSlowMissing c.IcSlowNonOrdinary
+            c.DynMapGet c.DynMapGetWithMap c.DynMapGetNoMap c.DynMapGetHit c.DynMapGetProbes
+            c.DynMapSet c.DynMapSetCreated c.DynMapSetUpdate c.DynMapSetInsert c.DynMapSetGrow c.DynMapSetProbes
         eprintfn "[shape-origins] builtin=%d catchup=%d named=%d namedOverflow=%d companion=%d companionOverflow=%d fnPrototype=%d propFlags=%d defineFlags=%d preventExt=%d"
             c.ShapeAllocBuiltin c.ShapeAllocCatchup c.ShapeAllocNamedNew c.ShapeAllocNamedOverflow c.ShapeAllocCompanionNew c.ShapeAllocCompanionOverflow c.ShapeAllocFunctionPrototype c.ShapeAllocPropFlags c.ShapeAllocDefinePropertyFlags c.ShapeAllocPreventExtensions
         let decode bits = if bits = 0L then "<none>" else try valueBitsToString bits with _ -> sprintf "0x%X" bits

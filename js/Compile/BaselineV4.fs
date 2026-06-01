@@ -550,8 +550,9 @@ let private descNameSymbolOffset = 16
 ///   [icSlot+0]  entry count
 ///   [icSlot+4]  state
 ///   [icSlot+8]  entry0 shape ID
-///   [icSlot+16] entry0 byte offset within obj
-///   [icSlot+20] entry0 proto validity cell index (0 = own property)
+///   [icSlot+16] entry0 byte offset within obj, or dyn-map pair index
+///   [icSlot+20] entry0 proto validity cell index (0 = own property,
+///               OwnDynMapEntry = own dyn-map bucket)
 ///   [icSlot+24] entry1 shape ID
 /// Inherited-property caches remain conservative and use only entry0; the
 /// receiver prototype guard is stored at +24 while entry count is 1.
@@ -563,6 +564,7 @@ let private icSlotProtoValidityOffset = 20y
 let private icSlotReceiverProtoOffset = 24y
 let private icSlotEntrySize = 16
 let private stringPrimitiveProtoICGuardId = Js.Runtime.Context.ICGuardSentinel.StringPrimitivePrototype
+let private ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
 /// GETTER flag in PropDescriptor.SlotIndex high byte (bits 16-23).
 /// Bit 3 (value 8) = accessor / getter property.
 let private propFlagGetterBit = 0x08
@@ -3831,6 +3833,12 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
     let lengthSymbol = getNameSymbol "length"
     let prototypeSymbol = getNameSymbol "prototype"
+    let objDynMapRefDisp = int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
+    let dynMapCapacitySmiDisp = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapCapacitySmi
+    let dynMapBucketsDisp = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapBuckets
+    let arrayDataDisp = sbyte Js.QuoteLang.TypedPtr.Offsets.ArrayData
+    let dynMapTag = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let largeArrayLengthSentinel = int32 Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
     if icSlowGetAddr = 0L then
         failwith "BaselineV4 IC: ic_slow_get not yet compiled"
 
@@ -3996,11 +4004,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jmpRel32 0)
     icMissPatches.Add(buf.Position - 4)
 
-    let emitOwnEntryHit entry =
-        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset entry))
-        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-        buf.Emit(X64.jneRel32 0)
-        let jneProtoPatch = buf.Position - 4
+    let emitOwnShapeEntryHit entry =
         buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset entry))
         buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
         buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
@@ -4009,43 +4013,124 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
         buf.Emit(X64.addImm32 Reg.R13 8)
         buf.Emit(X64.ret())
-        jneProtoPatch
+
+    let emitOwnDynMapEntryHit entry =
+        let dynMissPatches = ResizeArray<int>()
+
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R8 objDynMapRefDisp)
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RDX)
+        buf.Emit(andImm32 Reg.R11 7)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+
+        buf.Emit(X64.addRegReg Reg.RDX Reg.R14)                // RDX = dyn-map abs
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 0)
+        buf.Emit(andImm32 Reg.R11 0xFF)
+        buf.Emit(X64.cmpImm32 Reg.R11 dynMapTag)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+
+        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 (entryByteOffset entry)) // cached bucket pair index
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX dynMapCapacitySmiDisp)
+        buf.Emit(X64.shrImm Reg.R11 3)
+        buf.Emit(X64.shlImm Reg.R11 1)
+        buf.Emit(X64.cmpRegReg Reg.RCX Reg.R11)
+        buf.Emit(X64.jgeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RDX dynMapBucketsDisp)
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RDX)
+        buf.Emit(andImm32 Reg.R11 7)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.addRegReg Reg.RDX Reg.R14)                // RDX = bucket array abs
+
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 0)
+        buf.Emit(X64.movRegReg Reg.R10 Reg.R11)
+        buf.Emit(andImm32 Reg.R10 0xFF)
+        buf.Emit(X64.cmpImm32 Reg.R10 4)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.shrImm Reg.R11 16)
+        buf.Emit(X64.cmpImm32 Reg.R11 largeArrayLengthSentinel)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+
+        buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 ((entryShapeOffset entry) + 4))
+        buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RDX Reg.RCX 4 arrayDataDisp)
+        buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.addImm32 Reg.RCX 1)
+        buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RCX 4 arrayDataDisp)
+        buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.R13 8)
+        buf.Emit(X64.ret())
+
+        for patch in dynMissPatches do
+            icMissPatches.Add patch
+
+    let emitEntryHit entry inheritedForEntry0 =
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset entry))
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jeRel32 0)
+        let jeOwnShapePatch = buf.Position - 4
+        buf.Emit(X64.cmpImm32 Reg.RDX ownDynMapICGuardId)
+        buf.Emit(X64.jeRel32 0)
+        let jeDynMapPatch = buf.Position - 4
+        if inheritedForEntry0 then
+            buf.Emit(X64.jmpRel32 0)
+            let inheritedPatch = buf.Position - 4
+            let ownShapePos = buf.Position
+            patchRel32 buf jeOwnShapePatch ownShapePos
+            emitOwnShapeEntryHit entry
+            let dynMapPos = buf.Position
+            patchRel32 buf jeDynMapPatch dynMapPos
+            emitOwnDynMapEntryHit entry
+            Some inheritedPatch
+        else
+            buf.Emit(X64.jmpRel32 0)
+            icMissPatches.Add(buf.Position - 4)
+            let ownShapePos = buf.Position
+            patchRel32 buf jeOwnShapePatch ownShapePos
+            emitOwnShapeEntryHit entry
+            let dynMapPos = buf.Position
+            patchRel32 buf jeDynMapPatch dynMapPos
+            emitOwnDynMapEntryHit entry
+            None
 
     let entry0Pos = buf.Position
     patchRel32 buf jeEntry0Patch entry0Pos
-
-    // --- ProtoValidity == 0 -> own property; otherwise entry0 is the
-    // conservative inherited-property cache and byteOffset holds the cached
-    // value, not an object offset.
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset 0))
-    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-    buf.Emit(X64.jneRel32 0)
-    let jneNotOwnPatch = buf.Position - 4
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset 0))
-    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
-    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
-    buf.Emit(X64.subImm32 Reg.RDX 4)
-    buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
-    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.R13 8)
-    buf.Emit(X64.ret())
+    let entry0InheritedPatch =
+        match emitEntryHit 0 true with
+        | Some patch -> patch
+        | None -> failwith "entry0 IC hit must expose inherited patch"
 
     let entry1Pos = buf.Position
     patchRel32 buf jeEntry1Patch entry1Pos
-    icMissPatches.Add(emitOwnEntryHit 1)
+    emitEntryHit 1 false |> ignore
 
     let entry2Pos = buf.Position
     patchRel32 buf jeEntry2Patch entry2Pos
-    icMissPatches.Add(emitOwnEntryHit 2)
+    emitEntryHit 2 false |> ignore
 
     let entry3Pos = buf.Position
     patchRel32 buf jeEntry3Patch entry3Pos
-    icMissPatches.Add(emitOwnEntryHit 3)
+    emitEntryHit 3 false |> ignore
 
     // --- Inherited-property path: check validity cell at base+RDX.  If
     // the cell is non-zero, the cached value at slot+16 is still good. ---
     let inheritedPos = buf.Position
-    patchRel32 buf jneNotOwnPatch inheritedPos
+    patchRel32 buf entry0InheritedPatch inheritedPos
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotReceiverProtoOffset))
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
     buf.Emit(X64.jeRel32 0)
@@ -4256,6 +4341,12 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let typeErrorThrowAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
     let icSlowGetAddr = Js.IR.LowCodeGen.getICSlowPath()
     let prototypeSymbol = getNameSymbol "prototype"
+    let objDynMapRefDisp = int32 Js.QuoteLang.TypedPtr.Offsets.ObjDynMapRef
+    let dynMapCapacitySmiDisp = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapCapacitySmi
+    let dynMapBucketsDisp = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapBuckets
+    let arrayDataDisp = sbyte Js.QuoteLang.TypedPtr.Offsets.ArrayData
+    let dynMapTag = int32 Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let largeArrayLengthSentinel = int32 Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
     if icSlowGetAddr = 0L then
         failwith "BaselineV4 method IC: ic_slow_get not yet compiled"
 
@@ -4357,51 +4448,128 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jmpRel32 0)
     icMissPatches.Add(buf.Position - 4)
 
-    let emitOwnEntryHit entry =
-        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset entry))
-        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-        buf.Emit(X64.jneRel32 0)
-        let jneProtoPatch = buf.Position - 4
+    let emitOwnShapeEntryHit entry =
         buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset entry))
         buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
         buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
         buf.Emit(X64.subImm32 Reg.RDX 4)
         buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
         emitResultWithReceiver ()
-        jneProtoPatch
+
+    let emitOwnDynMapEntryHit entry =
+        let dynMissPatches = ResizeArray<int>()
+
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R8 objDynMapRefDisp)
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RDX)
+        buf.Emit(andImm32 Reg.R11 7)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+
+        buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 0)
+        buf.Emit(andImm32 Reg.R11 0xFF)
+        buf.Emit(X64.cmpImm32 Reg.R11 dynMapTag)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+
+        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 (entryByteOffset entry))
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX dynMapCapacitySmiDisp)
+        buf.Emit(X64.shrImm Reg.R11 3)
+        buf.Emit(X64.shlImm Reg.R11 1)
+        buf.Emit(X64.cmpRegReg Reg.RCX Reg.R11)
+        buf.Emit(X64.jgeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.RDX dynMapBucketsDisp)
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.movRegReg Reg.R11 Reg.RDX)
+        buf.Emit(andImm32 Reg.R11 7)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.addRegReg Reg.RDX Reg.R14)
+
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.RDX 0)
+        buf.Emit(X64.movRegReg Reg.R10 Reg.R11)
+        buf.Emit(andImm32 Reg.R10 0xFF)
+        buf.Emit(X64.cmpImm32 Reg.R10 4)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.shrImm Reg.R11 16)
+        buf.Emit(X64.cmpImm32 Reg.R11 largeArrayLengthSentinel)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+
+        buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 ((entryShapeOffset entry) + 4))
+        buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RDX Reg.RCX 4 arrayDataDisp)
+        buf.Emit(X64.cmpRegReg32 Reg.R11 Reg.R10)
+        buf.Emit(X64.jneRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.addImm32 Reg.RCX 1)
+        buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RCX 4 arrayDataDisp)
+        buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+        buf.Emit(X64.jeRel32 0)
+        dynMissPatches.Add(buf.Position - 4)
+        emitResultWithReceiver ()
+
+        for patch in dynMissPatches do
+            icMissPatches.Add patch
+
+    let emitEntryHit entry inheritedForEntry0 =
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset entry))
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jeRel32 0)
+        let jeOwnShapePatch = buf.Position - 4
+        buf.Emit(X64.cmpImm32 Reg.RDX ownDynMapICGuardId)
+        buf.Emit(X64.jeRel32 0)
+        let jeDynMapPatch = buf.Position - 4
+        if inheritedForEntry0 then
+            buf.Emit(X64.jmpRel32 0)
+            let inheritedPatch = buf.Position - 4
+            let ownShapePos = buf.Position
+            patchRel32 buf jeOwnShapePatch ownShapePos
+            emitOwnShapeEntryHit entry
+            let dynMapPos = buf.Position
+            patchRel32 buf jeDynMapPatch dynMapPos
+            emitOwnDynMapEntryHit entry
+            Some inheritedPatch
+        else
+            buf.Emit(X64.jmpRel32 0)
+            icMissPatches.Add(buf.Position - 4)
+            let ownShapePos = buf.Position
+            patchRel32 buf jeOwnShapePatch ownShapePos
+            emitOwnShapeEntryHit entry
+            let dynMapPos = buf.Position
+            patchRel32 buf jeDynMapPatch dynMapPos
+            emitOwnDynMapEntryHit entry
+            None
 
     let entry0Pos = buf.Position
     patchRel32 buf jeEntry0Patch entry0Pos
-
-    // --- ProtoValidity: 0 = own, non-zero = validity-cell-cached value. ---
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryProtoOffset 0))
-    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-    buf.Emit(X64.jneRel32 0)
-    let jneNotOwnPatch = buf.Position - 4
-
-    // --- Own-property hit: load value at obj+byteOffset. ---
-    buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset 0))
-    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
-    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
-    buf.Emit(X64.subImm32 Reg.RDX 4)
-    buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
-    emitResultWithReceiver ()
+    let entry0InheritedPatch =
+        match emitEntryHit 0 true with
+        | Some patch -> patch
+        | None -> failwith "entry0 method IC hit must expose inherited patch"
 
     let entry1Pos = buf.Position
     patchRel32 buf jeEntry1Patch entry1Pos
-    icMissPatches.Add(emitOwnEntryHit 1)
+    emitEntryHit 1 false |> ignore
 
     let entry2Pos = buf.Position
     patchRel32 buf jeEntry2Patch entry2Pos
-    icMissPatches.Add(emitOwnEntryHit 2)
+    emitEntryHit 2 false |> ignore
 
     let entry3Pos = buf.Position
     patchRel32 buf jeEntry3Patch entry3Pos
-    icMissPatches.Add(emitOwnEntryHit 3)
+    emitEntryHit 3 false |> ignore
 
     // --- Inherited-property hit via validity cell. ---
     let inheritedPos = buf.Position
-    patchRel32 buf jneNotOwnPatch inheritedPos
+    patchRel32 buf entry0InheritedPatch inheritedPos
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotReceiverProtoOffset))
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
     buf.Emit(X64.jeRel32 0)
@@ -4884,13 +5052,9 @@ let private compileGlobalVarDeclareWord (jit: JitCompiler) =
 
 let private compileNamedWriteWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let emitClearNamedWriteSiteState () =
+    let emitClearComputedWriteState () =
         buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
         buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
-        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.namedWriteSiteFlagAddr))
-        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.activeNamedWriteSiteAddr))
         buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
@@ -4904,11 +5068,11 @@ let private compileNamedWriteWord (jit: JitCompiler) =
     buf.Emit(X64.subImm32 Reg.R13 16)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 8y)
-    emitClearNamedWriteSiteState()
+    emitClearComputedWriteState()
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 16 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    emitClearNamedWriteSiteState()
+    emitClearComputedWriteState()
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 8y)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -4927,13 +5091,9 @@ let private compileNamedWriteWord (jit: JitCompiler) =
 ///   <ic_slot_addr: 8 bytes>
 let private compileNamedWriteICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let emitClearNamedWriteSiteState () =
+    let emitClearComputedWriteState () =
         buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
         buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
-        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.namedWriteSiteFlagAddr))
-        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.activeNamedWriteSiteAddr))
         buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
 
     // --- Read 12 bytes of immediates. ---
@@ -5009,13 +5169,11 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
     buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.namedWriteSiteFlagAddr))
-    buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.R9)
 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 16 3 "baseline_named_set"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    emitClearNamedWriteSiteState()
+    emitClearComputedWriteState()
 
     // The setter path is authoritative. After it returns, cache only the
     // resulting own-data slot, if one exists for this receiver/name pair.
