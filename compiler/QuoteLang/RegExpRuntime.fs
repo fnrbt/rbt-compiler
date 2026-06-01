@@ -42,17 +42,14 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
             JsHeap.kind value = JsHeap.ValueKind.undefined
 
         and isRegex (value: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "isRegexValue")
-            truthy (JsHeap.call1 fn (JsHeap.undefined()) value)
+            truthy (JsHeap.isRegex value)
 
         and regexSource (thisArg: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "regexGetSourceNative")
-            let source = JsHeap.call1 fn (JsHeap.undefined()) thisArg
+            let source = JsHeap.regexGetSource thisArg
             if source = JsHeap.undefined() then JsHeap.stringLiteral "(?:)" else source
 
         and regexFlagsValue (thisArg: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "regexGetFlagsBitsNative")
-            JsHeap.call1 fn (JsHeap.undefined()) thisArg
+            JsHeap.regexGetFlagsBits thisArg
 
         and regexFlagsTextFromBits (flagValue: JsHeap.Value) =
             let flags = JsHeap.intValue flagValue &&& 127L
@@ -71,8 +68,7 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
             regexFlagsTextFromBits (regexFlagsValue thisArg)
 
         and regexCompile (source: JsHeap.Value) (flags: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "regexCompileNative")
-            JsHeap.call2 fn (JsHeap.undefined()) source flags
+            JsHeap.regexCompile source flags
 
         and regExpConstructor (_thisArg: JsHeap.Value) (pattern: JsHeap.Value) (flagsArg: JsHeap.Value) =
             let flagsProvided = not (isUndefined flagsArg)
@@ -101,25 +97,19 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                 (regexFlagsText thisArg)
 
         and regexTest (thisArg: JsHeap.Value) (input: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "regexTestNative")
-            JsHeap.call2 fn (JsHeap.undefined()) thisArg (JsHeap.toString input)
+            JsHeap.regexTest thisArg (JsHeap.toString input)
 
         and regexExec (thisArg: JsHeap.Value) (input: JsHeap.Value) =
-            let globalObj = JsHeap.globalThis()
             let str = JsHeap.toString input
-            let isGlobalFn = JsHeap.get globalObj (JsHeap.nameLiteral "regexIsGlobalNative")
-            let getLastIndexFn = JsHeap.get globalObj (JsHeap.nameLiteral "regexGetLastIndexNative")
-            let setLastIndexFn = JsHeap.get globalObj (JsHeap.nameLiteral "regexSetLastIndexNative")
-            let execFn = JsHeap.get globalObj (JsHeap.nameLiteral "regexExecFromNative")
-            let isGlobal = JsHeap.call1 isGlobalFn (JsHeap.undefined()) thisArg
+            let isGlobal = JsHeap.regexIsGlobal thisArg
             let start =
                 if truthy isGlobal then
-                    JsHeap.call1 getLastIndexFn (JsHeap.undefined()) thisArg
+                    JsHeap.regexGetLastIndex thisArg
                 else
                     JsHeap.int 0L
-            let result = JsHeap.call3 execFn (JsHeap.undefined()) thisArg str start
+            let result = JsHeap.regexExecFrom thisArg str start
             if result = JsHeap.null_() && truthy isGlobal then
-                JsHeap.call2 setLastIndexFn (JsHeap.undefined()) thisArg (JsHeap.int 0L) |> ignore
+                JsHeap.regexSetLastIndex thisArg (JsHeap.int 0L) |> ignore
             result
 
         let globalObj = JsHeap.globalThis()

@@ -2501,7 +2501,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 else
                     rawAbsPtr <- nextAbs
                     headerTag <- int64 (load32i rawAbsPtr) &&& 0xFFL
-            if validObj = 0L || (headerTag <> 2L && headerTag <> 3L && headerTag <> 4L) then
+            if validObj = 0L || (headerTag <> 2L && headerTag <> 3L && headerTag <> 4L && headerTag <> 6L) then
                 value
             else
             let mutable liveObjOff = rawAbsPtr - QMarkers.heapBase()

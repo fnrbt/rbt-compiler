@@ -2009,6 +2009,57 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (codeUnitImp, _, env') = compileExpr env codeUnitExpr
         (stringFromCodeUnitExpr codeUnitImp, TInt64, env')
 
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "isRegex" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("is_regex", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [sourceExpr; flagsExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexCompile" ->
+        let (sourceImp, _, env') = compileExpr env sourceExpr
+        let (flagsImp, _, env'') = compileExpr env' flagsExpr
+        (HL.Builtin("regex_compile", [sourceImp; flagsImp]), TInt64, env'')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexIsGlobal" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("regex_is_global", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexGetLastIndex" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("regex_get_last_index", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [regexExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexSetLastIndex" ->
+        let (regexImp, _, env') = compileExpr env regexExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("regex_set_last_index", [regexImp; indexImp]), TInt64, env'')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexGetSource" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("regex_get_source", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexGetFlagsBits" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Builtin("regex_get_flags_bits", [valueImp]), TInt64, env')
+
+    | Call(None, mi, [regexExpr; strExpr; startExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexExecFrom" ->
+        let (regexImp, _, env') = compileExpr env regexExpr
+        let (strImp, _, env'') = compileExpr env' strExpr
+        let (startImp, _, env''') = compileExpr env'' startExpr
+        (HL.Builtin("regex_exec_from", [regexImp; strImp; startImp]), TInt64, env''')
+
+    | Call(None, mi, [regexExpr; strExpr]) when isModuleCall "JsHeap" mi && mi.Name = "regexTest" ->
+        let (regexImp, _, env') = compileExpr env regexExpr
+        let (strImp, _, env'') = compileExpr env' strExpr
+        (HL.Builtin("regex_test", [regexImp; strImp]), TInt64, env'')
+
+    | Call(None, mi, [strExpr; regexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "strSearchRegex" ->
+        let (strImp, _, env') = compileExpr env strExpr
+        let (regexImp, _, env'') = compileExpr env' regexExpr
+        (HL.Builtin("str_search_re", [strImp; regexImp]), TInt64, env'')
+
+    | Call(None, mi, [strExpr; regexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "strMatchRegex" ->
+        let (strImp, _, env') = compileExpr env strExpr
+        let (regexImp, _, env'') = compileExpr env' regexExpr
+        (HL.Builtin("str_match_re", [strImp; regexImp]), TInt64, env'')
+
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "parseIntValue" ->
         let (valueImp, _, env') = compileExpr env valueExpr
         (HL.Builtin("parseInt", [valueImp]), TInt64, env')

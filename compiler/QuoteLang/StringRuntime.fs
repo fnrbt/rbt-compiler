@@ -76,12 +76,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.kind value = JsHeap.ValueKind.function_
 
         and isRegex (value: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "isRegexValue")
-            truthy (JsHeap.call1 fn (JsHeap.undefined()) value)
+            truthy (JsHeap.isRegex value)
 
         and regexCompile (source: JsHeap.Value) (flags: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "regexCompileNative")
-            JsHeap.call2 fn (JsHeap.undefined()) source flags
+            JsHeap.regexCompile source flags
 
         and regexFromPattern (pattern: JsHeap.Value) =
             if isRegex pattern then
@@ -90,24 +88,19 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 regexCompile (stringOf pattern) (emptyString())
 
         and regexIsGlobal (regex: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "regexIsGlobalNative")
-            truthy (JsHeap.call1 fn (JsHeap.undefined()) regex)
+            truthy (JsHeap.regexIsGlobal regex)
 
         and regexSetLastIndex (regex: JsHeap.Value) (index: int64) =
-            let fn = globalFn (JsHeap.nameLiteral "regexSetLastIndexNative")
-            JsHeap.call2 fn (JsHeap.undefined()) regex (JsHeap.int index) |> ignore
+            JsHeap.regexSetLastIndex regex (JsHeap.int index) |> ignore
 
         and regexExecFrom (regex: JsHeap.Value) (str: JsHeap.Value) (start: int64) =
-            let fn = globalFn (JsHeap.nameLiteral "regexExecFromNative")
-            JsHeap.call3 fn (JsHeap.undefined()) regex str (JsHeap.int start)
+            JsHeap.regexExecFrom regex str (JsHeap.int start)
 
         and regexSearch (str: JsHeap.Value) (regex: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "strSearchRegexNative")
-            JsHeap.call2 fn (JsHeap.undefined()) str regex
+            JsHeap.strSearchRegex str regex
 
         and regexMatch (str: JsHeap.Value) (regex: JsHeap.Value) =
-            let fn = globalFn (JsHeap.nameLiteral "strMatchRegexNative")
-            JsHeap.call2 fn (JsHeap.undefined()) str regex
+            JsHeap.strMatchRegex str regex
 
         and equalAt (haystack: JsHeap.Value) (needle: JsHeap.Value) (start: int64) =
             let needleLen = JsHeap.stringLength needle
