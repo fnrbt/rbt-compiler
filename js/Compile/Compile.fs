@@ -8886,8 +8886,6 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // Closure layout: [tag:1=3][flags:1][reserved:2][funcId:4][capturedVars...]
     // funcId is a Smi at offset 4. Code addr is in FuncTable[idx].
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
-    let execIntervalTable = uint64 Js.Asm.Jit.JitCompiler.ExecIntervalTableAddress
-    let execIntervalCountPtr = uint64 Js.Asm.Jit.JitCompiler.ExecIntervalCountAddress
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)          // RSI = fn heap offset
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)           // RSI = absolute closure address
     buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 allocPtrDisp) // R11 = allocPtr
@@ -8987,37 +8985,9 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let jbeBadFnCodePtrLowPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x86uy; 0uy; 0uy; 0uy; 0uy |]) // JBE .bad_fn
     badFnJumps.Add(jbeBadFnCodePtrLowPos, 780)
-    let patchRel32At2 pos target =
-        buf.PatchInt32(pos + 2, target - (pos + 6))
-    let emitJbPlaceholder () =
-        let pos = buf.Position
-        buf.Emit([| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |]) // JB rel32
-        pos
-    let emitExecIntervalGuardForRsi (badJumps: ResizeArray<int * int>) (reason: int) =
-        buf.Emit(X64.movImm64 Reg.R10 execIntervalCountPtr)
-        buf.Emit(movRegMem Reg.R11 Reg.R10)
-        buf.Emit(X64.movImm64 Reg.R10 execIntervalTable)
-        let intervalLoopPos = buf.Position
-        buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
-        let jzBadFnCodePtrNoIntervalPos = buf.Position
-        buf.Emit(X64.jeRel32 0)
-        badJumps.Add(jzBadFnCodePtrNoIntervalPos, reason)
-        buf.Emit(movRegMem Reg.RAX Reg.R10)
-        buf.Emit(X64.cmpRegReg Reg.RSI Reg.RAX)
-        let jbNextIntervalPos = emitJbPlaceholder()
-        buf.Emit(movRegMemDisp8 Reg.RAX Reg.R10 8y)
-        buf.Emit(X64.cmpRegReg Reg.RSI Reg.RAX)
-        let jbCodePtrInIntervalPos = emitJbPlaceholder()
-        let nextIntervalPos = buf.Position
-        patchRel32At2 jbNextIntervalPos nextIntervalPos
-        buf.Emit(X64.addImm32 Reg.R10 16)
-        buf.Emit(X64.subImm32 Reg.R11 1)
-        buf.Emit(X64.jmpRel32 (intervalLoopPos - (buf.Position + 5)))
-        let codePtrInIntervalPos = buf.Position
-        patchRel32At2 jbCodePtrInIntervalPos codePtrInIntervalPos
-
-    emitExecIntervalGuardForRsi badFnJumps 781
-    let lateBadFnJumps = ResizeArray<int * int>()
+    // FuncTable uses a 4GB demand-zero reservation, so invalid 32-bit indices
+    // read back as a null code pointer and take the bad-function path above.
+    // Do not linearly scan JIT code intervals on every dynamic call.
 
     // Check if argsArray is a valid heap pointer (tag=0, non-null)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
@@ -9143,7 +9113,6 @@ let private compileFnApply (jit: JitCompiler) : int64 =
 
     // Call the function
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    emitExecIntervalGuardForRsi lateBadFnJumps 782
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
 
@@ -9202,7 +9171,6 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.push Reg.RCX)                       // thisArg
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    emitExecIntervalGuardForRsi lateBadFnJumps 783
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
@@ -9213,20 +9181,8 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // guard paths are added, so a short jump can silently wrap into later code.
     buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
 
-    // .late_bad_fn: same invalid callee, but reached after dynamic JsCall frame
-    // setup. Normalize RSP back to the fixed fn_apply frame before sharing the
-    // normal bad_fn diagnostics/throw path.
-    let lateBadFnPos = buf.Position
-    for (patchPos, _) in lateBadFnJumps do
-        buf.PatchInt32(patchPos + 2, lateBadFnPos - (patchPos + 6))
-    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
-    buf.Emit(X64.subImm32 Reg.RSP 24)
-    let lateBadToDefaultJmpPos = buf.Position
-    buf.Emit(X64.jmpRel32 0)
-
     // .bad_fn: non-callable/invalid fn input.
     let badFnDefaultPos = buf.Position
-    buf.PatchInt32(lateBadToDefaultJmpPos + 1, badFnDefaultPos - (lateBadToDefaultJmpPos + 5))
     for (patchPos, _) in badFnJumps do
         buf.PatchInt32(patchPos + 2, badFnDefaultPos - (patchPos + 6))
     buf.Emit(X64.push Reg.RBX)
