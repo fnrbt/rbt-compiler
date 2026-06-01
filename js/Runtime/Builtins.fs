@@ -5237,14 +5237,17 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                     if k = 0L then
                         phase <- 2L
                     else
-                        let sk = Str.open_ (int32 k)
                         let mutable eq = 0L
-                        if Str.length sk = n then
+                        if k = nameStr then
                             eq <- 1L
-                            let mutable j = 0L
-                            while j < n && eq = 1L do
-                                if Str.get sk j <> Str.get s j then eq <- 0L
-                                j <- j + 1L
+                        else
+                            let sk = Str.open_ (int32 k)
+                            if Str.length sk = n then
+                                eq <- 1L
+                                let mutable j = 0L
+                                while j < n && eq = 1L do
+                                    if Str.get sk j <> Str.get s j then eq <- 0L
+                                    j <- j + 1L
                         if eq = 1L then
                             let valueSlot = idx * 2L + 1L
                             let oldValue = int64 (Arr.get bucketsAbs valueSlot)
@@ -5440,14 +5443,17 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                             if k = 0L then
                                 searching <- 0L
                             else
-                                let sk = Str.open_ (int32 k)
                                 let mutable eq = 0L
-                                if Str.length sk = n then
+                                if k = nameStr then
                                     eq <- 1L
-                                    let mutable j = 0L
-                                    while j < n && eq = 1L do
-                                        if Str.get sk j <> Str.get s j then eq <- 0L
-                                        j <- j + 1L
+                                else
+                                    let sk = Str.open_ (int32 k)
+                                    if Str.length sk = n then
+                                        eq <- 1L
+                                        let mutable j = 0L
+                                        while j < n && eq = 1L do
+                                            if Str.get sk j <> Str.get s j then eq <- 0L
+                                            j <- j + 1L
                                 if eq = 1L then
                                     let vv = int64 (Arr.get bucketsAbs (idx * 2L + 1L))
                                     if vv = 7L then
