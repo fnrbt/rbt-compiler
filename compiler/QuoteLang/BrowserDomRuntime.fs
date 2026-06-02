@@ -27,6 +27,9 @@ type WheelEventBrand = WheelEventBrand
 type NodeBrand = NodeBrand
 type ElementBrand = ElementBrand
 type HTMLElementBrand = HTMLElementBrand
+type HTMLMediaElementBrand = HTMLMediaElementBrand
+type HTMLVideoElementBrand = HTMLVideoElementBrand
+type HTMLAudioElementBrand = HTMLAudioElementBrand
 type TextBrand = TextBrand
 type CommentBrand = CommentBrand
 type DocumentFragmentBrand = DocumentFragmentBrand
@@ -226,6 +229,26 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and currentHTMLElementPrototype () =
             let prototype = prototypeForGlobal (JsHeap.nameLiteral "HTMLElement")
             if usable prototype then prototype else currentElementPrototype()
+
+        and currentHTMLMediaElementPrototype () =
+            let prototype = prototypeForGlobal (JsHeap.nameLiteral "HTMLMediaElement")
+            if usable prototype then prototype else currentHTMLElementPrototype()
+
+        and currentHTMLVideoElementPrototype () =
+            let prototype = prototypeForGlobal (JsHeap.nameLiteral "HTMLVideoElement")
+            if usable prototype then prototype else currentHTMLMediaElementPrototype()
+
+        and currentHTMLAudioElementPrototype () =
+            let prototype = prototypeForGlobal (JsHeap.nameLiteral "HTMLAudioElement")
+            if usable prototype then prototype else currentHTMLMediaElementPrototype()
+
+        and prototypeForElementTag (tagName: JsHeap.Value) =
+            if stringValueEquals tagName (JsHeap.stringLiteral "video") then
+                currentHTMLVideoElementPrototype()
+            elif stringValueEquals tagName (JsHeap.stringLiteral "audio") then
+                currentHTMLAudioElementPrototype()
+            else
+                currentHTMLElementPrototype()
 
         and currentTextPrototype () =
             prototypeForGlobal (JsHeap.nameLiteral "Text")
@@ -2090,7 +2113,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     let slot = raw &&& 0x3FFFL
                     let createdNodeObj = JsHeap.newObjectWithPrototype prototypeValue
                     let handledNodeObj =
-                        if nodeKind = 1L || nodeKind = 11L then
+                        if nodeKind = 1L && tagNameIsMedia (tagNameLowerFromHandle handle) then
                             JsObjectDef.ofValue<ElementBrand> createdNodeObj
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.int 0L)
                             |> JsObjectDef.defineData (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L)
@@ -2160,7 +2183,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     else
                         let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
                         let ctor = customElementCtorForName name
-                        let element = objectForHandleWithNodeType (customElementPrototypeForCtor ctor) handle nodeType
+                        let prototype =
+                            if isFunction ctor then customElementPrototypeForCtor ctor
+                            else prototypeForElementTag name
+                        let element = objectForHandleWithNodeType prototype handle nodeType
                         if isFunction ctor then
                             customElementUpgradeElement element name ctor |> ignore
                         element
@@ -5005,6 +5031,15 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and htmlElementConstructorImpl (thisArg: JsHeap.Value) =
             elementCtor thisArg
 
+        and htmlMediaElementConstructorImpl (thisArg: JsHeap.Value) =
+            elementCtor thisArg
+
+        and htmlVideoElementConstructorImpl (thisArg: JsHeap.Value) =
+            elementCtor thisArg
+
+        and htmlAudioElementConstructorImpl (thisArg: JsHeap.Value) =
+            elementCtor thisArg
+
         and audioConstructor (_thisArg: JsHeap.Value) (src: JsHeap.Value) =
             let element = documentCreateElement (documentObject()) (JsHeap.stringLiteral "audio")
             if not (isUndefinedOrNull src) then
@@ -6257,7 +6292,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let tagName = customElementName name
             let handle = HostDom.createElement (textChain tagName)
             let ctor = customElementCtorForName tagName
-            let element = objectForHandleWithNodeType (customElementPrototypeForCtor ctor) handle 1L
+            let prototype =
+                if isFunction ctor then customElementPrototypeForCtor ctor
+                else prototypeForElementTag tagName
+            let element = objectForHandleWithNodeType prototype handle 1L
             if isFunction ctor then
                 customElementUpgradeElement element tagName ctor |> ignore
             element
@@ -6266,7 +6304,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let tagName = customElementName name
             let handle = HostDom.createElement (textChain tagName)
             let ctor = customElementCtorForName tagName
-            let element = objectForHandleWithNodeType (customElementPrototypeForCtor ctor) handle 1L
+            let prototype =
+                if isFunction ctor then customElementPrototypeForCtor ctor
+                else prototypeForElementTag tagName
+            let element = objectForHandleWithNodeType prototype handle 1L
             JsHeap.hiddenSet
                 element
                 JsHeap.HiddenSlot.namespaceUri
@@ -7943,10 +7984,43 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         let htmlElementConstructor =
             JsClass.classConstructor htmlElementClass
 
+        let htmlMediaElementClass =
+            JsClass.defineClass<HTMLMediaElementBrand, _> (JsHeap.nameLiteral "HTMLMediaElement") htmlMediaElementConstructorImpl htmlElementPrototypeValue
+
+        let htmlMediaElementPrototypeValue =
+            htmlMediaElementClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        let htmlMediaElementConstructor =
+            JsClass.classConstructor htmlMediaElementClass
+
+        let htmlVideoElementClass =
+            JsClass.defineClass<HTMLVideoElementBrand, _> (JsHeap.nameLiteral "HTMLVideoElement") htmlVideoElementConstructorImpl htmlMediaElementPrototypeValue
+
+        let htmlVideoElementPrototypeValue =
+            htmlVideoElementClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        let htmlVideoElementConstructor =
+            JsClass.classConstructor htmlVideoElementClass
+
+        let htmlAudioElementClass =
+            JsClass.defineClass<HTMLAudioElementBrand, _> (JsHeap.nameLiteral "HTMLAudioElement") htmlAudioElementConstructorImpl htmlMediaElementPrototypeValue
+
+        let htmlAudioElementPrototypeValue =
+            htmlAudioElementClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
+
+        let htmlAudioElementConstructor =
+            JsClass.classConstructor htmlAudioElementClass
+
         let audioConstructorValue =
             JsHeap.functionValue audioConstructor (JsHeap.nameLiteral "Audio")
 
-        JsHeap.defineOwnData audioConstructorValue (JsHeap.nameLiteral "prototype") htmlElementPrototypeValue |> ignore
+        JsHeap.defineOwnData audioConstructorValue (JsHeap.nameLiteral "prototype") htmlAudioElementPrototypeValue |> ignore
 
         JsObjectDef.ofValue<ElementBrand> elementPrototypeValue
         |> JsObjectDef.defineNamedMethod
@@ -8272,6 +8346,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "getClientRects")
             (JsHeap.nameLiteral "Element.getClientRects")
             elementGetClientRects
+        |> JsObjectDef.value
+        |> ignore
+
+        JsObjectDef.ofValue<HTMLMediaElementBrand> htmlMediaElementPrototypeValue
         |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "load")
             (JsHeap.nameLiteral "HTMLMediaElement.load")
@@ -8289,10 +8367,6 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "HTMLMediaElement.canPlayType")
             mediaElementCanPlayType
         |> JsObjectDef.defineNamedMethod
-            (JsHeap.nameLiteral "getVideoPlaybackQuality")
-            (JsHeap.nameLiteral "HTMLVideoElement.getVideoPlaybackQuality")
-            mediaElementGetVideoPlaybackQuality
-        |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "webkitShowPlaybackTargetPicker")
             (JsHeap.nameLiteral "HTMLMediaElement.webkitShowPlaybackTargetPicker")
             mediaElementWebkitShowPlaybackTargetPicker
@@ -8300,6 +8374,18 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "webkitSetPresentationMode")
             (JsHeap.nameLiteral "HTMLMediaElement.webkitSetPresentationMode")
             mediaElementWebkitSetPresentationMode
+        |> JsObjectDef.value
+        |> ignore
+
+        JsObjectDef.ofValue<HTMLVideoElementBrand> htmlVideoElementPrototypeValue
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "getVideoPlaybackQuality")
+            (JsHeap.nameLiteral "HTMLVideoElement.getVideoPlaybackQuality")
+            mediaElementGetVideoPlaybackQuality
+        |> JsObjectDef.value
+        |> ignore
+
+        JsObjectDef.ofValue<HTMLAudioElementBrand> htmlAudioElementPrototypeValue
         |> JsObjectDef.value
         |> ignore
 
@@ -8961,11 +9047,11 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         publish (JsHeap.nameLiteral "HTMLHRElement") htmlElementConstructor |> ignore
         publish (JsHeap.nameLiteral "HTMLBRElement") htmlElementConstructor |> ignore
         publish (JsHeap.nameLiteral "HTMLQuoteElement") htmlElementConstructor |> ignore
-        let htmlMediaElementConstructor = publish (JsHeap.nameLiteral "HTMLMediaElement") htmlElementConstructor
+        publish (JsHeap.nameLiteral "HTMLMediaElement") htmlMediaElementConstructor |> ignore
         defineMediaElementConstants htmlMediaElementConstructor |> ignore
         defineMediaElementConstants (JsHeap.get htmlMediaElementConstructor (JsHeap.nameLiteral "prototype")) |> ignore
-        publish (JsHeap.nameLiteral "HTMLVideoElement") htmlElementConstructor |> ignore
-        publish (JsHeap.nameLiteral "HTMLAudioElement") htmlElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLVideoElement") htmlVideoElementConstructor |> ignore
+        publish (JsHeap.nameLiteral "HTMLAudioElement") htmlAudioElementConstructor |> ignore
         publish (JsHeap.nameLiteral "Audio") audioConstructorValue |> ignore
         publish (JsHeap.nameLiteral "HTMLSourceElement") htmlElementConstructor |> ignore
         publish (JsHeap.nameLiteral "HTMLIFrameElement") htmlElementConstructor |> ignore
