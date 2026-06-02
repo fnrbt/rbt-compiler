@@ -857,20 +857,138 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let ok = writeMessageLine builder (JsHeap.toString (JsHeap.int (JsHeap.stringLength text)))
             if ok = 0L then 0L else writeMessageText builder text
 
-        and writeBodyChain (bodyValue: JsHeap.Value) =
-            let builder = HostBuffer.beginBuilder()
-            let body = JsHeap.toString bodyValue
-            let len = JsHeap.stringLength body
-            let mutable i = 0L
-            let mutable ok = 1L
-            while i < len && ok <> 0L do
-                ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt body i)
-                i <- i + 1L
-            if ok = 0L then
-                HostBuffer.abortBuilder builder |> ignore
-                HostBuffer.none()
+        and byteBackedBody (bodyValue: JsHeap.Value) =
+            if not (isObjectLike bodyValue) then
+                false
             else
-                HostBuffer.commitBuilder builder
+                let byteLengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteLength")
+                let buffer = JsHeap.get bodyValue (JsHeap.nameLiteral "buffer")
+                let bufferData =
+                    if usable buffer then JsHeap.get buffer (JsHeap.nameLiteral "__arrayBufferData")
+                    else JsHeap.undefined()
+                let directData = JsHeap.get bodyValue (JsHeap.nameLiteral "__arrayBufferData")
+                let directHostChainValue = JsHeap.hiddenGet bodyValue JsHeap.HiddenSlot.arrayBufferHostChain
+                let bufferHostChainValue =
+                    if usable buffer then JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostChain
+                    else JsHeap.undefined()
+                let directHostChainId =
+                    if JsHeap.kind directHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue directHostChainValue else 0L
+                let bufferHostChainId =
+                    if JsHeap.kind bufferHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue bufferHostChainValue else 0L
+                JsHeap.kind byteLengthValue = JsHeap.ValueKind.number
+                || usable bufferData
+                || usable directData
+                || directHostChainId > 0L
+                || bufferHostChainId > 0L
+
+        and byteBodyChain (bodyValue: JsHeap.Value) =
+            let byteLengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteLength")
+            let lengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "length")
+            let mutable len =
+                if JsHeap.kind byteLengthValue = JsHeap.ValueKind.number then
+                    JsHeap.intValue byteLengthValue
+                elif JsHeap.kind lengthValue = JsHeap.ValueKind.number then
+                    JsHeap.intValue lengthValue
+                else
+                    0L
+            if len < 0L then
+                len <- 0L
+            let byteOffsetValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteOffset")
+            let byteOffset =
+                if JsHeap.kind byteOffsetValue = JsHeap.ValueKind.number then
+                    JsHeap.intValue byteOffsetValue
+                else
+                    0L
+            let buffer = JsHeap.get bodyValue (JsHeap.nameLiteral "buffer")
+            let bufferData =
+                if usable buffer then
+                    JsHeap.get buffer (JsHeap.nameLiteral "__arrayBufferData")
+                else
+                    JsHeap.undefined()
+            let directData = JsHeap.get bodyValue (JsHeap.nameLiteral "__arrayBufferData")
+            let directHostChainValue = JsHeap.hiddenGet bodyValue JsHeap.HiddenSlot.arrayBufferHostChain
+            let bufferHostChainValue =
+                if usable buffer then
+                    JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostChain
+                else
+                    JsHeap.undefined()
+            let directHostChainId =
+                if JsHeap.kind directHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue directHostChainValue else 0L
+            let bufferHostChainId =
+                if JsHeap.kind bufferHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue bufferHostChainValue else 0L
+            let hostChainId = if bufferHostChainId > 0L then bufferHostChainId else directHostChainId
+            if hostChainId > 0L then
+                let hostOffsetValue =
+                    if bufferHostChainId > 0L then
+                        JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostOffset
+                    else
+                        JsHeap.hiddenGet bodyValue JsHeap.HiddenSlot.arrayBufferHostOffset
+                let hostOffset =
+                    if JsHeap.kind hostOffsetValue = JsHeap.ValueKind.number then JsHeap.intValue hostOffsetValue else 0L
+                let chain = HostBuffer.ofInt hostChainId
+                let start = hostOffset + (if bufferHostChainId > 0L then byteOffset else 0L)
+                let chainLen = HostBuffer.length chain
+                if start = 0L && len = chainLen && HostBuffer.retain chain <> 0L then
+                    chain
+                else
+                    let builder = HostBuffer.beginBuilder()
+                    let mutable ok = 1L
+                    let mutable i = 0L
+                    while i < len && ok <> 0L do
+                        let sourceIndex = start + i
+                        let byte = if sourceIndex >= 0L && sourceIndex < chainLen then HostBuffer.byteAt chain sourceIndex else 0L
+                        ok <- HostBuffer.writeBuilderByte builder byte
+                        i <- i + 1L
+                    if ok = 0L then
+                        HostBuffer.abortBuilder builder |> ignore
+                        HostBuffer.none()
+                    else
+                        HostBuffer.commitBuilder builder
+            else
+                let source =
+                    if usable bufferData then
+                        bufferData
+                    elif usable directData then
+                        directData
+                    else
+                        bodyValue
+                let sourceOffset =
+                    if usable bufferData then byteOffset else 0L
+                let builder = HostBuffer.beginBuilder()
+                let mutable ok = 1L
+                let mutable i = 0L
+                while i < len && ok <> 0L do
+                    let raw = JsHeap.getByValue source (JsHeap.int (sourceOffset + i))
+                    let byte =
+                        if JsHeap.kind raw = JsHeap.ValueKind.number then
+                            JsHeap.intValue raw
+                        else
+                            0L
+                    ok <- HostBuffer.writeBuilderByte builder byte
+                    i <- i + 1L
+                if ok = 0L then
+                    HostBuffer.abortBuilder builder |> ignore
+                    HostBuffer.none()
+                else
+                    HostBuffer.commitBuilder builder
+
+        and writeBodyChain (bodyValue: JsHeap.Value) =
+            if byteBackedBody bodyValue then
+                byteBodyChain bodyValue
+            else
+                let builder = HostBuffer.beginBuilder()
+                let body = JsHeap.toString bodyValue
+                let len = JsHeap.stringLength body
+                let mutable i = 0L
+                let mutable ok = 1L
+                while i < len && ok <> 0L do
+                    ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt body i)
+                    i <- i + 1L
+                if ok = 0L then
+                    HostBuffer.abortBuilder builder |> ignore
+                    HostBuffer.none()
+                else
+                    HostBuffer.commitBuilder builder
 
         and collectHeaderPairs (headerInit: JsHeap.Value) =
             let pairs = JsHeap.newArray 0L
@@ -1464,20 +1582,138 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let ok = writeMessageLine builder (JsHeap.toString (JsHeap.int (JsHeap.stringLength text)))
             if ok = 0L then 0L else writeMessageText builder text
 
-        and writeBodyChain (bodyValue: JsHeap.Value) =
-            let builder = HostBuffer.beginBuilder()
-            let body = JsHeap.toString bodyValue
-            let len = JsHeap.stringLength body
-            let mutable i = 0L
-            let mutable ok = 1L
-            while i < len && ok <> 0L do
-                ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt body i)
-                i <- i + 1L
-            if ok = 0L then
-                HostBuffer.abortBuilder builder |> ignore
-                HostBuffer.none()
+        and byteBackedBody (bodyValue: JsHeap.Value) =
+            if not (isObjectLike bodyValue) then
+                false
             else
-                HostBuffer.commitBuilder builder
+                let byteLengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteLength")
+                let buffer = JsHeap.get bodyValue (JsHeap.nameLiteral "buffer")
+                let bufferData =
+                    if usable buffer then JsHeap.get buffer (JsHeap.nameLiteral "__arrayBufferData")
+                    else JsHeap.undefined()
+                let directData = JsHeap.get bodyValue (JsHeap.nameLiteral "__arrayBufferData")
+                let directHostChainValue = JsHeap.hiddenGet bodyValue JsHeap.HiddenSlot.arrayBufferHostChain
+                let bufferHostChainValue =
+                    if usable buffer then JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostChain
+                    else JsHeap.undefined()
+                let directHostChainId =
+                    if JsHeap.kind directHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue directHostChainValue else 0L
+                let bufferHostChainId =
+                    if JsHeap.kind bufferHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue bufferHostChainValue else 0L
+                JsHeap.kind byteLengthValue = JsHeap.ValueKind.number
+                || usable bufferData
+                || usable directData
+                || directHostChainId > 0L
+                || bufferHostChainId > 0L
+
+        and byteBodyChain (bodyValue: JsHeap.Value) =
+            let byteLengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteLength")
+            let lengthValue = JsHeap.get bodyValue (JsHeap.nameLiteral "length")
+            let mutable len =
+                if JsHeap.kind byteLengthValue = JsHeap.ValueKind.number then
+                    JsHeap.intValue byteLengthValue
+                elif JsHeap.kind lengthValue = JsHeap.ValueKind.number then
+                    JsHeap.intValue lengthValue
+                else
+                    0L
+            if len < 0L then
+                len <- 0L
+            let byteOffsetValue = JsHeap.get bodyValue (JsHeap.nameLiteral "byteOffset")
+            let byteOffset =
+                if JsHeap.kind byteOffsetValue = JsHeap.ValueKind.number then
+                    JsHeap.intValue byteOffsetValue
+                else
+                    0L
+            let buffer = JsHeap.get bodyValue (JsHeap.nameLiteral "buffer")
+            let bufferData =
+                if usable buffer then
+                    JsHeap.get buffer (JsHeap.nameLiteral "__arrayBufferData")
+                else
+                    JsHeap.undefined()
+            let directData = JsHeap.get bodyValue (JsHeap.nameLiteral "__arrayBufferData")
+            let directHostChainValue = JsHeap.hiddenGet bodyValue JsHeap.HiddenSlot.arrayBufferHostChain
+            let bufferHostChainValue =
+                if usable buffer then
+                    JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostChain
+                else
+                    JsHeap.undefined()
+            let directHostChainId =
+                if JsHeap.kind directHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue directHostChainValue else 0L
+            let bufferHostChainId =
+                if JsHeap.kind bufferHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue bufferHostChainValue else 0L
+            let hostChainId = if bufferHostChainId > 0L then bufferHostChainId else directHostChainId
+            if hostChainId > 0L then
+                let hostOffsetValue =
+                    if bufferHostChainId > 0L then
+                        JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostOffset
+                    else
+                        JsHeap.hiddenGet bodyValue JsHeap.HiddenSlot.arrayBufferHostOffset
+                let hostOffset =
+                    if JsHeap.kind hostOffsetValue = JsHeap.ValueKind.number then JsHeap.intValue hostOffsetValue else 0L
+                let chain = HostBuffer.ofInt hostChainId
+                let start = hostOffset + (if bufferHostChainId > 0L then byteOffset else 0L)
+                let chainLen = HostBuffer.length chain
+                if start = 0L && len = chainLen && HostBuffer.retain chain <> 0L then
+                    chain
+                else
+                    let builder = HostBuffer.beginBuilder()
+                    let mutable ok = 1L
+                    let mutable i = 0L
+                    while i < len && ok <> 0L do
+                        let sourceIndex = start + i
+                        let byte = if sourceIndex >= 0L && sourceIndex < chainLen then HostBuffer.byteAt chain sourceIndex else 0L
+                        ok <- HostBuffer.writeBuilderByte builder byte
+                        i <- i + 1L
+                    if ok = 0L then
+                        HostBuffer.abortBuilder builder |> ignore
+                        HostBuffer.none()
+                    else
+                        HostBuffer.commitBuilder builder
+            else
+                let source =
+                    if usable bufferData then
+                        bufferData
+                    elif usable directData then
+                        directData
+                    else
+                        bodyValue
+                let sourceOffset =
+                    if usable bufferData then byteOffset else 0L
+                let builder = HostBuffer.beginBuilder()
+                let mutable ok = 1L
+                let mutable i = 0L
+                while i < len && ok <> 0L do
+                    let raw = JsHeap.getByValue source (JsHeap.int (sourceOffset + i))
+                    let byte =
+                        if JsHeap.kind raw = JsHeap.ValueKind.number then
+                            JsHeap.intValue raw
+                        else
+                            0L
+                    ok <- HostBuffer.writeBuilderByte builder byte
+                    i <- i + 1L
+                if ok = 0L then
+                    HostBuffer.abortBuilder builder |> ignore
+                    HostBuffer.none()
+                else
+                    HostBuffer.commitBuilder builder
+
+        and writeBodyChain (bodyValue: JsHeap.Value) =
+            if byteBackedBody bodyValue then
+                byteBodyChain bodyValue
+            else
+                let builder = HostBuffer.beginBuilder()
+                let body = JsHeap.toString bodyValue
+                let len = JsHeap.stringLength body
+                let mutable i = 0L
+                let mutable ok = 1L
+                while i < len && ok <> 0L do
+                    ok <- HostBuffer.writeBuilderCodeUnit builder (JsHeap.stringCharCodeAt body i)
+                    i <- i + 1L
+                if ok = 0L then
+                    HostBuffer.abortBuilder builder |> ignore
+                    HostBuffer.none()
+                else
+                    HostBuffer.commitBuilder builder
 
         and collectHeaderPairs (headerInit: JsHeap.Value) =
             let pairs = JsHeap.newArray 0L
