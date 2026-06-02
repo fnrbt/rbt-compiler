@@ -7959,45 +7959,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                     if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                         fastResult
                     else
-                    let elemBytesBits = obj_get_by_name objBits (int64 (Str.literal "__typedArrayBytesPerElement"))
-                    let elemBytesFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                    if elemBytesFound = 0L || (elemBytesBits &&& 7L) <> 1L then
-                        store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                         3L
-                    else
-                        let lengthBits = obj_get_by_name objBits (int64 (Str.literal "length"))
-                        let length = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
-                        if idx >= length then
-                            store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                            3L
-                        else
-                            let bufferBits = normalizeHeapBits (obj_get_by_name objBits (int64 (Str.literal "buffer")))
-                            let bufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                            let dataBits = if bufferFound <> 0L then normalizeHeapBits (obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))) else 0L
-                            let dataFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                            let byteOffsetBits = obj_get_by_name objBits (int64 (Str.literal "byteOffset"))
-                            let byteOffset = if (byteOffsetBits &&& 7L) = 1L then byteOffsetBits >>> 3 else 0L
-                            if bufferFound <> 0L && dataFound <> 0L && objectHeapTag dataBits = 4L then
-                                let elemBytes = elemBytesBits >>> 3
-                                let byteIndex = byteOffset + idx * elemBytes
-                                let dataArr = Arr.open_ (int32 dataBits)
-                                let readByte (off: int64) =
-                                    let raw = int64 (Arr.get dataArr off)
-                                    if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-                                let value =
-                                    if elemBytes = 1L then
-                                        readByte byteIndex
-                                    elif elemBytes = 2L then
-                                        readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8)
-                                    elif elemBytes = 4L then
-                                        readByte byteIndex ||| (readByte (byteIndex + 1L) <<< 8) ||| (readByte (byteIndex + 2L) <<< 16) ||| (readByte (byteIndex + 3L) <<< 24)
-                                    else
-                                        readByte byteIndex
-                                store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
-                                if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
-                            else
-                                store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
-                                3L
             let immediatePrimitiveKeyName (bits: int64) =
                 if bits = int64 jsUndefined then int64 (Str.literal "undefined")
                 elif bits = int64 jsNull then int64 (Str.literal "null")
@@ -8352,40 +8314,7 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                     if fastFound <> 0L then
                         1L
                     else
-                    let elemBytesBits = obj_get_by_name objBits (int64 (Str.literal "__typedArrayBytesPerElement"))
-                    let elemBytesFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                    if elemBytesFound = 0L || (elemBytesBits &&& 7L) <> 1L then
                         0L
-                    else
-                        let lengthBits = obj_get_by_name objBits (int64 (Str.literal "length"))
-                        let length = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
-                        if idx < length then
-                            let bufferBits = normalizeHeapBits (obj_get_by_name objBits (int64 (Str.literal "buffer")))
-                            let bufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                            let dataBits = if bufferFound <> 0L then normalizeHeapBits (obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))) else 0L
-                            let dataFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                            let byteOffsetBits = obj_get_by_name objBits (int64 (Str.literal "byteOffset"))
-                            let byteOffset = if (byteOffsetBits &&& 7L) = 1L then byteOffsetBits >>> 3 else 0L
-                            if bufferFound <> 0L && dataFound <> 0L && objectHeapTag dataBits = 4L then
-                                let dataArr = Arr.open_ (int32 dataBits)
-                                let writeByte (off: int64) (b: int64) =
-                                    Arr.set dataArr off (mkSmi (int32 (b &&& 0xFFL)))
-                                let elemBytes = elemBytesBits >>> 3
-                                let byteIndex = byteOffset + idx * elemBytes
-                                let v = valueToInt newValue
-                                if elemBytes = 1L then
-                                    writeByte byteIndex v
-                                elif elemBytes = 2L then
-                                    writeByte byteIndex v
-                                    writeByte (byteIndex + 1L) (v >>> 8)
-                                elif elemBytes = 4L then
-                                    writeByte byteIndex v
-                                    writeByte (byteIndex + 1L) (v >>> 8)
-                                    writeByte (byteIndex + 2L) (v >>> 16)
-                                    writeByte (byteIndex + 3L) (v >>> 24)
-                                else
-                                    writeByte byteIndex v
-                        1L
             let setArrayLength (objBits: int64) (newValue: int64) =
                 let newLen =
                     if newValue &&& 7L = 1L then newValue >>> 3
