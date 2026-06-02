@@ -1574,10 +1574,19 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             []
     let dataViewCtor, dataViewProto = realizeClassDef jit dataViewClass
     ignore (defineNativeBuiltinMethodProperty1 jit dataViewProto "getUint8" PropertyFlags.method_ "js_dataview_get_uint8")
+    ignore (defineNativeBuiltinMethodProperty1 jit dataViewProto "getInt8" PropertyFlags.method_ "js_dataview_get_int8")
     ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getUint16" PropertyFlags.method_ "js_dataview_get_uint16")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getInt16" PropertyFlags.method_ "js_dataview_get_int16")
     ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getUint32" PropertyFlags.method_ "js_dataview_get_uint32")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getInt32" PropertyFlags.method_ "js_dataview_get_int32")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getFloat32" PropertyFlags.method_ "js_dataview_get_float32")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "getFloat64" PropertyFlags.method_ "js_dataview_get_float64")
     ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "setUint8" PropertyFlags.method_ "js_dataview_set_uint8")
+    ignore (defineNativeBuiltinMethodProperty2 jit dataViewProto "setInt8" PropertyFlags.method_ "js_dataview_set_int8")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setUint16" PropertyFlags.method_ "js_dataview_set_uint16")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setInt16" PropertyFlags.method_ "js_dataview_set_int16")
     ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setUint32" PropertyFlags.method_ "js_dataview_set_uint32")
+    ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setInt32" PropertyFlags.method_ "js_dataview_set_int32")
     ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setFloat32" PropertyFlags.method_ "js_dataview_set_float32")
     ignore (defineNativeBuiltinMethodProperty3 jit dataViewProto "setFloat64" PropertyFlags.method_ "js_dataview_set_float64")
     publishGlobal "DataView" dataViewCtor

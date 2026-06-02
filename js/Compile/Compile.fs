@@ -10318,10 +10318,19 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsArrayBufferIsViewBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsDataViewConstructorBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsDataViewGetUint8Builtin()) 2 |> ignore
+    compileSingleBuiltin jit (createJsDataViewGetInt8Builtin()) 2 |> ignore
     compileSingleBuiltin jit (createJsDataViewSetUint8Builtin()) 3 |> ignore
+    compileSingleBuiltin jit (createJsDataViewSetInt8Builtin()) 3 |> ignore
     compileSingleBuiltin jit (createJsDataViewGetUint16Builtin()) 3 |> ignore
+    compileSingleBuiltin jit (createJsDataViewGetInt16Builtin()) 3 |> ignore
     compileSingleBuiltin jit (createJsDataViewGetUint32Builtin()) 3 |> ignore
+    compileSingleBuiltin jit (createJsDataViewGetInt32Builtin()) 3 |> ignore
+    compileSingleBuiltin jit (createJsDataViewGetFloat32Builtin()) 3 |> ignore
+    compileSingleBuiltin jit (createJsDataViewGetFloat64Builtin()) 3 |> ignore
+    compileSingleBuiltin jit (createJsDataViewSetUint16Builtin()) 4 |> ignore
+    compileSingleBuiltin jit (createJsDataViewSetInt16Builtin()) 4 |> ignore
     compileSingleBuiltin jit (createJsDataViewSetUint32Builtin()) 4 |> ignore
+    compileSingleBuiltin jit (createJsDataViewSetInt32Builtin()) 4 |> ignore
     compileSingleBuiltin jit (createJsDataViewSetFloat32Builtin()) 4 |> ignore
     compileSingleBuiltin jit (createJsDataViewSetFloat64Builtin()) 4 |> ignore
     compileSingleBuiltin jit (createJsTypedArraySubarrayBuiltin ctxAddr) 3 |> ignore

@@ -13275,6 +13275,28 @@ let createJsDataViewGetUint8Builtin () : Builtin =
     @>
     defineBuiltin "js_dataview_get_uint8" quot.Raw
 
+let createJsDataViewGetInt8Builtin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) (offsetValue: int64) ->
+            let valueToIndex (bits: int64) =
+                let tag = bits &&& 7L
+                if tag = 1L then int64 (decodeSmi (int32 bits))
+                elif tag = 0L && bits <> 0L then
+                    let numHdr = heapPtr<JsNumberHeader> bits
+                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                else 0L
+            let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
+            let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
+            let baseOff = if (baseBits &&& 7L) = 1L then int64 (decodeSmi (int32 baseBits)) else 0L
+            let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
+            let dataArr = Arr.open_ (int32 dataBits)
+            let raw = int64 (Arr.get dataArr (baseOff + valueToIndex offsetValue))
+            let b = if (raw &&& 7L) = 1L then (int64 (decodeSmi (int32 raw))) &&& 0xFFL else 0L
+            let signed = if b >= 0x80L then b - 0x100L else b
+            int64 (mkSmi (int32 signed))
+    @>
+    defineBuiltin "js_dataview_get_int8" quot.Raw
+
 let createJsDataViewSetUint8Builtin () : Builtin =
     let quot = <@
         fun (thisArg: int64) (offsetValue: int64) (value: int64) ->
@@ -13293,6 +13315,26 @@ let createJsDataViewSetUint8Builtin () : Builtin =
             int64 jsUndefined
     @>
     defineBuiltin "js_dataview_set_uint8" quot.Raw
+
+let createJsDataViewSetInt8Builtin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) (offsetValue: int64) (value: int64) ->
+            let valueToInt (bits: int64) =
+                if (bits &&& 7L) = 1L then int64 (decodeSmi (int32 bits))
+                elif (bits &&& 7L) = 0L && bits <> 0L then
+                    let numHdr = heapPtr<JsNumberHeader> bits
+                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                elif bits = int64 jsTrue then 1L
+                else 0L
+            let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
+            let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
+            let baseOff = if (baseBits &&& 7L) = 1L then int64 (decodeSmi (int32 baseBits)) else 0L
+            let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
+            let dataArr = Arr.open_ (int32 dataBits)
+            Arr.set dataArr (baseOff + valueToInt offsetValue) (int32 (mkSmi (int32 (valueToInt value &&& 0xFFL))))
+            int64 jsUndefined
+    @>
+    defineBuiltin "js_dataview_set_int8" quot.Raw
 
 let createJsDataViewGetUint16Builtin () : Builtin =
     let quot = <@
@@ -13317,6 +13359,32 @@ let createJsDataViewGetUint16Builtin () : Builtin =
             int64 (mkSmi (int32 v))
     @>
     defineBuiltin "js_dataview_get_uint16" quot.Raw
+
+let createJsDataViewGetInt16Builtin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) (offsetValue: int64) (littleEndian: int64) ->
+            let valueToIndex (bits: int64) =
+                if (bits &&& 7L) = 1L then int64 (decodeSmi (int32 bits))
+                elif (bits &&& 7L) = 0L && bits <> 0L then
+                    let numHdr = heapPtr<JsNumberHeader> bits
+                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                else 0L
+            let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
+            let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
+            let baseOff = if (baseBits &&& 7L) = 1L then int64 (decodeSmi (int32 baseBits)) else 0L
+            let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
+            let dataArr = Arr.open_ (int32 dataBits)
+            let readByte (idx: int64) =
+                let raw = int64 (Arr.get dataArr (baseOff + idx))
+                if (raw &&& 7L) = 1L then (int64 (decodeSmi (int32 raw))) &&& 0xFFL else 0L
+            let idx = valueToIndex offsetValue
+            let b0 = readByte idx
+            let b1 = readByte (idx + 1L)
+            let v = if littleEndian = int64 jsTrue then b0 ||| (b1 <<< 8) else (b0 <<< 8) ||| b1
+            let signed = if v >= 0x8000L then v - 0x10000L else v
+            int64 (mkSmi (int32 signed))
+    @>
+    defineBuiltin "js_dataview_get_int16" quot.Raw
 
 let createJsDataViewGetUint32Builtin () : Builtin =
     let quot = <@
@@ -13348,6 +13416,118 @@ let createJsDataViewGetUint32Builtin () : Builtin =
     @>
     defineBuiltin "js_dataview_get_uint32" quot.Raw
 
+let createJsDataViewGetInt32Builtin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) (offsetValue: int64) (littleEndian: int64) ->
+            let valueToIndex (bits: int64) =
+                if (bits &&& 7L) = 1L then int64 (decodeSmi (int32 bits))
+                elif (bits &&& 7L) = 0L && bits <> 0L then
+                    let numHdr = heapPtr<JsNumberHeader> bits
+                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                else 0L
+            let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
+            let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
+            let baseOff = if (baseBits &&& 7L) = 1L then int64 (decodeSmi (int32 baseBits)) else 0L
+            let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
+            let dataArr = Arr.open_ (int32 dataBits)
+            let readByte (idx: int64) =
+                let raw = int64 (Arr.get dataArr (baseOff + idx))
+                if (raw &&& 7L) = 1L then (int64 (decodeSmi (int32 raw))) &&& 0xFFL else 0L
+            let idx = valueToIndex offsetValue
+            let b0 = readByte idx
+            let b1 = readByte (idx + 1L)
+            let b2 = readByte (idx + 2L)
+            let b3 = readByte (idx + 3L)
+            let v =
+                if littleEndian = int64 jsTrue then
+                    b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+                else
+                    (b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3
+            let signed = if v >= 0x80000000L then v - 0x100000000L else v
+            if signed >= -268435456L && signed <= 268435455L then
+                int64 (mkSmi (int32 signed))
+            else
+                int64 (Num.create (FloatI.fromInt signed))
+    @>
+    defineBuiltin "js_dataview_get_int32" quot.Raw
+
+let createJsDataViewGetFloat64Builtin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) (offsetValue: int64) (littleEndian: int64) ->
+            let valueToIndex (bits: int64) =
+                if (bits &&& 7L) = 1L then int64 (decodeSmi (int32 bits))
+                elif (bits &&& 7L) = 0L && bits <> 0L then
+                    let numHdr = heapPtr<JsNumberHeader> bits
+                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                else 0L
+            let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
+            let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
+            let baseOff = if (baseBits &&& 7L) = 1L then int64 (decodeSmi (int32 baseBits)) else 0L
+            let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
+            let dataArr = Arr.open_ (int32 dataBits)
+            let readByte (idx: int64) =
+                let raw = int64 (Arr.get dataArr (baseOff + idx))
+                if (raw &&& 7L) = 1L then (int64 (decodeSmi (int32 raw))) &&& 0xFFL else 0L
+            let idx = valueToIndex offsetValue
+            let mutable bits = 0L
+            let mutable i = 0L
+            while i < 8L do
+                let shift = if littleEndian = int64 jsTrue then i * 8L else (7L - i) * 8L
+                bits <- bits ||| (readByte (idx + i) <<< int shift)
+                i <- i + 1L
+            int64 (Num.create bits)
+    @>
+    defineBuiltin "js_dataview_get_float64" quot.Raw
+
+let createJsDataViewGetFloat32Builtin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) (offsetValue: int64) (littleEndian: int64) ->
+            let valueToIndex (bits: int64) =
+                if (bits &&& 7L) = 1L then int64 (decodeSmi (int32 bits))
+                elif (bits &&& 7L) = 0L && bits <> 0L then
+                    let numHdr = heapPtr<JsNumberHeader> bits
+                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                else 0L
+            let floatBitsToDoubleBits (bits32: int64) =
+                let sign = (bits32 >>> 31) &&& 1L
+                let exp = (bits32 >>> 23) &&& 0xFFL
+                let frac = bits32 &&& 0x7FFFFFL
+                if exp = 0L && frac = 0L then
+                    sign <<< 63
+                elif exp = 0xFFL then
+                    (sign <<< 63) ||| (0x7FFL <<< 52) ||| (if frac = 0L then 0L else frac <<< 29)
+                elif exp = 0L then
+                    let mutable mant = frac
+                    let mutable exponent = -126L
+                    while (mant &&& 0x800000L) = 0L do
+                        mant <- mant <<< 1
+                        exponent <- exponent - 1L
+                    mant <- mant &&& 0x7FFFFFL
+                    (sign <<< 63) ||| ((exponent + 1023L) <<< 52) ||| (mant <<< 29)
+                else
+                    (sign <<< 63) ||| ((exp - 127L + 1023L) <<< 52) ||| (frac <<< 29)
+            let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
+            let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
+            let baseOff = if (baseBits &&& 7L) = 1L then int64 (decodeSmi (int32 baseBits)) else 0L
+            let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
+            let dataArr = Arr.open_ (int32 dataBits)
+            let readByte (idx: int64) =
+                let raw = int64 (Arr.get dataArr (baseOff + idx))
+                if (raw &&& 7L) = 1L then (int64 (decodeSmi (int32 raw))) &&& 0xFFL else 0L
+            let idx = valueToIndex offsetValue
+            let b0 = readByte idx
+            let b1 = readByte (idx + 1L)
+            let b2 = readByte (idx + 2L)
+            let b3 = readByte (idx + 3L)
+            let bits32 =
+                if littleEndian = int64 jsTrue then
+                    b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+                else
+                    (b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3
+            int64 (Num.create (floatBitsToDoubleBits bits32))
+    @>
+    defineBuiltin "js_dataview_get_float32" quot.Raw
+
 let createJsDataViewSetUint32Builtin () : Builtin =
     let quot = <@
         fun (thisArg: int64) (offsetValue: int64) (value: int64) (littleEndian: int64) ->
@@ -13378,6 +13558,97 @@ let createJsDataViewSetUint32Builtin () : Builtin =
             int64 jsUndefined
     @>
     defineBuiltin "js_dataview_set_uint32" quot.Raw
+
+let createJsDataViewSetUint16Builtin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) (offsetValue: int64) (value: int64) (littleEndian: int64) ->
+            let valueToInt (bits: int64) =
+                if (bits &&& 7L) = 1L then int64 (decodeSmi (int32 bits))
+                elif (bits &&& 7L) = 0L && bits <> 0L then
+                    let numHdr = heapPtr<JsNumberHeader> bits
+                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                elif bits = int64 jsTrue then 1L
+                else 0L
+            let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
+            let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
+            let baseOff = if (baseBits &&& 7L) = 1L then int64 (decodeSmi (int32 baseBits)) else 0L
+            let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
+            let dataArr = Arr.open_ (int32 dataBits)
+            let writeByte (idx: int64) (b: int64) =
+                Arr.set dataArr (baseOff + idx) (int32 (mkSmi (int32 (b &&& 0xFFL))))
+            let idx = valueToInt offsetValue
+            let v = valueToInt value &&& 0xFFFFL
+            if littleEndian = int64 jsTrue then
+                writeByte idx v
+                writeByte (idx + 1L) (v >>> 8)
+            else
+                writeByte idx (v >>> 8)
+                writeByte (idx + 1L) v
+            int64 jsUndefined
+    @>
+    defineBuiltin "js_dataview_set_uint16" quot.Raw
+
+let createJsDataViewSetInt16Builtin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) (offsetValue: int64) (value: int64) (littleEndian: int64) ->
+            let valueToInt (bits: int64) =
+                if (bits &&& 7L) = 1L then int64 (decodeSmi (int32 bits))
+                elif (bits &&& 7L) = 0L && bits <> 0L then
+                    let numHdr = heapPtr<JsNumberHeader> bits
+                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                elif bits = int64 jsTrue then 1L
+                else 0L
+            let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
+            let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
+            let baseOff = if (baseBits &&& 7L) = 1L then int64 (decodeSmi (int32 baseBits)) else 0L
+            let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
+            let dataArr = Arr.open_ (int32 dataBits)
+            let writeByte (idx: int64) (b: int64) =
+                Arr.set dataArr (baseOff + idx) (int32 (mkSmi (int32 (b &&& 0xFFL))))
+            let idx = valueToInt offsetValue
+            let v = valueToInt value &&& 0xFFFFL
+            if littleEndian = int64 jsTrue then
+                writeByte idx v
+                writeByte (idx + 1L) (v >>> 8)
+            else
+                writeByte idx (v >>> 8)
+                writeByte (idx + 1L) v
+            int64 jsUndefined
+    @>
+    defineBuiltin "js_dataview_set_int16" quot.Raw
+
+let createJsDataViewSetInt32Builtin () : Builtin =
+    let quot = <@
+        fun (thisArg: int64) (offsetValue: int64) (value: int64) (littleEndian: int64) ->
+            let valueToInt (bits: int64) =
+                if (bits &&& 7L) = 1L then int64 (decodeSmi (int32 bits))
+                elif (bits &&& 7L) = 0L && bits <> 0L then
+                    let numHdr = heapPtr<JsNumberHeader> bits
+                    if int64 ((numHdr .*-> fun h -> h.Tag) |> deref) = 0L then FloatI.toInt (JsNumber.bits numHdr) else 0L
+                elif bits = int64 jsTrue then 1L
+                else 0L
+            let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
+            let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
+            let baseOff = if (baseBits &&& 7L) = 1L then int64 (decodeSmi (int32 baseBits)) else 0L
+            let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
+            let dataArr = Arr.open_ (int32 dataBits)
+            let writeByte (idx: int64) (b: int64) =
+                Arr.set dataArr (baseOff + idx) (int32 (mkSmi (int32 (b &&& 0xFFL))))
+            let idx = valueToInt offsetValue
+            let v = valueToInt value &&& 0xFFFFFFFFL
+            if littleEndian = int64 jsTrue then
+                writeByte idx v
+                writeByte (idx + 1L) (v >>> 8)
+                writeByte (idx + 2L) (v >>> 16)
+                writeByte (idx + 3L) (v >>> 24)
+            else
+                writeByte idx (v >>> 24)
+                writeByte (idx + 1L) (v >>> 16)
+                writeByte (idx + 2L) (v >>> 8)
+                writeByte (idx + 3L) v
+            int64 jsUndefined
+    @>
+    defineBuiltin "js_dataview_set_int32" quot.Raw
 
 let createJsDataViewSetFloat64Builtin () : Builtin =
     let quot = <@
