@@ -73,7 +73,7 @@ let testReportGlobalsQuotation : Expr<JsHeap.Value> =
         and browserTestRunFor (_thisArg: JsHeap.Value) (maxMsValue: JsHeap.Value) =
             let runFor = HostTimer.runForCallback()
             if JsHeap.kind runFor = JsHeap.ValueKind.function_ then
-                JsHeap.call1 runFor (JsHeap.undefined()) (JsHeap.int (numberOrZero maxMsValue))
+                JsHeap.call2 runFor (JsHeap.undefined()) (JsHeap.int (numberOrZero maxMsValue)) (JsHeap.undefined())
             else
                 JsHeap.int 0L
 

@@ -255,7 +255,63 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
             if HostTimer.asyncReady() > 0L then 0L
             else drainMicrotasksOnce()
 
-        and runFor (arrowThis: JsHeap.Value) (maxMsValue: JsHeap.Value) =
+        and clearTimerEntry (timerIdToClear: int64) =
+            if timerIdToClear > 0L then
+                putById (callbacks()) timerIdToClear (JsHeap.undefined())
+                putById (argLists()) timerIdToClear (JsHeap.undefined())
+                putById (times()) timerIdToClear (JsHeap.undefined())
+                putById (repeats()) timerIdToClear (JsHeap.undefined())
+                putById (rafs()) timerIdToClear (JsHeap.undefined())
+                putById (idles()) timerIdToClear (JsHeap.undefined())
+                putById (delays()) timerIdToClear (JsHeap.undefined())
+                HostTimer.clearTimer timerIdToClear |> ignore
+
+        and runDueTimer (timerId: int64) =
+            let cb = getById (callbacks()) timerId
+            if isFunction cb then
+                let time = numberOrZero (getById (times()) timerId)
+                let wait = time - HostTimer.nowMs()
+                if wait <= 0L then
+                    let args = getById (argLists()) timerId
+                    let repeat = getById (repeats()) timerId = JsHeap.bool true
+                    let raf = getById (rafs()) timerId = JsHeap.bool true
+                    let idle = getById (idles()) timerId = JsHeap.bool true
+                    let timerKind = if raf then 1L elif idle then 2L else 0L
+                    let delay = numberOrZero (getById (delays()) timerId)
+                    if repeat then
+                        let due = HostTimer.nowMs() + delay
+                        putById (times()) timerId (JsHeap.int due)
+                        HostTimer.armTimer timerId due timerKind |> ignore
+                    else
+                        clearTimerEntry timerId
+                    HostTimer.callbackEnter timerId timerKind |> ignore
+                    if raf then
+                        JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.int (HostTimer.nowMs())) |> ignore
+                    elif idle then
+                        JsHeap.call1 cb (JsHeap.globalThis()) (idleDeadline()) |> ignore
+                    else
+                        let len = if usable args then JsHeap.arrayLength args else 0L
+                        if len <= 0L then
+                            JsHeap.call0 cb (JsHeap.globalThis()) |> ignore
+                        elif len = 1L then
+                            JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) |> ignore
+                        elif len = 2L then
+                            JsHeap.call2 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) |> ignore
+                        elif len = 3L then
+                            JsHeap.call3 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) |> ignore
+                        elif len = 4L then
+                            JsHeap.call4 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) |> ignore
+                        else
+                            JsHeap.call5 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) (JsHeap.arrayGetIndex args 4L) |> ignore
+                    HostTimer.callbackLeave timerId |> ignore
+                    1L + drainMicrotasksUnlessHostAsyncReady()
+                else
+                    0L
+            else
+                clearTimerEntry timerId
+                0L
+
+        and runFor (arrowThis: JsHeap.Value) (maxMsValue: JsHeap.Value) (preferredKindValue: JsHeap.Value) =
             let maxMs = numberOrZero maxMsValue
             if maxMs <= 0L then JsHeap.int 0L
             else
@@ -263,6 +319,11 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                 let maxTasks = 256L
                 let mutable ran = 0L
                 let mutable keepGoing = true
+                let preferredKind =
+                    if JsHeap.kind preferredKindValue = JsHeap.ValueKind.number then
+                        numberOrZero preferredKindValue
+                    else
+                        -1L
 
                 let withinBudget () =
                     HostTimer.nowMs() < endTime
@@ -277,127 +338,27 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                         keepGoing <- false
                     else
                         let mutable didRun = false
-                        let rafId = HostTimer.takeDueTimer 1L
-                        if rafId > 0L then
-                            let cb = getById (callbacks()) rafId
-                            if isFunction cb then
-                                let time = numberOrZero (getById (times()) rafId)
-                                let wait = time - HostTimer.nowMs()
-                                if wait <= 0L then
-                                    let args = getById (argLists()) rafId
-                                    let repeat = getById (repeats()) rafId = JsHeap.bool true
-                                    let raf = getById (rafs()) rafId = JsHeap.bool true
-                                    let idle = getById (idles()) rafId = JsHeap.bool true
-                                    let timerKind = if raf then 1L elif idle then 2L else 0L
-                                    let delay = numberOrZero (getById (delays()) rafId)
-                                    if repeat then
-                                        let due = HostTimer.nowMs() + delay
-                                        putById (times()) rafId (JsHeap.int due)
-                                        HostTimer.armTimer rafId due timerKind |> ignore
-                                    else
-                                        putById (callbacks()) rafId (JsHeap.undefined())
-                                        putById (argLists()) rafId (JsHeap.undefined())
-                                        putById (times()) rafId (JsHeap.undefined())
-                                        putById (repeats()) rafId (JsHeap.undefined())
-                                        putById (rafs()) rafId (JsHeap.undefined())
-                                        putById (idles()) rafId (JsHeap.undefined())
-                                        putById (delays()) rafId (JsHeap.undefined())
-                                        HostTimer.clearTimer rafId |> ignore
-                                    HostTimer.callbackEnter rafId timerKind |> ignore
-                                    if raf then
-                                        JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.int (HostTimer.nowMs())) |> ignore
-                                    elif idle then
-                                        JsHeap.call1 cb (JsHeap.globalThis()) (idleDeadline()) |> ignore
-                                    else
-                                        let len = if usable args then JsHeap.arrayLength args else 0L
-                                        if len <= 0L then
-                                            JsHeap.call0 cb (JsHeap.globalThis()) |> ignore
-                                        elif len = 1L then
-                                            JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) |> ignore
-                                        elif len = 2L then
-                                            JsHeap.call2 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) |> ignore
-                                        elif len = 3L then
-                                            JsHeap.call3 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) |> ignore
-                                        elif len = 4L then
-                                            JsHeap.call4 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) |> ignore
-                                        else
-                                            JsHeap.call5 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) (JsHeap.arrayGetIndex args 4L) |> ignore
-                                    HostTimer.callbackLeave rafId |> ignore
-                                    let drainedMicrotasks = drainMicrotasksUnlessHostAsyncReady()
-                                    if drainedMicrotasks > 0L then
-                                        ran <- ran + drainedMicrotasks
-                                    ran <- ran + 1L
+                        if preferredKind >= 0L then
+                            let preferredId = HostTimer.takeDueTimer preferredKind
+                            if preferredId > 0L then
+                                let ranNow = runDueTimer preferredId
+                                if ranNow > 0L then
+                                    ran <- ran + ranNow
                                     didRun <- true
-                            else
-                                putById (callbacks()) rafId (JsHeap.undefined())
-                                putById (argLists()) rafId (JsHeap.undefined())
-                                putById (times()) rafId (JsHeap.undefined())
-                                putById (repeats()) rafId (JsHeap.undefined())
-                                putById (rafs()) rafId (JsHeap.undefined())
-                                putById (idles()) rafId (JsHeap.undefined())
-                                putById (delays()) rafId (JsHeap.undefined())
-                                HostTimer.clearTimer rafId |> ignore
-                        if ran < maxTasks && withinBudget() && HostTimer.asyncReady() = 0L then
+                        else
+                            let rafId = HostTimer.takeDueTimer 1L
+                            if rafId > 0L then
+                                let ranNow = runDueTimer rafId
+                                if ranNow > 0L then
+                                    ran <- ran + ranNow
+                                    didRun <- true
+                        if preferredKind < 0L && ran < maxTasks && withinBudget() && HostTimer.asyncReady() = 0L then
                             let anyId = HostTimer.takeDueTimer (0L - 1L)
                             if anyId > 0L then
-                                let cb = getById (callbacks()) anyId
-                                if isFunction cb then
-                                    let time = numberOrZero (getById (times()) anyId)
-                                    let wait = time - HostTimer.nowMs()
-                                    if wait <= 0L then
-                                        let args = getById (argLists()) anyId
-                                        let repeat = getById (repeats()) anyId = JsHeap.bool true
-                                        let raf = getById (rafs()) anyId = JsHeap.bool true
-                                        let idle = getById (idles()) anyId = JsHeap.bool true
-                                        let timerKind = if raf then 1L elif idle then 2L else 0L
-                                        let delay = numberOrZero (getById (delays()) anyId)
-                                        if repeat then
-                                            let due = HostTimer.nowMs() + delay
-                                            putById (times()) anyId (JsHeap.int due)
-                                            HostTimer.armTimer anyId due timerKind |> ignore
-                                        else
-                                            putById (callbacks()) anyId (JsHeap.undefined())
-                                            putById (argLists()) anyId (JsHeap.undefined())
-                                            putById (times()) anyId (JsHeap.undefined())
-                                            putById (repeats()) anyId (JsHeap.undefined())
-                                            putById (rafs()) anyId (JsHeap.undefined())
-                                            putById (idles()) anyId (JsHeap.undefined())
-                                            putById (delays()) anyId (JsHeap.undefined())
-                                            HostTimer.clearTimer anyId |> ignore
-                                        HostTimer.callbackEnter anyId timerKind |> ignore
-                                        if raf then
-                                            JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.int (HostTimer.nowMs())) |> ignore
-                                        elif idle then
-                                            JsHeap.call1 cb (JsHeap.globalThis()) (idleDeadline()) |> ignore
-                                        else
-                                            let len = if usable args then JsHeap.arrayLength args else 0L
-                                            if len <= 0L then
-                                                JsHeap.call0 cb (JsHeap.globalThis()) |> ignore
-                                            elif len = 1L then
-                                                JsHeap.call1 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) |> ignore
-                                            elif len = 2L then
-                                                JsHeap.call2 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) |> ignore
-                                            elif len = 3L then
-                                                JsHeap.call3 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) |> ignore
-                                            elif len = 4L then
-                                                JsHeap.call4 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) |> ignore
-                                            else
-                                                JsHeap.call5 cb (JsHeap.globalThis()) (JsHeap.arrayGetIndex args 0L) (JsHeap.arrayGetIndex args 1L) (JsHeap.arrayGetIndex args 2L) (JsHeap.arrayGetIndex args 3L) (JsHeap.arrayGetIndex args 4L) |> ignore
-                                        HostTimer.callbackLeave anyId |> ignore
-                                        let drainedMicrotasks = drainMicrotasksUnlessHostAsyncReady()
-                                        if drainedMicrotasks > 0L then
-                                            ran <- ran + drainedMicrotasks
-                                        ran <- ran + 1L
-                                        didRun <- true
-                                else
-                                    putById (callbacks()) anyId (JsHeap.undefined())
-                                    putById (argLists()) anyId (JsHeap.undefined())
-                                    putById (times()) anyId (JsHeap.undefined())
-                                    putById (repeats()) anyId (JsHeap.undefined())
-                                    putById (rafs()) anyId (JsHeap.undefined())
-                                    putById (idles()) anyId (JsHeap.undefined())
-                                    putById (delays()) anyId (JsHeap.undefined())
-                                    HostTimer.clearTimer anyId |> ignore
+                                let ranNow = runDueTimer anyId
+                                if ranNow > 0L then
+                                    ran <- ran + ranNow
+                                    didRun <- true
 
                         if ran >= maxTasks || not (withinBudget()) then
                             keepGoing <- false
@@ -434,7 +395,16 @@ let timerTickQuotation : Expr<JsHeap.Value> =
         let runFor = HostTimer.runForCallback()
         if JsHeap.kind runFor = JsHeap.ValueKind.function_ then
             // Frame/control pumps call this repeatedly; do not sleep for future timers here.
-            JsHeap.call1 runFor (JsHeap.undefined()) (JsHeap.int (HostTimer.eventLoopBudgetMs()))
+            JsHeap.call2 runFor (JsHeap.undefined()) (JsHeap.int (HostTimer.eventLoopBudgetMs())) (JsHeap.undefined())
+        else
+            JsHeap.int 0L
+    @>
+
+let timerBrowserTaskTickQuotation : Expr<JsHeap.Value> =
+    <@
+        let runFor = HostTimer.runForCallback()
+        if JsHeap.kind runFor = JsHeap.ValueKind.function_ then
+            JsHeap.call2 runFor (JsHeap.undefined()) (JsHeap.int (HostTimer.eventLoopBudgetMs())) (JsHeap.int 3L)
         else
             JsHeap.int 0L
     @>

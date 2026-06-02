@@ -3666,12 +3666,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 let source = ensureGlobalAliases()
                 let setTimeoutFn = JsHeap.get source (JsHeap.nameLiteral "setTimeout")
                 if JsHeap.kind setTimeoutFn = JsHeap.ValueKind.function_ then
-                    JsHeap.call2
-                        setTimeoutFn
-                        source
-                        (JsHeap.functionValue drainMediaSourceOpenQueue (JsHeap.nameLiteral "MediaSource.drainOpenQueue"))
-                        (JsHeap.int 0L)
-                    |> ignore
+                    let timerId =
+                        JsHeap.call2
+                            setTimeoutFn
+                            source
+                            (JsHeap.functionValue drainMediaSourceOpenQueue (JsHeap.nameLiteral "MediaSource.drainOpenQueue"))
+                            (JsHeap.int 0L)
+                    if JsHeap.kind timerId = JsHeap.ValueKind.number then
+                        HostTimer.armTimer (JsHeap.intValue timerId) (HostTimer.nowMs()) 3L |> ignore
                 else
                     HostTimer.enqueueMicrotask
                         (JsHeap.functionValue drainMediaSourceOpenQueue (JsHeap.nameLiteral "MediaSource.drainOpenQueue"))
