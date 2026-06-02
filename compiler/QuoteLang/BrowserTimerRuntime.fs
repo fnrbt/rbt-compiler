@@ -334,7 +334,7 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                         ran <- ran + drainedBeforeTimers
                     if ran >= maxTasks || not (withinBudget()) then
                         keepGoing <- false
-                    elif HostTimer.asyncReady() > 0L then
+                    elif preferredKind < 0L && HostTimer.asyncReady() > 0L then
                         keepGoing <- false
                     else
                         let mutable didRun = false
@@ -363,7 +363,7 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                         if ran >= maxTasks || not (withinBudget()) then
                             keepGoing <- false
                         elif didRun then
-                            if HostTimer.asyncReady() > 0L then
+                            if preferredKind < 0L && HostTimer.asyncReady() > 0L then
                                 keepGoing <- false
                             elif not (withinBudget()) then
                                 keepGoing <- false
