@@ -5500,6 +5500,7 @@ let private compileNamedWriteWord (jit: JitCompiler) =
 ///   <ic_slot_addr: 8 bytes>
 let private compileNamedWriteICWord (jit: JitCompiler) =
     let buf = CodeBuffer()
+    let ownDynMapICGuardId = int32 Js.Runtime.Context.ICGuardSentinel.OwnDynMapEntry
     let emitClearComputedWriteState () =
         buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
         buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
@@ -5540,13 +5541,20 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.jneRel32 0)
     let jneShapeMissPatch = buf.Position - 4
 
-    // --- ProtoValidity must be zero (own property). ---
+    // --- ProtoValidity selects an own shape slot or own dynamic-map bucket. ---
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 20)
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
-    buf.Emit(X64.jneRel32 0)
-    let jneInheritedPatch = buf.Position - 4
+    buf.Emit(X64.jeRel32 0)
+    let jeOwnShapePatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.R11 ownDynMapICGuardId)
+    buf.Emit(X64.jeRel32 0)
+    let jeOwnDynMapPatch = buf.Position - 4
+    buf.Emit(X64.jmpRel32 0)
+    let jmpInheritedPatch = buf.Position - 4
 
     // --- Hit: store value to props + (byteOffset - 4). ---
+    let ownShapeHitPos = buf.Position
+    patchRel32 buf jeOwnShapePatch ownShapeHitPos
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 16)         // old object byteOffset = 8 + slot*4
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)          // Props ref
     buf.Emit(X64.addRegReg Reg.RAX Reg.R14)               // props abs
@@ -5557,12 +5565,44 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
 
+    // --- Own dynamic-map hit: validate the cached bucket and descriptor flags,
+    // then store through a barrier-aware helper. On miss, resume the semantic
+    // setter with the rooted receiver/value reloaded from the value stack.
+    let ownDynMapHitPos = buf.Position
+    patchRel32 buf jeOwnDynMapPatch ownDynMapHitPos
+    buf.Emit(X64.subImm32 Reg.RSP 16)
+    buf.Emit(movMemReg Reg.RSP Reg.R9)
+    buf.Emit(movMemDisp8Reg Reg.RSP 8y Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSI Reg.R9)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 16 3 "ic_try_set_own_dynmap"
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    buf.Emit(X64.jeRel32 0)
+    let jeDynMapMissPatch = buf.Position - 4
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 8y)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    let dynMapMissPos = buf.Position
+    patchRel32 buf jeDynMapMissPatch dynMapMissPos
+    buf.Emit(movRegMem Reg.R9 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 8y)
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 8y)
+    buf.Emit(X64.jmpRel32 0)
+    let jmpDynMapMissSlowPatch = buf.Position - 4
+
     // --- Slow path: call baseline_named_set just like the non-IC word. ---
     let slowPos = buf.Position
     patchRel32 buf jneNonHeapPatch slowPos
     patchRel32 buf jneNonOrdinaryHeapPatch slowPos
     patchRel32 buf jneShapeMissPatch slowPos
-    patchRel32 buf jneInheritedPatch slowPos
+    patchRel32 buf jmpInheritedPatch slowPos
+    patchRel32 buf jmpDynMapMissSlowPatch slowPos
 
     // Load name_str from name table for the builtin call.
     buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
