@@ -8153,6 +8153,8 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
     let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))
     let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
     let quot = <@
         fun (obj: int64) (key: int64) ->
             let nativeScratchRootAddr (slot: int64) =
@@ -8231,6 +8233,94 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                     tag
             let extend32 (raw: int64) =
                 if (raw &&& 0x80000000L) <> 0L then raw ||| 0xFFFFFFFF00000000L else raw
+            let isNumericDescriptorName (bits: int64) =
+                let live = normalizeHeapBits bits
+                if live = 0L || (live &&& 7L) <> 0L then
+                    1L
+                else
+                    let abs = toAbsolute (int32 live)
+                    if (int64 (load32i abs) &&& 0xFFL) <> 1L then
+                        1L
+                    else
+                        let s = Str.open_ (int32 live)
+                        let len = Str.length s
+                        let mutable i = 0L
+                        let mutable numeric = if len > 0L then 1L else 0L
+                        while i < len && numeric <> 0L do
+                            let ch = Str.get s i
+                            if ch < 48L || ch > 57L then numeric <- 0L
+                            i <- i + 1L
+                        numeric
+            let shapeHasNumericDescriptor (shapeId: int64) =
+                let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                if shapeTableBase = 0L then
+                    1L
+                else
+                    let mutable blk = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
+                    let propCount = int64 (Shape.propCountPtr blk |> deref)
+                    let mutable j = 0L
+                    let mutable bj = 0L
+                    let mutable hasNumeric = 0L
+                    while j < propCount && hasNumeric = 0L do
+                        if bj >= int64 Sizes.ShapePropsPerBlock then
+                            let nextBlk = Shape.nextBlockPtr blk |> deref
+                            if nextBlk = 0L then
+                                hasNumeric <- 1L
+                            else
+                                blk <- Shape.header nextBlk
+                                bj <- 0L
+                        else
+                            let desc = Shape.propPtr blk bj
+                            let nameBits = extend32 (int64 (ShapeProp.nameStrPtr desc |> deref))
+                            if isNumericDescriptorName nameBits <> 0L then hasNumeric <- 1L
+                            bj <- bj + 1L
+                            j <- j + 1L
+                    hasNumeric
+            let ordinaryNumericMissCanSkipNamedLookup (objBits: int64) =
+                if (objBits &&& 7L) <> 0L || objBits = 0L then
+                    0L
+                else
+                    let mutable cur = objBits
+                    let mutable safe = 1L
+                    let mutable doneWalking = 0L
+                    let mutable guard = 0L
+                    while safe <> 0L && doneWalking = 0L && guard < 256L do
+                        guard <- guard + 1L
+                        if (cur &&& 7L) <> 0L || cur = 0L then
+                            doneWalking <- 1L
+                        else
+                            let mutable curAbs = toAbsolute (int32 cur)
+                            let mutable tag = int64 (load32i curAbs) &&& 0xFFL
+                            while tag = 7L do
+                                cur <- int64 (load32i (curAbs + 4L))
+                                curAbs <- toAbsolute (int32 cur)
+                                tag <- int64 (load32i curAbs) &&& 0xFFL
+                            if tag <> 2L then
+                                safe <- 0L
+                            else
+                                let hdr = JsObject.header curAbs
+                                let dynRaw = extend32 (int64 (((JsObject.dynMapSlot hdr) .*-> fun s -> s.Value) |> deref))
+                                if dynRaw <> 0L then
+                                    safe <- 0L
+                                else
+                                    let shapeId = int64 (JsObject.shapeId hdr)
+                                    if shapeHasNumericDescriptor shapeId <> 0L then
+                                        safe <- 0L
+                                    else
+                                        let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
+                                        let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
+                                        let shapeFlags = int64 (Shape.flagsPtr shapeHdr |> deref)
+                                        if (shapeFlags &&& 1L) = 0L then
+                                            doneWalking <- 1L
+                                        elif JsObject.publicSlotCapacity hdr <= 0L then
+                                            doneWalking <- 1L
+                                        else
+                                            let protoBits = extend32 (int64 (((JsObject.slotPtr hdr 0L) .*-> fun s -> s.Value) |> deref))
+                                            if (protoBits &&& 7L) <> 0L || protoBits = 0L then
+                                                doneWalking <- 1L
+                                            else
+                                                cur <- protoBits
+                    if safe <> 0L && guard < 256L then 1L else 0L
             let isLengthString (bits: int64) =
                 let s = Str.open_ (int32 bits)
                 Str.length s = 6L &&
@@ -8360,6 +8450,8 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                     let typedResult = tryTypedArrayElement obj (key >>> 3)
                     if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                         typedResult
+                    elif ordinaryNumericMissCanSkipNamedLookup obj <> 0L then
+                        3L
                     else
                         let rootObj = nativeScratchRootAddr 0L
                         let rootKey = nativeScratchRootAddr 1L
@@ -8451,6 +8543,8 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                         let objTag = objectHeapTag obj
                         if objTag = 4L then
                             arr_get obj keySmi
+                        elif ordinaryNumericMissCanSkipNamedLookup obj <> 0L then
+                            3L
                         else
                             let rootObj = nativeScratchRootAddr 0L
                             let rootKey = nativeScratchRootAddr 1L
