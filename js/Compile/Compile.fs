@@ -10240,6 +10240,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjDictInsertBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjDynMapGetBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjDynMapSetBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjDynMapGetFlagsBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjDynMapSetFlagsBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjDynMapLiveCountBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjDynMapEntryAtBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetShapeChainBuiltin ctxAddr) 4 |> ignore

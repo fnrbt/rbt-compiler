@@ -182,9 +182,10 @@ type JsObjectSlot =
 type JsPropsArrayHeader =
     val mutable Packed: uint32      // [tag:8|magic:8|capacity:16]
 
-/// Per-object dynamic-property map: [packed][reserved][reserved][countSmi][capacitySmi][buckets*].
+/// Per-object dynamic-property map: [packed][liveCountSmi][flags*][countSmi][capacitySmi][buckets*].
 /// Heap tag = DynMapTag (9). Buckets points at a GC-managed JS array buffer whose
-/// even slots are key strings and odd slots are values.
+/// even slots are key strings and odd slots are values. Flags is an optional
+/// GC-managed JS array with one tagged-smi descriptor flag value per bucket.
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsDynMapHeader =
     val mutable Packed: uint32
@@ -439,6 +440,7 @@ module Offsets =
     // Dynamic-property side map. Offsets derive from JsDynMapHeader.
     let DynMapTag = 9L
     let DynMapSize = int64 (Marshal.SizeOf<JsDynMapHeader>())
+    let DynMapFlags = int64 (Marshal.OffsetOf<JsDynMapHeader>("Reserved1"))
     let DynMapCountSmi = int64 (Marshal.OffsetOf<JsDynMapHeader>("CountSmi"))
     let DynMapCapacitySmi = int64 (Marshal.OffsetOf<JsDynMapHeader>("CapacitySmi"))
     let DynMapBuckets = int64 (Marshal.OffsetOf<JsDynMapHeader>("Buckets"))
@@ -494,6 +496,8 @@ module JsDynMap =
         hdr .*-> fun h -> h.CountSmi
     let inline capacitySmiPtr (hdr: Ptr<JsDynMapHeader>) : Ptr<int32> =
         hdr .*-> fun h -> h.CapacitySmi
+    let inline flagsPtr (hdr: Ptr<JsDynMapHeader>) : Ptr<int32> =
+        hdr .*-> fun h -> h.Reserved1
     let inline bucketsPtr (hdr: Ptr<JsDynMapHeader>) : Ptr<int32> =
         hdr .*-> fun h -> h.Buckets
 

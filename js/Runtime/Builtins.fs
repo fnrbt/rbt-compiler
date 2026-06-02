@@ -548,6 +548,7 @@ let tryGetPropertyNameByHash (hash: int64) : string option =
 /// Forward stub: the per-object dynamic-map lookup. Declared here (before
 /// ic_slow_get) so the named-read slow path can fall back to the dynamic map.
 let objDynMapGet (obj: int64) (nameStr: int64) : int64 = builtinStub "objDynMapGet"
+let objDynMapGetFlags (obj: int64) (nameStr: int64) : int64 = builtinStub "objDynMapGetFlags"
 let objGetShapeOwn (startAbs: int64) (nameHash: int64) (receiver: int64) (nameStr: int64) : int64 = builtinStub "objGetShapeOwn"
 let objSetNamedObjectProp (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectProp"
 let obj_create (proto: int64) : int64 = builtinStub "obj_create"
@@ -1894,7 +1895,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let smallArrayCompanionOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsArrayHeader>("Companion"))
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let dynMapSize = (Js.QuoteLang.TypedPtr.Offsets.DynMapSize + 7L) &&& ~~~7L
-    let dynMapBucketsOff = Js.QuoteLang.TypedPtr.Offsets.DynMapBuckets
+    let dynMapFlagsOff = Js.QuoteLang.TypedPtr.Offsets.DynMapFlags
     let quot = <@
         fun (_currentRbp: int64) (_currentRsp: int64) ->
             let youngFromBase = load64i (ctxAddr + youngFromBaseOffset)
@@ -2026,8 +2027,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         startOff <- 4L
                         scanCount <- slotCount
                     elif tag = dynMapTag then
-                        startOff <- dynMapBucketsOff
-                        scanCount <- 1L
+                        // Scan optional flags array, count/capacity smis, and buckets ref.
+                        startOff <- dynMapFlagsOff
+                        scanCount <- 4L
                     let mutable i = 0L
                     while i < scanCount do
                         rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + startOff + i * 4L)
@@ -2294,6 +2296,7 @@ let createAddPropDescBuiltin () : Builtin =
 // amortized instead of allocating an O(N)-copy shape. See createObjDict*Builtin.
 let objDictInsert (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objDictInsert"
 let objDynMapSet (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objDynMapSet"
+let objDynMapSetFlags (obj: int64) (nameStr: int64) (flags: int64) : int64 = builtinStub "objDynMapSetFlags"
 let objDynMapLiveCount (obj: int64) : int64 = builtinStub "objDynMapLiveCount"
 let objDynMapEntryAt (obj: int64) (n: int64) (wantValue: int64) : int64 = builtinStub "objDynMapEntryAt"
 let objSetComputedKey (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetComputedKey"
@@ -3019,6 +3022,8 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDictInsert @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapGet @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapSet @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapGetFlags @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapSetFlags @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapLiveCount @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapEntryAt @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetComputedKey @>)
@@ -3593,6 +3598,8 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
             let extend32 (raw: int64) =
                 if (raw &&& 0x80000000L) <> 0L then raw ||| 0xFFFFFFFF00000000L else raw
 
+            let prototypeName = int64 (Str.literal "prototype")
+
             let getOwnObjectPropByHash (objAbs: int64) (propHash: int64) =
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 let shapeId = int64 (load32i(objAbs + 4L))
@@ -3614,6 +3621,11 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                         found <- 1L
                     bj <- bj + 1L
                     pi <- pi + 1L
+                if found = 0L && propHash = prototypeHash then
+                    let mapValue = objDynMapGet (objAbs - QMarkers.heapBase()) prototypeName
+                    if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
+                        value <- mapValue
+                        found <- 1L
                 store64i(ctxAddr + propertyLookupFoundOffset) found |> ignore
                 value
 
@@ -3738,6 +3750,8 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                                 patchedPrototype <- 1L
                             pbj <- pbj + 1L
                             pi <- pi + 1L
+                        if patchedPrototype = 0L then
+                            objDynMapSet companionLive prototypeName liveProtoObj |> ignore
                     store64i(ctxAddr + prototypeRootOffset) 0L |> ignore
                     liveProtoObj
                 else
@@ -3812,7 +3826,6 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                         companionLiveAbs <- companionLive + hb
                         companionLiveTag <- int64 (load32i companionLiveAbs) &&& 0xFFL
                     if companionLiveTag = 2L then
-                        let prototypeName = int64 (Str.literal "prototype")
                         let shapeTableBase2 = load64i(ctxAddr + shapeTableOffset)
                         let companionShapeId = int64 (load32i(companionLiveAbs + 4L))
                         let companionDescHdr = shapeTableBase2 + (companionShapeId >>> 8) * shapeDescSize
@@ -5269,6 +5282,7 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                 let mutable cap = (int64 ((dictHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                 let count = (int64 ((dictHdr .*-> fun h -> h.CountSmi) |> deref)) >>> 3
                 let mutable liveCount = (int64 ((dictHdr .*-> fun h -> h.Reserved0) |> deref)) >>> 3
+                let mutable flagsRef = int64 ((dictHdr .*-> fun h -> h.Reserved1) |> deref)
                 let mutable bucketsAbs = Arr.open_ ((dictHdr .*-> fun h -> h.Buckets) |> deref)
                 let s = Str.open_ (int32 nameStr)
                 let n = Str.length s
@@ -5347,11 +5361,43 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         let nend = newBucketsAbs + ndataOff + nnb * 4L
                         store64i(ctxAddr + allocPtrOffset) ((nend + 7L) &&& -8L) |> ignore
                         let newMask = newCap - 1L
+                        let oldFlagsAbs =
+                            if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
+                                Arr.open_ (int32 flagsRef)
+                            else
+                                0L
+                        let newFlagsRef =
+                            if oldFlagsAbs <> 0L then
+                                let flagsAbs = load64i(ctxAddr + allocPtrOffset)
+                                let flagsDataOff =
+                                    if newCap <= 65534L then
+                                        store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (newCap <<< 16))) |> ignore
+                                        store32i (flagsAbs + smallBucketCompanionOff) (int32 ((newCap <<< 3) ||| 1L)) |> ignore
+                                        smallBucketDataOff
+                                    else
+                                        store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
+                                        store32i (flagsAbs + largeBucketLengthOff) (int32 newCap) |> ignore
+                                        store32i (flagsAbs + largeBucketCapacityOff) (int32 newCap) |> ignore
+                                        store32i (flagsAbs + largeBucketMapRefOff) 0 |> ignore
+                                        largeBucketDataOff
+                                let mutable fi = 0L
+                                while fi < newCap do
+                                    store32i (flagsAbs + flagsDataOff + fi * 4L) 0 |> ignore
+                                    fi <- fi + 1L
+                                let flagsEnd = flagsAbs + flagsDataOff + newCap * 4L
+                                store64i(ctxAddr + allocPtrOffset) ((flagsEnd + 7L) &&& -8L) |> ignore
+                                flagsAbs - hb
+                            else
+                                0L
+                        let newFlagsAbs =
+                            if newFlagsRef <> 0L then Arr.open_ (int32 newFlagsRef) else 0L
                         let mutable bi = 0L
                         while bi < cap do
                             let k = int64 (Arr.get bucketsAbs (bi * 2L))
                             if k <> 0L then
                                 let v = int64 (Arr.get bucketsAbs (bi * 2L + 1L))
+                                let flagValue =
+                                    if oldFlagsAbs <> 0L then Arr.get oldFlagsAbs bi else 0
                                 let ks = Str.open_ (int32 k)
                                 let kn = Str.length ks
                                 let mutable kh = ~~~0x340d631b7bdddcdaL
@@ -5365,12 +5411,18 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                                     if int64 (Arr.get newBucketsAbs (kidx * 2L)) = 0L then
                                         Arr.set newBucketsAbs (kidx * 2L) (int32 k)
                                         Arr.set newBucketsAbs (kidx * 2L + 1L) (int32 v)
+                                        if newFlagsAbs <> 0L then
+                                            Arr.set newFlagsAbs kidx flagValue
                                         placingR <- 0L
                                     else
                                         kidx <- (kidx + 1L) &&& newMask
                             bi <- bi + 1L
                         writeBarrier dictHdr (newBucketsAbs - hb)
                         (dictHdr .*-> fun h -> h.Buckets) *<- int32 (newBucketsAbs - hb)
+                        if newFlagsRef <> 0L then
+                            writeBarrier dictHdr newFlagsRef
+                            (dictHdr .*-> fun h -> h.Reserved1) *<- int32 newFlagsRef
+                            flagsRef <- newFlagsRef
                         (dictHdr .*-> fun h -> h.CapacitySmi) *<- int32 ((newCap <<< 3) ||| 1L)
                         bucketsAbs <- newBucketsAbs
                         cap <- newCap
@@ -5833,6 +5885,138 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "objDynMapSet" quot.Raw
 
+let createObjDynMapGetFlagsBuiltin (ctxAddr: int64) : Builtin =
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
+    let quot = <@
+        fun (obj: int64) (nameStr: int64) ->
+            objDynMapGet obj nameStr |> ignore
+            if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
+                -1L
+            else
+                let hb = load64i(ctxAddr + heapBaseOffset)
+                let mutable abs = obj + hb
+                let mutable t = int64 (load32i abs) &&& 0xFFL
+                while t = 7L do
+                    abs <- int64 (load32i(abs + 4L)) + hb
+                    t <- int64 (load32i abs) &&& 0xFFL
+                let gc = (int64 (load32i abs) >>> 16) &&& 0xFFFFL
+                let mutable mapRef = 0L
+                if t = 2L then
+                    let objHdr = ptr<JsObjectHeader> abs
+                    mapRef <- int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                elif t = 4L && gc = 0xFFFFL then
+                    let arrHdr = ptr<JsLargeArrayHeader> abs
+                    mapRef <- int64 ((arrHdr .*-> fun h -> h.MapRef) |> deref)
+                if mapRef = 0L || (mapRef &&& 7L) <> 0L then
+                    7L
+                else
+                    let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                    let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                    if mapTag <> dynMapTag then
+                        7L
+                    else
+                        let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
+                        let pairIndex = load64i dynMapGetLastPairIndexCounterAddr
+                        let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                        if flagsRef = 0L || (flagsRef &&& 7L) <> 0L || pairIndex < 0L || pairIndex >= cap * 2L then
+                            7L
+                        else
+                            let flagsAbs = Arr.open_ (int32 flagsRef)
+                            let encoded = int64 (Arr.get flagsAbs (pairIndex / 2L))
+                            if encoded = 0L then
+                                7L
+                            elif (encoded &&& 7L) = 1L then
+                                (encoded >>> 3) &&& 0x7FL
+                            else
+                                encoded &&& 0x7FL
+    @>
+    defineBuiltin "objDynMapGetFlags" quot.Raw
+
+let createObjDynMapSetFlagsBuiltin (ctxAddr: int64) : Builtin =
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let allocPtrOffset = 0L
+    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
+    let smallArrayDataOff = int64 (Marshal.SizeOf<Js.QuoteLang.TypedPtr.JsArrayHeader>())
+    let smallArrayCompanionOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsArrayHeader>("Companion"))
+    let largeArrayDataOff = int64 (Marshal.SizeOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>())
+    let largeArrayLengthOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("Length"))
+    let largeArrayCapacityOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("Capacity"))
+    let largeArrayMapRefOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("MapRef"))
+    let quot = <@
+        fun (obj: int64) (nameStr: int64) (flags: int64) ->
+            let rawFlagsArg =
+                if (flags &&& 7L) = 1L then flags >>> 3
+                else flags
+            let desiredFlags = rawFlagsArg &&& 0x7FL
+            objDynMapGet obj nameStr |> ignore
+            if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
+                0L
+            else
+                let hb = load64i(ctxAddr + heapBaseOffset)
+                let mutable abs = obj + hb
+                let mutable t = int64 (load32i abs) &&& 0xFFL
+                while t = 7L do
+                    abs <- int64 (load32i(abs + 4L)) + hb
+                    t <- int64 (load32i abs) &&& 0xFFL
+                let gc = (int64 (load32i abs) >>> 16) &&& 0xFFFFL
+                let mutable mapRef = 0L
+                if t = 2L then
+                    let objHdr = ptr<JsObjectHeader> abs
+                    mapRef <- int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                elif t = 4L && gc = 0xFFFFL then
+                    let arrHdr = ptr<JsLargeArrayHeader> abs
+                    mapRef <- int64 ((arrHdr .*-> fun h -> h.MapRef) |> deref)
+                if mapRef = 0L || (mapRef &&& 7L) <> 0L then
+                    0L
+                else
+                    let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                    let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                    if mapTag <> dynMapTag then
+                        0L
+                    else
+                        let pairIndex = load64i dynMapGetLastPairIndexCounterAddr
+                        let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                        if pairIndex < 0L || pairIndex >= cap * 2L then
+                            0L
+                        else
+                            let mutable flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
+                            if desiredFlags <> 7L && (flagsRef = 0L || (flagsRef &&& 7L) <> 0L) then
+                                let flagsAbs = load64i(ctxAddr + allocPtrOffset)
+                                let flagsDataOff =
+                                    if cap <= 65534L then
+                                        store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (cap <<< 16))) |> ignore
+                                        store32i (flagsAbs + smallArrayCompanionOff) (int32 ((cap <<< 3) ||| 1L)) |> ignore
+                                        smallArrayDataOff
+                                    else
+                                        store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
+                                        store32i (flagsAbs + largeArrayLengthOff) (int32 cap) |> ignore
+                                        store32i (flagsAbs + largeArrayCapacityOff) (int32 cap) |> ignore
+                                        store32i (flagsAbs + largeArrayMapRefOff) 0 |> ignore
+                                        largeArrayDataOff
+                                let mutable zi = 0L
+                                while zi < cap do
+                                    store32i (flagsAbs + flagsDataOff + zi * 4L) 0 |> ignore
+                                    zi <- zi + 1L
+                                let flagsEnd = flagsAbs + flagsDataOff + cap * 4L
+                                store64i(ctxAddr + allocPtrOffset) ((flagsEnd + 7L) &&& -8L) |> ignore
+                                flagsRef <- flagsAbs - hb
+                                writeBarrier mapHdr flagsRef
+                                (mapHdr .*-> fun h -> h.Reserved1) *<- int32 flagsRef
+                            if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
+                                let flagsAbs = Arr.open_ (int32 flagsRef)
+                                let encoded =
+                                    if desiredFlags = 7L then 0
+                                    else int32 ((desiredFlags <<< 3) ||| 1L)
+                                Arr.set flagsAbs (pairIndex / 2L) encoded
+                            1L
+    @>
+    defineBuiltin "objDynMapSetFlags" quot.Raw
+
 // Number of live (non-deleted) keys in the object's per-object dynamic map (0 if none).
 // Shared by the enumeration/query builtins so they can size result arrays.
 let createObjDynMapLiveCountBuiltin (ctxAddr: int64) : Builtin =
@@ -5871,7 +6055,8 @@ let createObjDynMapLiveCountBuiltin (ctxAddr: int64) : Builtin =
     defineBuiltin "objDynMapLiveCount" quot.Raw
 
 // Return the n-th live entry of the object's dynamic map: the key string bits when
-// wantValue=0, the value when wantValue<>0. Bucket (hash) order — shape-then-map v1.
+// wantValue=0, the value when wantValue=1, and raw descriptor flags when wantValue=2.
+// Bucket (hash) order — shape-then-map v1.
 // Returns 0 if n is out of range / no map.
 let createObjDynMapEntryAtBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
@@ -5906,6 +6091,9 @@ let createObjDynMapEntryAtBuiltin (ctxAddr: int64) : Builtin =
                     else
                         let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                         let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                        let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
+                        let flagsAbs =
+                            if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then Arr.open_ (int32 flagsRef) else 0L
                         let mutable idx = 0L
                         let mutable live = 0L
                         let mutable result = 0L
@@ -5915,7 +6103,15 @@ let createObjDynMapEntryAtBuiltin (ctxAddr: int64) : Builtin =
                             let v = int64 (Arr.get bucketsAbs (idx * 2L + 1L))
                             if k <> 0L && v <> 7L then
                                 if live = n then
-                                    result <- (if wantValue <> 0L then v else k)
+                                    if wantValue = 2L then
+                                        let encoded =
+                                            if flagsAbs <> 0L then int64 (Arr.get flagsAbs idx) else 0L
+                                        result <-
+                                            if encoded = 0L then 7L
+                                            elif (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
+                                            else encoded &&& 0x7FL
+                                    else
+                                        result <- (if wantValue <> 0L then v else k)
                                     searching <- 0L
                                 else
                                     live <- live + 1L
@@ -8997,6 +9193,32 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                         Str.get s 7L = 0x5FL &&
                         Str.get s 8L = 0x5FL
 
+            let isFunctionPrototypeName (nameStr: int32) =
+                let mutable nameBits = int64 nameStr
+                if (nameBits &&& 7L) <> 0L || nameBits = 0L then
+                    false
+                else
+                    let mutable abs = nameBits + QMarkers.heapBase()
+                    let mutable heapTag = load8i abs
+                    while heapTag = 7L do
+                        nameBits <- int64 (load32i(abs + 4L))
+                        abs <- nameBits + QMarkers.heapBase()
+                        heapTag <- load8i abs
+                    if heapTag <> 1L then
+                        false
+                    else
+                        let s = Str.open_ (int32 nameBits)
+                        Str.length s = 9L &&
+                        Str.get s 0L = 0x70L &&
+                        Str.get s 1L = 0x72L &&
+                        Str.get s 2L = 0x6FL &&
+                        Str.get s 3L = 0x74L &&
+                        Str.get s 4L = 0x6FL &&
+                        Str.get s 5L = 0x74L &&
+                        Str.get s 6L = 0x79L &&
+                        Str.get s 7L = 0x70L &&
+                        Str.get s 8L = 0x65L
+
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
                 let mutable absPtr = obj + QMarkers.heapBase()
@@ -9034,6 +9256,8 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                         let mutable j0 = 0L
                         let mutable i0 = 0L
                         let mutable keyCount = 0L
+                        let mutable shapeHasFunctionPrototype = 0L
+                        let mutable shapeFunctionPrototypeKey = 0
                         while i0 < propCount do
                             if j0 >= maxPB then
                                 blk0 <- load64i(blk0 + shapeHeaderSize + maxPB * propDescSize)
@@ -9052,6 +9276,9 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                                not (isSymbolName ns0) &&
                                not (isHiddenAccessorName ns0) &&
                                not (fromFunction && isFunctionInternalProtoName ns0) then
+                                if fromFunction && isFunctionPrototypeName ns0 then
+                                    shapeHasFunctionPrototype <- 1L
+                                    shapeFunctionPrototypeKey <- ns0
                                 keyCount <- keyCount + 1L
                             j0 <- j0 + 1L
                             i0 <- i0 + 1L
@@ -9059,6 +9286,16 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                         // after shape props (shape-then-map).
                         let mapCount =
                             if heapTag = 2L || fromFunction then objDynMapLiveCount actualObj else 0L
+                        let mutable functionPrototypeFirst = shapeHasFunctionPrototype
+                        let mutable functionPrototypeKey = shapeFunctionPrototypeKey
+                        if fromFunction && functionPrototypeFirst = 0L then
+                            let mutable scanMi = 0L
+                            while scanMi < mapCount && functionPrototypeFirst = 0L do
+                                let mk = int32 (objDynMapEntryAt actualObj scanMi 0L)
+                                if isFunctionPrototypeName mk then
+                                    functionPrototypeFirst <- 1L
+                                    functionPrototypeKey <- mk
+                                scanMi <- scanMi + 1L
                         let arr = Arr.create (keyCount + mapCount)
                         let arrVal = Arr.finish arr
                         // Second pass: collect non-symbol property names
@@ -9066,6 +9303,9 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                         let mutable j = 0L
                         let mutable i = 0L
                         let mutable ki = 0L
+                        if functionPrototypeFirst <> 0L then
+                            Arr.set arr ki functionPrototypeKey
+                            ki <- ki + 1L
                         while i < propCount do
                             if j >= maxPB then
                                 blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
@@ -9083,7 +9323,8 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                             if (slotVal <> 7L || hasAccessor) &&
                                not (isSymbolName nameStr) &&
                                not (isHiddenAccessorName nameStr) &&
-                               not (fromFunction && isFunctionInternalProtoName nameStr) then
+                               not (fromFunction && isFunctionInternalProtoName nameStr) &&
+                               not (functionPrototypeFirst <> 0L && isFunctionPrototypeName nameStr) then
                                 Arr.set arr ki nameStr
                                 ki <- ki + 1L
                             j <- j + 1L
@@ -9091,8 +9332,10 @@ let createObjKeysBuiltin (ctxAddr: int64) : Builtin =
                         // Append dynamic-map keys.
                         let mutable mi = 0L
                         while mi < mapCount do
-                            Arr.set arr ki (int32 (objDynMapEntryAt actualObj mi 0L))
-                            ki <- ki + 1L
+                            let mapKey = int32 (objDynMapEntryAt actualObj mi 0L)
+                            if not (functionPrototypeFirst <> 0L && isFunctionPrototypeName mapKey) then
+                                Arr.set arr ki mapKey
+                                ki <- ki + 1L
                             mi <- mi + 1L
                         Arr.setLength arr ki
                         int64 arrVal
@@ -9295,24 +9538,35 @@ let createObjValuesBuiltin (ctxAddr: int64) : Builtin =
                     let mutable blk = descHdr
                     let mutable bj = 0L
                     let mutable i = 0L
+                    let mutable vi = 0L
                     while i < propCount do
                         if bj >= maxPB then
                             blk <- load64i(blk + shapeHeaderSize + maxPB * propDescSize)
                             bj <- 0L
                         let pd = blk + shapeHeaderSize + bj * propDescSize
-                        let slotIdx = (int64 (load32i(pd + descSlotIndexOffset))) &&& 0xFFFFL
-                        let value = load32i(int64 (load32i(absPtr + 8L)) + QMarkers.heapBase() + 4L + slotIdx * 4L)
-                        let arrNow = Arr.open_ arrVal
-                        Arr.set arrNow i value
+                        let rawSI = int64 (load32i(pd + descSlotIndexOffset))
+                        let slotIdx = rawSI &&& 0xFFFFL
+                        let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                        let isEnum =
+                            if (rawFlags &&& 0x80L) <> 0L then (rawFlags &&& 0x2L) <> 0L
+                            else true
+                        if isEnum then
+                            let value = load32i(int64 (load32i(absPtr + 8L)) + QMarkers.heapBase() + 4L + slotIdx * 4L)
+                            let arrNow = Arr.open_ arrVal
+                            Arr.set arrNow vi value
+                            vi <- vi + 1L
                         bj <- bj + 1L
                         i <- i + 1L
                     let mutable mvi = 0L
                     while mvi < mapCount do
-                        let arrNow = Arr.open_ arrVal
-                        Arr.set arrNow (propCount + mvi) (int32 (objDynMapEntryAt obj mvi 1L))
+                        let rawFlags = objDynMapEntryAt obj mvi 2L
+                        if (rawFlags &&& 0x2L) <> 0L then
+                            let arrNow = Arr.open_ arrVal
+                            Arr.set arrNow vi (int32 (objDynMapEntryAt obj mvi 1L))
+                            vi <- vi + 1L
                         mvi <- mvi + 1L
                     let arrNow = Arr.open_ arrVal
-                    Arr.setLength arrNow (propCount + mapCount)
+                    Arr.setLength arrNow vi
                     int64 arrVal
                 else int64 (Arr.finish (Arr.create 0L))
             else int64 (Arr.finish (Arr.create 0L))
@@ -9349,37 +9603,48 @@ let createObjEntriesBuiltin (ctxAddr: int64) : Builtin =
                     let mutable blk = descHdr
                     let mutable bj = 0L
                     let mutable i = 0L
+                    let mutable oi = 0L
                     while i < propCount do
                         if bj >= int64 Sizes.ShapePropsPerBlock then
                             blk <- Shape.nextBlockPtr blk |> deref |> Shape.header
                             bj <- 0L
                         let pd = Shape.propPtr blk bj
-                        let slotIdx = (int64 (ShapeProp.slotIndexPtr pd |> deref)) &&& 0xFFFFL
-                        let nameStr = ShapeProp.nameStrPtr pd |> deref
-                        let value = load32i(int64 (load32i(absPtr + 8L)) + QMarkers.heapBase() + 4L + slotIdx * 4L)
-                        let pair = Arr.create 2L
-                        Arr.set pair 0L nameStr
-                        Arr.set pair 1L value
-                        Arr.setLength pair 2L
-                        let pairVal = Arr.finish pair
-                        let outerNow = Arr.open_ outerVal
-                        Arr.set outerNow i pairVal
+                        let rawSI = int64 (ShapeProp.slotIndexPtr pd |> deref)
+                        let slotIdx = rawSI &&& 0xFFFFL
+                        let rawFlags = (rawSI >>> 16) &&& 0xFFL
+                        let isEnum =
+                            if (rawFlags &&& 0x80L) <> 0L then (rawFlags &&& 0x2L) <> 0L
+                            else true
+                        if isEnum then
+                            let nameStr = ShapeProp.nameStrPtr pd |> deref
+                            let value = load32i(int64 (load32i(absPtr + 8L)) + QMarkers.heapBase() + 4L + slotIdx * 4L)
+                            let pair = Arr.create 2L
+                            Arr.set pair 0L nameStr
+                            Arr.set pair 1L value
+                            Arr.setLength pair 2L
+                            let pairVal = Arr.finish pair
+                            let outerNow = Arr.open_ outerVal
+                            Arr.set outerNow oi pairVal
+                            oi <- oi + 1L
                         bj <- bj + 1L
                         i <- i + 1L
                     let mutable mei = 0L
                     while mei < mapCount do
-                        let mk = int32 (objDynMapEntryAt obj mei 0L)
-                        let mv = int32 (objDynMapEntryAt obj mei 1L)
-                        let pair = Arr.create 2L
-                        Arr.set pair 0L mk
-                        Arr.set pair 1L mv
-                        Arr.setLength pair 2L
-                        let pairVal = Arr.finish pair
-                        let outerNow = Arr.open_ outerVal
-                        Arr.set outerNow (propCount + mei) pairVal
+                        let rawFlags = objDynMapEntryAt obj mei 2L
+                        if (rawFlags &&& 0x2L) <> 0L then
+                            let mk = int32 (objDynMapEntryAt obj mei 0L)
+                            let mv = int32 (objDynMapEntryAt obj mei 1L)
+                            let pair = Arr.create 2L
+                            Arr.set pair 0L mk
+                            Arr.set pair 1L mv
+                            Arr.setLength pair 2L
+                            let pairVal = Arr.finish pair
+                            let outerNow = Arr.open_ outerVal
+                            Arr.set outerNow oi pairVal
+                            oi <- oi + 1L
                         mei <- mei + 1L
                     let outerNow = Arr.open_ outerVal
-                    Arr.setLength outerNow (propCount + mapCount)
+                    Arr.setLength outerNow oi
                     int64 outerVal
                 else int64 (Arr.finish (Arr.create 0L))
             else int64 (Arr.finish (Arr.create 0L))
@@ -9435,10 +9700,12 @@ let createObjAssignBuiltin (ctxAddr: int64) (objGetByNameAddr: int64) (objSetPro
                     let mapCount = objDynMapLiveCount source
                     let mutable mi = 0L
                     while mi < mapCount do
-                        let nameStr = objDynMapEntryAt source mi 0L
-                        let value = objDynMapEntryAt source mi 1L
-                        store64i computedFlagAddr 1L |> ignore
-                        callIndirect3 objSetPropAddr target nameStr value |> ignore
+                        let rawFlags = objDynMapEntryAt source mi 2L
+                        if (rawFlags &&& 0x2L) <> 0L then
+                            let nameStr = objDynMapEntryAt source mi 0L
+                            let value = objDynMapEntryAt source mi 1L
+                            store64i computedFlagAddr 1L |> ignore
+                            callIndirect3 objSetPropAddr target nameStr value |> ignore
                         mi <- mi + 1L
                 target
             else target
@@ -9586,6 +9853,7 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 i0 <- i0 + 1L
 
             if found = 0L then
+                objDynMapSetFlags (absPtr - QMarkers.heapBase()) liveNameStr desiredFlags |> ignore
                 3L
             elif foundEffectiveFlags = desiredFlags then
                 3L
@@ -9791,7 +10059,12 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
 
                         let _dynProbe = objDynMapGet liveObjOff liveNameStr
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
-                            int64 jsFalse
+                            if (descriptorFlags &&& 0x18L) = 0L then
+                                objDynMapSet liveObjOff liveNameStr value |> ignore
+                                objDynMapSetFlags liveObjOff liveNameStr descriptorFlags |> ignore
+                                int64 jsTrue
+                            else
+                                int64 jsFalse
                         else
                             let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                             let curShapeId = int64 (load32i(rawAbsPtr + 4L))
@@ -9823,6 +10096,11 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                                 scanI <- scanI + 1L
                             if found <> 0L then
                                 int64 jsFalse
+                            else
+                            if (descriptorFlags &&& 0x18L) = 0L && objDynMapLiveCount liveObjOff > 0L then
+                                objDynMapSet liveObjOff liveNameStr value |> ignore
+                                objDynMapSetFlags liveObjOff liveNameStr descriptorFlags |> ignore
+                                int64 jsTrue
                             else
                                 let mutable currentGlobalLiveOff = int64 (load32i(ctxAddr + globalThisOffset))
                                 if currentGlobalLiveOff <> 0L && (currentGlobalLiveOff &&& 7L) = 0L then
@@ -10211,8 +10489,8 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                         else
                             // Shape miss: a computed o[expr] key may live in the
                             // per-object dynamic map. Make hasOwnProperty / `in` see it.
-                            let _mapProbe = objDynMapGet obj liveNameStr
-                            if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then int64 (mkSmi 7)
+                            let mapFlags = objDynMapGetFlags obj liveNameStr
+                            if mapFlags >= 0L then int64 (mkSmi (int32 mapFlags))
                             else int64 (mkSmi (-1))
                     scanProps curBlk0 0L 0L
                 else
@@ -10372,7 +10650,8 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                 if foundFlags = -1L then
                     let mapValue = objDynMapGet targetObj liveNameStr
                     if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
-                        foundFlags <- 7L
+                        let mapFlags = objDynMapGetFlags targetObj liveNameStr
+                        foundFlags <- if mapFlags >= 0L then mapFlags else 7L
                         foundValue <- mapValue
                     else
                         ()
@@ -10707,6 +10986,7 @@ let createJsObjectDescriptorBuiltins
     let valueRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot3"))
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
+    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let propCountFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("PropCount"))
     let objectSizeFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
     let flagsFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
@@ -10834,6 +11114,10 @@ let createJsObjectDescriptorBuiltins
                             found <- 1L
                     bj <- bj + 1L
                     j <- j + 1L
+                if found = 0L then
+                    let mapValue = objDynMapGet (absPtr - QMarkers.heapBase()) lookupName
+                    if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
+                        foundValue <- mapValue
                 foundValue
 
         let readOwnPropertyFlagsRaw (targetObj: int64) (lookupName: int64) =
@@ -10912,6 +11196,10 @@ let createJsObjectDescriptorBuiltins
                             found <- 1L
                     bj <- bj + 1L
                     j <- j + 1L
+                if found = 0L then
+                    let mapFlags = objDynMapGetFlags (absPtr - QMarkers.heapBase()) lookupName
+                    if mapFlags >= 0L then
+                        foundFlags <- mapFlags
                 foundFlags
 
         let setOwnPropertyFlagsRaw (targetObj: int64) (lookupName: int64) (flags: int64) =
@@ -11048,6 +11336,8 @@ let createJsObjectDescriptorBuiltins
                         srcBj <- srcBj + 1L
                         dstBj <- dstBj + 1L
                     store32i(absPtr + 4L) (int32 newShapeId) |> ignore
+                else
+                    objDynMapSetFlags (absPtr - QMarkers.heapBase()) lookupName rawFlagsArg |> ignore
             targetObj
 
         let patchLastPropertyFlagsRaw (targetObj: int64) (flags: int64) =
@@ -13575,6 +13865,32 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                         Str.get s 7L = 0x5FL &&
                         Str.get s 8L = 0x5FL
 
+            let isFunctionPrototypeName (nameStr: int32) =
+                let mutable nameBits = int64 nameStr
+                if (nameBits &&& 7L) <> 0L || nameBits = 0L then
+                    false
+                else
+                    let mutable abs = nameBits + QMarkers.heapBase()
+                    let mutable heapTag = load8i abs
+                    while heapTag = 7L do
+                        nameBits <- int64 (load32i(abs + 4L))
+                        abs <- nameBits + QMarkers.heapBase()
+                        heapTag <- load8i abs
+                    if heapTag <> 1L then
+                        false
+                    else
+                        let s = Str.open_ (int32 nameBits)
+                        Str.length s = 9L &&
+                        Str.get s 0L = 0x70L &&
+                        Str.get s 1L = 0x72L &&
+                        Str.get s 2L = 0x6FL &&
+                        Str.get s 3L = 0x74L &&
+                        Str.get s 4L = 0x6FL &&
+                        Str.get s 5L = 0x74L &&
+                        Str.get s 6L = 0x79L &&
+                        Str.get s 7L = 0x70L &&
+                        Str.get s 8L = 0x65L
+
             let tag = obj &&& 7L
             if tag = 0L && obj <> 0L then
                 // Follow forwarding pointers (tag=7) for relocated arrays
@@ -13656,6 +13972,8 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                     let mutable bj1 = 0L
                     let mutable i1 = 0L
                     let mutable enumCount = 0L
+                    let mutable shapeHasFunctionPrototype = 0L
+                    let mutable shapeFunctionPrototypeKey = 0
                     while i1 < propCount do
                         if bj1 >= maxPB then
                             blk1 <- load64i(blk1 + shapeHeaderSize + maxPB * propDescSize)
@@ -13680,11 +13998,25 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                                 if not (isSymbolName ns) &&
                                    not (isHiddenAccessorName ns) &&
                                    not (fromFunction && isFunctionInternalProtoName ns) then
+                                    if fromFunction && isFunctionPrototypeName ns then
+                                        shapeHasFunctionPrototype <- 1L
+                                        shapeFunctionPrototypeKey <- ns
                                     enumCount <- enumCount + 1L
                         bj1 <- bj1 + 1L
                         i1 <- i1 + 1L
                     // Per-object dynamic-map keys, including function companions.
                     let mapCount = objDynMapLiveCount actualObj
+                    let mutable functionPrototypeFirst = shapeHasFunctionPrototype
+                    let mutable functionPrototypeKey = shapeFunctionPrototypeKey
+                    if fromFunction && functionPrototypeFirst = 0L then
+                        let mutable scanMi = 0L
+                        while scanMi < mapCount && functionPrototypeFirst = 0L do
+                            let rawFlags = objDynMapEntryAt actualObj scanMi 2L
+                            let mk = int32 (objDynMapEntryAt actualObj scanMi 0L)
+                            if (rawFlags &&& 0x2L) <> 0L && isFunctionPrototypeName mk then
+                                functionPrototypeFirst <- 1L
+                                functionPrototypeKey <- mk
+                            scanMi <- scanMi + 1L
                     let arr = Arr.create (enumCount + mapCount)
                     let arrVal = Arr.finish arr
                     // Second pass: collect enumerable, non-deleted, non-symbol keys
@@ -13692,6 +14024,9 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                     let mutable bj2 = 0L
                     let mutable i2 = 0L
                     let mutable arrIdx = 0L
+                    if functionPrototypeFirst <> 0L then
+                        Arr.set arr arrIdx functionPrototypeKey
+                        arrIdx <- arrIdx + 1L
                     while i2 < propCount do
                         if bj2 >= maxPB then
                             blk2 <- load64i(blk2 + shapeHeaderSize + maxPB * propDescSize)
@@ -13714,7 +14049,8 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                                 let nameStr = load32i(pd + descNameStrOffset)
                                 if not (isSymbolName nameStr) &&
                                    not (isHiddenAccessorName nameStr) &&
-                                   not (fromFunction && isFunctionInternalProtoName nameStr) then
+                                   not (fromFunction && isFunctionInternalProtoName nameStr) &&
+                                   not (functionPrototypeFirst <> 0L && isFunctionPrototypeName nameStr) then
                                     Arr.set arr arrIdx nameStr
                                     arrIdx <- arrIdx + 1L
                         bj2 <- bj2 + 1L
@@ -13722,8 +14058,12 @@ let createObjKeysEnumBuiltin (ctxAddr: int64) : Builtin =
                     // Append dynamic-map keys (insertion-order within map is hash order; v1).
                     let mutable mki = 0L
                     while mki < mapCount do
-                        Arr.set arr arrIdx (int32 (objDynMapEntryAt actualObj mki 0L))
-                        arrIdx <- arrIdx + 1L
+                        let rawFlags = objDynMapEntryAt actualObj mki 2L
+                        if (rawFlags &&& 0x2L) <> 0L then
+                            let mapKey = int32 (objDynMapEntryAt actualObj mki 0L)
+                            if not (functionPrototypeFirst <> 0L && isFunctionPrototypeName mapKey) then
+                                Arr.set arr arrIdx mapKey
+                                arrIdx <- arrIdx + 1L
                         mki <- mki + 1L
                     Arr.setLength arr arrIdx
                     int64 arrVal
