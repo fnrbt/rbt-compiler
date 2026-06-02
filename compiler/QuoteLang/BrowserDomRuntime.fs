@@ -3636,10 +3636,46 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let registry = objectUrlRegistry()
             JsHeap.getByValue registry (JsHeap.toString urlValue)
 
-        and mediaSourceOpen (thisArg: JsHeap.Value) =
-            if isMediaSource thisArg then
-                JsHeap.set thisArg (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "open") |> ignore
-                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "sourceopen") |> ignore
+        and mediaSourceOpenQueue () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.mediaSourceOpenQueue
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.mediaSourceOpenQueue created |> ignore
+                created
+
+        and drainMediaSourceOpenQueue (_thisArg: JsHeap.Value) =
+            let queue = mediaSourceOpenQueue()
+            let len = JsHeap.arrayLength queue
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.mediaSourceOpenQueue (JsHeap.newArray 0L) |> ignore
+            let mutable i = 0L
+            while i < len do
+                let mediaSource = JsHeap.arrayGetIndex queue i
+                if isMediaSource mediaSource
+                   && JsHeap.hiddenGet mediaSource JsHeap.HiddenSlot.mediaSourceDetached <> JsHeap.bool true
+                   && stringValueEquals (JsHeap.get mediaSource (JsHeap.nameLiteral "readyState")) (JsHeap.stringLiteral "open") then
+                    dispatchSimpleEvent mediaSource (JsHeap.stringLiteral "sourceopen") |> ignore
+                i <- i + 1L
+            JsHeap.undefined()
+
+        and queueMediaSourceOpen (mediaSource: JsHeap.Value) =
+            if isMediaSource mediaSource then
+                JsHeap.set mediaSource (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "open") |> ignore
+                arrayPushUnique (mediaSourceOpenQueue()) mediaSource |> ignore
+                let source = ensureGlobalAliases()
+                let setTimeoutFn = JsHeap.get source (JsHeap.nameLiteral "setTimeout")
+                if JsHeap.kind setTimeoutFn = JsHeap.ValueKind.function_ then
+                    JsHeap.call2
+                        setTimeoutFn
+                        source
+                        (JsHeap.functionValue drainMediaSourceOpenQueue (JsHeap.nameLiteral "MediaSource.drainOpenQueue"))
+                        (JsHeap.int 0L)
+                    |> ignore
+                else
+                    HostTimer.enqueueMicrotask
+                        (JsHeap.functionValue drainMediaSourceOpenQueue (JsHeap.nameLiteral "MediaSource.drainOpenQueue"))
+                    |> ignore
             JsHeap.undefined()
 
         and constructorTarget (thisArg: JsHeap.Value) (ctorName: JsHeap.Name) =
@@ -5659,7 +5695,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     HostDom.mediaMseAttach (handleOf thisArg) (JsHeap.intValue mseId) |> ignore
                     if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaPendingPlay = JsHeap.bool true then
                         HostDom.mediaPlay (handleOf thisArg) |> ignore
-                mediaSourceOpen linked |> ignore
+                queueMediaSourceOpen linked |> ignore
             else
                 let tag = lowerText (textFromChainAndRelease (HostDom.tagNameChain (handleOf thisArg)))
                 if stringValueEquals tag (JsHeap.stringLiteral "video") || stringValueEquals tag (JsHeap.stringLiteral "audio") then
