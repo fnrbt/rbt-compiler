@@ -2276,6 +2276,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "takeException" ->
         (HL.Builtin("js_take_exception", []), TInt64, env)
 
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "throwValue" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.Throw(0, [valueImp]), TInt64, env')
+
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "globalThis" ->
         (HL.Builtin("load_global_this", []), TInt64, env)
 

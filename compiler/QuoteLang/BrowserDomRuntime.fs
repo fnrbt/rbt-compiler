@@ -3851,6 +3851,16 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and mediaSourceIsTypeSupported (_thisArg: JsHeap.Value) (mimeType: JsHeap.Value) =
             JsHeap.bool (mediaTypeSupportScore false mimeType > 0L)
 
+        and makeDomException (message: JsHeap.Value) (name: JsHeap.Value) =
+            let ctor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "DOMException")
+            if JsHeap.kind ctor = JsHeap.ValueKind.function_ then
+                construct2 ctor message name
+            else
+                name
+
+        and throwDomException (message: JsHeap.Value) (name: JsHeap.Value) =
+            JsHeap.throwValue (makeDomException message name)
+
         and sourceBufferCtor (thisArg: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "SourceBuffer")
             JsObjectDef.ofValue<SourceBufferBrand> self
@@ -3898,18 +3908,23 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.int 0L
 
         and mediaSourceAddSourceBuffer (thisArg: JsHeap.Value) (mimeType: JsHeap.Value) =
-            let sb = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "SourceBuffer"))
-            sourceBufferCtor sb |> ignore
-            JsHeap.hiddenSet sb JsHeap.HiddenSlot.mediaSourceOwner thisArg |> ignore
-            let lowerMimeType = lowerText mimeType
-            JsHeap.hiddenSet sb JsHeap.HiddenSlot.sourceBufferAppendVideo (JsHeap.bool (stringValueStartsWith lowerMimeType (JsHeap.stringLiteral "video/"))) |> ignore
-            let buffers = JsHeap.get thisArg (JsHeap.nameLiteral "sourceBuffers")
-            if JsHeap.kind buffers = JsHeap.ValueKind.array then
-                JsHeap.arrayPush buffers sb |> ignore
-            let activeBuffers = JsHeap.get thisArg (JsHeap.nameLiteral "activeSourceBuffers")
-            if JsHeap.kind activeBuffers = JsHeap.ValueKind.array then
-                JsHeap.arrayPush activeBuffers sb |> ignore
-            sb
+            if mediaTypeSupportScore false mimeType <= 0L then
+                throwDomException
+                    (JsHeap.stringLiteral "The type is not supported.")
+                    (JsHeap.stringLiteral "NotSupportedError")
+            else
+                let sb = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "SourceBuffer"))
+                sourceBufferCtor sb |> ignore
+                JsHeap.hiddenSet sb JsHeap.HiddenSlot.mediaSourceOwner thisArg |> ignore
+                let lowerMimeType = lowerText mimeType
+                JsHeap.hiddenSet sb JsHeap.HiddenSlot.sourceBufferAppendVideo (JsHeap.bool (stringValueStartsWith lowerMimeType (JsHeap.stringLiteral "video/"))) |> ignore
+                let buffers = JsHeap.get thisArg (JsHeap.nameLiteral "sourceBuffers")
+                if JsHeap.kind buffers = JsHeap.ValueKind.array then
+                    JsHeap.arrayPush buffers sb |> ignore
+                let activeBuffers = JsHeap.get thisArg (JsHeap.nameLiteral "activeSourceBuffers")
+                if JsHeap.kind activeBuffers = JsHeap.ValueKind.array then
+                    JsHeap.arrayPush activeBuffers sb |> ignore
+                sb
 
         and mediaSourceRemoveSourceBuffer (thisArg: JsHeap.Value) (sourceBuffer: JsHeap.Value) =
             JsHeap.set thisArg (JsHeap.nameLiteral "sourceBuffers") (removeArrayItem (JsHeap.get thisArg (JsHeap.nameLiteral "sourceBuffers")) sourceBuffer) |> ignore

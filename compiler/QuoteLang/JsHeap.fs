@@ -136,6 +136,7 @@ let call1Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) : Value = failw
 let call2Protected (_fn: Value) (_thisArg: Value) (_arg0: Value) (_arg1: Value) : Value = failwith "QuoteLang marker"
 let hasException () : bool = failwith "QuoteLang marker"
 let takeException () : Value = failwith "QuoteLang marker"
+let throwValue (_value: Value) : Value = failwith "QuoteLang marker"
 
 let globalThis () : Value = failwith "QuoteLang marker"
 let intrinsicArrayPrototype () : Value = failwith "QuoteLang marker"
