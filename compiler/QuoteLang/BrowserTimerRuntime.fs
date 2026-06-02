@@ -337,7 +337,7 @@ let timerGlobalsQuotation : Expr<JsHeap.Value> =
                                 putById (idles()) rafId (JsHeap.undefined())
                                 putById (delays()) rafId (JsHeap.undefined())
                                 HostTimer.clearTimer rafId |> ignore
-                        if not didRun && ran < maxTasks && withinBudget() then
+                        if ran < maxTasks && withinBudget() && HostTimer.asyncReady() = 0L then
                             let anyId = HostTimer.takeDueTimer (0L - 1L)
                             if anyId > 0L then
                                 let cb = getById (callbacks()) anyId
