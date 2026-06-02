@@ -8075,6 +8075,31 @@ let private (|TypeofLiteralCompare|_|) = function
     | EBinary(op, left, right) -> tryTypeofLiteralCompare op left right
     | _ -> None
 
+let private tryStrictEqImmediateBits = function
+    | ELiteral LUndefined -> Some(int64 Js.Value.Tagged.jsUndefined)
+    | ELiteral LNull -> Some(int64 Js.Value.Tagged.jsNull)
+    | ELiteral(LBool value) -> Some(int64 (Js.Value.Tagged.mkBool value))
+    | EUnary(Js.Lang.Ast.Void, ELiteral _) -> Some(int64 Js.Value.Tagged.jsUndefined)
+    | _ -> None
+
+let private tryStrictImmediateCompare op left right =
+    let invert =
+        match op with
+        | Js.Lang.Ast.StrictEq -> Some false
+        | Js.Lang.Ast.StrictNe -> Some true
+        | _ -> None
+    match invert with
+    | None -> None
+    | Some invertBool ->
+        match tryStrictEqImmediateBits left, tryStrictEqImmediateBits right with
+        | Some bits, None -> Some(right, bits, invertBool)
+        | None, Some bits -> Some(left, bits, invertBool)
+        | _ -> None
+
+let private (|StrictImmediateCompare|_|) = function
+    | EBinary(op, left, right) -> tryStrictImmediateCompare op left right
+    | _ -> None
+
 let private compileForInKeysWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(X64.subImm32 Reg.R13 8)
@@ -8452,6 +8477,21 @@ let private emitTypeofCompareInline emitter expectedCode invertBool =
         emitter.StackCacheDepth <- max 1 oldDepth
     else
         emitThreadedCall emitter (getTypeofCompareWord emitter.Jit expectedCode invertBool)
+
+let private emitStrictImmediateCompareInline emitter bits invertBool =
+    let emitCompareFromRax () =
+        emitter.Buffer.Emit(X64.truncate32 Reg.RAX)
+        emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX (int32 bits))
+        emitter.Buffer.Emit(X64.movImm32 Reg.RAX 0u)
+        emitter.Buffer.Emit((if invertBool then setne else sete) Reg.RAX)
+        emitter.Buffer.Emit(X64.orImm32 Reg.RAX 4)
+    if stackCacheActive emitter && emitter.StackCacheDepth > 0 then
+        emitCompareFromRax()
+    else
+        emitFlushStackCache emitter
+        emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.R13 -8y)
+        emitCompareFromRax()
+        emitter.Buffer.Emit(movMemDisp8Reg Reg.R13 -8y Reg.RAX)
 
 let private emitObjectGetOwnPropertyDescriptorInline emitter =
     emitThreadedCall emitter (getObjectGetOwnPropertyDescriptorWord emitter.Jit)
@@ -10307,6 +10347,9 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | TypeofLiteralCompare(inner, expectedCode, invertBool) ->
         emitTypeofOperandValue jit emitter inner
         emitTypeofCompareInline emitter expectedCode invertBool
+    | StrictImmediateCompare(inner, bits, invertBool) ->
+        emitExpr jit emitter inner
+        emitStrictImmediateCompareInline emitter bits invertBool
     | EBinary(Js.Lang.Ast.Add, a, b) ->
         emitExpr jit emitter a
         emitExpr jit emitter b
