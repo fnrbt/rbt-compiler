@@ -1494,6 +1494,22 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             out
 
+        and stringValueEquals (left: JsHeap.Value) (right: JsHeap.Value) =
+            let leftText = JsHeap.toString left
+            let rightText = JsHeap.toString right
+            let leftLen = JsHeap.stringLength leftText
+            let rightLen = JsHeap.stringLength rightText
+            if leftLen <> rightLen then
+                false
+            else
+                let mutable i = 0L
+                let mutable equal = true
+                while i < leftLen && equal do
+                    if JsHeap.stringCharCodeAt leftText i <> JsHeap.stringCharCodeAt rightText i then
+                        equal <- false
+                    i <- i + 1L
+                equal
+
         and propLength (value: JsHeap.Value) =
             let lenValue = JsHeap.get value (JsHeap.nameLiteral "length")
             if JsHeap.kind lenValue = JsHeap.ValueKind.number then JsHeap.intValue lenValue else -1L
@@ -1865,6 +1881,46 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.setByValue (fetchPending()) (JsHeap.int id) (JsHeap.undefined()) |> ignore
                 typeErrorText (JsHeap.stringLiteral "fetch commit failed")
 
+        and hostChainByteArray (chainId: int64) =
+            let chain = HostBuffer.ofInt chainId
+            let len = HostBuffer.length chain
+            let data = JsHeap.newArray len
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arraySet data i (JsHeap.int (HostBuffer.byteAt chain i)) |> ignore
+                i <- i + 1L
+            data
+
+        and emptyArrayBuffer () =
+            let buffer =
+                JsObjectDef.defineDefault<BufferBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int 0L)
+                    JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 0L)
+                ]
+                |> JsObjectDef.value
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferData") (JsHeap.newArray 0L) |> ignore
+            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
+            buffer
+
+        and chainBackedArrayBuffer (chainId: int64) =
+            let chain = HostBuffer.ofInt chainId
+            let len = HostBuffer.length chain
+            let buffer =
+                JsObjectDef.defineDefault<BufferBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
+                    JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
+                ]
+                |> JsObjectDef.value
+            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
+            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
+            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostLength (JsHeap.int len) |> ignore
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostChainId") (JsHeap.int chainId) |> ignore
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostOffset") (JsHeap.int 0L) |> ignore
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostLength") (JsHeap.int len) |> ignore
+            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferData") (hostChainByteArray chainId) |> ignore
+            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
+            buffer
+
         and chainToTextAndRelease (chainId: int64) =
             let chain = HostBuffer.ofInt chainId
             let len = HostBuffer.length chain
@@ -2013,9 +2069,15 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.setByValue responseHeaders (JsHeap.stringLiteral "content-type") (contentTypeOrDefault contentType) |> ignore
                 JsHeap.hiddenSet self JsHeap.HiddenSlot.xhrResponseHeaders responseHeaders |> ignore
                 fire self (JsHeap.stringLiteral "readystatechange") |> ignore
-                let text = if bodyChainId > 0L then chainToTextAndRelease bodyChainId else JsHeap.stringLiteral ""
-                JsHeap.set self (JsHeap.nameLiteral "responseText") text |> ignore
-                JsHeap.set self (JsHeap.nameLiteral "response") text |> ignore
+                let responseType = JsHeap.toString (JsHeap.get self (JsHeap.nameLiteral "responseType"))
+                if stringValueEquals responseType (JsHeap.stringLiteral "arraybuffer") then
+                    let buffer = if bodyChainId > 0L then chainBackedArrayBuffer bodyChainId else emptyArrayBuffer()
+                    JsHeap.set self (JsHeap.nameLiteral "responseText") (JsHeap.stringLiteral "") |> ignore
+                    JsHeap.set self (JsHeap.nameLiteral "response") buffer |> ignore
+                else
+                    let text = if bodyChainId > 0L then chainToTextAndRelease bodyChainId else JsHeap.stringLiteral ""
+                    JsHeap.set self (JsHeap.nameLiteral "responseText") text |> ignore
+                    JsHeap.set self (JsHeap.nameLiteral "response") text |> ignore
                 JsHeap.set self (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
                 fire self (JsHeap.stringLiteral "readystatechange") |> ignore
                 fire self (JsHeap.stringLiteral "load") |> ignore
