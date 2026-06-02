@@ -6520,6 +6520,17 @@ let private compileCallFromStackWord (jit: JitCompiler) =
     // Convert top N values into the call argument array in place:
     // before: [fn][this][arg0]...[argN-1]
     // after:  [fn][this][argsArray]
+    buf.Emit(X64.cmpImm32 Reg.R8 0)
+    buf.Emit(X64.jneRel32 0)
+    let nonZeroCountPatch = buf.Position - 4
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    let zeroArgsReadyJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    let nonZeroCountPos = buf.Position
+    patchRel32 buf nonZeroCountPatch nonZeroCountPos
     buf.Emit(X64.movRegReg Reg.R9 Reg.R8)
     buf.Emit(X64.shlImm Reg.R9 3)
     buf.Emit(X64.movRegReg Reg.R11 Reg.R13)
@@ -6574,6 +6585,8 @@ let private compileCallFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.R13 Reg.R11)
     buf.Emit(X64.addImm32 Reg.R13 8)
 
+    let argsReadyPos = buf.Position
+    patchRel32 buf (zeroArgsReadyJump + 1) argsReadyPos
     buf.Emit(X64.subImm32 Reg.R13 24)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
@@ -6614,6 +6627,18 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     // Convert top N values into [undefined this][argsArray] above the callee:
     // before: [fn][arg0]...[argN-1]
     // after:  [fn][undefined][argsArray]
+    buf.Emit(X64.cmpImm32 Reg.R8 0)
+    buf.Emit(X64.jneRel32 0)
+    let nonZeroCountPatch = buf.Position - 4
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(movMemDisp8Reg Reg.R13 8y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 16)
+    let zeroArgsReadyJump = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+
+    let nonZeroCountPos = buf.Position
+    patchRel32 buf nonZeroCountPatch nonZeroCountPos
     buf.Emit(X64.movRegReg Reg.R9 Reg.R8)
     buf.Emit(X64.shlImm Reg.R9 3)
     buf.Emit(X64.movRegReg Reg.R11 Reg.R13)
@@ -6670,6 +6695,8 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.R13 Reg.R11)
     buf.Emit(X64.addImm32 Reg.R13 16)
 
+    let argsReadyPos = buf.Position
+    patchRel32 buf (zeroArgsReadyJump + 1) argsReadyPos
     buf.Emit(X64.subImm32 Reg.R13 24)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
