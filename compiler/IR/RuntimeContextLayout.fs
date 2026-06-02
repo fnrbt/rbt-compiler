@@ -1,7 +1,7 @@
 module Js.IR.RuntimeContextLayout
 
 [<Literal>]
-let ContextSize = 1376
+let ContextSize = 1424
 
 [<Literal>]
 let ShapeTransitionBucketsBase = 680L
@@ -73,7 +73,22 @@ let TimerRunForFunction = 848L
 let WebRtcDispatchHandler = 856L
 
 [<Literal>]
-let RuntimeContextHeapSlotsBase = 864L
+let AccessorSetterOverflowBucketsBase = 864L
+
+[<Literal>]
+let AccessorSetterOverflowBucketCapacity = 872L
+
+[<Literal>]
+let AccessorSetterOverflowEntriesBase = 880L
+
+[<Literal>]
+let AccessorSetterOverflowEntryCapacity = 888L
+
+[<Literal>]
+let AccessorSetterOverflowCount = 896L
+
+[<Literal>]
+let RuntimeContextHeapSlotsBase = 912L
 
 [<Literal>]
 let RuntimeContextHeapSlotCount = 64L

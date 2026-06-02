@@ -1827,13 +1827,60 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 customElementConnectedSubtree handle |> ignore
             JsHeap.undefined()
 
-        and customElementObservedContains (ctor: JsHeap.Value) (name: JsHeap.Value) =
-            let observedByName = JsHeap.get ctor (JsHeap.nameLiteral "observedAttributes")
-            let observed =
-                if usable observedByName then
-                    observedByName
+        and customElementObservedListLike (value: JsHeap.Value) =
+            let valueKind = JsHeap.kind value
+            if valueKind = JsHeap.ValueKind.array then
+                true
+            elif isObjectLike value then
+                let lengthValue = JsHeap.get value (JsHeap.nameLiteral "length")
+                JsHeap.kind lengthValue = JsHeap.ValueKind.number && JsHeap.intValue lengthValue >= 0L
+            else
+                false
+
+        and customElementObservedDescriptor (ctor: JsHeap.Value) (key: JsHeap.Value) =
+            let mutable current = ctor
+            let mutable descriptor = JsHeap.undefined()
+            let mutable guard = 0L
+            while isObjectLike current && not (usable descriptor) && guard < 32L do
+                descriptor <- JsHeap.getOwnPropertyDescriptor current key
+                if not (usable descriptor) then
+                    current <- JsHeap.prototypeOf current
+                guard <- guard + 1L
+            descriptor
+
+        and customElementObservedValueFromDescriptor (descriptor: JsHeap.Value) (thisArg: JsHeap.Value) =
+            if not (usable descriptor) then
+                JsHeap.undefined()
+            else
+                let getter = JsHeap.get descriptor (JsHeap.nameLiteral "get")
+                if isFunction getter then
+                    JsHeap.call0 getter thisArg
                 else
-                    JsHeap.getByValue ctor (JsHeap.stringLiteral "observedAttributes")
+                    let value = JsHeap.get descriptor (JsHeap.nameLiteral "value")
+                    if usable value then value else JsHeap.undefined()
+
+        and customElementObservedAttributes (ctor: JsHeap.Value) =
+            let observedName = JsHeap.nameLiteral "observedAttributes"
+            let observedKey = JsHeap.stringLiteral "observedAttributes"
+            let observedByName = JsHeap.get ctor observedName
+            if customElementObservedListLike observedByName then
+                observedByName
+            else
+                let observedByValue = JsHeap.getByValue ctor observedKey
+                if customElementObservedListLike observedByValue then
+                    observedByValue
+                else
+                    let descriptor = customElementObservedDescriptor ctor observedKey
+                    let descriptorValue = customElementObservedValueFromDescriptor descriptor ctor
+                    if customElementObservedListLike descriptorValue then
+                        descriptorValue
+                    elif usable observedByName then
+                        observedByName
+                    else
+                        descriptorValue
+
+        and customElementObservedContains (ctor: JsHeap.Value) (name: JsHeap.Value) =
+            let observed = customElementObservedAttributes ctor
             if not (usable observed) then
                 true
             else

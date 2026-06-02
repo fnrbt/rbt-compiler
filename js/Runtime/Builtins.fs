@@ -1869,6 +1869,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let nativeRootCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootCount"))
     let dynPropEntriesBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropEntriesBase"))
     let dynPropCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DynPropCount"))
+    let accessorSetterOverflowEntriesBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowEntriesBase"))
+    let accessorSetterOverflowCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowCount"))
     let fetchResponseFactoryOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FetchResponseFactory"))
     let fetchCompleteHandlerOffset = int64 (Marshal.OffsetOf<RuntimeContext>("FetchCompleteHandler"))
     let wsDispatchHandlerOffset = int64 (Marshal.OffsetOf<RuntimeContext>("WsDispatchHandler"))
@@ -2149,6 +2151,16 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (dynEntry + 16L)
                 rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (dynEntry + 24L)
                 dynIdx <- dynIdx + 1L
+
+            let accessorSetterOverflowEntriesBase = load64i (ctxAddr + accessorSetterOverflowEntriesBaseOffset)
+            let accessorSetterOverflowCount = load64i (ctxAddr + accessorSetterOverflowCountOffset)
+            let mutable accessorSetterOverflowIdx = 0L
+            while accessorSetterOverflowIdx < accessorSetterOverflowCount do
+                let entry = accessorSetterOverflowEntriesBase + accessorSetterOverflowIdx * int64 NativeAccessorSetterOverflowEntrySize
+                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (entry + 8L)
+                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (entry + 16L)
+                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (entry + 24L)
+                accessorSetterOverflowIdx <- accessorSetterOverflowIdx + 1L
 
             let mutable rootFrame = load64i (ctxAddr + gcRootSpillBaseOffset)
             while rootFrame <> 0L do
@@ -4428,6 +4440,15 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                                 pj <- pj + 1L
                                 pi <- pi + 1L
                             if setterFound = 0L then
+                                let protoObj = nextAbs - hb
+                                let dynFlags = objDynMapGetFlags protoObj nameStr
+                                if dynFlags >= 0L && (dynFlags &&& 16L) <> 0L then
+                                    let setterFn = obj_get_accessor_setter protoObj nameStr
+                                    store64i(ctxAddr + accessorSetterFnOffset) setterFn |> ignore
+                                    store64i(ctxAddr + accessorSetterThisObjOffset) liveObjOff |> ignore
+                                    store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
+                                    setterFound <- 0x7L
+                            if setterFound = 0L then
                                 protoAbs <- nextAbs
                                 protoDA <- nextDescA
             if setterFound <> 0L then setterFound else -1L
@@ -4552,7 +4573,23 @@ let createObjSetNamedObjectPropFrontBuiltin (ctxAddr: int64) : Builtin =
             let existing = objSetNamedObjectPropExisting liveObjOff nameStr value
             if existing >= 0L then existing
             else
-                objSetNamedObjectPropProtoSetter liveObjOff nameStr value
+                let dynFlags = objDynMapGetFlags liveObjOff nameStr
+                if dynFlags >= 0L then
+                    if (dynFlags &&& 24L) <> 0L then
+                        if (dynFlags &&& 16L) <> 0L then
+                            let setterFn = obj_get_accessor_setter liveObjOff nameStr
+                            store64i(ctxAddr + accessorSetterFnOffset) setterFn |> ignore
+                            store64i(ctxAddr + accessorSetterThisObjOffset) liveObjOff |> ignore
+                            store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
+                            0x7L
+                        else
+                            value
+                    elif (dynFlags &&& 1L) <> 0L then
+                        objDynMapSet liveObjOff nameStr value
+                    else
+                        value
+                else
+                    objSetNamedObjectPropProtoSetter liveObjOff nameStr value
     @>
     defineBuiltin "objSetNamedObjectPropFront" quot.Raw
 
@@ -7879,9 +7916,51 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineBuiltin "promise_set_continuation_any" quot.Raw
 
-let createObjGetAccessorSetterBuiltin (_ctxAddr: int64) : Builtin =
+let createObjGetAccessorSetterBuiltin (ctxAddr: int64) : Builtin =
+    let overflowBucketsBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowBucketsBase"))
+    let overflowBucketCapacityOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowBucketCapacity"))
+    let overflowEntriesBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowEntriesBase"))
+    let overflowEntrySize = int64 NativeAccessorSetterOverflowEntrySize
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    let mutable live = bits
+                    while tag = 7L do
+                        live <- int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 live)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    live
+            let stringHash (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                let len = Str.length s
+                let mutable i = 0L
+                let mutable h = ~~~0x340d631b7bdddcdaL
+                while i < len do
+                    h <- (h ^^^ (Str.get s i)) * 0x100000001b3L
+                    i <- i + 1L
+                h
+            let stringEquals (aBits: int64) (bBits: int64) =
+                if aBits = bBits then
+                    true
+                elif aBits = 0L || bBits = 0L then
+                    false
+                else
+                    let a = Str.open_ (int32 aBits)
+                    let b = Str.open_ (int32 bBits)
+                    let len = Str.length a
+                    if len <> Str.length b then
+                        false
+                    else
+                        let mutable i = 0L
+                        let mutable ok = true
+                        while i < len && ok do
+                            if Str.get a i <> Str.get b i then ok <- false
+                            i <- i + 1L
+                        ok
             if obj = 0L || (obj &&& 7L) <> 0L || nameStr = 0L || (nameStr &&& 7L) <> 0L then
                 int64 jsUndefined
             else
@@ -7912,7 +7991,38 @@ let createObjGetAccessorSetterBuiltin (_ctxAddr: int64) : Builtin =
                     hash <- (hash ^^^ (Str.get str hashI)) * 0x100000001b3L
                     hashI <- hashI + 1L
                 let slotId = (hash &&& 0x0000FFFFFFFFFFFFL) ||| 0x1000000000000L
-                hidden_slot_get targetObj slotId
+                let hiddenSetter = hidden_slot_get targetObj slotId
+                if hiddenSetter <> int64 jsUndefined then
+                    hiddenSetter
+                else
+                    let buckets = load64i(ctxAddr + overflowBucketsBaseOffset)
+                    let bucketCap = load64i(ctxAddr + overflowBucketCapacityOffset)
+                    let entries = load64i(ctxAddr + overflowEntriesBaseOffset)
+                    if buckets = 0L || bucketCap <= 0L || entries = 0L then
+                        int64 jsUndefined
+                    else
+                        let bucketAddr = buckets + ((hash &&& 0x7FFFFFFFFFFFFFFFL) &&& (bucketCap - 1L)) * 8L
+                        let mutable idx1 = load64i bucketAddr
+                        let mutable result = int64 jsUndefined
+                        let mutable keepGoing = true
+                        while idx1 <> 0L && keepGoing do
+                            let entry = entries + (idx1 - 1L) * overflowEntrySize
+                            if load64i entry = hash then
+                                let storedObj0 = load64i(entry + 8L)
+                                let storedObj = normalizeHeapBits storedObj0
+                                if storedObj <> storedObj0 then store64i(entry + 8L) storedObj |> ignore
+                                if storedObj = targetObj then
+                                    let storedKey0 = load64i(entry + 16L)
+                                    let storedKey = normalizeHeapBits storedKey0
+                                    if storedKey <> storedKey0 then store64i(entry + 16L) storedKey |> ignore
+                                    if stringEquals nameStr storedKey then
+                                        let value0 = load64i(entry + 24L)
+                                        let value = normalizeHeapBits value0
+                                        if value <> value0 then store64i(entry + 24L) value |> ignore
+                                        if value <> 7L then result <- value
+                                        keepGoing <- false
+                            if keepGoing then idx1 <- load64i(entry + 32L)
+                        result
     @>
     defineBuiltin "obj_get_accessor_setter" quot.Raw
 
@@ -7920,8 +8030,43 @@ let createObjSetAccessorSetterBuiltin (ctxAddr: int64) : Builtin =
     let targetRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot4"))
     let nameRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot5"))
     let setterRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot6"))
+    let overflowBucketsBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowBucketsBase"))
+    let overflowBucketCapacityOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowBucketCapacity"))
+    let overflowEntriesBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowEntriesBase"))
+    let overflowEntryCapacityOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowEntryCapacity"))
+    let overflowCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterOverflowCount"))
+    let overflowEntrySize = int64 NativeAccessorSetterOverflowEntrySize
     let quot = <@
         fun (obj: int64) (nameStr: int64) (setter: int64) ->
+            let normalizeHeapBits (bits: int64) =
+                if bits = 0L || (bits &&& 7L) <> 0L then bits
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    let mutable live = bits
+                    while tag = 7L do
+                        live <- int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 live)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    live
+            let stringEquals (aBits: int64) (bBits: int64) =
+                if aBits = bBits then
+                    true
+                elif aBits = 0L || bBits = 0L then
+                    false
+                else
+                    let a = Str.open_ (int32 aBits)
+                    let b = Str.open_ (int32 bBits)
+                    let len = Str.length a
+                    if len <> Str.length b then
+                        false
+                    else
+                        let mutable i = 0L
+                        let mutable ok = true
+                        while i < len && ok do
+                            if Str.get a i <> Str.get b i then ok <- false
+                            i <- i + 1L
+                        ok
             if obj = 0L || (obj &&& 7L) <> 0L || nameStr = 0L || (nameStr &&& 7L) <> 0L then
                 setter
             else
@@ -7960,6 +8105,42 @@ let createObjSetAccessorSetterBuiltin (ctxAddr: int64) : Builtin =
                     slotId
                     (load64i(ctxAddr + setterRootOffset))
                 |> ignore
+                let buckets = load64i(ctxAddr + overflowBucketsBaseOffset)
+                let bucketCap = load64i(ctxAddr + overflowBucketCapacityOffset)
+                let entries = load64i(ctxAddr + overflowEntriesBaseOffset)
+                let entryCap = load64i(ctxAddr + overflowEntryCapacityOffset)
+                if buckets <> 0L && bucketCap > 0L && entries <> 0L then
+                    let bucketAddr = buckets + ((hash &&& 0x7FFFFFFFFFFFFFFFL) &&& (bucketCap - 1L)) * 8L
+                    let mutable idx1 = load64i bucketAddr
+                    let mutable found = 0L
+                    let mutable keepGoing = true
+                    while idx1 <> 0L && keepGoing do
+                        let entry = entries + (idx1 - 1L) * overflowEntrySize
+                        if load64i entry = hash then
+                            let storedObj0 = load64i(entry + 8L)
+                            let storedObj = normalizeHeapBits storedObj0
+                            if storedObj <> storedObj0 then store64i(entry + 8L) storedObj |> ignore
+                            if storedObj = load64i(ctxAddr + targetRootOffset) then
+                                let storedKey0 = load64i(entry + 16L)
+                                let storedKey = normalizeHeapBits storedKey0
+                                if storedKey <> storedKey0 then store64i(entry + 16L) storedKey |> ignore
+                                if stringEquals (load64i(ctxAddr + nameRootOffset)) storedKey then
+                                    store64i(entry + 24L) (load64i(ctxAddr + setterRootOffset)) |> ignore
+                                    found <- 1L
+                                    keepGoing <- false
+                        if keepGoing then idx1 <- load64i(entry + 32L)
+                    if found = 0L then
+                        let count = load64i(ctxAddr + overflowCountOffset)
+                        if count < entryCap then
+                            let entry = entries + count * overflowEntrySize
+                            let oldHead = load64i bucketAddr
+                            store64i entry hash |> ignore
+                            store64i(entry + 8L) (load64i(ctxAddr + targetRootOffset)) |> ignore
+                            store64i(entry + 16L) (load64i(ctxAddr + nameRootOffset)) |> ignore
+                            store64i(entry + 24L) (load64i(ctxAddr + setterRootOffset)) |> ignore
+                            store64i(entry + 32L) oldHead |> ignore
+                            store64i bucketAddr (count + 1L) |> ignore
+                            store64i(ctxAddr + overflowCountOffset) (count + 1L) |> ignore
                 let result = load64i(ctxAddr + setterRootOffset)
                 store64i(ctxAddr + targetRootOffset) 0L |> ignore
                 store64i(ctxAddr + nameRootOffset) 0L |> ignore

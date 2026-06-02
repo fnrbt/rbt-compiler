@@ -279,6 +279,13 @@ type RuntimeContext =
     val mutable DomScriptDidLoadHandler: int64     // [840:8] bridge-private script load callback
     val mutable TimerRunForFunction: int64         // [848:8] bridge-private event-loop runner
     val mutable WebRtcDispatchHandler: int64       // [856:8] bridge-private function value for WebRTC event dispatch
+    // Engine-private overflow for accessor setters that do not fit in hidden slots.
+    val mutable AccessorSetterOverflowBucketsBase: int64 // [864:8] int64 bucket heads
+    val mutable AccessorSetterOverflowBucketCapacity: int64 // [872:8] power-of-two bucket count
+    val mutable AccessorSetterOverflowEntriesBase: int64 // [880:8] dense DynamicPropEntry-style array
+    val mutable AccessorSetterOverflowEntryCapacity: int64 // [888:8] entry capacity
+    val mutable AccessorSetterOverflowCount: int64 // [896:8] used entry count
+    val mutable AccessorSetterOverflowPad: int64 // [904:8] reserved, keeps heap slots aligned
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
     let AllocPtr = 0L
@@ -407,7 +414,12 @@ module ContextOffsets =
     let DomHostHandleOfFunction = Js.IR.RuntimeContextLayout.DomHostHandleOfFunction
     let DomScriptDidLoadHandler = Js.IR.RuntimeContextLayout.DomScriptDidLoadHandler
     let TimerRunForFunction = Js.IR.RuntimeContextLayout.TimerRunForFunction
-    let WebRtcDispatchHandler = 856L
+    let WebRtcDispatchHandler = Js.IR.RuntimeContextLayout.WebRtcDispatchHandler
+    let AccessorSetterOverflowBucketsBase = Js.IR.RuntimeContextLayout.AccessorSetterOverflowBucketsBase
+    let AccessorSetterOverflowBucketCapacity = Js.IR.RuntimeContextLayout.AccessorSetterOverflowBucketCapacity
+    let AccessorSetterOverflowEntriesBase = Js.IR.RuntimeContextLayout.AccessorSetterOverflowEntriesBase
+    let AccessorSetterOverflowEntryCapacity = Js.IR.RuntimeContextLayout.AccessorSetterOverflowEntryCapacity
+    let AccessorSetterOverflowCount = Js.IR.RuntimeContextLayout.AccessorSetterOverflowCount
     let RuntimeContextHeapSlotsBase = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
     let RuntimeContextHeapSlotCount = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotCount
 /// Catch frame layout offsets (stack-allocated)
@@ -438,6 +450,18 @@ let NativeDynamicPropBucketSize = 8
 
 [<Literal>]
 let NativeDynamicPropEntrySize = 40
+
+[<Literal>]
+let NativeAccessorSetterOverflowBucketCapacity = 1 <<< 18
+
+[<Literal>]
+let NativeAccessorSetterOverflowEntryCapacity = 1 <<< 20
+
+[<Literal>]
+let NativeAccessorSetterOverflowBucketSize = NativeDynamicPropBucketSize
+
+[<Literal>]
+let NativeAccessorSetterOverflowEntrySize = NativeDynamicPropEntrySize
 
 [<Literal>]
 let NativeShapeTransitionBucketCapacity = 1 <<< 20
@@ -542,6 +566,8 @@ let migrateContextToHeap (heapContextBase: nativeint) =
 
 let mutable private nativeDynPropBuckets = 0n
 let mutable private nativeDynPropEntries = 0n
+let mutable private nativeAccessorSetterOverflowBuckets = 0n
+let mutable private nativeAccessorSetterOverflowEntries = 0n
 let mutable private nativeShapeTransitionBuckets = 0n
 let mutable private nativeShapeTransitionEntries = 0n
 let mutable private nativeHiddenShapeTransitionBuckets = 0n
@@ -568,6 +594,26 @@ let initNativeDynamicPropertyTable () =
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropEntriesBase), int64 nativeDynPropEntries)
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropEntryCapacity), int64 NativeDynamicPropEntryCapacity)
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropCount), 0L)
+
+    if nativeAccessorSetterOverflowBuckets = 0n then
+        nativeAccessorSetterOverflowBuckets <-
+            NativeVirtualMemory.allocateZeroed
+                (int64 NativeAccessorSetterOverflowBucketCapacity * int64 NativeAccessorSetterOverflowBucketSize)
+    else
+        NativeVirtualMemory.clear
+            nativeAccessorSetterOverflowBuckets
+            (int64 NativeAccessorSetterOverflowBucketCapacity * int64 NativeAccessorSetterOverflowBucketSize)
+
+    if nativeAccessorSetterOverflowEntries = 0n then
+        nativeAccessorSetterOverflowEntries <-
+            NativeVirtualMemory.allocateZeroed
+                (int64 NativeAccessorSetterOverflowEntryCapacity * int64 NativeAccessorSetterOverflowEntrySize)
+
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorSetterOverflowBucketsBase), int64 nativeAccessorSetterOverflowBuckets)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorSetterOverflowBucketCapacity), int64 NativeAccessorSetterOverflowBucketCapacity)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorSetterOverflowEntriesBase), int64 nativeAccessorSetterOverflowEntries)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorSetterOverflowEntryCapacity), int64 NativeAccessorSetterOverflowEntryCapacity)
+    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.AccessorSetterOverflowCount), 0L)
 
 let initNativeHiddenShapeTable () =
     if nativeHiddenShapeTransitionBuckets = 0n then
