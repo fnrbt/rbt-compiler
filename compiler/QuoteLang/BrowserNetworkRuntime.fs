@@ -590,9 +590,11 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         and chainBackedArrayBuffer (chainId: int64) =
             let chain = HostBuffer.ofInt chainId
             let len = HostBuffer.length chain
+            let data = hostChainByteArray chainId
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
+                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
                 ]
                 |> JsObjectDef.value
@@ -602,7 +604,6 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostChainId") (JsHeap.int chainId) |> ignore
             JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostOffset") (JsHeap.int 0L) |> ignore
             JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostLength") (JsHeap.int len) |> ignore
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferData") (hostChainByteArray chainId) |> ignore
             JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 
@@ -647,10 +648,10 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
+                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
                 ]
                 |> JsObjectDef.value
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferData") data |> ignore
             JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 
@@ -1892,22 +1893,25 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             data
 
         and emptyArrayBuffer () =
+            let data = JsHeap.newArray 0L
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int 0L)
+                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 0L)
                 ]
                 |> JsObjectDef.value
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferData") (JsHeap.newArray 0L) |> ignore
             JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 
         and chainBackedArrayBuffer (chainId: int64) =
             let chain = HostBuffer.ofInt chainId
             let len = HostBuffer.length chain
+            let data = hostChainByteArray chainId
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
+                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
                 ]
                 |> JsObjectDef.value
@@ -1917,7 +1921,6 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostChainId") (JsHeap.int chainId) |> ignore
             JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostOffset") (JsHeap.int 0L) |> ignore
             JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostLength") (JsHeap.int len) |> ignore
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferData") (hostChainByteArray chainId) |> ignore
             JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 

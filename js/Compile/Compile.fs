@@ -10267,6 +10267,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjSetNamedObjectPropInvalidateShapeCellBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropInitNewShapeBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropNewShapeBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropStructNewShapeBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropStructBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetFunctionPrototypeBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createPromiseSettleAnyBuiltin ctxAddr "promise_resolve_any" (int64 Js.Runtime.Promise.StateResolved) 1L) 2 |> ignore
@@ -10726,6 +10728,14 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             let dGetAssign = perfNow.GetAssign - lastPerf.GetAssign
             let dGetNext = perfNow.GetNext - lastPerf.GetNext
             let dGetValue = perfNow.GetValue - lastPerf.GetValue
+            let dDvGetUint8Fast = perfNow.DataViewGetUint8Fast - lastPerf.DataViewGetUint8Fast
+            let dDvGetUint8Slow = perfNow.DataViewGetUint8Slow - lastPerf.DataViewGetUint8Slow
+            let dDvGetUint8MissThis = perfNow.DataViewGetUint8MissThis - lastPerf.DataViewGetUint8MissThis
+            let dDvGetUint8MissViewSlots = perfNow.DataViewGetUint8MissViewSlots - lastPerf.DataViewGetUint8MissViewSlots
+            let dDvGetUint8MissBuffer = perfNow.DataViewGetUint8MissBuffer - lastPerf.DataViewGetUint8MissBuffer
+            let dDvGetUint8MissBufferSlots = perfNow.DataViewGetUint8MissBufferSlots - lastPerf.DataViewGetUint8MissBufferSlots
+            let dDvGetUint8MissData = perfNow.DataViewGetUint8MissData - lastPerf.DataViewGetUint8MissData
+            let dDvGetUint8MissBounds = perfNow.DataViewGetUint8MissBounds - lastPerf.DataViewGetUint8MissBounds
             let hot0 = formatBuiltinHotName perfNow.HotName0Bits perfNow.HotName0Count
             let hot1 = formatBuiltinHotName perfNow.HotName1Bits perfNow.HotName1Count
             let hot2 = formatBuiltinHotName perfNow.HotName2Bits perfNow.HotName2Count
@@ -10740,8 +10750,8 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             lastPerf <- perfNow
             lastTwu <- twuNow
             lastAbort <- abortNow
-            eprintfn "[jit-exec] still running after %dms: %s (active ft=%d %s scope=%d stmt=%d kind=%s; obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, Reflect +%d, construct +%d, prototype +%d, call +%d, apply +%d, setPrototypeOf +%d, create +%d, defineProperty +%d, defineProperties +%d, assign +%d, next +%d, value +%d, hot=[%s | %s | %s | %s], twu +%d, abort +%d)"
-                sw.ElapsedMilliseconds label activeFtIdx activeFtDesc activeScopeId activeStmtIdx activeStmtKind dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dGetReflect dGetConstruct dGetPrototype dGetCall dGetApply dGetSetPrototypeOf dGetCreate dGetDefineProperty dGetDefineProperties dGetAssign dGetNext dGetValue hot0 hot1 hot2 hot3 dTwu dAbort
+            eprintfn "[jit-exec] still running after %dms: %s (active ft=%d %s scope=%d stmt=%d kind=%s; obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, Reflect +%d, construct +%d, prototype +%d, call +%d, apply +%d, setPrototypeOf +%d, create +%d, defineProperty +%d, defineProperties +%d, assign +%d, next +%d, value +%d, dvGetUint8 fast/slow +%d/+%d miss=[this +%d viewSlots +%d buffer +%d bufferSlots +%d data +%d bounds +%d lastBase=%d lastIdx=%d lastByte=%d lastLen=%d], hot=[%s | %s | %s | %s], twu +%d, abort +%d)"
+                sw.ElapsedMilliseconds label activeFtIdx activeFtDesc activeScopeId activeStmtIdx activeStmtKind dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dGetReflect dGetConstruct dGetPrototype dGetCall dGetApply dGetSetPrototypeOf dGetCreate dGetDefineProperty dGetDefineProperties dGetAssign dGetNext dGetValue dDvGetUint8Fast dDvGetUint8Slow dDvGetUint8MissThis dDvGetUint8MissViewSlots dDvGetUint8MissBuffer dDvGetUint8MissBufferSlots dDvGetUint8MissData dDvGetUint8MissBounds perfNow.DataViewGetUint8LastBase perfNow.DataViewGetUint8LastIndex perfNow.DataViewGetUint8LastByteIndex perfNow.DataViewGetUint8LastDataLength hot0 hot1 hot2 hot3 dTwu dAbort
             if dAbort <> 0L then
                 let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
                 let propName = describeTypeErrorPropertyHash propHash
