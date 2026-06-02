@@ -29,6 +29,9 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
         and isArray (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.array
 
+        and isString (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.string
+
         and truthy (value: JsHeap.Value) =
             if isUndefinedOrNull value || value = JsHeap.bool false then
                 false
@@ -193,18 +196,40 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             (mapper: JsHeap.Value)
             (mapThisArg: JsHeap.Value)
             =
-            let len = lengthOf source
             let result = JsHeap.newArray 0L
-            let mutable i = 0L
-            while i < len do
-                let value = itemAt source i
+            let mutable index = 0L
+            let append value =
                 let mapped =
                     if isFunction mapper then
-                        JsHeap.call2 mapper mapThisArg value (JsHeap.int i)
+                        JsHeap.call2 mapper mapThisArg value (JsHeap.int index)
                     else
                         value
                 JsHeap.arrayPush result mapped |> ignore
-                i <- i + 1L
+                index <- index + 1L
+            let iteratorFn = JsHeap.get source (JsHeap.nameLiteral "@@1")
+            if isFunction iteratorFn then
+                let iterator = JsHeap.call0 iteratorFn source
+                let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
+                if isFunction nextFn then
+                    let mutable doneIter = false
+                    while not doneIter do
+                        let step = JsHeap.call0 nextFn iterator
+                        if truthy (JsHeap.get step (JsHeap.nameLiteral "done")) then
+                            doneIter <- true
+                        else
+                            append (JsHeap.get step (JsHeap.nameLiteral "value"))
+                else
+                    let len = lengthOf source
+                    while index < len do
+                        append (itemAt source index)
+            elif isString source then
+                let len = JsHeap.stringLength source
+                while index < len do
+                    append (JsHeap.stringSlice source index 1L)
+            else
+                let len = lengthOf source
+                while index < len do
+                    append (itemAt source index)
             result
 
         and callback3 (callback: JsHeap.Value) (thisArg: JsHeap.Value) (value: JsHeap.Value) (index: int64) (self: JsHeap.Value) =

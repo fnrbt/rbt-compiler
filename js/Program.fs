@@ -4357,6 +4357,7 @@ let testLevel54() =
     test "Array.from iter" "function* g() { yield 1; yield 2; yield 3; } Array.from(g()).length" "3"
     // Destructuring in for-of
     test "destr for-of" "var m = new Map(); m.set('a', 1); m.set('b', 2); var s = 0; for (var [k, v] of m) { s = s + v; } s" "3"
+    test "Array.from map iterators" "var m = new Map(); m.set('a', 1); m.set('b', 2); var entries = Array.from(m); var customIter = {}; customIter[Symbol.iterator] = function(){ var i = 0; return { next: function(){ i++; return i <= 2 ? { value: i, done: false } : { value: undefined, done: true }; } }; }; [Array.from(m.keys()).join(','), Array.from(m.values()).join(','), entries[0][0] + entries[0][1] + ',' + entries[1][0] + entries[1][1], Array.from(customIter).join(',')].join('|')" "a,b|1,2|a1,b2|1,2"
     // Custom iterator
     test "custom iter" "var obj = {}; obj[Symbol.iterator] = function() { var i = 0; return { next: function() { i++; if (i <= 3) return {value: i, done: false}; return {value: undefined, done: true}; } }; }; var s = 0; for (var x of obj) { s = s + x; } s" "6"
 
