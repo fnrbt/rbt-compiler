@@ -3636,6 +3636,22 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let registry = objectUrlRegistry()
             JsHeap.getByValue registry (JsHeap.toString urlValue)
 
+        and mediaElementSourceText (thisArg: JsHeap.Value) =
+            let currentSrc = JsHeap.get thisArg (JsHeap.nameLiteral "currentSrc")
+            let currentText = if usable currentSrc then JsHeap.toString currentSrc else JsHeap.stringLiteral ""
+            if JsHeap.stringLength currentText > 0L then
+                currentText
+            else
+                elementSrcGetter thisArg
+
+        and mediaElementMediaSourceTarget (thisArg: JsHeap.Value) =
+            let raw = reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src")
+            let rawTarget = objectUrlTarget raw
+            if isMediaSource rawTarget then
+                rawTarget
+            else
+                objectUrlTarget (mediaElementSourceText thisArg)
+
         and mediaSourceOpenQueue () =
             let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.mediaSourceOpenQueue
             if JsHeap.kind existing = JsHeap.ValueKind.array then
@@ -3893,24 +3909,47 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.undefined()
 
         and mediaElementLoad (thisArg: JsHeap.Value) =
-            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
-            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 1L) |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadstart") |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadedmetadata") |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadeddata") |> ignore
-            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 1L) |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "canplay")
+            let sourceText = mediaElementSourceText thisArg
+            let linkedMediaSource = mediaElementMediaSourceTarget thisArg
+            if JsHeap.stringLength sourceText = 0L then
+                JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 0L) |> ignore
+                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "emptied")
+            elif isMediaSource linkedMediaSource then
+                JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
+                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadstart")
+            else
+                JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
+                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 1L) |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadstart") |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadedmetadata") |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadeddata") |> ignore
+                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
+                JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 1L) |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "canplay")
 
         and mediaElementPlay (thisArg: JsHeap.Value) =
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay (JsHeap.bool true) |> ignore
-            HostDom.mediaPlay (handleOf thisArg) |> ignore
-            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 1L) |> ignore
+            let sourceText = mediaElementSourceText thisArg
+            let linkedMediaSource = mediaElementMediaSourceTarget thisArg
+            if JsHeap.stringLength sourceText > 0L then
+                HostDom.mediaPlay (handleOf thisArg) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "paused") (JsHeap.bool false) |> ignore
             JsHeap.set thisArg (JsHeap.nameLiteral "ended") (JsHeap.bool false) |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "play") |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "playing") |> ignore
+            if JsHeap.stringLength sourceText = 0L then
+                JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 0L) |> ignore
+                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "play") |> ignore
+            elif isMediaSource linkedMediaSource then
+                JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
+                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "play") |> ignore
+            else
+                JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
+                JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 1L) |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "play") |> ignore
+                dispatchSimpleEvent thisArg (JsHeap.stringLiteral "playing") |> ignore
             resolvedPromise (JsHeap.undefined())
 
         and mediaElementPause (thisArg: JsHeap.Value) =
