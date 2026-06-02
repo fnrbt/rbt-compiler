@@ -17,6 +17,7 @@ let id (_chain: Chain) : int64 = failwith "QuoteLang marker"
 let length (_chain: Chain) : int64 = failwith "QuoteLang marker"
 let byteAt (_chain: Chain) (_offset: int64) : int64 = failwith "QuoteLang marker"
 let retain (_chain: Chain) : int64 = failwith "QuoteLang marker"
+let slice (_chain: Chain) (_offset: int64) (_length: int64) : Chain = failwith "QuoteLang marker"
 let release (_chain: Chain) : int64 = failwith "QuoteLang marker"
 
 let beginBuilder () : Builder = failwith "QuoteLang marker"

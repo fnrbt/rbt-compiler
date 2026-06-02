@@ -931,6 +931,8 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 let chainLen = HostBuffer.length chain
                 if start = 0L && len = chainLen && HostBuffer.retain chain <> 0L then
                     chain
+                elif start >= 0L && len >= 0L && start <= chainLen && len <= chainLen - start then
+                    HostBuffer.slice chain start len
                 else
                     let builder = HostBuffer.beginBuilder()
                     let mutable ok = 1L
@@ -1672,6 +1674,8 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 let chainLen = HostBuffer.length chain
                 if start = 0L && len = chainLen && HostBuffer.retain chain <> 0L then
                     chain
+                elif start >= 0L && len >= 0L && start <= chainLen && len <= chainLen - start then
+                    HostBuffer.slice chain start len
                 else
                     let builder = HostBuffer.beginBuilder()
                     let mutable ok = 1L
