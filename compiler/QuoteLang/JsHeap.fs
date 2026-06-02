@@ -42,6 +42,7 @@ let functionValue (_function: 'fn) (_name: Name) : Value = failwith "QuoteLang m
 let toString (_value: Value) : Value = failwith "QuoteLang marker"
 let objectToStringTag (_value: Value) : Value = failwith "QuoteLang marker"
 let concat (_left: Value) (_right: Value) : Value = failwith "QuoteLang marker"
+let arrayJoinFast (_array: Value) (_separator: Value) : Value = failwith "QuoteLang marker"
 let base64EncodeLatin1 (_value: Value) : Value = failwith "QuoteLang marker"
 let base64DecodeLatin1 (_value: Value) : Value = failwith "QuoteLang marker"
 let strictEquals (_left: Value) (_right: Value) : Value = failwith "QuoteLang marker"

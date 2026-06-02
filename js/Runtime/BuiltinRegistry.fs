@@ -2310,157 +2310,150 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Array.join builtin
         // =========================================================================
 
-        // Join array elements as a string with separator
+        // Join dense array elements with an exact-size output string.
         define "method_arr_join" <@ fun (arr: Val) (sep: Val) ->
-            let mutable arrLive = arr
-            if (arrLive &&& 7) = 0 && arrLive <> 0 then
-                let mutable arrAbs = int64 arrLive + heapBase()
-                let mutable arrTag = load8i arrAbs
-                while arrTag = 7L do
-                    arrLive <- load32i (arrAbs + 4L)
-                    arrAbs <- int64 arrLive + heapBase()
-                    arrTag <- load8i arrAbs
-            let a = Arr.open_ arrLive
-            let len = Arr.length a
-            // Allocate output string buffer (generous estimate, header written at end)
-            let strAddr = allocPtr()
-            // Determine separator
-            let sepTag = sep &&& 7
-            let mutable sepLen = 1L
-            let mutable sepIsDefault = 1L
-            let absSep = toAbsolute sep
-            if sepTag = 0 then
-                sepLen <- Str.length absSep
-                sepIsDefault <- 0L
-            let mutable writePos = 0L  // code unit index
-            let mutable i = 0L
-            while i < len do
-                if i > 0L then
-                    if sepIsDefault = 1L then
-                        Str.set strAddr writePos 44L  // ','
-                        writePos <- writePos + 1L
+            let resolveAbs (value: Val) =
+                let mutable abs = toAbsolute value
+                let mutable heapTag = int64 (JsString.tag (JsString.header abs))
+                while heapTag = 7L do
+                    let fwd = JsForwarding.forwarded (JsForwarding.header abs)
+                    abs <- toAbsolute fwd
+                    heapTag <- int64 (JsString.tag (JsString.header abs))
+                abs
+
+            let smiStringLength (value: Val) =
+                let raw = int64 (decodeSmi value)
+                let mutable n = if raw < 0L then 0L - raw else raw
+                let mutable digits = 0L
+                if n = 0L then
+                    digits <- 1L
+                else
+                    while n > 0L do
+                        digits <- digits + 1L
+                        n <- n / 10L
+                if raw < 0L then digits + 1L else digits
+
+            let smiToStringAbs (value: Val) =
+                let raw = int64 (decodeSmi value)
+                let isNeg = raw < 0L
+                let mutable n = if isNeg then 0L - raw else raw
+                let len = smiStringLength value
+                let out = Str.create len
+                let mutable pos = len - 1L
+                if n = 0L then
+                    Str.set out 0L 48L
+                else
+                    while n > 0L do
+                        Str.set out pos (n % 10L + 48L)
+                        pos <- pos - 1L
+                        n <- n / 10L
+                if isNeg then
+                    Str.set out 0L 45L
+                Str.open_ (Str.finish out)
+
+            let writeString (dst: int64) (pos0: int64) (src: int64) =
+                let len = Str.length src
+                Str.copy dst pos0 src 0L len
+                pos0 + len
+
+            let rec arrayToStringAbs (arrayValue: Val) =
+                let arrayAbs0 = resolveAbs arrayValue
+                let len = Arr.length arrayAbs0
+                if len = 0L then
+                    Str.open_ (Str.literal "")
+                else
+                    let parts = Arr.create len
+                    let partsVal = Arr.finish parts
+                    let mutable totalLen = len - 1L
+                    let mutable i = 0L
+                    while i < len do
+                        let arrayNow = resolveAbs arrayValue
+                        let elemText = valueToStringAbs (Arr.get arrayNow i) true
+                        Arr.set (resolveAbs partsVal) i (toOffset elemText)
+                        totalLen <- totalLen + Str.length elemText
+                        i <- i + 1L
+                    let result = Str.create totalLen
+                    let partsNow = resolveAbs partsVal
+                    let mutable pos = 0L
+                    let mutable j = 0L
+                    while j < len do
+                        if j > 0L then
+                            Str.set result pos 44L
+                            pos <- pos + 1L
+                        let elemText = resolveAbs (Arr.get partsNow j)
+                        pos <- writeString result pos elemText
+                        j <- j + 1L
+                    Str.open_ (Str.finish result)
+
+            and valueToStringAbs (value: Val) (emptyNullish: bool) =
+                let tag = value &&& 7
+                if tag = 1 then
+                    smiToStringAbs value
+                elif value = 3 || value = 2 then
+                    if emptyNullish then
+                        Str.open_ (Str.literal "")
+                    elif value = 2 then
+                        Str.open_ (Str.literal "null")
                     else
-                        for j = 0 to int sepLen - 1 do
-                            Str.set strAddr writePos (Str.get absSep (int64 j))
-                            writePos <- writePos + 1L
-                let value = Arr.get a i
-                let elemTag = value &&& 7
-                if elemTag = 1 then
-                    // SMI element: write decimal digits
-                    let raw = int64 (decodeSmi value)
-                    if raw = 0L then
-                        Str.set strAddr writePos 48L  // '0'
-                        writePos <- writePos + 1L
-                    else
-                        let mutable n = raw
-                        if n < 0L then
-                            Str.set strAddr writePos 45L  // '-'
-                            writePos <- writePos + 1L
-                            n <- 0L - n
-                        let mutable digitCount = 0L
-                        let mutable temp = n
-                        while temp > 0L do
-                            digitCount <- digitCount + 1L
-                            temp <- temp / 10L
-                        let mutable pos = writePos + digitCount - 1L
-                        temp <- n
-                        while temp > 0L do
-                            Str.set strAddr pos (temp % 10L + 48L)
-                            pos <- pos - 1L
-                            temp <- temp / 10L
-                        writePos <- writePos + digitCount
-                elif elemTag = 5 then
-                    // true
-                    Str.set strAddr writePos 116L; writePos <- writePos + 1L  // 't'
-                    Str.set strAddr writePos 114L; writePos <- writePos + 1L  // 'r'
-                    Str.set strAddr writePos 117L; writePos <- writePos + 1L  // 'u'
-                    Str.set strAddr writePos 101L; writePos <- writePos + 1L  // 'e'
-                elif elemTag = 4 then
-                    // false
-                    Str.set strAddr writePos 102L; writePos <- writePos + 1L  // 'f'
-                    Str.set strAddr writePos 97L; writePos <- writePos + 1L   // 'a'
-                    Str.set strAddr writePos 108L; writePos <- writePos + 1L  // 'l'
-                    Str.set strAddr writePos 115L; writePos <- writePos + 1L  // 's'
-                    Str.set strAddr writePos 101L; writePos <- writePos + 1L  // 'e'
-                elif elemTag = 0 && value <> 0 then
-                    // Heap pointer: follow forwarding pointers then check type
-                    let mutable absElem = toAbsolute value
-                    let mutable heapTag = load8i absElem
-                    while heapTag = 7L do
-                        let fwdE = load32i(absElem + 4L)
-                        absElem <- toAbsolute (int32 fwdE)
-                        heapTag <- load8i absElem
+                        Str.open_ (Str.literal "undefined")
+                elif value = 5 then
+                    Str.open_ (Str.literal "true")
+                elif value = 4 then
+                    Str.open_ (Str.literal "false")
+                elif tag = 0 && value <> 0 then
+                    let absValue = resolveAbs value
+                    let heapTag = int64 (JsString.tag (JsString.header absValue))
                     if heapTag = 1L then
-                        // String element: copy its bytes
-                        let elemLen = Str.length absElem
-                        let mutable k = 0L
-                        while k < elemLen do
-                            Str.set strAddr writePos (Str.get absElem k)
-                            writePos <- writePos + 1L
-                            k <- k + 1L
-                    elif heapTag = 4L then
-                        // Nested array: join sub-elements with comma (1 level)
-                        let subLen = (int64 (load32i absElem)) >>> 16
-                        let mutable si = 0L
-                        while si < subLen do
-                            if si > 0L then
-                                Str.set strAddr writePos 44L  // ','
-                                writePos <- writePos + 1L
-                            let subVal = int64 (load32i(absElem + 8L + si * 4L))
-                            let subTag = subVal &&& 7L
-                            if subTag = 1L then
-                                let subNum = subVal >>> 3
-                                if subNum = 0L then
-                                    Str.set strAddr writePos 48L
-                                    writePos <- writePos + 1L
-                                else
-                                    let mutable sn = subNum
-                                    if sn < 0L then
-                                        Str.set strAddr writePos 45L
-                                        writePos <- writePos + 1L
-                                        sn <- 0L - sn
-                                    let mutable sdc = 0L
-                                    let mutable stmp = sn
-                                    while stmp > 0L do sdc <- sdc + 1L; stmp <- stmp / 10L
-                                    let mutable spos = writePos + sdc - 1L
-                                    stmp <- sn
-                                    while stmp > 0L do
-                                        Str.set strAddr spos (stmp % 10L + 48L)
-                                        spos <- spos - 1L
-                                        stmp <- stmp / 10L
-                                    writePos <- writePos + sdc
-                            elif subTag = 0L && subVal <> 0L then
-                                let mutable subAbs = toAbsolute (int32 subVal)
-                                let mutable subHT = load8i subAbs
-                                while subHT = 7L do
-                                    let sfwd = load32i(subAbs + 4L)
-                                    subAbs <- toAbsolute (int32 sfwd)
-                                    subHT <- load8i subAbs
-                                if subHT = 1L then
-                                    let subStrLen = Str.length subAbs
-                                    let mutable sk = 0L
-                                    while sk < subStrLen do
-                                        Str.set strAddr writePos (Str.get subAbs sk)
-                                        writePos <- writePos + 1L
-                                        sk <- sk + 1L
-                            // null/undefined sub-elements: write nothing
-                            si <- si + 1L
+                        absValue
                     elif heapTag = 0L then
-                        // Heap number: format inside JIT runtime.
-                        let numStr = numToStr absElem
-                        let numLen = Str.length numStr
-                        let mutable nk = 0L
-                        while nk < numLen do
-                            Str.set strAddr writePos (Str.get numStr nk)
-                            writePos <- writePos + 1L
-                            nk <- nk + 1L
-                        () // heap number element handled
-                    // else: object → write nothing (undefined/null elements empty per spec)
-                // undefined (tag=3) and null (tag=2): write nothing (matches JS spec)
-                i <- i + 1L
-            // Write uniform header with final length, then finalize
-            store32i strAddr (int32 (1L ||| (writePos <<< 8))) |> ignore
-            Str.finish strAddr
+                        numToStr absValue
+                    elif heapTag = 4L then
+                        arrayToStringAbs value
+                    elif heapTag = 3L then
+                        Str.open_ (Str.literal "function() { [native code] }")
+                    else
+                        Str.open_ (Str.literal "[object Object]")
+                else
+                    Str.open_ (Str.literal "")
+
+            let arrAbs0 = resolveAbs arr
+            let arrHeapTag = int64 (JsString.tag (JsString.header arrAbs0))
+            if arrHeapTag <> 4L then
+                Str.literal ""
+            else
+                let len = Arr.length arrAbs0
+                let sepText0 =
+                    if sep = 3 then
+                        Str.open_ (Str.literal ",")
+                    else
+                        valueToStringAbs sep false
+                if len = 0L then
+                    Str.literal ""
+                else
+                    let sepVal = toOffset sepText0
+                    let sepLen = Str.length sepText0
+                    let parts = Arr.create len
+                    let partsVal = Arr.finish parts
+                    let mutable totalLen = (len - 1L) * sepLen
+                    let mutable i = 0L
+                    while i < len do
+                        let arrNow = resolveAbs arr
+                        let elemText = valueToStringAbs (Arr.get arrNow i) true
+                        Arr.set (resolveAbs partsVal) i (toOffset elemText)
+                        totalLen <- totalLen + Str.length elemText
+                        i <- i + 1L
+                    let result = Str.create totalLen
+                    let partsNow = resolveAbs partsVal
+                    let sepNow = resolveAbs sepVal
+                    let mutable pos = 0L
+                    let mutable j = 0L
+                    while j < len do
+                        if j > 0L then
+                            pos <- writeString result pos sepNow
+                        let elemText = resolveAbs (Arr.get partsNow j)
+                        pos <- writeString result pos elemText
+                        j <- j + 1L
+                    Str.finish result
         @>
 
         // =========================================================================

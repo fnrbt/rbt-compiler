@@ -414,22 +414,25 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.bool found
 
         and arrayJoin (thisArg: JsHeap.Value) (separator: JsHeap.Value) =
-            let sep =
-                if separator = JsHeap.undefined() then
-                    JsHeap.stringLiteral ","
-                else
-                    JsHeap.toString separator
-            let len = lengthOf thisArg
-            let mutable out = JsHeap.stringLiteral ""
-            let mutable i = 0L
-            while i < len do
-                if i > 0L then
-                    out <- JsHeap.concat out sep
-                let item = itemAt thisArg i
-                if not (isUndefinedOrNull item) then
-                    out <- JsHeap.concat out (JsHeap.toString item)
-                i <- i + 1L
-            out
+            if JsHeap.kind thisArg = JsHeap.ValueKind.array then
+                JsHeap.arrayJoinFast thisArg separator
+            else
+                let sep =
+                    if separator = JsHeap.undefined() then
+                        JsHeap.stringLiteral ","
+                    else
+                        JsHeap.toString separator
+                let len = lengthOf thisArg
+                let mutable out = JsHeap.stringLiteral ""
+                let mutable i = 0L
+                while i < len do
+                    if i > 0L then
+                        out <- JsHeap.concat out sep
+                    let item = itemAt thisArg i
+                    if not (isUndefinedOrNull item) then
+                        out <- JsHeap.concat out (JsHeap.toString item)
+                    i <- i + 1L
+                out
 
         and arrayFill (thisArg: JsHeap.Value) (value: JsHeap.Value) (startArg: JsHeap.Value) (endArg: JsHeap.Value) =
             let len = lengthOf thisArg
