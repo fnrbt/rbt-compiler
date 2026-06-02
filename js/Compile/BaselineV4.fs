@@ -1483,6 +1483,15 @@ let rec private stmtChildRefs (stmt: Stmt) =
         | SExportNamed _ -> ()
     }
 
+let private childFunctionReferencesAny names (body: Stmt list) =
+    if Set.isEmpty names then false
+    else
+        body
+        |> Seq.collect stmtChildRefs
+        |> Seq.exists (fun child ->
+            let refs = referencedNamesOfFunc child.Fn
+            not (Set.isEmpty (Set.intersect names refs)))
+
 let rec private collectEscapingFunctionRefsExpr (acc: Set<string>) (expr: Expr) =
     match expr with
     | EVar name ->
@@ -9701,6 +9710,12 @@ and private compileFunctionBodyIntoSlot
     let profileEnabled = profile.IsSome
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
     let restFrameReadNames = computeRestFrameReadNames fn
+    let materializeRestParameter =
+        match fn.RestParameter with
+        | Some _ ->
+            Set.isEmpty restFrameReadNames ||
+            childFunctionReferencesAny restFrameReadNames fn.Body
+        | None -> false
     let emitter = {
         Jit = jit
         Buffer = CodeBuffer(1024)
@@ -9753,13 +9768,14 @@ and private compileFunctionBodyIntoSlot
             |> Seq.map (fun kv -> sprintf "%s:%A" kv.Key kv.Value)
             |> String.concat ","
         eprintfn
-            "[b4-layout] ft=%d name=%s layout=%d params=%A rest=%A restFrameReads=%A locals=%A envSlots=[%s] bindings=[%s] needsEnv=%b activationLazy=%b defer=%b"
+            "[b4-layout] ft=%d name=%s layout=%d params=%A rest=%A restFrameReads=%A materializeRest=%b locals=%A envSlots=[%s] bindings=[%s] needsEnv=%b activationLazy=%b defer=%b"
             funcIdx
             emitter.FunctionName
             layout.Id
             fn.Parameters
             fn.RestParameter
             restFrameReadNames
+            materializeRestParameter
             layout.Locals
             envSlots
             bindings
@@ -9831,8 +9847,9 @@ and private compileFunctionBodyIntoSlot
         patchRel32FromAfterOperand emitter endPatch emitter.Buffer.Position
         emitStoreRaxToBinding emitter name)
 
-    fn.RestParameter
-    |> Option.iter (emitInitializeRestParameterInline emitter fn.Parameters.Length)
+    if materializeRestParameter then
+        fn.RestParameter
+        |> Option.iter (emitInitializeRestParameterInline emitter fn.Parameters.Length)
 
     emitAsyncCapabilityPrologue jit emitter
 
