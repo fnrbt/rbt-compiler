@@ -617,6 +617,7 @@ let mutable private wordSemanticUnaryAddr = 0L
 let mutable private wordSemanticBinaryFallbackAddr = 0L
 let mutable private wordSemanticReadAddr = 0L
 let mutable private wordSemanticWriteAddr = 0L
+let mutable private wordSemanticWriteICAddr = 0L
 let mutable private wordSemanticNamedReadAddr = 0L
 let mutable private wordSemanticNamedReadICAddr = 0L
 let mutable private wordSemanticNamedWriteICAddr = 0L
@@ -2080,6 +2081,11 @@ let private allocDynamicReadICSlot () : int64 =
     allNamedICSlots.Add addr
     addr
 
+let private allocDynamicWriteICSlot () : int64 =
+    let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+    allNamedICSlots.Add addr
+    addr
+
 /// Invalidate all monomorphic IC slots — called when the world is reset
 /// (JS_RUNTEST_RESET_WORLD, navigation) since shape IDs get re-used and a
 /// cached shape ID from the previous world can spuriously match a different
@@ -2137,6 +2143,7 @@ let resetProcessLocalCachesForTesting () =
     wordSemanticBinaryFallbackAddr <- 0L
     wordSemanticReadAddr <- 0L
     wordSemanticWriteAddr <- 0L
+    wordSemanticWriteICAddr <- 0L
     wordSemanticNamedReadAddr <- 0L
     wordSemanticNamedReadICAddr <- 0L
     wordSemanticNamedWriteICAddr <- 0L
@@ -2243,6 +2250,7 @@ let private emitRootedRawBuiltinCall (buf: CodeBuffer) consumedBytes argCount bu
     let needPad = (argCount &&& 1) = 1
     if needPad then buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
+    if argCount >= 4 then buf.Emit(X64.push Reg.RCX)
     if argCount >= 3 then buf.Emit(X64.push Reg.RDX)
     if argCount >= 2 then buf.Emit(X64.push Reg.RSI)
     if argCount >= 1 then buf.Emit(X64.push Reg.RDI)
@@ -5908,11 +5916,15 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     emitResultWithReceiver ()
     int64 (jit.WriteCode(buf.ToArray()))
 
-let private compilePropertyWriteWord (jit: JitCompiler) =
+let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: bool) =
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
-    buf.Emit(X64.addImm32 Reg.R10 4)
+    if computedStringIC then
+        buf.Emit(movRegMemDisp8 Reg.R9 Reg.R10 4y)
+        buf.Emit(X64.addImm32 Reg.R10 12)
+    else
+        buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.subImm32 Reg.R13 24)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
@@ -6022,16 +6034,60 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     // baseline_named_set) routes a brand-new key to the per-object dynamic map
     // instead of churning a new shape. obj_set_prop reads+resets it at entry.
     // RAX/RCX are scratch here (baseline_named_set re-reads its args from R13).
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
-    buf.Emit(X64.movImm64 Reg.RCX 1UL)
-    buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitRootedRawBuiltinCall buf 24 3 "baseline_named_set"
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 16y)
-    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.R13 8)
-    buf.Emit(X64.ret())
+    if computedStringIC then
+        // Fast path: the per-site slot caches one own dynamic-map data bucket.
+        // Validate the current runtime key against the cached bucket before
+        // storing, since computed writes are not tied to one source name.
+        buf.Emit(X64.subImm32 Reg.RSP 16)
+        buf.Emit(movMemReg Reg.RSP Reg.R9)
+        buf.Emit(X64.movRegReg Reg.RCX Reg.RDX)           // arg3 = value
+        buf.Emit(X64.movRegReg Reg.RDX Reg.R9)            // arg2 = ic slot
+        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+        emitRootedRawBuiltinCall buf 24 4 "ic_try_set_own_dynmap_key"
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+        buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+        buf.Emit(X64.jeRel32 0)
+        let jeDynWriteICMissPatch = buf.Position - 4
+        buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 16y)
+        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.R13 8)
+        buf.Emit(X64.ret())
+
+        let dynWriteICMissPos = buf.Position
+        patchRel32 buf jeDynWriteICMissPatch dynWriteICMissPos
+        buf.Emit(movRegMem Reg.R9 Reg.RSP)
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+        buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
+        buf.Emit(X64.movImm64 Reg.RCX 1UL)
+        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
+        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+        emitRootedRawBuiltinCall buf 24 3 "baseline_named_set"
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+
+        buf.Emit(movRegMem Reg.R9 Reg.RSP)
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+        buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+        buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
+        emitRootedRawBuiltinCall buf 24 3 "ic_populate_own_dynmap_key"
+        buf.Emit(X64.addImm32 Reg.RSP 16)
+        buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 16y)
+        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.R13 8)
+        buf.Emit(X64.ret())
+    else
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.computedKeyWriteFlagAddr))
+        buf.Emit(X64.movImm64 Reg.RCX 1UL)
+        buf.Emit(movMemDisp8Reg Reg.RAX 0y Reg.RCX)
+        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+        emitRootedRawBuiltinCall buf 24 3 "baseline_named_set"
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+        buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 16y)
+        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.R13 8)
+        buf.Emit(X64.ret())
 
     let genericSetPos = buf.Position
     for p in genericSetPatches do patchRel32 buf p genericSetPos
@@ -6052,6 +6108,12 @@ let private compilePropertyWriteWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
     int64 (jit.WriteCode(buf.ToArray()))
+
+let private compilePropertyWriteWord (jit: JitCompiler) =
+    compilePropertyWriteWordCore jit false
+
+let private compilePropertyWriteICWord (jit: JitCompiler) =
+    compilePropertyWriteWordCore jit true
 
 let private compileCreateObjectWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -7926,6 +7988,10 @@ let private getSemanticWriteWord jit =
     if wordSemanticWriteAddr = 0L then wordSemanticWriteAddr <- compilePropertyWriteWord jit
     wordSemanticWriteAddr
 
+let private getSemanticWriteICWord jit =
+    if wordSemanticWriteICAddr = 0L then wordSemanticWriteICAddr <- compilePropertyWriteICWord jit
+    wordSemanticWriteICAddr
+
 let private getSemanticNamedReadWord jit =
     if wordSemanticNamedReadAddr = 0L then wordSemanticNamedReadAddr <- compileNamedReadWord jit
     wordSemanticNamedReadAddr
@@ -8571,6 +8637,16 @@ let private emitMethodNamedReadICInline emitter nameSymbol (icSlotAddr: int64) =
 
 let private emitMethodValueReadInline emitter =
     emitThreadedCall emitter (getMethodValueReadWord emitter.Jit)
+
+let private emitComputedWriteInline jit emitter key =
+    if baselineV4MonoICEnabled () then
+        let icSlotAddr = allocDynamicWriteICSlot()
+        emitThreadedCall emitter (getSemanticWriteICWord jit)
+        emitI32 emitter (propertyKeyOperand key)
+        emitI64 emitter icSlotAddr
+    else
+        emitThreadedCall emitter (getSemanticWriteWord jit)
+        emitI32 emitter (propertyKeyOperand key)
 
 let private emitPushFunctionObjectInline emitter funcIdx nameBits =
     let funcIdxSmiBits = int64 ((funcIdx <<< 3) ||| 1)
@@ -9731,13 +9807,11 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
                 | Computed((ELiteral(LString _)) as keyExpr) ->
                     withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
                     withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
-                    emitThreadedCall emitter (getSemanticWriteWord jit)
-                    emitI32 emitter (propertyKeyOperand key)
+                    emitComputedWriteInline jit emitter key
                 | Computed keyExpr ->
                     withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
                     withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
-                    emitThreadedCall emitter (getSemanticWriteWord jit)
-                    emitI32 emitter (propertyKeyOperand key)
+                    emitComputedWriteInline jit emitter key
                 | _ ->
                     withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
                     withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
@@ -9786,9 +9860,8 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         | _ -> withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter value)
         match key with
-        | Computed(ELiteral(LString _)) ->
-            emitThreadedCall emitter (getSemanticWriteWord jit)
-            emitI32 emitter (propertyKeyOperand key)
+        | Computed _ ->
+            emitComputedWriteInline jit emitter key
         | Named name when baselineV4MonoICEnabled () ->
             let icSlotAddr = allocNamedWriteICSlot name
             emitThreadedCall emitter (getSemanticNamedWriteICWord jit)
@@ -9986,9 +10059,8 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         | _ -> emitPushBits jit emitter (propertyKeyBits key)
         emitExpr jit emitter value
         match key with
-        | Computed(ELiteral(LString _)) ->
-            emitThreadedCall emitter (getSemanticWriteWord jit)
-            emitI32 emitter (propertyKeyOperand key)
+        | Computed _ ->
+            emitComputedWriteInline jit emitter key
         | Named name when baselineV4MonoICEnabled () ->
             let icSlotAddr = allocNamedWriteICSlot name
             emitThreadedCall emitter (getSemanticNamedWriteICWord jit)

@@ -10291,6 +10291,8 @@ let initializeIC (jit: JitCompiler) =
     compileICSlowPath jit ctxAddr |> ignore
     compileSingleBuiltin jit (createICPopulateOwnDataBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createICTrySetOwnDynMapBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createICPopulateOwnDynMapKeyBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createICTrySetOwnDynMapKeyBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjSetByValBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createReflectHasBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectSetBuiltin()) 3 |> ignore

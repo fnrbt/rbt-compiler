@@ -1509,6 +1509,293 @@ let createICTrySetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineLowLevelBuiltin "ic_try_set_own_dynmap" quot.Raw
 
+/// Populate a computed-string write IC after the semantic setter has run.
+/// Unlike named writes, a computed site can see different strings over time, so
+/// this only caches own dynamic-map data entries and validates the runtime key
+/// again on every hit.
+let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
+    let icDataSlotSize = int64 (Marshal.SizeOf<NamedICData>())
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let proxyShapeFlag = 2L
+    let accessorFlagsMask = 0x18L
+    let writableFlag = 0x1L
+    let deletedSentinel = 7L
+    let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let quot = <@
+        fun (obj: int64) (keyStr: int64) (icDataAddr: int64) ->
+            let ctx = ptr<RuntimeContext> ctxAddr
+            let icDataBase = (ctx .*-> fun c -> c.ICDataBase) |> deref
+            let icSlotCount = (ctx .*-> fun c -> c.ICSlotCount) |> deref
+            let icDataEnd = icDataBase + icSlotCount * icDataSlotSize
+            let icAddrOk =
+                icDataBase <> 0L &&
+                icDataAddr >= icDataBase &&
+                icDataAddr + icDataSlotSize <= icDataEnd
+            if not icAddrOk then
+                0L
+            else
+                let normalizeHeapBits (bits: int64) =
+                    if bits = 0L || (bits &&& 7L) <> 0L then bits
+                    else
+                        let mutable live = bits
+                        let mutable hdr = heapPtr<JsObjectHeader> live
+                        let mutable tag = int64 (JsObject.packed hdr &&& 0xFF)
+                        while tag = 7L do
+                            live <- int64 (JsObject.shapeId hdr)
+                            hdr <- heapPtr<JsObjectHeader> live
+                            tag <- int64 (JsObject.packed hdr &&& 0xFF)
+                        live
+
+                let stringEquals (aBits: int64) (bBits: int64) =
+                    let aLive = normalizeHeapBits aBits
+                    let bLive = normalizeHeapBits bBits
+                    if aLive = bLive then
+                        true
+                    elif aLive = 0L || bLive = 0L || (aLive &&& 7L) <> 0L || (bLive &&& 7L) <> 0L then
+                        false
+                    else
+                        let aHdr = heapPtr<JsObjectHeader> aLive
+                        let bHdr = heapPtr<JsObjectHeader> bLive
+                        if int64 (JsObject.packed aHdr &&& 0xFF) <> 1L ||
+                           int64 (JsObject.packed bHdr &&& 0xFF) <> 1L then
+                            false
+                        else
+                            let a = Str.open_ (int32 aLive)
+                            let b = Str.open_ (int32 bLive)
+                            let len = Str.length a
+                            if len <> Str.length b then
+                                false
+                            else
+                                let mutable ok = true
+                                let mutable i = 0L
+                                while i < len && ok do
+                                    if Str.get a i <> Str.get b i then ok <- false
+                                    i <- i + 1L
+                                ok
+
+                let liveKey = normalizeHeapBits keyStr
+                if liveKey = 0L || (liveKey &&& 7L) <> 0L then
+                    0L
+                else
+                    let keyHdr = heapPtr<JsObjectHeader> liveKey
+                    if int64 (JsObject.packed keyHdr &&& 0xFF) <> 1L then
+                        0L
+                    else
+                        let liveObj = normalizeHeapBits obj
+                        if liveObj = 0L || (liveObj &&& 7L) <> 0L then
+                            0L
+                        else
+                            let objHdr = heapPtr<JsObjectHeader> liveObj
+                            let objTag = int64 (JsObject.packed objHdr &&& 0xFF)
+                            if objTag <> 2L then
+                                0L
+                            else
+                                let shapeId = int64 (JsObject.shapeId objHdr)
+                                let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
+                                let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
+                                let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
+                                if (shapeFlags &&& proxyShapeFlag) <> 0L then
+                                    0L
+                                else
+                                    let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                                    if mapRef = 0L || (mapRef &&& 7L) <> 0L then
+                                        0L
+                                    else
+                                        let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                        let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                        if mapTag <> dynMapTag then
+                                            0L
+                                        else
+                                            let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                                            let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                            let mutable pairIndex = -1L
+                                            let mutable bi = 0L
+                                            while bi < cap && pairIndex < 0L do
+                                                let candidatePair = bi * 2L
+                                                let k = int64 (Arr.get bucketsAbs candidatePair)
+                                                if k <> 0L then
+                                                    let v = int64 (Arr.get bucketsAbs (candidatePair + 1L))
+                                                    if v <> deletedSentinel && stringEquals liveKey k then
+                                                        pairIndex <- candidatePair
+                                                bi <- bi + 1L
+
+                                            if pairIndex < 0L then
+                                                0L
+                                            else
+                                                let mutable rawFlags = 7L
+                                                let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
+                                                if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
+                                                    let flagsAbs = Arr.open_ (int32 flagsRef)
+                                                    let encoded = int64 (Arr.get flagsAbs (pairIndex / 2L))
+                                                    if encoded <> 0L then
+                                                        rawFlags <-
+                                                            if (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
+                                                            else encoded &&& 0x7FL
+                                                let flagsOk =
+                                                    rawFlags = 7L ||
+                                                    ((rawFlags &&& accessorFlagsMask) = 0L && (rawFlags &&& writableFlag) <> 0L)
+                                                if not flagsOk then
+                                                    0L
+                                                else
+                                                    writeBarrier (ptr<JsArrayHeader> bucketsAbs) liveKey
+                                                    Arr.set bucketsAbs pairIndex (int32 liveKey)
+                                                    let icData = ptr<NamedICData> icDataAddr
+                                                    let payload = icData .*-> fun ic -> ic.Payload
+                                                    let entry0 = payload .*-> fun p -> p.Entry0
+                                                    let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((liveKey &&& 0xFFFFFFFFL) <<< 32)
+                                                    (entry0 .*-> fun e -> e.ShapeId) *<- packedShapeId
+                                                    (entry0 .*-> fun e -> e.ByteOffset) *<- int32 pairIndex
+                                                    (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 ownDynMapICGuardId
+                                                    let receiverProtoGuard = (payload .*-> fun p -> p.Entry1) .*-> fun e -> e.ShapeId
+                                                    receiverProtoGuard *<- 0L
+                                                    1L
+    @>
+    defineLowLevelBuiltin "ic_populate_own_dynmap_key" quot.Raw
+
+/// Fast computed-string write IC hit for own dynamic-map data properties. The
+/// cached pair index is shape-local, but the current runtime key is always
+/// checked against the bucket before the value store.
+let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
+    let icDataSlotSize = int64 (Marshal.SizeOf<NamedICData>())
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let proxyShapeFlag = 2L
+    let accessorFlagsMask = 0x18L
+    let writableFlag = 0x1L
+    let deletedSentinel = 7L
+    let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let quot = <@
+        fun (obj: int64) (keyStr: int64) (icDataAddr: int64) (value: int64) ->
+            let ctx = ptr<RuntimeContext> ctxAddr
+            let icDataBase = (ctx .*-> fun c -> c.ICDataBase) |> deref
+            let icSlotCount = (ctx .*-> fun c -> c.ICSlotCount) |> deref
+            let icDataEnd = icDataBase + icSlotCount * icDataSlotSize
+            let icAddrOk =
+                icDataBase <> 0L &&
+                icDataAddr >= icDataBase &&
+                icDataAddr + icDataSlotSize <= icDataEnd
+            if not icAddrOk then
+                0L
+            else
+                let normalizeHeapBits (bits: int64) =
+                    if bits = 0L || (bits &&& 7L) <> 0L then bits
+                    else
+                        let mutable live = bits
+                        let mutable hdr = heapPtr<JsObjectHeader> live
+                        let mutable tag = int64 (JsObject.packed hdr &&& 0xFF)
+                        while tag = 7L do
+                            live <- int64 (JsObject.shapeId hdr)
+                            hdr <- heapPtr<JsObjectHeader> live
+                            tag <- int64 (JsObject.packed hdr &&& 0xFF)
+                        live
+
+                let stringEquals (aBits: int64) (bBits: int64) =
+                    let aLive = normalizeHeapBits aBits
+                    let bLive = normalizeHeapBits bBits
+                    if aLive = bLive then
+                        true
+                    elif aLive = 0L || bLive = 0L || (aLive &&& 7L) <> 0L || (bLive &&& 7L) <> 0L then
+                        false
+                    else
+                        let aHdr = heapPtr<JsObjectHeader> aLive
+                        let bHdr = heapPtr<JsObjectHeader> bLive
+                        if int64 (JsObject.packed aHdr &&& 0xFF) <> 1L ||
+                           int64 (JsObject.packed bHdr &&& 0xFF) <> 1L then
+                            false
+                        else
+                            let a = Str.open_ (int32 aLive)
+                            let b = Str.open_ (int32 bLive)
+                            let len = Str.length a
+                            if len <> Str.length b then
+                                false
+                            else
+                                let mutable ok = true
+                                let mutable i = 0L
+                                while i < len && ok do
+                                    if Str.get a i <> Str.get b i then ok <- false
+                                    i <- i + 1L
+                                ok
+
+                let liveKey = normalizeHeapBits keyStr
+                if liveKey = 0L || (liveKey &&& 7L) <> 0L then
+                    0L
+                else
+                    let keyHdr = heapPtr<JsObjectHeader> liveKey
+                    if int64 (JsObject.packed keyHdr &&& 0xFF) <> 1L then
+                        0L
+                    else
+                        let liveObj = normalizeHeapBits obj
+                        if liveObj = 0L || (liveObj &&& 7L) <> 0L then
+                            0L
+                        else
+                            let objHdr = heapPtr<JsObjectHeader> liveObj
+                            let objTag = int64 (JsObject.packed objHdr &&& 0xFF)
+                            if objTag <> 2L then
+                                0L
+                            else
+                                let shapeId = int64 (JsObject.shapeId objHdr)
+                                let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
+                                let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
+                                let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
+                                if (shapeFlags &&& proxyShapeFlag) <> 0L then
+                                    0L
+                                else
+                                    let icData = ptr<NamedICData> icDataAddr
+                                    let payload = icData .*-> fun ic -> ic.Payload
+                                    let entry0 = payload .*-> fun p -> p.Entry0
+                                    let entryProto = int64 ((entry0 .*-> fun e -> e.ProtoValidity) |> deref)
+                                    if entryProto <> ownDynMapICGuardId then
+                                        0L
+                                    else
+                                        let cachedShapeId = ((entry0 .*-> fun e -> e.ShapeId) |> deref) &&& 0xFFFFFFFFL
+                                        if cachedShapeId <> (shapeId &&& 0xFFFFFFFFL) then
+                                            0L
+                                        else
+                                            let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                                            if mapRef = 0L || (mapRef &&& 7L) <> 0L then
+                                                0L
+                                            else
+                                                let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                                let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                                if mapTag <> dynMapTag then
+                                                    0L
+                                                else
+                                                    let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                                                    let pairIndex = int64 ((entry0 .*-> fun e -> e.ByteOffset) |> deref)
+                                                    if pairIndex < 0L || pairIndex + 1L >= cap * 2L then
+                                                        0L
+                                                    else
+                                                        let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                                        let bucketKey = int64 (Arr.get bucketsAbs pairIndex)
+                                                        let bucketValue = int64 (Arr.get bucketsAbs (pairIndex + 1L))
+                                                        if bucketKey = 0L ||
+                                                           bucketValue = deletedSentinel ||
+                                                           not (stringEquals liveKey bucketKey) then
+                                                            0L
+                                                        else
+                                                            let mutable flagsOk = 1L
+                                                            let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
+                                                            if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
+                                                                let flagsAbs = Arr.open_ (int32 flagsRef)
+                                                                let encoded = int64 (Arr.get flagsAbs (pairIndex / 2L))
+                                                                if encoded <> 0L then
+                                                                    let rawFlags =
+                                                                        if (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
+                                                                        else encoded &&& 0x7FL
+                                                                    if rawFlags <> 7L &&
+                                                                       ((rawFlags &&& accessorFlagsMask) <> 0L ||
+                                                                        (rawFlags &&& writableFlag) = 0L) then
+                                                                        flagsOk <- 0L
+                                                            if flagsOk = 0L then
+                                                                0L
+                                                            else
+                                                                writeBarrier (ptr<JsArrayHeader> bucketsAbs) value
+                                                                Arr.set bucketsAbs (pairIndex + 1L) (int32 value)
+                                                                1L
+    @>
+    defineLowLevelBuiltin "ic_try_set_own_dynmap_key" quot.Raw
+
 /// Create the polymorphic IC slow path builtin
 /// Supports multiple shape entries with FIFO eviction when full
 /// Parameters: obj, propHash, icDataAddr
