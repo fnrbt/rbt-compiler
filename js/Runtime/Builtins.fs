@@ -13257,21 +13257,79 @@ let createJsDataViewConstructorBuiltin (ctxAddr: int64) : Builtin =
 let createJsDataViewGetUint8Builtin () : Builtin =
     let quot = <@
         fun (thisArg: int64) (offsetValue: int64) ->
+            let extend32 (raw: int64) =
+                let low = raw &&& 0xFFFFFFFFL
+                if (low &&& 0x80000000L) <> 0L then low ||| ~~~0xFFFFFFFFL else low
+            let isCompressedHeapBits (bits: int64) =
+                bits <> 0L && (bits &&& 7L) = 0L && extend32 bits = bits
             let valueToIndex (bits: int64) =
                 let tag = bits &&& 7L
                 if tag = 1L then bits >>> 3
-                elif tag = 0L && bits <> 0L then
+                elif isCompressedHeapBits bits then
                     let abs = toAbsolute (int32 bits)
                     if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
                 else 0L
-            let readByte (idx: int64) =
+            let normalizeHeapBits (bits: int64) =
+                if isCompressedHeapBits bits then
+                    let mutable live = bits
+                    let mutable abs = toAbsolute (int32 live)
+                    let mutable heapTag = int64 (JsString.tag (JsString.header abs))
+                    while heapTag = 7L do
+                        live <- int64 (JsForwarding.forwarded (JsForwarding.header abs))
+                        abs <- toAbsolute (int32 live)
+                        heapTag <- int64 (JsString.tag (JsString.header abs))
+                    live
+                else
+                    bits
+            let heapTagOf (bits: int64) =
+                if isCompressedHeapBits bits then
+                    int64 (JsString.tag (JsString.header (toAbsolute (int32 bits))))
+                else
+                    -1L
+            let readRawByte (dataBits: int64) (idx: int64) =
+                let liveData = normalizeHeapBits dataBits
+                if idx < 0L || heapTagOf liveData <> 4L then
+                    -1L
+                else
+                    let dataArr = Arr.open_ (int32 liveData)
+                    if idx >= Arr.length dataArr then
+                        -1L
+                    else
+                        let raw = int64 (Arr.get dataArr idx)
+                        if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
+            let slotValue hdr slotIndex =
+                extend32 (int64 (((JsObject.slotPtr hdr slotIndex) .*-> fun s -> s.Value) |> deref))
+            let readFast (idx: int64) =
+                let mutable value = -1L
+                let liveThis = normalizeHeapBits thisArg
+                if heapTagOf liveThis = 2L then
+                    let viewHdr = JsObject.header (toAbsolute (int32 liveThis))
+                    let bufferSlot = 1L
+                    let byteOffsetSlot = 2L
+                    if JsObject.publicSlotCapacity viewHdr > byteOffsetSlot then
+                        let bufferBits = normalizeHeapBits (slotValue viewHdr bufferSlot)
+                        let baseBits = slotValue viewHdr byteOffsetSlot
+                        let baseOff = if (baseBits &&& 7L) = 1L then baseBits >>> 3 else 0L
+                        if heapTagOf bufferBits = 2L then
+                            let bufferHdr = JsObject.header (toAbsolute (int32 bufferBits))
+                            let dataSlot = 2L
+                            let byteIndex = baseOff + idx
+                            if JsObject.publicSlotCapacity bufferHdr > dataSlot then
+                                value <- readRawByte (slotValue bufferHdr dataSlot) byteIndex
+                            if value < 0L then
+                                value <- readRawByte (obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))) byteIndex
+                value
+            let readSlow (idx: int64) =
                 let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
                 let baseBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
                 let baseOff = if (baseBits &&& 7L) = 1L then baseBits >>> 3 else 0L
                 let dataBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferData"))
-                let raw = obj_get_by_val dataBits (int64 (mkSmi (int32 (baseOff + idx))))
-                if (raw &&& 7L) = 1L then (raw >>> 3) &&& 0xFFL else 0L
-            int64 (mkSmi (int32 (readByte (valueToIndex offsetValue))))
+                let value = readRawByte dataBits (baseOff + idx)
+                if value >= 0L then value else 0L
+            let idx = valueToIndex offsetValue
+            let fast = readFast idx
+            let value = if fast >= 0L then fast else readSlow idx
+            int64 (mkSmi (int32 value))
     @>
     defineBuiltin "js_dataview_get_uint8" quot.Raw
 
