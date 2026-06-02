@@ -5722,10 +5722,10 @@ let private compileGlobalNamedWriteWord (jit: JitCompiler) =
 
 let private compilePropertyReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
-    let computedStringDynMapICSlotAddr = allocDynamicReadICSlot()
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R10 0)
-    buf.Emit(X64.addImm32 Reg.R10 4)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R10 4y)
+    buf.Emit(X64.addImm32 Reg.R10 12)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.subImm32 Reg.R13 16)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
@@ -5849,7 +5849,6 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(X64.cmpImm32 Reg.RCX 1)
     jumpGenericGetIfNotEqual ()
 
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 computedStringDynMapICSlotAddr))
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     emitRootedRawBuiltinCall buf 16 3 "computed_string_dynmap_get_ic"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
@@ -8665,6 +8664,14 @@ let private emitComputedWriteInline jit emitter key =
         emitThreadedCall emitter (getSemanticWriteWord jit)
         emitI32 emitter (propertyKeyOperand key)
 
+let private emitComputedReadInline jit emitter key =
+    let icSlotAddr =
+        if baselineV4MonoICEnabled () then allocDynamicReadICSlot()
+        else 0L
+    emitThreadedCall emitter (getSemanticReadWord jit)
+    emitI32 emitter (propertyKeyOperand key)
+    emitI64 emitter icSlotAddr
+
 let private emitPushFunctionObjectInline emitter funcIdx nameBits =
     let funcIdxSmiBits = int64 ((funcIdx <<< 3) ||| 1)
     // Function layout is shared with the runtime:
@@ -9862,12 +9869,10 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             emitI32 emitter (getNameSymbol name)
         | Computed keyExpr ->
             withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
-            emitThreadedCall emitter (getSemanticReadWord jit)
-            emitI32 emitter (propertyKeyOperand key)
+            emitComputedReadInline jit emitter key
         | _ ->
             withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
-            emitThreadedCall emitter (getSemanticReadWord jit)
-            emitI32 emitter (propertyKeyOperand key)
+            emitComputedReadInline jit emitter key
     | EWrite(baseExpr, key, value, _isStrict) ->
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
         match key with
