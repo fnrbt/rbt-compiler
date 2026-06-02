@@ -117,6 +117,7 @@ type private ThreadedEmitter = {
     FunctionName: string
     FunctionIndex: int option
     Parameters: string list
+    RestFrameReadNames: Set<string>
     IsAsyncFunction: bool
     OnFunctionCompiled: (int -> FuncDef -> bool -> unit) option
     ShapeRegistry: Js.Object.Shape.ShapeRegistry option
@@ -1189,6 +1190,176 @@ let private localNamesOfFunc (fn: FuncDef) =
 
 let private referencedNamesOfFunc (fn: FuncDef) =
     fn.Body |> Seq.collect stmtRefs |> Set.ofSeq
+
+let private tryRestFrameReadIndexExpr expr =
+    match expr with
+    | ELiteral(LNumber n)
+        when not (Double.IsNaN n) &&
+             not (Double.IsInfinity n) &&
+             n >= 0.0 &&
+             n <= 4095.0 &&
+             Math.Floor n = n ->
+        Some(int n)
+    | ELiteral(LString s) ->
+        match Int32.TryParse s with
+        | true, index when index >= 0 && index <= 4095 -> Some index
+        | _ -> None
+    | _ -> None
+
+let private computeRestFrameReadNames (fn: FuncDef) =
+    match fn.Kind, fn.RestParameter with
+    | Ordinary, Some restName ->
+        let directAliases =
+            fn.Body
+            |> Seq.collect (function
+                | SVarDecl decls ->
+                    decls
+                    |> Seq.choose (fun decl ->
+                        match decl.Value with
+                        | Some(EVar name) when name = restName && decl.Name <> restName -> Some decl.Name
+                        | _ -> None)
+                | _ -> Seq.empty)
+            |> Set.ofSeq
+
+        let candidates = Set.add restName directAliases
+
+        let isAllowedRestRead = function
+            | ERead(EVar name, Named "length", false) when Set.contains name candidates -> true
+            | ERead(EVar name, Computed keyExpr, false) when Set.contains name candidates ->
+                tryRestFrameReadIndexExpr keyExpr |> Option.isSome
+            | _ -> false
+
+        let rec mentionsCandidate expr =
+            match expr with
+            | EVar name -> Set.contains name candidates
+            | EFunction _ -> false
+            | EObject props ->
+                props
+                |> List.exists (fun (key, value) ->
+                    (match key with Computed keyExpr -> mentionsCandidate keyExpr | _ -> false) ||
+                    mentionsCandidate value)
+            | EArray items
+            | ESequence items -> List.exists mentionsCandidate items
+            | ERead(baseExpr, Computed keyExpr, _)
+            | EDelete(baseExpr, Computed keyExpr) ->
+                mentionsCandidate baseExpr || mentionsCandidate keyExpr
+            | ERead(baseExpr, _, _)
+            | EDelete(baseExpr, _) -> mentionsCandidate baseExpr
+            | EWrite(baseExpr, Computed keyExpr, value, _) ->
+                mentionsCandidate baseExpr || mentionsCandidate keyExpr || mentionsCandidate value
+            | EWrite(baseExpr, _, value, _) ->
+                mentionsCandidate baseExpr || mentionsCandidate value
+            | ECall(target, thisArg, args, _, _) ->
+                mentionsCandidate target ||
+                (thisArg |> Option.exists mentionsCandidate) ||
+                List.exists mentionsCandidate args
+            | EBuiltinCall(_, args) -> List.exists mentionsCandidate args
+            | EAwait inner
+            | EYield(Some inner)
+            | EUnary(_, inner)
+            | ETypeOf inner -> mentionsCandidate inner
+            | EBinary(_, a, b)
+            | EAssign(a, b)
+            | EInstanceOf(a, b)
+            | EIn(a, b) -> mentionsCandidate a || mentionsCandidate b
+            | EConditional(cond, thn, els) ->
+                mentionsCandidate cond || mentionsCandidate thn || mentionsCandidate els
+            | ELiteral _
+            | EThis
+            | EGlobalThis
+            | EYield None -> false
+
+        let rec validateExpr expr =
+            if isAllowedRestRead expr then true
+            else
+                match expr with
+                | EVar name -> not (Set.contains name candidates)
+                | EFunction _ -> true
+                | EObject props ->
+                    props
+                    |> List.forall (fun (key, value) ->
+                        (match key with Computed keyExpr -> validateExpr keyExpr | _ -> true) &&
+                        validateExpr value)
+                | EArray items
+                | ESequence items -> List.forall validateExpr items
+                | ERead(baseExpr, Computed keyExpr, _)
+                | EDelete(baseExpr, Computed keyExpr) ->
+                    validateExpr baseExpr && validateExpr keyExpr
+                | ERead(baseExpr, _, _)
+                | EDelete(baseExpr, _) -> validateExpr baseExpr
+                | EWrite(baseExpr, Computed keyExpr, value, _) ->
+                    validateExpr baseExpr && validateExpr keyExpr && validateExpr value
+                | EWrite(baseExpr, _, value, _) ->
+                    validateExpr baseExpr && validateExpr value
+                | ECall(target, thisArg, args, _, _) ->
+                    validateExpr target &&
+                    (thisArg |> Option.forall validateExpr) &&
+                    List.forall validateExpr args
+                | EBuiltinCall(_, args) -> List.forall validateExpr args
+                | EAwait inner
+                | EYield(Some inner)
+                | EUnary(_, inner)
+                | ETypeOf inner -> validateExpr inner
+                | EBinary(_, a, b)
+                | EInstanceOf(a, b)
+                | EIn(a, b) -> validateExpr a && validateExpr b
+                | EAssign(target, value) ->
+                    not (mentionsCandidate target) && validateExpr value
+                | EConditional(cond, thn, els) ->
+                    validateExpr cond && validateExpr thn && validateExpr els
+                | ELiteral _
+                | EThis
+                | EGlobalThis
+                | EYield None -> true
+
+        let validateDecl decl =
+            if Set.contains decl.Name candidates then
+                match decl.Value with
+                | Some(EVar name) when decl.Name <> restName && name = restName -> true
+                | _ -> false
+            else
+                decl.Value |> Option.forall validateExpr
+
+        let rec validateStmt stmt =
+            match stmt with
+            | SExpr expr
+            | SThrow expr
+            | SExportDefault expr -> validateExpr expr
+            | SReturn value -> value |> Option.forall validateExpr
+            | SBlock body
+            | SLabel(_, body) -> List.forall validateStmt body
+            | SVarDecl decls -> List.forall validateDecl decls
+            | SFunctionDecl(name, _) -> not (Set.contains name candidates)
+            | SIf(cond, thn, els) ->
+                validateExpr cond &&
+                List.forall validateStmt thn &&
+                (els |> Option.forall (List.forall validateStmt))
+            | SBreak _
+            | SContinue _
+            | SExportNamed _ -> true
+            | STry(body, catchClause, finallyBody) ->
+                List.forall validateStmt body &&
+                (catchClause
+                 |> Option.forall (fun catch ->
+                     (catch.Binding |> Option.forall (fun name -> not (Set.contains name candidates))) &&
+                     List.forall validateStmt catch.Body)) &&
+                (finallyBody |> Option.forall (List.forall validateStmt))
+            | SSwitch(expr, cases) ->
+                validateExpr expr &&
+                (cases
+                 |> List.forall (fun case ->
+                     (case.Test |> Option.forall validateExpr) &&
+                     List.forall validateStmt case.Body))
+            | SLoop(_, init, cond, step, body) ->
+                (init |> Option.forall validateStmt) &&
+                (cond |> Option.forall validateExpr) &&
+                (step |> Option.forall validateExpr) &&
+                List.forall validateStmt body
+            | SWith(expr, body) ->
+                validateExpr expr && List.forall validateStmt body
+
+        if fn.Body |> List.forall validateStmt then candidates else Set.empty
+    | _ -> Set.empty
 
 type private FunctionChildRef = {
     DeclName: string option
@@ -8891,6 +9062,46 @@ let private emitInitializeRestParameterInline emitter fixedArgCount restName =
     | _ -> ()
     emitStoreRaxToBinding emitter restName
 
+let private emitRestFrameLengthToRaxInline emitter =
+    emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 24y)
+    emitter.Buffer.Emit(X64.subImm32 Reg.RAX (emitter.Parameters.Length + 1))
+    emitter.Buffer.Emit(X64.xorRegReg Reg.R8 Reg.R8)
+    emitter.Buffer.Emit(X64.cmpRegReg Reg.RAX Reg.R8)
+    emitter.Buffer.Emit(X64.cmovl Reg.RAX Reg.R8)
+    emitter.Buffer.Emit(X64.shlImm Reg.RAX 3)
+    emitter.Buffer.Emit(X64.orImm32 Reg.RAX 1)
+
+let private emitRestFrameIndexToRaxInline emitter index =
+    emitter.Buffer.Emit(movRegMemDisp8 Reg.R8 Reg.RBP 24y)
+    emitter.Buffer.Emit(X64.subImm32 Reg.R8 (emitter.Parameters.Length + 1))
+    emitter.Buffer.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+    emitter.Buffer.Emit(X64.cmpRegReg Reg.R8 Reg.R9)
+    emitter.Buffer.Emit(X64.cmovl Reg.R8 Reg.R9)
+    emitter.Buffer.Emit(X64.cmpImm32 Reg.R8 index)
+    emitter.Buffer.Emit(X64.jleRel32 0)
+    let undefinedPatch = emitter.Buffer.Position - 4
+    let frameDisp = 40 + (emitter.Parameters.Length + index) * 8
+    emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.RBP frameDisp)
+    let donePatch = emitter.Buffer.Position
+    emitter.Buffer.Emit(X64.jmpRel32 0)
+    let undefinedPos = emitter.Buffer.Position
+    patchRel32 emitter.Buffer undefinedPatch undefinedPos
+    emitMovTaggedImmToRax emitter Js.Value.Tagged.jsUndefined
+    patchRel32 emitter.Buffer (donePatch + 1) emitter.Buffer.Position
+
+let private tryEmitRestFrameReadInline emitter baseExpr key =
+    match baseExpr, key with
+    | EVar name, Named "length" when Set.contains name emitter.RestFrameReadNames ->
+        emitPushCachedRaxResult emitter (fun () -> emitRestFrameLengthToRaxInline emitter)
+        true
+    | EVar name, Computed keyExpr when Set.contains name emitter.RestFrameReadNames ->
+        match tryRestFrameReadIndexExpr keyExpr with
+        | Some index ->
+            emitPushCachedRaxResult emitter (fun () -> emitRestFrameIndexToRaxInline emitter index)
+            true
+        | None -> false
+    | _ -> false
+
 let private emitB4CatchRestoreStub (buf: CodeBuffer) =
     // Generic throw trampolines only promise RSP = handler frame and RAX =
     // exception value. Restore B4's VM registers here before entering the
@@ -9489,6 +9700,7 @@ and private compileFunctionBodyIntoSlot
     (activationLazy: bool) =
     let profileEnabled = profile.IsSome
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
+    let restFrameReadNames = computeRestFrameReadNames fn
     let emitter = {
         Jit = jit
         Buffer = CodeBuffer(1024)
@@ -9498,6 +9710,7 @@ and private compileFunctionBodyIntoSlot
         FunctionName = fn.Name |> Option.defaultValue (sprintf "<b4-fn-%d>" layout.Id)
         FunctionIndex = Some funcIdx
         Parameters = fn.Parameters
+        RestFrameReadNames = restFrameReadNames
         IsAsyncFunction = fn.Kind = Async
         OnFunctionCompiled = onFunctionCompiled
         ShapeRegistry = shapeRegistry
@@ -9540,12 +9753,13 @@ and private compileFunctionBodyIntoSlot
             |> Seq.map (fun kv -> sprintf "%s:%A" kv.Key kv.Value)
             |> String.concat ","
         eprintfn
-            "[b4-layout] ft=%d name=%s layout=%d params=%A rest=%A locals=%A envSlots=[%s] bindings=[%s] needsEnv=%b activationLazy=%b defer=%b"
+            "[b4-layout] ft=%d name=%s layout=%d params=%A rest=%A restFrameReads=%A locals=%A envSlots=[%s] bindings=[%s] needsEnv=%b activationLazy=%b defer=%b"
             funcIdx
             emitter.FunctionName
             layout.Id
             fn.Parameters
             fn.RestParameter
+            restFrameReadNames
             layout.Locals
             envSlots
             bindings
@@ -9873,31 +10087,34 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         emitCreateArrayFromStackInline emitter items.Length
     | EFunction fn ->
         emitFunctionExpressionObject jit emitter fn true
-    | ERead(baseExpr, key, _isOptional) ->
-        withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
-        match key with
-        | Named name when baselineV4MonoICEnabled () ->
-            let icSlotAddr = allocNamedReadICSlot name
-            emitThreadedCall emitter (getSemanticNamedReadICWord jit)
-            emitI32 emitter (propertyKeyOperand key)
-            emitI64 emitter icSlotAddr
-        | Named _ ->
-            emitThreadedCall emitter (getSemanticNamedReadWord jit)
-            emitI32 emitter (propertyKeyOperand key)
-        | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
-            let icSlotAddr = allocNamedReadICSlot name
-            emitThreadedCall emitter (getSemanticNamedReadICWord jit)
-            emitI32 emitter (getNameSymbol name)
-            emitI64 emitter icSlotAddr
-        | Computed(ELiteral(LString name)) ->
-            emitThreadedCall emitter (getSemanticNamedReadWord jit)
-            emitI32 emitter (getNameSymbol name)
-        | Computed keyExpr ->
-            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
-            emitComputedReadInline jit emitter key
-        | _ ->
-            withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
-            emitComputedReadInline jit emitter key
+    | ERead(baseExpr, key, isOptional) ->
+        if (not isOptional) && tryEmitRestFrameReadInline emitter baseExpr key then
+            ()
+        else
+            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
+            match key with
+            | Named name when baselineV4MonoICEnabled () ->
+                let icSlotAddr = allocNamedReadICSlot name
+                emitThreadedCall emitter (getSemanticNamedReadICWord jit)
+                emitI32 emitter (propertyKeyOperand key)
+                emitI64 emitter icSlotAddr
+            | Named _ ->
+                emitThreadedCall emitter (getSemanticNamedReadWord jit)
+                emitI32 emitter (propertyKeyOperand key)
+            | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
+                let icSlotAddr = allocNamedReadICSlot name
+                emitThreadedCall emitter (getSemanticNamedReadICWord jit)
+                emitI32 emitter (getNameSymbol name)
+                emitI64 emitter icSlotAddr
+            | Computed(ELiteral(LString name)) ->
+                emitThreadedCall emitter (getSemanticNamedReadWord jit)
+                emitI32 emitter (getNameSymbol name)
+            | Computed keyExpr ->
+                withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
+                emitComputedReadInline jit emitter key
+            | _ ->
+                withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
+                emitComputedReadInline jit emitter key
     | EWrite(baseExpr, key, value, _isStrict) ->
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
         match key with
@@ -10475,6 +10692,7 @@ let compileProgramWithOptions
         FunctionName = "<script>"
         FunctionIndex = None
         Parameters = []
+        RestFrameReadNames = Set.empty
         IsAsyncFunction = false
         OnFunctionCompiled = options.OnFunctionCompiled
         ShapeRegistry = options.ShapeRegistry
