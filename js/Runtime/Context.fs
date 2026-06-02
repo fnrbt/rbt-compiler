@@ -342,8 +342,10 @@ module ContextOffsets =
     let ProxyReceiver = 320L
     // Unicode Character Database (pinned pointer to ucd.dat bytes)
     let UcdBaseAddr = 328L
-    // Retired compatibility slot. Number formatting is JIT-owned.
+    // Retired compatibility slot. Number formatting is JIT-owned; reuse it for
+    // the cached RangeError object without shifting the RuntimeContext layout.
     let NumToStrFuncPtr = 336L
+    let RangeErrorValue = NumToStrFuncPtr
     // UCD trie table offsets (relative to UcdBaseAddr)
     let UcdCoreOff = 344L   // CORE table offset (GeneralCategory in low 5 bits)
     let UcdBprpOff = 352L   // BPRP table offset (binary property flags, 16 bits)

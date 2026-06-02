@@ -6910,6 +6910,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let symbolHasInstanceValueOffset = Js.Runtime.Context.ContextOffsets.SymbolHasInstanceValue
         let typeErrorNullValueOffset = Js.Runtime.Context.ContextOffsets.TypeErrorNullValue
         let typeErrorUndefinedValueOffset = Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue
+        let rangeErrorValueOffset = Js.Runtime.Context.ContextOffsets.RangeErrorValue
 
         // Create a well-known symbol immediate: (id << 3) | 6
         define "symbol_wellknown" <@ fun (id: Val) ->
@@ -6928,10 +6929,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             int64 ctor
         @>
 
-        define "error_publish_context" <@ fun (typeErrorNullObj: Val) (typeErrorUndefinedObj: Val) ->
+        define "error_publish_context" <@ fun (typeErrorNullObj: Val) (typeErrorUndefinedObj: Val) (rangeErrorObj: Val) ->
             let ctx = contextBase()
             store64i (ctx + typeErrorNullValueOffset) (int64 typeErrorNullObj) |> ignore
             store64i (ctx + typeErrorUndefinedValueOffset) (int64 typeErrorUndefinedObj) |> ignore
+            store64i (ctx + rangeErrorValueOffset) (int64 rangeErrorObj) |> ignore
             int64 typeErrorUndefinedObj
         @>
 

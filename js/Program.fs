@@ -404,7 +404,6 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NumToStrFuncPtr) 0L
     Js.Runtime.Roots.publishNativeRootTableToContext()
 
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.
@@ -638,6 +637,7 @@ let ensureJitInitialized() =
         // Snapshot has typeErrorThrow + ic_slow_get baked in.
         if snapshotLoaded.IsNone then
             Js.Compile.Compile.initTypeErrorThrow jit
+            Js.Compile.Compile.initRangeErrorThrow jit
             // Initialize IC slow path (needed for dynamic property access)
             Js.QuoteLang.Compile.runOnCompilerStack "initialize-ic" (fun () ->
                 Js.Compile.Compile.initializeIC jit)

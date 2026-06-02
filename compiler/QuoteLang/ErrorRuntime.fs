@@ -201,6 +201,10 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
             referenceErrorClass
             |> JsClass.classPrototype
             |> JsClass.prototypeValue
+        let rangeErrorPrototype =
+            rangeErrorClass
+            |> JsClass.classPrototype
+            |> JsClass.prototypeValue
 
         let typeErrorNullObj =
             JsHeap.newObjectWithPrototype typeErrorPrototype
@@ -223,9 +227,17 @@ let errorGlobalsQuotation : Expr<JsHeap.Value> =
                     obj
                     (JsHeap.stringLiteral "ReferenceError")
                     (JsHeap.stringLiteral "Unresolved binding")
+        let rangeErrorObj =
+            JsHeap.newObjectWithPrototype rangeErrorPrototype
+            |> fun obj ->
+                initError
+                    obj
+                    (JsHeap.stringLiteral "RangeError")
+                    (JsHeap.stringLiteral "Offset is outside the bounds of the DataView")
 
         publish (JsHeap.nameLiteral "typeErrorNullObj") typeErrorNullObj |> ignore
         publish (JsHeap.nameLiteral "typeErrorUndefinedObj") typeErrorUndefinedObj |> ignore
         publish (JsHeap.nameLiteral "referenceErrorObj") referenceErrorObj |> ignore
-        JsHeap.publishErrorContext typeErrorNullObj typeErrorUndefinedObj
+        publish (JsHeap.nameLiteral "rangeErrorObj") rangeErrorObj |> ignore
+        JsHeap.publishErrorContext typeErrorNullObj typeErrorUndefinedObj rangeErrorObj
     @>

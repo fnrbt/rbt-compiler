@@ -3514,6 +3514,7 @@ let objSetNamedObjectPropInvalidateShapeCell (curDescAddr: int64) (newDescAddr: 
 let objSetNamedObjectPropNewShape (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropNewShape"
 let objSetNamedObjectPropStructNewShape (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropStructNewShape"
 let objSetNamedObjectPropStruct (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropStruct"
+let js_throw_range_error () : int64 = builtinStub "js_throw_range_error"
 let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_by_name @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ shape_transition_lookup @>)
@@ -3572,6 +3573,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropNewShape @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropStructNewShape @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropStruct @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_range_error @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectProp @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDictInsert @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapGet @>)
@@ -13371,13 +13373,13 @@ let createJsDataViewConstructorBuiltin (ctxAddr: int64) : Builtin =
                 let byteLengthBits = obj_get_by_name bufferValue (int64 (Str.literal "byteLength"))
                 if (byteLengthBits &&& 7L) = 1L then sourceLength <- byteLengthBits >>> 3
             let mutable byteOffset = valueToLength byteOffsetValue
-            if byteOffset < 0L then byteOffset <- 0L
-            if byteOffset > sourceLength then byteOffset <- sourceLength
+            let mutable invalidRange = byteOffset < 0L || byteOffset > sourceLength
             let mutable byteLength =
                 if byteLengthValue <> int64 jsUndefined then valueToLength byteLengthValue
                 else sourceLength - byteOffset
-            if byteLength < 0L then byteLength <- 0L
-            if byteOffset + byteLength > sourceLength then byteLength <- sourceLength - byteOffset
+            if byteLength < 0L || byteOffset + byteLength > sourceLength then invalidRange <- true
+            if invalidRange then
+                js_throw_range_error () |> ignore
             let viewBits = obj_create_default 0L
             objSetNamedObjectPropStruct viewBits (int64 (Str.literal "buffer")) bufferValue |> ignore
             objSetNamedObjectPropStruct viewBits (int64 (Str.literal "byteOffset")) (int64 (mkSmi (int32 byteOffset))) |> ignore
@@ -13452,14 +13454,25 @@ let createJsDataViewGetUint8Builtin () : Builtin =
                 let viewHdr = JsObject.header thisAbs
                 let viewCap = JsObject.publicSlotCapacity viewHdr
                 let dataSlot = 2L
-                if viewCap <= 2L then
+                if viewCap <= 3L then
                     missCounter <- missViewSlotsCounterAddr
                 else
                     let bufferSlot = JsObject.slotPtr viewHdr 1L
                     let baseSlot = JsObject.slotPtr viewHdr 2L
+                    let byteLengthSlot = JsObject.slotPtr viewHdr 3L
                     let rawBuffer0 = int64 (((bufferSlot .*-> fun s -> s.Value) |> deref))
                     let baseBits = int64 (((baseSlot .*-> fun s -> s.Value) |> deref))
+                    let byteLengthBits = int64 (((byteLengthSlot .*-> fun s -> s.Value) |> deref))
                     let baseOff = if (baseBits &&& 7L) = 1L then baseBits >>> 3 else 0L
+                    let viewByteLength = if (byteLengthBits &&& 7L) = 1L then byteLengthBits >>> 3 else -1L
+                    if idx < 0L || (viewByteLength >= 0L && idx >= viewByteLength) then
+                        if perfEnabled then
+                            store64i lastBaseAddr baseOff |> ignore
+                            store64i lastIndexAddr idx |> ignore
+                            store64i lastByteIndexAddr (baseOff + idx) |> ignore
+                            store64i lastDataLengthAddr viewByteLength |> ignore
+                        missCounter <- missBoundsCounterAddr
+                    let readIdx = if missCounter = missBoundsCounterAddr then -1L else idx
                     let rawBufferLow = rawBuffer0 &&& 0xFFFFFFFFL
                     let mutable bufferBits =
                         if (rawBufferLow &&& 0x80000000L) <> 0L then rawBufferLow ||| ~~~0xFFFFFFFFL else rawBufferLow
@@ -13474,7 +13487,7 @@ let createJsDataViewGetUint8Builtin () : Builtin =
                             bufferTag <- int64 (JsString.tag (JsString.header bufferAbs))
                     if bufferTag = 2L then
                         let bufferHdr = JsObject.header bufferAbs
-                        let byteIndex = baseOff + idx
+                        let byteIndex = baseOff + readIdx
                         if JsObject.publicSlotCapacity bufferHdr <= dataSlot then
                             missCounter <- missBufferSlotsCounterAddr
                         else
@@ -13602,6 +13615,8 @@ let createJsDataViewGetUint8Builtin () : Builtin =
                     store64i missCounter (load64i missCounter + 1L) |> ignore
 
             if value < 0L then
+                if missCounter = missBoundsCounterAddr then
+                    js_throw_range_error () |> ignore
                 if perfEnabled then
                     store64i slowCounterAddr (load64i slowCounterAddr + 1L) |> ignore
                 let slowThis = if thisTag >= 0L then thisLive else thisArg

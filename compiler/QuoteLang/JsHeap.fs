@@ -90,6 +90,7 @@ let publishSymbolContext
 let publishErrorContext
     (_typeErrorNull: Value)
     (_typeErrorUndefined: Value)
+    (_rangeError: Value)
     : Value =
     failwith "QuoteLang marker"
 

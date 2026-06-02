@@ -2134,15 +2134,16 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
          TInt64,
          env'''''')
 
-    | Call(None, mi, [typeErrorNullExpr; typeErrorUndefinedExpr])
+    | Call(None, mi, [typeErrorNullExpr; typeErrorUndefinedExpr; rangeErrorExpr])
         when isModuleCall "JsHeap" mi && mi.Name = "publishErrorContext" ->
         let (typeErrorNullImp, _, env') = compileExpr env typeErrorNullExpr
         let (typeErrorUndefinedImp, _, env'') = compileExpr env' typeErrorUndefinedExpr
+        let (rangeErrorImp, _, env''') = compileExpr env'' rangeErrorExpr
         (HL.Builtin(
             "error_publish_context",
-            [typeErrorNullImp; typeErrorUndefinedImp]),
+            [typeErrorNullImp; typeErrorUndefinedImp; rangeErrorImp]),
          TInt64,
-         env'')
+         env''')
 
     | Call(None, mi, []) when isModuleCall "JsHeap" mi && mi.Name = "runtimeScratchRoot0" ->
         (HL.Builtin("runtime_scratch_root0", []), TInt64, env)
