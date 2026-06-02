@@ -3698,6 +3698,49 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     |> ignore
             JsHeap.undefined()
 
+        and sourceBufferUpdateQueue () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.sourceBufferUpdateQueue
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.sourceBufferUpdateQueue created |> ignore
+                created
+
+        and drainSourceBufferUpdateQueue (_thisArg: JsHeap.Value) =
+            let queue = sourceBufferUpdateQueue()
+            let len = JsHeap.arrayLength queue
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.sourceBufferUpdateQueue (JsHeap.newArray 0L) |> ignore
+            let mutable i = 0L
+            while i < len do
+                let sourceBuffer = JsHeap.arrayGetIndex queue i
+                if isObjectLike sourceBuffer then
+                    dispatchSimpleEvent sourceBuffer (JsHeap.stringLiteral "update") |> ignore
+                    JsHeap.set sourceBuffer (JsHeap.nameLiteral "updating") (JsHeap.bool false) |> ignore
+                    dispatchSimpleEvent sourceBuffer (JsHeap.stringLiteral "updateend") |> ignore
+                i <- i + 1L
+            JsHeap.undefined()
+
+        and queueSourceBufferUpdateEnd (sourceBuffer: JsHeap.Value) =
+            if isObjectLike sourceBuffer then
+                JsHeap.arrayPush (sourceBufferUpdateQueue()) sourceBuffer |> ignore
+                let source = ensureGlobalAliases()
+                let setTimeoutFn = JsHeap.get source (JsHeap.nameLiteral "setTimeout")
+                if JsHeap.kind setTimeoutFn = JsHeap.ValueKind.function_ then
+                    let timerId =
+                        JsHeap.call2
+                            setTimeoutFn
+                            source
+                            (JsHeap.functionValue drainSourceBufferUpdateQueue (JsHeap.nameLiteral "SourceBuffer.drainUpdateQueue"))
+                            (JsHeap.int 0L)
+                    if JsHeap.kind timerId = JsHeap.ValueKind.number then
+                        HostTimer.armTimer (JsHeap.intValue timerId) (HostTimer.nowMs()) 3L |> ignore
+                else
+                    HostTimer.enqueueMicrotask
+                        (JsHeap.functionValue drainSourceBufferUpdateQueue (JsHeap.nameLiteral "SourceBuffer.drainUpdateQueue"))
+                    |> ignore
+            JsHeap.undefined()
+
         and constructorTarget (thisArg: JsHeap.Value) (ctorName: JsHeap.Name) =
             if isObjectLike thisArg then
                 thisArg
@@ -3876,6 +3919,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and mediaSourceEndOfStream (thisArg: JsHeap.Value) =
+            drainSourceBufferUpdateQueue (JsHeap.undefined()) |> ignore
             let mseId = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaSourceId
             if JsHeap.kind mseId = JsHeap.ValueKind.number then
                 HostDom.mediaMseEnd (JsHeap.intValue mseId) |> ignore
@@ -3891,9 +3935,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     let mseId = JsHeap.hiddenGet owner JsHeap.HiddenSlot.mediaSourceId
                     if JsHeap.kind mseId = JsHeap.ValueKind.number then
                         HostDom.mediaMseAppend (JsHeap.intValue mseId) (byteChain data) |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "update") |> ignore
-            JsHeap.set thisArg (JsHeap.nameLiteral "updating") (JsHeap.bool false) |> ignore
-            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "updateend")
+            queueSourceBufferUpdateEnd thisArg
 
         and sourceBufferRemove (_thisArg: JsHeap.Value) (_start: JsHeap.Value) (_end_: JsHeap.Value) =
             JsHeap.undefined()

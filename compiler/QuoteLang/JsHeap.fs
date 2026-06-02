@@ -118,6 +118,7 @@ module RuntimeContextSlot =
     let nativeMicrotaskDeferredHead = 14L
     let nativeMicrotaskDeferredTail = 15L
     let mediaSourceOpenQueue = 16L
+    let sourceBufferUpdateQueue = 17L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 let runtimeContextSet (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
