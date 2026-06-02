@@ -2370,6 +2370,17 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (valueImp, _, env''') = compileExpr env'' valueExpr
         (HL.Builtin("dyn_prop_set_direct", [objImp; nameImp; valueImp]), TInt64, env''')
 
+    | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "internalGetByValue" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (keyImp, _, env'') = compileExpr env' keyExpr
+        (HL.Builtin("dyn_prop_get", [objImp; keyImp]), TInt64, env'')
+
+    | Call(None, mi, [objExpr; keyExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "internalSetByValue" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (keyImp, _, env'') = compileExpr env' keyExpr
+        let (valueImp, _, env''') = compileExpr env'' valueExpr
+        (HL.Builtin("dyn_prop_set_direct", [objImp; keyImp; valueImp]), TInt64, env''')
+
     | Call(None, mi, [objExpr; nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "defineOwnData" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (nameImp, _, env'') = compileExpr env' nameExpr
