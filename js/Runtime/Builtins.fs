@@ -1574,6 +1574,16 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                     i <- i + 1L
                                 ok
 
+                let stringHash (bits: int64) =
+                    let s = Str.open_ (int32 bits)
+                    let len = Str.length s
+                    let mutable i = 0L
+                    let mutable h = ~~~0x340d631b7bdddcdaL
+                    while i < len do
+                        h <- (h ^^^ (Str.get s i)) * 0x100000001b3L
+                        i <- i + 1L
+                    h
+
                 let liveKey = normalizeHeapBits keyStr
                 if liveKey = 0L || (liveKey &&& 7L) <> 0L then
                     0L
@@ -1610,15 +1620,22 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                             let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                                             let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
                                             let mutable pairIndex = -1L
-                                            let mutable bi = 0L
-                                            while bi < cap && pairIndex < 0L do
-                                                let candidatePair = bi * 2L
-                                                let k = int64 (Arr.get bucketsAbs candidatePair)
-                                                if k <> 0L then
-                                                    let v = int64 (Arr.get bucketsAbs (candidatePair + 1L))
-                                                    if v <> deletedSentinel && stringEquals liveKey k then
-                                                        pairIndex <- candidatePair
-                                                bi <- bi + 1L
+                                            if cap > 0L then
+                                                let mask = cap - 1L
+                                                let mutable idx = stringHash liveKey &&& mask
+                                                let mutable probes = 0L
+                                                let mutable searching = 1L
+                                                while probes < cap && searching <> 0L && pairIndex < 0L do
+                                                    let candidatePair = idx * 2L
+                                                    let k = int64 (Arr.get bucketsAbs candidatePair)
+                                                    if k = 0L then
+                                                        searching <- 0L
+                                                    else
+                                                        let v = int64 (Arr.get bucketsAbs (candidatePair + 1L))
+                                                        if v <> deletedSentinel && stringEquals liveKey k then
+                                                            pairIndex <- candidatePair
+                                                        idx <- (idx + 1L) &&& mask
+                                                    probes <- probes + 1L
 
                                             if pairIndex < 0L then
                                                 0L
@@ -1748,8 +1765,12 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                     if entryProto <> ownDynMapICGuardId then
                                         0L
                                     else
-                                        let cachedShapeId = ((entry0 .*-> fun e -> e.ShapeId) |> deref) &&& 0xFFFFFFFFL
-                                        if cachedShapeId <> (shapeId &&& 0xFFFFFFFFL) then
+                                        let packedShapeId = (entry0 .*-> fun e -> e.ShapeId) |> deref
+                                        let cachedShapeId = packedShapeId &&& 0xFFFFFFFFL
+                                        let cachedKey = (packedShapeId >>> 32) &&& 0xFFFFFFFFL
+                                        if cachedShapeId <> (shapeId &&& 0xFFFFFFFFL) ||
+                                           cachedKey = 0L ||
+                                           not (stringEquals liveKey cachedKey) then
                                             0L
                                         else
                                             let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)

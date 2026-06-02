@@ -2240,6 +2240,17 @@ let private emitRawCallReg (buf: CodeBuffer) (addrReg: Reg) =
     buf.Emit(X64.callReg addrReg)
 
 let private emitRootedRawBuiltinCall (buf: CodeBuffer) consumedBytes argCount builtinName =
+    if argCount > 4 then
+        failwithf "emitRootedRawBuiltinCall supports at most 4 register args, got %d for %s" argCount builtinName
+
+    // Root-frame setup uses RCX as scratch. Preserve a fourth argument across
+    // that setup in R15, restoring the caller's R15 after the root frame is
+    // popped.
+    let preserveFourthArg = argCount >= 4
+    if preserveFourthArg then
+        buf.Emit(X64.push Reg.R15)
+        buf.Emit(X64.movRegReg Reg.R15 Reg.RCX)
+
     emitPushValueStackRootFrame buf consumedBytes
     // SysV pre-CALL alignment: word entry RSP is 8 mod 16; rootframe is a
     // 16-aligned shift (preserves mod-16); we then do (argCount+1) pushes
@@ -2247,10 +2258,14 @@ let private emitRootedRawBuiltinCall (buf: CodeBuffer) consumedBytes argCount bu
     // odd ⇒ argCount must be even.  Insert an 8-byte pad before the pushes
     // when argCount is odd.  The pad goes BEFORE the args so the args remain
     // at top-of-stack offsets that the callee reads via `[rbp + 16 + i*8]`.
-    let needPad = (argCount &&& 1) = 1
+    // For four-arg calls, the R15 save before the root frame flips the starting
+    // alignment, so the padding rule flips too.
+    let needPad =
+        if preserveFourthArg then (argCount &&& 1) = 0
+        else (argCount &&& 1) = 1
     if needPad then buf.Emit(X64.subImm32 Reg.RSP 8)
     buf.Emit(X64.push Reg.R13)
-    if argCount >= 4 then buf.Emit(X64.push Reg.RCX)
+    if argCount >= 4 then buf.Emit(X64.push Reg.R15)
     if argCount >= 3 then buf.Emit(X64.push Reg.RDX)
     if argCount >= 2 then buf.Emit(X64.push Reg.RSI)
     if argCount >= 1 then buf.Emit(X64.push Reg.RDI)
@@ -2261,6 +2276,8 @@ let private emitRootedRawBuiltinCall (buf: CodeBuffer) consumedBytes argCount bu
     buf.Emit(X64.pop Reg.R13)
     if needPad then buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
+    if preserveFourthArg then
+        buf.Emit(X64.pop Reg.R15)
 
 let private emitInvokeAccessorGetterIfNeeded (buf: CodeBuffer) consumedBytes =
     buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
