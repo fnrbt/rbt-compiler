@@ -323,6 +323,31 @@ let private makeEmitNodeStat () =
 let private sanitizeProfileToken (value: string) =
     value.Replace(" ", "_").Replace("\t", "_").Replace("\r", "_").Replace("\n", "_")
 
+let private sanitizePerfMapLabelToken (value: string) =
+    if String.IsNullOrEmpty value then
+        "anon"
+    else
+        let maxLen = 120
+        let sb = System.Text.StringBuilder(Math.Min(value.Length, maxLen))
+        let mutable i = 0
+        while i < value.Length && sb.Length < maxLen do
+            let ch = value.[i]
+            let ok =
+                Char.IsLetterOrDigit(ch)
+                || ch = '_'
+                || ch = '.'
+                || ch = '$'
+                || ch = ':'
+                || ch = '<'
+                || ch = '>'
+                || ch = '-'
+            sb.Append(if ok then ch else '_') |> ignore
+            i <- i + 1
+        if sb.Length = 0 then "anon" else sb.ToString()
+
+let private perfMapFunctionLabel funcIdx functionName =
+    sprintf "b4_ft%d_%s" funcIdx (sanitizePerfMapLabelToken functionName)
+
 let private recordEmitNodeStats (stats: EmitNodeStats) kind functionName start inclusiveBytes selfBytes =
     let stat =
         match stats.ByKind.TryGetValue kind with
@@ -9638,7 +9663,7 @@ and private compileFunctionBodyIntoSlot
     let addr, writeTicks =
         measureTicks profileEnabled (fun () -> int64 (jit.WriteCodeWithPatches(code, patches)))
     match recordCodeBlockForPerfMap with
-    | Some sink -> sink addr code.Length (Map.ofList [ emitter.FunctionName, 0 ])
+    | Some sink -> sink addr code.Length (Map.ofList [ perfMapFunctionLabel funcIdx emitter.FunctionName, 0 ])
     | None -> ()
     profile
     |> Option.iter (fun p ->
