@@ -829,11 +829,29 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable text = JsHeap.stringLiteral ""
             if usable parts then
                 let len = numericInt (JsHeap.get parts (JsHeap.nameLiteral "length"))
-                let mutable i = 0L
-                while i < len do
-                    text <- JsHeap.concat text (blobTextOf (JsHeap.getByValue parts (JsHeap.int i)))
-                    i <- i + 1L
+                if len > 0L && canJoinBlobPartsFast parts len then
+                    text <- JsHeap.arrayJoinFast parts (JsHeap.stringLiteral "")
+                else
+                    let mutable i = 0L
+                    while i < len do
+                        text <- JsHeap.concat text (blobTextOf (JsHeap.getByValue parts (JsHeap.int i)))
+                        i <- i + 1L
             text
+
+        and canJoinBlobPartsFast (parts: JsHeap.Value) (len: int64) =
+            if JsHeap.kind parts <> JsHeap.ValueKind.array then
+                false
+            else
+                let mutable ok = true
+                let mutable i = 0L
+                while ok && i < len do
+                    let partKind = JsHeap.kind (JsHeap.getByValue parts (JsHeap.int i))
+                    if partKind <> JsHeap.ValueKind.string &&
+                       partKind <> JsHeap.ValueKind.undefined &&
+                       partKind <> JsHeap.ValueKind.null_ then
+                        ok <- false
+                    i <- i + 1L
+                ok
 
         and blobOptionsType (options: JsHeap.Value) =
             if usable options then
