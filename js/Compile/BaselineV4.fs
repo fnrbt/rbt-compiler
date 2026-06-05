@@ -3791,6 +3791,8 @@ let private emitJsNotPreservingThreadState (buf: CodeBuffer) =
     buf.Emit(X64.push Reg.RAX)
     emitRawCall buf "js_not"
     buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 0y)
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(X64.pop Reg.R11)
@@ -3819,7 +3821,7 @@ let private emitFalsyJumpPatches (buf: CodeBuffer) =
     let jeRawZero = buf.Position
     buf.Emit(X64.jeRel32 0)
     emitJsNotPreservingThreadState buf
-    buf.Emit(X64.cmpImm32 Reg.RAX (int32 Js.Value.Tagged.jsTrue))
+    buf.Emit(X64.cmpImm32 Reg.RDX (int32 Js.Value.Tagged.jsTrue))
     let jeHeapFalsy = buf.Position
     buf.Emit(X64.jeRel32 0)
     let truthyPos = buf.Position
