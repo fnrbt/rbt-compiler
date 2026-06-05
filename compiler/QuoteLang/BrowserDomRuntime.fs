@@ -1677,8 +1677,16 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             found
 
         and customElementCtorForName (name: JsHeap.Value) =
-            let ctor = JsHeap.getByValue (customElementDefinitions()) (customElementRegisteredName name)
-            if isFunction ctor then ctor else JsHeap.undefined()
+            if not (customElementNameHasHyphen name) then
+                JsHeap.undefined()
+            else
+                let definitions = customElementDefinitions()
+                let direct = JsHeap.getByValue definitions name
+                if isFunction direct then
+                    direct
+                else
+                    let ctor = JsHeap.getByValue definitions (customElementRegisteredName name)
+                    if isFunction ctor then ctor else JsHeap.undefined()
 
         and customElementNameForCtor (ctor: JsHeap.Value) =
             let names = customElementNames()
@@ -2229,7 +2237,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 let existing = cachedObjectForRaw raw
                 if usable existing then
                     let cachedType = JsHeap.hiddenGet existing JsHeap.HiddenSlot.domNodeType
-                    if JsHeap.kind cachedType = JsHeap.ValueKind.number && JsHeap.intValue cachedType = 1L then
+                    if JsHeap.kind cachedType = JsHeap.ValueKind.number
+                       && JsHeap.intValue cachedType = 1L
+                       && not (customElementIsUpgraded existing) then
                         let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
                         let ctor = customElementCtorForName name
                         if isFunction ctor then
