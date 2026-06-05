@@ -3869,6 +3869,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     1L
                 else
                     0L
+            elif stringValueStartsWith lower (JsHeap.stringLiteral "video/gif") then
+                1L
             elif allowPlaylist
                  && (stringValueStartsWith lower (JsHeap.stringLiteral "application/x-mpegurl")
                      || stringValueStartsWith lower (JsHeap.stringLiteral "application/vnd.apple.mpegurl")) then
