@@ -6332,6 +6332,17 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                 i <- i + 1L
                             ok
 
+            let isLengthString (bits: int64) =
+                let s = Str.open_ (int32 bits)
+                let len = Str.length s
+                len = 6L
+                && Str.get s 0L = 108L
+                && Str.get s 1L = 101L
+                && Str.get s 2L = 110L
+                && Str.get s 3L = 103L
+                && Str.get s 4L = 116L
+                && Str.get s 5L = 104L
+
             let liveKey = normalizeHeapBits keyStr
             if liveKey = 0L || (liveKey &&& 7L) <> 0L then
                 obj_get_by_name obj keyStr
@@ -6360,7 +6371,15 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                     else
                         let objAbs = liveObj + hb
                         let objTag = int64 (load32i objAbs) &&& 0xFFL
-                        if objTag <> 2L || propHash = protoHash then
+                        let keyIsLength = isLengthString liveKey
+                        if keyIsLength && objTag = 4L then
+                            store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                            arr_len_smi liveObj
+                        elif keyIsLength && objTag = 1L then
+                            let str = Str.open_ (int32 liveObj)
+                            store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
+                            int64 (mkSmi (int32 (Str.length str)))
+                        elif objTag <> 2L || propHash = protoHash then
                             obj_get_by_name liveObj liveKey
                         else
                             let shapeId = int64 (load32i(objAbs + 4L))
