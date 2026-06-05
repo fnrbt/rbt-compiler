@@ -4221,6 +4221,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     // Small array: length already in RCX.
     buf.Emit(X64.shlImm Reg.RCX 3)
     buf.Emit(X64.orImm32 Reg.RCX 1)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RCX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -4229,6 +4230,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
     buf.Emit(X64.shlImm Reg.RCX 3)
     buf.Emit(X64.orImm32 Reg.RCX 1)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RCX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -4240,6 +4242,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.shrImm Reg.RCX 8)
     buf.Emit(X64.shlImm Reg.RCX 3)
     buf.Emit(X64.orImm32 Reg.RCX 1)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RCX)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RCX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
