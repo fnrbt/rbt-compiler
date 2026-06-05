@@ -190,47 +190,61 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             result
 
+        and arrayFromFastArrayCopy (source: JsHeap.Value) =
+            let len = JsHeap.arrayLength source
+            let result = JsHeap.newArray len
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arraySet result i (JsHeap.arrayGetIndex source i) |> ignore
+                i <- i + 1L
+            result
+
         and arrayFromStatic
             (_thisArg: JsHeap.Value)
             (source: JsHeap.Value)
             (mapper: JsHeap.Value)
             (mapThisArg: JsHeap.Value)
             =
-            let result = JsHeap.newArray 0L
-            let mutable index = 0L
-            let append value =
-                let mapped =
-                    if isFunction mapper then
-                        JsHeap.call2 mapper mapThisArg value (JsHeap.int index)
-                    else
-                        value
-                JsHeap.arrayPush result mapped |> ignore
-                index <- index + 1L
-            let iteratorFn = JsHeap.get source (JsHeap.nameLiteral "@@1")
-            if isFunction iteratorFn then
-                let iterator = JsHeap.call0 iteratorFn source
-                let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
-                if isFunction nextFn then
-                    let mutable doneIter = false
-                    while not doneIter do
-                        let step = JsHeap.call0 nextFn iterator
-                        if truthy (JsHeap.get step (JsHeap.nameLiteral "done")) then
-                            doneIter <- true
+            let iteratorFn = JsHeap.getByValue source (JsHeap.wellKnownSymbol 1L)
+            if isArray source
+               && not (isFunction mapper)
+               && iteratorFn = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorFunction then
+                arrayFromFastArrayCopy source
+            else
+                let result = JsHeap.newArray 0L
+                let mutable index = 0L
+                let append value =
+                    let mapped =
+                        if isFunction mapper then
+                            JsHeap.call2 mapper mapThisArg value (JsHeap.int index)
                         else
-                            append (JsHeap.get step (JsHeap.nameLiteral "value"))
+                            value
+                    JsHeap.arrayPush result mapped |> ignore
+                    index <- index + 1L
+                if isFunction iteratorFn then
+                    let iterator = JsHeap.call0 iteratorFn source
+                    let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
+                    if isFunction nextFn then
+                        let mutable doneIter = false
+                        while not doneIter do
+                            let step = JsHeap.call0 nextFn iterator
+                            if truthy (JsHeap.get step (JsHeap.nameLiteral "done")) then
+                                doneIter <- true
+                            else
+                                append (JsHeap.get step (JsHeap.nameLiteral "value"))
+                    else
+                        let len = lengthOf source
+                        while index < len do
+                            append (itemAt source index)
+                elif isString source then
+                    let len = JsHeap.stringLength source
+                    while index < len do
+                        append (JsHeap.stringSlice source index 1L)
                 else
                     let len = lengthOf source
                     while index < len do
                         append (itemAt source index)
-            elif isString source then
-                let len = JsHeap.stringLength source
-                while index < len do
-                    append (JsHeap.stringSlice source index 1L)
-            else
-                let len = lengthOf source
-                while index < len do
-                    append (itemAt source index)
-            result
+                result
 
         and callback3 (callback: JsHeap.Value) (thisArg: JsHeap.Value) (value: JsHeap.Value) (index: int64) (self: JsHeap.Value) =
             if isFunction callback then
@@ -805,6 +819,9 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 |> JsObjectDef.value
                 |> ignore
 
+            let arrayIteratorFn = JsHeap.functionValue arrayValueIterator (JsHeap.nameLiteral "Array.prototype.@@iterator")
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.arrayIteratorFunction arrayIteratorFn |> ignore
+
             JsObjectDef.ofValue<ArrayPrototypeBrand> arrayProtoValue
                 |> JsObjectDef.defineProperty
                     (JsHeap.nameLiteral "constructor")
@@ -824,10 +841,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "entries")
                     (JsHeap.nameLiteral "Array.prototype.entries")
                     arrayEntries
-                |> JsObjectDef.defineNamedMethod
+                |> JsObjectDef.defineProperty
                     (JsHeap.nameLiteral "@@1")
-                    (JsHeap.nameLiteral "Array.prototype.@@iterator")
-                    arrayValueIterator
+                    arrayIteratorFn
+                    true
+                    false
+                    true
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "forEach")
                     (JsHeap.nameLiteral "Array.prototype.forEach")
