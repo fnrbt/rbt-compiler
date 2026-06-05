@@ -1260,6 +1260,17 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                                 // Not found in this proto's shape — check its dynamic map.
                                 let dynP = objDynMapGet (nextAbs - hb) icPropNameStr
                                 if load64i(ctxAddr + propertyLookupFoundOffsetIC) <> 0L then
+                                    let mutable cellIdx = int64 (load32i(nextDescA + validityCellIdxFieldOffset))
+                                    let vcBase = load64i(ctxAddr + validityCellBaseOffset)
+                                    let cellVal =
+                                        if cellIdx > 0L then int64 (load32i(vcBase + cellIdx))
+                                        else 0L
+                                    if cellVal <= 0L then
+                                        cellIdx <- load64i(ctxAddr + nextValidityCellOffset)
+                                        store64i(ctxAddr + nextValidityCellOffset) (cellIdx + 4L) |> ignore
+                                        store32i(vcBase + cellIdx) 1 |> ignore
+                                        store32i(nextDescA + validityCellIdxFieldOffset) (int32 cellIdx) |> ignore
+                                    cacheEntry0 shapeIdRaw dynP cellIdx receiverProtoGuard
                                     protoResult <- dynP
                                     protoFound <- 1L
                                     bumpCounter icSlowProtoDynHitCounterAddr
@@ -2364,6 +2375,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let icDataBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICDataBase"))
     let icSlotCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ICSlotCount"))
+    let invalidICShapeId = 0xDEADBEEFL
     let youngFromBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("YoungFromBase"))
     let youngToBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("YoungToBase"))
     let youngSizeOffset = int64 (Marshal.OffsetOf<RuntimeContext>("YoungSize"))
@@ -2751,12 +2763,18 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let mutable ici = 0L
             while ici < icSlotCount do
                 let icAddr = icDataBase + ici * int64 ICDataSlotSize
-                store32i icAddr 0 |> ignore
-                store32i (icAddr + 4L) 0 |> ignore
-                store64i (icAddr + 8L) 0L |> ignore
-                store64i (icAddr + 24L) 0L |> ignore
-                store64i (icAddr + 40L) 0L |> ignore
-                store64i (icAddr + 56L) 0L |> ignore
+                let icData = ptr<NamedICData> icAddr
+                let payload = icData .*-> fun ic -> ic.Payload
+                (payload .*-> fun p -> p.EntryCount) *<- 0
+                (payload .*-> fun p -> p.State) *<- 0
+                let clearEntry (entry: Ptr<PolyICEntry>) =
+                    (entry .*-> fun e -> e.ShapeId) *<- invalidICShapeId
+                    (entry .*-> fun e -> e.ByteOffset) *<- 0
+                    (entry .*-> fun e -> e.ProtoValidity) *<- 0
+                clearEntry (payload .*-> fun p -> p.Entry0)
+                clearEntry (payload .*-> fun p -> p.Entry1)
+                clearEntry (payload .*-> fun p -> p.Entry2)
+                clearEntry (payload .*-> fun p -> p.Entry3)
                 ici <- ici + 1L
 
             let mutable clearCard = 0L
@@ -3249,7 +3267,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         if (companionRaw &&& 7L) = 0L && companionRaw <> 0L then companionRaw
                         else
                             let cOff = obj_create 2L
-                            store32i(rawAbsPtr + 4L) (int32 cOff) |> ignore
+                            let arrHdr = ptr<JsArrayHeader> rawAbsPtr
+                            writeBarrier arrHdr cOff
+                            (arrHdr .*-> fun h -> h.Companion) *<- int32 cOff
                             cOff
                     // Hash property name
                     let s2 = Str.open_ (int32 liveNameStr)
@@ -3414,7 +3434,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                                 let fwd = int64 (load32i(liveAbsPtr + 4L))
                                 liveAbsPtr <- fwd + QMarkers.heapBase()
                                 liveHeaderTag <- int64 (load32i liveAbsPtr) &&& 0xFFL
-                            store32i(liveAbsPtr + 8L) (int32 companionObj) |> ignore
+                            let liveFnHdr = ptr<JsFunctionHeader> liveAbsPtr
+                            writeBarrier liveFnHdr companionObj
+                            (liveFnHdr .*-> fun f -> f.Companion) *<- int32 companionObj
                             companionObj
                         else
                             0L
@@ -5341,7 +5363,9 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
                             store32i(newPropsAbsC + 4L + rci * 4L) 0 |> ignore
                             rci <- rci + 1L
                         store64i(ctxAddr + allocPtrOffset) (newPropsAbsC + newPropsBytesC) |> ignore
-                        store32i(absPtr + 8L) (int32 (newPropsAbsC - hbC)) |> ignore
+                        let objHdrC = JsObject.header absPtr
+                        writeBarrier objHdrC (newPropsAbsC - hbC)
+                        JsObject.propsRefPtr objHdrC *<- int32 (newPropsAbsC - hbC)
                     let heapBaseC = load64i(ctxAddr + heapBaseOffset)
                     let youngFromBaseC = load64i(ctxAddr + youngFromBaseOffset)
                     let heapAllocEndC = load64i(ctxAddr + allocPtrOffset)
@@ -5841,7 +5865,9 @@ let createObjSetNamedObjectPropEnsureCapacityBuiltin (ctxAddr: int64) : Builtin 
                     store32i(newPropsAbs + 4L + i * 4L) 0 |> ignore
                     i <- i + 1L
                 store64i(ctxAddr + allocPtrOffset) (newPropsAbs + newPropsBytes) |> ignore
-                store32i(absPtr + 8L) (int32 (newPropsAbs - hb)) |> ignore
+                let objHdr = JsObject.header absPtr
+                writeBarrier objHdr (newPropsAbs - hb)
+                JsObject.propsRefPtr objHdr *<- int32 (newPropsAbs - hb)
             liveObjOff
     @>
     defineBuiltin "objSetNamedObjectPropEnsureCapacity" quot.Raw
@@ -6528,6 +6554,9 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
 
 let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
     let allocPtrOffset = 0L
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let dynMapSize = (Js.QuoteLang.TypedPtr.Offsets.DynMapSize + 7L) &&& ~~~7L
@@ -6559,6 +6588,13 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
                 hasDynSlot <- 1L
             if (obj &&& 7L) <> 0L || obj = 0L || hasDynSlot = 0L then value
             else
+                if t = 2L then
+                    let objHdr = ptr<JsObjectHeader> abs
+                    let shapeId = int64 (JsObject.shapeId objHdr)
+                    let shapeHdr = Shape.header (load64i(ctxAddr + shapeTableOffset) + (shapeId >>> 8) * shapeDescSize)
+                    let cellIdx = int64 (Shape.validityCellIdxPtr shapeHdr |> deref)
+                    if cellIdx > 0L then
+                        store32i(load64i(ctxAddr + validityCellBaseOffset) + cellIdx) 0 |> ignore
                 let mapRef =
                     if (mapRef0 &&& 7L) <> 0L || mapRef0 = 0L then
                         if perfEnabled then
@@ -6658,8 +6694,11 @@ let createObjDynMapGetFlagsBuiltin (ctxAddr: int64) : Builtin =
 
 let createObjDynMapSetFlagsBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
     let allocPtrOffset = 0L
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let shapeDescSize = int64 ShapeDescriptorSize
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
     let smallArrayDataOff = int64 (Marshal.SizeOf<Js.QuoteLang.TypedPtr.JsArrayHeader>())
@@ -6695,6 +6734,13 @@ let createObjDynMapSetFlagsBuiltin (ctxAddr: int64) : Builtin =
                 if mapRef = 0L || (mapRef &&& 7L) <> 0L then
                     0L
                 else
+                    if t = 2L then
+                        let objHdr = ptr<JsObjectHeader> abs
+                        let shapeId = int64 (JsObject.shapeId objHdr)
+                        let shapeHdr = Shape.header (load64i(ctxAddr + shapeTableOffset) + (shapeId >>> 8) * shapeDescSize)
+                        let cellIdx = int64 (Shape.validityCellIdxPtr shapeHdr |> deref)
+                        if cellIdx > 0L then
+                            store32i(load64i(ctxAddr + validityCellBaseOffset) + cellIdx) 0 |> ignore
                     let mapHdr = heapPtr<JsDynMapHeader> mapRef
                     let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
                     if mapTag <> dynMapTag then
