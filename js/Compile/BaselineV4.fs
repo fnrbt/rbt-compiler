@@ -9947,6 +9947,7 @@ and private compileFunctionBodyIntoSlot
     emitPushUndefinedInline emitter
     if emitter.IsAsyncFunction then
         emitResolveAsyncWithTopValue jit emitter
+    emitFlushStackCache emitter
     let epiloguePos = emitter.Buffer.Position
     for patch in emitter.ReturnPatches do
         patchRel32FromAfterOperand emitter patch epiloguePos
