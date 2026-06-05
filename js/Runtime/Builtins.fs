@@ -6987,7 +6987,8 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let objectSizeFieldOffset3 = int64 (Marshal.OffsetOf<ShapeHeader>("ObjectSize"))
     let flagsFieldOffset3 = int64 (Marshal.OffsetOf<ShapeHeader>("Flags"))
     let descNameStrOffset3 = int64 (Marshal.OffsetOf<PropDescriptor>("NameStr"))
-    let currentNameSymbolOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
+    let nameEntrySize3 = int64 NameSymbols.EntrySize
+    let nameEntryStringBitsOffset3 = int64 NameSymbols.StringBitsOffset
     let propertyLookupFoundOffset3 = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let validityCellIdxFieldOffset3 = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
     let transitionAreaOffsetL3 = int64 (ShapeDescriptorSize - 16)
@@ -7131,7 +7132,18 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
             store64i(ctxAddr + proxyPropKeyOffset) 0L |> ignore
             store64i(ctxAddr + proxyReceiverOffset) 0L |> ignore
             store64i(ctxAddr + propertyLookupFoundOffset3) 0L |> ignore
-            store64i(ctxAddr + currentNameSymbolOffset3) (name_symbol_try_find_by_string liveNameStr) |> ignore
+            let ctx = ptr<RuntimeContext> ctxAddr
+            let currentNameSymbolPtr = ctx .*-> fun c -> c.CurrentNameSymbol
+            let activeNameSymbol = currentNameSymbolPtr |> deref
+            let nameTableBase = (ctx .*-> fun c -> c.NameTableBase) |> deref
+            let nameTableCount = (ctx .*-> fun c -> c.NameTableCount) |> deref
+            let activeNameSymbolMatches =
+                activeNameSymbol > 0L &&
+                activeNameSymbol < nameTableCount &&
+                nameTableBase <> 0L &&
+                int64 (load32i(nameTableBase + activeNameSymbol * nameEntrySize3 + nameEntryStringBitsOffset3)) = liveNameStr
+            if not activeNameSymbolMatches then
+                currentNameSymbolPtr *<- name_symbol_try_find_by_string liveNameStr
             let mutable currentGlobalLiveOff = int64 (load32i(ctxAddr + globalThisOffset3))
             if currentGlobalLiveOff <> 0L && (currentGlobalLiveOff &&& 7L) = 0L then
                 let mutable globalAbs = currentGlobalLiveOff + QMarkers.heapBase()
