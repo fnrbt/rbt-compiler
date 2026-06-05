@@ -5921,6 +5921,12 @@ let createObjSetNamedObjectPropInvalidateShapeCellBuiltin (ctxAddr: int64) : Bui
 
 let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
+    let nameTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameTableBase"))
+    let nameTableCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameTableCount"))
+    let nameEntrySize = int64 NameSymbols.EntrySize
+    let nameEntryStringBitsOffset = int64 NameSymbols.StringBitsOffset
+    let nameEntryHashOffset = int64 NameSymbols.HashOffset
     let allocPtrOffset = 0L
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     // Bucket buffers are arrays; their offsets derive from the array struct layout.
@@ -5957,11 +5963,24 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                 let mutable bucketsAbs = Arr.open_ ((dictHdr .*-> fun h -> h.Buckets) |> deref)
                 let s = Str.open_ (int32 nameStr)
                 let n = Str.length s
-                let mutable h = ~~~0x340d631b7bdddcdaL
-                let mutable hi = 0L
-                while hi < n do
-                    h <- (h ^^^ (Str.get s hi)) * 0x100000001b3L
-                    hi <- hi + 1L
+                let activeNameSymbol = load64i(ctxAddr + currentNameSymbolOffset)
+                let nameTableBase = load64i(ctxAddr + nameTableBaseOffset)
+                let nameTableCount = load64i(ctxAddr + nameTableCountOffset)
+                let activeNameSymbolMatches =
+                    activeNameSymbol > 0L &&
+                    activeNameSymbol < nameTableCount &&
+                    nameTableBase <> 0L &&
+                    int64 (load32i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryStringBitsOffset)) = nameStr
+                let mutable h =
+                    if activeNameSymbolMatches then
+                        load64i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryHashOffset)
+                    else
+                        ~~~0x340d631b7bdddcdaL
+                if not activeNameSymbolMatches then
+                    let mutable hi = 0L
+                    while hi < n do
+                        h <- (h ^^^ (Str.get s hi)) * 0x100000001b3L
+                        hi <- hi + 1L
                 // First probe: if the key already exists, update it in place.
                 let mutable mask = cap - 1L
                 let mutable idx = h &&& mask
@@ -6099,14 +6118,7 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         cap <- newCap
                         mask <- newMask
                     // Probe for an empty slot (using possibly relocated buckets) and insert.
-                    let s2 = Str.open_ (int32 nameCur)
-                    let n2 = Str.length s2
-                    let mutable h2 = ~~~0x340d631b7bdddcdaL
-                    let mutable hj = 0L
-                    while hj < n2 do
-                        h2 <- (h2 ^^^ (Str.get s2 hj)) * 0x100000001b3L
-                        hj <- hj + 1L
-                    let mutable idx2 = h2 &&& mask
+                    let mutable idx2 = h &&& mask
                     let mutable placing = 1L
                     while placing = 1L do
                         probeCount <- probeCount + 1L
@@ -6139,6 +6151,12 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
 let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let currentNameSymbolOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CurrentNameSymbol"))
+    let nameTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameTableBase"))
+    let nameTableCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NameTableCount"))
+    let nameEntrySize = int64 NameSymbols.EntrySize
+    let nameEntryStringBitsOffset = int64 NameSymbols.StringBitsOffset
+    let nameEntryHashOffset = int64 NameSymbols.HashOffset
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let perfEnabledAddr = builtinPerfEnabledAddr
     let dynMapGetCounterAddr = dynMapGetAddr
@@ -6199,11 +6217,24 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                         let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
                         let s = Str.open_ (int32 nameStr)
                         let n = Str.length s
-                        let mutable h = ~~~0x340d631b7bdddcdaL
-                        let mutable hi = 0L
-                        while hi < n do
-                            h <- (h ^^^ (Str.get s hi)) * 0x100000001b3L
-                            hi <- hi + 1L
+                        let activeNameSymbol = load64i(ctxAddr + currentNameSymbolOffset)
+                        let nameTableBase = load64i(ctxAddr + nameTableBaseOffset)
+                        let nameTableCount = load64i(ctxAddr + nameTableCountOffset)
+                        let activeNameSymbolMatches =
+                            activeNameSymbol > 0L &&
+                            activeNameSymbol < nameTableCount &&
+                            nameTableBase <> 0L &&
+                            int64 (load32i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryStringBitsOffset)) = nameStr
+                        let mutable h =
+                            if activeNameSymbolMatches then
+                                load64i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryHashOffset)
+                            else
+                                ~~~0x340d631b7bdddcdaL
+                        if not activeNameSymbolMatches then
+                            let mutable hi = 0L
+                            while hi < n do
+                                h <- (h ^^^ (Str.get s hi)) * 0x100000001b3L
+                                hi <- hi + 1L
                         let mask = cap - 1L
                         let mutable idx = h &&& mask
                         let mutable result = 3L
