@@ -2544,11 +2544,15 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and callEventListener (target: JsHeap.Value) (listener: JsHeap.Value) (eventObj: JsHeap.Value) =
             if JsHeap.kind listener = JsHeap.ValueKind.function_ then
-                JsHeap.call1 listener target eventObj |> ignore
+                JsHeap.call1Protected listener target eventObj |> ignore
+                if JsHeap.hasException() then
+                    JsHeap.takeException() |> ignore
             elif isObjectLike listener then
                 let handleEvent = JsHeap.get listener (JsHeap.nameLiteral "handleEvent")
                 if JsHeap.kind handleEvent = JsHeap.ValueKind.function_ then
-                    JsHeap.call1 handleEvent listener eventObj |> ignore
+                    JsHeap.call1Protected handleEvent listener eventObj |> ignore
+                    if JsHeap.hasException() then
+                        JsHeap.takeException() |> ignore
 
         and documentEventTarget () =
             JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "document")
@@ -2606,7 +2610,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if includeInline
                && JsHeap.kind inlineHandler = JsHeap.ValueKind.function_
                && JsHeap.hiddenGet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation <> JsHeap.bool true then
-                JsHeap.call1 inlineHandler target eventObj |> ignore
+                JsHeap.call1Protected inlineHandler target eventObj |> ignore
+                if JsHeap.hasException() then
+                    JsHeap.takeException() |> ignore
 
         and dispatchAtTarget (target: JsHeap.Value) (eventObj: JsHeap.Value) (typeText: JsHeap.Value) (phase: int64) (capture: bool) (includeInline: bool) =
             JsHeap.set eventObj (JsHeap.nameLiteral "currentTarget") target |> ignore
