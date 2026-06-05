@@ -607,13 +607,89 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             let values = JsHeap.hiddenGet map JsHeap.HiddenSlot.weakMapValues
             if usable values then values else JsHeap.newArray 0L
 
+        and weakMapObjectIndexThreshold () =
+            8L
+
+        and weakMapObjectIndexTableOf (map: JsHeap.Value) =
+            JsHeap.hiddenGet map JsHeap.HiddenSlot.weakMapObjectIndex
+
+        and weakCollectionObjectKey (key: JsHeap.Value) =
+            let existing = JsHeap.hiddenGet key JsHeap.HiddenSlot.weakCollectionObjectKey
+            if JsHeap.kind existing = JsHeap.ValueKind.string then
+                existing
+            else
+                let globalObj = ensureGlobalAliases()
+                let nextValue = JsHeap.hiddenGet globalObj JsHeap.HiddenSlot.weakCollectionNextObjectKey
+                let next =
+                    if JsHeap.kind nextValue = JsHeap.ValueKind.number then
+                        JsHeap.intValue nextValue
+                    else
+                        1L
+                let keyText = JsHeap.toString (JsHeap.int next)
+                JsHeap.hiddenSet key JsHeap.HiddenSlot.weakCollectionObjectKey keyText |> ignore
+                JsHeap.hiddenSet globalObj JsHeap.HiddenSlot.weakCollectionNextObjectKey (JsHeap.int (next + 1L)) |> ignore
+                keyText
+
+        and ensureWeakMapObjectIndexTable (map: JsHeap.Value) =
+            let table = JsHeap.hiddenGet map JsHeap.HiddenSlot.weakMapObjectIndex
+            if usable table then
+                table
+            else
+                let created = newStringIndexTable()
+                let keys = weakMapKeysOf map
+                let len = JsHeap.arrayLength keys
+                let mutable i = 0L
+                while i < len do
+                    let key = JsHeap.arrayGetIndex keys i
+                    if isObjectLike key then
+                        JsHeap.internalSetByValue created (weakCollectionObjectKey key) (JsHeap.int (i + 1L)) |> ignore
+                    i <- i + 1L
+                JsHeap.hiddenSet map JsHeap.HiddenSlot.weakMapObjectIndex created |> ignore
+                created
+
+        and rebuildWeakMapObjectIndexTable (map: JsHeap.Value) =
+            let table = newStringIndexTable()
+            let keys = weakMapKeysOf map
+            let len = JsHeap.arrayLength keys
+            let mutable i = 0L
+            while i < len do
+                let key = JsHeap.arrayGetIndex keys i
+                if isObjectLike key then
+                    JsHeap.internalSetByValue table (weakCollectionObjectKey key) (JsHeap.int (i + 1L)) |> ignore
+                i <- i + 1L
+            JsHeap.hiddenSet map JsHeap.HiddenSlot.weakMapObjectIndex table |> ignore
+            table
+
+        and setWeakMapObjectIndex (map: JsHeap.Value) (key: JsHeap.Value) (index: int64) =
+            if isObjectLike key then
+                let keys = weakMapKeysOf map
+                if JsHeap.arrayLength keys >= weakMapObjectIndexThreshold() then
+                    let table = ensureWeakMapObjectIndexTable map
+                    JsHeap.internalSetByValue table (weakCollectionObjectKey key) (JsHeap.int (index + 1L)) |> ignore
+            JsHeap.undefined()
+
+        and findWeakMapObjectIndex (map: JsHeap.Value) (key: JsHeap.Value) (keys: JsHeap.Value) =
+            if not (isObjectLike key) then
+                -1L
+            else
+                let table = ensureWeakMapObjectIndexTable map
+                let indexValue = JsHeap.internalGetByValue table (weakCollectionObjectKey key)
+                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
+                    let index = JsHeap.intValue indexValue - 1L
+                    if index >= 0L && index < JsHeap.arrayLength keys && truthy (JsHeap.strictEquals (JsHeap.arrayGetIndex keys index) key) then
+                        index
+                    else
+                        -1L
+                else
+                    -1L
+
         and initWeakMapStorage (target: JsHeap.Value) =
             JsHeap.hiddenSet target JsHeap.HiddenSlot.weakMapKeys (JsHeap.newArray 0L) |> ignore
             JsHeap.hiddenSet target JsHeap.HiddenSlot.weakMapValues (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.weakMapObjectIndex (JsHeap.undefined()) |> ignore
             target
 
-        and weakMapFindIndex (target: JsHeap.Value) (key: JsHeap.Value) =
-            let keys = weakMapKeysOf target
+        and weakMapFindIndexLinear (keys: JsHeap.Value) (key: JsHeap.Value) =
             let len = JsHeap.arrayLength keys
             let mutable i = 0L
             let mutable found = -1L
@@ -622,6 +698,16 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                     found <- i
                 i <- i + 1L
             found
+
+        and weakMapFindIndex (target: JsHeap.Value) (key: JsHeap.Value) =
+            if not (isObjectLike key) then
+                -1L
+            else
+                let keys = weakMapKeysOf target
+                if JsHeap.arrayLength keys >= weakMapObjectIndexThreshold() then
+                    findWeakMapObjectIndex target key keys
+                else
+                    weakMapFindIndexLinear keys key
 
         and weakMapSet (thisArg: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) =
             if isObjectLike key then
@@ -633,6 +719,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     JsHeap.arrayPush keys key |> ignore
                     JsHeap.arrayPush values value |> ignore
+                    setWeakMapObjectIndex thisArg key (JsHeap.arrayLength keys - 1L) |> ignore
             thisArg
 
         and weakMapGet (thisArg: JsHeap.Value) (key: JsHeap.Value) =
@@ -649,6 +736,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 let values = weakMapValuesOf thisArg
                 removeAt keys index |> ignore
                 removeAt values index |> ignore
+                if usable (weakMapObjectIndexTableOf thisArg) then
+                    if JsHeap.arrayLength keys >= weakMapObjectIndexThreshold() then
+                        rebuildWeakMapObjectIndexTable thisArg |> ignore
+                    else
+                        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.weakMapObjectIndex (JsHeap.undefined()) |> ignore
                 JsHeap.bool true
             else
                 JsHeap.bool false
