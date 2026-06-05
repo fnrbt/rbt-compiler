@@ -3500,9 +3500,17 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     // Cross-tier check: if the key already lives in the dynamic map
                     // (e.g. it was first written via o[expr]), update it there instead
                     // of creating a duplicate shape property.
-                    let _mapProbe = objDynMapGet liveObjOff liveNameStr
-                    if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
-                        objDynMapSet liveObjOff liveNameStr value
+                    let hasDynMap =
+                        let liveObjHdr = ptr<JsObjectHeader> rawAbsPtr
+                        let dynSlot = JsObject.dynMapSlot liveObjHdr
+                        let dynRef = int64 ((dynSlot .*-> fun s -> s.Value) |> deref)
+                        dynRef <> 0L && (dynRef &&& 7L) = 0L
+                    if hasDynMap then
+                        let _mapProbe = objDynMapGet liveObjOff liveNameStr
+                        if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
+                            objDynMapSet liveObjOff liveNameStr value
+                        else
+                            objSetNamedObjectProp liveObjOff liveNameStr value
                     else
                         objSetNamedObjectProp liveObjOff liveNameStr value
             else
@@ -3847,43 +3855,52 @@ let createObjGetShapeChainBuiltin (ctxAddr: int64) : Builtin =
                     else
                         // Own shape miss: check this object's per-object dynamic map
                         // before descending to the prototype (own props shadow proto).
-                        let dynV = objDynMapGet (curAbs - hb) activeNameStr
-                        if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
-                          result <- dynV
-                          lookupFound <- 1L
-                          walking <- 0L
-                        else
-                        let curFlags = int64 (load32i(descHdr + 8L))
-                        if (curFlags &&& 1L) <> 1L then
-                            walking <- 0L
-                        else
-                            let mutable foundProtoProp = 3L
-                            let mutable foundProtoPropFlag = 0L
-                            let mutable pblk = descHdr
-                            let mutable pbj = 0L
-                            let mutable ppi = 0L
-                            while ppi < propCount && foundProtoPropFlag = 0L do
-                                if pbj >= maxPB then
-                                    pblk <- load64i(pblk + shapeHeaderSize + maxPB * propDescSize)
-                                    pbj <- 0L
-                                let ppd = pblk + shapeHeaderSize + pbj * propDescSize
-                                let protoNameHash = load64i ppd
-                                if protoNameHash = protoHash then
-                                    let rawPSI = int64 (load32i(ppd + 8L))
-                                    let psi = rawPSI &&& 0xFFFFL
-                                    foundProtoProp <- int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L + psi * 4L))
-                                    foundProtoPropFlag <- 1L
-                                pbj <- pbj + 1L
-                                ppi <- ppi + 1L
-                            let rawP =
-                                if foundProtoPropFlag <> 0L then foundProtoProp
-                                else int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L))
-                            let signBit = rawP &&& 0x80000000L
-                            let pVal = if signBit > 0L then rawP ||| 0xFFFFFFFF00000000L else rawP
-                            if (pVal &&& 7L) <> 0L || pVal = 0L then
+                        let hasDynMap =
+                            if curTag = 2L then
+                                let curObjHdr = ptr<JsObjectHeader> curAbs
+                                let dynSlot = JsObject.dynMapSlot curObjHdr
+                                let dynRef = int64 ((dynSlot .*-> fun s -> s.Value) |> deref)
+                                dynRef <> 0L && (dynRef &&& 7L) = 0L
+                            else
+                                true
+                        if hasDynMap then
+                            let dynV = objDynMapGet (curAbs - hb) activeNameStr
+                            if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
+                              result <- dynV
+                              lookupFound <- 1L
+                              walking <- 0L
+                        if lookupFound = 0L then
+                            let curFlags = int64 (load32i(descHdr + 8L))
+                            if (curFlags &&& 1L) <> 1L then
                                 walking <- 0L
                             else
-                                curAbs <- pVal + hb
+                                let mutable foundProtoProp = 3L
+                                let mutable foundProtoPropFlag = 0L
+                                let mutable pblk = descHdr
+                                let mutable pbj = 0L
+                                let mutable ppi = 0L
+                                while ppi < propCount && foundProtoPropFlag = 0L do
+                                    if pbj >= maxPB then
+                                        pblk <- load64i(pblk + shapeHeaderSize + maxPB * propDescSize)
+                                        pbj <- 0L
+                                    let ppd = pblk + shapeHeaderSize + pbj * propDescSize
+                                    let protoNameHash = load64i ppd
+                                    if protoNameHash = protoHash then
+                                        let rawPSI = int64 (load32i(ppd + 8L))
+                                        let psi = rawPSI &&& 0xFFFFL
+                                        foundProtoProp <- int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L + psi * 4L))
+                                        foundProtoPropFlag <- 1L
+                                    pbj <- pbj + 1L
+                                    ppi <- ppi + 1L
+                                let rawP =
+                                    if foundProtoPropFlag <> 0L then foundProtoProp
+                                    else int64 (load32i(int64 (load32i(curAbs + 8L)) + QMarkers.heapBase() + 4L))
+                                let signBit = rawP &&& 0x80000000L
+                                let pVal = if signBit > 0L then rawP ||| 0xFFFFFFFF00000000L else rawP
+                                if (pVal &&& 7L) <> 0L || pVal = 0L then
+                                    walking <- 0L
+                                else
+                                    curAbs <- pVal + hb
             if isGetter <> 0L then
                 store64i(ctxAddr + accessorGetterFnOffset) result |> ignore
                 store64i(ctxAddr + accessorThisObjOffset) receiver |> ignore
