@@ -1486,11 +1486,15 @@ let rec private stmtChildRefs (stmt: Stmt) =
 let private childFunctionReferencesAny names (body: Stmt list) =
     if Set.isEmpty names then false
     else
+        let rec functionReferencesAnyRecursive (fn: FuncDef) =
+            let refs = referencedNamesOfFunc fn
+            not (Set.isEmpty (Set.intersect names refs)) ||
+            (fn.Body
+             |> Seq.collect stmtChildRefs
+             |> Seq.exists (fun child -> functionReferencesAnyRecursive child.Fn))
         body
         |> Seq.collect stmtChildRefs
-        |> Seq.exists (fun child ->
-            let refs = referencedNamesOfFunc child.Fn
-            not (Set.isEmpty (Set.intersect names refs)))
+        |> Seq.exists (fun child -> functionReferencesAnyRecursive child.Fn)
 
 let rec private collectEscapingFunctionRefsExpr (acc: Set<string>) (expr: Expr) =
     match expr with
