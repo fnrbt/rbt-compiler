@@ -8885,6 +8885,44 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                             if ch < 48L || ch > 57L then numeric <- 0L
                             i <- i + 1L
                         numeric
+            let isTypedArrayMetadataDescriptorName (bits: int64) =
+                let live = normalizeHeapBits bits
+                if live = 0L || (live &&& 7L) <> 0L then
+                    0L
+                else
+                    let abs = toAbsolute (int32 live)
+                    if (int64 (load32i abs) &&& 0xFFL) <> 1L then
+                        0L
+                    else
+                        let s = Str.open_ (int32 live)
+                        if Str.length s = 27L &&
+                           Str.get s 0L = 95L &&
+                           Str.get s 1L = 95L &&
+                           Str.get s 2L = 116L &&
+                           Str.get s 3L = 121L &&
+                           Str.get s 4L = 112L &&
+                           Str.get s 5L = 101L &&
+                           Str.get s 6L = 100L &&
+                           Str.get s 7L = 65L &&
+                           Str.get s 8L = 114L &&
+                           Str.get s 9L = 114L &&
+                           Str.get s 10L = 97L &&
+                           Str.get s 11L = 121L &&
+                           Str.get s 12L = 66L &&
+                           Str.get s 13L = 121L &&
+                           Str.get s 14L = 116L &&
+                           Str.get s 15L = 101L &&
+                           Str.get s 16L = 115L &&
+                           Str.get s 17L = 80L &&
+                           Str.get s 18L = 101L &&
+                           Str.get s 19L = 114L &&
+                           Str.get s 20L = 69L &&
+                           Str.get s 21L = 108L &&
+                           Str.get s 22L = 101L &&
+                           Str.get s 23L = 109L &&
+                           Str.get s 24L = 101L &&
+                           Str.get s 25L = 110L &&
+                           Str.get s 26L = 116L then 1L else 0L
             let shapeHasNumericDescriptor (shapeId: int64) =
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 if shapeTableBase = 0L then
@@ -8906,7 +8944,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                         else
                             let desc = Shape.propPtr blk bj
                             let nameBits = extend32 (int64 (ShapeProp.nameStrPtr desc |> deref))
-                            if isNumericDescriptorName nameBits <> 0L then hasNumeric <- 1L
+                            if isNumericDescriptorName nameBits <> 0L || isTypedArrayMetadataDescriptorName nameBits <> 0L then hasNumeric <- 1L
                             bj <- bj + 1L
                             j <- j + 1L
                     hasNumeric
@@ -8978,7 +9016,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                         valid <- 0L
                     i <- i + 1L
                 if valid = 1L && idx <= 0x0FFFFFFFL then idx else -1L
-            let tryTypedArrayElement (objBits: int64) (idx: int64) =
+            let tryTypedArrayElement (objBits: int64) (idx: int64) (allowOrdinaryMissSkip: int64) =
                 store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                 if idx < 0L then
                     3L
@@ -9059,6 +9097,9 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                     let fastResult = tryFast ()
                     if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                         fastResult
+                    elif allowOrdinaryMissSkip <> 0L && ordinaryNumericMissCanSkipNamedLookup objBits <> 0L then
+                        store64i(ctxAddr + propertyLookupFoundOffset) 2L |> ignore
+                        3L
                     else
                         let tryMetadata () =
                             let elemBytesBits = obj_get_by_name objBits (int64 (Str.literal "__typedArrayBytesPerElement"))
@@ -9125,10 +9166,12 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                 if objTag = 4L then
                     arr_get obj key
                 else
-                    let typedResult = tryTypedArrayElement obj (key >>> 3)
-                    if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
+                    let typedResult = tryTypedArrayElement obj (key >>> 3) 1L
+                    let typedFound = load64i(ctxAddr + propertyLookupFoundOffset)
+                    if typedFound = 1L then
                         typedResult
-                    elif ordinaryNumericMissCanSkipNamedLookup obj <> 0L then
+                    elif typedFound = 2L then
+                        store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                         3L
                     else
                         let rootObj = nativeScratchRootAddr 0L
@@ -9146,7 +9189,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                                 named
                         let result =
                             if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
-                                tryTypedArrayElement (load64i rootObj) (key >>> 3)
+                                tryTypedArrayElement (load64i rootObj) (key >>> 3) 0L
                             else
                                 result
                         store64i rootObj 0L |> ignore
@@ -9191,7 +9234,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                             else
                                 named
                         if load64i(ctxAddr + propertyLookupFoundOffset) = 0L && idx >= 0L then
-                            tryTypedArrayElement obj idx
+                            tryTypedArrayElement obj idx 0L
                         else
                             result
                 elif keyHeapTag = 5L then
@@ -9239,7 +9282,7 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                                     named
                             let result =
                                 if load64i(ctxAddr + propertyLookupFoundOffset) = 0L then
-                                    tryTypedArrayElement (load64i rootObj) signedInt
+                                    tryTypedArrayElement (load64i rootObj) signedInt 0L
                                 else
                                     result
                             store64i rootObj 0L |> ignore
