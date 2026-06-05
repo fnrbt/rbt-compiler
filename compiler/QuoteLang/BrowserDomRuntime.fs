@@ -5628,6 +5628,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementGetAttributeNames (thisArg: JsHeap.Value) =
             attributeNamesArray (handleOf thisArg)
 
+        and elementHasAttributes (thisArg: JsHeap.Value) =
+            JsHeap.bool (HostDom.attributeCount (handleOf thisArg) > 0L)
+
         and elementHasAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
             JsHeap.bool (HostDom.hasAttribute (handleOf thisArg) (textChain name) <> 0L)
 
@@ -8226,6 +8229,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "getAttributeNames")
             (JsHeap.nameLiteral "Element.getAttributeNames")
             elementGetAttributeNames
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "hasAttributes")
+            (JsHeap.nameLiteral "Element.hasAttributes")
+            elementHasAttributes
         |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "hasAttribute")
             (JsHeap.nameLiteral "Element.hasAttribute")
