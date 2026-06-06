@@ -8590,104 +8590,234 @@ let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int
     int64 (jit.WriteCode(buf.ToArray()))
 
 let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
-    let fnApplyAddr = Js.Runtime.BuiltinRegistry.getAddress "fn_apply"
     let undefinedValue = uint64 (int64 Js.Value.Tagged.jsUndefined)
-    let allocEndDisp = int ContextOffsets.AllocEnd - ContextSize
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    let fnApplyBadTraceAddr = getFnApplyBadTraceCallbackPtr ()
+    let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
     let buf = CodeBuffer()
+    buf.Emit(X64.push Reg.RBP)
+    buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)          // RBP = JsCall frame ptr - 8
     buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)          // RBX = JsCall frame ptr
     buf.Emit(X64.push Reg.R15)
-    buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
+    buf.Emit(X64.subImm32 Reg.RSP 8)                 // match fn_apply's dynamic-call alignment base
 
     emitReloadAllocPtrForAdapter buf
 
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RBX 16y)     // target function = method thisArg
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBX 24y)     // Function.prototype.call user argc
+    buf.Emit(movRegMemDisp8 Reg.RBX Reg.RBP 16y)     // target function = method thisArg
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RBP 24y)     // Function.prototype.call user argc
+    buf.Emit(X64.truncate32 Reg.RBX)
+    buf.Emit(X64.truncate32 Reg.RDX)
 
     // call() uses its first user argument as the target thisArg.
-    buf.Emit(X64.cmpImm32 Reg.RCX 0)
+    buf.Emit(X64.cmpImm32 Reg.RDX 0)
     let jleNoThisPos = buf.Position
     buf.Emit(X64.jleRel32 0)
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBX 32y)
+    buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 32y)
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RDX)
+    buf.Emit(X64.subImm32 Reg.RDI 1)                 // target user argc excludes call-this
     let jmpThisReadyPos = buf.Position
     buf.Emit(X64.jmpRel32 0)
     let noThisPos = buf.Position
     patchRel32At buf (jleNoThisPos + 2) noThisPos
-    buf.Emit(X64.movImm64 Reg.RSI undefinedValue)
+    buf.Emit(X64.movImm64 Reg.RCX undefinedValue)
+    buf.Emit(X64.xorRegReg Reg.RDI Reg.RDI)
     let thisReadyPos = buf.Position
     patchRel32At buf (jmpThisReadyPos + 1) thisReadyPos
 
-    // Remaining user arguments become the fn_apply args array.
-    buf.Emit(X64.movRegReg Reg.R8 Reg.RCX)
+    // Validate and decode the target closure exactly like fn_apply, but pass
+    // the existing call() frame directly instead of allocating an args array
+    // and unpacking it again.
+    let badFnJumps = ResizeArray<int>()
+    let addBadJump pos = badFnJumps.Add(pos)
+
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RBX)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jnzBadFnPos = buf.Position
+    buf.Emit(X64.jneRel32 0)
+    addBadJump jnzBadFnPos
+
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.cmpRegReg Reg.RSI Reg.R14)
+    let jbBadFnAbsPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |])
+    addBadJump jbBadFnAbsPos
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RSI)
+    buf.Emit(X64.addImm32 Reg.R10 8)
+    buf.Emit(X64.cmpRegReg Reg.R10 Reg.R11)
+    let jaBadFnAbsPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x87uy; 0uy; 0uy; 0uy; 0uy |])
+    addBadJump jaBadFnAbsPos
+    buf.Emit([| 0x80uy; 0x3Euy; 0x07uy |])           // cmp byte ptr [rsi], 7
+    let jneNotForwardedPos = buf.Position
+    buf.Emit(X64.jneRel32 0)
+    buf.Emit([| 0x48uy; 0x63uy; 0x5Euy; 0x04uy |])   // movsxd rbx, [rsi+4]
+    buf.Emit(X64.testRegReg Reg.RBX Reg.RBX)
+    let jzBadFnForwardedPos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    addBadJump jzBadFnForwardedPos
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    let notForwardedPos = buf.Position
+    buf.PatchInt32(jneNotForwardedPos + 2, notForwardedPos - (jneNotForwardedPos + 6))
+
+    buf.Emit(X64.movImm64 Reg.R15 1UL)               // default compat env arg = closure
+    let metadataDecodedJumps = ResizeArray<int>()
+    let emitDecodeClosureMetaFromRax () =
+        buf.Emit(X64.movRegReg Reg.R10 Reg.RAX)
+        buf.Emit(andImm32 Reg.R10 7)
+        buf.Emit(X64.cmpImm32 Reg.R10 1)
+        let jneNoMetaPos = buf.Position
+        buf.Emit(X64.jneRel32 0)
+        buf.Emit(X64.cmpImm32 Reg.RAX 0)
+        let jgeNoMetaPos = buf.Position
+        buf.Emit(X64.jgeRel32 0)
+        buf.Emit(X64.subImm32 Reg.RAX 1)
+        buf.Emit(X64.sarImm Reg.RAX 3)
+        buf.Emit(X64.xorRegReg Reg.R10 Reg.R10)
+        buf.Emit(subRegReg Reg.R10 Reg.RAX)
+        buf.Emit(X64.movRegReg Reg.RAX Reg.R10)
+        buf.Emit(X64.subImm32 Reg.RAX 1)
+        buf.Emit(andImm32 Reg.RAX 1)
+        buf.Emit(X64.movRegReg Reg.R15 Reg.RAX)
+        let jmpDecodedPos = buf.Position
+        buf.Emit(X64.jmpRel32 0)
+        let noMetaPos = buf.Position
+        buf.PatchInt32(jneNoMetaPos + 2, noMetaPos - (jneNoMetaPos + 6))
+        buf.PatchInt32(jgeNoMetaPos + 2, noMetaPos - (jgeNoMetaPos + 6))
+        metadataDecodedJumps.Add(jmpDecodedPos)
+
+    buf.Emit([| 0x8Buy; 0x06uy |])                   // mov eax, [rsi] header
+    buf.Emit(X64.shrImm Reg.RAX 16)
+    buf.Emit(X64.cmpImm32 Reg.RAX 4)
+    let jbNoCallMetaPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |])
+    buf.Emit([| 0x48uy; 0x63uy; 0x46uy; 0x10uy |])   // movsxd rax, [rsi+16]
+    emitDecodeClosureMetaFromRax ()
+    let noCallMetaPos = buf.Position
+    buf.PatchInt32(jbNoCallMetaPos + 2, noCallMetaPos - (jbNoCallMetaPos + 6))
+    buf.Emit([| 0x48uy; 0x63uy; 0x46uy; 0x08uy |])   // movsxd rax, [rsi+8]
+    emitDecodeClosureMetaFromRax ()
+    let noClosureMetaPos = buf.Position
+    for jmpDecodedPos in metadataDecodedJumps do
+        buf.PatchInt32(jmpDecodedPos + 1, noClosureMetaPos - (jmpDecodedPos + 5))
+
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RSI 4y)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    let jneBadFnFuncIdxPos = buf.Position
+    buf.Emit(X64.jneRel32 0)
+    addBadJump jneBadFnFuncIdxPos
+    buf.Emit([| 0x48uy; 0x63uy; 0x76uy; 0x04uy |])   // movsxd rsi, [rsi+4]
+    buf.Emit(andImm32 Reg.RSI -8)
+    buf.Emit(X64.movImm64 Reg.RAX funcTableBase)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)
+    buf.Emit(movRegMem Reg.RSI Reg.RSI)
+    buf.Emit(X64.testRegReg Reg.RSI Reg.RSI)
+    let jzBadFnCodePtrPos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    addBadJump jzBadFnCodePtrPos
+    buf.Emit(X64.cmpImm32 Reg.RSI 4096)
+    let jbeBadFnCodePtrLowPos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x86uy; 0uy; 0uy; 0uy; 0uy |])
+    addBadJump jbeBadFnCodePtrLowPos
+
+    // Stack alignment for direct JsCall dispatch from the call() adapter.
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+    buf.Emit(X64.addImm32 Reg.R8 2)                  // actual args + argCount + thisArg
+    buf.Emit(X64.addRegReg Reg.R8 Reg.R15)           // plus optional closure env arg
+    buf.Emit(X64.shlImm Reg.R8 3)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RBP)
+    buf.Emit(X64.subImm32 Reg.RAX 24)
+    buf.Emit(subRegReg Reg.RAX Reg.R8)
+    buf.Emit(andImm32 Reg.RAX 0xF)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jzNoAlignPadPos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(X64.push Reg.RAX)                       // dummy padding
+    let noAlignPadPos = buf.Position
+    buf.PatchInt32(jzNoAlignPadPos + 2, noAlignPadPos - (jzNoAlignPadPos + 6))
+
+    // Push target arguments from call()'s user args in reverse order, skipping
+    // user arg 0 because that is the target thisArg.
+    buf.Emit(X64.cmpImm32 Reg.RDI 0)
+    let jleArgsPushedPos = buf.Position
+    buf.Emit(X64.jleRel32 0)
+    buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
     buf.Emit(X64.subImm32 Reg.R8 1)
-    buf.Emit(X64.cmpImm32 Reg.R8 0)
-    let jleNoArgsPos = buf.Position
-    buf.Emit(X64.jleRel32 0)
+    let pushLoopPos = buf.Position
+    buf.Emit(movsxdRegMemSibDisp8 Reg.R10 Reg.RBP Reg.R8 8 40y)
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.subImm32 Reg.R8 1)
+    let jgePushLoopOffset = pushLoopPos - (buf.Position + 6)
+    buf.Emit([| 0x0Fuy; 0x8Duy |])
+    buf.Emit(System.BitConverter.GetBytes(int32 jgePushLoopOffset))
+    let argsPushedPos = buf.Position
+    buf.PatchInt32(jleArgsPushedPos + 2, argsPushedPos - (jleArgsPushedPos + 6))
 
-    // Inline dense array allocation: [header][capacity smi][arg0...].
-    buf.Emit(X64.movRegReg Reg.R9 Reg.R12)           // R9 = array abs
-    buf.Emit(X64.movRegReg Reg.R10 Reg.R8)
-    buf.Emit(X64.shlImm Reg.R10 2)
-    buf.Emit(X64.addImm32 Reg.R10 15)
-    buf.Emit(andImm32 Reg.R10 -8)                    // R10 = align8(8 + argc * 4)
-    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
-    buf.Emit(X64.addRegReg Reg.RAX Reg.R10)
-    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 allocEndDisp)
-    buf.Emit(X64.cmpRegReg Reg.RAX Reg.R11)
-    let jleAllocOkPos = buf.Position
-    buf.Emit(X64.jleRel32 0)
-    buf.Emit(X64.movImm64 Reg.RDX undefinedValue)
-    let jmpArgsReadyFromAllocFailPos = buf.Position
-    buf.Emit(X64.jmpRel32 0)
+    buf.Emit(X64.cmpImm32 Reg.R15 0)
+    let jeSkipClosurePushPos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(X64.push Reg.RBX)
+    let skipClosurePushPos = buf.Position
+    buf.PatchInt32(jeSkipClosurePushPos + 2, skipClosurePushPos - (jeSkipClosurePushPos + 6))
 
-    let allocOkPos = buf.Position
-    patchRel32At buf (jleAllocOkPos + 2) allocOkPos
-    buf.Emit(X64.movRegReg Reg.RAX Reg.R8)
-    buf.Emit(X64.shlImm Reg.RAX 16)
-    buf.Emit(X64.orImm32 Reg.RAX 0x4204)
-    buf.Emit(movMemDisp32Reg32 Reg.R9 0 Reg.RAX)
-    buf.Emit(X64.movRegReg Reg.RAX Reg.R8)
-    buf.Emit(X64.shlImm Reg.RAX 3)
-    buf.Emit(X64.orImm32 Reg.RAX 1)
-    buf.Emit(movMemDisp32Reg32 Reg.R9 4 Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R15)
+    buf.Emit(X64.push Reg.RAX)                       // argCount
+    buf.Emit(X64.push Reg.RCX)                       // thisArg
 
-    buf.Emit(X64.xorRegReg Reg.R11 Reg.R11)          // i = 0
-    let copyLoopPos = buf.Position
-    buf.Emit(X64.cmpRegReg Reg.R8 Reg.R11)
-    let jleCopyDonePos = buf.Position
-    buf.Emit(X64.jleRel32 0)
-    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RBX Reg.R11 8 40y) // source user arg i + 1
-    buf.Emit(movMemSibDisp8Reg32 Reg.R9 Reg.R11 4 8y Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.R11 1)
-    buf.Emit(X64.jmpRel32 (copyLoopPos - (buf.Position + 5)))
-    let copyDonePos = buf.Position
-    patchRel32At buf (jleCopyDonePos + 2) copyDonePos
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(callReg Reg.RSI)
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.subImm32 Reg.RSP 24)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
 
-    buf.Emit(X64.addRegReg Reg.R12 Reg.R10)
-    emitPublishAllocPtrFromAdapter buf
-    buf.Emit(X64.movRegReg Reg.RDX Reg.R9)
-    buf.Emit(subRegReg Reg.RDX Reg.R14)              // args array heap offset
-    let jmpArgsReadyFromBuiltPos = buf.Position
-    buf.Emit(X64.jmpRel32 0)
-
-    let noArgsPos = buf.Position
-    patchRel32At buf (jleNoArgsPos + 2) noArgsPos
-    buf.Emit(X64.movImm64 Reg.RDX undefinedValue)
-
-    let argsReadyPos = buf.Position
-    patchRel32At buf (jmpArgsReadyFromAllocFailPos + 1) argsReadyPos
-    patchRel32At buf (jmpArgsReadyFromBuiltPos + 1) argsReadyPos
-
-    emitPublishAllocPtrFromAdapter buf
-    emitAdapterSaveR13BeforeRawArgs buf 3
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitAdapterRawCallAfterArgs buf fnApplyAddr 3
+    let epiloguePos = buf.Position
+    buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
+    buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
+
+    let badFnDefaultPos = buf.Position
+    for patchPos in badFnJumps do
+        buf.PatchInt32(patchPos + 2, badFnDefaultPos - (patchPos + 6))
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.push Reg.RCX)
+    buf.Emit(X64.push Reg.RDX)
+    buf.Emit(X64.push Reg.R15)
+    buf.Emit(X64.subImm32 Reg.RSP 8)
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RSI Reg.RCX)
+    buf.Emit(X64.movRegReg Reg.RCX Reg.R15)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyBadTraceAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.pop Reg.R15)
+    buf.Emit(X64.pop Reg.RDX)
+    buf.Emit(X64.pop Reg.RCX)
+    buf.Emit(X64.pop Reg.RBX)
+    let teAddr = Js.IR.LowCodeGen.getTypeErrorThrow()
+    if teAddr <> 0L then
+        buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
+        buf.Emit(X64.movImm64 Reg.RAX 0UL)
+        buf.Emit(movMemReg Reg.RDX Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
+        buf.Emit(X64.movImm64 Reg.RAX 3UL)
+        buf.Emit(movMemReg Reg.RDX Reg.RAX)
+        buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
+        buf.Emit(movMemReg Reg.RDX Reg.RBX)
+        buf.Emit(X64.push Reg.RBX)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
+        buf.Emit(X64.callReg Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.movImm64 Reg.RAX 3UL)
+    buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
     int64 (jit.WriteCode(buf.ToArray()))
 
 let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
