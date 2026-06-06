@@ -10466,6 +10466,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createComputedStringDynMapGetICBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createDynPropSetBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetByValBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createJsArrayBufferMaterializeHostDataBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsInBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createJsInstanceOfBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createLookupPropertyDirectBuiltin ctxAddr) 2 |> ignore

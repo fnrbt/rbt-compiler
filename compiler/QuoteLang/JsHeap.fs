@@ -276,6 +276,7 @@ module HiddenSlot =
     let arrayBufferHostChain = 116L
     let arrayBufferHostOffset = 117L
     let arrayBufferHostLength = 118L
+    let arrayBufferData = 126L
     let fetchCompletionId = 119L
     let fetchCompletionStatus = 120L
     let fetchCompletionBodyChain = 121L

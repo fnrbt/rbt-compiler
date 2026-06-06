@@ -285,6 +285,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 HostBuffer.commitBuilder builder
 
+        and arrayBufferData (value: JsHeap.Value) =
+            let hiddenData = JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferData
+            if usable hiddenData then hiddenData else JsHeap.get value (JsHeap.nameLiteral "__arrayBufferData")
+
         and byteChain (value: JsHeap.Value) =
             let byteLengthValue = JsHeap.get value (JsHeap.nameLiteral "byteLength")
             let lengthValue = JsHeap.get value (JsHeap.nameLiteral "length")
@@ -306,10 +310,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let buffer = JsHeap.get value (JsHeap.nameLiteral "buffer")
             let bufferData =
                 if usable buffer then
-                    JsHeap.get buffer (JsHeap.nameLiteral "__arrayBufferData")
+                    arrayBufferData buffer
                 else
                     JsHeap.undefined()
-            let directData = JsHeap.get value (JsHeap.nameLiteral "__arrayBufferData")
+            let directData = arrayBufferData value
             let directHostChainValue = JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferHostChain
             let bufferHostChainValue =
                 if usable buffer then
@@ -321,7 +325,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let bufferHostChainId =
                 if JsHeap.kind bufferHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue bufferHostChainValue else 0L
             let hostChainId = if bufferHostChainId > 0L then bufferHostChainId else directHostChainId
-            if hostChainId > 0L then
+            if not (usable bufferData) && not (usable directData) && hostChainId > 0L then
                 let hostOffsetValue =
                     if bufferHostChainId > 0L then
                         JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostOffset
@@ -812,6 +816,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 0L)
                 ]
                 |> JsObjectDef.value
+            JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferData data |> ignore
             JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 
@@ -829,6 +834,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                         JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
                     ]
                     |> JsObjectDef.value
+                JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferData data |> ignore
                 JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
                 JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
                 JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostLength (JsHeap.int len) |> ignore
@@ -856,9 +862,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 let byteLengthValue = JsHeap.get value (JsHeap.nameLiteral "byteLength")
                 let buffer = JsHeap.get value (JsHeap.nameLiteral "buffer")
                 let bufferData =
-                    if usable buffer then JsHeap.get buffer (JsHeap.nameLiteral "__arrayBufferData")
+                    if usable buffer then arrayBufferData buffer
                     else JsHeap.undefined()
-                let directData = JsHeap.get value (JsHeap.nameLiteral "__arrayBufferData")
+                let directData = arrayBufferData value
                 let directHostChainId = hiddenChainId value JsHeap.HiddenSlot.arrayBufferHostChain
                 let bufferHostChainId =
                     if usable buffer then hiddenChainId buffer JsHeap.HiddenSlot.arrayBufferHostChain
