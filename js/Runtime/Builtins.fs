@@ -15347,7 +15347,7 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
             let mutable offset = valueToInteger offsetValue
             if offset < 0L then offset <- 0L
             let mutable handledByHostChain = 0L
-            if offset = 0L && length > 0L && thisArg <> 0L && (thisArg &&& 7L) = 0L && source <> 0L && (source &&& 7L) = 0L then
+            if length > 0L && thisArg <> 0L && (thisArg &&& 7L) = 0L && source <> 0L && (source &&& 7L) = 0L then
                 let targetElemBytesBits = obj_get_by_name thisArg (int64 (Str.literal "__typedArrayBytesPerElement"))
                 let targetElemBytesFound = load64i(ctxAddr + propertyLookupFoundOffset)
                 let sourceElemBytesBits = obj_get_by_name source (int64 (Str.literal "__typedArrayBytesPerElement"))
