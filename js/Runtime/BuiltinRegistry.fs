@@ -6805,7 +6805,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             3
         @>
 
-        let arrayBufferDataHiddenSlotForToString = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
         let arrayBufferToStringTagHash = hashPropertyName "__arrayBufferToStringTag"
         let objectTagShapeTableOffset = Js.Runtime.Context.ContextOffsets.ShapeTableBase
         let objectTagShapeDescSize = int64 ShapeDescriptorSize
@@ -6845,7 +6844,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     3
             let objSlot (abs: int64) (idx: int64) =
                 normalizeHeapBitsLocal (objSlotRaw abs idx)
-            let publicPropByHash (abs: int64) (targetHash: int64) =
+            let publicSlotHasHash (abs: int64) (targetSlotIdx: int64) (targetHash: int64) =
                 let objHdr = JsObject.header abs
                 let shapeId = int64 (JsObject.shapeId objHdr)
                 let shapeTableBase = load64i(contextBase() + objectTagShapeTableOffset)
@@ -6853,45 +6852,19 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let propCount = int64 (Shape.propCountPtr blk |> deref)
                 let mutable bj = 0L
                 let mutable i = 0L
-                let mutable result = 3
-                while result = 3 && i < propCount do
+                let mutable found = false
+                while not found && i < propCount do
                     if bj >= objectTagMaxPropsPerBlock then
                         blk <- Shape.nextBlockPtr blk |> deref |> Shape.header
                         bj <- 0L
                     let desc = Shape.propPtr blk bj
-                    if (ShapeProp.nameHashPtr desc |> deref) = targetHash then
-                        let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
-                        let slotIdx = rawSI &&& 0xFFFFL
-                        if slotIdx < JsObject.publicSlotCapacity objHdr then
-                            result <- objSlot abs slotIdx
+                    let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
+                    let slotIdx = rawSI &&& 0xFFFFL
+                    if slotIdx = targetSlotIdx && (ShapeProp.nameHashPtr desc |> deref) = targetHash then
+                        found <- true
                     bj <- bj + 1L
                     i <- i + 1L
-                result
-            let hiddenShapeHasSlot (abs: int64) (targetSlotId: int64) =
-                let objHdr = JsObject.header abs
-                let hiddenRefSlot = JsObject.hiddenStorageSlot objHdr
-                let hiddenRef0 = (hiddenRefSlot .*-> fun slot -> slot.Value) |> deref
-                let hiddenRef = normalizeHeapBitsLocal hiddenRef0
-                if hiddenRef <> hiddenRef0 then
-                    (hiddenRefSlot .*-> fun slot -> slot.Value) *<- hiddenRef
-                if hiddenRef = 0 || (hiddenRef &&& 7) <> 0 then
-                    false
-                else
-                    let storageHdr = JsObject.header (toAbsolute hiddenRef)
-                    let storageTag = int64 (JsObject.packed storageHdr &&& 0xFF)
-                    if storageTag <> 2L then
-                        false
-                    else
-                        let shapeCount = hiddenShapeCountPtr() |> deref
-                        let mutable cur = int64 (JsObject.shapeId storageHdr)
-                        let mutable found = false
-                        while not found && cur <> 0L && cur <> HiddenShapeLayout.EmptyShapeId && ((cur >>> 8) < shapeCount) do
-                            let entry = hiddenShapeEntry cur
-                            if ((entry .*-> fun e -> e.SlotId) |> deref) = targetSlotId then
-                                found <- true
-                            else
-                                cur <- (entry .*-> fun e -> e.ParentShapeId) |> deref
-                        found
+                found
             let typedArrayTag (abs: int64) =
                 let elemBytesBits = objSlotRaw abs 5L
                 if (elemBytesBits &&& 7) <> 1 then
@@ -6908,12 +6881,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if typedTag <> 0 then
                     typedTag
                 else
-                    let arrayBufferTagBits =
-                        if hiddenShapeHasSlot abs arrayBufferDataHiddenSlotForToString then
-                            publicPropByHash abs arrayBufferToStringTagHash
-                        else
-                            0
-                    if heapTagOf arrayBufferTagBits = 1L then
+                    let arrayBufferTagBits = objSlot abs 2L
+                    if heapTagOf arrayBufferTagBits = 1L && publicSlotHasHash abs 2L arrayBufferToStringTagHash then
                         arrayBufferTagBits
                     else
                         let viewBufferBits = objSlot abs 1L
@@ -7119,7 +7088,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     else
                         let tagBits = objSlot abs 7L
                         if heapTagOf tagBits = 1L then tagBits else 0
-            let publicPropByHash (abs: int64) (targetHash: int64) =
+            let publicSlotHasHash (abs: int64) (targetSlotIdx: int64) (targetHash: int64) =
                 let objHdr = JsObject.header abs
                 let shapeId = int64 (JsObject.shapeId objHdr)
                 let shapeTableBase = load64i(contextBase() + objectTagShapeTableOffset)
@@ -7127,52 +7096,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let propCount = int64 (Shape.propCountPtr blk |> deref)
                 let mutable bj = 0L
                 let mutable i = 0L
-                let mutable result = 3
-                while result = 3 && i < propCount do
+                let mutable found = false
+                while not found && i < propCount do
                     if bj >= objectTagMaxPropsPerBlock then
                         blk <- Shape.nextBlockPtr blk |> deref |> Shape.header
                         bj <- 0L
                     let desc = Shape.propPtr blk bj
-                    if (ShapeProp.nameHashPtr desc |> deref) = targetHash then
-                        let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
-                        let slotIdx = rawSI &&& 0xFFFFL
-                        if slotIdx < JsObject.publicSlotCapacity objHdr then
-                            result <- objSlot abs slotIdx
+                    let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
+                    let slotIdx = rawSI &&& 0xFFFFL
+                    if slotIdx = targetSlotIdx && (ShapeProp.nameHashPtr desc |> deref) = targetHash then
+                        found <- true
                     bj <- bj + 1L
                     i <- i + 1L
-                result
-            let hiddenShapeHasSlot (abs: int64) (targetSlotId: int64) =
-                let objHdr = JsObject.header abs
-                let hiddenRefSlot = JsObject.hiddenStorageSlot objHdr
-                let hiddenRef0 = (hiddenRefSlot .*-> fun slot -> slot.Value) |> deref
-                let hiddenRef = normalizeHeapBitsLocal hiddenRef0
-                if hiddenRef <> hiddenRef0 then
-                    (hiddenRefSlot .*-> fun slot -> slot.Value) *<- hiddenRef
-                if hiddenRef = 0 || (hiddenRef &&& 7) <> 0 then
-                    false
-                else
-                    let storageHdr = JsObject.header (toAbsolute hiddenRef)
-                    let storageTag = int64 (JsObject.packed storageHdr &&& 0xFF)
-                    if storageTag <> 2L then
-                        false
-                    else
-                        let shapeCount = hiddenShapeCountPtr() |> deref
-                        let mutable cur = int64 (JsObject.shapeId storageHdr)
-                        let mutable found = false
-                        while not found && cur <> 0L && cur <> HiddenShapeLayout.EmptyShapeId && ((cur >>> 8) < shapeCount) do
-                            let entry = hiddenShapeEntry cur
-                            if ((entry .*-> fun e -> e.SlotId) |> deref) = targetSlotId then
-                                found <- true
-                            else
-                                cur <- (entry .*-> fun e -> e.ParentShapeId) |> deref
-                        found
+                found
             let arrayBufferTag (abs: int64) =
-                let tagBits =
-                    if hiddenShapeHasSlot abs arrayBufferDataHiddenSlotForToString then
-                        publicPropByHash abs arrayBufferToStringTagHash
-                    else
-                        0
-                if heapTagOf tagBits = 1L then
+                let tagBits = objSlot abs 2L
+                if heapTagOf tagBits = 1L && publicSlotHasHash abs 2L arrayBufferToStringTagHash then
                     tagBits
                 else
                     0
