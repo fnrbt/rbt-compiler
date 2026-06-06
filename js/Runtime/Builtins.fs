@@ -15325,6 +15325,24 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                         abs <- toAbsolute (int32 fwd)
                         tag <- int64 (load32i abs) &&& 0xFFL
                     tag
+            let stringEquals (leftBits: int64) (rightBits: int64) =
+                if leftBits = rightBits then
+                    true
+                elif leftBits = 0L || rightBits = 0L || (leftBits &&& 7L) <> 0L || (rightBits &&& 7L) <> 0L then
+                    false
+                else
+                    let left = Str.open_ (int32 leftBits)
+                    let right = Str.open_ (int32 rightBits)
+                    let len = Str.length left
+                    if len <> Str.length right then
+                        false
+                    else
+                        let mutable i = 0L
+                        let mutable same = true
+                        while same && i < len do
+                            if Str.get left i <> Str.get right i then same <- false
+                            i <- i + 1L
+                        same
             let dataRangeIsZero (dataBits: int64) (startIndex: int64) (endIndex: int64) =
                 let mutable i = startIndex
                 let mutable zero = 1L
@@ -15349,7 +15367,7 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                 if targetElemBytesBits = sourceElemBytesBits && (targetElemBytesBits &&& 7L) = 1L then
                     let targetCtorBits = hidden_slot_get thisArg typedArrayCtorNameSlot
                     let sourceCtorBits = hidden_slot_get source typedArrayCtorNameSlot
-                    if targetCtorBits <> int64 jsUndefined && targetCtorBits = sourceCtorBits then
+                    if targetCtorBits <> int64 jsUndefined && stringEquals targetCtorBits sourceCtorBits then
                         let targetLengthBits = obj_get_by_name thisArg (int64 (Str.literal "length"))
                         let targetLengthFound = load64i(ctxAddr + propertyLookupFoundOffset)
                         let targetByteOffsetBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
