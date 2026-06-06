@@ -7915,6 +7915,7 @@ let private binaryBuiltinSmiFastPath = function
     | "js_sub_slow"
     | "js_sub_slow_runtime" -> Some emitSmiSmiSubFastPath
     | "jsLessThan"   -> Some emitSmiSmiLtFastPath
+    | "jsLessOrEqual" -> Some emitSmiSmiLeFastPath
     | "strictEqual"  -> Some emitStrictEqFastPath
     // For two smis, `==`/`!=` are identical to `===`/`!==` (both numeric value
     // compare; smis are never NaN). Non-smi operands fall through to loose_eq.
@@ -8014,8 +8015,8 @@ let private tryGetBinaryBuiltinSpec = function
     | Js.Lang.Ast.StrictNe -> Some("strictEqual", true, false)
     | Js.Lang.Ast.Lt -> Some("jsLessThan", false, false)
     | Js.Lang.Ast.Gt -> Some("jsLessThan", false, true)
-    | Js.Lang.Ast.Le -> Some("jsLessThan", true, true)
-    | Js.Lang.Ast.Ge -> Some("jsLessThan", true, false)
+    | Js.Lang.Ast.Le -> Some("jsLessOrEqual", false, false)
+    | Js.Lang.Ast.Ge -> Some("jsLessOrEqual", false, true)
     | Js.Lang.Ast.BitAnd -> Some("js_bitand", false, false)
     | Js.Lang.Ast.BitOr -> Some("js_bitor", false, false)
     | Js.Lang.Ast.BitXor -> Some("js_bitxor", false, false)
@@ -8045,8 +8046,8 @@ let private tryGetBinaryWordForOp jit = function
     | Js.Lang.Ast.StrictNe -> Some(getBinaryBuiltinWord jit "strictEqual" true)
     | Js.Lang.Ast.Lt -> Some(getBinaryBuiltinWord jit "jsLessThan" false)
     | Js.Lang.Ast.Gt -> Some(getBinaryBuiltinWordSwapped jit "jsLessThan" false)
-    | Js.Lang.Ast.Le -> Some(getBinaryBuiltinWordSwapped jit "jsLessThan" true)
-    | Js.Lang.Ast.Ge -> Some(getBinaryBuiltinWord jit "jsLessThan" true)
+    | Js.Lang.Ast.Le -> Some(getBinaryBuiltinWord jit "jsLessOrEqual" false)
+    | Js.Lang.Ast.Ge -> Some(getBinaryBuiltinWordSwapped jit "jsLessOrEqual" false)
     | Js.Lang.Ast.BitAnd -> Some(getBinaryBuiltinWord jit "js_bitand" false)
     | Js.Lang.Ast.BitOr -> Some(getBinaryBuiltinWord jit "js_bitor" false)
     | Js.Lang.Ast.BitXor -> Some(getBinaryBuiltinWord jit "js_bitxor" false)
