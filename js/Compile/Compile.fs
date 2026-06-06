@@ -3268,6 +3268,8 @@ let registerDefaultSharedBufferPrimitiveBuiltins (jit: JitCompiler) =
         (DomUnaryDelegate(fun _chainId -> 0L))
     registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_buffer_slice"
         (DomTernaryDelegate(fun _chainId _offset _length -> 0L))
+    registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_append"
+        (DomBinaryDelegate(fun _leftChainId _rightChainId -> 0L))
     registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_release"
         (DomUnaryDelegate(fun _chainId -> 0L))
     registerManagedPrimitiveI32ResultBuiltin0 jit "browser_buffer_builder_begin"

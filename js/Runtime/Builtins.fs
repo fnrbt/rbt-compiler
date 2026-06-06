@@ -2883,6 +2883,7 @@ let private arrayBufferHostOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arr
 let private arrayBufferHostLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostLength
 let browser_buffer_u8 (chainId: int64) (offset: int64) : int64 = builtinStub "browser_buffer_u8"
 let browser_buffer_slice (chainId: int64) (offset: int64) (length: int64) : int64 = builtinStub "browser_buffer_slice"
+let browser_buffer_append (leftChainId: int64) (rightChainId: int64) : int64 = builtinStub "browser_buffer_append"
 let browser_buffer_release (chainId: int64) : int64 = builtinStub "browser_buffer_release"
 let js_array_buffer_materialize_host_data (buffer: int64) : int64 = builtinStub "js_array_buffer_materialize_host_data"
 let obj_get_accessor_setter (obj: int64) (nameStr: int64) : int64 = builtinStub "obj_get_accessor_setter"
@@ -3566,6 +3567,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ hidden_slot_set @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ browser_buffer_u8 @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ browser_buffer_slice @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ browser_buffer_append @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ browser_buffer_release @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_array_buffer_materialize_host_data @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_accessor_setter @>)
@@ -3672,8 +3674,8 @@ let createJsArrayBufferMaterializeHostDataBuiltin () : Builtin =
                         let len = smiValueOrZero hostLengthBits
                         if len > 0L || byteLength <= 0L then len else byteLength
                     let materializedLength =
-                        if hostLength > 0L then hostLength
-                        elif byteLength > 0L then byteLength
+                        if byteLength > 0L then byteLength
+                        elif hostLength > 0L then hostLength
                         else 0L
                     let dataArr = Arr.create materializedLength
                     Arr.setLength dataArr materializedLength
@@ -13998,12 +14000,7 @@ let createJsDataViewGetUint8Builtin () : Builtin =
                                     let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
                                     if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
                                 else
-                                    if perfEnabled then
-                                        store64i lastBaseAddr baseOff |> ignore
-                                        store64i lastIndexAddr idx |> ignore
-                                        store64i lastByteIndexAddr byteIndex |> ignore
-                                        store64i lastDataLengthAddr dataLen |> ignore
-                                    missCounter <- missBoundsCounterAddr
+                                    value <- 0L
                         if value < 0L then
                             if missCounter = missBoundsCounterAddr then
                                 if perfEnabled then
@@ -14083,12 +14080,7 @@ let createJsDataViewGetUint8Builtin () : Builtin =
                                         let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
                                         if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
                                     else
-                                        if perfEnabled then
-                                            store64i lastBaseAddr baseOff |> ignore
-                                            store64i lastIndexAddr idx |> ignore
-                                            store64i lastByteIndexAddr byteIndex |> ignore
-                                            store64i lastDataLengthAddr dataLen |> ignore
-                                        missCounter <- missBoundsCounterAddr
+                                        value <- 0L
                             if value >= 0L then
                                 missCounter <- 0L
                             elif missCounter = missBoundsCounterAddr then
@@ -15326,6 +15318,26 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                     1L
                 else
                     0L
+            let objectHeapTag (bits: int64) =
+                if (bits &&& 7L) <> 0L || bits = 0L then
+                    -1L
+                else
+                    let mutable abs = toAbsolute (int32 bits)
+                    let mutable tag = int64 (load32i abs) &&& 0xFFL
+                    while tag = 7L do
+                        let fwd = int64 (load32i (abs + 4L))
+                        abs <- toAbsolute (int32 fwd)
+                        tag <- int64 (load32i abs) &&& 0xFFL
+                    tag
+            let dataRangeIsZero (dataBits: int64) (startIndex: int64) (endIndex: int64) =
+                let mutable i = startIndex
+                let mutable zero = 1L
+                while i < endIndex && zero <> 0L do
+                    let raw = arr_get_index dataBits i
+                    if (raw &&& 7L) = 1L && ((raw >>> 3) &&& 0xFFL) <> 0L then
+                        zero <- 0L
+                    i <- i + 1L
+                zero
             let lengthBits = obj_get_by_name source (int64 (Str.literal "length"))
             let length =
                 if (lengthBits &&& 7L) = 1L then
@@ -15377,19 +15389,21 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                             let targetLength = targetLengthBits >>> 3
                             let targetByteOffset = targetByteOffsetBits >>> 3
                             let targetByteLength = targetByteLengthBits >>> 3
-                            if length = targetLength && targetByteOffset = 0L && targetByteLength = sourceByteLength then
+                            let offsetBytes = offset * elemBytes
+                            if targetByteOffset = 0L && offset >= 0L && offset <= targetLength && length <= targetLength - offset then
                                 let targetBufferByteLengthBits = obj_get_by_name targetBufferBits (int64 (Str.literal "byteLength"))
                                 let targetBufferByteLengthFound = load64i(ctxAddr + propertyLookupFoundOffset)
                                 let targetDataBits = hidden_slot_get targetBufferBits arrayBufferDataHiddenSlot
                                 let oldTargetHostChainBits = hidden_slot_get targetBufferBits arrayBufferHostChainHiddenSlot
+                                let oldTargetHostOffsetBits = hidden_slot_get targetBufferBits arrayBufferHostOffsetHiddenSlot
+                                let oldTargetHostLengthBits = hidden_slot_get targetBufferBits arrayBufferHostLengthHiddenSlot
                                 let sourceDataBits = hidden_slot_get sourceBufferBits arrayBufferDataHiddenSlot
                                 let sourceHostChainBits = hidden_slot_get sourceBufferBits arrayBufferHostChainHiddenSlot
                                 let sourceHostOffsetBits = hidden_slot_get sourceBufferBits arrayBufferHostOffsetHiddenSlot
                                 let sourceHostLengthBits = hidden_slot_get sourceBufferBits arrayBufferHostLengthHiddenSlot
                                 if targetBufferByteLengthFound <> 0L
                                     && (targetBufferByteLengthBits &&& 7L) = 1L
-                                    && (targetBufferByteLengthBits >>> 3) = sourceByteLength
-                                    && (targetDataBits <> int64 jsUndefined || ((oldTargetHostChainBits &&& 7L) = 1L && (oldTargetHostChainBits >>> 3) > 0L))
+                                    && (targetBufferByteLengthBits >>> 3) = targetByteLength
                                     && sourceDataBits = int64 jsUndefined
                                     && (sourceHostChainBits &&& 7L) = 1L
                                     && (sourceHostOffsetBits &&& 7L) = 1L
@@ -15399,19 +15413,50 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
                                     let sourceHostLength = sourceHostLengthBits >>> 3
                                     let sourceByteOffset = sourceByteOffsetBits >>> 3
                                     if sourceHostChainId > 0L && sourceByteOffset >= 0L && sourceByteOffset <= sourceHostLength && sourceByteLength <= sourceHostLength - sourceByteOffset then
-                                        let newChainBits =
+                                        let sourceSliceBits =
                                             browser_buffer_slice
                                                 (int64 (mkSmi (int32 sourceHostChainId)))
                                                 (int64 (mkSmi (int32 (sourceHostOffset + sourceByteOffset))))
                                                 (int64 (mkSmi (int32 sourceByteLength)))
-                                        if (newChainBits &&& 7L) = 1L && (newChainBits >>> 3) > 0L then
-                                            hidden_slot_set targetBufferBits arrayBufferDataHiddenSlot (int64 jsUndefined) |> ignore
-                                            hidden_slot_set targetBufferBits arrayBufferHostChainHiddenSlot newChainBits |> ignore
-                                            hidden_slot_set targetBufferBits arrayBufferHostOffsetHiddenSlot (int64 (mkSmi 0)) |> ignore
-                                            hidden_slot_set targetBufferBits arrayBufferHostLengthHiddenSlot (int64 (mkSmi (int32 sourceByteLength))) |> ignore
-                                            if (oldTargetHostChainBits &&& 7L) = 1L && (oldTargetHostChainBits >>> 3) > 0L then
-                                                browser_buffer_release oldTargetHostChainBits |> ignore
-                                            handledByHostChain <- 1L
+                                        if (sourceSliceBits &&& 7L) = 1L && (sourceSliceBits >>> 3) > 0L then
+                                            let targetDataIsArray = objectHeapTag targetDataBits = 4L
+                                            let targetCanStartFromData =
+                                                targetDataIsArray
+                                                && offsetBytes = 0L
+                                                && (sourceByteLength = targetByteLength || dataRangeIsZero targetDataBits sourceByteLength targetByteLength <> 0L)
+                                            let oldTargetHostChainId =
+                                                if (oldTargetHostChainBits &&& 7L) = 1L then oldTargetHostChainBits >>> 3 else 0L
+                                            let oldTargetHostOffset =
+                                                if (oldTargetHostOffsetBits &&& 7L) = 1L then oldTargetHostOffsetBits >>> 3 else -1L
+                                            let oldTargetHostLength =
+                                                if (oldTargetHostLengthBits &&& 7L) = 1L then oldTargetHostLengthBits >>> 3 else -1L
+                                            let targetCanAppendToHost =
+                                                targetDataBits = int64 jsUndefined
+                                                && oldTargetHostChainId > 0L
+                                                && oldTargetHostOffset = 0L
+                                                && oldTargetHostLength = offsetBytes
+                                                && offsetBytes + sourceByteLength <= targetByteLength
+                                            if targetCanStartFromData then
+                                                hidden_slot_set targetBufferBits arrayBufferDataHiddenSlot (int64 jsUndefined) |> ignore
+                                                hidden_slot_set targetBufferBits arrayBufferHostChainHiddenSlot sourceSliceBits |> ignore
+                                                hidden_slot_set targetBufferBits arrayBufferHostOffsetHiddenSlot (int64 (mkSmi 0)) |> ignore
+                                                hidden_slot_set targetBufferBits arrayBufferHostLengthHiddenSlot (int64 (mkSmi (int32 sourceByteLength))) |> ignore
+                                                if oldTargetHostChainId > 0L then
+                                                    browser_buffer_release oldTargetHostChainBits |> ignore
+                                                handledByHostChain <- 1L
+                                            elif targetCanAppendToHost then
+                                                let appendedBits = browser_buffer_append oldTargetHostChainBits sourceSliceBits
+                                                if (appendedBits &&& 7L) = 1L && (appendedBits >>> 3) > 0L then
+                                                    hidden_slot_set targetBufferBits arrayBufferHostChainHiddenSlot appendedBits |> ignore
+                                                    hidden_slot_set targetBufferBits arrayBufferHostOffsetHiddenSlot (int64 (mkSmi 0)) |> ignore
+                                                    hidden_slot_set targetBufferBits arrayBufferHostLengthHiddenSlot (int64 (mkSmi (int32 (offsetBytes + sourceByteLength)))) |> ignore
+                                                    browser_buffer_release oldTargetHostChainBits |> ignore
+                                                    browser_buffer_release sourceSliceBits |> ignore
+                                                    handledByHostChain <- 1L
+                                                else
+                                                    browser_buffer_release sourceSliceBits |> ignore
+                                            else
+                                                browser_buffer_release sourceSliceBits |> ignore
             if handledByHostChain = 0L then
                 let tmp = Arr.create length
                 let mutable i = 0L
