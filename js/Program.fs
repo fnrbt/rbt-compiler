@@ -630,6 +630,15 @@ let ensureJitInitialized() =
             // Initialize builtin registry (all builtins compiled in one batch)
             Js.QuoteLang.Compile.runOnCompilerStack "builtin-registry-initialize" (fun () ->
                 Js.Runtime.BuiltinRegistry.initialize jit Js.Runtime.SpecBuiltins.register)
+        // Core typed-array builtins may reference the host-buffer primitive
+        // surface for lazy ArrayBuffer views. Cold/base runtime startup gets
+        // safe no-op stubs; browser QuoteLang snapshots leave their placeholders
+        // for BrowserDomBridge to patch to the real shared-memory callbacks.
+        let loadedBrowserQuoteLangExtension =
+            loadedRuntimeExtension
+            |> Option.exists (fun extension -> extension.Thunks.Length > 0)
+        if not loadedBrowserQuoteLangExtension then
+            Js.Compile.Compile.registerDefaultSharedBufferPrimitiveBuiltins jit
         let t1 = sw.ElapsedMilliseconds
 
         // Initialize TypeError throw stub (property access on null/undefined)

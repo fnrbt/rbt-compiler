@@ -3172,6 +3172,28 @@ let registerManagedPrimitiveI32ArgI32ResultBuiltin2 (jit: JitCompiler) (name: st
 let registerManagedPrimitiveI32ArgI32ResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
     registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit name callback
 
+let registerDefaultSharedBufferPrimitiveBuiltins (jit: JitCompiler) =
+    registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
+        (DomUnaryDelegate(fun _chainId -> 0L))
+    registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_u8"
+        (DomBinaryDelegate(fun _chainId _offset -> 0L))
+    registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
+        (DomUnaryDelegate(fun _chainId -> 0L))
+    registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_buffer_slice"
+        (DomTernaryDelegate(fun _chainId _offset _length -> 0L))
+    registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_release"
+        (DomUnaryDelegate(fun _chainId -> 0L))
+    registerManagedPrimitiveI32ResultBuiltin0 jit "browser_buffer_builder_begin"
+        (DomNullaryDelegate(fun () -> 0L))
+    registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_code_unit"
+        (DomBinaryDelegate(fun _builderId _codeUnit -> 0L))
+    registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_byte"
+        (DomBinaryDelegate(fun _builderId _value -> 0L))
+    registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
+        (DomUnaryDelegate(fun _builderId -> 0L))
+    registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_abort"
+        (DomUnaryDelegate(fun _builderId -> 0L))
+
 let private registerManagedPrimitiveBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
     domNullaryDelegates <- callback :: domNullaryDelegates
     registerManagedPrimitiveBuiltin jit name 0 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore

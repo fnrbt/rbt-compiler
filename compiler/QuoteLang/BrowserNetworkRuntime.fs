@@ -590,7 +590,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
         and chainBackedArrayBuffer (chainId: int64) =
             let chain = HostBuffer.ofInt chainId
             let len = HostBuffer.length chain
-            let data = hostChainByteArray chainId
+            let data = JsHeap.undefined()
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
@@ -1911,7 +1911,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
         and chainBackedArrayBuffer (chainId: int64) =
             let chain = HostBuffer.ofInt chainId
             let len = HostBuffer.length chain
-            let data = hostChainByteArray chainId
+            let data = JsHeap.undefined()
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
