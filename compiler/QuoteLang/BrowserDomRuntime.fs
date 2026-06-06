@@ -3952,7 +3952,6 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 || stringValueContains lower (JsHeap.stringLiteral "unknown")
                 || stringValueContains lower (JsHeap.stringLiteral "invalid")
                 || stringValueContains lower (JsHeap.stringLiteral "theora")
-                || stringValueContains lower (JsHeap.stringLiteral "av01")
                 || stringValueContains lower (JsHeap.stringLiteral "vp09.02")
                 || stringValueContains lower (JsHeap.stringLiteral "99.99")
                 || stringValueContains lower (JsHeap.stringLiteral ".99m.")
@@ -3973,6 +3972,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     1L
                 elif stringValueContains lower (JsHeap.stringLiteral "avc1")
                      || stringValueContains lower (JsHeap.stringLiteral "avc3")
+                     || stringValueContains lower (JsHeap.stringLiteral "av01")
                      || stringValueContains lower (JsHeap.stringLiteral "mp4a") then
                     1L
                 else
