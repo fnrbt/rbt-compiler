@@ -11626,6 +11626,7 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let objGetPropFlagsCounterAddr = builtinPerfAddr 2
     let perfEnabledAddr = builtinPerfEnabledAddr
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
@@ -11758,9 +11759,19 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                         else
                             // Shape miss: a computed o[expr] key may live in the
                             // per-object dynamic map. Make hasOwnProperty / `in` see it.
-                            let mapFlags = objDynMapGetFlags obj liveNameStr
-                            if mapFlags >= 0L then int64 (mkSmi (int32 mapFlags))
-                            else int64 (mkSmi (-1))
+                            let objHdr = JsObject.header absPtr
+                            let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                            if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                                let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                if mapTag = dynMapTag then
+                                    let mapFlags = objDynMapGetFlags obj liveNameStr
+                                    if mapFlags >= 0L then int64 (mkSmi (int32 mapFlags))
+                                    else int64 (mkSmi (-1))
+                                else
+                                    int64 (mkSmi (-1))
+                            else
+                                int64 (mkSmi (-1))
                     scanProps curBlk0 0L 0L
                 else
                     int64 (mkSmi (-1))
@@ -11923,15 +11934,15 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                     j <- j + 1L
 
                 if foundFlags = -1L then
-                    let mapValue = objDynMapGet targetObj liveNameStr
-                    if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
-                        let pairIndex = load64i dynMapGetLastPairIndexCounterAddr
-                        let mutable mapFlags = 7L
-                        let mapRef = int64 ((JsObject.dynMapSlot targetHdr .*-> fun s -> s.Value) |> deref)
-                        if mapRef <> 0L && (mapRef &&& 7L) = 0L then
-                            let mapHdr = heapPtr<JsDynMapHeader> mapRef
-                            let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
-                            if mapTag = dynMapTag then
+                    let mapRef = int64 ((JsObject.dynMapSlot targetHdr .*-> fun s -> s.Value) |> deref)
+                    if mapRef <> 0L && (mapRef &&& 7L) = 0L then
+                        let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                        let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                        if mapTag = dynMapTag then
+                            let mapValue = objDynMapGet targetObj liveNameStr
+                            if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
+                                let pairIndex = load64i dynMapGetLastPairIndexCounterAddr
+                                let mutable mapFlags = 7L
                                 let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                                 let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
                                 if flagsRef <> 0L && (flagsRef &&& 7L) = 0L && pairIndex >= 0L && pairIndex < cap * 2L then
@@ -11941,10 +11952,8 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                                         mapFlags <-
                                             if (encoded &&& 7L) = 1L then (encoded >>> 3) &&& 0x7FL
                                             else encoded &&& 0x7FL
-                        foundFlags <- mapFlags
-                        foundValue <- mapValue
-                    else
-                        ()
+                                foundFlags <- mapFlags
+                                foundValue <- mapValue
 
                 if foundFlags = -1L then
                     3L
