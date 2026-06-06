@@ -2558,6 +2558,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (lengthImp, _, env''') = compileExpr env'' lengthExpr
         (HL.Builtin("browser_buffer_slice", [mkSmiExpr chainImp; mkSmiExpr offsetImp; mkSmiExpr lengthImp]) |> decodeSmiExpr, TInt64, env''')
 
+    | Call(None, mi, [leftExpr; rightExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "append" ->
+        let (leftImp, _, env') = compileExpr env leftExpr
+        let (rightImp, _, env'') = compileExpr env' rightExpr
+        (HL.Builtin("browser_buffer_append", [mkSmiExpr leftImp; mkSmiExpr rightImp]) |> decodeSmiExpr, TInt64, env'')
+
     | Call(None, mi, [chainExpr]) when isModuleCall "HostBuffer" mi && mi.Name = "release" ->
         let (chainImp, _, env') = compileExpr env chainExpr
         (HL.Builtin("browser_buffer_release", [mkSmiExpr chainImp]) |> decodeSmiExpr, TInt64, env')

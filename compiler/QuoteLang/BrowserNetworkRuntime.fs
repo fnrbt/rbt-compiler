@@ -787,17 +787,43 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 traceResponseChainSummary (JsHeap.stringLiteral "response-arraybuffer") arrowThis 0L (JsHeap.arrayLength (JsHeap.get buffer (JsHeap.nameLiteral "__arrayBufferData")))
                 promiseResolve buffer
 
+        and blobByteChainId (value: JsHeap.Value) =
+            let chainValue = JsHeap.hiddenGet value JsHeap.HiddenSlot.blobByteChain
+            if JsHeap.kind chainValue = JsHeap.ValueKind.number then JsHeap.intValue chainValue else 0L
+
+        and retainChainById (chainId: int64) =
+            if chainId <= 0L then
+                HostBuffer.none()
+            else
+                let chain = HostBuffer.ofInt chainId
+                if HostBuffer.retain chain <> 0L then chain else HostBuffer.none()
+
         and blobText (arrowThis: JsHeap.Value) =
-            promiseResolve (JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseText)
+            let cachedText = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseText
+            if usable cachedText then
+                promiseResolve cachedText
+            else
+                let chainId = blobByteChainId arrowThis
+                if chainId > 0L then
+                    let retained = retainChainById chainId
+                    let text = chainToTextAndRelease (HostBuffer.id retained)
+                    JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.responseText text |> ignore
+                    JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.blobText text |> ignore
+                    promiseResolve text
+                else
+                    promiseResolve (JsHeap.stringLiteral "")
 
         and blobArrayBuffer (arrowThis: JsHeap.Value) =
-            let text = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseText
-            promiseResolve (arrayBufferFromText text)
+            let chainId = blobByteChainId arrowThis
+            if chainId > 0L then
+                let retained = retainChainById chainId
+                promiseResolve (chainBackedArrayBuffer (HostBuffer.id retained))
+            else
+                let text = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.responseText
+                promiseResolve (arrayBufferFromText text)
 
         and responseBlob (arrowThis: JsHeap.Value) =
             JsHeap.set arrowThis (JsHeap.nameLiteral "bodyUsed") (JsHeap.bool true) |> ignore
-            let text = responseBodyText arrowThis
-            traceResponseBlobSummary arrowThis text
             let headers = JsHeap.get arrowThis (JsHeap.nameLiteral "headers")
             let typ0 =
                 if usable headers && isFunction (JsHeap.get headers (JsHeap.nameLiteral "get")) then
@@ -805,17 +831,35 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     JsHeap.null_()
             let typ = if usable typ0 then typ0 else JsHeap.stringLiteral "text/plain"
-            let blob =
-                JsObjectDef.defineDefault<BlobBrand> [
-                    JsObjectDef.data (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.stringLength text))
-                    JsObjectDef.data (JsHeap.nameLiteral "type") typ
-                    JsObjectDef.method_ (JsHeap.nameLiteral "text") blobText
-                    JsObjectDef.method_ (JsHeap.nameLiteral "arrayBuffer") blobArrayBuffer
-                ]
-                |> JsObjectDef.value
-            JsHeap.hiddenSet blob JsHeap.HiddenSlot.responseText text |> ignore
-            JsHeap.hiddenSet blob JsHeap.HiddenSlot.blobText text |> ignore
-            promiseResolve blob
+            let chainId = responseBodyChainId arrowThis
+            if chainId > 0L then
+                traceResponseChainSummary (JsHeap.stringLiteral "response-blob") arrowThis chainId (HostBuffer.length (HostBuffer.ofInt chainId))
+                JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.responseBody (JsHeap.stringLiteral "") |> ignore
+                JsHeap.hiddenSet arrowThis JsHeap.HiddenSlot.responseBodyChain (JsHeap.int 0L) |> ignore
+                let blob =
+                    JsObjectDef.defineDefault<BlobBrand> [
+                        JsObjectDef.data (JsHeap.nameLiteral "size") (JsHeap.int (HostBuffer.length (HostBuffer.ofInt chainId)))
+                        JsObjectDef.data (JsHeap.nameLiteral "type") typ
+                        JsObjectDef.method_ (JsHeap.nameLiteral "text") blobText
+                        JsObjectDef.method_ (JsHeap.nameLiteral "arrayBuffer") blobArrayBuffer
+                    ]
+                    |> JsObjectDef.value
+                JsHeap.hiddenSet blob JsHeap.HiddenSlot.blobByteChain (JsHeap.int chainId) |> ignore
+                promiseResolve blob
+            else
+                let text = responseBodyText arrowThis
+                traceResponseBlobSummary arrowThis text
+                let blob =
+                    JsObjectDef.defineDefault<BlobBrand> [
+                        JsObjectDef.data (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.stringLength text))
+                        JsObjectDef.data (JsHeap.nameLiteral "type") typ
+                        JsObjectDef.method_ (JsHeap.nameLiteral "text") blobText
+                        JsObjectDef.method_ (JsHeap.nameLiteral "arrayBuffer") blobArrayBuffer
+                    ]
+                    |> JsObjectDef.value
+                JsHeap.hiddenSet blob JsHeap.HiddenSlot.responseText text |> ignore
+                JsHeap.hiddenSet blob JsHeap.HiddenSlot.blobText text |> ignore
+                promiseResolve blob
 
         and responseClone (arrowThis: JsHeap.Value) =
             let init = JsHeap.newObject()

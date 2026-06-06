@@ -184,6 +184,7 @@ module HiddenSlot =
     let messagePortClosed = 24L
     let messagePortPeer = 25L
     let blobText = 27L
+    let blobByteChain = 125L
     let fileReaderToken = 29L
     let storageData = 30L
     let cacheStorageEntries = 31L

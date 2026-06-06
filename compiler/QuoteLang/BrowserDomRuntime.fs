@@ -64,6 +64,7 @@ type DocumentTimelineBrand = DocumentTimelineBrand
 type KeyframeEffectBrand = KeyframeEffectBrand
 type MediaSourceBrand = MediaSourceBrand
 type SourceBufferBrand = SourceBufferBrand
+type BufferBrand = BufferBrand
 type TimeRangesBrand = TimeRangesBrand
 type VideoPlaybackQualityBrand = VideoPlaybackQualityBrand
 type URLBrand = URLBrand
@@ -802,28 +803,149 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             bytes
 
+        and emptyArrayBuffer () =
+            let data = JsHeap.newArray 0L
+            let buffer =
+                JsObjectDef.defineDefault<BufferBrand> [
+                    JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int 0L)
+                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
+                    JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 0L)
+                ]
+                |> JsObjectDef.value
+            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
+            buffer
+
+        and chainBackedArrayBuffer (chainId: int64) =
+            if chainId <= 0L then
+                emptyArrayBuffer()
+            else
+                let chain = HostBuffer.ofInt chainId
+                let len = HostBuffer.length chain
+                let data = JsHeap.undefined()
+                let buffer =
+                    JsObjectDef.defineDefault<BufferBrand> [
+                        JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
+                        JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
+                        JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
+                    ]
+                    |> JsObjectDef.value
+                JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
+                JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
+                JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostLength (JsHeap.int len) |> ignore
+                JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostChainId") (JsHeap.int chainId) |> ignore
+                JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostOffset") (JsHeap.int 0L) |> ignore
+                JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostLength") (JsHeap.int len) |> ignore
+                JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
+                buffer
+
+        and hiddenChainId (value: JsHeap.Value) (slot: int64) =
+            let chainValue = JsHeap.hiddenGet value slot
+            if JsHeap.kind chainValue = JsHeap.ValueKind.number then JsHeap.intValue chainValue else 0L
+
+        and retainChainById (chainId: int64) =
+            if chainId <= 0L then
+                HostBuffer.none()
+            else
+                let chain = HostBuffer.ofInt chainId
+                if HostBuffer.retain chain <> 0L then chain else HostBuffer.none()
+
+        and byteBackedValue (value: JsHeap.Value) =
+            if not (usable value) then
+                false
+            else
+                let byteLengthValue = JsHeap.get value (JsHeap.nameLiteral "byteLength")
+                let buffer = JsHeap.get value (JsHeap.nameLiteral "buffer")
+                let bufferData =
+                    if usable buffer then JsHeap.get buffer (JsHeap.nameLiteral "__arrayBufferData")
+                    else JsHeap.undefined()
+                let directData = JsHeap.get value (JsHeap.nameLiteral "__arrayBufferData")
+                let directHostChainId = hiddenChainId value JsHeap.HiddenSlot.arrayBufferHostChain
+                let bufferHostChainId =
+                    if usable buffer then hiddenChainId buffer JsHeap.HiddenSlot.arrayBufferHostChain
+                    else 0L
+                JsHeap.kind byteLengthValue = JsHeap.ValueKind.number
+                || usable bufferData
+                || usable directData
+                || directHostChainId > 0L
+                || bufferHostChainId > 0L
+
+        and blobByteChainIdOf (value: JsHeap.Value) =
+            hiddenChainId value JsHeap.HiddenSlot.blobByteChain
+
+        and blobByteChainOf (value: JsHeap.Value) =
+            let blobChainId = blobByteChainIdOf value
+            if blobChainId > 0L then
+                retainChainById blobChainId
+            elif byteBackedValue value then
+                byteChain value
+            else
+                textChain (blobTextOf value)
+
+        and appendBlobPartChain (left: HostBuffer.Chain) (right: HostBuffer.Chain) =
+            let leftId = HostBuffer.id left
+            let rightId = HostBuffer.id right
+            if leftId <= 0L then
+                right
+            elif rightId <= 0L then
+                left
+            else
+                let appended = HostBuffer.append left right
+                HostBuffer.release left |> ignore
+                HostBuffer.release right |> ignore
+                appended
+
         and blobTextOf (value: JsHeap.Value) =
             let qlText = JsHeap.hiddenGet value JsHeap.HiddenSlot.blobText
             if usable qlText then
                 qlText
             else
-                let responseText = JsHeap.hiddenGet value JsHeap.HiddenSlot.responseText
-                if usable responseText then responseText
-                else if usable value then JsHeap.toString value
-                else JsHeap.stringLiteral ""
+                let blobChainId = blobByteChainIdOf value
+                if blobChainId > 0L then
+                    let retained = retainChainById blobChainId
+                    let text = textFromChainAndRelease (HostBuffer.id retained)
+                    JsHeap.hiddenSet value JsHeap.HiddenSlot.blobText text |> ignore
+                    text
+                else
+                    let responseText = JsHeap.hiddenGet value JsHeap.HiddenSlot.responseText
+                    if usable responseText then responseText
+                    else if usable value then JsHeap.toString value
+                    else JsHeap.stringLiteral ""
 
         and blobTypeOf (value: JsHeap.Value) =
             let typ = JsHeap.get value (JsHeap.nameLiteral "type")
             if usable typ then JsHeap.toString typ else JsHeap.stringLiteral ""
 
         and initBlobFromText (self: JsHeap.Value) (text: JsHeap.Value) (typ: JsHeap.Value) =
-            let result =
-                JsObjectDef.ofValue<BlobBrand> self
-                |> JsObjectDef.defineData (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.stringLength text))
-                |> JsObjectDef.defineData (JsHeap.nameLiteral "type") typ
-                |> JsObjectDef.value
+            let chain = textChain text
+            let result = initBlobFromChain self chain typ
             JsHeap.hiddenSet result JsHeap.HiddenSlot.blobText text |> ignore
             result
+
+        and initBlobFromChain (self: JsHeap.Value) (chain: HostBuffer.Chain) (typ: JsHeap.Value) =
+            let chainId = HostBuffer.id chain
+            let size = if chainId > 0L then HostBuffer.length chain else 0L
+            let result =
+                JsObjectDef.ofValue<BlobBrand> self
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "size") (JsHeap.int size)
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "type") typ
+                |> JsObjectDef.value
+            JsHeap.hiddenSet result JsHeap.HiddenSlot.blobByteChain (JsHeap.int chainId) |> ignore
+            result
+
+        and collectBlobPartsChain (parts: JsHeap.Value) =
+            let mutable chain = HostBuffer.none()
+            if usable parts then
+                let len = numericInt (JsHeap.get parts (JsHeap.nameLiteral "length"))
+                if len > 0L && canJoinBlobPartsFast parts len then
+                    chain <- textChain (JsHeap.arrayJoinFast parts (JsHeap.stringLiteral ""))
+                else
+                    let mutable i = 0L
+                    while i < len do
+                        let part = JsHeap.getByValue parts (JsHeap.int i)
+                        let partChain = blobByteChainOf part
+                        chain <- appendBlobPartChain chain partChain
+                        i <- i + 1L
+            chain
 
         and collectBlobParts (parts: JsHeap.Value) =
             let mutable text = JsHeap.stringLiteral ""
@@ -862,17 +984,24 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and blobCtor (thisArg: JsHeap.Value) (parts: JsHeap.Value) (options: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "Blob")
-            initBlobFromText self (collectBlobParts parts) (blobOptionsType options)
+            initBlobFromChain self (collectBlobPartsChain parts) (blobOptionsType options)
 
         and blobText (thisArg: JsHeap.Value) =
             promiseResolveValue (blobTextOf thisArg)
 
         and blobArrayBuffer (thisArg: JsHeap.Value) =
-            promiseResolveValue (bytesFromText (blobTextOf thisArg))
+            let chain = blobByteChainOf thisArg
+            promiseResolveValue (chainBackedArrayBuffer (HostBuffer.id chain))
 
         and blobSlice (thisArg: JsHeap.Value) (startValue: JsHeap.Value) (endValue: JsHeap.Value) (contentType: JsHeap.Value) =
-            let text = blobTextOf thisArg
-            let len = JsHeap.stringLength text
+            let sourceChainId = blobByteChainIdOf thisArg
+            let text = if sourceChainId > 0L then JsHeap.undefined() else blobTextOf thisArg
+            let len =
+                if sourceChainId > 0L then
+                    let chain = HostBuffer.ofInt sourceChainId
+                    HostBuffer.length chain
+                else
+                    JsHeap.stringLength text
             let rawStart = numericInt startValue
             let rawEnd = if usable endValue then numericInt endValue else len
             let start =
@@ -889,13 +1018,16 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 else rawEnd
             let sliceLen = if finish > start then finish - start else 0L
             let typ = if usable contentType then JsHeap.toString contentType else blobTypeOf thisArg
-            let sliced = JsHeap.stringSlice text start sliceLen
             let result = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "Blob"))
-            initBlobFromText result sliced typ
+            if sourceChainId > 0L then
+                initBlobFromChain result (HostBuffer.slice (HostBuffer.ofInt sourceChainId) start sliceLen) typ
+            else
+                let sliced = JsHeap.stringSlice text start sliceLen
+                initBlobFromText result sliced typ
 
         and fileCtor (thisArg: JsHeap.Value) (parts: JsHeap.Value) (name: JsHeap.Value) (options: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "File")
-            initBlobFromText self (collectBlobParts parts) (blobOptionsType options) |> ignore
+            initBlobFromChain self (collectBlobPartsChain parts) (blobOptionsType options) |> ignore
             let lastModified =
                 if usable options then
                     let lm = JsHeap.get options (JsHeap.nameLiteral "lastModified")
@@ -988,7 +1120,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             queueFileReaderResult thisArg result
 
         and fileReaderReadAsArrayBuffer (thisArg: JsHeap.Value) (blob: JsHeap.Value) =
-            queueFileReaderResult thisArg (bytesFromText (blobTextOf blob))
+            let chain = blobByteChainOf blob
+            queueFileReaderResult thisArg (chainBackedArrayBuffer (HostBuffer.id chain))
 
         and fileReaderAbort (thisArg: JsHeap.Value) =
             let currentTokenValue = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.fileReaderToken
