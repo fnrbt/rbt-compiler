@@ -178,6 +178,9 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         and mapStringIndexTableOf (map: JsHeap.Value) =
             JsHeap.hiddenGet map JsHeap.HiddenSlot.mapStringIndex
 
+        and mapObjectIndexTableOf (map: JsHeap.Value) =
+            JsHeap.hiddenGet map JsHeap.HiddenSlot.mapObjectIndex
+
         and ensureMapStringIndexTable (map: JsHeap.Value) =
             let table = JsHeap.hiddenGet map JsHeap.HiddenSlot.mapStringIndex
             if usable table then
@@ -208,12 +211,50 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet map JsHeap.HiddenSlot.mapStringIndex table |> ignore
             table
 
+        and ensureMapObjectIndexTable (map: JsHeap.Value) =
+            let table = JsHeap.hiddenGet map JsHeap.HiddenSlot.mapObjectIndex
+            if usable table then
+                table
+            else
+                let created = newStringIndexTable()
+                let keys = mapKeysOf map
+                let len = JsHeap.arrayLength keys
+                let mutable i = 0L
+                while i < len do
+                    let key = JsHeap.arrayGetIndex keys i
+                    if isObjectLike key then
+                        JsHeap.internalSetByValue created (weakCollectionObjectKey key) (JsHeap.int (i + 1L)) |> ignore
+                    i <- i + 1L
+                JsHeap.hiddenSet map JsHeap.HiddenSlot.mapObjectIndex created |> ignore
+                created
+
+        and rebuildMapObjectIndexTable (map: JsHeap.Value) =
+            let table = newStringIndexTable()
+            let keys = mapKeysOf map
+            let len = JsHeap.arrayLength keys
+            let mutable i = 0L
+            while i < len do
+                let key = JsHeap.arrayGetIndex keys i
+                if isObjectLike key then
+                    JsHeap.internalSetByValue table (weakCollectionObjectKey key) (JsHeap.int (i + 1L)) |> ignore
+                i <- i + 1L
+            JsHeap.hiddenSet map JsHeap.HiddenSlot.mapObjectIndex table |> ignore
+            table
+
         and setMapStringIndex (map: JsHeap.Value) (key: JsHeap.Value) (index: int64) =
             if isIndexedString key then
                 let keys = mapKeysOf map
                 if JsHeap.arrayLength keys >= stringIndexThreshold() then
                     let table = ensureMapStringIndexTable map
                     JsHeap.internalSetByValue table key (JsHeap.int (index + 1L)) |> ignore
+            JsHeap.undefined()
+
+        and setMapObjectIndex (map: JsHeap.Value) (key: JsHeap.Value) (index: int64) =
+            if isObjectLike key then
+                let keys = mapKeysOf map
+                if JsHeap.arrayLength keys >= stringIndexThreshold() then
+                    let table = ensureMapObjectIndexTable map
+                    JsHeap.internalSetByValue table (weakCollectionObjectKey key) (JsHeap.int (index + 1L)) |> ignore
             JsHeap.undefined()
 
         and findMapStringIndex (map: JsHeap.Value) (key: JsHeap.Value) (keys: JsHeap.Value) =
@@ -231,10 +272,26 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     -1L
 
+        and findMapObjectIndex (map: JsHeap.Value) (key: JsHeap.Value) (keys: JsHeap.Value) =
+            if not (isObjectLike key) then
+                -1L
+            else
+                let table = ensureMapObjectIndexTable map
+                let indexValue = JsHeap.internalGetByValue table (weakCollectionObjectKey key)
+                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
+                    let index = JsHeap.intValue indexValue - 1L
+                    if index >= 0L && index < JsHeap.arrayLength keys && truthy (JsHeap.strictEquals (JsHeap.arrayGetIndex keys index) key) then
+                        index
+                    else
+                        -1L
+                else
+                    -1L
+
         and initMapStorage (target: JsHeap.Value) =
             JsHeap.hiddenSet target JsHeap.HiddenSlot.mapKeys (JsHeap.newArray 0L) |> ignore
             JsHeap.hiddenSet target JsHeap.HiddenSlot.mapValues (JsHeap.newArray 0L) |> ignore
             JsHeap.hiddenSet target JsHeap.HiddenSlot.mapStringIndex (JsHeap.undefined()) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.mapObjectIndex (JsHeap.undefined()) |> ignore
             setSize target 0L
             target
 
@@ -250,8 +307,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
 
         and mapFindIndex (target: JsHeap.Value) (key: JsHeap.Value) =
             let keys = mapKeysOf target
-            if isIndexedString key && JsHeap.arrayLength keys >= stringIndexThreshold() then
+            let len = JsHeap.arrayLength keys
+            if isIndexedString key && len >= stringIndexThreshold() then
                 findMapStringIndex target key keys
+            elif isObjectLike key && len >= stringIndexThreshold() then
+                findMapObjectIndex target key keys
             else
                 mapFindIndexLinear keys key
 
@@ -265,6 +325,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.arrayPush keys key |> ignore
                 JsHeap.arrayPush values value |> ignore
                 setMapStringIndex thisArg key (JsHeap.arrayLength keys - 1L) |> ignore
+                setMapObjectIndex thisArg key (JsHeap.arrayLength keys - 1L) |> ignore
                 setSize thisArg (JsHeap.arrayLength keys)
             thisArg
 
@@ -287,6 +348,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                         rebuildMapStringIndexTable thisArg |> ignore
                     else
                         JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapStringIndex (JsHeap.undefined()) |> ignore
+                if usable (mapObjectIndexTableOf thisArg) then
+                    if JsHeap.arrayLength keys >= stringIndexThreshold() then
+                        rebuildMapObjectIndexTable thisArg |> ignore
+                    else
+                        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapObjectIndex (JsHeap.undefined()) |> ignore
                 setSize thisArg (JsHeap.arrayLength keys)
                 JsHeap.bool true
             else
@@ -296,6 +362,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapKeys (JsHeap.newArray 0L) |> ignore
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapValues (JsHeap.newArray 0L) |> ignore
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapStringIndex (JsHeap.undefined()) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapObjectIndex (JsHeap.undefined()) |> ignore
             setSize thisArg 0L
             JsHeap.undefined()
 
@@ -415,6 +482,9 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         and setStringIndexTableOf (set: JsHeap.Value) =
             JsHeap.hiddenGet set JsHeap.HiddenSlot.setStringIndex
 
+        and setObjectIndexTableOf (set: JsHeap.Value) =
+            JsHeap.hiddenGet set JsHeap.HiddenSlot.setObjectIndex
+
         and ensureSetStringIndexTable (set: JsHeap.Value) =
             let table = JsHeap.hiddenGet set JsHeap.HiddenSlot.setStringIndex
             if usable table then
@@ -445,12 +515,50 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet set JsHeap.HiddenSlot.setStringIndex table |> ignore
             table
 
+        and ensureSetObjectIndexTable (set: JsHeap.Value) =
+            let table = JsHeap.hiddenGet set JsHeap.HiddenSlot.setObjectIndex
+            if usable table then
+                table
+            else
+                let created = newStringIndexTable()
+                let items = setItemsOf set
+                let len = JsHeap.arrayLength items
+                let mutable i = 0L
+                while i < len do
+                    let value = JsHeap.arrayGetIndex items i
+                    if isObjectLike value then
+                        JsHeap.internalSetByValue created (weakCollectionObjectKey value) (JsHeap.int (i + 1L)) |> ignore
+                    i <- i + 1L
+                JsHeap.hiddenSet set JsHeap.HiddenSlot.setObjectIndex created |> ignore
+                created
+
+        and rebuildSetObjectIndexTable (set: JsHeap.Value) =
+            let table = newStringIndexTable()
+            let items = setItemsOf set
+            let len = JsHeap.arrayLength items
+            let mutable i = 0L
+            while i < len do
+                let value = JsHeap.arrayGetIndex items i
+                if isObjectLike value then
+                    JsHeap.internalSetByValue table (weakCollectionObjectKey value) (JsHeap.int (i + 1L)) |> ignore
+                i <- i + 1L
+            JsHeap.hiddenSet set JsHeap.HiddenSlot.setObjectIndex table |> ignore
+            table
+
         and setSetStringIndex (set: JsHeap.Value) (value: JsHeap.Value) (index: int64) =
             if isIndexedString value then
                 let items = setItemsOf set
                 if JsHeap.arrayLength items >= stringIndexThreshold() then
                     let table = ensureSetStringIndexTable set
                     JsHeap.internalSetByValue table value (JsHeap.int (index + 1L)) |> ignore
+            JsHeap.undefined()
+
+        and setSetObjectIndex (set: JsHeap.Value) (value: JsHeap.Value) (index: int64) =
+            if isObjectLike value then
+                let items = setItemsOf set
+                if JsHeap.arrayLength items >= stringIndexThreshold() then
+                    let table = ensureSetObjectIndexTable set
+                    JsHeap.internalSetByValue table (weakCollectionObjectKey value) (JsHeap.int (index + 1L)) |> ignore
             JsHeap.undefined()
 
         and findSetStringIndex (set: JsHeap.Value) (value: JsHeap.Value) (items: JsHeap.Value) =
@@ -468,9 +576,25 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 else
                     -1L
 
+        and findSetObjectIndex (set: JsHeap.Value) (value: JsHeap.Value) (items: JsHeap.Value) =
+            if not (isObjectLike value) then
+                -1L
+            else
+                let table = ensureSetObjectIndexTable set
+                let indexValue = JsHeap.internalGetByValue table (weakCollectionObjectKey value)
+                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
+                    let index = JsHeap.intValue indexValue - 1L
+                    if index >= 0L && index < JsHeap.arrayLength items && truthy (JsHeap.strictEquals (JsHeap.arrayGetIndex items index) value) then
+                        index
+                    else
+                        -1L
+                else
+                    -1L
+
         and initSetStorage (target: JsHeap.Value) =
             JsHeap.hiddenSet target JsHeap.HiddenSlot.setItems (JsHeap.newArray 0L) |> ignore
             JsHeap.hiddenSet target JsHeap.HiddenSlot.setStringIndex (JsHeap.undefined()) |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.setObjectIndex (JsHeap.undefined()) |> ignore
             setSize target 0L
             target
 
@@ -486,8 +610,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
 
         and setFindIndex (target: JsHeap.Value) (value: JsHeap.Value) =
             let items = setItemsOf target
-            if isIndexedString value && JsHeap.arrayLength items >= stringIndexThreshold() then
+            let len = JsHeap.arrayLength items
+            if isIndexedString value && len >= stringIndexThreshold() then
                 findSetStringIndex target value items
+            elif isObjectLike value && len >= stringIndexThreshold() then
+                findSetObjectIndex target value items
             else
                 setFindIndexLinear items value
 
@@ -496,6 +623,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                 let items = setItemsOf thisArg
                 JsHeap.arrayPush items value |> ignore
                 setSetStringIndex thisArg value (JsHeap.arrayLength items - 1L) |> ignore
+                setSetObjectIndex thisArg value (JsHeap.arrayLength items - 1L) |> ignore
                 setSize thisArg (JsHeap.arrayLength items)
             thisArg
 
@@ -512,6 +640,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
                         rebuildSetStringIndexTable thisArg |> ignore
                     else
                         JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setStringIndex (JsHeap.undefined()) |> ignore
+                if usable (setObjectIndexTableOf thisArg) then
+                    if JsHeap.arrayLength items >= stringIndexThreshold() then
+                        rebuildSetObjectIndexTable thisArg |> ignore
+                    else
+                        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setObjectIndex (JsHeap.undefined()) |> ignore
                 setSize thisArg (JsHeap.arrayLength items)
                 JsHeap.bool true
             else
@@ -520,6 +653,7 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         and setClear (thisArg: JsHeap.Value) =
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setItems (JsHeap.newArray 0L) |> ignore
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setStringIndex (JsHeap.undefined()) |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setObjectIndex (JsHeap.undefined()) |> ignore
             setSize thisArg 0L
             JsHeap.undefined()
 
