@@ -10498,6 +10498,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "Float32Array" "js_float32_array_constructor" 4L) 3 |> ignore
     compileSingleBuiltin jit (createJsTypedArrayConstructorBootstrapBuiltin ctxAddr "Float64Array" "js_float64_array_constructor" 8L) 3 |> ignore
     compileSingleBuiltin jit (createJsArrayBufferConstructorBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createJsArrayBufferSliceBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsArrayBufferIsViewBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsDataViewConstructorBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsDataViewGetUint8Builtin()) 2 |> ignore

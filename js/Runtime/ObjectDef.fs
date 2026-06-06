@@ -1548,11 +1548,16 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
             "ArrayBuffer"
             (Js.Runtime.JsEntityDef.ValueDef.NativeBuiltin("js_array_buffer_constructor", Some 1))
             (fun () -> functionProto)
-            (Js.Runtime.JsEntityDef.prototype (Some "ArrayBuffer.prototype") (fun () -> objectProto) (Some 16) [])
+            (Js.Runtime.JsEntityDef.prototype
+                (Some "ArrayBuffer.prototype")
+                (fun () -> objectProto)
+                (Some 16)
+                [])
             [
                 Js.Runtime.JsEntityDef.methodBuiltin1 "isView" "js_array_buffer_is_view"
             ]
-    let arrayBufferCtor, _ = realizeClassDef jit arrayBufferClass
+    let arrayBufferCtor, arrayBufferProto = realizeClassDef jit arrayBufferClass
+    ignore (defineNativeBuiltinMethodProperty2 jit arrayBufferProto "slice" PropertyFlags.method_ "js_array_buffer_slice")
     publishGlobal "ArrayBuffer" arrayBufferCtor
 
     defineTypedArrayCtor "Uint8Array" "js_uint8_array_constructor"
