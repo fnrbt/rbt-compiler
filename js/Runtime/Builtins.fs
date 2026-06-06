@@ -11113,8 +11113,7 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                     srcBlk0 <- Shape.nextBlockPtr srcBlk0 |> deref |> Shape.header
                     srcJ0 <- 0L
                 let srcDesc0 = Shape.propPtr srcBlk0 srcJ0
-                let descName0 = int64 (ShapeProp.nameStrPtr srcDesc0 |> deref)
-                if (ShapeProp.nameHashPtr srcDesc0 |> deref = hash) || stringEquals descName0 liveNameStr then
+                if (ShapeProp.nameHashPtr srcDesc0 |> deref) = hash then
                     found <- 1L
                     let rawSlotIndex0 = int64 (ShapeProp.slotIndexPtr srcDesc0 |> deref)
                     let rawFlags0 = (rawSlotIndex0 >>> 16) &&& 0xFFL
@@ -11224,10 +11223,9 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                     let srcDesc = Shape.propPtr srcBlk srcJ
                     let dstDesc = Shape.propPtr dstBlk dstJ
                     let h = ShapeProp.nameHashPtr srcDesc |> deref
-                    let descName = int64 (ShapeProp.nameStrPtr srcDesc |> deref)
                     let rawSI = int64 (ShapeProp.slotIndexPtr srcDesc |> deref)
                     let newSI =
-                        if h = hash || stringEquals descName liveNameStr then
+                        if h = hash then
                             let slotIdx = rawSI &&& 0xFFFFL
                             let rawFlags = desiredFlags ||| 0x80L
                             slotIdx ||| (rawFlags <<< 16)
@@ -11740,8 +11738,7 @@ let createObjGetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                             else
                                 let desc = blk + shapeHeaderSize + bj * propDescSize
                                 let h = load64i(desc + descNameHashOffset)
-                                let descName = int64 (load32i(desc + descNameStrOffset))
-                                if h = hash || stringEquals descName liveNameStr then
+                                if h = hash then
                                     // Check if slot value is deleted sentinel
                                     let rawSI = int64 (load32i(desc + descSlotIndexOffset))
                                     let si = rawSI &&& 0xFFFFL
@@ -11867,6 +11864,11 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                     Str.get s 6L = 0x6FL &&
                     Str.get s 7L = 0x5FL &&
                     Str.get s 8L = 0x5FL
+                let mutable hashI = 0L
+                let mutable hash = ~~~0x340d631b7bdddcdaL
+                while hashI < strLen do
+                    hash <- (hash ^^^ (Str.get s hashI)) * 0x100000001b3L
+                    hashI <- hashI + 1L
                 let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
                 let mutable targetObj = obj
                 let mutable absPtr = toAbsolute (int32 targetObj)
@@ -11906,8 +11908,7 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                         blk <- Shape.nextBlockPtr blk |> deref |> Shape.header
                         bj <- 0L
                     let desc = Shape.propPtr blk bj
-                    let descName = int64 (ShapeProp.nameStrPtr desc |> deref)
-                    if stringEquals descName liveNameStr then
+                    if (ShapeProp.nameHashPtr desc |> deref) = hash then
                         let rawSI = int64 (ShapeProp.slotIndexPtr desc |> deref)
                         let si = rawSI &&& 0xFFFFL
                         let slotVal = int64 ((JsObject.slotPtr targetHdr si .*-> fun s -> s.Value) |> deref)
@@ -12374,24 +12375,7 @@ let createJsObjectDescriptorBuiltins
                         bj <- 0L
                     let desc = blk + shapeHeaderSize + bj * propDescSize
                     let h = load64i(desc + descNameHashOffset)
-                    let descName = int64 (load32i(desc + descNameStrOffset))
-                    let mutable nameMatches = h = lookupHash
-                    if not nameMatches
-                       && (descName &&& 7L) = 0L
-                       && descName <> 0L
-                       && (lookupName &&& 7L) = 0L
-                       && lookupName <> 0L then
-                        let left = Str.open_ (int32 descName)
-                        let right = Str.open_ (int32 lookupName)
-                        let len = Str.length left
-                        if len = Str.length right then
-                            nameMatches <- true
-                            let mutable k = 0L
-                            while k < len && nameMatches do
-                                if Str.get left k <> Str.get right k then
-                                    nameMatches <- false
-                                k <- k + 1L
-                    if nameMatches then
+                    if h = lookupHash then
                         let rawSI = int64 (load32i(desc + descSlotIndexOffset))
                         let si = rawSI &&& 0xFFFFL
                         let rawFlags = (rawSI >>> 16) &&& 0xFFL
@@ -12454,24 +12438,7 @@ let createJsObjectDescriptorBuiltins
                         bj <- 0L
                     let desc = blk + shapeHeaderSize + bj * propDescSize
                     let h = load64i(desc + descNameHashOffset)
-                    let descName = int64 (load32i(desc + descNameStrOffset))
-                    let mutable nameMatches = h = lookupHash
-                    if not nameMatches
-                       && (descName &&& 7L) = 0L
-                       && descName <> 0L
-                       && (lookupName &&& 7L) = 0L
-                       && lookupName <> 0L then
-                        let left = Str.open_ (int32 descName)
-                        let right = Str.open_ (int32 lookupName)
-                        let len = Str.length left
-                        if len = Str.length right then
-                            nameMatches <- true
-                            let mutable k = 0L
-                            while k < len && nameMatches do
-                                if Str.get left k <> Str.get right k then
-                                    nameMatches <- false
-                                k <- k + 1L
-                    if nameMatches then
+                    if h = lookupHash then
                         let rawSI = int64 (load32i(desc + descSlotIndexOffset))
                         let si = rawSI &&& 0xFFFFL
                         let slotVal = int64 (load32i(int64 (load32i(absPtr + 8L)) + QMarkers.heapBase() + 4L + si * 4L))
@@ -12534,24 +12501,7 @@ let createJsObjectDescriptorBuiltins
                         scanBj <- 0L
                     let desc = scanBlk + shapeHeaderSize + scanBj * propDescSize
                     let h = load64i(desc + descNameHashOffset)
-                    let descName = int64 (load32i(desc + descNameStrOffset))
-                    let mutable nameMatches = h = lookupHash
-                    if not nameMatches
-                       && (descName &&& 7L) = 0L
-                       && descName <> 0L
-                       && (lookupName &&& 7L) = 0L
-                       && lookupName <> 0L then
-                        let left = Str.open_ (int32 descName)
-                        let right = Str.open_ (int32 lookupName)
-                        let len = Str.length left
-                        if len = Str.length right then
-                            nameMatches <- true
-                            let mutable k = 0L
-                            while k < len && nameMatches do
-                                if Str.get left k <> Str.get right k then
-                                    nameMatches <- false
-                                k <- k + 1L
-                    if nameMatches then hasProp <- true
+                    if h = lookupHash then hasProp <- true
                     scanBj <- scanBj + 1L
                     scanJ <- scanJ + 1L
 
@@ -12593,26 +12543,9 @@ let createJsObjectDescriptorBuiltins
                         let srcDesc = srcBlk + shapeHeaderSize + srcBj * propDescSize
                         let dstDesc = dstBlk + shapeHeaderSize + dstBj * propDescSize
                         let h = load64i(srcDesc + descNameHashOffset)
-                        let descName = int64 (load32i(srcDesc + descNameStrOffset))
                         let rawSI = int64 (load32i(srcDesc + descSlotIndexOffset))
-                        let mutable nameMatches = h = lookupHash
-                        if not nameMatches
-                           && (descName &&& 7L) = 0L
-                           && descName <> 0L
-                           && (lookupName &&& 7L) = 0L
-                           && lookupName <> 0L then
-                            let left = Str.open_ (int32 descName)
-                            let right = Str.open_ (int32 lookupName)
-                            let len = Str.length left
-                            if len = Str.length right then
-                                nameMatches <- true
-                                let mutable k = 0L
-                                while k < len && nameMatches do
-                                    if Str.get left k <> Str.get right k then
-                                        nameMatches <- false
-                                    k <- k + 1L
                         let newSI =
-                            if nameMatches then
+                            if h = lookupHash then
                                 let slotIdx = rawSI &&& 0xFFFFL
                                 let rawFlags = (rawFlagsArg &&& 0x7FL) ||| 0x80L
                                 slotIdx ||| (rawFlags <<< 16)
