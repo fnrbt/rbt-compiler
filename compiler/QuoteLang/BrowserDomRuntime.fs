@@ -224,6 +224,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
             if usable prototype then prototype else JsHeap.null_()
 
+        and finishArrayBufferSurface (buffer: JsHeap.Value) =
+            let tagName = JsHeap.nameLiteral "__arrayBufferToStringTag"
+            JsHeap.defineOwnData buffer tagName (JsHeap.stringLiteral "[object ArrayBuffer]") |> ignore
+            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferToStringTag") 5L |> ignore
+            let prototype = prototypeForGlobal (JsHeap.nameLiteral "ArrayBuffer")
+            if isObjectLike prototype then JsHeap.setPrototype buffer prototype |> ignore
+            buffer
+
         and currentElementPrototype () =
             prototypeForGlobal (JsHeap.nameLiteral "Element")
 
@@ -811,9 +819,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int 0L)
-                    JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 0L)
                 ]
                 |> JsObjectDef.value
+                |> finishArrayBufferSurface
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferData data |> ignore
             buffer
 
@@ -827,9 +835,9 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 let buffer =
                     JsObjectDef.defineDefault<BufferBrand> [
                         JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
-                        JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
                     ]
                     |> JsObjectDef.value
+                    |> finishArrayBufferSurface
                 JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferData data |> ignore
                 JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
                 JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
