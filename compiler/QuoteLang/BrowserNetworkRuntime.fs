@@ -89,9 +89,6 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             if isObjectLike prototype then prototype else JsHeap.null_()
 
         and finishArrayBufferSurface (buffer: JsHeap.Value) =
-            let tagName = JsHeap.nameLiteral "__arrayBufferToStringTag"
-            JsHeap.defineOwnData buffer tagName (JsHeap.stringLiteral "[object ArrayBuffer]") |> ignore
-            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferToStringTag") 5L |> ignore
             let prototype = prototypeForGlobal (JsHeap.nameLiteral "ArrayBuffer")
             if isObjectLike prototype then JsHeap.setPrototype buffer prototype |> ignore
             buffer
@@ -1589,9 +1586,6 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             if isObjectLike prototype then prototype else JsHeap.null_()
 
         and finishArrayBufferSurface (buffer: JsHeap.Value) =
-            let tagName = JsHeap.nameLiteral "__arrayBufferToStringTag"
-            JsHeap.defineOwnData buffer tagName (JsHeap.stringLiteral "[object ArrayBuffer]") |> ignore
-            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferToStringTag") 5L |> ignore
             let prototype = prototypeForGlobal (JsHeap.nameLiteral "ArrayBuffer")
             if isObjectLike prototype then JsHeap.setPrototype buffer prototype |> ignore
             buffer

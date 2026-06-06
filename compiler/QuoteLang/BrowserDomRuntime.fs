@@ -225,9 +225,6 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if usable prototype then prototype else JsHeap.null_()
 
         and finishArrayBufferSurface (buffer: JsHeap.Value) =
-            let tagName = JsHeap.nameLiteral "__arrayBufferToStringTag"
-            JsHeap.defineOwnData buffer tagName (JsHeap.stringLiteral "[object ArrayBuffer]") |> ignore
-            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferToStringTag") 5L |> ignore
             let prototype = prototypeForGlobal (JsHeap.nameLiteral "ArrayBuffer")
             if isObjectLike prototype then JsHeap.setPrototype buffer prototype |> ignore
             buffer

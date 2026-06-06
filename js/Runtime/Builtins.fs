@@ -13522,9 +13522,6 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                 objSetNamedObjectPropStruct bufferBits (int64 (Str.literal "byteLength")) (int64 (mkSmi (int32 byteLength))) |> ignore
                 let dataBits = allocBackingArray byteLength
                 hidden_slot_set bufferBits arrayBufferDataSlot dataBits |> ignore
-                let tagName = int64 (Str.literal "__arrayBufferToStringTag")
-                objSetNamedObjectPropStruct bufferBits tagName (int64 (Str.literal "[object ArrayBuffer]")) |> ignore
-                obj_set_prop_flags bufferBits tagName (int64 (mkSmi 5)) |> ignore
                 let proto = getGlobalPrototype (int64 (Str.literal "ArrayBuffer"))
                 if proto <> int64 jsUndefined then
                     objSetNamedObjectProp bufferBits (int64 (Str.literal "__proto__")) proto |> ignore
@@ -13551,9 +13548,6 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                         hidden_slot_set bufferBits arrayBufferHostChainHiddenSlot hostChainBits |> ignore
                         hidden_slot_set bufferBits arrayBufferHostOffsetHiddenSlot hostOffsetBits |> ignore
                         hidden_slot_set bufferBits arrayBufferHostLengthHiddenSlot hostLengthBits |> ignore
-                        let tagName = int64 (Str.literal "__arrayBufferToStringTag")
-                        objSetNamedObjectPropStruct bufferBits tagName (int64 (Str.literal "[object ArrayBuffer]")) |> ignore
-                        obj_set_prop_flags bufferBits tagName (int64 (mkSmi 5)) |> ignore
                         let proto = getGlobalPrototype (int64 (Str.literal "ArrayBuffer"))
                         if proto <> int64 jsUndefined then
                             objSetNamedObjectProp bufferBits (int64 (Str.literal "__proto__")) proto |> ignore
@@ -13704,9 +13698,6 @@ let createJsArrayBufferConstructorBuiltin (ctxAddr: int64) : Builtin =
             objSetNamedObjectPropStruct bufferBits (int64 (Str.literal "byteLength")) (int64 (mkSmi (int32 length))) |> ignore
             let dataBits = allocBackingArray length
             hidden_slot_set bufferBits arrayBufferDataSlot dataBits |> ignore
-            let tagName = int64 (Str.literal "__arrayBufferToStringTag")
-            objSetNamedObjectPropStruct bufferBits tagName (int64 (Str.literal "[object ArrayBuffer]")) |> ignore
-            obj_set_prop_flags bufferBits tagName (int64 (mkSmi 5)) |> ignore
             let mutable globalThis = int64 (load32i(ctxAddr + globalThisOffset))
             if globalThis <> 0L then
                 let ctor = obj_get_by_name globalThis (int64 (Str.literal "ArrayBuffer"))
@@ -15107,9 +15098,6 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                 objSetNamedObjectPropStruct bufferBits (int64 (Str.literal "byteLength")) (int64 (mkSmi (int32 byteLength))) |> ignore
                 let dataBits = allocBackingArray byteLength
                 hidden_slot_set bufferBits arrayBufferDataSlot dataBits |> ignore
-                let tagName = int64 (Str.literal "__arrayBufferToStringTag")
-                objSetNamedObjectPropStruct bufferBits tagName (int64 (Str.literal "[object ArrayBuffer]")) |> ignore
-                obj_set_prop_flags bufferBits tagName (int64 (mkSmi 5)) |> ignore
                 let proto = getGlobalPrototype (int64 (Str.literal "ArrayBuffer"))
                 if proto <> int64 jsUndefined then
                     objSetNamedObjectProp bufferBits (int64 (Str.literal "__proto__")) proto |> ignore
@@ -15136,9 +15124,6 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                         hidden_slot_set bufferBits arrayBufferHostChainHiddenSlot hostChainBits |> ignore
                         hidden_slot_set bufferBits arrayBufferHostOffsetHiddenSlot hostOffsetBits |> ignore
                         hidden_slot_set bufferBits arrayBufferHostLengthHiddenSlot hostLengthBits |> ignore
-                        let tagName = int64 (Str.literal "__arrayBufferToStringTag")
-                        objSetNamedObjectPropStruct bufferBits tagName (int64 (Str.literal "[object ArrayBuffer]")) |> ignore
-                        obj_set_prop_flags bufferBits tagName (int64 (mkSmi 5)) |> ignore
                         let proto = getGlobalPrototype (int64 (Str.literal "ArrayBuffer"))
                         if proto <> int64 jsUndefined then
                             objSetNamedObjectProp bufferBits (int64 (Str.literal "__proto__")) proto |> ignore
