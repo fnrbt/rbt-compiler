@@ -6397,8 +6397,11 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                                     else
                                         result <- vv
                                         found <- 1L
+                                        if k <> nameStr then
+                                            writeBarrier (ptr<JsArrayHeader> bucketsAbs) nameStr
+                                            Arr.set bucketsAbs (idx * 2L) (int32 nameStr)
                                         store64i dynMapGetLastPairIndexCounterAddr (idx * 2L) |> ignore
-                                        store64i dynMapGetLastKeyStrCounterAddr k |> ignore
+                                        store64i dynMapGetLastKeyStrCounterAddr nameStr |> ignore
                                         store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
                                         searching <- 0L
                                 else
