@@ -10519,7 +10519,7 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsDataViewSetFloat64Builtin()) 4 |> ignore
     compileSingleBuiltin jit (createJsTypedArraySubarrayBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsTypedArraySliceBuiltin ctxAddr) 3 |> ignore
-    compileSingleBuiltin jit (createJsTypedArraySetBuiltin()) 3 |> ignore
+    compileSingleBuiltin jit (createJsTypedArraySetBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsFunctionConstructorBootstrapBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createEventPreventDefaultBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
