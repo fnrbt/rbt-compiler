@@ -13860,8 +13860,33 @@ let createJsDataViewGetUint8Builtin () : Builtin =
                                         let elems = JsArray.elemsN dataHdr dataLen
                                         let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
                                         if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
+                            elif missCounter <> missBoundsCounterAddr then
+                                let hostChainBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferHostChainId"))
+                                let hostOffsetBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferHostOffset"))
+                                let hostLengthBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferHostLength"))
+                                let hostChainId = if (hostChainBits &&& 7L) = 1L then hostChainBits >>> 3 else 0L
+                                let hostOffset = if (hostOffsetBits &&& 7L) = 1L then hostOffsetBits >>> 3 else 0L
+                                let hostLength = if (hostLengthBits &&& 7L) = 1L then hostLengthBits >>> 3 else -1L
+                                if hostChainId > 0L && hostLength >= 0L then
+                                    dataLen <- hostLength
+                                    if byteIndex >= 0L && byteIndex < hostLength then
+                                        let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
+                                        if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
+                                    else
+                                        if perfEnabled then
+                                            store64i lastBaseAddr baseOff |> ignore
+                                            store64i lastIndexAddr idx |> ignore
+                                            store64i lastByteIndexAddr byteIndex |> ignore
+                                            store64i lastDataLengthAddr dataLen |> ignore
+                                        missCounter <- missBoundsCounterAddr
                             if value < 0L then
-                                if dataTag <> 4L then
+                                if missCounter = missBoundsCounterAddr then
+                                    if perfEnabled then
+                                        store64i lastBaseAddr baseOff |> ignore
+                                        store64i lastIndexAddr idx |> ignore
+                                        store64i lastByteIndexAddr byteIndex |> ignore
+                                        store64i lastDataLengthAddr dataLen |> ignore
+                                elif dataTag <> 4L then
                                     missCounter <- missDataCounterAddr
                                 else
                                     if perfEnabled then
@@ -13932,8 +13957,33 @@ let createJsDataViewGetUint8Builtin () : Builtin =
                                             let elems = JsArray.elemsN dataHdr dataLen
                                             let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
                                             if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
+                                elif missCounter <> missBoundsCounterAddr then
+                                    let hostChainBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferHostChainId"))
+                                    let hostOffsetBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferHostOffset"))
+                                    let hostLengthBits = obj_get_by_name bufferBits (int64 (Str.literal "__arrayBufferHostLength"))
+                                    let hostChainId = if (hostChainBits &&& 7L) = 1L then hostChainBits >>> 3 else 0L
+                                    let hostOffset = if (hostOffsetBits &&& 7L) = 1L then hostOffsetBits >>> 3 else 0L
+                                    let hostLength = if (hostLengthBits &&& 7L) = 1L then hostLengthBits >>> 3 else -1L
+                                    if hostChainId > 0L && hostLength >= 0L then
+                                        dataLen <- hostLength
+                                        if byteIndex >= 0L && byteIndex < hostLength then
+                                            let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
+                                            if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
+                                        else
+                                            if perfEnabled then
+                                                store64i lastBaseAddr baseOff |> ignore
+                                                store64i lastIndexAddr idx |> ignore
+                                                store64i lastByteIndexAddr byteIndex |> ignore
+                                                store64i lastDataLengthAddr dataLen |> ignore
+                                            missCounter <- missBoundsCounterAddr
                                 if value >= 0L then
                                     missCounter <- 0L
+                                elif missCounter = missBoundsCounterAddr then
+                                    if perfEnabled then
+                                        store64i lastBaseAddr baseOff |> ignore
+                                        store64i lastIndexAddr idx |> ignore
+                                        store64i lastByteIndexAddr byteIndex |> ignore
+                                        store64i lastDataLengthAddr dataLen |> ignore
                                 elif dataTag <> 4L then
                                     missCounter <- missDataCounterAddr
                                 else
@@ -13991,6 +14041,16 @@ let createJsDataViewGetUint8Builtin () : Builtin =
                             let elems = JsArray.elemsN dataHdr dataLen
                             let raw = int64 (((elems .@. byteIndex) .*-> fun e -> e.Value) |> deref)
                             if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
+                elif dataTag <> 4L then
+                    let hostChainBits = obj_get_by_name bufferBitsSlow (int64 (Str.literal "__arrayBufferHostChainId"))
+                    let hostOffsetBits = obj_get_by_name bufferBitsSlow (int64 (Str.literal "__arrayBufferHostOffset"))
+                    let hostLengthBits = obj_get_by_name bufferBitsSlow (int64 (Str.literal "__arrayBufferHostLength"))
+                    let hostChainId = if (hostChainBits &&& 7L) = 1L then hostChainBits >>> 3 else 0L
+                    let hostOffset = if (hostOffsetBits &&& 7L) = 1L then hostOffsetBits >>> 3 else 0L
+                    let hostLength = if (hostLengthBits &&& 7L) = 1L then hostLengthBits >>> 3 else -1L
+                    if hostChainId > 0L && byteIndex >= 0L && byteIndex < hostLength then
+                        let raw = browser_buffer_u8 (int64 (mkSmi (int32 hostChainId))) (int64 (mkSmi (int32 (hostOffset + byteIndex))))
+                        if (raw &&& 7L) = 1L then value <- (raw >>> 3) &&& 0xFFL else value <- 0L
                 if value < 0L then
                     value <- 0L
             int64 (mkSmi (int32 value))
