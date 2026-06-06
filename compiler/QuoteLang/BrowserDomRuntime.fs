@@ -1653,19 +1653,6 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and customElementName (value: JsHeap.Value) =
             lowerText value
 
-        and customElementRegisteredName (name: JsHeap.Value) =
-            let normalized = customElementName name
-            let names = customElementNames()
-            let length = JsHeap.arrayLength names
-            let mutable i = 0L
-            let mutable found = JsHeap.undefined()
-            while i < length && not (usable found) do
-                let candidate = JsHeap.arrayGetIndex names i
-                if stringValueEquals candidate normalized then
-                    found <- candidate
-                i <- i + 1L
-            if usable found then found else normalized
-
         and customElementNameHasHyphen (name: JsHeap.Value) =
             let len = JsHeap.stringLength name
             let mutable i = 0L
@@ -1681,12 +1668,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.undefined()
             else
                 let definitions = customElementDefinitions()
-                let direct = JsHeap.getByValue definitions name
-                if isFunction direct then
-                    direct
-                else
-                    let ctor = JsHeap.getByValue definitions (customElementRegisteredName name)
-                    if isFunction ctor then ctor else JsHeap.undefined()
+                let ctor = JsHeap.getByValue definitions name
+                if isFunction ctor then ctor else JsHeap.undefined()
 
         and customElementNameForCtor (ctor: JsHeap.Value) =
             let names = customElementNames()
@@ -1696,7 +1679,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable found = JsHeap.stringLiteral ""
             while i < length && JsHeap.stringLength found = 0L do
                 let name = JsHeap.arrayGetIndex names i
-                let candidate = JsHeap.getByValue definitions (customElementRegisteredName name)
+                let candidate = JsHeap.getByValue definitions name
                 if isFunction candidate && candidate = ctor then
                     found <- name
                 i <- i + 1L
@@ -2124,11 +2107,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let name = customElementName nameValue
             if JsHeap.stringLength name > 0L && customElementNameHasHyphen name && isFunction ctor then
                 let definitions = customElementDefinitions()
-                let registeredName = customElementRegisteredName name
-                let existing = JsHeap.getByValue definitions registeredName
+                let existing = JsHeap.getByValue definitions name
                 if not (usable existing) then
                     JsHeap.arrayPush (customElementNames()) name |> ignore
-                JsHeap.setByValue definitions (if usable existing then registeredName else name) ctor |> ignore
+                JsHeap.setByValue definitions name ctor |> ignore
                 let document = documentObject()
                 customElementUpgradeRootByName document name ctor |> ignore
             JsHeap.undefined()
