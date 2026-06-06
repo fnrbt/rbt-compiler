@@ -4328,23 +4328,20 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (srcImp, _, e3) = compileExpr e2 srcExpr
         let (srcOffImp, _, e4) = compileExpr e3 srcOffExpr
         let (lenImp, _, e5) = compileExpr e4 lenExpr
-        // i counts code units; byte offset = (srcOff + i) * 2
-        let iVar = "__copy_i"
-        let endVar = "__copy_len"
-        let srcByteOff = HL.Op(IShl W64, [HL.Op(IAdd W64, [srcOffImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 1L)])
-        let srcAddr = HL.Op(IAdd W64, [srcImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); srcByteOff])])
-        let dstByteOff = HL.Op(IShl W64, [HL.Op(IAdd W64, [dstOffImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 1L)])
-        let dstAddr = HL.Op(IAdd W64, [dstImp; HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); dstByteOff])])
-        let copyOne = HL.Store(W16, dstAddr, HL.Load(W16, srcAddr))
-        let loopBody =
-            HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen iVar); HL.Var (Ident.gen endVar)]),
-                HL.Seq(copyOne,
-                    HL.Seq(HL.Set(Ident.gen iVar, HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); HL.Lit (HL.LInt 1L)])),
-                        HL.Continue 0)),
-                HL.Break(0, []))
-        (HL.Let([Ident.gen iVar], HL.Lit (HL.LInt 0L),
-            HL.Let([Ident.gen endVar], lenImp,
-                HL.Loop(loopBody))), TInt64, e5)
+        // len counts UTF-16 code units; MemCopy expects bytes and copies from
+        // the character payload, not the string header.
+        let srcAddr =
+            HL.Op(IAdd W64, [
+                srcImp
+                HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IShl W64, [srcOffImp; HL.Lit (HL.LInt 1L)])])
+            ])
+        let dstAddr =
+            HL.Op(IAdd W64, [
+                dstImp
+                HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); HL.Op(IShl W64, [dstOffImp; HL.Lit (HL.LInt 1L)])])
+            ])
+        let byteLen = HL.Op(IShl W64, [lenImp; HL.Lit (HL.LInt 1L)])
+        (HL.Builtin("MemCopy", [dstAddr; srcAddr; byteLen]), TInt64, e5)
 
     // Str.literal: string → int64 (compile-time string → alloc + W16 stores + finish)
     | Call(None, mi, [Patterns.Value((:? string as s), _)])

@@ -538,7 +538,8 @@ let private classifyPrimResult (ctx: AllocCtx) (primop: Primop) : bool =
     match primop with
     | LowBuiltin "AllocPtr"
     | LowBuiltin "HeapBase"
-    | LowBuiltin "CtxPtr" -> false
+    | LowBuiltin "CtxPtr"
+    | LowBuiltin "MemCopy" -> false
     | LowIntrinsic _ -> false
     | LowOp _ -> false
     | LowBuiltin _ -> true
@@ -2388,6 +2389,20 @@ let rec private genPrimop (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: P
         seqList [
             Instr(X64.movRegReg Reg.RAX heapBaseReg)
             Instr(X64.subImm32 Reg.RAX contextSize)
+        ]
+
+    | LowBuiltin("MemCopy"), [dst; src; byteLen] ->
+        seqList [
+            Instr(X64.push Reg.RDI)
+            Instr(X64.push Reg.RSI)
+            loadAtomTo ctx dst Reg.RDI
+            loadAtomTo ctx src Reg.RSI
+            loadAtomTo ctx byteLen Reg.RCX
+            Instr([| 0xFCuy |])       // cld
+            Instr([| 0xF3uy; 0xA4uy |]) // rep movsb
+            Instr(X64.pop Reg.RSI)
+            Instr(X64.pop Reg.RDI)
+            Instr(X64.xorRegReg Reg.RAX Reg.RAX)
         ]
 
     // JS semantics operations
