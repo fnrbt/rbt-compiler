@@ -1836,7 +1836,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and customElementTagName (element: JsHeap.Value) =
             let handle = handleOf element
             if HostDom.id handle > 0L then
-                lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+                elementLocalNameText element
             else
                 customElementName (JsHeap.get element (JsHeap.nameLiteral "tagName"))
 
@@ -6055,15 +6055,37 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementHiddenSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
             reflectedBoolAttributeSetter thisArg (JsHeap.stringLiteral "hidden") value
 
-        and elementTagNameGetter (thisArg: JsHeap.Value) =
-            textFromChainAndRelease (HostDom.tagNameChain (handleOf thisArg))
+        and elementTagNameText (thisArg: JsHeap.Value) =
+            let handle = handleOf thisArg
+            if HostDom.id handle <= 0L then
+                textFromChainAndRelease (HostDom.tagNameChain handle)
+            else
+                let cached = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.domTagName
+                if JsHeap.kind cached = JsHeap.ValueKind.string then
+                    cached
+                else
+                    let value = textFromChainAndRelease (HostDom.tagNameChain handle)
+                    JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.domTagName value |> ignore
+                    value
 
-        and elementLocalNameGetter (thisArg: JsHeap.Value) =
+        and elementLocalNameText (thisArg: JsHeap.Value) =
             let handle = handleOf thisArg
             if HostDom.id handle > 0L && cachedNodeTypeOfHandle handle = 1L then
-                lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+                let cached = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.domLocalName
+                if JsHeap.kind cached = JsHeap.ValueKind.string then
+                    cached
+                else
+                    let value = lowerText (elementTagNameText thisArg)
+                    JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.domLocalName value |> ignore
+                    value
             else
                 JsHeap.undefined()
+
+        and elementTagNameGetter (thisArg: JsHeap.Value) =
+            elementTagNameText thisArg
+
+        and elementLocalNameGetter (thisArg: JsHeap.Value) =
+            elementLocalNameText thisArg
 
         and elementNamespaceUriGetter (thisArg: JsHeap.Value) =
             let stored = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.namespaceUri
