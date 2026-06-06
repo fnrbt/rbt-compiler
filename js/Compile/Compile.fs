@@ -405,6 +405,9 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
     let heap = Js.Runtime.Heap.get()
     let nextCounter = int shapeRegistry.NextCounter
     let currentCount = int (readCtx64 (int ContextOffsets.ShapeCount))
+    let shapesToSync =
+        allShapes
+        |> List.filter (fun shape -> int (shape.Id >>> 8) >= currentCount)
     // Shape descriptors are indexed by shapeId >>> 8, not by registry cardinality.
     // Reserve shape-table space above the highest allocated/reserved shape index, then
     // place compile-time overflow blocks after that reserved prefix.
@@ -414,7 +417,7 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
     // IDs, so they must be assigned once per shape and then reused on later
     // syncs of the same registry.
     let mutable totalEntries = baseEntries
-    for shape in allShapes do
+    for shape in shapesToSync do
         let propCount = shape.PropertyMap |> Seq.length
         if propCount > MaxPropsPerBlock then
             let overflowCount = (propCount - 1) / MaxPropsPerBlock
@@ -426,11 +429,12 @@ let syncShapeTable (shapeRegistry: Js.Object.Shape.ShapeRegistry) =
                 shapeRegistry.SetOverflowBlocks(shape.Id, int64 startIndex, overflowCount)
                 totalEntries <- totalEntries + overflowCount
     ensureShapeCapacity totalEntries
-    for shape in allShapes do
+    for shape in shapesToSync do
         let tableIndex = shape.Id >>> 8
-        // Registry-owned shapes may occupy low table indexes that already exist
-        // after runtime allocation. Rewrite them so name strings/flags stay in
-        // sync with the JIT-side shape table.
+        // New managed shapes are allocated at or above the runtime ShapeCount
+        // captured when this sync starts. Older registry-owned shapes were
+        // already materialized by an earlier sync; rewriting them on every lazy
+        // callback makes shape sync O(total managed shapes) instead of O(new shapes).
         if tableIndex >= 0L then
             let propsWithHash =
                 shape.PropertyMap
