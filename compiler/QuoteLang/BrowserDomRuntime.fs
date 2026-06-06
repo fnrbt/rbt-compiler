@@ -286,8 +286,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 HostBuffer.commitBuilder builder
 
         and arrayBufferData (value: JsHeap.Value) =
-            let hiddenData = JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferData
-            if usable hiddenData then hiddenData else JsHeap.get value (JsHeap.nameLiteral "__arrayBufferData")
+            JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferData
 
         and byteChain (value: JsHeap.Value) =
             let byteLengthValue = JsHeap.get value (JsHeap.nameLiteral "byteLength")
@@ -812,12 +811,10 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int 0L)
-                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 0L)
                 ]
                 |> JsObjectDef.value
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferData data |> ignore
-            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 
         and chainBackedArrayBuffer (chainId: int64) =
@@ -830,7 +827,6 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 let buffer =
                     JsObjectDef.defineDefault<BufferBrand> [
                         JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
-                        JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                         JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
                     ]
                     |> JsObjectDef.value
@@ -838,10 +834,6 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
                 JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
                 JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostLength (JsHeap.int len) |> ignore
-                JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostChainId") (JsHeap.int chainId) |> ignore
-                JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostOffset") (JsHeap.int 0L) |> ignore
-                JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostLength") (JsHeap.int len) |> ignore
-                JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
                 buffer
 
         and hiddenChainId (value: JsHeap.Value) (slot: int64) =

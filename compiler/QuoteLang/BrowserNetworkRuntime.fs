@@ -81,8 +81,7 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
 
         and arrayBufferData (value: JsHeap.Value) =
-            let hiddenData = JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferData
-            if usable hiddenData then hiddenData else JsHeap.get value (JsHeap.nameLiteral "__arrayBufferData")
+            JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferData
 
         and makeTypeError (message: JsHeap.Value) =
             let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "TypeError")
@@ -598,7 +597,6 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
-                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
                 ]
                 |> JsObjectDef.value
@@ -606,10 +604,6 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostLength (JsHeap.int len) |> ignore
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostChainId") (JsHeap.int chainId) |> ignore
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostOffset") (JsHeap.int 0L) |> ignore
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostLength") (JsHeap.int len) |> ignore
-            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 
         and uint8ArrayFromBuffer (buffer: JsHeap.Value) =
@@ -653,12 +647,10 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
-                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
                 ]
                 |> JsObjectDef.value
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferData data |> ignore
-            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 
         and byteChunkFromText (text: JsHeap.Value) =
@@ -1576,8 +1568,7 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
 
         and arrayBufferData (value: JsHeap.Value) =
-            let hiddenData = JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferData
-            if usable hiddenData then hiddenData else JsHeap.get value (JsHeap.nameLiteral "__arrayBufferData")
+            JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferData
 
         and ensureGlobalAliases () =
             let globalObj = JsHeap.globalThis()
@@ -1955,12 +1946,10 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int 0L)
-                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 0L)
                 ]
                 |> JsObjectDef.value
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferData data |> ignore
-            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 
         and chainBackedArrayBuffer (chainId: int64) =
@@ -1970,7 +1959,6 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             let buffer =
                 JsObjectDef.defineDefault<BufferBrand> [
                     JsObjectDef.data (JsHeap.nameLiteral "byteLength") (JsHeap.int len)
-                    JsObjectDef.data (JsHeap.nameLiteral "__arrayBufferData") data
                     JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int len)
                 ]
                 |> JsObjectDef.value
@@ -1978,10 +1966,6 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostChain (JsHeap.int chainId) |> ignore
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostOffset (JsHeap.int 0L) |> ignore
             JsHeap.hiddenSet buffer JsHeap.HiddenSlot.arrayBufferHostLength (JsHeap.int len) |> ignore
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostChainId") (JsHeap.int chainId) |> ignore
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostOffset") (JsHeap.int 0L) |> ignore
-            JsHeap.defineOwnData buffer (JsHeap.nameLiteral "__arrayBufferHostLength") (JsHeap.int len) |> ignore
-            JsHeap.setOwnPropertyFlagsByValue buffer (JsHeap.stringLiteral "__arrayBufferData") 5L |> ignore
             buffer
 
         and chainToTextAndRelease (chainId: int64) =
