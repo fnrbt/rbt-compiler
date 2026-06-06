@@ -543,24 +543,8 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
         lowerAssign scope inner (AST.EBinary(AST.BinOp.Add, lhsReadForCompound inner, AST.ENumber 1.0))
     | AST.EUnary(AST.PreDec, inner) ->
         lowerAssign scope inner (AST.EBinary(AST.BinOp.Sub, lhsReadForCompound inner, AST.ENumber 1.0))
-    | AST.EUnary((AST.PostInc | AST.PostDec) as op, (AST.EVar _ as inner)) ->
-        let oldName = freshSyntheticVar scope "postUpdateOld"
-        let binOp =
-            match op with
-            | AST.PostInc -> AST.BinOp.Add
-            | AST.PostDec -> AST.BinOp.Sub
-            | _ -> failwith "unreachable"
-        let oldRead = AST.EVar oldName
-        let numericOldRead = AST.EUnary(AST.Pos, oldRead)
-        JIR.ESequence [
-            JIR.EAssign(JIR.EVar oldName, lowerExpr scope inner)
-            lowerAssign scope inner (AST.EBinary(binOp, numericOldRead, AST.ENumber 1.0))
-            JIR.EVar oldName
-        ]
-    | AST.EUnary(AST.PostInc, inner) ->
-        lowerAssign scope inner (AST.EBinary(AST.BinOp.Add, lhsReadForCompound inner, AST.ENumber 1.0))
-    | AST.EUnary(AST.PostDec, inner) ->
-        lowerAssign scope inner (AST.EBinary(AST.BinOp.Sub, lhsReadForCompound inner, AST.ENumber 1.0))
+    | AST.EUnary((AST.PostInc | AST.PostDec) as op, inner) ->
+        lowerPostUpdate scope op inner
     | AST.EUnary(AST.Delete, AST.EProperty(obj, name)) ->
         JIR.EDelete(lowerExpr scope obj, JIR.Named name)
     | AST.EUnary(AST.Delete, AST.EIndex(obj, AST.EPrivateSymbol id)) ->
@@ -673,6 +657,60 @@ and private lowerAssign (scope: LowerScope) (lhs: AST.Expr) (rhs: AST.Expr) : JI
     | AST.EIndex(obj, AST.EPrivateSymbol id) -> JIR.EWrite(lowerExpr scope obj, JIR.Private id, lowerExpr scope rhs, true)
     | AST.EIndex(obj, key) -> JIR.EWrite(lowerExpr scope obj, JIR.Computed(lowerExpr scope key), lowerExpr scope rhs, true)
     | _ -> unsupported "unsupported assignment lhs: %A" lhs
+
+and private lowerPostUpdate (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.Expr) : JIR.Expr =
+    let oldName = freshSyntheticVar scope "postUpdateOld"
+    let oldVar = JIR.EVar oldName
+    let one = JIR.ELiteral(JIR.LNumber 1.0)
+    let binOp =
+        match op with
+        | AST.PostInc -> AST.BinOp.Add
+        | AST.PostDec -> AST.BinOp.Sub
+        | _ -> failwith "unreachable"
+    let numericOld value = JIR.EUnary(AST.Pos, value)
+    let updatedValue = JIR.EBinary(binOp, oldVar, one)
+    match inner with
+    | AST.EVar name ->
+        let write =
+            match resolveLocalName scope name with
+            | Some localName -> JIR.EAssign(JIR.EVar localName, updatedValue)
+            | None -> JIR.EWrite(JIR.EGlobalThis, JIR.Named name, updatedValue, true)
+        JIR.ESequence [
+            JIR.EAssign(oldVar, numericOld (lowerExpr scope inner))
+            write
+            oldVar
+        ]
+    | AST.EProperty(obj, name) ->
+        let objName = freshSyntheticVar scope "postUpdateObj"
+        let objVar = JIR.EVar objName
+        JIR.ESequence [
+            JIR.EAssign(objVar, lowerExpr scope obj)
+            JIR.EAssign(oldVar, numericOld (JIR.ERead(objVar, JIR.Named name, false)))
+            JIR.EWrite(objVar, JIR.Named name, updatedValue, true)
+            oldVar
+        ]
+    | AST.EIndex(obj, AST.EPrivateSymbol id) ->
+        let objName = freshSyntheticVar scope "postUpdateObj"
+        let objVar = JIR.EVar objName
+        JIR.ESequence [
+            JIR.EAssign(objVar, lowerExpr scope obj)
+            JIR.EAssign(oldVar, numericOld (JIR.ERead(objVar, JIR.Private id, false)))
+            JIR.EWrite(objVar, JIR.Private id, updatedValue, true)
+            oldVar
+        ]
+    | AST.EIndex(obj, key) ->
+        let objName = freshSyntheticVar scope "postUpdateObj"
+        let keyName = freshSyntheticVar scope "postUpdateKey"
+        let objVar = JIR.EVar objName
+        let keyVar = JIR.EVar keyName
+        JIR.ESequence [
+            JIR.EAssign(objVar, lowerExpr scope obj)
+            JIR.EAssign(keyVar, lowerExpr scope key)
+            JIR.EAssign(oldVar, numericOld (JIR.ERead(objVar, JIR.Computed keyVar, false)))
+            JIR.EWrite(objVar, JIR.Computed keyVar, updatedValue, true)
+            oldVar
+        ]
+    | _ -> unsupported "unsupported post-update lhs: %A" inner
 
 and private lowerPropKey (scope: LowerScope) (key: AST.PropKey) : JIR.PropertyKey =
     match key with
