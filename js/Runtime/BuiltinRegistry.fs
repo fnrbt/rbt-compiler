@@ -6809,6 +6809,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let arrayBufferHostChainHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostChain
         let arrayBufferHostOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostOffset
         let arrayBufferHostLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostLength
+        let typedArrayBytesPerElementHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBytesPerElement
+        let typedArrayToStringTagHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayToStringTag
 
         // Object.prototype.toString: return "[object Type]" string literal
         define "method_obj_toString" <@ fun (obj: Val) ->
@@ -6883,7 +6885,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 (valueSlot .*-> fun slot -> slot.Value) *<- value
                             value
             let typedArrayTag (abs: int64) =
-                let elemBytesBits = objSlotRaw abs 5L
+                let elemBytesBits = hiddenSlotValue abs typedArrayBytesPerElementHiddenSlot
                 if (elemBytesBits &&& 7) <> 1 then
                     0
                 else
@@ -6891,7 +6893,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if elemBytes <> 1 && elemBytes <> 2 && elemBytes <> 4 && elemBytes <> 8 then
                         0
                     else
-                        let tagBits = objSlot abs 7L
+                        let tagBits = hiddenSlotValue abs typedArrayToStringTagHiddenSlot
                         if heapTagOf tagBits = 1L then tagBits else 0
             let arrayBufferTag (abs: int64) =
                 let dataBits = hiddenSlotValue abs arrayBufferDataHiddenSlot
@@ -7076,6 +7078,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // __obj_tostring_tag: returns "[object Type]" based on runtime type
         // Used by Object.prototype.toString.call(x) pattern
         define "obj_tostring_tag" <@ fun (value: Val) ->
+            let arrayBufferDataHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
+            let arrayBufferHostChainHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostChain
+            let arrayBufferHostOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostOffset
+            let arrayBufferHostLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostLength
+            let typedArrayBytesPerElementHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBytesPerElement
+            let typedArrayToStringTagHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayToStringTag
             let normalizeHeapBitsLocal (bits: Val) =
                 if (bits &&& 7) <> 0 || bits = 0 then
                     bits
@@ -7108,17 +7116,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     3
             let objSlot (abs: int64) (idx: int64) =
                 normalizeHeapBitsLocal (objSlotRaw abs idx)
-            let typedArrayTag (abs: int64) =
-                let elemBytesBits = objSlotRaw abs 5L
-                if (elemBytesBits &&& 7) <> 1 then
-                    0
-                else
-                    let elemBytes = elemBytesBits >>> 3
-                    if elemBytes <> 1 && elemBytes <> 2 && elemBytes <> 4 && elemBytes <> 8 then
-                        0
-                    else
-                        let tagBits = objSlot abs 7L
-                        if heapTagOf tagBits = 1L then tagBits else 0
             let hiddenShapeSlotIndex (shapeId: int64) (targetSlotId: int64) =
                 let shapeCount = hiddenShapeCountPtr() |> deref
                 let mutable cur = shapeId
@@ -7157,6 +7154,17 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if value <> value0 then
                                 (valueSlot .*-> fun slot -> slot.Value) *<- value
                             value
+            let typedArrayTag (abs: int64) =
+                let elemBytesBits = hiddenSlotValue abs typedArrayBytesPerElementHiddenSlot
+                if (elemBytesBits &&& 7) <> 1 then
+                    0
+                else
+                    let elemBytes = elemBytesBits >>> 3
+                    if elemBytes <> 1 && elemBytes <> 2 && elemBytes <> 4 && elemBytes <> 8 then
+                        0
+                    else
+                        let tagBits = hiddenSlotValue abs typedArrayToStringTagHiddenSlot
+                        if heapTagOf tagBits = 1L then tagBits else 0
             let arrayBufferTag (abs: int64) =
                 let dataBits = hiddenSlotValue abs arrayBufferDataHiddenSlot
                 if heapTagOf dataBits = 4L then

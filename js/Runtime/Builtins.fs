@@ -2881,6 +2881,9 @@ let private arrayBufferDataHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBuff
 let private arrayBufferHostChainHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostChain
 let private arrayBufferHostOffsetHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostOffset
 let private arrayBufferHostLengthHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferHostLength
+let private typedArrayBytesPerElementHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayBytesPerElement
+let private typedArrayCtorNameHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayCtorName
+let private typedArrayToStringTagHiddenSlot = Js.QuoteLang.JsHeap.HiddenSlot.typedArrayToStringTag
 let browser_buffer_u8 (chainId: int64) (offset: int64) : int64 = builtinStub "browser_buffer_u8"
 let browser_buffer_slice (chainId: int64) (offset: int64) (length: int64) : int64 = builtinStub "browser_buffer_slice"
 let browser_buffer_append (leftChainId: int64) (rightChainId: int64) : int64 = builtinStub "browser_buffer_append"
@@ -9258,11 +9261,10 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                                 let typedArrayLengthSlot = 1L
                                 let typedArrayByteOffsetSlot = 3L
                                 let typedArrayBufferSlot = 4L
-                                let typedArrayElementBytesSlot = 5L
-                                if JsObject.publicSlotCapacity objHdr <= typedArrayElementBytesSlot then
+                                if JsObject.publicSlotCapacity objHdr <= typedArrayBufferSlot then
                                     3L
                                 else
-                                    let elemBytesBits = readObjectSlot objHdr typedArrayElementBytesSlot
+                                    let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
                                     let elemBytes = if (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
                                     if elemBytes <> 1L && elemBytes <> 2L && elemBytes <> 4L && elemBytes <> 8L then
                                         3L
@@ -9311,16 +9313,22 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                                                                 readByte byteIndex
                                                         if value <= 268435455L then int64 (mkSmi (int32 value)) else int64 (Num.create (FloatI.fromInt value))
                     let fastResult = tryFast ()
+                    let hasTypedArrayMetadata () =
+                        let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
+                        if (elemBytesBits &&& 7L) <> 1L then
+                            0L
+                        else
+                            let elemBytes = elemBytesBits >>> 3
+                            if elemBytes = 1L || elemBytes = 2L || elemBytes = 4L || elemBytes = 8L then 1L else 0L
                     if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                         fastResult
-                    elif allowOrdinaryMissSkip <> 0L && ordinaryNumericMissCanSkipNamedLookup objBits <> 0L then
+                    elif allowOrdinaryMissSkip <> 0L && hasTypedArrayMetadata () = 0L && ordinaryNumericMissCanSkipNamedLookup objBits <> 0L then
                         store64i(ctxAddr + propertyLookupFoundOffset) 2L |> ignore
                         3L
                     else
                         let tryMetadata () =
-                            let elemBytesBits = obj_get_by_name objBits (int64 (Str.literal "__typedArrayBytesPerElement"))
-                            let elemFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                            let elemBytes = if elemFound <> 0L && (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
+                            let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
+                            let elemBytes = if (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
                             if elemBytes <> 1L && elemBytes <> 2L && elemBytes <> 4L && elemBytes <> 8L then
                                 store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                                 3L
@@ -9681,11 +9689,10 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                                 let typedArrayLengthSlot = 1L
                                 let typedArrayByteOffsetSlot = 3L
                                 let typedArrayBufferSlot = 4L
-                                let typedArrayElementBytesSlot = 5L
-                                if JsObject.publicSlotCapacity objHdr <= typedArrayElementBytesSlot then
+                                if JsObject.publicSlotCapacity objHdr <= typedArrayBufferSlot then
                                     0L
                                 else
-                                    let elemBytesBits = readObjectSlot objHdr typedArrayElementBytesSlot
+                                    let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
                                     let elemBytes = if (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
                                     if elemBytes <> 1L && elemBytes <> 2L && elemBytes <> 4L && elemBytes <> 8L then
                                         0L
@@ -9737,9 +9744,8 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                         1L
                     else
                         let tryMetadata () =
-                            let elemBytesBits = obj_get_by_name objBits (int64 (Str.literal "__typedArrayBytesPerElement"))
-                            let elemFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                            let elemBytes = if elemFound <> 0L && (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
+                            let elemBytesBits = hidden_slot_get objBits typedArrayBytesPerElementHiddenSlot
+                            let elemBytes = if (elemBytesBits &&& 7L) = 1L then elemBytesBits >>> 3 else 0L
                             if elemBytes <> 1L && elemBytes <> 2L && elemBytes <> 4L && elemBytes <> 8L then
                                 0L
                             else
@@ -13394,6 +13400,9 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let arrayBufferDataSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
+    let typedArrayBytesPerElementSlot = typedArrayBytesPerElementHiddenSlot
+    let typedArrayCtorNameSlot = typedArrayCtorNameHiddenSlot
+    let typedArrayToStringTagSlot = typedArrayToStringTagHiddenSlot
     let ctorNameText = ctorName
     let toStringTagText = "[object " + ctorName + "]"
     let elementBytesBits = int64 (mkSmi (int32 elementBytes))
@@ -13505,15 +13514,14 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
             let mutable copySource = 0L
             if value <> int64 jsUndefined then
                 if value <> 0L && (value &&& 7L) = 0L then
-                    let sourceElemBytesBits = obj_get_by_name value (int64 (Str.literal "__typedArrayBytesPerElement"))
-                    let sourceIsTypedArray = load64i(ctxAddr + propertyLookupFoundOffset) <> 0L && (sourceElemBytesBits &&& 7L) = 1L
+                    let sourceElemBytesBits = hidden_slot_get value typedArrayBytesPerElementSlot
+                    let sourceIsTypedArray = (sourceElemBytesBits &&& 7L) = 1L
                     if sourceIsTypedArray then
                         let lengthBits = obj_get_by_name value (int64 (Str.literal "length"))
                         length <- if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
-                        let sourceCtorBits = obj_get_by_name value (int64 (Str.literal "__typedArrayCtorName"))
-                        let sourceCtorFound = load64i(ctxAddr + propertyLookupFoundOffset)
+                        let sourceCtorBits = hidden_slot_get value typedArrayCtorNameSlot
                         let mutable hostCopyBuffer = 0L
-                        if sourceCtorFound <> 0L && stringEquals sourceCtorBits ctorNameBits then
+                        if sourceCtorBits <> int64 jsUndefined && stringEquals sourceCtorBits ctorNameBits then
                             let sourceByteOffsetBits = obj_get_by_name value (int64 (Str.literal "byteOffset"))
                             let sourceByteOffsetFound = load64i(ctxAddr + propertyLookupFoundOffset)
                             let sourceBufferBits = obj_get_by_name value (int64 (Str.literal "buffer"))
@@ -13581,15 +13589,9 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
             objSetNamedObjectPropStruct viewBits (int64 (Str.literal "byteLength")) (int64 (mkSmi (int32 byteLength))) |> ignore
             objSetNamedObjectPropStruct viewBits (int64 (Str.literal "byteOffset")) (int64 (mkSmi (int32 byteOffset))) |> ignore
             objSetNamedObjectPropStruct viewBits (int64 (Str.literal "buffer")) sourceBuffer |> ignore
-            let elemBytesName = int64 (Str.literal "__typedArrayBytesPerElement")
-            objSetNamedObjectPropStruct viewBits elemBytesName elementBytesBits |> ignore
-            obj_set_prop_flags viewBits elemBytesName (int64 (mkSmi 5)) |> ignore
-            let ctorNameProp = int64 (Str.literal "__typedArrayCtorName")
-            objSetNamedObjectPropStruct viewBits ctorNameProp ctorNameBits |> ignore
-            obj_set_prop_flags viewBits ctorNameProp (int64 (mkSmi 5)) |> ignore
-            let toStringTagProp = int64 (Str.literal "__typedArrayToStringTag")
-            objSetNamedObjectPropStruct viewBits toStringTagProp toStringTagBits |> ignore
-            obj_set_prop_flags viewBits toStringTagProp (int64 (mkSmi 5)) |> ignore
+            hidden_slot_set viewBits typedArrayBytesPerElementSlot elementBytesBits |> ignore
+            hidden_slot_set viewBits typedArrayCtorNameSlot ctorNameBits |> ignore
+            hidden_slot_set viewBits typedArrayToStringTagSlot toStringTagBits |> ignore
             let proto = getGlobalPrototype ctorNameBits
             if proto <> int64 jsUndefined then
                 objSetNamedObjectProp viewBits (int64 (Str.literal "__proto__")) proto |> ignore
@@ -15027,6 +15029,9 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
     let typedArraySliceFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TypedArraySliceFn"))
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let typedArrayBytesPerElementSlot = typedArrayBytesPerElementHiddenSlot
+    let typedArrayCtorNameSlot = typedArrayCtorNameHiddenSlot
+    let typedArrayToStringTagSlot = typedArrayToStringTagHiddenSlot
     let quot = <@
         fun (thisArg: int64) (startValue: int64) (endValue: int64) ->
             let valueToInteger (bits: int64) =
@@ -15063,17 +15068,15 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
                         int64 jsUndefined
             let lengthBits = obj_get_by_name thisArg (int64 (Str.literal "length"))
             let sourceLength = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
-            let elemBytesBits = obj_get_by_name thisArg (int64 (Str.literal "__typedArrayBytesPerElement"))
-            let elemBytesFound = load64i(ctxAddr + propertyLookupFoundOffset)
-            if elemBytesFound = 0L || (elemBytesBits &&& 7L) <> 1L then
+            let elemBytesBits = hidden_slot_get thisArg typedArrayBytesPerElementSlot
+            if (elemBytesBits &&& 7L) <> 1L then
                 int64 jsUndefined
             else
                 let bufferBits = obj_get_by_name thisArg (int64 (Str.literal "buffer"))
                 let bufferFound = load64i(ctxAddr + propertyLookupFoundOffset)
                 let byteOffsetBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
-                let ctorNameBits = obj_get_by_name thisArg (int64 (Str.literal "__typedArrayCtorName"))
-                let tagName = int64 (Str.literal "__typedArrayToStringTag")
-                let sourceTagBits = obj_get_by_name thisArg tagName
+                let ctorNameBits = hidden_slot_get thisArg typedArrayCtorNameSlot
+                let sourceTagBits = hidden_slot_get thisArg typedArrayToStringTagSlot
                 let byteOffset = if (byteOffsetBits &&& 7L) = 1L then byteOffsetBits >>> 3 else 0L
                 let beginIdx = clampIndex (valueToInteger startValue) sourceLength
                 let endIdx =
@@ -15093,14 +15096,9 @@ let createJsTypedArraySubarrayBuiltin (ctxAddr: int64) : Builtin =
                     objSetNamedObjectPropStruct viewBits (int64 (Str.literal "byteLength")) (int64 (mkSmi (int32 newByteLength))) |> ignore
                     objSetNamedObjectPropStruct viewBits (int64 (Str.literal "byteOffset")) (int64 (mkSmi (int32 newByteOffset))) |> ignore
                     objSetNamedObjectPropStruct viewBits (int64 (Str.literal "buffer")) bufferBits |> ignore
-                    let elemBytesName = int64 (Str.literal "__typedArrayBytesPerElement")
-                    objSetNamedObjectPropStruct viewBits elemBytesName elemBytesBits |> ignore
-                    obj_set_prop_flags viewBits elemBytesName (int64 (mkSmi 5)) |> ignore
-                    let ctorNameName = int64 (Str.literal "__typedArrayCtorName")
-                    objSetNamedObjectPropStruct viewBits ctorNameName ctorNameBits |> ignore
-                    obj_set_prop_flags viewBits ctorNameName (int64 (mkSmi 5)) |> ignore
-                    objSetNamedObjectPropStruct viewBits tagName sourceTagBits |> ignore
-                    obj_set_prop_flags viewBits tagName (int64 (mkSmi 5)) |> ignore
+                    hidden_slot_set viewBits typedArrayBytesPerElementSlot elemBytesBits |> ignore
+                    hidden_slot_set viewBits typedArrayCtorNameSlot ctorNameBits |> ignore
+                    hidden_slot_set viewBits typedArrayToStringTagSlot sourceTagBits |> ignore
                     let proto = getGlobalPrototype ctorNameBits
                     if proto <> int64 jsUndefined then
                         objSetNamedObjectProp viewBits (int64 (Str.literal "__proto__")) proto |> ignore
@@ -15130,6 +15128,9 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let arrayBufferDataSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
+    let typedArrayBytesPerElementSlot = typedArrayBytesPerElementHiddenSlot
+    let typedArrayCtorNameSlot = typedArrayCtorNameHiddenSlot
+    let typedArrayToStringTagSlot = typedArrayToStringTagHiddenSlot
     let quot = <@
         fun (thisArg: int64) (startValue: int64) (endValue: int64) ->
             let valueToInteger (bits: int64) =
@@ -15220,14 +15221,12 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                         bufferBits
             let lengthBits = obj_get_by_name thisArg (int64 (Str.literal "length"))
             let sourceLength = if (lengthBits &&& 7L) = 1L then lengthBits >>> 3 else 0L
-            let elemBytesBits = obj_get_by_name thisArg (int64 (Str.literal "__typedArrayBytesPerElement"))
-            let elemBytesFound = load64i(ctxAddr + propertyLookupFoundOffset)
-            if elemBytesFound = 0L || (elemBytesBits &&& 7L) <> 1L then
+            let elemBytesBits = hidden_slot_get thisArg typedArrayBytesPerElementSlot
+            if (elemBytesBits &&& 7L) <> 1L then
                 int64 jsUndefined
             else
-                let ctorNameBits = obj_get_by_name thisArg (int64 (Str.literal "__typedArrayCtorName"))
-                let tagName = int64 (Str.literal "__typedArrayToStringTag")
-                let sourceTagBits = obj_get_by_name thisArg tagName
+                let ctorNameBits = hidden_slot_get thisArg typedArrayCtorNameSlot
+                let sourceTagBits = hidden_slot_get thisArg typedArrayToStringTagSlot
                 let beginIdx = clampIndex (valueToInteger startValue) sourceLength
                 let endIdx =
                     if endValue = int64 jsUndefined then
@@ -15268,14 +15267,9 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                 objSetNamedObjectPropStruct viewBits (int64 (Str.literal "byteLength")) (int64 (mkSmi (int32 newByteLength))) |> ignore
                 objSetNamedObjectPropStruct viewBits (int64 (Str.literal "byteOffset")) (int64 (mkSmi 0)) |> ignore
                 objSetNamedObjectPropStruct viewBits (int64 (Str.literal "buffer")) bufferBits |> ignore
-                let elemBytesName = int64 (Str.literal "__typedArrayBytesPerElement")
-                objSetNamedObjectPropStruct viewBits elemBytesName elemBytesBits |> ignore
-                obj_set_prop_flags viewBits elemBytesName (int64 (mkSmi 5)) |> ignore
-                let ctorNameName = int64 (Str.literal "__typedArrayCtorName")
-                objSetNamedObjectPropStruct viewBits ctorNameName ctorNameBits |> ignore
-                obj_set_prop_flags viewBits ctorNameName (int64 (mkSmi 5)) |> ignore
-                objSetNamedObjectPropStruct viewBits tagName sourceTagBits |> ignore
-                obj_set_prop_flags viewBits tagName (int64 (mkSmi 5)) |> ignore
+                hidden_slot_set viewBits typedArrayBytesPerElementSlot elemBytesBits |> ignore
+                hidden_slot_set viewBits typedArrayCtorNameSlot ctorNameBits |> ignore
+                hidden_slot_set viewBits typedArrayToStringTagSlot sourceTagBits |> ignore
                 let proto = getGlobalPrototype ctorNameBits
                 if proto <> int64 jsUndefined then
                     objSetNamedObjectProp viewBits (int64 (Str.literal "__proto__")) proto |> ignore
@@ -15305,6 +15299,8 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
 
 let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
     let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
+    let typedArrayBytesPerElementSlot = typedArrayBytesPerElementHiddenSlot
+    let typedArrayCtorNameSlot = typedArrayCtorNameHiddenSlot
     let quot = <@
         fun (thisArg: int64) (source: int64) (offsetValue: int64) ->
             let valueToInteger (bits: int64) =
@@ -15348,16 +15344,12 @@ let createJsTypedArraySetBuiltin (ctxAddr: int64) : Builtin =
             if offset < 0L then offset <- 0L
             let mutable handledByHostChain = 0L
             if length > 0L && thisArg <> 0L && (thisArg &&& 7L) = 0L && source <> 0L && (source &&& 7L) = 0L then
-                let targetElemBytesBits = obj_get_by_name thisArg (int64 (Str.literal "__typedArrayBytesPerElement"))
-                let targetElemBytesFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                let sourceElemBytesBits = obj_get_by_name source (int64 (Str.literal "__typedArrayBytesPerElement"))
-                let sourceElemBytesFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                if targetElemBytesFound <> 0L && sourceElemBytesFound <> 0L && targetElemBytesBits = sourceElemBytesBits && (targetElemBytesBits &&& 7L) = 1L then
-                    let targetCtorBits = obj_get_by_name thisArg (int64 (Str.literal "__typedArrayCtorName"))
-                    let targetCtorFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                    let sourceCtorBits = obj_get_by_name source (int64 (Str.literal "__typedArrayCtorName"))
-                    let sourceCtorFound = load64i(ctxAddr + propertyLookupFoundOffset)
-                    if targetCtorFound <> 0L && sourceCtorFound <> 0L && targetCtorBits = sourceCtorBits then
+                let targetElemBytesBits = hidden_slot_get thisArg typedArrayBytesPerElementSlot
+                let sourceElemBytesBits = hidden_slot_get source typedArrayBytesPerElementSlot
+                if targetElemBytesBits = sourceElemBytesBits && (targetElemBytesBits &&& 7L) = 1L then
+                    let targetCtorBits = hidden_slot_get thisArg typedArrayCtorNameSlot
+                    let sourceCtorBits = hidden_slot_get source typedArrayCtorNameSlot
+                    if targetCtorBits <> int64 jsUndefined && targetCtorBits = sourceCtorBits then
                         let targetLengthBits = obj_get_by_name thisArg (int64 (Str.literal "length"))
                         let targetLengthFound = load64i(ctxAddr + propertyLookupFoundOffset)
                         let targetByteOffsetBits = obj_get_by_name thisArg (int64 (Str.literal "byteOffset"))
