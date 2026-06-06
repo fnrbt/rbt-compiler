@@ -23,33 +23,65 @@ let createWithInput (tokens: TokenInfo list) (input: string) =
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
     { Tokens = tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = input }
 
-let mutable private destructTmpCounter = 0
-let mutable private forOfTmpCounter = 0
-let mutable private optionalChainCounter = 0
-let mutable private privateScopeCounter = 0
-/// Maps private field name → unique int ID for the current class being parsed
-let mutable private privateSymbolMap: Map<string, int> = Map.empty
-/// Stack of private symbol maps for nested classes
-let mutable private privateSymbolStack: Map<string, int> list = []
+[<AbstractClass; Sealed>]
+type private ParserThreadState =
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private destructTmpCounter: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private forOfTmpCounter: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private optionalChainCounter: int
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private privateScopeCounter: int
+    /// Maps private field name -> unique int ID for the current class being parsed.
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private privateSymbolMap: Map<string, int>
+    /// Stack of private symbol maps for nested classes.
+    [<System.ThreadStatic; DefaultValue>]
+    static val mutable private privateSymbolStack: Map<string, int> list
+
+    static member DestructTmpCounter
+        with get () = ParserThreadState.destructTmpCounter
+        and set value = ParserThreadState.destructTmpCounter <- value
+
+    static member ForOfTmpCounter
+        with get () = ParserThreadState.forOfTmpCounter
+        and set value = ParserThreadState.forOfTmpCounter <- value
+
+    static member OptionalChainCounter
+        with get () = ParserThreadState.optionalChainCounter
+        and set value = ParserThreadState.optionalChainCounter <- value
+
+    static member PrivateScopeCounter
+        with get () = ParserThreadState.privateScopeCounter
+        and set value = ParserThreadState.privateScopeCounter <- value
+
+    static member PrivateSymbolMap
+        with get () = ParserThreadState.privateSymbolMap
+        and set value = ParserThreadState.privateSymbolMap <- value
+
+    static member PrivateSymbolStack
+        with get () = ParserThreadState.privateSymbolStack
+        and set value = ParserThreadState.privateSymbolStack <- value
 
 let resetParserState () =
-    destructTmpCounter <- 0
-    forOfTmpCounter <- 0
-    optionalChainCounter <- 0
-    privateScopeCounter <- 0
-    privateSymbolMap <- Map.empty
-    privateSymbolStack <- []
+    ParserThreadState.DestructTmpCounter <- 0
+    ParserThreadState.ForOfTmpCounter <- 0
+    ParserThreadState.OptionalChainCounter <- 0
+    ParserThreadState.PrivateScopeCounter <- 0
+    ParserThreadState.PrivateSymbolMap <- Map.empty
+    ParserThreadState.PrivateSymbolStack <- []
 
 let private getOrCreatePrivateSymbol (name: string) : int =
-    match Map.tryFind name privateSymbolMap with
+    match Map.tryFind name ParserThreadState.PrivateSymbolMap with
     | Some id -> id
     | None ->
-        privateScopeCounter <- privateScopeCounter + 1
-        privateSymbolMap <- Map.add name privateScopeCounter privateSymbolMap
-        privateScopeCounter
+        ParserThreadState.PrivateScopeCounter <- ParserThreadState.PrivateScopeCounter + 1
+        ParserThreadState.PrivateSymbolMap <- Map.add name ParserThreadState.PrivateScopeCounter ParserThreadState.PrivateSymbolMap
+        ParserThreadState.PrivateScopeCounter
 
 let private resolvePrivateIdent (name: string) : Expr =
-    match Map.tryFind name privateSymbolMap with
+    match Map.tryFind name ParserThreadState.PrivateSymbolMap with
     | Some id -> EPrivateSymbol id
     | None ->
         // Check outer class scopes
@@ -60,7 +92,7 @@ let private resolvePrivateIdent (name: string) : Expr =
                 match Map.tryFind name m with
                 | Some id -> EPrivateSymbol id
                 | None -> search rest
-        search privateSymbolStack
+        search ParserThreadState.PrivateSymbolStack
 
 let private atEnd state =
     state.Pos >= state.Tokens.Length || state.Tokens.[state.Pos].Token = TEof
@@ -751,8 +783,8 @@ and private parseCall state =
             advance state |> ignore
             // Use temp var to avoid exponential expression duplication in chains:
             // optChainTmpN = expr; optChainTmpN == null ? undefined : optChainTmpN.prop
-            optionalChainCounter <- optionalChainCounter + 1
-            let tmpName = sprintf "optChainTmp%d" optionalChainCounter
+            ParserThreadState.OptionalChainCounter <- ParserThreadState.OptionalChainCounter + 1
+            let tmpName = sprintf "optChainTmp%d" ParserThreadState.OptionalChainCounter
             let tmpVar = EVar tmpName
             // Use == (loose eq) so null==undefined catches both
             let isNullish = EBinary(Eq, tmpVar, ENull)
@@ -1003,8 +1035,8 @@ and private parseCall state =
                 else
                     ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, body)))]), [expr])
             let optionalMemberCallResult obj memberExpr args =
-                optionalChainCounter <- optionalChainCounter + 1
-                let fnName = sprintf "optChainTmp%d" optionalChainCounter
+                ParserThreadState.OptionalChainCounter <- ParserThreadState.OptionalChainCounter + 1
+                let fnName = sprintf "optChainTmp%d" ParserThreadState.OptionalChainCounter
                 let fnVar = EVar fnName
                 let fnNullish = EBinary(Eq, fnVar, ENull)
                 ECall(
@@ -1079,11 +1111,11 @@ and private parseCall state =
                 | EProperty(obj, prop) ->
                     expr <- optionalMemberCallResult obj (EProperty(tmpVar, prop)) args
                 | EIndex(obj, key) ->
-                    optionalChainCounter <- optionalChainCounter + 1
-                    let keyName = sprintf "optChainTmp%d" optionalChainCounter
+                    ParserThreadState.OptionalChainCounter <- ParserThreadState.OptionalChainCounter + 1
+                    let keyName = sprintf "optChainTmp%d" ParserThreadState.OptionalChainCounter
                     let keyVar = EVar keyName
-                    let fnName = sprintf "optChainTmp%d" (optionalChainCounter + 1)
-                    optionalChainCounter <- optionalChainCounter + 1
+                    let fnName = sprintf "optChainTmp%d" (ParserThreadState.OptionalChainCounter + 1)
+                    ParserThreadState.OptionalChainCounter <- ParserThreadState.OptionalChainCounter + 1
                     let fnVar = EVar fnName
                     let fnNullish = EBinary(Eq, fnVar, ENull)
                     expr <-
@@ -1221,22 +1253,22 @@ and private parseNullCoalesce state = binaryOp state parseOr tryNullCoalesceOp
         else cond
 
     and private desugarDestructuringAssignment state pattern rhs =
-        destructTmpCounter <- destructTmpCounter + 1
-        let sourceTmp = sprintf "destructAssignTmp%d" destructTmpCounter
+        ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+        let sourceTmp = sprintf "destructAssignTmp%d" ParserThreadState.DestructTmpCounter
         let stmts = ResizeArray<Stmt>()
 
         let rec assignTarget target value =
             match target with
             | EAssign(inner, defaultExpr) ->
-                destructTmpCounter <- destructTmpCounter + 1
-                let valueTmp = sprintf "destructAssignValueTmp%d" destructTmpCounter
+                ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+                let valueTmp = sprintf "destructAssignValueTmp%d" ParserThreadState.DestructTmpCounter
                 stmts.Add(SVar(valueTmp, Some value))
                 assignTarget
                     inner
                     (ETernary(EBinary(StrictEq, EVar valueTmp, EUndefined), defaultExpr, EVar valueTmp))
             | EArray items ->
-                destructTmpCounter <- destructTmpCounter + 1
-                let nestedTmp = sprintf "destructAssignTmp%d" destructTmpCounter
+                ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+                let nestedTmp = sprintf "destructAssignTmp%d" ParserThreadState.DestructTmpCounter
                 stmts.Add(SVar(nestedTmp, Some value))
                 let mutable index = 0
                 for item in items do
@@ -1249,8 +1281,8 @@ and private parseNullCoalesce state = binaryOp state parseOr tryNullCoalesceOp
                         assignTarget item (EIndex(EVar nestedTmp, ENumber(float index)))
                     index <- index + 1
             | EObject props ->
-                destructTmpCounter <- destructTmpCounter + 1
-                let nestedTmp = sprintf "destructAssignTmp%d" destructTmpCounter
+                ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+                let nestedTmp = sprintf "destructAssignTmp%d" ParserThreadState.DestructTmpCounter
                 stmts.Add(SVar(nestedTmp, Some value))
                 assignObject (EVar nestedTmp) props
             | _ ->
@@ -1630,8 +1662,8 @@ and private parseStmt state : Stmt =
 /// Emit conditional default: if (val === undefined) val = defaultExpr
 /// Uses a temp to avoid double-evaluating the access expression
 and private emitDefault (makeDecl: string -> Expr -> Stmt) name accessExpr defaultExpr =
-    destructTmpCounter <- destructTmpCounter + 1
-    let valTmp = sprintf "destructValueTmp%d" destructTmpCounter
+    ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+    let valTmp = sprintf "destructValueTmp%d" ParserThreadState.DestructTmpCounter
     // var valTmp = accessExpr; var name = valTmp === undefined ? defaultExpr : valTmp
     [ makeDecl valTmp accessExpr
       makeDecl name (ETernary(EBinary(StrictEq, EVar valTmp, EUndefined), defaultExpr, EVar valTmp)) ]
@@ -1660,8 +1692,8 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 idx <- idx + 1
             elif check state TLBracket || check state TLBrace then
                 // Nested destructuring, possibly with default: [[a, b] = [1, 2]]
-                destructTmpCounter <- destructTmpCounter + 1
-                let nestedTmp = sprintf "destructTmp%d" destructTmpCounter
+                ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+                let nestedTmp = sprintf "destructTmp%d" ParserThreadState.DestructTmpCounter
                 let accessExpr = EIndex(tmpExpr, ENumber(float idx))
                 let insertIdx = stmts.Count
                 desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
@@ -1761,8 +1793,8 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                         // { prop: target } where target may be nested pattern or identifier
                         if check state TLBracket || check state TLBrace then
                             // Nested: { prop: [a, b] } or { prop: {y} } or { prop: {y} = default }
-                            destructTmpCounter <- destructTmpCounter + 1
-                            let nestedTmp = sprintf "destructTmp%d" destructTmpCounter
+                            ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+                            let nestedTmp = sprintf "destructTmp%d" ParserThreadState.DestructTmpCounter
                             let accessExpr = EProperty(tmpExpr, name)
                             let insertIdx = stmts.Count  // position before nested stmts
                             desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
@@ -1823,8 +1855,8 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
 /// Desugar destructuring into multiple var/let/const declarations
 /// makeDecl: function to create a declaration statement from (name, initExpr)
 and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Stmt =
-    destructTmpCounter <- destructTmpCounter + 1
-    let tmpName = sprintf "destructTmp%d" destructTmpCounter
+    ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+    let tmpName = sprintf "destructTmp%d" ParserThreadState.DestructTmpCounter
     let stmts = ResizeArray<Stmt>()
     // Parse the pattern (consumes [ ] or { })
     let patternStart = peek state
@@ -2019,8 +2051,8 @@ and private parseFor state =
         match peek state with
         | TLBracket | TLBrace ->
             // Destructuring in for-of: for (const [a, b] of arr) or for (const {x, y} of arr)
-            forOfTmpCounter <- forOfTmpCounter + 1
-            let n = forOfTmpCounter
+            ParserThreadState.ForOfTmpCounter <- ParserThreadState.ForOfTmpCounter + 1
+            let n = ParserThreadState.ForOfTmpCounter
             let valueTmp = sprintf "forOfValueTmp%d" n
             // Always use SVar for loop-internal destructuring temps (re-declared each iteration)
             let makeDecl nm expr = SVar(nm, Some expr)
@@ -2225,7 +2257,9 @@ and private parseClassExpr state =
     let className =
         match peek state with
         | TIdent _ -> match advance state with TIdent n -> n | _ -> ""
-        | _ -> "classExprTmp" + string (destructTmpCounter <- destructTmpCounter + 1; destructTmpCounter)
+        | _ ->
+            ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+            "classExprTmp" + string ParserThreadState.DestructTmpCounter
     let body = parseClassBody state className
     // Wrap in IIFE that declares the class and returns the constructor
     let stmts =
@@ -2255,8 +2289,8 @@ and private parseClassBody state className =
         | _ -> None
 
     // Push private scope for this class
-    privateSymbolStack <- privateSymbolMap :: privateSymbolStack
-    privateSymbolMap <- Map.empty
+    ParserThreadState.PrivateSymbolStack <- ParserThreadState.PrivateSymbolMap :: ParserThreadState.PrivateSymbolStack
+    ParserThreadState.PrivateSymbolMap <- Map.empty
 
     // Parse class body { ... }
     expect state TLBrace
@@ -2668,16 +2702,16 @@ and private parseClassBody state className =
 
     // Emit SPrivateSymbolDecl for each private field in this class
     let privateSymbolDecls =
-        privateSymbolMap |> Map.toList |> List.map (fun (_name, id) ->
+        ParserThreadState.PrivateSymbolMap |> Map.toList |> List.map (fun (_name, id) ->
             SPrivateSymbolDecl id)
 
     // Pop private scope
-    match privateSymbolStack with
+    match ParserThreadState.PrivateSymbolStack with
     | outer :: rest ->
-        privateSymbolMap <- outer
-        privateSymbolStack <- rest
+        ParserThreadState.PrivateSymbolMap <- outer
+        ParserThreadState.PrivateSymbolStack <- rest
     | [] ->
-        privateSymbolMap <- Map.empty
+        ParserThreadState.PrivateSymbolMap <- Map.empty
 
     let allStmts =
         privateSymbolDecls

@@ -71,6 +71,89 @@ let private baselineV4DeferBodiesForSourceLength (sourceLength: int) =
             | true, threshold when threshold >= 0 -> sourceLength >= threshold
             | _ -> sourceLength >= defaultThreshold
 
+let private baselineV4PreparseEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PREPARSE") with
+    | "0" | "false" | "False" | "FALSE" -> false
+    | _ -> true
+
+let private baselineV4PreparseTraceEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PREPARSE_TRACE") with
+    | "1" | "true" | "True" | "TRUE" -> true
+    | _ -> false
+
+let private baselineV4PreparseMinLength () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PREPARSE_MIN_LENGTH") with
+    | null | "" -> 500_000
+    | raw ->
+        match Int32.TryParse raw with
+        | true, value when value >= 0 -> value
+        | _ -> 500_000
+
+let private preparsedPageScripts =
+    System.Collections.Concurrent.ConcurrentDictionary<string, System.Threading.Tasks.Task<Result<Js.Lang.Ast.Program, exn>>>()
+
+let clearPreparsedPageScripts () =
+    preparsedPageScripts.Clear()
+
+let preparsePageScripts (sources: seq<string>) =
+    if baselineV4PreparseEnabled() then
+        let minLength = baselineV4PreparseMinLength()
+        let trace = baselineV4PreparseTraceEnabled()
+        let mutable scheduled = 0
+        for source in sources do
+            if not (String.IsNullOrEmpty source) && source.Length >= minLength then
+                let task =
+                    preparsedPageScripts.GetOrAdd(
+                        source,
+                        fun src ->
+                            scheduled <- scheduled + 1
+                            if trace then
+                                eprintfn "[b4-preparse] schedule len=%d" src.Length
+                            System.Threading.Tasks.Task.Run(
+                                System.Func<Result<Js.Lang.Ast.Program, exn>>(fun () ->
+                                    let sw = System.Diagnostics.Stopwatch.StartNew()
+                                    try
+                                        let ast = parse src
+                                        if trace then
+                                            eprintfn "[b4-preparse] done len=%d elapsed=%dms" src.Length sw.ElapsedMilliseconds
+                                        Ok ast
+                                    with ex ->
+                                        if trace then
+                                            eprintfn "[b4-preparse] failed len=%d elapsed=%dms error=%s" src.Length sw.ElapsedMilliseconds ex.Message
+                                        Error ex)))
+                task |> ignore
+        if trace && scheduled > 0 then
+            eprintfn "[b4-preparse] scheduled=%d minLength=%d" scheduled minLength
+
+let private measurePreparseTicks enabled (work: unit -> 'T) =
+    if enabled then
+        let start = System.Diagnostics.Stopwatch.GetTimestamp()
+        let result = work()
+        result, System.Diagnostics.Stopwatch.GetTimestamp() - start
+    else
+        work(), 0L
+
+let private parseWithPreparseCache (profileEnabled: bool) (source: string) =
+    if baselineV4PreparseEnabled() then
+        match preparsedPageScripts.TryRemove source with
+        | true, task ->
+            measurePreparseTicks profileEnabled (fun () ->
+                let trace = baselineV4PreparseTraceEnabled()
+                let sw =
+                    if trace then Some(System.Diagnostics.Stopwatch.StartNew())
+                    else None
+                let result = task.Result
+                match sw with
+                | Some sw -> eprintfn "[b4-preparse] consume len=%d wait=%dms completed=%b" source.Length sw.ElapsedMilliseconds task.IsCompleted
+                | None -> ()
+                match result with
+                | Ok ast -> ast
+                | Error ex -> raise ex)
+        | false, _ ->
+            measurePreparseTicks profileEnabled (fun () -> parse source)
+    else
+        measurePreparseTicks profileEnabled (fun () -> parse source)
+
 let private baselineCompileTimerMs () =
     match System.Environment.GetEnvironmentVariable("JS_BASELINE_COMPILE_TIMER_MS") with
     | null
@@ -6927,8 +7010,7 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
         let sourceStart =
             if profileEnabled then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
         let compileShapes = createCompileShapeRegistry ()
-        let ast, parseTicks =
-            measureCompileTicks profileEnabled (fun () -> parse source)
+        let ast, parseTicks = parseWithPreparseCache profileEnabled source
         if useBaselineJIT && baselineCompilerEnabled() then
             let result, baselineTicks =
                 measureCompileTicks profileEnabled (fun () ->
@@ -7276,8 +7358,7 @@ let private compilePageScriptCore (allowGlobalConstFold: bool) (jit: JitCompiler
             let sourceStart =
                 if profileEnabled then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
             let compileShapes = createCompileShapeRegistry ()
-            let ast, parseTicks =
-                measureCompileTicks profileEnabled (fun () -> parse source)
+            let ast, parseTicks = parseWithPreparseCache profileEnabled source
             let preview =
                 if source.Length <= 220 then source
                 else source.Substring(0, 220) + "..."
