@@ -1199,6 +1199,13 @@ let private baselineV4FunctionBodyDumpDir () =
     | null | "" -> None
     | dir -> Some dir
 
+let private baselineV4FunctionDebugInfoEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_EXEC") = "1"
+    || System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_MAP") = "1"
+    || System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY") = "1"
+    || not (String.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY_IDS")))
+    || Option.isSome (baselineV4FunctionBodyDumpDir ())
+
 let private dumpBaselineV4FunctionBodyIfRequested (ftIdx: int) (fn: Js.Compile.JsIR.FuncDef) (detail: string) =
     match baselineV4FunctionBodyDumpDir () with
     | None -> ()
@@ -6921,7 +6928,10 @@ let private compileBaselineV4
             measureCompileTicks profileEnabled (fun () -> Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body)
         let lowerMs = sw.ElapsedMilliseconds
         let onFunctionCompiled =
-            Some(fun ftIdx fn needsEnv -> recordBaselineV4FuncTableDebugInfo ftIdx fn needsEnv)
+            if baselineV4FunctionDebugInfoEnabled() then
+                Some(fun ftIdx fn needsEnv -> recordBaselineV4FuncTableDebugInfo ftIdx fn needsEnv)
+            else
+                None
         let result, b4CompileTicks =
             measureCompileTicks profileEnabled (fun () ->
                 Js.Compile.BaselineV4.compileProgramWithOptions
