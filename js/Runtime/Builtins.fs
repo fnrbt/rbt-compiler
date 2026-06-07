@@ -5121,6 +5121,7 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
     let shapeDescSize = int64 ShapeDescriptorSize
     let heapTagObject = 2L
     let protoNameHash = hashPropertyName "__proto__"
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
             let liveValue = value
@@ -5215,13 +5216,23 @@ let createObjSetNamedObjectPropProtoSetterBuiltin (ctxAddr: int64) : Builtin =
                                 pi <- pi + 1L
                             if setterFound = 0L then
                                 let protoObj = nextAbs - hb
-                                let dynFlags = objDynMapGetFlags protoObj nameStr
-                                if dynFlags >= 0L && (dynFlags &&& 16L) <> 0L then
-                                    let setterFn = obj_get_accessor_setter protoObj nameStr
-                                    store64i(ctxAddr + accessorSetterFnOffset) setterFn |> ignore
-                                    store64i(ctxAddr + accessorSetterThisObjOffset) liveObjOff |> ignore
-                                    store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
-                                    setterFound <- 0x7L
+                                let protoObjHdr = ptr<JsObjectHeader> nextAbs
+                                let protoMapRef = int64 ((JsObject.dynMapSlot protoObjHdr .*-> fun s -> s.Value) |> deref)
+                                let mutable protoMayHaveDynAccessor = 0L
+                                if protoMapRef <> 0L && (protoMapRef &&& 7L) = 0L then
+                                    let protoMapHdr = heapPtr<JsDynMapHeader> protoMapRef
+                                    let protoMapTag = int64 (((protoMapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                    let protoFlagsRef = int64 ((protoMapHdr .*-> fun h -> h.Reserved1) |> deref)
+                                    if protoMapTag = dynMapTag && protoFlagsRef <> 0L && (protoFlagsRef &&& 7L) = 0L then
+                                        protoMayHaveDynAccessor <- 1L
+                                if protoMayHaveDynAccessor <> 0L then
+                                    let dynFlags = objDynMapGetFlags protoObj nameStr
+                                    if dynFlags >= 0L && (dynFlags &&& 16L) <> 0L then
+                                        let setterFn = obj_get_accessor_setter protoObj nameStr
+                                        store64i(ctxAddr + accessorSetterFnOffset) setterFn |> ignore
+                                        store64i(ctxAddr + accessorSetterThisObjOffset) liveObjOff |> ignore
+                                        store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
+                                        setterFound <- 0x7L
                             if setterFound = 0L then
                                 protoAbs <- nextAbs
                                 protoDA <- nextDescA
