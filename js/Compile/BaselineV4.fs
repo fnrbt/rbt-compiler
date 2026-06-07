@@ -1361,127 +1361,144 @@ let private computeRestFrameReadNames (fn: FuncDef) =
         if fn.Body |> List.forall validateStmt then candidates else Set.empty
     | _ -> Set.empty
 
+[<Struct>]
 type private FunctionChildRef = {
     DeclName: string option
     Fn: FuncDef
 }
 
-let rec private exprChildRefs (expr: Expr) =
-    seq {
-        match expr with
-        | EFunction fn -> yield { DeclName = None; Fn = fn }
-        | EObject props ->
-            for key, value in props do
-                match key with
-                | Computed keyExpr -> yield! exprChildRefs keyExpr
-                | _ -> ()
-                yield! exprChildRefs value
-        | EArray items
-        | ESequence items -> for item in items do yield! exprChildRefs item
-        | ERead(baseExpr, Computed key, _)
-        | EDelete(baseExpr, Computed key) ->
-            yield! exprChildRefs baseExpr
-            yield! exprChildRefs key
-        | ERead(baseExpr, _, _)
-        | EDelete(baseExpr, _) -> yield! exprChildRefs baseExpr
-        | EWrite(baseExpr, Computed key, value, _) ->
-            yield! exprChildRefs baseExpr
-            yield! exprChildRefs key
-            yield! exprChildRefs value
-        | EWrite(baseExpr, _, value, _) ->
-            yield! exprChildRefs baseExpr
-            yield! exprChildRefs value
-        | ECall(ERead(baseExpr, Computed key, false), Some _, args, Method, _) ->
-            yield! exprChildRefs baseExpr
-            yield! exprChildRefs key
-            for arg in args do yield! exprChildRefs arg
-        | ECall(ERead(baseExpr, _, false), Some _, args, Method, _) ->
-            yield! exprChildRefs baseExpr
-            for arg in args do yield! exprChildRefs arg
-        | ECall(target, thisArg, args, _, _) ->
-            yield! exprChildRefs target
-            match thisArg with Some thisExpr -> yield! exprChildRefs thisExpr | None -> ()
-            for arg in args do yield! exprChildRefs arg
-        | EBuiltinCall(_, args) ->
-            for arg in args do yield! exprChildRefs arg
-        | EAwait inner
-        | EYield(Some inner)
-        | EUnary(_, inner)
-        | ETypeOf inner -> yield! exprChildRefs inner
-        | EBinary(_, a, b)
-        | EAssign(a, b)
-        | EInstanceOf(a, b)
-        | EIn(a, b) ->
-            yield! exprChildRefs a
-            yield! exprChildRefs b
-        | EConditional(cond, thn, els) ->
-            yield! exprChildRefs cond
-            yield! exprChildRefs thn
-            yield! exprChildRefs els
-        | ELiteral _
-        | EVar _
-        | EThis
-        | EGlobalThis
-        | EYield None -> ()
-    }
+let rec private addExprChildRefs (refs: ResizeArray<FunctionChildRef>) (expr: Expr) =
+    match expr with
+    | EFunction fn ->
+        refs.Add { DeclName = None; Fn = fn }
+    | EObject props ->
+        for key, value in props do
+            match key with
+            | Computed keyExpr -> addExprChildRefs refs keyExpr
+            | _ -> ()
+            addExprChildRefs refs value
+    | EArray items
+    | ESequence items ->
+        for item in items do addExprChildRefs refs item
+    | ERead(baseExpr, Computed key, _)
+    | EDelete(baseExpr, Computed key) ->
+        addExprChildRefs refs baseExpr
+        addExprChildRefs refs key
+    | ERead(baseExpr, _, _)
+    | EDelete(baseExpr, _) ->
+        addExprChildRefs refs baseExpr
+    | EWrite(baseExpr, Computed key, value, _) ->
+        addExprChildRefs refs baseExpr
+        addExprChildRefs refs key
+        addExprChildRefs refs value
+    | EWrite(baseExpr, _, value, _) ->
+        addExprChildRefs refs baseExpr
+        addExprChildRefs refs value
+    | ECall(ERead(baseExpr, Computed key, false), Some _, args, Method, _) ->
+        addExprChildRefs refs baseExpr
+        addExprChildRefs refs key
+        for arg in args do addExprChildRefs refs arg
+    | ECall(ERead(baseExpr, _, false), Some _, args, Method, _) ->
+        addExprChildRefs refs baseExpr
+        for arg in args do addExprChildRefs refs arg
+    | ECall(target, thisArg, args, _, _) ->
+        addExprChildRefs refs target
+        match thisArg with
+        | Some thisExpr -> addExprChildRefs refs thisExpr
+        | None -> ()
+        for arg in args do addExprChildRefs refs arg
+    | EBuiltinCall(_, args) ->
+        for arg in args do addExprChildRefs refs arg
+    | EAwait inner
+    | EYield(Some inner)
+    | EUnary(_, inner)
+    | ETypeOf inner ->
+        addExprChildRefs refs inner
+    | EBinary(_, a, b)
+    | EAssign(a, b)
+    | EInstanceOf(a, b)
+    | EIn(a, b) ->
+        addExprChildRefs refs a
+        addExprChildRefs refs b
+    | EConditional(cond, thn, els) ->
+        addExprChildRefs refs cond
+        addExprChildRefs refs thn
+        addExprChildRefs refs els
+    | ELiteral _
+    | EVar _
+    | EThis
+    | EGlobalThis
+    | EYield None -> ()
 
-let rec private stmtChildRefs (stmt: Stmt) =
-    seq {
-        match stmt with
-        | SExpr expr
-        | SThrow expr
-        | SExportDefault expr -> yield! exprChildRefs expr
-        | SReturn value ->
-            match value with
-            | Some expr -> yield! exprChildRefs expr
+and private addStmtChildRefs (refs: ResizeArray<FunctionChildRef>) (stmt: Stmt) =
+    match stmt with
+    | SExpr expr
+    | SThrow expr
+    | SExportDefault expr ->
+        addExprChildRefs refs expr
+    | SReturn value ->
+        match value with
+        | Some expr -> addExprChildRefs refs expr
+        | None -> ()
+    | SBlock body
+    | SLabel(_, body) ->
+        for stmt in body do addStmtChildRefs refs stmt
+    | SWith(expr, body) ->
+        addExprChildRefs refs expr
+        for stmt in body do addStmtChildRefs refs stmt
+    | SVarDecl decls ->
+        for decl in decls do
+            match decl.Value with
+            | Some expr -> addExprChildRefs refs expr
             | None -> ()
-        | SBlock body
-        | SLabel(_, body) -> for stmt in body do yield! stmtChildRefs stmt
-        | SWith(expr, body) ->
-            yield! exprChildRefs expr
-            for stmt in body do yield! stmtChildRefs stmt
-        | SVarDecl decls ->
-            for decl in decls do
-                match decl.Value with
-                | Some expr -> yield! exprChildRefs expr
-                | None -> ()
-        | SFunctionDecl(name, fn) -> yield { DeclName = Some name; Fn = fn }
-        | SIf(cond, thn, els) ->
-            yield! exprChildRefs cond
-            for stmt in thn do yield! stmtChildRefs stmt
-            match els with
-            | Some body -> for stmt in body do yield! stmtChildRefs stmt
+    | SFunctionDecl(name, fn) ->
+        refs.Add { DeclName = Some name; Fn = fn }
+    | SIf(cond, thn, els) ->
+        addExprChildRefs refs cond
+        for stmt in thn do addStmtChildRefs refs stmt
+        match els with
+        | Some body -> for stmt in body do addStmtChildRefs refs stmt
+        | None -> ()
+    | STry(body, catchClause, finallyBody) ->
+        for stmt in body do addStmtChildRefs refs stmt
+        match catchClause with
+        | Some c -> for stmt in c.Body do addStmtChildRefs refs stmt
+        | None -> ()
+        match finallyBody with
+        | Some body -> for stmt in body do addStmtChildRefs refs stmt
+        | None -> ()
+    | SSwitch(expr, cases) ->
+        addExprChildRefs refs expr
+        for case in cases do
+            match case.Test with
+            | Some test -> addExprChildRefs refs test
             | None -> ()
-        | STry(body, catchClause, finallyBody) ->
-            for stmt in body do yield! stmtChildRefs stmt
-            match catchClause with
-            | Some c -> for stmt in c.Body do yield! stmtChildRefs stmt
-            | None -> ()
-            match finallyBody with
-            | Some body -> for stmt in body do yield! stmtChildRefs stmt
-            | None -> ()
-        | SSwitch(expr, cases) ->
-            yield! exprChildRefs expr
-            for case in cases do
-                match case.Test with
-                | Some test -> yield! exprChildRefs test
-                | None -> ()
-                for stmt in case.Body do yield! stmtChildRefs stmt
-        | SLoop(_, init, cond, step, body) ->
-            match init with
-            | Some stmt -> yield! stmtChildRefs stmt
-            | None -> ()
-            match cond with
-            | Some expr -> yield! exprChildRefs expr
-            | None -> ()
-            match step with
-            | Some expr -> yield! exprChildRefs expr
-            | None -> ()
-            for stmt in body do yield! stmtChildRefs stmt
-        | SBreak _
-        | SContinue _
-        | SExportNamed _ -> ()
-    }
+            for stmt in case.Body do addStmtChildRefs refs stmt
+    | SLoop(_, init, cond, step, body) ->
+        match init with
+        | Some stmt -> addStmtChildRefs refs stmt
+        | None -> ()
+        match cond with
+        | Some expr -> addExprChildRefs refs expr
+        | None -> ()
+        match step with
+        | Some expr -> addExprChildRefs refs expr
+        | None -> ()
+        for stmt in body do addStmtChildRefs refs stmt
+    | SBreak _
+    | SContinue _
+    | SExportNamed _ -> ()
+
+let private bodyChildRefs (body: Stmt list) =
+    let refs = ResizeArray<FunctionChildRef>()
+    for stmt in body do
+        addStmtChildRefs refs stmt
+    refs
+
+let private stmtChildRefs (stmt: Stmt) =
+    let refs = ResizeArray<FunctionChildRef>()
+    addStmtChildRefs refs stmt
+    refs
 
 let private childFunctionReferencesAny names (body: Stmt list) =
     if Set.isEmpty names then false
@@ -1489,11 +1506,10 @@ let private childFunctionReferencesAny names (body: Stmt list) =
         let rec functionReferencesAnyRecursive (fn: FuncDef) =
             let refs = referencedNamesOfFunc fn
             not (Set.isEmpty (Set.intersect names refs)) ||
-            (fn.Body
-             |> Seq.collect stmtChildRefs
+            (bodyChildRefs fn.Body
              |> Seq.exists (fun child -> functionReferencesAnyRecursive child.Fn))
         body
-        |> Seq.collect stmtChildRefs
+        |> bodyChildRefs
         |> Seq.exists (fun child -> functionReferencesAnyRecursive child.Fn)
 
 let rec private collectEscapingFunctionRefsExpr (acc: Set<string>) (expr: Expr) =
@@ -1704,12 +1720,14 @@ let private stmtChildren stmt =
     stmtChildRefs stmt |> Seq.map (fun child -> child.Fn)
 
 let private hoistedFunctionDecls (body: Stmt list) =
-    body
-    |> Seq.collect stmtChildRefs
-    |> Seq.mapi (fun childIndex child -> childIndex, child)
-    |> Seq.choose (fun (childIndex, child) ->
-        child.DeclName |> Option.map (fun name -> name, child.Fn, childIndex))
-    |> Seq.toList
+    let children = bodyChildRefs body
+    let hoisted = ResizeArray()
+    for childIndex = 0 to children.Count - 1 do
+        let child = children.[childIndex]
+        match child.DeclName with
+        | Some name -> hoisted.Add(name, child.Fn, childIndex)
+        | None -> ()
+    List.ofSeq hoisted
 
 let private newNameHashSet () =
     HashSet<string>(StringComparer.Ordinal)
