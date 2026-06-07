@@ -81,7 +81,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 11u
+let private VERSION = 12u
 
 type RuntimeThunkEntry =
     { Label: string
@@ -250,17 +250,24 @@ let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnap
     let relocs = System.Collections.Generic.List<JitRelocationSnapshot>()
     for sourceIdx = 0 to segs.Length - 1 do
         let bytes = segs.[sourceIdx].Bytes
-        if bytes.Length >= 8 then
-            for offset = 0 to bytes.Length - 8 do
-                let candidate = BitConverter.ToInt64(bytes, offset)
-                match locateAddressInCapturedSegments segs candidate with
-                | Some(targetIdx, targetOff) ->
-                    relocs.Add(
-                        { SourceSegment = sourceIdx
-                          SourceOffset = offset
-                          TargetSegment = targetIdx
-                          TargetOffset = targetOff })
-                | None -> ()
+        if bytes.Length >= 10 then
+            for instrOffset = 0 to bytes.Length - 10 do
+                let rex = bytes.[instrOffset]
+                let opcode = bytes.[instrOffset + 1]
+                // The code generator embeds relocatable JIT addresses as x64
+                // movabs immediates. Scanning arbitrary bytes for pointer-like
+                // values corrupts large code blobs through false positives.
+                if (rex = 0x48uy || rex = 0x49uy) && opcode >= 0xB8uy && opcode <= 0xBFuy then
+                    let offset = instrOffset + 2
+                    let candidate = BitConverter.ToInt64(bytes, offset)
+                    match locateAddressInCapturedSegments segs candidate with
+                    | Some(targetIdx, targetOff) ->
+                        relocs.Add(
+                            { SourceSegment = sourceIdx
+                              SourceOffset = offset
+                              TargetSegment = targetIdx
+                              TargetOffset = targetOff })
+                    | None -> ()
     relocs.ToArray()
 
 let private writeJitRelocations (w: BinaryWriter) (relocs: JitRelocationSnapshot[]) =
