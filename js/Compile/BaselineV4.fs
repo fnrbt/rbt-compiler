@@ -5194,13 +5194,63 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     let functionSlowDoneJump = buf.Position
     buf.Emit(X64.jmpRel32 0)
 
+    // --- Ordinary object cold own-dyn-map probe. Method reads (`o.m()`) use a
+    // receiver-preserving result shape, but the lookup can take the same narrow
+    // own dynamic-map fast probe as plain named reads before the full semantic
+    // IC slow path.
+    let ownDynProbePos = buf.Position
+    for patch in icMissPatches do
+        patchRel32 buf patch ownDynProbePos
+    patchRel32 buf jeMissingProtoGuardPatch ownDynProbePos
+    patchRel32 buf jneProtoGuardPatch ownDynProbePos
+    patchRel32 buf jeInvalidCellPatch ownDynProbePos
+
+    let ownDynProbeMissPatches = ResizeArray<int>()
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 objDynMapRefDisp)
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    ownDynProbeMissPatches.Add(buf.Position - 4)
+    buf.Emit(andImm32 Reg.R11 7)
+    buf.Emit(X64.jneRel32 0)
+    ownDynProbeMissPatches.Add(buf.Position - 4)
+
+    // Preserve the receiver, IC slot, and symbol index across the helper so a
+    // miss can continue into ic_slow_get exactly as before. The receiver remains
+    // live on the value stack for method reads, so the root frame consumes 0.
+    buf.Emit(X64.subImm32 Reg.RSP 32)
+    buf.Emit(movMemReg Reg.RSP Reg.R9)
+    buf.Emit(movMemDisp8Reg Reg.RSP 8y Reg.RAX)
+    buf.Emit(movMemDisp8Reg Reg.RSP 16y Reg.RDI)
+    buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSI Reg.R9)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 0
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf "ic_try_get_own_dynmap"
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(X64.pop Reg.R13)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+    buf.Emit(X64.jeRel32 0)
+    let jeOwnDynProbeMissPatch = buf.Position - 4
+    buf.Emit(X64.addImm32 Reg.RSP 32)
+    emitResultWithReceiver ()
+
+    let ownDynProbeRestorePos = buf.Position
+    patchRel32 buf jeOwnDynProbeMissPatch ownDynProbeRestorePos
+    buf.Emit(movRegMem Reg.R9 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 8y)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RSP 16y)
+    buf.Emit(X64.addImm32 Reg.RSP 32)
+
     // --- Ordinary object slow path: call ic_slow_get to look up + populate IC. ---
     let icSlowPos = buf.Position
-    for patch in icMissPatches do
+    for patch in ownDynProbeMissPatches do
         patchRel32 buf patch icSlowPos
-    patchRel32 buf jeMissingProtoGuardPatch icSlowPos
-    patchRel32 buf jneProtoGuardPatch icSlowPos
-    patchRel32 buf jeInvalidCellPatch icSlowPos
     for patch in stringProtoICMissPatches do
         patchRel32 buf patch icSlowPos
     for patch in functionCompanionICMissPatches do
