@@ -2968,6 +2968,7 @@ let objDynMapEntryAt (obj: int64) (n: int64) (wantValue: int64) : int64 = builti
 let objSetComputedKey (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetComputedKey"
 // Declared here (before obj_set_prop) so obj_set_prop's tiered named tail can call it.
 let objSetNamedObjectPropExisting (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropExisting"
+let objSetNamedObjectPropAfterOwnMiss (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropAfterOwnMiss"
 let name_symbol_try_find_by_string (nameStr: int64) : int64 = builtinStub "name_symbol_try_find_by_string"
 let dyn_prop_get (obj: int64) (keyStr: int64) : int64 = builtinStub "dyn_prop_get"
 let dyn_prop_set_direct (obj: int64) (keyStr: int64) (value: int64) : int64 = builtinStub "dyn_prop_set_direct"
@@ -3620,9 +3621,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         if load64i(ctxAddr + propertyLookupFoundOffset) <> 0L then
                             objDynMapSet liveObjOff liveNameStr value
                         else
-                            objSetNamedObjectProp liveObjOff liveNameStr value
+                            objSetNamedObjectPropAfterOwnMiss liveObjOff liveNameStr value
                     else
-                        objSetNamedObjectProp liveObjOff liveNameStr value
+                        objSetNamedObjectPropAfterOwnMiss liveObjOff liveNameStr value
             else
                 objSetNamedObjectProp liveObjOff liveNameStr value
     @>
@@ -3703,6 +3704,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropFront @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropProtoWrite @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropExisting @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropAfterOwnMiss @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropProtoSetter @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropCachedChild @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropCommit @>)
@@ -5377,6 +5379,58 @@ let createObjSetNamedObjectPropFrontBuiltin (ctxAddr: int64) : Builtin =
                     objSetNamedObjectPropProtoSetter liveObjOff nameStr value
     @>
     defineBuiltin "objSetNamedObjectPropFront" quot.Raw
+
+let createObjSetNamedObjectPropAfterOwnMissBuiltin (ctxAddr: int64) : Builtin =
+    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
+    let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
+    let accessorSetterValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterValue"))
+    let proxyTargetOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyTarget"))
+    let proxyPropKeyOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyPropKey"))
+    let proxyReceiverOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ProxyReceiver"))
+    let quot = <@
+        fun (obj: int64) (nameStr: int64) (value: int64) ->
+            if (obj &&& 7L) <> 0L || obj = 0L then
+                value
+            else
+            let mutable rawAbsPtr = obj + QMarkers.heapBase()
+            let mutable headerTag = int64 (load32i rawAbsPtr) &&& 0xFFL
+            while headerTag = 7L do
+                let fwd = int64 (load32i(rawAbsPtr + 4L))
+                rawAbsPtr <- fwd + QMarkers.heapBase()
+                headerTag <- int64 (load32i rawAbsPtr) &&& 0xFFL
+            let liveObjOff = rawAbsPtr - QMarkers.heapBase()
+
+            let protoWrite = objSetNamedObjectPropProtoWrite liveObjOff nameStr value
+            if protoWrite >= 0L then protoWrite
+            else
+            let objHdr = JsObject.header rawAbsPtr
+            let curShapeId = int64 (JsObject.shapeId objHdr)
+            let curDescAddr = load64i(ctxAddr + shapeTableOffset) + ((curShapeId >>> 8) * shapeDescSize)
+            let curDescHdr = Shape.header curDescAddr
+            let curFlags = int64 (Shape.flagsPtr curDescHdr |> deref)
+            if (curFlags &&& 2L) <> 0L then
+                let setTrap = int64 (load32i(rawAbsPtr + 24L))
+                if setTrap <> 3L && setTrap &&& 7L = 0L && setTrap <> 0L then
+                    let target = int64 (load32i(rawAbsPtr + 12L))
+                    let handler = int64 (load32i(rawAbsPtr + 16L))
+                    store64i(ctxAddr + accessorSetterFnOffset) setTrap |> ignore
+                    store64i(ctxAddr + accessorSetterThisObjOffset) handler |> ignore
+                    store64i(ctxAddr + accessorSetterValueOffset) value |> ignore
+                    store64i(ctxAddr + proxyTargetOffset) target |> ignore
+                    store64i(ctxAddr + proxyPropKeyOffset) nameStr |> ignore
+                    store64i(ctxAddr + proxyReceiverOffset) liveObjOff |> ignore
+                    0x7L
+                else 3L
+            else
+                let protoSetter = objSetNamedObjectPropProtoSetter liveObjOff nameStr value
+                if protoSetter >= 0L then protoSetter
+                else
+                    let cachedWrite = objSetNamedObjectPropCachedChild liveObjOff nameStr value
+                    if cachedWrite >= 0L then cachedWrite else objSetNamedObjectPropNewShape liveObjOff nameStr value
+    @>
+    defineBuiltin "objSetNamedObjectPropAfterOwnMiss" quot.Raw
 
 let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
