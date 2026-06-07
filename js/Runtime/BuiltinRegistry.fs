@@ -9976,6 +9976,16 @@ let private perfMapFingerprint (entries: (string * int64) array) =
         hash <- (hash ^^^ uint64 name.Length) * 1099511628211UL
     (entries.Length, hash)
 
+let private isOwnPerfMapLine (line: string) =
+    let parts = line.Split([| ' ' |], 3, System.StringSplitOptions.RemoveEmptyEntries)
+    if parts.Length < 3 then
+        false
+    else
+        let symbol = parts.[2]
+        symbol.StartsWith("B_", System.StringComparison.Ordinal)
+        || symbol.StartsWith("BR_", System.StringComparison.Ordinal)
+        || symbol.StartsWith("JS_", System.StringComparison.Ordinal)
+
 let dumpPerfMap () =
     try
         let builtinEntries =
@@ -10000,7 +10010,16 @@ let dumpPerfMap () =
         lock perfMapDumpLock (fun () ->
             if perfMapLastFingerprint <> Some fingerprint then
                 let tmpPath = path + ".tmp"
+                let preservedLines =
+                    if System.IO.File.Exists(path) then
+                        System.IO.File.ReadLines(path)
+                        |> Seq.filter (fun line -> not (isOwnPerfMapLine line))
+                        |> Seq.toArray
+                    else
+                        [||]
                 use w = new System.IO.StreamWriter(tmpPath, false)
+                for line in preservedLines do
+                    w.WriteLine(line)
                 for i in 0 .. entries.Length - 1 do
                     let (name, addr) = entries.[i]
                     let size =
