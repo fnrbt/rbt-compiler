@@ -9962,17 +9962,18 @@ let getAllNames () : string list =
 /// `ic_slow_get`/shape/property-helper sample shows up as a raw `memfd:jit`
 /// address indistinguishable from generated JS code.  Sizes are reconstructed
 /// from the gap to the next builtin entry (contiguous within the batch).
-/// Extra JS-function (name, address) symbols contributed by the compiler at
+/// Extra JS-function (name, address, size) symbols contributed by the compiler at
 /// runtime; wired up by `Js.Compile.BaselineV4` to avoid a layer dependency.
-let mutable extraPerfMapSymbols : unit -> (string * int64) list = fun () -> []
+let mutable extraPerfMapSymbols : unit -> (string * int64 * int64) list = fun () -> []
 
 let private perfMapDumpLock = obj()
 let mutable private perfMapLastFingerprint : (int * uint64) option = None
 
-let private perfMapFingerprint (entries: (string * int64) array) =
+let private perfMapFingerprint (entries: (string * int64 * int64) array) =
     let mutable hash = 1469598103934665603UL
-    for (name, addr) in entries do
+    for (name, addr, size) in entries do
         hash <- (hash ^^^ uint64 addr) * 1099511628211UL
+        hash <- (hash ^^^ uint64 size) * 1099511628211UL
         hash <- (hash ^^^ uint64 name.Length) * 1099511628211UL
     (entries.Length, hash)
 
@@ -9991,18 +9992,18 @@ let dumpPerfMap () =
         let builtinEntries =
             builtinsByName
             |> Map.toList
-            |> List.choose (fun (n, b) -> if b.Address > 0L then Some ("B_" + n, b.Address) else None)
+            |> List.choose (fun (n, b) -> if b.Address > 0L then Some ("B_" + n, b.Address, 0L) else None)
         // Full internal-helper labels of the CPS-compiled builtin batch (cold only).
         let batchEntries =
             builtinBatchPerfSymbols
-            |> List.choose (fun (n, a) -> if a > 0L then Some ("BR_" + n, a) else None)
+            |> List.choose (fun (n, a) -> if a > 0L then Some ("BR_" + n, a, 0L) else None)
         let jsEntries =
             extraPerfMapSymbols ()
-            |> List.filter (fun (_, a) -> a > 0L)
+            |> List.filter (fun (_, a, s) -> a > 0L && s > 0L)
         let entries =
             builtinEntries @ batchEntries @ jsEntries
-            |> List.distinctBy snd
-            |> List.sortBy snd
+            |> List.distinctBy (fun (_, addr, _) -> addr)
+            |> List.sortBy (fun (_, addr, _) -> addr)
             |> List.toArray
         let pid = System.Diagnostics.Process.GetCurrentProcess().Id
         let path = sprintf "/tmp/perf-%d.map" pid
@@ -10021,10 +10022,12 @@ let dumpPerfMap () =
                 for line in preservedLines do
                     w.WriteLine(line)
                 for i in 0 .. entries.Length - 1 do
-                    let (name, addr) = entries.[i]
+                    let (name, addr, explicitSize) = entries.[i]
                     let size =
-                        if i + 1 < entries.Length then
-                            let (_, next) = entries.[i + 1]
+                        if explicitSize > 0L then
+                            explicitSize
+                        elif i + 1 < entries.Length then
+                            let (_, next, _) = entries.[i + 1]
                             let d = next - addr
                             if d > 0L && d < 1_000_000L then d else 4096L
                         else 4096L

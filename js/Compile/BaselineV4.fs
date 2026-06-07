@@ -208,6 +208,17 @@ let mutable private baselineV4LazyCompileDelegate: BaselineV4LazyCompileDelegate
 let mutable private baselineV4LazyCompileHandle: System.Runtime.InteropServices.GCHandle option = None
 let mutable private installLazyStubsImpl: JitCompiler -> ResizeArray<string * int> -> unit = fun _ _ -> ()
 
+let private recordPerfMapBlock addr codeSize labelOffsets =
+    match recordCodeBlockForPerfMap with
+    | Some sink -> sink addr codeSize labelOffsets
+    | None -> ()
+
+let private writePerfMappedBuffer (jit: JitCompiler) label (buf: CodeBuffer) =
+    let code = buf.ToArray()
+    let addr = int64 (jit.WriteCode code)
+    recordPerfMapBlock addr code.Length (Map.ofList [ label, 0 ])
+    addr
+
 let private builtinAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private binaryWordAddrCache = System.Collections.Generic.Dictionary<string * bool * bool, int64>()
 let private unaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
@@ -3145,7 +3156,7 @@ let private compileBuiltinCall1RaxWord (jit: JitCompiler) =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileBuiltinCall1RaxWord" buf
 
 let private compileBuiltinCall2RdiRsiWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3182,7 +3193,7 @@ let private compileBuiltinCall2RdiRsiWord (jit: JitCompiler) =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileBuiltinCall2RdiRsiWord" buf
 
 let private compileBuiltinCall3RdiRsiRdxWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3215,7 +3226,7 @@ let private compileBuiltinCall3RdiRsiRdxWord (jit: JitCompiler) =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileBuiltinCall3RdiRsiRdxWord" buf
 
 let private compileBuiltinCall4RdiRsiRdxRcxWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3253,7 +3264,7 @@ let private compileBuiltinCall4RdiRsiRdxRcxWord (jit: JitCompiler) =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileBuiltinCall4RdiRsiRdxRcxWord" buf
 
 let private getBuiltinCall1RaxWord jit =
     if wordBuiltinCall1RaxAddr = 0L then wordBuiltinCall1RaxAddr <- compileBuiltinCall1RaxWord jit
@@ -3296,7 +3307,7 @@ let private compileObjectGetOwnPropertyDescriptorWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileObjectGetOwnPropertyDescriptorWord" buf
 
 let private getObjectGetOwnPropertyDescriptorWord jit =
     if wordObjectGetOwnPropertyDescriptorAddr = 0L then
@@ -3341,7 +3352,7 @@ let private compileForceMinorGcWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileForceMinorGcWord" buf
 
 let private emitBuiltinCall1Rax (emitter: ThreadedEmitter) (addr: int64) =
     emitThreadedCall emitter (getBuiltinCall1RaxWord emitter.Jit)
@@ -3410,7 +3421,7 @@ let private compileActivationStub (jit: JitCompiler) (ftIdx: int) (actualAddr: i
     buf.Emit(movMemReg Reg.R11 Reg.RAX)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 actualAddr))
     buf.Emit(jmpReg Reg.RAX)
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit (sprintf "b4_activation_stub_ft%d" ftIdx) buf
 
 let private refreshLazyJsCallFrameHeapPointers (framePtr: nativeint) =
     if framePtr <> nativeint 0 then
@@ -3483,7 +3494,7 @@ let private compilePushI64Word (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushI64Word" buf
 
 let private compilePushI32Word (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3494,7 +3505,7 @@ let private compilePushI32Word (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushI32Word" buf
 
 let private compilePushUndefinedWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3502,7 +3513,7 @@ let private compilePushUndefinedWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushUndefinedWord" buf
 
 let private emitNormalizeRaxForThreadedWord (buf: CodeBuffer) callerRspIs8Mod16 =
     buf.Emit(X64.push Reg.R10)
@@ -3543,7 +3554,7 @@ let private compilePushGlobalThisWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushGlobalThisWord" buf
 
 let private compilePushThisWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3551,7 +3562,7 @@ let private compilePushThisWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushThisWord" buf
 
 let private compileLoadLocalWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3565,7 +3576,7 @@ let private compileLoadLocalWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileLoadLocalWord" buf
 
 let private emitStackCachePushPrefix (buf: CodeBuffer) depth =
     match depth with
@@ -3585,14 +3596,14 @@ let private compilePushI32CachedWord (jit: JitCompiler) depth =
     buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushI32CachedWord" buf
 
 let private compilePushUndefinedCachedWord (jit: JitCompiler) depth =
     let buf = CodeBuffer()
     emitStackCachePushPrefix buf depth
     buf.Emit(X64.movImm32 Reg.RAX (uint32 Js.Value.Tagged.jsUndefined))
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushUndefinedCachedWord" buf
 
 let private compilePushGlobalThisCachedWord (jit: JitCompiler) depth =
     let buf = CodeBuffer()
@@ -3601,14 +3612,14 @@ let private compilePushGlobalThisCachedWord (jit: JitCompiler) depth =
     emitNormalizeRaxForThreadedWord buf true
     buf.Emit(movMemDisp32Reg Reg.R14 globalThisDisp Reg.RAX)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushGlobalThisCachedWord" buf
 
 let private compilePushThisCachedWord (jit: JitCompiler) depth =
     let buf = CodeBuffer()
     emitStackCachePushPrefix buf depth
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 16y)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushThisCachedWord" buf
 
 let private compileLoadLocalCachedWord (jit: JitCompiler) depth =
     let buf = CodeBuffer()
@@ -3621,7 +3632,7 @@ let private compileLoadLocalCachedWord (jit: JitCompiler) depth =
     buf.Emit(X64.addRegReg Reg.RAX Reg.R11)
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.RAX 0y)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileLoadLocalCachedWord" buf
 
 let private compileLoadEnvSlotWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3660,7 +3671,7 @@ let private compileLoadEnvSlotWord (jit: JitCompiler) =
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileLoadEnvSlotWord" buf
 
 let private compileFunctionObjectWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3692,7 +3703,7 @@ let private compileFunctionObjectWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileFunctionObjectWord" buf
 
 let private compileStoreLocalWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3708,7 +3719,7 @@ let private compileStoreLocalWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileStoreLocalWord" buf
 
 let private compileStoreLocalPopWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3722,7 +3733,7 @@ let private compileStoreLocalPopWord (jit: JitCompiler) =
     buf.Emit(X64.addRegReg Reg.R11 Reg.RAX)
     buf.Emit(movMemDisp8Reg Reg.R11 0y Reg.RDX)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileStoreLocalPopWord" buf
 
 let private compileInitLocalUndefinedWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3735,7 +3746,7 @@ let private compileInitLocalUndefinedWord (jit: JitCompiler) =
     buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(movMemDisp8Reg Reg.R11 0y Reg.RDX)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileInitLocalUndefinedWord" buf
 
 let private compileDupWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3743,7 +3754,7 @@ let private compileDupWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileDupWord" buf
 
 let private compileDropWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3755,7 +3766,7 @@ let private compileDropWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.R13 Reg.R11)
     patchRel32 buf inRangePatch buf.Position
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileDropWord" buf
 
 let private compileDropPushUndefinedWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3770,14 +3781,14 @@ let private compileDropPushUndefinedWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileDropPushUndefinedWord" buf
 
 let private compileResultWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 0y)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileResultWord" buf
 
 let private compileUnsupportedWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3787,7 +3798,7 @@ let private compileUnsupportedWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileUnsupportedWord" buf
 
 let private compileJumpWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3797,7 +3808,7 @@ let private compileJumpWord (jit: JitCompiler) =
     buf.Emit(X64.addRegReg Reg.R10 Reg.RAX)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileJumpWord" buf
 
 let private emitReadRel32Operand (buf: CodeBuffer) =
     buf.Emit(X64.pop Reg.R10)
@@ -3878,7 +3889,7 @@ let private compileJumpIfFalseWord (jit: JitCompiler) =
     emitJumpToThreadedOperand buf
     for patch in falsePatches do
         patchRel32 buf patch falsePos
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileJumpIfFalseWord" buf
 
 let private compileJumpIfFalseCachedWord (jit: JitCompiler) depth =
     let depth = min 2 (max 0 depth)
@@ -3906,7 +3917,7 @@ let private compileJumpIfFalseCachedWord (jit: JitCompiler) depth =
         emitJumpToThreadedOperand buf
         for patch in falsePatches do
             patchRel32 buf patch falsePos
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileJumpIfFalseCachedWord" buf
 
 let private compileAndKeepFalseWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3919,7 +3930,7 @@ let private compileAndKeepFalseWord (jit: JitCompiler) =
     emitJumpToThreadedOperand buf
     for patch in falsePatches do
         patchRel32 buf patch falsePos
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileAndKeepFalseWord" buf
 
 let private compileOrKeepTrueWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3932,7 +3943,7 @@ let private compileOrKeepTrueWord (jit: JitCompiler) =
     emitContinueToNextThreadedWord buf
     for patch in falsePatches do
         patchRel32 buf patch falsePos
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileOrKeepTrueWord" buf
 
 let private compileNullishKeepWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -3945,7 +3956,7 @@ let private compileNullishKeepWord (jit: JitCompiler) =
     emitContinueToNextThreadedWord buf
     for patch in nullishPatches do
         patchRel32 buf patch nullishPos
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileNullishKeepWord" buf
 
 let private compileSemanticWord (jit: JitCompiler) (popCount: int) (pushUndefined: bool) =
     let buf = CodeBuffer()
@@ -3960,7 +3971,7 @@ let private compileSemanticWord (jit: JitCompiler) (popCount: int) (pushUndefine
         buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
         buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileSemanticWord" buf
 
 let private compileNamedReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -4029,7 +4040,7 @@ let private compileNamedReadWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileNamedReadWord" buf
 
 let private emitStringPrimitiveProtoICFastPath (buf: CodeBuffer) (emitHit: unit -> unit) =
     let missPatches = ResizeArray<int>()
@@ -4777,7 +4788,7 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
 
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileNamedReadICWord" buf
 
 let private compileMethodNamedReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -4821,7 +4832,7 @@ let private compileMethodNamedReadWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     emitResultWithReceiver ()
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileMethodNamedReadWord" buf
 
 /// IC-aware method-named-read word.  Looks up obj.method using the emitted
 /// site's IC slot.  Output convention: replaces the obj at the top of the
@@ -5347,7 +5358,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     emitResultWithReceiver ()
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileMethodNamedReadICWord" buf
 
 let private emitThrowValueInRaxForWord (buf: CodeBuffer) =
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
@@ -5504,7 +5515,7 @@ let private compileGlobalBindingReadWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileGlobalBindingReadWord" buf
 
 /// IC-aware global binding read core.  Call-stream layout:
 ///   <symbol_idx: 4 bytes> <ic_slot_addr: 8 bytes>
@@ -5710,7 +5721,7 @@ let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitC
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileGlobalBindingReadICWordCore" buf
 
 let private compileGlobalBindingReadICWord (jit: JitCompiler) =
     compileGlobalBindingReadICWordCore true jit
@@ -5790,7 +5801,7 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileGlobalNamedWriteICWord" buf
 
 let private compileGlobalVarDeclareWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -5823,7 +5834,7 @@ let private compileGlobalVarDeclareWord (jit: JitCompiler) =
     let donePos = buf.Position
     patchRel32 buf jneExistingPatch donePos
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileGlobalVarDeclareWord" buf
 
 let private compileNamedWriteWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -5852,7 +5863,7 @@ let private compileNamedWriteWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileNamedWriteWord" buf
 
 /// IC-aware named-write word. Uses the emitted site's IC slot. Fast path
 /// requires:
@@ -6015,7 +6026,7 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
 
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileNamedWriteICWord" buf
 
 let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6040,7 +6051,7 @@ let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePropertyDeleteKeyWord" buf
 
 let private getPropertyDeleteKeyWord jit =
     if wordPropertyDeleteKeyAddr = 0L then
@@ -6071,7 +6082,7 @@ let private compileGlobalNamedWriteWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileGlobalNamedWriteWord" buf
 
 let private compilePropertyReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6227,7 +6238,7 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePropertyReadWord" buf
 
 let private compileMethodValueReadWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6283,7 +6294,7 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     let methodGetDonePos = buf.Position
     patchRel32 buf namedMethodGetDonePatch methodGetDonePos
     emitResultWithReceiver ()
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileMethodValueReadWord" buf
 
 let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: bool) =
     let buf = CodeBuffer()
@@ -6476,7 +6487,7 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePropertyWriteWordCore" buf
 
 let private compilePropertyWriteWord (jit: JitCompiler) =
     compilePropertyWriteWordCore jit false
@@ -6523,7 +6534,7 @@ let private compileCreateObjectWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileCreateObjectWord" buf
 
 let private compileCreateArrayWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6565,7 +6576,7 @@ let private compileCreateArrayWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileCreateArrayWord" buf
 
 let private compileArrayFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6643,7 +6654,7 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileArrayFromStackWord" buf
 
 let private compileRecordCallSiteWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6654,7 +6665,7 @@ let private compileRecordCallSiteWord (jit: JitCompiler) =
     buf.Emit(X64.movImm64 Reg.RAX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
     buf.Emit(movMemReg Reg.RAX Reg.R9)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileRecordCallSiteWord" buf
 
 let private compileCallFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6761,7 +6772,7 @@ let private compileCallFromStackWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileCallFromStackWord" buf
 
 let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6867,7 +6878,7 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileCallNoThisFromStackWord" buf
 
 let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -6948,7 +6959,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileConstructNoThisFromStackWord" buf
 
 let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -7047,7 +7058,7 @@ let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileObjectLiteralStaticWord" buf
 
 let private compileObjectSetWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -7070,7 +7081,7 @@ let private compileObjectSetWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.R15)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileObjectSetWord" buf
 
 let private compileDeleteByValueKeyWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -7093,7 +7104,7 @@ let private compileDeleteByValueKeyWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileDeleteByValueKeyWord" buf
 
 let private compileArrayPushWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -7111,7 +7122,7 @@ let private compileArrayPushWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileArrayPushWord" buf
 
 let private compileCallWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -7142,7 +7153,7 @@ let private compileCallWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileCallWord" buf
 
 let private compileThrowWord (jit: JitCompiler) =
     let buf = CodeBuffer()
@@ -7199,7 +7210,7 @@ let private compileThrowWord (jit: JitCompiler) =
     patchRel32 buf jeFallbackPatch fallbackPos
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileThrowWord" buf
 
 let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     let buf = CodeBuffer()
@@ -7222,7 +7233,7 @@ let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileUnaryBuiltinWord" buf
 
 let private compileNullaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     let buf = CodeBuffer()
@@ -7235,7 +7246,7 @@ let private compileNullaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileNullaryBuiltinWord" buf
 
 let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (invertBool: bool) (swapOperands: bool) =
     let buf = CodeBuffer()
@@ -7273,7 +7284,7 @@ let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (i
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileBinaryBuiltinWord" buf
 
 let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: string) depth =
     let depth = min 2 (max 0 depth)
@@ -7302,7 +7313,7 @@ let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: strin
     if depth >= 2 then
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 -16y)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileUnaryBuiltinCachedWord" buf
 
 let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: string) (invertBool: bool) (swapOperands: bool) depth =
     let depth = min 2 (max 0 depth)
@@ -7359,7 +7370,7 @@ let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: stri
         buf.Emit(X64.cmove Reg.RAX Reg.RDX)
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileBinaryBuiltinCachedWord" buf
 
 let private emitTypeofCodeReturn (buf: CodeBuffer) (donePatches: ResizeArray<int>) code =
     buf.Emit(X64.movImm32 Reg.RAX (uint32 code))
@@ -7471,7 +7482,7 @@ let private compileTypeofCompareWord (jit: JitCompiler) expectedCode invertBool 
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileTypeofCompareWord" buf
 
 let private compileTypeofCompareCachedWord (jit: JitCompiler) expectedCode invertBool depth =
     let depth = min 2 (max 0 depth)
@@ -7482,7 +7493,7 @@ let private compileTypeofCompareCachedWord (jit: JitCompiler) expectedCode inver
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
     emitTypeofCompareFromRdi buf expectedCode invertBool
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileTypeofCompareCachedWord" buf
 
 let private compileTypeofWord (jit: JitCompiler) =
     compileUnaryBuiltinWord jit "js_typeof"
@@ -7506,7 +7517,7 @@ let private compilePushNumberWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compilePushNumberWord" buf
 
 /// Operand-tag check for Smi+Smi binops.  Branches to slowLabel hooks if
 /// either RDI or RSI is not a Smi (low 3 bits != 001).
@@ -7838,7 +7849,7 @@ let private compileAddWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileAddWord" buf
 
 let private compileAddCachedWord (jit: JitCompiler) depth =
     let depth = min 2 (max 0 depth)
@@ -7881,7 +7892,7 @@ let private compileAddCachedWord (jit: JitCompiler) depth =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileAddCachedWord" buf
 
 /// Compile a binary builtin word with a Smi+Smi fast path inlined before the
 /// builtin call.  The fast-path emitter must leave the result in RAX (low 32
@@ -7942,7 +7953,7 @@ let private compileBinaryBuiltinWordWithFastPath
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileBinaryBuiltinWordWithFastPath" buf
 
 /// Compile a cached binary builtin word with an inline Smi+Smi fast path.
 /// Strategy: write the cached values back to memory in the prologue so that
@@ -8014,7 +8025,7 @@ let private compileBinaryBuiltinCachedWordWithFastPath
         buf.Emit(X64.cmove Reg.RAX Reg.RDX)
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileBinaryBuiltinCachedWordWithFastPath" buf
 
 let private getAddWord jit =
     if wordAddAddr = 0L then
@@ -8259,7 +8270,7 @@ let private compileForInKeysWord (jit: JitCompiler) =
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileForInKeysWord" buf
 
 let private getForInKeysWord jit =
     if wordForInKeysAddr = 0L then wordForInKeysAddr <- compileForInKeysWord jit
@@ -8281,7 +8292,7 @@ let private compileSemanticCountedWord (jit: JitCompiler) (extraPop: int) (pushU
         buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
         buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writePerfMappedBuffer jit "b4_compileSemanticCountedWord" buf
 
 let private getPushI64Word jit =
     if wordPushI64Addr = 0L then wordPushI64Addr <- compilePushI64Word jit
@@ -11225,7 +11236,14 @@ let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: Re
         buf.Emit(movRegMem Reg.RAX Reg.RAX)
         buf.Emit(jmpReg Reg.RAX)
 
-        let codeBase = jit.WriteCode(buf.ToArray())
+        let code = buf.ToArray()
+        let codeBase = jit.WriteCode(code)
+        let perfLabels =
+            [ yield "b4_lazy_stub_shared", sharedBodyPos
+              for KeyValue(ftIdx, stubPos) in stubPositions do
+                  yield sprintf "b4_lazy_stub_ft%d" ftIdx, stubPos ]
+            |> Map.ofList
+        recordPerfMapBlock (int64 codeBase) code.Length perfLabels
         for _, ftIdx in entries do
             let stubAddr = int64 codeBase + int64 stubPositions.[ftIdx]
             Js.Runtime.FuncTable.patch ftIdx stubAddr

@@ -611,9 +611,13 @@ let mutable lastCodeBase : int64 = 0L
 let mutable lastLabelOffsets : Map<string, int> = Map.empty
 let private codeBlocksLock = obj()
 let allCodeBlocks = System.Collections.Generic.List<int64 * int * Map<string,int>>()
+let private externalPerfMapCodeBlocks = System.Collections.Generic.List<int64 * int * Map<string,int>>()
 
 let private codeBlockSnapshot () =
     lock codeBlocksLock (fun () -> allCodeBlocks.ToArray())
+
+let private externalPerfMapCodeBlockSnapshot () =
+    lock codeBlocksLock (fun () -> externalPerfMapCodeBlocks.ToArray())
 
 let awaitResumeDescriptorNodeCountsForTesting () =
     lastAwaitResumeDescriptorOriginalNodeCount, lastAwaitResumeDescriptorMaterializedNodeCount
@@ -708,13 +712,40 @@ let private registerCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: M
 
 let recordExternalCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: Map<string, int>) =
     registerCodeBlock codeBase codeSize labelOffsets
+    lock codeBlocksLock (fun () ->
+        externalPerfMapCodeBlocks.Add(codeBase, codeSize, labelOffsets))
+
+let private registerExternalPerfMapCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: Map<string, int>) =
+    lock codeBlocksLock (fun () ->
+        externalPerfMapCodeBlocks.Add(codeBase, codeSize, labelOffsets))
+
+let private writeExternalPerfMappedBuffer (jit: JitCompiler) label (buf: CodeBuffer) =
+    let code = buf.ToArray()
+    let addr = int64 (jit.WriteCode code)
+    registerExternalPerfMapCodeBlock addr code.Length (Map.ofList [ label, 0 ])
+    addr
 
 /// JS_PERFMAP support: flatten every registered code block into (symbolName,
-/// absoluteAddress) pairs so the perf symbol map can name generated JS code.
-let perfMapSymbols () : (string * int64) list =
-    [ for (codeBase, _, labels) in codeBlockSnapshot () do
-        for KeyValue(label, off) in labels do
-            yield ("JS_" + label, codeBase + int64 off) ]
+/// absoluteAddress, byteSize) ranges for page/BaselineV4 code. Compiler-internal
+/// CPS/QuoteLang labels can be enormous during runtime-extension rebuilds, so
+/// they stay out of this browser-facing perf map.
+let perfMapSymbols () : (string * int64 * int64) list =
+    [ for (codeBase, codeSize, labels) in externalPerfMapCodeBlockSnapshot () do
+        let sorted =
+            labels
+            |> Map.toArray
+            |> Array.sortBy snd
+        for i in 0 .. sorted.Length - 1 do
+            let label, off = sorted.[i]
+            if off >= 0 && off < codeSize then
+                let nextOff =
+                    if i + 1 < sorted.Length then
+                        let _, n = sorted.[i + 1]
+                        min codeSize n
+                    else
+                        codeSize
+                let size = max 1 (nextOff - off)
+                yield ("JS_" + label, codeBase + int64 off, int64 size) ]
 
 let private dumpLinearityAwaitResumeMap (phase: string) (linearProg: Linearity.LProgram) =
     let infos = Linearity.collectAwaitResumeInfos linearProg
@@ -6955,7 +6986,12 @@ let private compileBaselineV4
                 | patches -> jit.WriteCodeWithPatches(result.Code, patches))
         let registerTicks =
             measureCompileUnitTicks profileEnabled (fun () ->
-                registerCodeBlock (int64 addr) result.Code.Length Map.empty)
+                let codeBase = int64 addr
+                registerCodeBlock codeBase result.Code.Length Map.empty
+                registerExternalPerfMapCodeBlock
+                    codeBase
+                    result.Code.Length
+                    (Map.ofList [ sprintf "b4_root_len%d" result.Code.Length, 0 ]))
         let bytesPerNode = if jsirNodes = 0 then 0.0 else float result.Code.Length / float jsirNodes
         let totalMs = sw.ElapsedMilliseconds
         match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DUMP_PATH") with
@@ -7553,7 +7589,7 @@ let private compileManagedICSlowPathCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
 
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileManagedICSlowPathCaller" buf
 
 /// Compile the IC slow path intrinsic to native code
 /// Must be called before compiling any code that uses ICs
@@ -8007,7 +8043,7 @@ let compileJsBuiltinAdapter0 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsBuiltinAdapter0" buf
 
 let compileJsBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8033,7 +8069,7 @@ let compileJsBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsBuiltinAdapter1" buf
 
 let compileJsBuiltinAdapter1ReturnArg0 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8060,7 +8096,7 @@ let compileJsBuiltinAdapter1ReturnArg0 (jit: JitCompiler) (builtinAddr: int64) :
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsBuiltinAdapter1ReturnArg0" buf
 
 let compileJsBuiltinAdapterArgc1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8087,7 +8123,7 @@ let compileJsBuiltinAdapterArgc1 (jit: JitCompiler) (builtinAddr: int64) : int64
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsBuiltinAdapterArgc1" buf
 
 let compileJsBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8128,7 +8164,7 @@ let compileJsBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsBuiltinAdapter2" buf
 
 let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8182,7 +8218,7 @@ let compileJsBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsBuiltinAdapter3" buf
 
 let compileJsBuiltinAdapter5 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8220,7 +8256,7 @@ let compileJsBuiltinAdapter5 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsBuiltinAdapter5" buf
 
 let compileJsMethodBuiltinAdapter0 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8235,7 +8271,7 @@ let compileJsMethodBuiltinAdapter0 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinAdapter0" buf
 
 let compileJsMethodBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8263,7 +8299,7 @@ let compileJsMethodBuiltinAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinAdapter1" buf
 
 let compileJsMethodBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8307,7 +8343,7 @@ let compileJsMethodBuiltinAdapter2 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinAdapter2" buf
 
 let compileJsObjectGetOwnPropertyDescriptorMethodAdapter (jit: JitCompiler) : int64 =
     let descriptorBuiltinAddr = Js.Runtime.BuiltinRegistry.getAddress "js_object_get_own_property_descriptor"
@@ -8344,7 +8380,7 @@ let compileJsObjectGetOwnPropertyDescriptorMethodAdapter (jit: JitCompiler) : in
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsObjectGetOwnPropertyDescriptorMethodAdapter" buf
 
 let compileJsObjectHasOwnMethodAdapter (jit: JitCompiler) : int64 =
     let objGetPropFlagsAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_get_prop_flags"
@@ -8389,7 +8425,7 @@ let compileJsObjectHasOwnMethodAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsObjectHasOwnMethodAdapter" buf
 
 let compileJsObjectHasOwnPropertyMethodAdapter (jit: JitCompiler) : int64 =
     let objGetPropFlagsAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_get_prop_flags"
@@ -8432,7 +8468,7 @@ let compileJsObjectHasOwnPropertyMethodAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsObjectHasOwnPropertyMethodAdapter" buf
 
 let compileJsObjectFromEntriesMethodAdapter (jit: JitCompiler) : int64 =
     let objCreateDefaultAddr = Js.Runtime.BuiltinRegistry.getAddress "obj_create_default"
@@ -8542,7 +8578,7 @@ let compileJsObjectFromEntriesMethodAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsObjectFromEntriesMethodAdapter" buf
 
 let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8599,7 +8635,7 @@ let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinAdapter3" buf
 
 let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
     let undefinedValue = uint64 (int64 Js.Value.Tagged.jsUndefined)
@@ -8830,7 +8866,7 @@ let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
         buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.movImm64 Reg.RAX 3UL)
     buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsFunctionCallMethodAdapter" buf
 
 let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8907,7 +8943,7 @@ let compileJsMethodBuiltinFoldAdapter1 (jit: JitCompiler) (builtinAddr: int64) :
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinFoldAdapter1" buf
 
 let compileJsMethodBuiltinVarargsPushAdapter (jit: JitCompiler) (pushAddr: int64) (lenAddr: int64) : int64 =
     let buf = CodeBuffer()
@@ -8969,7 +9005,7 @@ let compileJsMethodBuiltinVarargsPushAdapter (jit: JitCompiler) (pushAddr: int64
     buf.Emit(X64.pop Reg.R13)
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinVarargsPushAdapter" buf
 
 /// Hand-assembled JS-call adapter for Array.of-style varargs packaging.
 /// Preserves current engine behavior by returning a fresh array containing all
@@ -9038,7 +9074,7 @@ let compileJsArrayOfAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
 
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileJsArrayOfAdapter" buf
 
 let mutable private boundCallInvokerCode: int64 option = None
 let mutable private boundCallInvokerFuncIdxSmi: int32 option = None
@@ -9193,7 +9229,7 @@ let private ensureBoundCallInvoker (jit: JitCompiler) : int32 =
         buf.Emit(X64.pop Reg.RBP)
         buf.Emit(X64.ret ())
 
-        let codeAddr = int64 (jit.WriteCode(buf.ToArray()))
+        let codeAddr = writeExternalPerfMappedBuffer jit "compile_bound_call_invoker" buf
         let funcIdx = Js.Runtime.FuncTable.register codeAddr
         let smi = (funcIdx <<< 3) ||| 1
         printfn "  compiled bound_call_invoker @ 0x%X" codeAddr
@@ -9325,7 +9361,7 @@ let compileJsBindAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
 
-    let codeAddr = int64 (jit.WriteCode(buf.ToArray()))
+    let codeAddr = writeExternalPerfMappedBuffer jit "compile_js_bind_adapter" buf
     printfn "  compiled js_bind_adapter @ 0x%X" codeAddr
     codeAddr
 
@@ -10497,7 +10533,7 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.R12)
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
-    int64 (jit.WriteCode(buf.ToArray()))
+    writeExternalPerfMappedBuffer jit "compile_compileNativeGcTrampoline" buf
 
 /// Initialize GC — must be called after heap is initialized, before any compilation
 let initializeGC (jit: JitCompiler) =
