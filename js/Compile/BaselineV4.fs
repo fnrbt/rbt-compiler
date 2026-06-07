@@ -159,8 +159,8 @@ and private BindingRef =
 
 and private FunctionLayout = {
     Id: int
-    Locals: Set<string>
-    CapturedLocals: Set<string>
+    Locals: HashSet<string>
+    CapturedLocals: HashSet<string>
     EnvSlots: System.Collections.Generic.Dictionary<string, int>
     Bindings: System.Collections.Generic.Dictionary<string, BindingRef>
     Children: FunctionLayout array
@@ -1732,8 +1732,13 @@ let private hoistedFunctionDecls (body: Stmt list) =
 let private newNameHashSet () =
     HashSet<string>(StringComparer.Ordinal)
 
-let private hashSetToNameSet (items: HashSet<string>) : Set<string> =
-    items |> Set.ofSeq
+let private emptyNameHashSet () =
+    newNameHashSet()
+
+let private differenceNameHashSet (left: HashSet<string>) (right: HashSet<string>) =
+    let result = HashSet<string>(left, StringComparer.Ordinal)
+    result.ExceptWith(right)
+    result
 
 let rec private collectLayoutExprInfo
     (childFns: ResizeArray<FuncDef>)
@@ -1871,7 +1876,7 @@ let private collectLayoutBodyInfo (body: Stmt list) =
     let refs = newNameHashSet()
     for stmt in body do
         collectLayoutStmtInfo childFns refs stmt
-    childFns.ToArray(), hashSetToNameSet refs
+    childFns.ToArray(), refs
 
 let rec private collectDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
     match stmt with
@@ -1945,12 +1950,12 @@ let rec private collectVarDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
 let private collectBodyDecls (body: Stmt list) =
     let decls = newNameHashSet()
     for stmt in body do collectDeclsInto decls stmt
-    hashSetToNameSet decls
+    decls
 
 let private collectBodyVarDecls (body: Stmt list) =
     let decls = newNameHashSet()
     for stmt in body do collectVarDeclsInto decls stmt
-    hashSetToNameSet decls
+    decls
 
 let private localNamesOfFuncFast (fn: FuncDef) =
     let locals = newNameHashSet()
@@ -1962,27 +1967,27 @@ let private localNamesOfFuncFast (fn: FuncDef) =
     | Some name -> locals.Add name |> ignore
     | None -> ()
     for stmt in fn.Body do collectDeclsInto locals stmt
-    hashSetToNameSet locals
+    locals
 
 type private RawFunctionLayout = {
     Id: int
     Fn: FuncDef option
-    Locals: Set<string>
-    DirectRefs: Set<string>
-    UpwardRefs: Set<string>
-    CapturedLocals: Set<string>
+    Locals: HashSet<string>
+    DirectRefs: HashSet<string>
+    UpwardRefs: HashSet<string>
+    CapturedLocals: HashSet<string>
     Children: RawFunctionLayout array
 }
 
-let private analyzeFunctionTree (nextId: int ref) (locals: Set<string>) (body: Stmt list) =
+let private analyzeFunctionTree (nextId: int ref) (locals: HashSet<string>) (body: Stmt list) =
     let rec analyze hasParent fnOpt locals body =
         let id = nextId.Value
         nextId.Value <- nextId.Value + 1
         let childFns, directRefs =
             let childFns, directRefs = collectLayoutBodyInfo body
-            if not hasParent && childFns.Length = 0 then [||], Set.empty else childFns, directRefs
+            if not hasParent && childFns.Length = 0 then [||], emptyNameHashSet() else childFns, directRefs
         let children = childFns |> Array.map (fun fn -> analyze true (Some fn) (localNamesOfFuncFast fn) fn.Body)
-        let localLookup = HashSet<string>(locals, StringComparer.Ordinal)
+        let localLookup = locals
         let childUpward = newNameHashSet()
         let capturedLocals = newNameHashSet()
         for child in children do
@@ -1999,8 +2004,8 @@ let private analyzeFunctionTree (nextId: int ref) (locals: Set<string>) (body: S
             Fn = fnOpt
             Locals = locals
             DirectRefs = directRefs
-            UpwardRefs = hashSetToNameSet upwardRefs
-            CapturedLocals = hashSetToNameSet capturedLocals
+            UpwardRefs = upwardRefs
+            CapturedLocals = capturedLocals
             Children = children
         }
     analyze false None locals body
@@ -2010,7 +2015,7 @@ let private buildFunctionLayouts rootRaw =
         let envSlots = System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
         raw.CapturedLocals |> Seq.iteri (fun i name -> envSlots.[name] <- i)
         let resolve name =
-            if Set.contains name raw.Locals then
+            if raw.Locals.Contains name then
                 match envSlots.TryGetValue name with
                 | true, slot -> LocalEnv slot
                 | false, _ -> StackLocal
@@ -2058,8 +2063,8 @@ let private analyzeProgram (program: Program) =
     let rootGlobalVars =
         match program.Kind with
         | Script -> collectBodyVarDecls program.Body
-        | Module -> Set.empty
-    let rootLocals = Set.difference rootDecls rootGlobalVars
+        | Module -> emptyNameHashSet()
+    let rootLocals = differenceNameHashSet rootDecls rootGlobalVars
     let raw = analyzeFunctionTree nextId rootLocals program.Body
     buildFunctionLayouts raw
 
@@ -8799,7 +8804,7 @@ let private bindingRef emitter name =
     | false, _ ->
         match emitter.Layout.EnvSlots.TryGetValue name with
         | true, slot -> LocalEnv slot
-        | false, _ -> if Set.contains name emitter.Layout.Locals then StackLocal else Global
+        | false, _ -> if emitter.Layout.Locals.Contains name then StackLocal else Global
 
 let private emitLoadEnvToRDX emitter depth =
     emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP envFrameDisp)
