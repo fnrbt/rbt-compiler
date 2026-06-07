@@ -1460,6 +1460,104 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
     @>
     defineLowLevelBuiltin "ic_populate_own_data" quot.Raw
 
+/// Cold named-read probe for own dynamic-map data properties. This is used
+/// before the full `ic_slow_get` path on ordinary objects that already have a
+/// dynamic map, avoiding the shape/prototype scan for cold namespace reads.
+let createICTryGetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
+    let icDataSlotSize = int64 (Marshal.SizeOf<NamedICData>())
+    let shapeDescSize = int64 ShapeDescriptorSize
+    let proxyShapeFlag = 2L
+    let protoNameHash = hashPropertyName "__proto__"
+    let deletedSentinel = 7L
+    let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
+    let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
+    let dynMapGetLastPairIndexCounterAddr = dynMapGetLastPairIndexAddr
+    let quot = <@
+        fun (obj: int64) (icDataAddr: int64) ->
+            let miss = 7L
+            let ctx = ptr<RuntimeContext> ctxAddr
+            let icDataBase = (ctx .*-> fun c -> c.ICDataBase) |> deref
+            let icSlotCount = (ctx .*-> fun c -> c.ICSlotCount) |> deref
+            let icDataEnd = icDataBase + icSlotCount * icDataSlotSize
+            let icAddrOk =
+                icDataBase <> 0L &&
+                icDataAddr >= icDataBase &&
+                icDataAddr + icDataSlotSize <= icDataEnd
+            if not icAddrOk then
+                miss
+            else
+                let normalizeHeapBits (bits: int64) =
+                    if bits = 0L || (bits &&& 7L) <> 0L then bits
+                    else
+                        let mutable live = bits
+                        let mutable hdr = heapPtr<JsObjectHeader> live
+                        let mutable tag = int64 (JsObject.packed hdr &&& 0xFF)
+                        while tag = 7L do
+                            live <- int64 (JsObject.shapeId hdr)
+                            hdr <- heapPtr<JsObjectHeader> live
+                            tag <- int64 (JsObject.packed hdr &&& 0xFF)
+                        live
+
+                let liveObj = normalizeHeapBits obj
+                if liveObj = 0L || (liveObj &&& 7L) <> 0L then
+                    miss
+                else
+                    let objHdr = heapPtr<JsObjectHeader> liveObj
+                    let objTag = int64 (JsObject.packed objHdr &&& 0xFF)
+                    if objTag <> 2L then
+                        miss
+                    else
+                        let shapeId = int64 (JsObject.shapeId objHdr)
+                        let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
+                        let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
+                        let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
+                        if (shapeFlags &&& proxyShapeFlag) <> 0L then
+                            miss
+                        else
+                            let icData = ptr<NamedICData> icDataAddr
+                            let propHash = (icData .*-> fun ic -> ic.PropHash) |> deref
+                            let nameStr = int64 ((icData .*-> fun ic -> ic.NameStr) |> deref)
+                            if propHash = protoNameHash || nameStr = 0L || (nameStr &&& 7L) <> 0L then
+                                miss
+                            else
+                                let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
+                                if mapRef = 0L || (mapRef &&& 7L) <> 0L then
+                                    miss
+                                else
+                                    let mapHdr = heapPtr<JsDynMapHeader> mapRef
+                                    let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
+                                    if mapTag <> dynMapTag then
+                                        miss
+                                    else
+                                        let value = objDynMapGet liveObj nameStr
+                                        if ((ctx .*-> fun c -> c.PropertyLookupFound) |> deref) = 0L then
+                                            miss
+                                        elif value = deletedSentinel then
+                                            miss
+                                        else
+                                            let pairIndex = (ptr<int64> dynMapGetLastPairIndexCounterAddr) |> deref
+                                            let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
+                                            if pairIndex < 0L || pairIndex + 1L >= cap * 2L then
+                                                miss
+                                            else
+                                                let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                                writeBarrier (ptr<JsArrayHeader> bucketsAbs) nameStr
+                                                Arr.set bucketsAbs pairIndex (int32 nameStr)
+
+                                                let payload = icData .*-> fun ic -> ic.Payload
+                                                (payload .*-> fun p -> p.EntryCount) *<- 1
+                                                (payload .*-> fun p -> p.State) *<- 1
+                                                let entry0 = payload .*-> fun p -> p.Entry0
+                                                let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((nameStr &&& 0xFFFFFFFFL) <<< 32)
+                                                (entry0 .*-> fun e -> e.ShapeId) *<- packedShapeId
+                                                (entry0 .*-> fun e -> e.ByteOffset) *<- int32 pairIndex
+                                                (entry0 .*-> fun e -> e.ProtoValidity) *<- int32 ownDynMapICGuardId
+                                                let receiverProtoGuard = (payload .*-> fun p -> p.Entry1) .*-> fun e -> e.ShapeId
+                                                receiverProtoGuard *<- 0L
+                                                value
+    @>
+    defineLowLevelBuiltin "ic_try_get_own_dynmap" quot.Raw
+
 /// Fast named-write IC hit for own dynamic-map data properties. The caller has
 /// already selected an IC slot; this helper revalidates the receiver shape, map,
 /// bucket key, and descriptor flags before storing.
