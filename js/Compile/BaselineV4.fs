@@ -2301,7 +2301,10 @@ let private allocNamedReadICSlot (name: string) : int64 =
     allocNamedICSlot name
 
 let private allocNamedWriteICSlot (name: string) : int64 =
-    allocNamedICSlot name
+    let addr = allocNamedICSlot name
+    Marshal.WriteInt32(nativeint addr + 0n, 0)
+    Marshal.WriteInt32(nativeint addr + 4n, 0)
+    addr
 
 let private allocDynamicReadICSlot () : int64 =
     let addr = int64 (Js.Compile.JsToHL.allocICSlot())
@@ -5982,12 +5985,23 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitClearComputedWriteState()
 
-    // The setter path is authoritative. After it returns, cache only the
-    // resulting own-data slot, if one exists for this receiver/name pair.
+    // The setter path is authoritative. After it returns, populate an empty
+    // write IC once. Polymorphic write sites keep the first monomorphic fast
+    // path instead of rescanning and overwriting the cache on every miss.
     buf.Emit(movRegMem Reg.R9 Reg.RSP)
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotEntryCountOffset))
+    buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+    buf.Emit(X64.jeRel32 0)
+    let jePopulatePatch = buf.Position - 4
+    buf.Emit(X64.jmpRel32 0)
+    let jmpSkipPopulatePatch = buf.Position - 4
+    let populatePos = buf.Position
+    patchRel32 buf jePopulatePatch populatePos
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(X64.movRegReg Reg.RSI Reg.R9)
     emitRootedRawBuiltinCall buf 16 2 "ic_populate_own_data"
+    let skipPopulatePos = buf.Position
+    patchRel32 buf jmpSkipPopulatePatch skipPopulatePos
     buf.Emit(X64.addImm32 Reg.RSP 16)
 
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 8y)

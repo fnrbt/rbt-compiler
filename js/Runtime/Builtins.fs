@@ -1435,6 +1435,8 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                                                     0L
                                                 else
                                                     let payload = icData .*-> fun ic -> ic.Payload
+                                                    (payload .*-> fun p -> p.EntryCount) *<- 1
+                                                    (payload .*-> fun p -> p.State) *<- 1
                                                     let entry0 = payload .*-> fun p -> p.Entry0
                                                     let packedShapeId = (shapeId &&& 0xFFFFFFFFL) ||| ((nameStr &&& 0xFFFFFFFFL) <<< 32)
                                                     (entry0 .*-> fun e -> e.ShapeId) *<- packedShapeId
@@ -1446,6 +1448,8 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
 
                             if cacheableSlot >= 0L then
                                 let payload = icData .*-> fun ic -> ic.Payload
+                                (payload .*-> fun p -> p.EntryCount) *<- 1
+                                (payload .*-> fun p -> p.State) *<- 1
                                 let entry0 = payload .*-> fun p -> p.Entry0
                                 (entry0 .*-> fun e -> e.ShapeId) *<- shapeId
                                 (entry0 .*-> fun e -> e.ByteOffset) *<- int32 (Offsets.ObjectSlots + cacheableSlot * Sizes.ObjectSlot)
