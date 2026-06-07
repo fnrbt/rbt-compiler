@@ -1297,6 +1297,7 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
     let flagsPresentMask = 0x80L
     let writableFlag = 0x1L
     let deletedSentinel = 7L
+    let invalidICShapeId = 0xDEADBEEFL
     let ownDynMapICGuardId = ICGuardSentinel.OwnDynMapEntry
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let quot = <@
@@ -1312,6 +1313,14 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
             if not icAddrOk then
                 0L
             else
+                let markInvalidReceiverUncacheable () =
+                    let icData = ptr<NamedICData> icDataAddr
+                    let payload = icData .*-> fun ic -> ic.Payload
+                    (payload .*-> fun p -> p.EntryCount) *<- 0
+                    (payload .*-> fun p -> p.State) *<- 3
+                    let entry0 = payload .*-> fun p -> p.Entry0
+                    (entry0 .*-> fun e -> e.ShapeId) *<- invalidICShapeId
+                    0L
                 let normalizeHeapBits (bits: int64) =
                     if bits = 0L || (bits &&& 7L) <> 0L then bits
                     else
@@ -1326,21 +1335,34 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
 
                 let liveObj = normalizeHeapBits obj
                 if liveObj = 0L || (liveObj &&& 7L) <> 0L then
-                    0L
+                    markInvalidReceiverUncacheable()
                 else
                     let objHdr = heapPtr<JsObjectHeader> liveObj
                     let objTag = int64 (JsObject.packed objHdr &&& 0xFF)
                     if objTag <> 2L then
-                        0L
+                        markInvalidReceiverUncacheable()
                     else
                         let shapeId = int64 (JsObject.shapeId objHdr)
                         let shapeTableBase = (ctx .*-> fun c -> c.ShapeTableBase) |> deref
                         let shapeHdr = Shape.header (shapeTableBase + (shapeId >>> 8) * shapeDescSize)
                         let shapeFlags = int64 ((Shape.flagsPtr shapeHdr) |> deref)
                         if (shapeFlags &&& proxyShapeFlag) <> 0L then
+                            let icData = ptr<NamedICData> icDataAddr
+                            let payload = icData .*-> fun ic -> ic.Payload
+                            (payload .*-> fun p -> p.EntryCount) *<- 0
+                            (payload .*-> fun p -> p.State) *<- 3
+                            let entry0 = payload .*-> fun p -> p.Entry0
+                            (entry0 .*-> fun e -> e.ShapeId) *<- invalidICShapeId
                             0L
                         else
                             let icData = ptr<NamedICData> icDataAddr
+                            let markAttemptedUncacheable () =
+                                let payload = icData .*-> fun ic -> ic.Payload
+                                (payload .*-> fun p -> p.EntryCount) *<- 0
+                                (payload .*-> fun p -> p.State) *<- 3
+                                let entry0 = payload .*-> fun p -> p.Entry0
+                                (entry0 .*-> fun e -> e.ShapeId) *<- invalidICShapeId
+                                0L
                             let propHash = (icData .*-> fun ic -> ic.PropHash) |> deref
                             let nameStr = int64 ((icData .*-> fun ic -> ic.NameStr) |> deref)
                             let propCount = int64 ((Shape.propCountPtr shapeHdr) |> deref)
@@ -1377,16 +1399,16 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
 
                             let cacheOwnDynMapEntry () =
                                 if nameStr = 0L then
-                                    0L
+                                    markAttemptedUncacheable()
                                 else
                                     let mapRef = int64 ((JsObject.dynMapSlot objHdr .*-> fun s -> s.Value) |> deref)
                                     if mapRef = 0L || (mapRef &&& 7L) <> 0L then
-                                        0L
+                                        markAttemptedUncacheable()
                                     else
                                         let mapHdr = heapPtr<JsDynMapHeader> mapRef
                                         let mapTag = int64 (((mapHdr .*-> fun h -> h.Packed) |> deref) &&& 0xFFu)
                                         if mapTag <> dynMapTag then
-                                            0L
+                                            markAttemptedUncacheable()
                                         else
                                             let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                                             let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
@@ -1417,7 +1439,7 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                                                             pairIndex <- candidatePair
                                                 bi <- bi + 1L
                                             if pairIndex < 0L then
-                                                0L
+                                                markAttemptedUncacheable()
                                             else
                                                 let mutable rawFlags = 7L
                                                 let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
@@ -1432,7 +1454,7 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                                                     rawFlags = 7L ||
                                                     ((rawFlags &&& accessorFlagsMask) = 0L && (rawFlags &&& writableFlag) <> 0L)
                                                 if not flagsOk then
-                                                    0L
+                                                    markAttemptedUncacheable()
                                                 else
                                                     let payload = icData .*-> fun ic -> ic.Payload
                                                     (payload .*-> fun p -> p.EntryCount) *<- 1
@@ -1460,7 +1482,7 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                             elif found = 0L then
                                 cacheOwnDynMapEntry()
                             else
-                                0L
+                                markAttemptedUncacheable()
     @>
     defineLowLevelBuiltin "ic_populate_own_data" quot.Raw
 

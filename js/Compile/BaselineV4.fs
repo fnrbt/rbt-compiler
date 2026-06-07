@@ -5985,11 +5985,12 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitClearComputedWriteState()
 
-    // The setter path is authoritative. After it returns, populate an empty
-    // write IC once. Polymorphic write sites keep the first monomorphic fast
-    // path instead of rescanning and overwriting the cache on every miss.
+    // The setter path is authoritative. After it returns, populate a write IC
+    // only before the site has made any populate attempt. Uncacheable sites
+    // keep using the setter path without rescanning for a cacheable slot on
+    // every miss.
     buf.Emit(movRegMem Reg.R9 Reg.RSP)
-    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotEntryCountOffset))
+    buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotStateOffset))
     buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
     buf.Emit(X64.jeRel32 0)
     let jePopulatePatch = buf.Position - 4
