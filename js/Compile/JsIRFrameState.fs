@@ -465,6 +465,95 @@ let private collectChildFunctions body =
     body |> List.iter walkStmt
     childFns.ToArray()
 
+let rec private exprHasDirectSafepoint expr =
+    match expr with
+    | J.EAwait _
+    | J.EYield _ -> true
+    | J.EFunction _ -> false
+    | J.EObject props ->
+        props
+        |> List.exists (fun (key, value) ->
+            (match key with J.Computed keyExpr -> exprHasDirectSafepoint keyExpr | _ -> false)
+            || exprHasDirectSafepoint value)
+    | J.EArray items
+    | J.ESequence items ->
+        items |> List.exists exprHasDirectSafepoint
+    | J.ERead(baseExpr, J.Computed key, _)
+    | J.EDelete(baseExpr, J.Computed key) ->
+        exprHasDirectSafepoint baseExpr || exprHasDirectSafepoint key
+    | J.ERead(baseExpr, _, _)
+    | J.EDelete(baseExpr, _) ->
+        exprHasDirectSafepoint baseExpr
+    | J.EWrite(baseExpr, J.Computed key, value, _) ->
+        exprHasDirectSafepoint baseExpr || exprHasDirectSafepoint key || exprHasDirectSafepoint value
+    | J.EWrite(baseExpr, _, value, _) ->
+        exprHasDirectSafepoint baseExpr || exprHasDirectSafepoint value
+    | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
+        exprHasDirectSafepoint baseExpr || exprHasDirectSafepoint key || List.exists exprHasDirectSafepoint args
+    | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
+        exprHasDirectSafepoint baseExpr || List.exists exprHasDirectSafepoint args
+    | J.ECall(target, thisArg, args, _, _) ->
+        exprHasDirectSafepoint target
+        || (thisArg |> Option.exists exprHasDirectSafepoint)
+        || List.exists exprHasDirectSafepoint args
+    | J.EBuiltinCall(_, args) ->
+        args |> List.exists exprHasDirectSafepoint
+    | J.EUnary(_, inner)
+    | J.ETypeOf inner ->
+        exprHasDirectSafepoint inner
+    | J.EBinary(_, a, b)
+    | J.EAssign(a, b)
+    | J.EInstanceOf(a, b)
+    | J.EIn(a, b) ->
+        exprHasDirectSafepoint a || exprHasDirectSafepoint b
+    | J.EConditional(cond, thn, els) ->
+        exprHasDirectSafepoint cond || exprHasDirectSafepoint thn || exprHasDirectSafepoint els
+    | J.ELiteral _
+    | J.EVar _
+    | J.EThis
+    | J.EGlobalThis -> false
+
+let rec private stmtHasDirectSafepoint stmt =
+    match stmt with
+    | J.SExpr expr
+    | J.SThrow expr
+    | J.SExportDefault expr ->
+        exprHasDirectSafepoint expr
+    | J.SReturn value ->
+        value |> Option.exists exprHasDirectSafepoint
+    | J.SVarDecl decls ->
+        decls |> List.exists (fun decl -> decl.Value |> Option.exists exprHasDirectSafepoint)
+    | J.SBlock body
+    | J.SLabel(_, body)
+    | J.SWith(_, body) ->
+        stmtListHasDirectSafepoint body
+    | J.SIf(cond, thn, els) ->
+        exprHasDirectSafepoint cond
+        || stmtListHasDirectSafepoint thn
+        || (els |> Option.exists stmtListHasDirectSafepoint)
+    | J.STry(body, catchClause, finallyBody) ->
+        stmtListHasDirectSafepoint body
+        || (catchClause |> Option.exists (fun c -> stmtListHasDirectSafepoint c.Body))
+        || (finallyBody |> Option.exists stmtListHasDirectSafepoint)
+    | J.SSwitch(expr, cases) ->
+        exprHasDirectSafepoint expr
+        || (cases |> List.exists (fun c ->
+            (c.Test |> Option.exists exprHasDirectSafepoint)
+            || stmtListHasDirectSafepoint c.Body))
+    | J.SLoop(_, init, cond, step, body) ->
+        (init |> Option.exists stmtHasDirectSafepoint)
+        || (cond |> Option.exists exprHasDirectSafepoint)
+        || (step |> Option.exists exprHasDirectSafepoint)
+        || stmtListHasDirectSafepoint body
+    | J.SFunctionDecl _
+    | J.SReturn None
+    | J.SBreak _
+    | J.SContinue _
+    | J.SExportNamed _ -> false
+
+and private stmtListHasDirectSafepoint body =
+    body |> List.exists stmtHasDirectSafepoint
+
 let buildCanonicalFunctionInfoMap (program: J.Program) =
     let infos = Dictionary<J.FuncDef, FunctionInfo>(HashIdentity.Reference)
     let nextId = ref 1
@@ -495,15 +584,17 @@ let private canonicalFunctionInfo (infos: Dictionary<J.FuncDef, FunctionInfo>) (
 let collectFunctionFrameMetadataScopesForCps (program: J.Program) : FunctionFrameMetadataScope list =
     let functionNames = buildCanonicalFunctionNameMap program
     let scopes = ResizeArray<FunctionFrameMetadataScope>()
-    let scriptState = walkStmts empty program.Body
+    let scriptState =
+        if stmtListHasDirectSafepoint program.Body then walkStmts empty program.Body
+        else empty
     let mutable nextSite = 1 + scriptState.Safepoints.Length
     let addFunctionScope fn =
         let debugName = canonicalFunctionName functionNames fn
-        let body = fn.Body
-        let st = walkStmts empty body
-        if not st.Safepoints.IsEmpty then
-            scopes.Add(metadataScopeFromState debugName nextSite st)
-        nextSite <- nextSite + st.Safepoints.Length
+        if stmtListHasDirectSafepoint fn.Body then
+            let st = walkStmts empty fn.Body
+            if not st.Safepoints.IsEmpty then
+                scopes.Add(metadataScopeFromState debugName nextSite st)
+            nextSite <- nextSite + st.Safepoints.Length
     let rec walkExpr e =
         match e with
         | J.EFunction fn ->
@@ -603,7 +694,10 @@ let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
         match e with
         | J.EFunction fn ->
             let functionInfo = canonicalFunctionInfo functionInfos fn
-            let nextSite, sites = addAwaitSites functionInfo.Name (Some functionInfo.Ordinal) nextSite (analyzeFunction fn)
+            let points =
+                if stmtListHasDirectSafepoint fn.Body then analyzeFunction fn
+                else []
+            let nextSite, sites = addAwaitSites functionInfo.Name (Some functionInfo.Ordinal) nextSite points
             let acc = addSitesToMap functionInfo.Name sites acc
             walkStmtsForFunctions nextSite acc fn.Body
         | J.EObject props -> props |> List.fold (fun (n, a) (_, v) -> walkExpr n a v) (nextSite, acc)
@@ -648,7 +742,10 @@ let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
             decls |> List.fold (fun (n, a) d -> d.Value |> Option.map (fun value -> walkExpr n a value) |> Option.defaultValue (n, a)) (nextSite, acc)
         | J.SFunctionDecl(name, fn) ->
             let functionInfo = canonicalFunctionInfo functionInfos fn
-            let nextSite, sites = addAwaitSites functionInfo.Name (Some functionInfo.Ordinal) nextSite (analyzeFunction fn)
+            let points =
+                if stmtListHasDirectSafepoint fn.Body then analyzeFunction fn
+                else []
+            let nextSite, sites = addAwaitSites functionInfo.Name (Some functionInfo.Ordinal) nextSite points
             let acc = addSitesToMap functionInfo.Name sites acc
             walkStmtsForFunctions nextSite acc fn.Body
         | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmtsForFunctions nextSite acc body
@@ -675,7 +772,10 @@ let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
     and walkStmtsForFunctions nextSite acc body =
         body |> List.fold (fun (n, a) stmt -> walkStmtForFunctions n a stmt) (nextSite, acc)
 
-    let nextSite, scriptSites = addAwaitSites "<script>" (Some 0) 1 (analyzeProgram program)
+    let scriptPoints =
+        if stmtListHasDirectSafepoint program.Body then analyzeProgram program
+        else []
+    let nextSite, scriptSites = addAwaitSites "<script>" (Some 0) 1 scriptPoints
     let acc = if scriptSites.IsEmpty then Map.empty else Map.add "<script>" scriptSites Map.empty
     snd (walkStmtsForFunctions nextSite acc program.Body)
 
