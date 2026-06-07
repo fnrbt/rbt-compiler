@@ -6102,11 +6102,37 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                 let activeNameSymbol = load64i(ctxAddr + currentNameSymbolOffset)
                 let nameTableBase = load64i(ctxAddr + nameTableBaseOffset)
                 let nameTableCount = load64i(ctxAddr + nameTableCountOffset)
-                let activeNameSymbolMatches =
+                let activeNameSymbolValid =
                     activeNameSymbol > 0L &&
                     activeNameSymbol < nameTableCount &&
-                    nameTableBase <> 0L &&
-                    int64 (load32i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryStringBitsOffset)) = nameStr
+                    nameTableBase <> 0L
+                let activeNameStringBits =
+                    if activeNameSymbolValid then
+                        int64 (load32i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryStringBitsOffset))
+                    else
+                        0L
+                let activeNameMatches =
+                    if not activeNameSymbolValid || activeNameStringBits = 0L then
+                        false
+                    elif activeNameStringBits = nameStr then
+                        true
+                    elif (activeNameStringBits &&& 7L) <> 0L then
+                        false
+                    else
+                        let activeS = Str.open_ (int32 activeNameStringBits)
+                        if Str.length activeS <> n then
+                            false
+                        else
+                            let mutable same = true
+                            let mutable ai = 0L
+                            while ai < n && same do
+                                if Str.get activeS ai <> Str.get s ai then same <- false
+                                ai <- ai + 1L
+                            same
+                let canonicalNameStr =
+                    if activeNameMatches then activeNameStringBits else nameStr
+                let activeNameSymbolMatches =
+                    activeNameMatches
                 let mutable h =
                     if activeNameSymbolMatches then
                         load64i(nameTableBase + activeNameSymbol * nameEntrySize + nameEntryHashOffset)
@@ -6140,6 +6166,9 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                                     if Str.get sk j <> Str.get s j then eq <- 0L
                                     j <- j + 1L
                         if eq = 1L then
+                            if k <> canonicalNameStr then
+                                writeBarrier (ptr<JsArrayHeader> bucketsAbs) canonicalNameStr
+                                Arr.set bucketsAbs (idx * 2L) (int32 canonicalNameStr)
                             let valueSlot = idx * 2L + 1L
                             let oldValue = int64 (Arr.get bucketsAbs valueSlot)
                             writeBarrier (ptr<JsArrayHeader> bucketsAbs) value
@@ -6160,7 +6189,7 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                     value
                 else
                     let mutable vCur = value
-                    let mutable nameCur = nameStr
+                    let mutable nameCur = canonicalNameStr
                     // Grow when the load factor would exceed 0.5. Raw-bump the new
                     // bucket buffer (no GC, so dictAbs/value/nameStr stay valid).
                     if (count + 1L) * 2L > cap then
