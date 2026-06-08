@@ -2492,6 +2492,10 @@ let invalidateAllICSlots () =
             Marshal.WriteInt64(addr + entryOffset, 0xDEADBEEFL)
             Marshal.WriteInt32(addr + entryOffset + 8n, 0)
             Marshal.WriteInt32(addr + entryOffset + 12n, 0)
+    // The global read stub cache keys on (shapeId, validity-cell idx), both of
+    // which are reused after a world reset, so it must be emptied here alongside
+    // the per-site IC arena.
+    Js.Runtime.Builtins.clearGlobalReadStubCache()
 
 let resetProcessLocalCachesForTesting () =
     pendingLazyFunctions.Clear()
@@ -4955,6 +4959,41 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         patchRel32 buf patch icSlowPos
     patchRel32 buf functionICSlowJump icSlowPos
 
+    // --- Global read stub cache probe (own-data). Mirrors the own-dyn probe
+    // above. The 32-byte save area also carries the IC slot across ic_slow_get so
+    // the populate after the slow path can read the resulting per-site IC entry.
+    buf.Emit(X64.subImm32 Reg.RSP 32)
+    buf.Emit(movMemReg Reg.RSP Reg.R9)                 // [RSP]    = R9 (IC slot)
+    buf.Emit(movMemDisp8Reg Reg.RSP 8y Reg.RAX)        // [RSP+8]  = RAX (symbol)
+    buf.Emit(movMemDisp8Reg Reg.RSP 16y Reg.RDI)       // [RSP+16] = RDI (obj)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))  // RSI = propHash
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 8
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf "objStubProbe"
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(X64.pop Reg.R13)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
+    buf.Emit(X64.jeRel32 0)
+    let jeStubProbeMissPatch = buf.Position - 4
+    // Stub HIT: pop save area, push value, return.
+    buf.Emit(X64.addImm32 Reg.RSP 32)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    // Stub MISS: restore receiver/symbol/IC-slot, keep the save area on the stack,
+    // and fall through to the ic_slow_get setup below.
+    let stubProbeMissPos = buf.Position
+    patchRel32 buf jeStubProbeMissPatch stubProbeMissPos
+    buf.Emit(movRegMem Reg.R9 Reg.RSP)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 8y)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.RSP 16y)
+
     // Set CurrentNameSymbol (some downstream builtins use it as a fast-find hint).
     buf.Emit(movMemDisp32Reg Reg.R14 currentNameSymbolDisp Reg.RAX)
 
@@ -4982,6 +5021,28 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.RSP 8)
     emitPopValueStackRootFrame buf
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+
+    // --- Populate the global read stub cache from the resulting own-data per-site
+    // IC entry. The 32-byte save area (from the stub probe above) still holds the
+    // IC slot at [RSP]. Stash the result, call objStubStoreFromIC(propHash, icSlot),
+    // restore the result, pop the save area. The non-ordinary paths jump to
+    // afterSlowLookupPos below (skipping this) and never set up a save area.
+    buf.Emit(movMemDisp8Reg Reg.RSP 24y Reg.RAX)       // [RSP+24] = result
+    buf.Emit(movRegMem Reg.R9 Reg.RSP)                 // R9 = IC slot (from save)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))  // RDI = propHash
+    buf.Emit(X64.movRegReg Reg.RSI Reg.R9)             // RSI = IC slot
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitPushValueStackRootFrame buf 8
+    buf.Emit(X64.push Reg.R13)
+    buf.Emit(X64.push Reg.RSI)
+    buf.Emit(X64.push Reg.RDI)
+    emitRawCall buf "objStubStoreFromIC"
+    buf.Emit(X64.addImm32 Reg.RSP 16)
+    buf.Emit(X64.pop Reg.R13)
+    emitPopValueStackRootFrame buf
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 24y)       // RAX = result (restored)
+    buf.Emit(X64.addImm32 Reg.RSP 32)                  // pop save area
 
     let afterSlowLookupPos = buf.Position
     patchRel32 buf (namedSlowDoneJump + 1) afterSlowLookupPos

@@ -418,6 +418,10 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.
 /// The clone gets fresh heap/shape bytes; compiled builtins and trampolines remain shared.
 let private cloneRuntimeImage () =
+    // Always drop the global read stub cache on a world reset: shape ids and
+    // validity-cell indices are reused afterwards, and the slow-init (None) path
+    // below skips invalidateAllICSlots, so clearing here covers every reset.
+    Js.Runtime.Builtins.clearGlobalReadStubCache()
     match runtimeImage with
     | None -> () // Runtime image is created by ensureJitInitialized.
     | Some image ->
@@ -570,6 +574,10 @@ let resetEngineForTesting () =
     Js.Compile.BaselineOsr.resetProcessLocalStateForTesting()
     Js.Runtime.BuiltinRegistry.resetForTesting()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()
+    // The global read stub cache keys on (shapeId, validity-cell idx); a fresh
+    // ShapeRegistry below restarts shape ids from scratch, so stale entries must
+    // be dropped or they alias the next world's shapes.
+    Js.Runtime.Builtins.clearGlobalReadStubCache()
     Js.Compile.Compile.resetLazyCompilationForTesting()
     Js.Compile.Compile.resetProcessLocalRuntimeAdaptersForTesting()
     Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()

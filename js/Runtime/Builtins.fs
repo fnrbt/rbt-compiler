@@ -430,6 +430,34 @@ do
 
 let private builtinPerfAddr (slot: int) = int64 (builtinPerfBuf + nativeint (slot * 8))
 let private builtinPerfEnabledAddr = builtinPerfAddr builtinPerfEnabledSlot
+
+// --- Global read stub cache: a process-global, direct-mapped (shapeId, propHash)
+// -> own-data byteOffset cache that backs the named-read slow path. The probe and
+// populate live in small dedicated builtins (objStubProbe / objStubStoreFromIC)
+// that the named-read IC word calls around ic_slow_get; ic_slow_get itself is at
+// the QuoteLang codegen ceiling and miscompiles under any inline edit. The buffer
+// uses a kernel-chosen address (every fixed high address collided with a region
+// the warm snapshot remaps -> SIGSEGV); its live base is published to a perf-buffer
+// slot so the JIT loads it at runtime instead of baking a dynamic address.
+let private globalReadStubCacheEntries = 65536           // 2^16, mask 0xFFFF
+let private globalReadStubCacheEntrySize = 32
+// Entry: [shapeId:8][propHash:8][byteOffset:4][validity:4=0][pad:8].
+let private globalReadStubCacheBuf =
+    let bytes = globalReadStubCacheEntries * globalReadStubCacheEntrySize
+    let p = Marshal.AllocHGlobal(bytes)
+    for i in 0 .. (bytes / 8) - 1 do Marshal.WriteInt64(p + nativeint (i * 8), 0L)
+    p
+// Perf slot 39 (reserved, never cleared by resetBuiltinPerfCounters) holds the
+// live buffer base for the JIT to read.
+let private globalReadStubCacheBaseSlot = 39
+do Marshal.WriteInt64(builtinPerfBuf + nativeint (globalReadStubCacheBaseSlot * 8), int64 globalReadStubCacheBuf)
+let globalReadStubCacheBaseSlotAddr = builtinPerfAddr globalReadStubCacheBaseSlot
+let globalReadStubCacheMask = int64 (globalReadStubCacheEntries - 1)
+let globalReadStubCacheEntrySizeL = int64 globalReadStubCacheEntrySize
+let clearGlobalReadStubCache () =
+    for i in 0 .. (globalReadStubCacheEntries - 1) do
+        Marshal.WriteInt64(globalReadStubCacheBuf + nativeint (i * globalReadStubCacheEntrySize), 0L)
+
 /// Stable address of the computed-key-write signal flag (see slot comment above).
 let computedKeyWriteFlagAddr = builtinPerfAddr computedKeyWriteFlagSlot
 let private shapeAllocBuiltinAddr = builtinPerfAddr shapeAllocBuiltinSlot
@@ -1580,6 +1608,65 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 protoResult
     @>
     defineBuiltin "ic_slow_get" quot.Raw
+
+/// Global read stub cache probe, called from the named-read IC word (via the
+/// proven emitRootedRawBuiltinCall path) before ic_slow_get. Returns the cached
+/// own-data value on a hit, or sentinel 7 (Reserved2 — never a live own-data value)
+/// on a miss, so the IC word branches on `== 7` exactly like the own-dyn-map probe.
+let createObjStubProbeBuiltin (ctxAddr: int64) : Builtin =
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let stubBaseSlotAddr = globalReadStubCacheBaseSlotAddr
+    let stubMask = globalReadStubCacheMask
+    let stubEntrySize = globalReadStubCacheEntrySizeL
+    let quot = <@
+        fun (obj: int64) (propHash: int64) ->
+            let objTag = obj &&& 7L
+            if objTag <> 0L then 7L
+            else
+                let hb = load64i(ctxAddr + heapBaseOffset)
+                let mutable p = obj + hb
+                let mutable t = int64 (load32i p) &&& 0xFFL
+                while t = 7L do
+                    p <- int64 (load32i(p + 4L)) + hb
+                    t <- int64 (load32i p) &&& 0xFFL
+                if t <> 2L then 7L
+                else
+                    let shapeId = int64 (load32i(p + 4L))
+                    let idx = ((propHash ^^^ (propHash >>> 17) ^^^ (shapeId <<< 1) ^^^ (shapeId >>> 13)) &&& stubMask)
+                    let slot = (load64i stubBaseSlotAddr) + idx * stubEntrySize
+                    if load64i slot = shapeId && load64i (slot + 8L) = propHash && load32i (slot + 20L) = 0 then
+                        let byteOff = int64 (load32i(slot + 16L))
+                        let v = (int64 (load32i(int64 (load32i(p + 8L)) + hb + byteOff - 4L))) &&& 0xFFFFFFFFL
+                        if v <> 7L then v else 7L
+                    else 7L
+    @>
+    defineBuiltin "objStubProbe" quot.Raw
+
+/// Global read stub cache populate, called from the named-read IC word after
+/// ic_slow_get. If ic_slow_get left an own-data entry (ProtoValidity = 0) in
+/// per-site IC entry0, copy (entry0.shapeId, propHash) -> entry0.byteOffset into
+/// the global cache. Returns 0.
+let createObjStubStoreFromICBuiltin (_ctxAddr: int64) : Builtin =
+    let stubBaseSlotAddr = globalReadStubCacheBaseSlotAddr
+    let stubMask = globalReadStubCacheMask
+    let stubEntrySize = globalReadStubCacheEntrySizeL
+    let quot = <@
+        fun (propHash: int64) (icDataAddr: int64) ->
+            let entryCount = int64 (load32i icDataAddr)
+            let e0Shape = load64i(icDataAddr + 8L)
+            let e0Proto = int64 (load32i(icDataAddr + 20L))
+            if entryCount >= 1L && e0Proto = 0L && e0Shape <> 0L then
+                let byteOff = int64 (load32i(icDataAddr + 16L))
+                let idx = ((propHash ^^^ (propHash >>> 17) ^^^ (e0Shape <<< 1) ^^^ (e0Shape >>> 13)) &&& stubMask)
+                let slot = (load64i stubBaseSlotAddr) + idx * stubEntrySize
+                store64i slot e0Shape |> ignore
+                store64i (slot + 8L) propHash |> ignore
+                store32i (slot + 16L) (int32 byteOff) |> ignore
+                store32i (slot + 20L) 0 |> ignore
+                store32i (slot + 24L) 0 |> ignore
+            0L
+    @>
+    defineBuiltin "objStubStoreFromIC" quot.Raw
 
 /// Populate a BaselineV4 named IC slot after the semantic setter path has run.
 /// Only own, writable data properties are cacheable here; accessors, proxies,
