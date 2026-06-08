@@ -1565,6 +1565,49 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
                 equal
 
+        and stringContains (textValue: JsHeap.Value) (needleValue: JsHeap.Value) =
+            let text = JsHeap.toString textValue
+            let needle = JsHeap.toString needleValue
+            let textLen = JsHeap.stringLength text
+            let needleLen = JsHeap.stringLength needle
+            let mutable found = false
+            let mutable i = 0L
+            if needleLen = 0L then
+                found <- true
+            else
+                while not found && i + needleLen <= textLen do
+                    let mutable j = 0L
+                    let mutable same = true
+                    while same && j < needleLen do
+                        if JsHeap.stringCharCodeAt text (i + j) <> JsHeap.stringCharCodeAt needle j then
+                            same <- false
+                        j <- j + 1L
+                    if same then found <- true
+                    i <- i + 1L
+            found
+
+        and traceXhrMediaCompletion (url: JsHeap.Value) (status: int64) (bodyChainId: int64) (responseType: JsHeap.Value) (mode: JsHeap.Value) =
+            if stringContains url (JsHeap.stringLiteral "googlevideo.com/videoplayback") then
+                let bytes =
+                    if bodyChainId > 0L then
+                        HostBuffer.length (HostBuffer.ofInt bodyChainId)
+                    else
+                        0L
+                let mutable message = JsHeap.stringLiteral "[xhr-media] complete url="
+                message <- JsHeap.concat message url
+                message <- JsHeap.concat message (JsHeap.stringLiteral " status=")
+                message <- JsHeap.concat message (JsHeap.toString (JsHeap.int status))
+                message <- JsHeap.concat message (JsHeap.stringLiteral " responseType=")
+                message <- JsHeap.concat message (JsHeap.toString responseType)
+                message <- JsHeap.concat message (JsHeap.stringLiteral " mode=")
+                message <- JsHeap.concat message mode
+                message <- JsHeap.concat message (JsHeap.stringLiteral " chain=")
+                message <- JsHeap.concat message (JsHeap.toString (JsHeap.int bodyChainId))
+                message <- JsHeap.concat message (JsHeap.stringLiteral " bytes=")
+                message <- JsHeap.concat message (JsHeap.toString (JsHeap.int bytes))
+                JsHeap.consoleLogValue message |> ignore
+                JsHeap.consoleLogNewline() |> ignore
+
         and propLength (value: JsHeap.Value) =
             let lenValue = JsHeap.get value (JsHeap.nameLiteral "length")
             if JsHeap.kind lenValue = JsHeap.ValueKind.number then JsHeap.intValue lenValue else -1L
@@ -2138,10 +2181,12 @@ let fetchTransportGlobalsQuotation : Expr<JsHeap.Value> =
                 fire self (JsHeap.stringLiteral "readystatechange") |> ignore
                 let responseType = JsHeap.toString (JsHeap.get self (JsHeap.nameLiteral "responseType"))
                 if stringValueEquals responseType (JsHeap.stringLiteral "arraybuffer") then
+                    traceXhrMediaCompletion (JsHeap.get entry (JsHeap.nameLiteral "url")) status bodyChainId responseType (JsHeap.stringLiteral "arraybuffer")
                     let buffer = if bodyChainId > 0L then chainBackedArrayBuffer bodyChainId else emptyArrayBuffer()
                     JsHeap.set self (JsHeap.nameLiteral "responseText") (JsHeap.stringLiteral "") |> ignore
                     JsHeap.set self (JsHeap.nameLiteral "response") buffer |> ignore
                 else
+                    traceXhrMediaCompletion (JsHeap.get entry (JsHeap.nameLiteral "url")) status bodyChainId responseType (JsHeap.stringLiteral "text")
                     let text = if bodyChainId > 0L then chainToTextAndRelease bodyChainId else JsHeap.stringLiteral ""
                     JsHeap.set self (JsHeap.nameLiteral "responseText") text |> ignore
                     JsHeap.set self (JsHeap.nameLiteral "response") text |> ignore

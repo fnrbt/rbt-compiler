@@ -77,6 +77,15 @@ type PageScriptExecutionTiming = {
     TotalMs: int64
     LazyCompileMs: int64
     LazyCompileCount: int64
+    ManagedAllocCompileBytes: int64
+    ManagedAllocExecBytes: int64
+    ManagedAllocTotalBytes: int64
+    GC0CompileCount: int
+    GC1CompileCount: int
+    GC2CompileCount: int
+    GC0ExecCount: int
+    GC1ExecCount: int
+    GC2ExecCount: int
     LazyShapeCountDelta: int64
     LazyShapeTransitionDelta: int64
     ShapeBefore: int64
@@ -1127,6 +1136,23 @@ let private runBits (code: string) : int64 =
             c.IcSlowOwnShapeHit c.IcSlowOwnDynHit c.IcSlowProtoShapeHit c.IcSlowProtoDynHit c.IcSlowAccessorHit c.IcSlowMissing c.IcSlowNonOrdinary
             c.DynMapGet c.DynMapGetWithMap c.DynMapGetNoMap c.DynMapGetHit c.DynMapGetProbes
             c.DynMapSet c.DynMapSetCreated c.DynMapSetUpdate c.DynMapSetInsert c.DynMapSetGrow c.DynMapSetProbes
+        eprintfn "[dynmap-details] computedGet=%d computedCacheHit=%d computedOwnShape=%d computedOwnDynFallback=%d computedGenericFallback=%d getFlags=%d flagsProtoSetter=%d flagsSetFront=%d flagsObjGetPropFlags=%d flagsDescriptorRaw=%d setFlags=%d liveCount=%d entryAt=%d hashName=%d hashString=%d stringEq=%d"
+            c.ComputedDynMapGetCall c.ComputedDynMapGetCacheHit c.ComputedDynMapGetOwnShapeHit c.ComputedDynMapGetOwnDynFallbackHit c.ComputedDynMapGetGenericFallback
+            c.DynMapGetFlags c.DynMapGetFlagsProtoSetter c.DynMapGetFlagsSetFront c.DynMapGetFlagsObjGetPropFlags c.DynMapGetFlagsDescriptorRaw
+            c.DynMapSetFlags c.DynMapLiveCount c.DynMapEntryAt
+            c.DynMapGetNameHash c.DynMapGetStringHash c.DynMapGetStringEq
+        eprintfn "[property-attrib] hasOwn calls=%d shapeSteps=%d objFlags shapeSteps=%d shapeMisses=%d icPopulate calls=%d shapeSteps=%d dynAttempts=%d dynProbes=%d setExisting calls=%d scanSteps=%d preExisting=%d crossDyn probes=%d hits=%d"
+            c.HasOwnLookupCalls c.HasOwnLookupShapeScanSteps
+            c.ObjGetPropFlagsShapeScanSteps c.ObjGetPropFlagsShapeMisses
+            c.ICPopulateOwnDataCalls c.ICPopulateOwnDataShapeScanSteps c.ICPopulateOwnDataDynAttempts c.ICPopulateOwnDataDynProbes
+            c.ObjSetNamedExistingCalls c.ObjSetNamedExistingShapeScanSteps
+            c.ObjSetPropNamedPreExistingCalls c.ObjSetPropNamedCrossDynProbes c.ObjSetPropNamedCrossDynHits
+        eprintfn "[ic-cache] ownData insert=%d evict=%d ownDyn insert=%d evict=%d"
+            c.ICReadOwnDataInsert c.ICReadOwnDataEvict
+            c.ICReadOwnDynInsert c.ICReadOwnDynEvict
+        eprintfn "[js-in] calls=%d object=%d nonObject=%d found=%d missing=%d key smi=%d string=%d symbol=%d other=%d"
+            c.JsInCalls c.JsInObject c.JsInNonObject c.JsInFound c.JsInMissing
+            c.JsInSmiKey c.JsInStringKey c.JsInSymbolKey c.JsInOtherKey
         eprintfn "[shape-origins] builtin=%d catchup=%d named=%d namedOverflow=%d companion=%d companionOverflow=%d fnPrototype=%d propFlags=%d defineFlags=%d preventExt=%d"
             c.ShapeAllocBuiltin c.ShapeAllocCatchup c.ShapeAllocNamedNew c.ShapeAllocNamedOverflow c.ShapeAllocCompanionNew c.ShapeAllocCompanionOverflow c.ShapeAllocFunctionPrototype c.ShapeAllocPropFlags c.ShapeAllocDefinePropertyFlags c.ShapeAllocPreventExtensions
         let decode bits = if bits = 0L then "<none>" else try valueBitsToString bits with _ -> sprintf "0x%X" bits
@@ -1239,6 +1265,10 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     let traceTiming = shouldTraceRunPageScriptTiming()
     let sw = if traceTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
     let totalStart = System.Diagnostics.Stopwatch.GetTimestamp()
+    let allocBefore = System.GC.GetTotalAllocatedBytes(false)
+    let gc0Before = System.GC.CollectionCount(0)
+    let gc1Before = System.GC.CollectionCount(1)
+    let gc2Before = System.GC.CollectionCount(2)
     let shapeBefore = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
     let transitionsBefore = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
     if traceTiming then
@@ -1250,6 +1280,10 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
               "JS_BASELINE_V4_FAIL_UNSUPPORTED", Some "1" ]
             (fun () -> Js.Compile.Compile.compilePageScriptNoGlobalConstFold jit code)
     let compileDone = System.Diagnostics.Stopwatch.GetTimestamp()
+    let allocAfterCompile = System.GC.GetTotalAllocatedBytes(false)
+    let gc0AfterCompile = System.GC.CollectionCount(0)
+    let gc1AfterCompile = System.GC.CollectionCount(1)
+    let gc2AfterCompile = System.GC.CollectionCount(2)
     let shapeAfterCompile = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
     let transitionsAfterCompile = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
     if traceTiming then
@@ -1265,6 +1299,10 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     Js.Compile.Compile.runWithHeapNamed label func |> ignore
     raisePendingJsException label
     let execDone = System.Diagnostics.Stopwatch.GetTimestamp()
+    let allocAfterExec = System.GC.GetTotalAllocatedBytes(false)
+    let gc0AfterExec = System.GC.CollectionCount(0)
+    let gc1AfterExec = System.GC.CollectionCount(1)
+    let gc2AfterExec = System.GC.CollectionCount(2)
     let shapeAfterExec = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
     let transitionsAfterExec = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
     let lazyAfterExec = Js.Compile.BaselineV4.readBaselineV4LazyCompileMetrics()
@@ -1279,6 +1317,15 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
         TotalMs = (execDone - totalStart) * 1000L / freq
         LazyCompileMs = Js.Compile.BaselineV4.lazyCompileTicksToMs lazyCompileTicks
         LazyCompileCount = lazyAfterExec.Count - lazyBeforeExec.Count
+        ManagedAllocCompileBytes = allocAfterCompile - allocBefore
+        ManagedAllocExecBytes = allocAfterExec - allocAfterCompile
+        ManagedAllocTotalBytes = allocAfterExec - allocBefore
+        GC0CompileCount = gc0AfterCompile - gc0Before
+        GC1CompileCount = gc1AfterCompile - gc1Before
+        GC2CompileCount = gc2AfterCompile - gc2Before
+        GC0ExecCount = gc0AfterExec - gc0AfterCompile
+        GC1ExecCount = gc1AfterExec - gc1AfterCompile
+        GC2ExecCount = gc2AfterExec - gc2AfterCompile
         LazyShapeCountDelta = lazyAfterExec.ShapeCountDelta - lazyBeforeExec.ShapeCountDelta
         LazyShapeTransitionDelta = lazyAfterExec.ShapeTransitionDelta - lazyBeforeExec.ShapeTransitionDelta
         ShapeBefore = shapeBefore

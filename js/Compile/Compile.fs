@@ -10823,6 +10823,7 @@ let private clearHeapWorldContextSlots () =
     writeCtx64 (int ContextOffsets.ProxyPropKey) 0L
     writeCtx64 (int ContextOffsets.ProxyReceiver) 0L
     writeCtx64 (int ContextOffsets.CurrentBaselineFtIdx) -1L
+    writeCtx64 (int ContextOffsets.CurrentBaselineSite) -1L
     writeCtx64 (int ContextOffsets.BridgeSymbolScriptStarted) 0L
     writeCtx64 (int ContextOffsets.BridgeSymbolCeUp) 0L
     writeCtx64 (int ContextOffsets.BridgeSymbolHostHandle) 0L
@@ -10999,6 +11000,7 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     writeCtx64 (int ContextOffsets.ProxyTarget) 0L
     writeCtx64 (int ContextOffsets.ProxyPropKey) 0L
     writeCtx64 (int ContextOffsets.ProxyReceiver) 0L
+    writeCtx64 (int ContextOffsets.CurrentBaselineSite) -1L
 
     // Run JIT code on a thread with a large stack to avoid stack overflow
     // from deeply nested closure calls (bridge prelude has 1MB+ frame)
@@ -11007,6 +11009,133 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let traceJitExec =
         System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_EXEC") = "1"
+    let traceJitExecSummaryOnly =
+        match System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_SUMMARY_ONLY") with
+        | "1" | "true" | "True" | "TRUE" -> true
+        | _ -> false
+    let jitExecTraceIntervalMs =
+        match System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_INTERVAL_MS") with
+        | null
+        | "" -> 1000
+        | raw ->
+            match Int32.TryParse raw with
+            | true, value when value > 0 -> value
+            | _ -> 1000
+    let activeFtSamples = System.Collections.Generic.Dictionary<int64, int64>()
+    let activePosSamples = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activeFtPropOps = System.Collections.Generic.Dictionary<int64, int64>()
+    let activeFtObjGetOps = System.Collections.Generic.Dictionary<int64, int64>()
+    let activeFtObjSetOps = System.Collections.Generic.Dictionary<int64, int64>()
+    let activeFtObjFlagsOps = System.Collections.Generic.Dictionary<int64, int64>()
+    let activeFtIcSlowOps = System.Collections.Generic.Dictionary<int64, int64>()
+    let activeFtDynProbes = System.Collections.Generic.Dictionary<int64, int64>()
+    let activeFtDynGetProbes = System.Collections.Generic.Dictionary<int64, int64>()
+    let activeFtDynSetProbes = System.Collections.Generic.Dictionary<int64, int64>()
+    let activeFtObjFlagsShapeSteps = System.Collections.Generic.Dictionary<int64, int64>()
+    let activeFtObjFlagsShapeMisses = System.Collections.Generic.Dictionary<int64, int64>()
+    let activePosPropOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activePosObjGetOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activePosObjSetOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activePosObjFlagsOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activePosIcSlowOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activePosDynProbes = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activePosDynGetProbes = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activePosDynSetProbes = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activePosObjFlagsShapeSteps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let activePosObjFlagsShapeMisses = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+    let traceKindNameFromCode kind =
+        match kind with
+        | 1 -> "Expr"
+        | 2 -> "Block"
+        | 3 -> "VarDecl"
+        | 4 -> "FunctionDecl"
+        | 5 -> "Return"
+        | 6 -> "Throw"
+        | 7 -> "If"
+        | 8 -> "Loop"
+        | 9 -> "LoopHead"
+        | 10 -> "LoopContinue"
+        | 11 -> "LoopStep"
+        | 12 -> "ForEachHead"
+        | 13 -> "Try"
+        | 14 -> "Switch"
+        | 15 -> "With"
+        | 16 -> "Label"
+        | 17 -> "Break"
+        | 18 -> "Continue"
+        | 19 -> "Export"
+        | 20 -> "ExprNode"
+        | 21 -> "ExprDone"
+        | 22 -> "Hoist"
+        | _ -> "?"
+    let activePositionKey (ftIdx: int64) =
+        let siteBits = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineSite)
+        if siteBits >= 0L && ftIdx >= int64 System.Int32.MinValue && ftIdx <= int64 System.Int32.MaxValue then
+            let site = int (siteBits &&& 0xFFFFFFFFL)
+            let kindCode = int ((uint64 siteBits >>> 32) &&& 0xFFFFUL)
+            let kindName = traceKindNameFromCode kindCode
+            let detail = Js.Runtime.ExecutionDiagnostics.describeBaselineExecSite (int ftIdx) site
+            if System.String.IsNullOrWhiteSpace detail then
+                sprintf "ft=%d site=%d kind=%s" ftIdx site kindName
+            else
+                sprintf "ft=%d site=%d kind=%s detail=%s" ftIdx site kindName detail
+        else
+            let activeScopeId, activeStmtIdx, activeStmtKind = Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
+            sprintf "ft=%d scope=%d stmt=%d kind=%s" ftIdx activeScopeId activeStmtIdx activeStmtKind
+    let addCounter (dict: System.Collections.Generic.Dictionary<'k, int64>) key delta =
+        if delta <> 0L then
+            let mutable current = 0L
+            if dict.TryGetValue(key, &current) then
+                dict.[key] <- current + delta
+            else
+                dict.[key] <- delta
+    let recordActiveJitSample
+        (ftIdx: int64)
+        (posKey: string)
+        (objGetOps: int64)
+        (objSetOps: int64)
+        (objFlagsOps: int64)
+        (icSlowOps: int64)
+        (dynGetProbes: int64)
+        (dynSetProbes: int64)
+        (objFlagsShapeSteps: int64)
+        (objFlagsShapeMisses: int64)
+        =
+        let mutable ftCount = 0L
+        if activeFtSamples.TryGetValue(ftIdx, &ftCount) then
+            activeFtSamples.[ftIdx] <- ftCount + 1L
+        else
+            activeFtSamples.[ftIdx] <- 1L
+        let mutable posCount = 0L
+        if activePosSamples.TryGetValue(posKey, &posCount) then
+            activePosSamples.[posKey] <- posCount + 1L
+        else
+            activePosSamples.[posKey] <- 1L
+        let propOps = objGetOps + objSetOps + objFlagsOps + icSlowOps
+        let dynProbes = dynGetProbes + dynSetProbes
+        addCounter activeFtPropOps ftIdx propOps
+        addCounter activeFtObjGetOps ftIdx objGetOps
+        addCounter activeFtObjSetOps ftIdx objSetOps
+        addCounter activeFtObjFlagsOps ftIdx objFlagsOps
+        addCounter activeFtIcSlowOps ftIdx icSlowOps
+        addCounter activeFtDynProbes ftIdx dynProbes
+        addCounter activeFtDynGetProbes ftIdx dynGetProbes
+        addCounter activeFtDynSetProbes ftIdx dynSetProbes
+        addCounter activeFtObjFlagsShapeSteps ftIdx objFlagsShapeSteps
+        addCounter activeFtObjFlagsShapeMisses ftIdx objFlagsShapeMisses
+        addCounter activePosPropOps posKey propOps
+        addCounter activePosObjGetOps posKey objGetOps
+        addCounter activePosObjSetOps posKey objSetOps
+        addCounter activePosObjFlagsOps posKey objFlagsOps
+        addCounter activePosIcSlowOps posKey icSlowOps
+        addCounter activePosDynProbes posKey dynProbes
+        addCounter activePosDynGetProbes posKey dynGetProbes
+        addCounter activePosDynSetProbes posKey dynSetProbes
+        addCounter activePosObjFlagsShapeSteps posKey objFlagsShapeSteps
+        addCounter activePosObjFlagsShapeMisses posKey objFlagsShapeMisses
+    let counterValue (dict: System.Collections.Generic.Dictionary<'k, int64>) key =
+        let mutable value = 0L
+        if dict.TryGetValue(key, &value) then value else 0L
     let previousBuiltinPerfEnabled =
         if traceJitExec then
             let previous = Js.Runtime.Builtins.builtinPerfCountersEnabled()
@@ -11059,7 +11188,7 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
         jitExecutionThreadStackSize)
     thread.Start()
     let mutable reportedLongRun = false
-    while not (thread.Join(1000)) do
+    while not (thread.Join(jitExecTraceIntervalMs)) do
         reportedLongRun <- true
         if traceJitExec then
             let perfNow = Js.Runtime.Builtins.readBuiltinPerfCounters ()
@@ -11067,6 +11196,10 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             let dSet = perfNow.ObjSetProp - lastPerf.ObjSetProp
             let dFlags = perfNow.ObjGetPropFlags - lastPerf.ObjGetPropFlags
             let dIc = perfNow.IcSlowGet - lastPerf.IcSlowGet
+            let dDynGetProbes = perfNow.DynMapGetProbes - lastPerf.DynMapGetProbes
+            let dDynSetProbes = perfNow.DynMapSetProbes - lastPerf.DynMapSetProbes
+            let dObjFlagsShapeSteps = perfNow.ObjGetPropFlagsShapeScanSteps - lastPerf.ObjGetPropFlagsShapeScanSteps
+            let dObjFlagsShapeMisses = perfNow.ObjGetPropFlagsShapeMisses - lastPerf.ObjGetPropFlagsShapeMisses
             let dGetLength = perfNow.GetLength - lastPerf.GetLength
             let dSetLength = perfNow.SetLength - lastPerf.SetLength
             let dGetYt = perfNow.GetYt - lastPerf.GetYt
@@ -11107,14 +11240,16 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             let abortNow = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw()
             let dTwu = twuNow - lastTwu
             let dAbort = abortNow - lastAbort
-            let activeScopeId, activeStmtIdx, activeStmtKind = Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
             let activeFtIdx = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
+            let activePosKey = activePositionKey activeFtIdx
             let activeFtDesc = describeFuncTableSlot activeFtIdx
+            recordActiveJitSample activeFtIdx activePosKey dGet dSet dFlags dIc dDynGetProbes dDynSetProbes dObjFlagsShapeSteps dObjFlagsShapeMisses
             lastPerf <- perfNow
             lastTwu <- twuNow
             lastAbort <- abortNow
-            eprintfn "[jit-exec] still running after %dms: %s (active ft=%d %s scope=%d stmt=%d kind=%s; obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, Reflect +%d, construct +%d, prototype +%d, call +%d, apply +%d, setPrototypeOf +%d, create +%d, defineProperty +%d, defineProperties +%d, assign +%d, next +%d, value +%d, dvGetUint8 fast/slow +%d/+%d miss=[this +%d viewSlots +%d buffer +%d bufferSlots +%d data +%d bounds +%d lastBase=%d lastIdx=%d lastByte=%d lastLen=%d], hot=[%s | %s | %s | %s], twu +%d, abort +%d)"
-                sw.ElapsedMilliseconds label activeFtIdx activeFtDesc activeScopeId activeStmtIdx activeStmtKind dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dGetReflect dGetConstruct dGetPrototype dGetCall dGetApply dGetSetPrototypeOf dGetCreate dGetDefineProperty dGetDefineProperties dGetAssign dGetNext dGetValue dDvGetUint8Fast dDvGetUint8Slow dDvGetUint8MissThis dDvGetUint8MissViewSlots dDvGetUint8MissBuffer dDvGetUint8MissBufferSlots dDvGetUint8MissData dDvGetUint8MissBounds perfNow.DataViewGetUint8LastBase perfNow.DataViewGetUint8LastIndex perfNow.DataViewGetUint8LastByteIndex perfNow.DataViewGetUint8LastDataLength hot0 hot1 hot2 hot3 dTwu dAbort
+            if not traceJitExecSummaryOnly then
+                eprintfn "[jit-exec] still running after %dms: %s (active ft=%d %s pos=%s; obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, Reflect +%d, construct +%d, prototype +%d, call +%d, apply +%d, setPrototypeOf +%d, create +%d, defineProperty +%d, defineProperties +%d, assign +%d, next +%d, value +%d, dvGetUint8 fast/slow +%d/+%d miss=[this +%d viewSlots +%d buffer +%d bufferSlots +%d data +%d bounds +%d lastBase=%d lastIdx=%d lastByte=%d lastLen=%d], hot=[%s | %s | %s | %s], twu +%d, abort +%d)"
+                    sw.ElapsedMilliseconds label activeFtIdx activeFtDesc activePosKey dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dGetReflect dGetConstruct dGetPrototype dGetCall dGetApply dGetSetPrototypeOf dGetCreate dGetDefineProperty dGetDefineProperties dGetAssign dGetNext dGetValue dDvGetUint8Fast dDvGetUint8Slow dDvGetUint8MissThis dDvGetUint8MissViewSlots dDvGetUint8MissBuffer dDvGetUint8MissBufferSlots dDvGetUint8MissData dDvGetUint8MissBounds perfNow.DataViewGetUint8LastBase perfNow.DataViewGetUint8LastIndex perfNow.DataViewGetUint8LastByteIndex perfNow.DataViewGetUint8LastDataLength hot0 hot1 hot2 hot3 dTwu dAbort
             if dAbort <> 0L then
                 let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
                 let propName = describeTypeErrorPropertyHash propHash
@@ -11186,6 +11321,65 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
             (formatBuiltinHotName perfEnd.HotName1Bits perfEnd.HotName1Count)
             (formatBuiltinHotName perfEnd.HotName2Bits perfEnd.HotName2Count)
             (formatBuiltinHotName perfEnd.HotName3Bits perfEnd.HotName3Count)
+        if activeFtSamples.Count <> 0 then
+            let totalSamples = activeFtSamples.Values |> Seq.sum
+            activeFtSamples
+            |> Seq.sortByDescending (fun pair -> pair.Value)
+            |> Seq.truncate 16
+            |> Seq.iter (fun pair ->
+                let pct =
+                    if totalSamples = 0L then 0.0
+                    else 100.0 * float pair.Value / float totalSamples
+                eprintfn "[jit-exec-samples] %s active-ft samples=%d pct=%.1f ft=%d %s"
+                    label pair.Value pct pair.Key (describeFuncTableSlot pair.Key))
+            activePosSamples
+            |> Seq.sortByDescending (fun pair -> pair.Value)
+            |> Seq.truncate 16
+            |> Seq.iter (fun pair ->
+                let pct =
+                    if totalSamples = 0L then 0.0
+                    else 100.0 * float pair.Value / float totalSamples
+                eprintfn "[jit-exec-samples] %s active-pos samples=%d pct=%.1f %s"
+                    label pair.Value pct pair.Key)
+            activeFtPropOps
+            |> Seq.sortByDescending (fun pair -> pair.Value)
+            |> Seq.truncate 12
+            |> Seq.iter (fun pair ->
+                let samples = counterValue activeFtSamples pair.Key
+                eprintfn "[jit-exec-cost] %s active-ft propOps=%d get=%d set=%d flags=%d ic=%d dynProbes=%d dynGetProbes=%d dynSetProbes=%d flagShapeSteps=%d flagShapeMisses=%d samples=%d ft=%d %s"
+                    label
+                    pair.Value
+                    (counterValue activeFtObjGetOps pair.Key)
+                    (counterValue activeFtObjSetOps pair.Key)
+                    (counterValue activeFtObjFlagsOps pair.Key)
+                    (counterValue activeFtIcSlowOps pair.Key)
+                    (counterValue activeFtDynProbes pair.Key)
+                    (counterValue activeFtDynGetProbes pair.Key)
+                    (counterValue activeFtDynSetProbes pair.Key)
+                    (counterValue activeFtObjFlagsShapeSteps pair.Key)
+                    (counterValue activeFtObjFlagsShapeMisses pair.Key)
+                    samples
+                    pair.Key
+                    (describeFuncTableSlot pair.Key))
+            activePosPropOps
+            |> Seq.sortByDescending (fun pair -> pair.Value)
+            |> Seq.truncate 12
+            |> Seq.iter (fun pair ->
+                let samples = counterValue activePosSamples pair.Key
+                eprintfn "[jit-exec-cost] %s active-pos propOps=%d get=%d set=%d flags=%d ic=%d dynProbes=%d dynGetProbes=%d dynSetProbes=%d flagShapeSteps=%d flagShapeMisses=%d samples=%d %s"
+                    label
+                    pair.Value
+                    (counterValue activePosObjGetOps pair.Key)
+                    (counterValue activePosObjSetOps pair.Key)
+                    (counterValue activePosObjFlagsOps pair.Key)
+                    (counterValue activePosIcSlowOps pair.Key)
+                    (counterValue activePosDynProbes pair.Key)
+                    (counterValue activePosDynGetProbes pair.Key)
+                    (counterValue activePosDynSetProbes pair.Key)
+                    (counterValue activePosObjFlagsShapeSteps pair.Key)
+                    (counterValue activePosObjFlagsShapeMisses pair.Key)
+                    samples
+                    pair.Key)
         let finalAbortDelta = abortEnd - lastAbort
         if finalAbortDelta <> 0L then
             let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()

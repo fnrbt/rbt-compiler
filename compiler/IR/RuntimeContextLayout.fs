@@ -88,6 +88,9 @@ let AccessorSetterOverflowEntryCapacity = 888L
 let AccessorSetterOverflowCount = 896L
 
 [<Literal>]
+let CurrentBaselineSite = 904L
+
+[<Literal>]
 let RuntimeContextHeapSlotsBase = 912L
 
 [<Literal>]

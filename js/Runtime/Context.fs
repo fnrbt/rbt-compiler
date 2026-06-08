@@ -285,7 +285,7 @@ type RuntimeContext =
     val mutable AccessorSetterOverflowEntriesBase: int64 // [880:8] dense DynamicPropEntry-style array
     val mutable AccessorSetterOverflowEntryCapacity: int64 // [888:8] entry capacity
     val mutable AccessorSetterOverflowCount: int64 // [896:8] used entry count
-    val mutable AccessorSetterOverflowPad: int64 // [904:8] reserved, keeps heap slots aligned
+    val mutable CurrentBaselineSite: int64 // [904:8] opt-in baseline statement-site marker
 /// Field offset constants (for use in quotations without struct ops)
 module ContextOffsets =
     let AllocPtr = 0L
@@ -422,6 +422,7 @@ module ContextOffsets =
     let AccessorSetterOverflowEntriesBase = Js.IR.RuntimeContextLayout.AccessorSetterOverflowEntriesBase
     let AccessorSetterOverflowEntryCapacity = Js.IR.RuntimeContextLayout.AccessorSetterOverflowEntryCapacity
     let AccessorSetterOverflowCount = Js.IR.RuntimeContextLayout.AccessorSetterOverflowCount
+    let CurrentBaselineSite = Js.IR.RuntimeContextLayout.CurrentBaselineSite
     let RuntimeContextHeapSlotsBase = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
     let RuntimeContextHeapSlotCount = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotCount
 /// Catch frame layout offsets (stack-allocated)

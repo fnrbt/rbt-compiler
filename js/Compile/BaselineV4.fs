@@ -141,6 +141,7 @@ type private ThreadedEmitter = {
     mutable NextCallSite: int
     mutable CurrentTraceStmtSite: int option
     TraceExec: bool
+    TraceSiteMarkers: bool
     Profile: CompileProfileAccumulator option
     EmitStats: EmitNodeStats option
     mutable EmitStack: EmitNodeFrame list
@@ -428,6 +429,135 @@ let private callKindName kind =
     | Method -> "method"
     | Construct -> "construct"
 
+let private callKindCounterIndex kind =
+    match kind with
+    | Plain -> 0
+    | Method -> 1
+    | Construct -> 2
+
+let private callCounterArgCap = 15
+let private callCounterArgSlots = callCounterArgCap + 1
+let private callCounterKindSlots = 3
+let private callCounterSlotCount = callCounterKindSlots * callCounterArgSlots
+let private callCounterBuf =
+    Js.Asm.Memory.StableAlloc.allocFixed
+        0x500106000000L
+        (callCounterSlotCount * 8)
+let private dynamicCallCounterCapacity = 1 <<< 20
+let private dynamicCallCounterBuf =
+    Js.Asm.Memory.StableAlloc.allocFixed
+        0x500107000000L
+        (dynamicCallCounterCapacity * 8)
+let private dynamicCallCounterLock = obj()
+let private dynamicCallCounterMeta = Dictionary<int, string>()
+let mutable private dynamicCallCounterUsed = 0
+
+let private callCounterSlot kindIndex argc =
+    let argc = if argc > callCounterArgCap then callCounterArgCap else max 0 argc
+    kindIndex * callCounterArgSlots + argc
+
+let private callCounterAddr kind argc =
+    int64 (callCounterBuf + nativeint (callCounterSlot kind argc * 8))
+
+let private dynamicCallCounterAddr slot =
+    int64 (dynamicCallCounterBuf + nativeint (slot * 8))
+
+let resetCallCounters () =
+    for i in 0 .. callCounterSlotCount - 1 do
+        Marshal.WriteInt64(callCounterBuf + nativeint (i * 8), 0L)
+
+let resetDynamicCallCounters () =
+    lock dynamicCallCounterLock (fun () ->
+        for i in 0 .. dynamicCallCounterUsed - 1 do
+            Marshal.WriteInt64(dynamicCallCounterBuf + nativeint (i * 8), 0L))
+
+let private allocateDynamicCallCounter detail =
+    lock dynamicCallCounterLock (fun () ->
+        if dynamicCallCounterUsed >= dynamicCallCounterCapacity then
+            None
+        else
+            let slot = dynamicCallCounterUsed
+            dynamicCallCounterUsed <- dynamicCallCounterUsed + 1
+            dynamicCallCounterMeta.[slot] <- detail
+            Marshal.WriteInt64(dynamicCallCounterBuf + nativeint (slot * 8), 0L)
+            Some slot)
+
+let private callCounterKindName index =
+    match index with
+    | 0 -> "plain"
+    | 1 -> "method"
+    | 2 -> "construct"
+    | _ -> "?"
+
+let formatCallCountersTop limit =
+    let entries =
+        [|
+            for kindIndex in 0 .. callCounterKindSlots - 1 do
+                for argc in 0 .. callCounterArgSlots - 1 do
+                    let count = Marshal.ReadInt64(callCounterBuf + nativeint ((kindIndex * callCounterArgSlots + argc) * 8))
+                    if count <> 0L then
+                        let argcText = if argc = callCounterArgCap then sprintf ">=%d" callCounterArgCap else string argc
+                        yield count, sprintf "%s/%s" (callCounterKindName kindIndex) argcText
+        |]
+    if entries.Length = 0 then
+        "<none>"
+    else
+        entries
+        |> Array.sortByDescending fst
+        |> Array.truncate (max 0 limit)
+        |> Array.map (fun (count, label) -> sprintf "%s=%d" label count)
+        |> String.concat " "
+
+let private dynamicCallCounterReportLimit fallback =
+    match Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_COUNTS_TOP")) with
+    | true, value when value >= 0 -> value
+    | _ -> fallback
+
+let private dynamicCallCounterReportFilters () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_COUNTS_FILTER") with
+    | null
+    | "" -> [||]
+    | raw ->
+        raw.Split(
+            [| ','; '\n'; '\r' |],
+            StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
+
+let private dynamicCallCounterDetailMatches (filters: string[]) (detail: string) =
+    filters.Length = 0
+    || filters |> Array.exists (fun filter -> detail.Contains(filter, StringComparison.Ordinal))
+
+let formatDynamicCallCountersTop limit =
+    let limit = dynamicCallCounterReportLimit limit
+    let filters = dynamicCallCounterReportFilters()
+    let entries =
+        lock dynamicCallCounterLock (fun () ->
+            [|
+                for slot in 0 .. dynamicCallCounterUsed - 1 do
+                    let count = Marshal.ReadInt64(dynamicCallCounterBuf + nativeint (slot * 8))
+                    if count <> 0L then
+                        let mutable detail = ""
+                        if not (dynamicCallCounterMeta.TryGetValue(slot, &detail)) then
+                            detail <- sprintf "slot=%d" slot
+                        if dynamicCallCounterDetailMatches filters detail then
+                            yield count, detail
+            |])
+    if entries.Length = 0 then
+        "<none>"
+    else
+        entries
+        |> Array.sortByDescending fst
+        |> Array.truncate (max 0 limit)
+        |> Array.map (fun (count, detail) -> sprintf "%d:%s" count detail)
+        |> String.concat " | "
+
+let callCounterTracingEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_CALL_COUNTS") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" -> true
+    | _ -> false
+
 let private loopKindName kind =
     match kind with
     | While -> "while"
@@ -578,6 +708,7 @@ let private validityCellBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.Vali
 let private objectProtoDisp = int32 (Js.Runtime.Context.ContextOffsets.ObjectProtoAddr - int64 contextSize)
 let private shapeTableBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ShapeTableBase - int64 contextSize)
 let private currentBaselineFtIdxDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx - int64 contextSize)
+let private currentBaselineSiteDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentBaselineSite - int64 contextSize)
 let private runtimeScratchRoot3Disp = int32 (Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3 - int64 contextSize)
 let private runtimeScratchRoot4Disp = int32 (Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot4 - int64 contextSize)
 let private nameEntryStringBitsOffset = Js.Runtime.NameSymbols.StringBitsOffset
@@ -736,6 +867,20 @@ let private emitThreadedCallStackCacheAware (emitter: ThreadedEmitter) (target: 
 let private emitThreadedCall (emitter: ThreadedEmitter) (target: int64) =
     emitFlushStackCache emitter
     emitThreadedCallNoLiveCache emitter target
+
+let private emitCounterIncrementInline (emitter: ThreadedEmitter) addr =
+    emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 addr))
+    emitter.Buffer.Emit(movRegMem Reg.RAX Reg.RCX)
+    emitter.Buffer.Emit(X64.addImm32 Reg.RAX 1)
+    emitter.Buffer.Emit(movMemReg Reg.RCX Reg.RAX)
+
+let private emitCallCounterInline (emitter: ThreadedEmitter) kind argc dynamicSlot =
+    if callCounterTracingEnabled () then
+        emitFlushStackCache emitter
+        emitCounterIncrementInline emitter (callCounterAddr (callKindCounterIndex kind) argc)
+        match dynamicSlot with
+        | Some slot -> emitCounterIncrementInline emitter (dynamicCallCounterAddr slot)
+        | None -> ()
 
 let private emitStoreCurrentBaselineFtIdxInline (emitter: ThreadedEmitter) (ftIdx: int) =
     emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 (int64 ftIdx)))
@@ -2566,6 +2711,14 @@ let private baselineV4TraceExecEnabled funcIdx =
                     | true, v -> v = ftIdx
                     | _ -> false)
 
+let private baselineV4TraceSiteMarkersEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_SITE_MARKERS") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" -> true
+    | _ -> false
+
 let private baselineV4TraceLayoutEnabled funcIdx =
     let raw = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_LAYOUT_FTIDX")
     if System.String.IsNullOrWhiteSpace raw then false
@@ -2900,6 +3053,16 @@ let private baselineV4TraceExprStmtSiteMatches site =
             | true, value -> value = site
             | _ -> false)
 
+let private baselineV4TraceExprFtMatches ftIdx =
+    let raw = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_EXPR_FT")
+    if System.String.IsNullOrWhiteSpace raw then true
+    else
+        raw.Split([|','; ' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+        |> Array.exists (fun part ->
+            match System.Int32.TryParse(part.Trim()) with
+            | true, value -> value = ftIdx
+            | _ -> false)
+
 let private previewTraceDetail (detail: string) =
     let singleLine = detail.Replace("\r", " ").Replace("\n", " ")
     let maxLength =
@@ -2939,6 +3102,23 @@ let private allocateCallSite (emitter: ThreadedEmitter) (kind: CallKind) (target
             (previewTraceDetail (sprintf "%A" target))
     site
 
+let private allocateDynamicCallCounterForSite (emitter: ThreadedEmitter) site kind target argc =
+    if callCounterTracingEnabled () then
+        let ftIdx = emitter.FunctionIndex |> Option.defaultValue -1
+        let targetText = previewTraceDetail (Pretty.exprShape 6 target)
+        let detail =
+            sprintf
+                "ft=%d site=%d kind=%s argc=%d fn=%s target=%s"
+                ftIdx
+                site
+                (callKindName kind)
+                argc
+                emitter.FunctionName
+                targetText
+        allocateDynamicCallCounter detail
+    else
+        None
+
 let private emitTracePositionInlineDetail (emitter: ThreadedEmitter) kind detail =
     if emitter.TraceExec then
         let site = emitter.NextTraceSite
@@ -2973,6 +3153,67 @@ let private emitTracePositionInlineDetail (emitter: ThreadedEmitter) kind detail
 
 let private emitTracePositionInline (emitter: ThreadedEmitter) kind =
     emitTracePositionInlineDetail emitter kind None
+
+let private emitCurrentBaselineSiteMarkerInline (emitter: ThreadedEmitter) site kind =
+    if emitter.TraceSiteMarkers then
+        let encoded = ((kind &&& 0xFFFFL) <<< 32) ||| (int64 site &&& 0xFFFFFFFFL)
+        emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 encoded))
+        emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 currentBaselineSiteDisp Reg.RAX)
+
+let private markerStmtDetail stmt =
+    let expr depth value = Pretty.exprShape depth value
+    let text =
+        match stmt with
+        | SExpr value -> sprintf "Expr %s" (expr 9 value)
+        | SVarDecl decls ->
+            let shown =
+                decls
+                |> List.truncate 4
+                |> List.map (fun decl ->
+                    match decl.Value with
+                    | Some value -> sprintf "%s=%s" decl.Name (expr 6 value)
+                    | None -> decl.Name)
+                |> String.concat ","
+            let suffix = if decls.Length > 4 then sprintf ",+%d" (decls.Length - 4) else ""
+            sprintf "VarDecl[%s%s]" shown suffix
+        | SFunctionDecl(name, fn) -> sprintf "FunctionDecl %s/%A argc=%d body=%d" name fn.Kind fn.Parameters.Length fn.Body.Length
+        | SReturn(Some value) -> sprintf "Return %s" (expr 7 value)
+        | SReturn None -> "Return"
+        | SThrow value -> sprintf "Throw %s" (expr 7 value)
+        | SIf(cond, thn, els) -> sprintf "If %s then=%d else=%d" (expr 6 cond) thn.Length (els |> Option.map List.length |> Option.defaultValue 0)
+        | SBlock body -> sprintf "Block body=%d" body.Length
+        | STry(body, catchClause, finallyBody) ->
+            sprintf
+                "Try body=%d catch=%b finally=%d"
+                body.Length
+                catchClause.IsSome
+                (finallyBody |> Option.map List.length |> Option.defaultValue 0)
+        | SSwitch(value, cases) -> sprintf "Switch %s cases=%d" (expr 5 value) cases.Length
+        | SLoop(kind, _, cond, _, body) -> sprintf "Loop %A cond=%s body=%d" kind (cond |> Option.map (expr 5) |> Option.defaultValue "<none>") body.Length
+        | SWith(value, body) -> sprintf "With %s body=%d" (expr 5 value) body.Length
+        | SLabel(name, body) -> sprintf "Label %s body=%d" name body.Length
+        | SBreak label -> sprintf "Break %A" label
+        | SContinue label -> sprintf "Continue %A" label
+        | SExportDefault value -> sprintf "ExportDefault %s" (expr 5 value)
+        | SExportNamed exports -> sprintf "ExportNamed count=%d" exports.Length
+    previewTraceDetail text
+
+let private markerExprDetail expr =
+    previewTraceDetail (sprintf "ExprNode %s" (Pretty.exprShape 10 expr))
+
+let private emitSiteMarkerDetail (emitter: ThreadedEmitter) site kind kindName detail =
+    let ftIdx = emitter.FunctionIndex |> Option.defaultValue -1
+    Js.Runtime.ExecutionDiagnostics.registerBaselineExecSite
+        ftIdx
+        site
+        kindName
+        detail
+    emitCurrentBaselineSiteMarkerInline emitter site kind
+
+let private emitExprSiteMarkerInline (emitter: ThreadedEmitter) kind detail =
+    let site = emitter.NextTraceSite
+    emitter.NextTraceSite <- site + 1
+    emitSiteMarkerDetail emitter site kind (traceKindName kind) detail
 
 let private emitTraceHoistIfNeeded (emitter: ThreadedEmitter) (phase: string) (name: string) (childIndex: int) =
     if emitter.TraceExec && baselineV4TraceHoistEnabled () then
@@ -9043,23 +9284,32 @@ let private emitCreateArrayFromStackInline emitter count =
     emitI32 emitter count
 
 let private emitCallFromStackInline emitter count kind target =
-    let callSite =
-        if baselineV4CallSiteMetadataEnabled () then
-            allocateCallSite emitter kind target count + 1
+    let wantCallSite = baselineV4CallSiteMetadataEnabled () || callCounterTracingEnabled ()
+    let rawCallSite =
+        if wantCallSite then
+            Some (allocateCallSite emitter kind target count)
         else
-            0
+            None
+    let callSite = rawCallSite |> Option.map (fun site -> site + 1) |> Option.defaultValue 0
+    let dynamicCallCounterSlot =
+        rawCallSite |> Option.bind (fun site -> allocateDynamicCallCounterForSite emitter site kind target count)
     if callSite <> 0 && baselineV4CallSiteDiagEnabled () then
         emitThreadedCall emitter (getRecordCallSiteWord emitter.Jit)
         emitI32 emitter callSite
+    emitCallCounterInline emitter kind count dynamicCallCounterSlot
     emitThreadedCall emitter (getCallFromStackWord emitter.Jit)
     emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
 
 let private emitCallNoThisFromStackInline emitter count kind target =
-    let callSite =
-        if baselineV4CallSiteMetadataEnabled () then
-            allocateCallSite emitter kind target count + 1
+    let wantCallSite = baselineV4CallSiteMetadataEnabled () || callCounterTracingEnabled ()
+    let rawCallSite =
+        if wantCallSite then
+            Some (allocateCallSite emitter kind target count)
         else
-            0
+            None
+    let callSite = rawCallSite |> Option.map (fun site -> site + 1) |> Option.defaultValue 0
+    let dynamicCallCounterSlot =
+        rawCallSite |> Option.bind (fun site -> allocateDynamicCallCounterForSite emitter site kind target count)
     if callSite <> 0 && baselineV4CallSiteDiagEnabled () then
         emitThreadedCall emitter (getRecordCallSiteWord emitter.Jit)
         emitI32 emitter callSite
@@ -9067,6 +9317,7 @@ let private emitCallNoThisFromStackInline emitter count kind target =
         match kind with
         | Construct -> getConstructNoThisFromStackWord emitter.Jit
         | _ -> getCallNoThisFromStackWord emitter.Jit
+    emitCallCounterInline emitter kind count dynamicCallCounterSlot
     emitThreadedCall emitter word
     emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
 
@@ -9976,6 +10227,7 @@ and private compileFunctionBodyIntoSlot
         NextCallSite = 0
         CurrentTraceStmtSite = None
         TraceExec = baselineV4TraceExecEnabled (Some funcIdx)
+        TraceSiteMarkers = baselineV4TraceSiteMarkersEnabled ()
         Profile = profile
         EmitStats = profile |> Option.bind (fun p -> p.EmitStats)
         EmitStack = []
@@ -10255,12 +10507,16 @@ and private emitTypeofOperandValue (jit: JitCompiler) (emitter: ThreadedEmitter)
 
 and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
     let traceExpr =
-        emitter.TraceExec &&
+        (emitter.TraceExec || emitter.TraceSiteMarkers) &&
+        baselineV4TraceExprFtMatches (emitter.FunctionIndex |> Option.defaultValue -1) &&
         match emitter.CurrentTraceStmtSite with
         | Some site -> baselineV4TraceExprStmtSiteMatches site
         | None -> false
     if traceExpr then
-        emitTracePositionInlineDetail emitter 20L (Some(fun () -> sprintf "%A" expr))
+        if emitter.TraceExec then
+            emitTracePositionInlineDetail emitter 20L (Some(fun () -> sprintf "%A" expr))
+        elif emitter.TraceSiteMarkers then
+            emitExprSiteMarkerInline emitter 20L (markerExprDetail expr)
     match expr with
     | ELiteral lit ->
         match lit, taggedLiteralBits lit with
@@ -10609,7 +10865,10 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
     | _ ->
         emitUnsupported jit emitter
     if traceExpr then
-        emitTracePositionInlineDetail emitter 21L (Some(fun () -> sprintf "%A" expr))
+        if emitter.TraceExec then
+            emitTracePositionInlineDetail emitter 21L (Some(fun () -> sprintf "%A" expr))
+        elif emitter.TraceSiteMarkers then
+            emitExprSiteMarkerInline emitter 21L "ExprDone"
 
 and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) =
     match emitter.EmitStats with
@@ -10620,11 +10879,16 @@ and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) 
 
 and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) =
     let traceKind = stmtTraceKind stmt
-    let traceSite = if emitter.TraceExec then Some emitter.NextTraceSite else None
+    let useTraceSite = emitter.TraceExec || emitter.TraceSiteMarkers
+    let traceSite = if useTraceSite then Some emitter.NextTraceSite else None
     if emitter.TraceExec && baselineV4TraceExecMapEnabled () then
         emitTracePositionInlineDetail emitter traceKind (Some(fun () -> sprintf "%A" stmt))
-    else
+    elif emitter.TraceExec then
         emitTracePositionInline emitter traceKind
+    elif emitter.TraceSiteMarkers then
+        let site = emitter.NextTraceSite
+        emitter.NextTraceSite <- site + 1
+        emitSiteMarkerDetail emitter site traceKind (traceKindName traceKind) (markerStmtDetail stmt)
     emitter.CurrentTraceStmtSite <- traceSite
     match stmt with
     | SExpr expr ->
@@ -10964,6 +11228,7 @@ let compileProgramWithOptions
         NextCallSite = 0
         CurrentTraceStmtSite = None
         TraceExec = baselineV4TraceExecEnabled None
+        TraceSiteMarkers = baselineV4TraceSiteMarkersEnabled ()
         Profile = profileAcc
         EmitStats = emitStats
         EmitStack = []

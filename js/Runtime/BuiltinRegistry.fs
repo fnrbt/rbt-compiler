@@ -72,6 +72,126 @@ let private hashPropertyName (name: string) : int64 =
         hash <- hash * 0x100000001b3UL
     int64 hash
 
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=8)>]
+type RegexCompileTraceEntry =
+    val mutable Hash: int64
+    val mutable Flags: int64
+    val mutable Length: int64
+    val mutable Count: int64
+    val mutable PipeCount: int64
+
+[<Struct>]
+type RegexCompileTraceCounters = {
+    Count: int64
+    TotalPatternLen: int64
+    MaxPatternLen: int64
+    MaxPatternHash: int64
+    MaxPatternFlags: int64
+    MaxPatternPipes: int64
+    RepeatCount: int64
+    UniqueCount: int64
+    ProbeCount: int64
+    MaxBytecodeLen: int64
+    FailedCount: int64
+}
+
+let private regexCompileTraceCounterSlotCount = 16
+let private regexCompileTraceEnabledSlot = 0
+let private regexCompileTraceCountSlot = 1
+let private regexCompileTraceTotalPatternLenSlot = 2
+let private regexCompileTraceMaxPatternLenSlot = 3
+let private regexCompileTraceMaxPatternHashSlot = 4
+let private regexCompileTraceMaxPatternFlagsSlot = 5
+let private regexCompileTraceMaxPatternPipesSlot = 6
+let private regexCompileTraceRepeatCountSlot = 7
+let private regexCompileTraceUniqueCountSlot = 8
+let private regexCompileTraceProbeCountSlot = 9
+let private regexCompileTraceMaxBytecodeLenSlot = 10
+let private regexCompileTraceFailedCountSlot = 11
+let private regexCompileTraceCounterBuf =
+    Js.Asm.Memory.StableAlloc.allocFixed
+        0x500102000000L
+        (regexCompileTraceCounterSlotCount * 8)
+let private regexCompileTraceCounterAddr slot =
+    int64 (regexCompileTraceCounterBuf + nativeint (slot * 8))
+
+let regexCompileTraceEnabledAddr = regexCompileTraceCounterAddr regexCompileTraceEnabledSlot
+let regexCompileTraceCountAddr = regexCompileTraceCounterAddr regexCompileTraceCountSlot
+let regexCompileTraceTotalPatternLenAddr = regexCompileTraceCounterAddr regexCompileTraceTotalPatternLenSlot
+let regexCompileTraceMaxPatternLenAddr = regexCompileTraceCounterAddr regexCompileTraceMaxPatternLenSlot
+let regexCompileTraceMaxPatternHashAddr = regexCompileTraceCounterAddr regexCompileTraceMaxPatternHashSlot
+let regexCompileTraceMaxPatternFlagsAddr = regexCompileTraceCounterAddr regexCompileTraceMaxPatternFlagsSlot
+let regexCompileTraceMaxPatternPipesAddr = regexCompileTraceCounterAddr regexCompileTraceMaxPatternPipesSlot
+let regexCompileTraceRepeatCountAddr = regexCompileTraceCounterAddr regexCompileTraceRepeatCountSlot
+let regexCompileTraceUniqueCountAddr = regexCompileTraceCounterAddr regexCompileTraceUniqueCountSlot
+let regexCompileTraceProbeCountAddr = regexCompileTraceCounterAddr regexCompileTraceProbeCountSlot
+let regexCompileTraceMaxBytecodeLenAddr = regexCompileTraceCounterAddr regexCompileTraceMaxBytecodeLenSlot
+let regexCompileTraceFailedCountAddr = regexCompileTraceCounterAddr regexCompileTraceFailedCountSlot
+
+let private regexCompileTraceCapacity = 4096
+let private regexCompileTraceCapacityL = int64 regexCompileTraceCapacity
+let regexCompileTraceTableMaskValue = regexCompileTraceCapacityL - 1L
+let private regexCompileTraceEntrySize = Marshal.SizeOf<RegexCompileTraceEntry>()
+let private regexCompileTraceBuf =
+    Js.Asm.Memory.StableAlloc.allocFixed
+        0x500102010000L
+        (regexCompileTraceCapacity * regexCompileTraceEntrySize)
+let regexCompileTraceTableAddr = int64 regexCompileTraceBuf
+
+let setRegexCompileTraceEnabled (enabled: bool) =
+    Marshal.WriteInt64(nativeint regexCompileTraceEnabledAddr, if enabled then 1L else 0L)
+
+let resetRegexCompileTraceCounters () =
+    for i in 1 .. regexCompileTraceCounterSlotCount - 1 do
+        Marshal.WriteInt64(regexCompileTraceCounterBuf + nativeint (i * 8), 0L)
+    for i in 0 .. regexCompileTraceCapacity - 1 do
+        let entry = regexCompileTraceBuf + nativeint (i * regexCompileTraceEntrySize)
+        Marshal.WriteInt64(entry, 0L)
+        Marshal.WriteInt64(entry + 8n, 0L)
+        Marshal.WriteInt64(entry + 16n, 0L)
+        Marshal.WriteInt64(entry + 24n, 0L)
+        Marshal.WriteInt64(entry + 32n, 0L)
+
+do resetRegexCompileTraceCounters()
+
+let readRegexCompileTraceCounters () : RegexCompileTraceCounters =
+    {
+        Count = Marshal.ReadInt64(nativeint regexCompileTraceCountAddr)
+        TotalPatternLen = Marshal.ReadInt64(nativeint regexCompileTraceTotalPatternLenAddr)
+        MaxPatternLen = Marshal.ReadInt64(nativeint regexCompileTraceMaxPatternLenAddr)
+        MaxPatternHash = Marshal.ReadInt64(nativeint regexCompileTraceMaxPatternHashAddr)
+        MaxPatternFlags = Marshal.ReadInt64(nativeint regexCompileTraceMaxPatternFlagsAddr)
+        MaxPatternPipes = Marshal.ReadInt64(nativeint regexCompileTraceMaxPatternPipesAddr)
+        RepeatCount = Marshal.ReadInt64(nativeint regexCompileTraceRepeatCountAddr)
+        UniqueCount = Marshal.ReadInt64(nativeint regexCompileTraceUniqueCountAddr)
+        ProbeCount = Marshal.ReadInt64(nativeint regexCompileTraceProbeCountAddr)
+        MaxBytecodeLen = Marshal.ReadInt64(nativeint regexCompileTraceMaxBytecodeLenAddr)
+        FailedCount = Marshal.ReadInt64(nativeint regexCompileTraceFailedCountAddr)
+    }
+
+let formatRegexCompileTraceTop (limit: int) =
+    let entries =
+        [|
+            for i in 0 .. regexCompileTraceCapacity - 1 do
+                let entry = regexCompileTraceBuf + nativeint (i * regexCompileTraceEntrySize)
+                let count = Marshal.ReadInt64(entry + 24n)
+                if count > 0L then
+                    let hash = Marshal.ReadInt64(entry)
+                    let flags = Marshal.ReadInt64(entry + 8n)
+                    let length = Marshal.ReadInt64(entry + 16n)
+                    let pipeCount = Marshal.ReadInt64(entry + 32n)
+                    yield count, hash, flags, length, pipeCount
+        |]
+    if entries.Length = 0 then
+        "<none>"
+    else
+        entries
+        |> Array.sortByDescending (fun (count, _, _, _, _) -> count)
+        |> Array.truncate (max 0 limit)
+        |> Array.map (fun (count, hash, flags, length, pipeCount) ->
+            sprintf "count=%d len=%d flags=%d pipes=%d hash=0x%X" count length flags pipeCount (uint64 hash))
+        |> String.concat " | "
+
 /// Mark the builtin registry as initialized.  Called by the snapshot load
 /// path so `getAddress` doesn't throw "Builtin not registered yet".
 let markInitializedForSnapshot () =
@@ -4458,6 +4578,20 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         //   Inst 10 (WBOUND): flags bit0=inverted (\B)
         let regexCompileScratchBaseOffset = Js.Runtime.Context.ContextOffsets.RegexScratchBase
         let regexCompileScratchSizeOffset = Js.Runtime.Context.ContextOffsets.RegexScratchSize
+        let regexTracePerfEnabledAddr = regexCompileTraceEnabledAddr
+        let regexTraceTableAddr = regexCompileTraceTableAddr
+        let regexTraceTableMask = regexCompileTraceTableMaskValue
+        let regexTraceCountAddr = regexCompileTraceCountAddr
+        let regexTraceTotalPatternLenAddr = regexCompileTraceTotalPatternLenAddr
+        let regexTraceMaxPatternLenAddr = regexCompileTraceMaxPatternLenAddr
+        let regexTraceMaxPatternHashAddr = regexCompileTraceMaxPatternHashAddr
+        let regexTraceMaxPatternFlagsAddr = regexCompileTraceMaxPatternFlagsAddr
+        let regexTraceMaxPatternPipesAddr = regexCompileTraceMaxPatternPipesAddr
+        let regexTraceRepeatCountAddr = regexCompileTraceRepeatCountAddr
+        let regexTraceUniqueCountAddr = regexCompileTraceUniqueCountAddr
+        let regexTraceProbeCountAddr = regexCompileTraceProbeCountAddr
+        let regexTraceMaxBytecodeLenAddr = regexCompileTraceMaxBytecodeLenAddr
+        let regexTraceFailedCountAddr = regexCompileTraceFailedCountAddr
         define "regex_compile" <@ fun (patternOff: int32) (flagsOff: int32) ->
             let patStr = Str.open_ patternOff
             let patLen = Str.length patStr
@@ -4466,6 +4600,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let ctx = contextBase()
             let scratchBase = load64i (ctx + regexCompileScratchBaseOffset)
             let scratchSize = load64i (ctx + regexCompileScratchSizeOffset)
+            let regexTraceEnabled = load64i regexTracePerfEnabledAddr <> 0L
 
             // Parse flags
             let mutable flagBits = 0L
@@ -4477,6 +4612,57 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif fc = 109L then flagBits <- flagBits ||| 4L  // 'm' = 0x04
                 elif fc = 115L then flagBits <- flagBits ||| 8L  // 's' = 0x08
                 fi <- fi + 1L
+            let mutable regexTraceHash = 1125899906842597L
+            let mutable regexTracePipeCount = 0L
+            if regexTraceEnabled then
+                let countPtr = ptr<int64> regexTraceCountAddr
+                countPtr *<- ((countPtr |> deref) + 1L)
+                let totalLenPtr = ptr<int64> regexTraceTotalPatternLenAddr
+                totalLenPtr *<- ((totalLenPtr |> deref) + patLen)
+                let mutable hi = 0L
+                while hi < patLen do
+                    let hc = Str.get patStr hi
+                    regexTraceHash <- (regexTraceHash * 131L) ^^^ hc
+                    if hc = 124L then regexTracePipeCount <- regexTracePipeCount + 1L
+                    hi <- hi + 1L
+                regexTraceHash <- regexTraceHash ^^^ (patLen <<< 17) ^^^ (flagBits <<< 41)
+                if regexTraceHash = 0L then regexTraceHash <- 1L
+                let maxLenPtr = ptr<int64> regexTraceMaxPatternLenAddr
+                if patLen > (maxLenPtr |> deref) then
+                    maxLenPtr *<- patLen
+                    (ptr<int64> regexTraceMaxPatternHashAddr) *<- regexTraceHash
+                    (ptr<int64> regexTraceMaxPatternFlagsAddr) *<- flagBits
+                    (ptr<int64> regexTraceMaxPatternPipesAddr) *<- regexTracePipeCount
+                let entries = arr<RegexCompileTraceEntry> regexTraceTableAddr (regexTraceTableMask + 1L)
+                let mutable probe = 0L
+                let mutable tableDone = 0L
+                let startIndex = regexTraceHash &&& regexTraceTableMask
+                while tableDone = 0L && probe <= regexTraceTableMask do
+                    let entryIndex = (startIndex + probe) &&& regexTraceTableMask
+                    let entry = entries .@. entryIndex
+                    let hashPtr = entry .*-> fun e -> e.Hash
+                    let entryHash = hashPtr |> deref
+                    if entryHash = 0L then
+                        hashPtr *<- regexTraceHash
+                        (entry .*-> fun e -> e.Flags) *<- flagBits
+                        (entry .*-> fun e -> e.Length) *<- patLen
+                        (entry .*-> fun e -> e.Count) *<- 1L
+                        (entry .*-> fun e -> e.PipeCount) *<- regexTracePipeCount
+                        let uniquePtr = ptr<int64> regexTraceUniqueCountAddr
+                        uniquePtr *<- ((uniquePtr |> deref) + 1L)
+                        tableDone <- 1L
+                    elif entryHash = regexTraceHash
+                        && ((entry .*-> fun e -> e.Flags) |> deref) = flagBits
+                        && ((entry .*-> fun e -> e.Length) |> deref) = patLen then
+                        let entryCountPtr = entry .*-> fun e -> e.Count
+                        entryCountPtr *<- ((entryCountPtr |> deref) + 1L)
+                        let repeatPtr = ptr<int64> regexTraceRepeatCountAddr
+                        repeatPtr *<- ((repeatPtr |> deref) + 1L)
+                        tableDone <- 1L
+                    else
+                        probe <- probe + 1L
+                let probePtr = ptr<int64> regexTraceProbeCountAddr
+                probePtr *<- ((probePtr |> deref) + probe + 1L)
 
             // Reserve 16 bytes for header, emit bytecode starting at offset 16
             let regexpAddr = allocPtr()
@@ -5485,6 +5671,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
             // Fill in header
             let bcLen = bpos - 16L
+            if regexTraceEnabled then
+                if compileFailed <> 0L then
+                    let failedPtr = ptr<int64> regexTraceFailedCountAddr
+                    failedPtr *<- ((failedPtr |> deref) + 1L)
+                let maxLenNow = (ptr<int64> regexTraceMaxPatternLenAddr) |> deref
+                let maxHashNow = (ptr<int64> regexTraceMaxPatternHashAddr) |> deref
+                if patLen = maxLenNow && regexTraceHash = maxHashNow then
+                    (ptr<int64> regexTraceMaxBytecodeLenAddr) *<- bcLen
             store8i regexpAddr 6L |> ignore            // tag = 6 (RegExp)
             let storedFlags = flagBits
             store8i (regexpAddr + 1L) storedFlags |> ignore // flags (+ regular-subset bit)
@@ -9960,8 +10154,9 @@ let getAllNames () : string list =
 /// (the same file `DOTNET_PerfMapEnabled` writes managed methods into).
 /// Builtins are CPS-compiled into the shared JIT region, so without this every
 /// `ic_slow_get`/shape/property-helper sample shows up as a raw `memfd:jit`
-/// address indistinguishable from generated JS code.  Sizes are reconstructed
-/// from the gap to the next builtin entry (contiguous within the batch).
+/// address indistinguishable from generated JS code. Sizes for builtin labels
+/// are reconstructed from neighboring entries; generated JS code carries exact
+/// sizes from the compiler's code-block registry.
 /// Extra JS-function (name, address, size) symbols contributed by the compiler at
 /// runtime; wired up by `Js.Compile.BaselineV4` to avoid a layer dependency.
 let mutable extraPerfMapSymbols : unit -> (string * int64 * int64) list = fun () -> []
