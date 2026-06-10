@@ -43,7 +43,9 @@
     <Compile Include="QuoteLang\TypedPtr.fs" />
     <Compile Include="QuoteLang\QuoteLang.fs" />
     <Compile Include="QuoteLang\Float.fs" />
+    <Compile Include="QuoteLang\DomRingLayout.fs" />
     <Compile Include="QuoteLang\JsHeap.fs" />
+    <Compile Include="QuoteLang\DomRing.fs" />
     <Compile Include="QuoteLang\JsArgs.fs" />
     <Compile Include="QuoteLang\HostBuffer.fs" />
     <Compile Include="QuoteLang\HostFetch.fs" />
@@ -79,6 +81,7 @@
     <Compile Include="QuoteLang\Compile.fs" />
     <Compile Include="QuoteLang\BrowserCoreRuntime.fs" />
     <Compile Include="QuoteLang\BrowserDomRuntime.fs" />
+    <Compile Include="QuoteLang\ThinDomRuntime.fs" />
     <Compile Include="QuoteLang\BrowserNetworkRuntime.fs" />
     <Compile Include="QuoteLang\BrowserWebRtcRuntime.fs" />
     <Compile Include="QuoteLang\BrowserTimerRuntime.fs" />

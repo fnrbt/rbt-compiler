@@ -540,6 +540,23 @@ let private classifyPrimResult (ctx: AllocCtx) (primop: Primop) : bool =
     | LowBuiltin "HeapBase"
     | LowBuiltin "CtxPtr"
     | LowBuiltin "MemCopy" -> false
+    // Builtins that return RAW int64 (node ids, string chains, packed
+    // kind|id words, kinds, lengths, char codes) — never heap refs.
+    // Root-marking them poisons the GC root frame: any raw int ≡ 0 mod 8
+    // whose value lands inside the young from-space offset window (e.g. a
+    // JS-minted node id JsIdBit+n, a string length of 16, char code 0x40,
+    // kind 8) is numerically indistinguishable from a tag-0 compressed
+    // heap ref, so the collector would "evacuate" it — rewriting the raw
+    // int in place AND stomping a forward marker into the interior of
+    // whatever live object sits at that offset, corrupting the heap.
+    // dom_weak_get is the one exception in the dom_ namespace: it returns
+    // a JS value (the cached wrapper) and must stay rooted.
+    | LowBuiltin "dom_weak_get" -> true
+    | LowBuiltin name when name.StartsWith "dom_" -> false
+    | LowBuiltin "js_value_kind"
+    | LowBuiltin "js_string_length_value"
+    | LowBuiltin "js_string_char_code_at"
+    | LowBuiltin "js_array_length_value" -> false
     | LowIntrinsic _ -> false
     | LowOp _ -> false
     | LowBuiltin _ -> true
@@ -4082,7 +4099,11 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | LetLoad(vr, width, ptr, body) ->
             let loc = allocate ctx vr
-            ctx.RootKinds.[vr] <- (width <> W64)
+            // Only 32-bit loads can yield compressed heap refs; W8/W16 results
+            // (chars, flag bytes) are raw ints and must never be root-marked —
+            // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
+            // would "evacuate" it (see classifyPrimResult comment).
+            ctx.RootKinds.[vr] <- (width = W32)
             acc.Add(loadAtomTo ctx ptr Reg.RAX)
             acc.Add(match width with
                     | W8 -> Instr(movzxRegMemByte Reg.RAX Reg.RAX)
@@ -4110,7 +4131,8 @@ let compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<
             current <- body
         | LetHeapLoad(vr, width, ptr, offset, body) ->
             let loc = allocate ctx vr
-            ctx.RootKinds.[vr] <- (width <> W64)
+            // W32 heap-field loads may be compressed refs; W8/W16 never are.
+            ctx.RootKinds.[vr] <- (width = W32)
             // Guard invalid heap pointers to avoid hard crashes from unresolved boxed vars.
             let lblChk = freshGuardLabel "heap_ld_chk"
             let lblBad = freshGuardLabel "heap_ld_bad"
@@ -6056,7 +6078,11 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             current <- body
         | LetLoad(vr, width, ptr, body) ->
             let loc = allocate ctx vr
-            ctx.RootKinds.[vr] <- (width <> W64)
+            // Only 32-bit loads can yield compressed heap refs; W8/W16 results
+            // (chars, flag bytes) are raw ints and must never be root-marked —
+            // a char code ≡ 0 mod 8 aliases a young-space offset and the GC
+            // would "evacuate" it (see classifyPrimResult comment).
+            ctx.RootKinds.[vr] <- (width = W32)
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
             let widthInstr = match width with | W8 -> movzxRegMemByte Reg.RAX Reg.RAX | W16 -> movzxRegMemWord Reg.RAX Reg.RAX | W32 -> movReg32Mem Reg.RAX Reg.RAX | W64 -> movRegMem Reg.RAX Reg.RAX
             jitEmit cfg block (CRaw widthInstr)
@@ -6079,7 +6105,8 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetHeapLoad(vr, width, ptr, offset, body) ->
             diagLetHeapLoad <- diagLetHeapLoad + 1
             let loc = allocate ctx vr
-            ctx.RootKinds.[vr] <- (width <> W64)
+            // W32 heap-field loads may be compressed refs; W8/W16 never are.
+            ctx.RootKinds.[vr] <- (width = W32)
             // Inline guard: emit tag check + heap load as single CRaw with forward jumps
             block <- jitFlattenS cfg block (loadAtomTo ctx ptr Reg.RAX)
             // Build the inline guard bytes:

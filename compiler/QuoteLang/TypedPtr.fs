@@ -183,9 +183,9 @@ type JsPropsArrayHeader =
     val mutable Packed: uint32      // [tag:8|magic:8|capacity:16]
 
 /// Per-object dynamic-property map: [packed][liveCountSmi][flags*][countSmi][capacitySmi][buckets*].
-/// Heap tag = DynMapTag (9). Buckets points at a GC-managed JS array buffer whose
-/// even slots are key strings and odd slots are values. Flags is an optional
-/// GC-managed JS array with one tagged-smi descriptor flag value per bucket.
+/// Heap tag = DynMapTag (9). Buckets points at a GC-managed JS array buffer of
+/// JsDynMapEntry records (open-addressing slots). Flags is an optional GC-managed
+/// JS array with one tagged-smi descriptor flag value per bucket.
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsDynMapHeader =
     val mutable Packed: uint32
@@ -194,6 +194,17 @@ type JsDynMapHeader =
     val mutable CountSmi: int32
     val mutable CapacitySmi: int32
     val mutable Buckets: int32
+
+/// One open-addressing slot of a dyn-map buckets array. Key=0 is an empty slot,
+/// Value=7 (deleted sentinel) is a tombstone. Both are heap refs (GC-forwarded).
+/// 2-field (key,value) stride; every reader uses typed access so offsets derive
+/// from this struct (the migration off raw idx*2 arithmetic). A stored-hash field
+/// was attempted (step B) but reverted — it broke the inline dyn-map IC; see
+/// dynmap-perf-rework memory.
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type JsDynMapEntry =
+    val mutable Key: int32
+    val mutable Value: int32
 
 /// JS Function header: [packed:4 = tag:8|magic:8|gcSlotCount:16]
 /// followed by [funcIdx][companion][name][captures...].

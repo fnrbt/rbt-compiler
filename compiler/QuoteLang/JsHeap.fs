@@ -282,6 +282,17 @@ module HiddenSlot =
     let typedArrayBytesPerElement = 130L
     let typedArrayCtorName = 131L
     let typedArrayToStringTag = 132L
+    // Thin-DOM wrapper node id (registry id minted JS- or managed-side; see
+    // docs/DOM-BATCHED-BOUNDARY-DESIGN.md). Distinct from hostHandle (=2L,
+    // the legacy QuoteLang-DOM handle) so the two surfaces can coexist.
+    let domNodeId = 133L
+    // Thin-DOM parent-resolver function, stored on the document object so the
+    // event dispatch path can walk thin ancestors (QuoteLang JsHeap.get cannot
+    // invoke accessors, so the getter property is unusable from quotations).
+    let domThinParentFn = 134L
+    // Thin-DOM id -> HandleTable-handle resolver fn (call1-able from any
+    // quotation context; managed primitives can't lower from inlined helpers).
+    let domThinIdToHandleFn = 135L
     let fetchCompletionId = 119L
     let fetchCompletionStatus = 120L
     let fetchCompletionBodyChain = 121L

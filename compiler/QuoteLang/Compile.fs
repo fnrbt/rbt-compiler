@@ -2839,6 +2839,166 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (urlChainImp, _, env''') = compileExpr env'' urlChainExpr
         (HL.Builtin("browser_dom_history", [mkSmiExpr modeImp; mkSmiExpr deltaImp; mkSmiExpr urlChainImp]) |> decodeSmiExpr, TInt64, env''')
 
+    // DOM command-ring native enqueue (Js.QuoteLang.DomRing). These resolve to
+    // NATIVE builtins (no managed crossing), and pass/return raw int64 — the
+    // builtin calling convention — so no mkSmiExpr/decodeSmiExpr wrapping.
+    | Call(None, mi, [opExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "create" ->
+        let (opImp, _, env') = compileExpr env opExpr
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("dom_ring_create", [opImp; chainImp]), TInt64, env'')
+
+    | Call(None, mi, [opExpr; aExpr]) when isModuleCall "DomRing" mi && mi.Name = "push2" ->
+        let (opImp, _, env') = compileExpr env opExpr
+        let (aImp, _, env'') = compileExpr env' aExpr
+        (HL.Builtin("dom_ring_push2", [opImp; aImp]), TInt64, env'')
+
+    | Call(None, mi, [opExpr; aExpr; bExpr]) when isModuleCall "DomRing" mi && mi.Name = "push3" ->
+        let (opImp, _, env') = compileExpr env opExpr
+        let (aImp, _, env'') = compileExpr env' aExpr
+        let (bImp, _, env''') = compileExpr env'' bExpr
+        (HL.Builtin("dom_ring_push3", [opImp; aImp; bImp]), TInt64, env''')
+
+    | Call(None, mi, [opExpr; aExpr; bExpr; cExpr]) when isModuleCall "DomRing" mi && mi.Name = "push4" ->
+        let (opImp, _, env') = compileExpr env opExpr
+        let (aImp, _, env'') = compileExpr env' aExpr
+        let (bImp, _, env''') = compileExpr env'' bExpr
+        let (cImp, _, env'''') = compileExpr env''' cExpr
+        (HL.Builtin("dom_ring_push4", [opImp; aImp; bImp; cImp]), TInt64, env'''')
+
+    | Call(None, mi, [slotExpr]) when isModuleCall "DomRing" mi && mi.Name = "read" ->
+        let (slotImp, _, env') = compileExpr env slotExpr
+        (HL.Builtin("dom_ring_read", [slotImp]), TInt64, env')
+
+    // Thin-DOM weak wrapper cache: NATIVE builtins (no crossing). weakGet returns
+    // the wrapper's Value bits (or undefined bits on miss) — Value and int64 are
+    // unified at this level, the marker's F# type is shell-side only.
+    | Call(None, mi, [idExpr]) when isModuleCall "DomRing" mi && mi.Name = "weakGet" ->
+        let (idImp, _, env') = compileExpr env idExpr
+        (HL.Builtin("dom_weak_get", [idImp]), TInt64, env')
+
+    | Call(None, mi, [idExpr; wrapperExpr]) when isModuleCall "DomRing" mi && mi.Name = "weakSet" ->
+        let (idImp, _, env') = compileExpr env idExpr
+        let (wrapperImp, _, env'') = compileExpr env' wrapperExpr
+        (HL.Builtin("dom_weak_set", [idImp; wrapperImp]), TInt64, env'')
+
+    // Thin-DOM sync reads: managed I64 primitives (the handler flushes the ring
+    // first). Raw int64 args/results — no Smi wrapping.
+    | Call(None, mi, [chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "getElementById" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        (HL.Builtin("dom_thin_get_element_by_id", [chainImp]), TInt64, env')
+
+    | Call(None, mi, [chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "querySelector" ->
+        let (chainImp, _, env') = compileExpr env chainExpr
+        (HL.Builtin("dom_thin_query_selector", [chainImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "getAttribute" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("dom_thin_get_attribute", [nodeImp; chainImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "textContent" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_text_content", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "parent" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_parent", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "childCount" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_child_count", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr; indexExpr]) when isModuleCall "DomRing" mi && mi.Name = "childAt" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (indexImp, _, env'') = compileExpr env' indexExpr
+        (HL.Builtin("dom_thin_child_at", [nodeImp; indexImp]), TInt64, env'')
+
+    | Call(None, mi, [handleExpr]) when isModuleCall "DomRing" mi && mi.Name = "handleToId" ->
+        let (handleImp, _, env') = compileExpr env handleExpr
+        (HL.Builtin("dom_thin_handle_to_id", [handleImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "queryScoped" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("dom_thin_query_scoped", [nodeImp; chainImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; modeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "queryAllCount" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (modeImp, _, env'') = compileExpr env' modeExpr
+        let (chainImp, _, env''') = compileExpr env'' chainExpr
+        (HL.Builtin("dom_thin_query_all_count", [nodeImp; modeImp; chainImp]), TInt64, env''')
+
+    | Call(None, mi, [indexExpr]) when isModuleCall "DomRing" mi && mi.Name = "queryAllNth" ->
+        let (indexImp, _, env') = compileExpr env indexExpr
+        (HL.Builtin("dom_thin_query_all_nth", [indexImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "innerHtmlGet" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_inner_html_get", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "innerHtmlSet" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("dom_thin_inner_html_set", [nodeImp; chainImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "hasClass" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("dom_thin_has_class", [nodeImp; chainImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "toggleClass" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("dom_thin_toggle_class", [nodeImp; chainImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "styleGet" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("dom_thin_style_get", [nodeImp; chainImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "nodeKind" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_node_kind", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "tagName" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_tag_name", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "nextSibling" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_next_sibling", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "prevSibling" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_prev_sibling", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr; deepExpr]) when isModuleCall "DomRing" mi && mi.Name = "cloneNode" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (deepImp, _, env'') = compileExpr env' deepExpr
+        (HL.Builtin("dom_thin_clone_node", [nodeImp; deepImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "templateContent" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_template_content", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr; otherExpr]) when isModuleCall "DomRing" mi && mi.Name = "containsNode" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (otherImp, _, env'') = compileExpr env' otherExpr
+        (HL.Builtin("dom_thin_contains", [nodeImp; otherImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "isConnected" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_is_connected", [nodeImp]), TInt64, env')
+
+    | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "hasAttribute" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("dom_thin_has_attribute", [nodeImp; chainImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "idToHandle" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (HL.Builtin("dom_thin_id_to_handle", [nodeImp]), TInt64, env')
+
     | Call(None, mi, [tagChainExpr]) when isModuleCall "HostDom" mi && mi.Name = "createElement" ->
         let (tagChainImp, _, env') = compileExpr env tagChainExpr
         (HL.Builtin("browser_dom_create_element", [mkSmiExpr tagChainImp]) |> decodeSmiExpr, TInt64, env')

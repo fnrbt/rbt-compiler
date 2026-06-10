@@ -480,7 +480,20 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             if JsHeap.kind raw = JsHeap.ValueKind.number then
                 HostDom.nodeHandle (JsHeap.intValue raw)
             else
-                HostDom.nodeHandle 0L
+                // Thin-DOM wrapper: bridge its registry id to a HandleTable
+                // handle so ALL legacy handle-based machinery (computed style,
+                // custom-element upgrade, observers, rects) works on it. Gated
+                // on the thin-active header flag (slot 9): when thin is off the
+                // managed primitive is not registered.
+                let thinId = JsHeap.hiddenGet value JsHeap.HiddenSlot.domNodeId
+                if JsHeap.kind thinId = JsHeap.ValueKind.number && JsHeap.intValue thinId > 0L then
+                    let resolver = JsHeap.hiddenGet (documentObject()) JsHeap.HiddenSlot.domThinIdToHandleFn
+                    if isFunction resolver then
+                        HostDom.nodeHandle (JsHeap.intValue (JsHeap.call1 resolver (JsHeap.globalThis()) thinId))
+                    else
+                        HostDom.nodeHandle 0L
+                else
+                    HostDom.nodeHandle 0L
 
         and numericInt (value: JsHeap.Value) =
             if JsHeap.kind value = JsHeap.ValueKind.number then
@@ -2694,7 +2707,21 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     if HostDom.id parent > 0L then objectForAnyHandle parent
                     else documentEventTarget()
                 else
-                    JsHeap.null_()
+                    // Thin-DOM wrapper (carries domNodeId, no hostHandle): walk
+                    // ancestors via the parent-resolver function the thin install
+                    // plants on the document (JsHeap.get can't invoke the getter
+                    // property from a quotation), terminating at the document.
+                    // Non-node event targets (XHR, WebSocket, ...) get no path.
+                    let thinId = JsHeap.hiddenGet target JsHeap.HiddenSlot.domNodeId
+                    if JsHeap.kind thinId = JsHeap.ValueKind.number && JsHeap.intValue thinId > 0L then
+                        let thinParentFn = JsHeap.hiddenGet (documentEventTarget()) JsHeap.HiddenSlot.domThinParentFn
+                        if isFunction thinParentFn then
+                            let parent = JsHeap.call1 thinParentFn (JsHeap.globalThis()) target
+                            if usable parent then parent else documentEventTarget()
+                        else
+                            documentEventTarget()
+                    else
+                        JsHeap.null_()
 
         and eventDispatchPath (target: JsHeap.Value) =
             let path = JsHeap.newArray 0L

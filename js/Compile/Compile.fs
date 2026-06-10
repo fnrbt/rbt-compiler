@@ -1016,6 +1016,9 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
         eprintfn "[compile-ir] stage=codegen"
         let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         let t4 = sw.ElapsedMilliseconds
+        (match System.Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN") with
+         | "*" -> eprintfn "[trace-main] %d bytes (main-pipeline module compile, %d labels)" code.Length labelOffsets.Count
+         | _ -> ())
         if t4 > 500L || System.Environment.GetEnvironmentVariable("JS_COMPILE_IR_TIMING") = "1" then
             eprintfn
                 "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d"
@@ -7835,6 +7838,18 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     let registry = getBuiltinRegistry()
     let (code, labels) = compileProgramToBytesWithLabels backend registry lowProg false
     let tCodegen = sw.ElapsedMilliseconds
+    (match System.Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN") with
+     | "*" -> eprintfn "[trace-size] %d %s" code.Length builtin.Name
+     | n when not (System.String.IsNullOrEmpty n) && n = builtin.Name ->
+        let hl = sprintf "%A" builtin.Body
+        let cps = sprintf "%A" cpsProg
+        let lin = sprintf "%A" linearProg
+        let low = sprintf "%A" lowProg
+        eprintfn "[trace-builtin] %s params=%d :: HLchars=%d CPSchars=%d LINchars=%d LOWIRchars=%d codeBytes=%d"
+            builtin.Name paramCount hl.Length cps.Length lin.Length low.Length code.Length
+        try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.hl" builtin.Name, hl) with _ -> ()
+        try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.lowir" builtin.Name, low) with _ -> ()
+     | _ -> ())
     let codeBase = jit.WriteCode(code)
     let tWrite = sw.ElapsedMilliseconds
     registerCodeBlock (int64 codeBase) code.Length labels
@@ -8637,6 +8652,37 @@ let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.ret ())
     writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinAdapter3" buf
 
+/// JS_FNAPPLY_TRACE flight recorder: store (calleeCodeAddr, thisArg, siteId)
+/// to the file-backed trace page just before dispatching a JS callee. Reads
+/// the page base from a perf slot at runtime (zero overhead when unset, and
+/// snapshot-safe — the slot address is fixed, the page address is not).
+/// Requires RSI = callee code address and RCX = thisArg; clobbers RAX (dead
+/// at every instrumented site — the call is about to overwrite it).
+let private emitFnApplyTraceStore (buf: CodeBuffer) (siteId: int) =
+    // Ring layout: [0]=cursor, entries at +64: 64 x 32 bytes of
+    // [code][thisArg][siteId][0]. Newest entry = (cursor-1) & 63.
+    buf.Emit(X64.push Reg.R10)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Runtime.Builtins.fnApplyTraceSlotAddr ())))
+    buf.Emit(movRegMem Reg.RAX Reg.RAX)
+    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    let jzSkipPos = buf.Position
+    buf.Emit(X64.jeRel32 0)
+    buf.Emit(movRegMem Reg.R10 Reg.RAX)               // r10 = cursor
+    buf.Emit(andImm32 Reg.R10 63)
+    buf.Emit(X64.shlImm Reg.R10 5)
+    buf.Emit(X64.addRegReg Reg.R10 Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R10 64)                 // r10 = entry addr
+    buf.Emit(movMemReg Reg.R10 Reg.RSI)               // [e]    = callee code addr
+    buf.Emit(movMemDisp8Reg Reg.R10 8y Reg.RCX)       // [e+8]  = thisArg
+    buf.Emit([| 0x49uy; 0xC7uy; 0x42uy; 0x10uy |])    // mov qword [r10+16], siteId
+    buf.Emit(System.BitConverter.GetBytes(int32 siteId))
+    buf.Emit(movRegMem Reg.R10 Reg.RAX)               // cursor++
+    buf.Emit(X64.addImm32 Reg.R10 1)
+    buf.Emit(movMemReg Reg.RAX Reg.R10)
+    let skipPos = buf.Position
+    buf.PatchInt32(jzSkipPos + 2, skipPos - (jzSkipPos + 6))
+    buf.Emit(X64.pop Reg.R10)
+
 let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
     let undefinedValue = uint64 (int64 Js.Value.Tagged.jsUndefined)
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
@@ -8817,6 +8863,7 @@ let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RAX)                       // argCount
     buf.Emit(X64.push Reg.RCX)                       // thisArg
 
+    emitFnApplyTraceStore buf 1
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
@@ -9632,6 +9679,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RCX)
 
     // Call the function
+    emitFnApplyTraceStore buf 2
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
@@ -9690,6 +9738,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RAX Reg.R15)          // argCount = env
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.push Reg.RCX)                       // thisArg
+    emitFnApplyTraceStore buf 3
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
@@ -10215,6 +10264,11 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.movImm64 Reg.RAX funcTableBase)
     buf.Emit(X64.addRegReg Reg.RSI Reg.RAX)
     buf.Emit(movRegMem Reg.RSI Reg.RSI)  // RSI = code pointer
+    // Validate the loaded code pointer: an unpopulated/garbage func-table
+    // entry must skip, not be called (real code is far above 64KB).
+    buf.Emit(X64.cmpImm32 Reg.RSI 0x10000)
+    let jbMtBadCodePos = buf.Position
+    buf.Emit([| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |])  // JB .skip (patch with jnzSkipPos)
 
     // Call the closure: push closure, argCount=1, thisArg (3 pushes)
     // Alignment: check if R15 - 3*8 is 16-aligned; if not, pad
@@ -10231,11 +10285,13 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.movImm64 Reg.RAX 1UL)
     buf.Emit(X64.push Reg.RAX)           // argCount = 1
     buf.Emit(X64.push Reg.RCX)           // thisArg
+    emitFnApplyTraceStore buf 4
     buf.Emit(callReg Reg.RSI)            // call closure
 
     // .skip (for invalid closure)
     let skipPos = buf.Position
     buf.PatchInt32(jnzSkipPos + 2, skipPos - (jnzSkipPos + 6))
+    buf.PatchInt32(jbMtBadCodePos + 2, skipPos - (jbMtBadCodePos + 6))
 
     // Restore RSP from R15
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
@@ -10613,6 +10669,16 @@ let initializeIC (jit: JitCompiler) =
     // objSetComputedKey routes computed writes through the semantic front path,
     // then maps ordinary new own data properties.
     compileSingleBuiltin jit (createObjSetComputedKeyBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createRouteForwardRecurBuiltin ctxAddr) 2 |> ignore
+    // DOM command-ring native enqueue builtins (called from the GC DOM shell via
+    // DomRing.* markers; raw store64i into the shared ring, no managed crossing).
+    compileSingleBuiltin jit (createDomRingCreateBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createDomRingPush2Builtin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createDomRingPush3Builtin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createDomRingPush4Builtin ctxAddr) 4 |> ignore
+    compileSingleBuiltin jit (createDomRingReadBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createDomWeakGetBuiltin ctxAddr) 1 |> ignore
+    compileSingleBuiltin jit (createDomWeakSetBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropCachedChildBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropCommitBuiltin ctxAddr) 5 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropFillNewShapeBuiltin ctxAddr) 5 |> ignore

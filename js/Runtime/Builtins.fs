@@ -298,13 +298,22 @@ type BuiltinPerfSnapshot = {
     RegexCompileProbeCount: int64
     RegexCompileMaxBytecodeLen: int64
     RegexCompileFailedCount: int64
+    DynDistinctKeysets: int64
+    DynDistinctKeys: int64
+    DynGetKeyRefRepeat: int64
+    DynGetKeyContentRepeat: int64
+    DynInsLen2: int64
+    DynInsLen4: int64
+    DynInsLen8: int64
+    DynInsLen16: int64
+    DynInsLen17: int64
 }
 
 // Snapshot reload requires this buffer's absolute address to be the same
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 149
+let private builtinPerfSlotCount = 166
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -312,8 +321,12 @@ let private builtinPerfEnabledSlot = 36
 // so its address can be baked as an int64 immediate into compiled JIT bytes (and
 // the snapshot). Untouched by resetBuiltinPerfCounters (which only clears 0-35,37).
 let private computedKeyWriteFlagSlot = 38
-// Slots 39-40 were previously used for per-code-site named-shape throttling.
-// Keep them reserved so existing shape/perf counter slot numbers stay stable.
+// Slot 40: route-forward promotion flag (JS_PROMOTE_ROUTE=1). When set, a brand-new
+// computed-key write on a SMALL plain object is routed to a shape transition instead
+// of the dyn-map (experiment: measure shapeDelta + dyn-insert reduction). In the
+// reset-preserved range (38-40), so JS_DYNMAP_STATS's counter reset won't clear it.
+// NOTE: slot 39 is the global read stub-cache base pointer (set below) — do NOT use it.
+let private promoteRouteFlagSlot = 40
 let private shapeAllocBuiltinSlot = 41
 let private shapeAllocCatchupSlot = 42
 let private shapeAllocNamedNewSlot = 43
@@ -422,6 +435,48 @@ let private jsInSmiKeySlot = 145
 let private jsInStringKeySlot = 146
 let private jsInSymbolKeySlot = 147
 let private jsInOtherKeySlot = 148
+// Enumeration cursor for objDynMapEntryAt: lets sequential n=0,1,2… (and the
+// flags-then-value duplicate at the same n) resume the bucket scan instead of
+// rescanning from 0 each call, turning O(n²) dyn-map enumeration into O(n).
+// Guarded by the cached buckets pointer so a grow/relocate (or a different map)
+// safely falls back to a from-0 scan — correctness never depends on the cursor.
+let private dynMapEnumCursorBucketsSlot = 149
+let private dynMapEnumCursorLastNSlot = 150
+let private dynMapEnumCursorLastIdxSlot = 151
+// JS_DYNMAP_STATS clustering: distinct order-independent keysets reached during
+// dyn-map building, and the distinct key-name universe. Counters here; the actual
+// hash sets are separate fixed-address buffers (dynKeyset/dynKeyUniv below).
+let private dynDistinctKeysetsSlot = 152
+let private dynDistinctKeysSlot = 153
+// Reuse measurement on the non-canonical (stringHash) dyn-map get path: does the
+// same key OBJECT recur (ref-repeat → memoize-on-string pays) vs same CONTENT recur
+// via fresh objects (content-repeat → canonicalize-on-write pays). Bounded recency
+// caches, not growing sets, so they can't fill/hang on fresh keys.
+let private dynGetKeyRefRepeatSlot = 154
+let private dynGetKeyContentRepeatSlot = 155
+// Insert-traffic key-length histogram: short keys (<=2) are YT-minified app/component
+// property names; long keys are framework/config/DOM names. Weighted by write volume,
+// so it shows the real population mix of dyn-map work (unlike the distinct-key sample).
+let private dynInsLen2Slot = 156
+let private dynInsLen4Slot = 157
+let private dynInsLen8Slot = 158
+let private dynInsLen16Slot = 159
+let private dynInsLen17Slot = 160
+// Recurrence-gate config: T (promotion threshold, from JS_PROMOTE_T) and a transient
+// force-shape flag (set per promoted write so the shape path skips the fanout/dyn-map
+// bounce — recurrence is a stronger "not churn" signal than the fanout heuristic).
+let private promoteThresholdSlot = 161
+let private routeForceShapeSlot = 162
+// Slot 163: monotone minor-GC counter (incremented at gc_collect_minor entry).
+// Diagnostic: lets crash logs/interval dumps tell whether a collection ever ran.
+let gcMinorCountSlot = 163
+// Slot 164: stub-cache kill switch (JS_STUB_CACHE_OFF=1 sets it at startup);
+// nonzero makes objStubProbe an unconditional miss. Diagnostic A/B lever.
+let stubCacheOffFlagSlot = 164
+// Slot 165: fn_apply flight-recorder base (JS_FNAPPLY_TRACE=1). Points at a
+// file-backed MAP_SHARED page; fn_apply stores (calleeCodeAddr, thisArg, site)
+// there on every dispatch so the last call survives a crash in the file.
+let fnApplyTraceBaseSlot = 165
 let private builtinPerfBuf =
     Js.Asm.Memory.StableAlloc.allocFixed 0x500100800000L (builtinPerfSlotCount * 8)
 do
@@ -430,6 +485,81 @@ do
 
 let private builtinPerfAddr (slot: int) = int64 (builtinPerfBuf + nativeint (slot * 8))
 let private builtinPerfEnabledAddr = builtinPerfAddr builtinPerfEnabledSlot
+
+/// Monotone minor-GC count (slot 163, incremented at gc_collect_minor entry).
+let gcMinorCount () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (163 * 8))
+
+// Stub-cache kill switch (slot 164): JS_STUB_CACHE_OFF=1 makes objStubProbe an
+// unconditional miss. Set once at module init; works with any snapshot because
+// the quotation reads the slot at runtime.
+do
+    if System.Environment.GetEnvironmentVariable("JS_STUB_CACHE_OFF") = "1" then
+        Marshal.WriteInt64(builtinPerfBuf + nativeint (164 * 8), 1L)
+
+// fn_apply flight recorder (slot 165): JS_FNAPPLY_TRACE=1 maps a small
+// file-backed MAP_SHARED page and publishes its address; fn_apply records
+// (calleeCodeAddr, thisArg, site) per dispatch. Dirty page-cache pages
+// survive the process, so the last dispatch is readable after a crash:
+//   /tmp/fnapply-trace.bin: [0]=codeAddr [8]=thisArg [16]=site id
+[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
+extern nativeint private mmapTracePage(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
+let mutable private fnApplyTraceFile : System.IO.FileStream option = None
+do
+    if System.Environment.GetEnvironmentVariable("JS_FNAPPLY_TRACE") = "1" then
+        try
+            let fs = new System.IO.FileStream("/tmp/fnapply-trace.bin", System.IO.FileMode.Create, System.IO.FileAccess.ReadWrite)
+            fs.SetLength(4096L)
+            fs.Flush()
+            fnApplyTraceFile <- Some fs   // keep fd alive for process lifetime
+            let fd = int (fs.SafeFileHandle.DangerousGetHandle())
+            let MAP_SHARED = 0x01
+            let PROT_RW = 1 ||| 2
+            let p = mmapTracePage(0n, 4096un, PROT_RW, MAP_SHARED, fd, 0L)
+            if p <> nativeint -1 then
+                Marshal.WriteInt64(builtinPerfBuf + nativeint (fnApplyTraceBaseSlot * 8), int64 p)
+                eprintfn "[fnapply-trace] recording to /tmp/fnapply-trace.bin (page @ 0x%X)" (int64 p)
+        with e ->
+            eprintfn "[fnapply-trace] setup failed: %s" e.Message
+
+/// Address of the fn_apply flight-recorder base slot (for the JIT emitter).
+let fnApplyTraceSlotAddr () : int64 = int64 (builtinPerfBuf + nativeint (fnApplyTraceBaseSlot * 8))
+
+// --- Dyn-map clustering sets (JS_DYNMAP_STATS) -------------------------------
+// Two process-global open-addressed sets of 64-bit hashes at fixed addresses so
+// QuoteLang can bake them as immediates. dynKeysetSet holds order-independent
+// keyset hashes (XOR of per-key FNV) reached while building dyn-maps; dynKeyUnivSet
+// holds the distinct key-name FNV hashes. Population is mirrored into the perf
+// counters dynDistinctKeysets/dynDistinctKeys. Gated by the perf-enabled flag so
+// the per-insert walk is skipped entirely when measurement is off. Freshly mmap'd
+// pages are zero, so no explicit clear is needed for a single measured run.
+let private dynClusterSetSlots = 1 <<< 20
+let private dynClusterSetMask = int64 (dynClusterSetSlots - 1)
+// Addresses chosen clear of all other allocFixed buffers (perf/fanout/regex at
+// 0x5001008-0x5001040, BuiltinRegistry regex-trace at 0x5001020, BaselineV4 call
+// counters at 0x5001060-0x5001070). 0x5001080/0x5001090 are unused.
+let private dynKeysetSetAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x500108000000L (dynClusterSetSlots * 8))
+let private dynKeyUnivSetAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x500109000000L (dynClusterSetSlots * 8))
+// Sample buffer: slot 0 = count, slots 1.. = the first 256 distinct dynamic key
+// string refs (for managed decode at dump time — to see WHAT the keys are).
+let private dynKeySampleAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x50010A000000L (257 * 8))
+// Direct-mapped recency caches for the get-path reuse measurement (last ref / last
+// content-hash per slot). Bounded, so fresh keys evict rather than fill-and-hang.
+let private getRefCacheAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x50010B000000L (dynClusterSetSlots * 8))
+let private getContentCacheAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x50010C000000L (dynClusterSetSlots * 8))
+let private dynDistinctKeysetsAddr = builtinPerfAddr dynDistinctKeysetsSlot
+let private dynDistinctKeysAddr = builtinPerfAddr dynDistinctKeysSlot
+let private dynGetKeyRefRepeatAddr = builtinPerfAddr dynGetKeyRefRepeatSlot
+let private dynGetKeyContentRepeatAddr = builtinPerfAddr dynGetKeyContentRepeatSlot
+let private dynInsLen2Addr = builtinPerfAddr dynInsLen2Slot
+let private dynInsLen4Addr = builtinPerfAddr dynInsLen4Slot
+let private dynInsLen8Addr = builtinPerfAddr dynInsLen8Slot
+let private dynInsLen16Addr = builtinPerfAddr dynInsLen16Slot
+let private dynInsLen17Addr = builtinPerfAddr dynInsLen17Slot
 
 // --- Global read stub cache: a process-global, direct-mapped (shapeId, propHash)
 // -> own-data byteOffset cache that backs the named-read slow path. The probe and
@@ -460,6 +590,50 @@ let clearGlobalReadStubCache () =
 
 /// Stable address of the computed-key-write signal flag (see slot comment above).
 let computedKeyWriteFlagAddr = builtinPerfAddr computedKeyWriteFlagSlot
+let private promoteRouteFlagAddr = builtinPerfAddr promoteRouteFlagSlot
+let private promoteThresholdAddr = builtinPerfAddr promoteThresholdSlot
+let routeForceShapeAddr = builtinPerfAddr routeForceShapeSlot
+do
+    // Set the route-forward flag once at startup from the env (runtime slot read by
+    // objSetComputedKey; not baked, so warm-snapshot loads honor it). Reset-preserved.
+    if System.Environment.GetEnvironmentVariable("JS_PROMOTE_ROUTE") = "1" then
+        Marshal.WriteInt64(nativeint promoteRouteFlagAddr, 1L)
+    let t =
+        match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_PROMOTE_T")) with
+        | true, v when v > 0L -> v
+        | _ -> 16L
+    Marshal.WriteInt64(nativeint promoteThresholdAddr, t)
+// Recurrence-gate table: open-addressed (transitionKey:i64, count:i64) pairs.
+// transitionKey = mix(shapeId, keyHash); a transition seen >= T times -> promote.
+let private routeRecurTableSlots = 1 <<< 20
+let private routeRecurTableMask = int64 (routeRecurTableSlots - 1)
+let private routeRecurTableAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x50010D000000L (routeRecurTableSlots * 16))
+// DOM thin-surface shared memory: command-ring header+buffer, weak wrapper
+// table, drop ring (see Js.QuoteLang.DomRingLayout and
+// docs/DOM-BATCHED-BOUNDARY-DESIGN.md). Allocated HERE — beside the collector
+// and the enqueue builtins that bake these addresses — so every process with
+// the collector has them mapped, app or standalone js alike.
+let private domRingHeaderAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.DomRingLayout.HeaderBase (64 * 8))
+let private domRingBufferAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed
+        Js.QuoteLang.DomRingLayout.RingBase Js.QuoteLang.DomRingLayout.RingBytes)
+let private domWeakTableAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed
+        Js.QuoteLang.DomRingLayout.WeakTableBase
+        (int Js.QuoteLang.DomRingLayout.WeakTableCapacity * 16))
+let private domDropRingAddr =
+    int64 (Js.Asm.Memory.StableAlloc.allocFixed
+        Js.QuoteLang.DomRingLayout.DropRingBase
+        (int Js.QuoteLang.DomRingLayout.DropRingCapacity * 8))
+
+/// True when all DOM-ring fixed regions landed at their baked addresses.
+let domRingMemoryOk () =
+    domRingHeaderAddr = Js.QuoteLang.DomRingLayout.HeaderBase
+    && domRingBufferAddr = Js.QuoteLang.DomRingLayout.RingBase
+    && domWeakTableAddr = Js.QuoteLang.DomRingLayout.WeakTableBase
+    && domDropRingAddr = Js.QuoteLang.DomRingLayout.DropRingBase
 let private shapeAllocBuiltinAddr = builtinPerfAddr shapeAllocBuiltinSlot
 let private shapeAllocCatchupAddr = builtinPerfAddr shapeAllocCatchupSlot
 let private shapeAllocNamedNewAddr = builtinPerfAddr shapeAllocNamedNewSlot
@@ -524,6 +698,9 @@ let private dynMapGetFlagsAddr = builtinPerfAddr dynMapGetFlagsSlot
 let private dynMapSetFlagsAddr = builtinPerfAddr dynMapSetFlagsSlot
 let private dynMapLiveCountAddr = builtinPerfAddr dynMapLiveCountSlot
 let private dynMapEntryAtAddr = builtinPerfAddr dynMapEntryAtSlot
+let private dynMapEnumCursorBucketsAddr = builtinPerfAddr dynMapEnumCursorBucketsSlot
+let private dynMapEnumCursorLastNAddr = builtinPerfAddr dynMapEnumCursorLastNSlot
+let private dynMapEnumCursorLastIdxAddr = builtinPerfAddr dynMapEnumCursorLastIdxSlot
 let private dynMapGetNameHashAddr = builtinPerfAddr dynMapGetNameHashSlot
 let private dynMapGetStringHashAddr = builtinPerfAddr dynMapGetStringHashSlot
 let private dynMapGetStringEqAddr = builtinPerfAddr dynMapGetStringEqSlot
@@ -669,7 +846,9 @@ let resetBuiltinPerfCounters () =
     for i in 0 .. 35 do
         Marshal.WriteInt64(builtinPerfBuf + nativeint (i * 8), 0L)
     Marshal.WriteInt64(builtinPerfBuf + nativeint (37 * 8), 0L)
-    for i in shapeAllocBuiltinSlot .. builtinPerfSlotCount - 1 do
+    // Stop at 160: 161/162 are config flags (promote threshold/force), 163 is
+    // the monotone GC counter, 164 the stub-cache kill switch — all persistent.
+    for i in shapeAllocBuiltinSlot .. 160 do
         Marshal.WriteInt64(builtinPerfBuf + nativeint (i * 8), 0L)
     resetRegexCompileTraceTable()
     BuiltinRegistry.resetRegexCompileTraceCounters()
@@ -819,6 +998,15 @@ let readBuiltinPerfCounters () : BuiltinPerfSnapshot =
         RegexCompileProbeCount = regex.ProbeCount
         RegexCompileMaxBytecodeLen = regex.MaxBytecodeLen
         RegexCompileFailedCount = regex.FailedCount
+        DynDistinctKeysets = Marshal.ReadInt64(nativeint dynDistinctKeysetsAddr)
+        DynDistinctKeys = Marshal.ReadInt64(nativeint dynDistinctKeysAddr)
+        DynGetKeyRefRepeat = Marshal.ReadInt64(nativeint dynGetKeyRefRepeatAddr)
+        DynGetKeyContentRepeat = Marshal.ReadInt64(nativeint dynGetKeyContentRepeatAddr)
+        DynInsLen2 = Marshal.ReadInt64(nativeint dynInsLen2Addr)
+        DynInsLen4 = Marshal.ReadInt64(nativeint dynInsLen4Addr)
+        DynInsLen8 = Marshal.ReadInt64(nativeint dynInsLen8Addr)
+        DynInsLen16 = Marshal.ReadInt64(nativeint dynInsLen16Addr)
+        DynInsLen17 = Marshal.ReadInt64(nativeint dynInsLen17Addr)
     }
 
 // Shared property-name registry for hash-based call sites that need to recover
@@ -837,6 +1025,63 @@ let tryDecodeTaggedString (bits: int64) : string option =
         for i = 0 to len - 1 do
             chars.[i] <- char (Marshal.ReadInt16(ptr + nativeint (4 + i * 2)))
         Some (System.String(chars))
+
+/// Decode the sampled distinct dynamic-key string refs (JS_DYNMAP_STATS). Best
+/// effort: a ref may be stale if GC moved a non-interned string, so undecodable
+/// entries are labelled rather than skipped. Reads slot 0 (count) then the refs.
+let readDynKeySampleStrings () : string list =
+    let count = int (Marshal.ReadInt64(nativeint dynKeySampleAddr))
+    let n = min count 256
+    [ for i in 0 .. n - 1 do
+        let r = Marshal.ReadInt64(nativeint dynKeySampleAddr + nativeint (8 + i * 8))
+        match tryDecodeTaggedString r with
+        | Some s -> yield s
+        | None -> yield (sprintf "<0x%x>" r) ]
+
+/// Shape bloat diagnostic: walk the shape table, compute each shape's ORDER-INDEPENDENT
+/// keyset (XOR of its property NameHashes), and compare distinct keysets to total shapes.
+/// bloat = shapes / distinctKeysets. >1 means ordering/conditional explosion (same keyset
+/// reached via different insertion orders => multiple shapes). Prints the breakdown.
+let measureShapeBloat () =
+    try
+        let shapeTableBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase)
+        let shapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        let shapeDescSize = int64 ShapeDescriptorSize
+        let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
+        let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
+        let nameHashOff = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
+        let maxPB = int64 Sizes.ShapePropsPerBlock
+        let all = System.Collections.Generic.HashSet<int64>()
+        let ge2 = System.Collections.Generic.HashSet<int64>()
+        let mutable shapesGe2 = 0L
+        let mutable idx = 0L
+        while idx < shapeCount do
+            let descAddr = shapeTableBase + idx * shapeDescSize
+            let propCount = int64 (Marshal.ReadInt32(nativeint descAddr))
+            if propCount >= 0L && propCount <= 4096L then
+                let mutable ks = 0L
+                let mutable blk = descAddr
+                let mutable bj = 0L
+                let mutable j = 0L
+                let mutable ok = true
+                while j < propCount && ok do
+                    if bj >= maxPB then
+                        let nextBlk = Marshal.ReadInt64(nativeint (blk + shapeHeaderSize + maxPB * propDescSize))
+                        if nextBlk = 0L then ok <- false else (blk <- nextBlk; bj <- 0L)
+                    else
+                        ks <- ks ^^^ Marshal.ReadInt64(nativeint (blk + shapeHeaderSize + bj * propDescSize + nameHashOff))
+                        bj <- bj + 1L
+                        j <- j + 1L
+                all.Add(ks) |> ignore
+                if propCount >= 2L then
+                    shapesGe2 <- shapesGe2 + 1L
+                    ge2.Add(ks) |> ignore
+            idx <- idx + 1L
+        let r (a: int64) (b: int) = if b = 0 then 0.0 else float a / float b
+        eprintfn "[shape-bloat] shapes=%d distinctKeysets=%d bloat=%.2f || propCount>=2: shapes=%d distinctKeysets=%d bloat=%.2f"
+            shapeCount all.Count (r shapeCount all.Count)
+            shapesGe2 ge2.Count (r shapesGe2 ge2.Count)
+    with ex -> eprintfn "[shape-bloat-ERROR] %s" ex.Message
 
 // ============================================================================
 // Compile-time helpers (F# code that runs during compilation, not runtime)
@@ -1070,8 +1315,9 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                             let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                             if pairIndex < cap * 2L then
                                 let buckets = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> buckets) cap
                                 writeBarrier (ptr<JsArrayHeader> buckets) keyStr
-                                Arr.set buckets pairIndex (int32 keyStr)
+                                ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 keyStr
 
             let cacheOwnDynMap (shapeId: int64) (pairIndex: int64) (keyStr: int64) =
                 if icAddrOk <> 0L && pairIndex >= 0L && keyStr <> 0L then
@@ -1618,10 +1864,15 @@ let createObjStubProbeBuiltin (ctxAddr: int64) : Builtin =
     let stubBaseSlotAddr = globalReadStubCacheBaseSlotAddr
     let stubMask = globalReadStubCacheMask
     let stubEntrySize = globalReadStubCacheEntrySizeL
+    // Diagnostic A/B lever: slot 164 nonzero turns the probe into an
+    // unconditional miss (sentinel 7), removing the global read stub cache
+    // from the fast path without touching the IC word shape. Runtime flag
+    // (not an env check here) so it works with any snapshot.
+    let stubOffFlagAddr = builtinPerfAddr stubCacheOffFlagSlot
     let quot = <@
         fun (obj: int64) (propHash: int64) ->
             let objTag = obj &&& 7L
-            if objTag <> 0L then 7L
+            if objTag <> 0L || load64i stubOffFlagAddr <> 0L then 7L
             else
                 let hb = load64i(ctxAddr + heapBaseOffset)
                 let mutable p = obj + hb
@@ -1795,15 +2046,16 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                                         else
                                             let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                                             let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                            let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
                                             let s = Str.open_ (int32 nameStr)
                                             let n = Str.length s
                                             let mutable pairIndex = -1L
                                             let mutable bi = 0L
                                             while bi < cap && pairIndex < 0L do
                                                 let candidatePair = bi * 2L
-                                                let k = int64 (Arr.get bucketsAbs candidatePair)
+                                                let k = int64 (((entries .@. bi) .*-> fun e -> e.Key) |> deref)
                                                 if k <> 0L then
-                                                    let v = int64 (Arr.get bucketsAbs (candidatePair + 1L))
+                                                    let v = int64 (((entries .@. bi) .*-> fun e -> e.Value) |> deref)
                                                     if v <> deletedSentinel then
                                                         let mutable eq = 0L
                                                         if k = nameStr then
@@ -1818,7 +2070,7 @@ let createICPopulateOwnDataBuiltin (ctxAddr: int64) : Builtin =
                                                                     j <- j + 1L
                                                         if eq = 1L then
                                                             writeBarrier (ptr<JsArrayHeader> bucketsAbs) nameStr
-                                                            Arr.set bucketsAbs candidatePair (int32 nameStr)
+                                                            ((entries .@. bi) .*-> fun e -> e.Key) *<- int32 nameStr
                                                             pairIndex <- candidatePair
                                                 bi <- bi + 1L
                                             if pairIndex < 0L then
@@ -1950,8 +2202,9 @@ let createICTryGetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                                 miss
                                             else
                                                 let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                                let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
                                                 writeBarrier (ptr<JsArrayHeader> bucketsAbs) nameStr
-                                                Arr.set bucketsAbs pairIndex (int32 nameStr)
+                                                ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 nameStr
 
                                                 let payload = icData .*-> fun ic -> ic.Payload
                                                 (payload .*-> fun p -> p.EntryCount) *<- 1
@@ -2048,8 +2301,9 @@ let createICTrySetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                                 0L
                                             else
                                                 let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
-                                                let bucketKey = int64 (Arr.get bucketsAbs pairIndex)
-                                                let bucketValue = int64 (Arr.get bucketsAbs (pairIndex + 1L))
+                                                let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
+                                                let bucketKey = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) |> deref)
+                                                let bucketValue = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) |> deref)
                                                 if bucketKey <> cachedKey || bucketValue = deletedSentinel then
                                                     0L
                                                 else
@@ -2070,7 +2324,7 @@ let createICTrySetOwnDynMapBuiltin (ctxAddr: int64) : Builtin =
                                                         0L
                                                     else
                                                         writeBarrier (ptr<JsArrayHeader> bucketsAbs) value
-                                                        Arr.set bucketsAbs (pairIndex + 1L) (int32 value)
+                                                        ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
                                                         1L
     @>
     defineLowLevelBuiltin "ic_try_set_own_dynmap" quot.Raw
@@ -2185,6 +2439,7 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                         else
                                             let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                                             let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                            let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
                                             let mutable pairIndex = -1L
                                             if cap > 0L then
                                                 let mask = cap - 1L
@@ -2193,11 +2448,11 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                 let mutable searching = 1L
                                                 while probes < cap && searching <> 0L && pairIndex < 0L do
                                                     let candidatePair = idx * 2L
-                                                    let k = int64 (Arr.get bucketsAbs candidatePair)
+                                                    let k = int64 (((entries .@. idx) .*-> fun e -> e.Key) |> deref)
                                                     if k = 0L then
                                                         searching <- 0L
                                                     else
-                                                        let v = int64 (Arr.get bucketsAbs (candidatePair + 1L))
+                                                        let v = int64 (((entries .@. idx) .*-> fun e -> e.Value) |> deref)
                                                         if v <> deletedSentinel && stringEquals liveKey k then
                                                             pairIndex <- candidatePair
                                                         idx <- (idx + 1L) &&& mask
@@ -2222,7 +2477,7 @@ let createICPopulateOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                     0L
                                                 else
                                                     writeBarrier (ptr<JsArrayHeader> bucketsAbs) liveKey
-                                                    Arr.set bucketsAbs pairIndex (int32 liveKey)
+                                                    ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 liveKey
                                                     let icData = ptr<NamedICData> icDataAddr
                                                     let payload = icData .*-> fun ic -> ic.Payload
                                                     let entry0 = payload .*-> fun p -> p.Entry0
@@ -2354,8 +2609,9 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                         0L
                                                     else
                                                         let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
-                                                        let bucketKey = int64 (Arr.get bucketsAbs pairIndex)
-                                                        let bucketValue = int64 (Arr.get bucketsAbs (pairIndex + 1L))
+                                                        let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
+                                                        let bucketKey = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) |> deref)
+                                                        let bucketValue = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) |> deref)
                                                         if bucketKey = 0L ||
                                                            bucketValue = deletedSentinel ||
                                                            not (stringEquals liveKey bucketKey) then
@@ -2378,7 +2634,7 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                                 0L
                                                             else
                                                                 writeBarrier (ptr<JsArrayHeader> bucketsAbs) value
-                                                                Arr.set bucketsAbs (pairIndex + 1L) (int32 value)
+                                                                ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) *<- int32 value
                                                                 1L
     @>
     defineLowLevelBuiltin "ic_try_set_own_dynmap_key" quot.Raw
@@ -2938,6 +3194,17 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let domHostHandleOfFunctionOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DomHostHandleOfFunction"))
     let domScriptDidLoadHandlerOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DomScriptDidLoadHandler"))
     let timerRunForFunctionOffset = int64 (Marshal.OffsetOf<RuntimeContext>("TimerRunForFunction"))
+    let webRtcDispatchHandlerOffset = int64 (Marshal.OffsetOf<RuntimeContext>("WebRtcDispatchHandler"))
+    let exceptionValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ExceptionValue"))
+    let bridgeSymbolScriptStartedOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BridgeSymbolScriptStarted"))
+    let bridgeSymbolCeUpOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BridgeSymbolCeUp"))
+    let bridgeSymbolHostHandleOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BridgeSymbolHostHandle"))
+    let bridgeSymbolAttrStoreOffset = int64 (Marshal.OffsetOf<RuntimeContext>("BridgeSymbolAttrStore"))
+    let symbolProtoAddrOffset = int64 (Marshal.OffsetOf<RuntimeContext>("SymbolProtoAddr"))
+    let symbolIteratorValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("SymbolIteratorValue"))
+    let symbolToPrimitiveValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("SymbolToPrimitiveValue"))
+    let symbolToStringTagValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("SymbolToStringTagValue"))
+    let symbolHasInstanceValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("SymbolHasInstanceValue"))
     let runtimeContextHeapSlotsBaseOffset = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
     let runtimeContextHeapSlotCount = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotCount
     let shapeTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
@@ -2955,8 +3222,17 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let dynMapSize = (Js.QuoteLang.TypedPtr.Offsets.DynMapSize + 7L) &&& ~~~7L
     let dynMapFlagsOff = Js.QuoteLang.TypedPtr.Offsets.DynMapFlags
+    // Thin-DOM weak wrapper table + drop ring (cleaner pass; DomRingLayout).
+    let domWeakActiveAddr = Js.QuoteLang.DomRingLayout.weakActiveAddr
+    let domWeakBase = Js.QuoteLang.DomRingLayout.WeakTableBase
+    let domWeakCap = Js.QuoteLang.DomRingLayout.WeakTableCapacity
+    let domDropBase = Js.QuoteLang.DomRingLayout.DropRingBase
+    let domDropCap = Js.QuoteLang.DomRingLayout.DropRingCapacity
+    let domDropWriteAddr = Js.QuoteLang.DomRingLayout.dropWriteAddr
+    let gcCountAddr = builtinPerfAddr gcMinorCountSlot
     let quot = <@
         fun (_currentRbp: int64) (_currentRsp: int64) ->
+            store64i gcCountAddr (load64i gcCountAddr + 1L) |> ignore
             let youngFromBase = load64i (ctxAddr + youngFromBaseOffset)
             let youngToBase = load64i (ctxAddr + youngToBaseOffset)
             let youngSize = load64i (ctxAddr + youngSizeOffset)
@@ -3166,8 +3442,14 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySubarrayFnOffset)
             rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySliceFnOffset)
 
+            // Every context slot holding a JS value MUST be in one of these
+            // lists. A missed slot is not an immediate crash: the stale ref
+            // keeps resolving through from-space forwarding markers until a
+            // later cycle reuses that memory, THEN reads return recycled
+            // garbage (values like undefined where a closure was, wild
+            // compressed refs) — a delayed, nondeterministic corruption.
             let mutable bridgeCallbackIdx = 0L
-            while bridgeCallbackIdx < 7L do
+            while bridgeCallbackIdx < 13L do
                 let off =
                     if bridgeCallbackIdx = 0L then fetchResponseFactoryOffset
                     elif bridgeCallbackIdx = 1L then fetchCompleteHandlerOffset
@@ -3175,9 +3457,26 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif bridgeCallbackIdx = 3L then domNodeForHandleFunctionOffset
                     elif bridgeCallbackIdx = 4L then domHostHandleOfFunctionOffset
                     elif bridgeCallbackIdx = 5L then domScriptDidLoadHandlerOffset
-                    else timerRunForFunctionOffset
+                    elif bridgeCallbackIdx = 6L then timerRunForFunctionOffset
+                    elif bridgeCallbackIdx = 7L then webRtcDispatchHandlerOffset
+                    elif bridgeCallbackIdx = 8L then exceptionValueOffset
+                    elif bridgeCallbackIdx = 9L then bridgeSymbolScriptStartedOffset
+                    elif bridgeCallbackIdx = 10L then bridgeSymbolCeUpOffset
+                    elif bridgeCallbackIdx = 11L then bridgeSymbolHostHandleOffset
+                    else bridgeSymbolAttrStoreOffset
                 rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
                 bridgeCallbackIdx <- bridgeCallbackIdx + 1L
+
+            let mutable symbolSlotIdx = 0L
+            while symbolSlotIdx < 5L do
+                let off =
+                    if symbolSlotIdx = 0L then symbolProtoAddrOffset
+                    elif symbolSlotIdx = 1L then symbolIteratorValueOffset
+                    elif symbolSlotIdx = 2L then symbolToPrimitiveValueOffset
+                    elif symbolSlotIdx = 3L then symbolToStringTagValueOffset
+                    else symbolHasInstanceValueOffset
+                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
+                symbolSlotIdx <- symbolSlotIdx + 1L
 
             let mutable contextSlotIdx = 0L
             while contextSlotIdx < runtimeContextHeapSlotCount do
@@ -3264,6 +3563,49 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 scanObject heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldPtr
                             oldPtr <- objEnd
                     dirtyScanDone <- true
+
+            // Thin-DOM weak wrapper table cleaner (no finalizer, no revive; see
+            // docs/DOM-BATCHED-BOUNDARY-DESIGN.md §6). After evacuation settles,
+            // walk the weak table: refs into from-space either forwarded (update
+            // the entry — identity survives the move) or died (clear the entry
+            // and batch the id into the drop ring for managed to reclaim against
+            // the detached-AND-dropped rule). Refs outside from-space (promoted/
+            // old-gen) are left as-is. Gated on the install flag so non-thin
+            // pages pay a single load.
+            if load64i domWeakActiveAddr <> 0L then
+                let mutable dwi = 0L
+                while dwi < domWeakCap do
+                    let entryAddr = domWeakBase + dwi * 16L
+                    let wid = load64i entryAddr
+                    if wid <> 0L then
+                        let refBits = load64i (entryAddr + 8L)
+                        if refBits <> 0L && (refBits &&& 7L) = 0L then
+                            let mutable cur = refBits
+                            let mutable dead = 0L
+                            let mutable resolved = 0L
+                            let mutable guard = 0L
+                            while resolved = 0L && guard < 64L do
+                                let absPtr = cur + heapBase
+                                if absPtr >= youngFromBase && absPtr < youngFromEnd then
+                                    let hdr = int64 (load32i absPtr)
+                                    if (hdr &&& 0xFFL) = forwardMarker then
+                                        cur <- int64 (load32i (absPtr + 4L))
+                                    else
+                                        dead <- 1L
+                                        resolved <- 1L
+                                else
+                                    resolved <- 1L
+                                guard <- guard + 1L
+                            if dead = 1L then
+                                store64i entryAddr 0L |> ignore
+                                store64i (entryAddr + 8L) 0L |> ignore
+                                let dw = load64i domDropWriteAddr
+                                if dw < domDropCap then
+                                    store64i (domDropBase + dw * 8L) wid |> ignore
+                                    store64i domDropWriteAddr (dw + 1L) |> ignore
+                            elif cur <> refBits then
+                                store64i (entryAddr + 8L) cur |> ignore
+                    dwi <- dwi + 1L
 
             let icDataBase = load64i (ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i (ctxAddr + icSlotCountOffset)
@@ -3375,6 +3717,9 @@ let objDynMapSetFlags (obj: int64) (nameStr: int64) (flags: int64) : int64 = bui
 let objDynMapLiveCount (obj: int64) : int64 = builtinStub "objDynMapLiveCount"
 let objDynMapEntryAt (obj: int64) (n: int64) (wantValue: int64) : int64 = builtinStub "objDynMapEntryAt"
 let objSetComputedKey (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetComputedKey"
+// Recurrence gate: returns 1 if the (object's shapeId, keyHash) transition has been
+// seen >= T times (a recurring record-type prefix worth promoting to a shape), else 0.
+let routeForwardRecur (obj: int64) (nameStr: int64) : int64 = builtinStub "routeForwardRecur"
 // Declared here (before obj_set_prop) so obj_set_prop's tiered named tail can call it.
 let objSetNamedObjectPropExisting (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropExisting"
 let objSetNamedObjectPropAfterOwnMiss (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropAfterOwnMiss"
@@ -3472,6 +3817,8 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let dirtyCardMinOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMin"))
     let dirtyCardMaxOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMax"))
     let computedFlagAddr = computedKeyWriteFlagAddr
+    let routeFlagAddr = promoteRouteFlagAddr
+    let forceShapeAddr = routeForceShapeAddr
     let objSetPropCounterAddr = builtinPerfAddr 3
     let setLengthCounterAddr = builtinPerfAddr 5
     let setYtCounterAddr = builtinPerfAddr 7
@@ -4014,7 +4361,32 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             // the key value. A key lives in the shape XOR the dynamic map; both setters
             // check BOTH tiers for an existing key and differ only in where a BRAND-NEW
             // key goes — computed -> map (kills dynamic-key shape churn), named -> shape.
-            if headerTag = 2L && computedKeyWrite <> 0L then
+            // Route-forward (JS_PROMOTE_ROUTE): a brand-new computed key on a SMALL
+            // plain object takes the NAMED branch (shape transition) instead of the
+            // dyn-map. Correct because the named path hashes the actual nameStr and
+            // handles the same semantics (existing/proto/accessor/setter) as a named
+            // write; reads check shape-then-map, so it coexists with any dyn-map keys.
+            // Capped at <8 shape props so dynamic objects can't grow an unbounded chain.
+            // Route-forward + recurrence gate: promote a brand-new computed key to a shape
+            // only if the object is small AND this (shapeId,key) transition has recurred
+            // >= T times (a proven record-type prefix — not a one-off, so no churn).
+            let routeFwdSmall =
+                if load64i routeFlagAddr <> 0L && headerTag = 2L && computedKeyWrite <> 0L then
+                    let curShapeId = int64 (load32i(rawAbsPtr + 4L))
+                    let curDescAddr = load64i(ctxAddr + shapeTableOffset) + ((curShapeId >>> 8) * shapeDescSize)
+                    let curPropCount = int64 (Shape.propCountPtr (Shape.header curDescAddr) |> deref)
+                    if curPropCount < 8L && routeForwardRecur liveObjOff liveNameStr <> 0L then 1L else 0L
+                else 0L
+            if headerTag = 2L && computedKeyWrite <> 0L && routeFwdSmall = 1L then
+                // Clear the (possibly stale) active name symbol so the shape descriptor is
+                // tagged by hash only; force-shape so the fanout guard doesn't bounce this
+                // proven-recurring key back to the dyn-map. Then use the named path.
+                store64i(ctxAddr + currentNameSymbolOffset) 0L |> ignore
+                store64i forceShapeAddr 1L |> ignore
+                let r = objSetNamedObjectProp liveObjOff liveNameStr value
+                store64i forceShapeAddr 0L |> ignore
+                r
+            elif headerTag = 2L && computedKeyWrite <> 0L then
                 objSetComputedKey liveObjOff liveNameStr value
             elif headerTag = 2L then
                 if perfEnabled then
@@ -4148,6 +4520,7 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapLiveCount @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapEntryAt @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetComputedKey @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ routeForwardRecur @>)
 
 let createJsArrayBufferMaterializeHostDataBuiltin () : Builtin =
     let arrayBufferDataSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
@@ -6141,6 +6514,7 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
     defineBuiltin "objSetNamedObjectPropCachedChild" quot.Raw
 
 let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
+    let routeForceShapeNSAddr = routeForceShapeAddr
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
@@ -6289,13 +6663,18 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
                 hash <> prototypeHash &&
                 hash <> protoNameHash &&
                 hasLiveDynMapEntriesAt rawAbsPtr
+            // Recurrence-gate override: a promoted route-forward write (forceShape) has
+            // PROVEN this transition recurs, which is a stronger "not churn" signal than
+            // the fanout heuristic — so force the shape instead of bouncing to the map.
+            let forceShapeRF = load64i routeForceShapeNSAddr <> 0L
             let useMapForNewNamedShape =
-                hasDynamicMapEntries ||
-                curPropCount >= namedShapeMapThreshold ||
-                (not isGlobalThis &&
-                 hash <> prototypeHash &&
-                 hash <> protoNameHash &&
-                 namedParentFanoutCount curTableIdx >= namedShapeParentFanoutThreshold)
+                not forceShapeRF &&
+                (hasDynamicMapEntries ||
+                 curPropCount >= namedShapeMapThreshold ||
+                 (not isGlobalThis &&
+                  hash <> prototypeHash &&
+                  hash <> protoNameHash &&
+                  namedParentFanoutCount curTableIdx >= namedShapeParentFanoutThreshold))
             if useMapForNewNamedShape then
                 objDynMapSet liveObjOff nameStr liveValue
             else
@@ -6714,6 +7093,17 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
     let dynMapSetInsertCounterAddr = dynMapSetInsertAddr
     let dynMapSetGrowCounterAddr = dynMapSetGrowAddr
     let dynMapSetProbesCounterAddr = dynMapSetProbesAddr
+    let clKeysetSetBase = dynKeysetSetAddr
+    let clKeyUnivSetBase = dynKeyUnivSetAddr
+    let clSetMask = dynClusterSetMask
+    let clDistinctKeysetsCtr = dynDistinctKeysetsAddr
+    let clDistinctKeysCtr = dynDistinctKeysAddr
+    let clKeySampleBase = dynKeySampleAddr
+    let insLen2Ctr = dynInsLen2Addr
+    let insLen4Ctr = dynInsLen4Addr
+    let insLen8Ctr = dynInsLen8Addr
+    let insLen16Ctr = dynInsLen16Addr
+    let insLen17Ctr = dynInsLen17Addr
     let quot = <@
         fun (obj: int64) (nameStr: int64) (value: int64) ->
             let perfEnabled = load64i perfEnabledAddr <> 0L
@@ -6734,6 +7124,7 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                 let mutable liveCount = (int64 ((dictHdr .*-> fun h -> h.Reserved0) |> deref)) >>> 3
                 let mutable flagsRef = int64 ((dictHdr .*-> fun h -> h.Reserved1) |> deref)
                 let mutable bucketsAbs = Arr.open_ ((dictHdr .*-> fun h -> h.Buckets) |> deref)
+                let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
                 let s = Str.open_ (int32 nameStr)
                 let n = Str.length s
                 let activeNameSymbol = load64i(ctxAddr + currentNameSymbolOffset)
@@ -6787,7 +7178,7 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                 let mutable probeCount = 0L
                 while phase = 0L do
                     probeCount <- probeCount + 1L
-                    let k = int64 (Arr.get bucketsAbs (idx * 2L))
+                    let k = int64 (((entries .@. idx) .*-> fun e -> e.Key) |> deref)
                     if k = 0L then
                         phase <- 2L
                     else
@@ -6805,11 +7196,10 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         if eq = 1L then
                             if k <> canonicalNameStr then
                                 writeBarrier (ptr<JsArrayHeader> bucketsAbs) canonicalNameStr
-                                Arr.set bucketsAbs (idx * 2L) (int32 canonicalNameStr)
-                            let valueSlot = idx * 2L + 1L
-                            let oldValue = int64 (Arr.get bucketsAbs valueSlot)
+                                ((entries .@. idx) .*-> fun e -> e.Key) *<- int32 canonicalNameStr
+                            let oldValue = int64 (((entries .@. idx) .*-> fun e -> e.Value) |> deref)
                             writeBarrier (ptr<JsArrayHeader> bucketsAbs) value
-                            Arr.set bucketsAbs valueSlot (int32 value)
+                            ((entries .@. idx) .*-> fun e -> e.Value) *<- int32 value
                             if oldValue = 7L && value <> 7L then
                                 liveCount <- liveCount + 1L
                                 (dictHdr .*-> fun h -> h.Reserved0) *<- int32 ((liveCount <<< 3) ||| 1L)
@@ -6883,11 +7273,13 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                                 0L
                         let newFlagsAbs =
                             if newFlagsRef <> 0L then Arr.open_ (int32 newFlagsRef) else 0L
+                        let oldEntries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
+                        let newEntries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> newBucketsAbs) newCap
                         let mutable bi = 0L
                         while bi < cap do
-                            let k = int64 (Arr.get bucketsAbs (bi * 2L))
+                            let k = int64 (((oldEntries .@. bi) .*-> fun e -> e.Key) |> deref)
                             if k <> 0L then
-                                let v = int64 (Arr.get bucketsAbs (bi * 2L + 1L))
+                                let v = int64 (((oldEntries .@. bi) .*-> fun e -> e.Value) |> deref)
                                 let flagValue =
                                     if oldFlagsAbs <> 0L then Arr.get oldFlagsAbs bi else 0
                                 let ks = Str.open_ (int32 k)
@@ -6900,9 +7292,9 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                                 let mutable kidx = kh &&& newMask
                                 let mutable placingR = 1L
                                 while placingR = 1L do
-                                    if int64 (Arr.get newBucketsAbs (kidx * 2L)) = 0L then
-                                        Arr.set newBucketsAbs (kidx * 2L) (int32 k)
-                                        Arr.set newBucketsAbs (kidx * 2L + 1L) (int32 v)
+                                    if int64 (((newEntries .@. kidx) .*-> fun e -> e.Key) |> deref) = 0L then
+                                        ((newEntries .@. kidx) .*-> fun e -> e.Key) *<- int32 k
+                                        ((newEntries .@. kidx) .*-> fun e -> e.Value) *<- int32 v
                                         if newFlagsAbs <> 0L then
                                             Arr.set newFlagsAbs kidx flagValue
                                         placingR <- 0L
@@ -6920,15 +7312,16 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         cap <- newCap
                         mask <- newMask
                     // Probe for an empty slot (using possibly relocated buckets) and insert.
+                    let insEntries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
                     let mutable idx2 = h &&& mask
                     let mutable placing = 1L
                     while placing = 1L do
                         probeCount <- probeCount + 1L
-                        if int64 (Arr.get bucketsAbs (idx2 * 2L)) = 0L then
+                        if int64 (((insEntries .@. idx2) .*-> fun e -> e.Key) |> deref) = 0L then
                             writeBarrier (ptr<JsArrayHeader> bucketsAbs) nameCur
                             writeBarrier (ptr<JsArrayHeader> bucketsAbs) vCur
-                            Arr.set bucketsAbs (idx2 * 2L) (int32 nameCur)
-                            Arr.set bucketsAbs (idx2 * 2L + 1L) (int32 vCur)
+                            ((insEntries .@. idx2) .*-> fun e -> e.Key) *<- int32 nameCur
+                            ((insEntries .@. idx2) .*-> fun e -> e.Value) *<- int32 vCur
                             placing <- 0L
                         else
                             idx2 <- (idx2 + 1L) &&& mask
@@ -6939,6 +7332,58 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                     if perfEnabled then
                         store64i dynMapSetInsertCounterAddr (load64i dynMapSetInsertCounterAddr + 1L) |> ignore
                         store64i dynMapSetProbesCounterAddr (load64i dynMapSetProbesCounterAddr + probeCount) |> ignore
+                        // Insert-traffic key-length histogram (n = key length): short keys
+                        // are YT-minified app/component props, long keys are framework/config.
+                        if n <= 2L then store64i insLen2Ctr (load64i insLen2Ctr + 1L) |> ignore
+                        elif n <= 4L then store64i insLen4Ctr (load64i insLen4Ctr + 1L) |> ignore
+                        elif n <= 8L then store64i insLen8Ctr (load64i insLen8Ctr + 1L) |> ignore
+                        elif n <= 16L then store64i insLen16Ctr (load64i insLen16Ctr + 1L) |> ignore
+                        else store64i insLen17Ctr (load64i insLen17Ctr + 1L) |> ignore
+                        // Traffic-weighted key sample: every 640th insert (not per-distinct),
+                        // so populations appear in proportion to write volume.
+                        let insN = load64i dynMapSetInsertCounterAddr
+                        let scT = load64i clKeySampleBase
+                        if scT < 256L && (insN % 640L) = 0L then
+                            store64i (clKeySampleBase + 8L + scT * 8L) nameCur |> ignore
+                            store64i clKeySampleBase (scT + 1L) |> ignore
+                        // Clustering: distinct key-name universe (insert this key's hash).
+                        let kuKey = if h = 0L then 1L else h
+                        let mutable kuIdx = kuKey &&& clSetMask
+                        let mutable kuProbing = 1L
+                        while kuProbing = 1L do
+                            let sv = load64i (clKeyUnivSetBase + kuIdx * 8L)
+                            if sv = 0L then
+                                store64i (clKeyUnivSetBase + kuIdx * 8L) kuKey |> ignore
+                                store64i clDistinctKeysCtr (load64i clDistinctKeysCtr + 1L) |> ignore
+                                kuProbing <- 0L
+                            elif sv = kuKey then
+                                kuProbing <- 0L
+                            else
+                                kuIdx <- (kuIdx + 1L) &&& clSetMask
+                        // Clustering: distinct order-independent keysets. XOR the key refs
+                        // of all slots (empty=0 is a no-op). Order-independent signature of
+                        // the keyset; refs are mostly canonical (interned) so same-class maps
+                        // collide. Skip huge maps (>256 cap): genuine maps, not class-like.
+                        if cap <= 256L then
+                            let clEntries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
+                            let mutable ksH = 0L
+                            let mutable ci = 0L
+                            while ci < cap do
+                                ksH <- ksH ^^^ (int64 (((clEntries .@. ci) .*-> fun e -> e.Key) |> deref))
+                                ci <- ci + 1L
+                            let ksKey = if ksH = 0L then 1L else ksH
+                            let mutable ksIdx = ksKey &&& clSetMask
+                            let mutable ksProbing = 1L
+                            while ksProbing = 1L do
+                                let sv2 = load64i (clKeysetSetBase + ksIdx * 8L)
+                                if sv2 = 0L then
+                                    store64i (clKeysetSetBase + ksIdx * 8L) ksKey |> ignore
+                                    store64i clDistinctKeysetsCtr (load64i clDistinctKeysetsCtr + 1L) |> ignore
+                                    ksProbing <- 0L
+                                elif sv2 = ksKey then
+                                    ksProbing <- 0L
+                                else
+                                    ksIdx <- (ksIdx + 1L) &&& clSetMask
                     vCur
     @>
     defineBuiltin "objDictInsert" quot.Raw
@@ -6971,6 +7416,11 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
     let dynMapGetNameHashCounterAddr = dynMapGetNameHashAddr
     let dynMapGetStringHashCounterAddr = dynMapGetStringHashAddr
     let dynMapGetStringEqCounterAddr = dynMapGetStringEqAddr
+    let grRefCacheBase = getRefCacheAddr
+    let grContentCacheBase = getContentCacheAddr
+    let grMask = dynClusterSetMask
+    let grRefRepeatCtr = dynGetKeyRefRepeatAddr
+    let grContentRepeatCtr = dynGetKeyContentRepeatAddr
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
             let perfEnabled = load64i perfEnabledAddr <> 0L
@@ -7020,6 +7470,7 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                             store64i dynMapGetWithMapCounterAddr (load64i dynMapGetWithMapCounterAddr + 1L) |> ignore
                         let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                         let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                        let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
                         let s = Str.open_ (int32 nameStr)
                         let n = Str.length s
                         let activeNameSymbol = load64i(ctxAddr + currentNameSymbolOffset)
@@ -7044,6 +7495,20 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                             while hi < n do
                                 h <- (h ^^^ (Str.get s hi)) * 0x100000001b3L
                                 hi <- hi + 1L
+                            // Reuse measurement (non-canonical gets only): does the same key
+                            // OBJECT recur (ref cache) vs same CONTENT via fresh objects
+                            // (content cache). Recency caches — last value wins, no fill/hang.
+                            if perfEnabled then
+                                let rSlot = grRefCacheBase + (nameStr &&& grMask) * 8L
+                                if load64i rSlot = nameStr then
+                                    store64i grRefRepeatCtr (load64i grRefRepeatCtr + 1L) |> ignore
+                                else
+                                    store64i rSlot nameStr |> ignore
+                                let cSlot = grContentCacheBase + (h &&& grMask) * 8L
+                                if load64i cSlot = h then
+                                    store64i grContentRepeatCtr (load64i grContentRepeatCtr + 1L) |> ignore
+                                else
+                                    store64i cSlot h |> ignore
                         let mask = cap - 1L
                         let mutable idx = h &&& mask
                         let mutable result = 3L
@@ -7053,7 +7518,7 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                         store64i(ctxAddr + propertyLookupFoundOffset) 0L |> ignore
                         while searching = 1L do
                             probeCount <- probeCount + 1L
-                            let k = int64 (Arr.get bucketsAbs (idx * 2L))
+                            let k = int64 (((entries .@. idx) .*-> fun e -> e.Key) |> deref)
                             if k = 0L then
                                 searching <- 0L
                             else
@@ -7071,7 +7536,7 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                                             if Str.get sk j <> Str.get s j then eq <- 0L
                                             j <- j + 1L
                                 if eq = 1L then
-                                    let vv = int64 (Arr.get bucketsAbs (idx * 2L + 1L))
+                                    let vv = int64 (((entries .@. idx) .*-> fun e -> e.Value) |> deref)
                                     if vv = 7L then
                                         searching <- 0L   // deleted sentinel: absent
                                     else
@@ -7079,7 +7544,7 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                                         found <- 1L
                                         if k <> nameStr then
                                             writeBarrier (ptr<JsArrayHeader> bucketsAbs) nameStr
-                                            Arr.set bucketsAbs (idx * 2L) (int32 nameStr)
+                                            ((entries .@. idx) .*-> fun e -> e.Key) *<- int32 nameStr
                                         store64i dynMapGetLastPairIndexCounterAddr (idx * 2L) |> ignore
                                         store64i dynMapGetLastKeyStrCounterAddr nameStr |> ignore
                                         store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
@@ -7263,6 +7728,7 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                             if mapTag = dynMapTag then
                                                 let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                                                 let buckets = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                                let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> buckets) cap
                                                 let mutable i = 0L
                                                 while i < entryCount && found = 0L do
                                                     let entry = icDataAddr + icEntry0Offset + i * icEntrySize
@@ -7271,9 +7737,9 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                                     if entryProto = ownDynMapICGuardId && entryShape = (shapeId &&& 0xFFFFFFFFL) then
                                                         let pairIndex = int64 (load32i(entry + icEntryPairIndexOffset))
                                                         if pairIndex >= 0L && pairIndex + 1L < cap * 2L then
-                                                            let bucketKey = int64 (Arr.get buckets pairIndex)
+                                                            let bucketKey = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) |> deref)
                                                             if bucketKey <> 0L && stringEquals liveKey bucketKey then
-                                                                let bucketValue = int64 (Arr.get buckets (pairIndex + 1L))
+                                                                let bucketValue = int64 (((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Value) |> deref)
                                                                 if bucketValue <> 7L then
                                                                     store64i(ctxAddr + propertyLookupFoundOffset) 1L |> ignore
                                                                     if perfEnabled then
@@ -7293,8 +7759,9 @@ let createComputedStringDynMapGetICBuiltin (ctxAddr: int64) : Builtin =
                                                 let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                                                 if pairIndex + 1L < cap * 2L then
                                                     let buckets = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                                                    let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> buckets) cap
                                                     writeBarrier (ptr<JsArrayHeader> buckets) liveKey
-                                                    Arr.set buckets pairIndex (int32 liveKey)
+                                                    ((entries .@. (pairIndex >>> 1)) .*-> fun e -> e.Key) *<- int32 liveKey
 
                                                     let packedShapeId =
                                                         (shapeId &&& 0xFFFFFFFFL) ||| ((liveKey &&& 0xFFFFFFFFL) <<< 32)
@@ -7408,6 +7875,10 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
                     if (mapRef0 &&& 7L) <> 0L || mapRef0 = 0L then
                         if perfEnabled then
                             store64i dynMapSetCreatedCounterAddr (load64i dynMapSetCreatedCounterAddr + 1L) |> ignore
+                        // Initial dyn-map capacity. Kept at 16 (not 8): cap=8 measured on YT
+                        // as net-negative — load jumps ~0.19→0.4, regressing strEqPerGet
+                        // 0.33→0.37 and probesPerGet, and 2.5x more grows, for only ~1-2%
+                        // bucket-memory saving. Mask needs a power of 2, so 8 or 16 only.
                         let cap = 16L
                         let nb = cap * 2L
                         let bAbs = load64i(ctxAddr + allocPtrOffset)
@@ -7657,6 +8128,9 @@ let createObjDynMapEntryAtBuiltin (ctxAddr: int64) : Builtin =
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let perfEnabledAddr = builtinPerfEnabledAddr
     let dynMapEntryAtCounterAddr = dynMapEntryAtAddr
+    let cursorBucketsAddr = dynMapEnumCursorBucketsAddr
+    let cursorLastNAddr = dynMapEnumCursorLastNAddr
+    let cursorLastIdxAddr = dynMapEnumCursorLastIdxAddr
     let quot = <@
         fun (obj: int64) (n: int64) (wantValue: int64) ->
             if load64i perfEnabledAddr <> 0L then
@@ -7689,18 +8163,40 @@ let createObjDynMapEntryAtBuiltin (ctxAddr: int64) : Builtin =
                     else
                         let cap = (int64 ((mapHdr .*-> fun h -> h.CapacitySmi) |> deref)) >>> 3
                         let bucketsAbs = Arr.open_ ((mapHdr .*-> fun h -> h.Buckets) |> deref)
+                        let entries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
                         let flagsRef = int64 ((mapHdr .*-> fun h -> h.Reserved1) |> deref)
                         let flagsAbs =
                             if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then Arr.open_ (int32 flagsRef) else 0L
+                        // Resume from the cached cursor when the same map is being
+                        // scanned at n == lastN (the flags-then-value duplicate) or
+                        // n == lastN+1 (the next step). Any other case (different map
+                        // after a grow/relocate, out-of-order n) safely scans from 0.
+                        let cursorBuckets = load64i cursorBucketsAddr
+                        let cursorLastN = load64i cursorLastNAddr
+                        let cursorLastIdx = load64i cursorLastIdxAddr
                         let mutable idx = 0L
                         let mutable live = 0L
+                        // n == 0 always re-scans from 0 (and re-anchors the cursor
+                        // below), so a stale cursor left by a prior enumeration whose
+                        // buckets array address was later reused can never mis-resume.
+                        // Only n > 0 trusts the cursor, and within one enumeration n is
+                        // non-decreasing starting at 0, so the cursor is always fresh.
+                        if cursorBuckets = bucketsAbs && n > 0L && n = cursorLastN then
+                            idx <- cursorLastIdx
+                            live <- n
+                        elif cursorBuckets = bucketsAbs && n > 0L && n = cursorLastN + 1L then
+                            idx <- cursorLastIdx + 1L
+                            live <- n
                         let mutable result = 0L
                         let mutable searching = 1L
                         while searching = 1L && idx < cap do
-                            let k = int64 (Arr.get bucketsAbs (idx * 2L))
-                            let v = int64 (Arr.get bucketsAbs (idx * 2L + 1L))
+                            let k = int64 (((entries .@. idx) .*-> fun e -> e.Key) |> deref)
+                            let v = int64 (((entries .@. idx) .*-> fun e -> e.Value) |> deref)
                             if k <> 0L && v <> 7L then
                                 if live = n then
+                                    store64i cursorBucketsAddr bucketsAbs |> ignore
+                                    store64i cursorLastNAddr n |> ignore
+                                    store64i cursorLastIdxAddr idx |> ignore
                                     if wantValue = 2L then
                                         let encoded =
                                             if flagsAbs <> 0L then int64 (Arr.get flagsAbs idx) else 0L
@@ -7717,6 +8213,221 @@ let createObjDynMapEntryAtBuiltin (ctxAddr: int64) : Builtin =
                         result
     @>
     defineBuiltin "objDynMapEntryAt" quot.Raw
+
+let createRouteForwardRecurBuiltin (ctxAddr: int64) : Builtin =
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let tableBase = routeRecurTableAddr
+    let tableMask = routeRecurTableMask
+    let tAddr = promoteThresholdAddr
+    let quot = <@
+        fun (obj: int64) (nameStr: int64) ->
+            if (obj &&& 7L) <> 0L || obj = 0L || (nameStr &&& 7L) <> 0L || nameStr = 0L then 0L
+            else
+                let hb = load64i(ctxAddr + heapBaseOffset)
+                let mutable abs = obj + hb
+                let mutable tg = int64 (load32i abs) &&& 0xFFL
+                while tg = 7L do
+                    abs <- (int64 (load32i(abs + 4L))) + hb
+                    tg <- int64 (load32i abs) &&& 0xFFL
+                if tg <> 2L then 0L
+                else
+                    let shapeId = int64 (load32i(abs + 4L))
+                    let s = Str.open_ (int32 nameStr)
+                    let n = Str.length s
+                    let mutable h = ~~~0x340d631b7bdddcdaL
+                    let mutable i = 0L
+                    while i < n do
+                        h <- (h ^^^ (Str.get s i)) * 0x100000001b3L
+                        i <- i + 1L
+                    let mixed = (shapeId * 0x9E3779B97F4A7C15L) ^^^ h
+                    let tk = if mixed = 0L then 1L else mixed
+                    let mutable idx = tk &&& tableMask
+                    let mutable result = 0L
+                    let mutable searching = 1L
+                    while searching = 1L do
+                        let entryAddr = tableBase + idx * 16L
+                        let slotKey = load64i entryAddr
+                        if slotKey = 0L then
+                            store64i entryAddr tk |> ignore
+                            store64i (entryAddr + 8L) 1L |> ignore
+                            searching <- 0L
+                        elif slotKey = tk then
+                            let c = (load64i (entryAddr + 8L)) + 1L
+                            store64i (entryAddr + 8L) c |> ignore
+                            if c >= (load64i tAddr) then result <- 1L
+                            searching <- 0L
+                        else
+                            idx <- (idx + 1L) &&& tableMask
+                    result
+    @>
+    defineBuiltin "routeForwardRecur" quot.Raw
+
+// --- DOM command-ring native enqueue builtins (raw-mode; no managed crossing) ---
+// The GC-mode DOM shell (ThinDomRuntime) calls these via DomRing.* markers to
+// store64i mutation commands into the shared ring, with no crossing to managed.
+// Records: create=[op,id,chain] (mints the id); push3=[op,a,b]; push4=[op,a,b,c].
+// Addresses/opcodes are owned by Js.QuoteLang.DomRingLayout (the single source of
+// truth shared with the managed applier Browser.DomCommandRing). All args/results
+// are raw int64 (the builtin calling convention), never Smi-tagged.
+// See docs/DOM-BATCHED-BOUNDARY-DESIGN.md.
+let createDomRingCreateBuiltin (_ctxAddr: int64) : Builtin =
+    let ringBase = Js.QuoteLang.DomRingLayout.ringBaseAddr
+    let wcAddr = Js.QuoteLang.DomRingLayout.writeCursorAddr
+    let dirtyAddr = Js.QuoteLang.DomRingLayout.dirtyAddr
+    let counterAddr = Js.QuoteLang.DomRingLayout.jsIdCounterAddr
+    let jsIdBit = Js.QuoteLang.DomRingLayout.JsIdBit
+    let overflowAddr = Js.QuoteLang.DomRingLayout.overflowAddr
+    let ringCap = int64 Js.QuoteLang.DomRingLayout.RingBytes
+    let quot = <@
+        fun (op: int64) (chain: int64) ->
+            let n = load64i counterAddr
+            store64i counterAddr (n + 1L) |> ignore
+            let id = jsIdBit ||| n
+            let w = load64i wcAddr
+            if w + 24L > ringCap then
+                store64i overflowAddr (load64i overflowAddr + 1L) |> ignore
+                id
+            else
+                store64i (ringBase + w) op |> ignore
+                store64i (ringBase + w + 8L) id |> ignore
+                store64i (ringBase + w + 16L) chain |> ignore
+                store64i wcAddr (w + 24L) |> ignore
+                store64i dirtyAddr 1L |> ignore
+                id
+    @>
+    defineBuiltin "dom_ring_create" quot.Raw
+
+let createDomRingPush2Builtin (_ctxAddr: int64) : Builtin =
+    let ringBase = Js.QuoteLang.DomRingLayout.ringBaseAddr
+    let wcAddr = Js.QuoteLang.DomRingLayout.writeCursorAddr
+    let dirtyAddr = Js.QuoteLang.DomRingLayout.dirtyAddr
+    let overflowAddr = Js.QuoteLang.DomRingLayout.overflowAddr
+    let ringCap = int64 Js.QuoteLang.DomRingLayout.RingBytes
+    let quot = <@
+        fun (op: int64) (a: int64) ->
+            let w = load64i wcAddr
+            if w + 16L > ringCap then
+                store64i overflowAddr (load64i overflowAddr + 1L) |> ignore
+                0L
+            else
+                store64i (ringBase + w) op |> ignore
+                store64i (ringBase + w + 8L) a |> ignore
+                store64i wcAddr (w + 16L) |> ignore
+                store64i dirtyAddr 1L |> ignore
+                0L
+    @>
+    defineBuiltin "dom_ring_push2" quot.Raw
+
+let createDomRingPush3Builtin (_ctxAddr: int64) : Builtin =
+    let ringBase = Js.QuoteLang.DomRingLayout.ringBaseAddr
+    let wcAddr = Js.QuoteLang.DomRingLayout.writeCursorAddr
+    let dirtyAddr = Js.QuoteLang.DomRingLayout.dirtyAddr
+    let overflowAddr = Js.QuoteLang.DomRingLayout.overflowAddr
+    let ringCap = int64 Js.QuoteLang.DomRingLayout.RingBytes
+    let quot = <@
+        fun (op: int64) (a: int64) (b: int64) ->
+            let w = load64i wcAddr
+            if w + 24L > ringCap then
+                store64i overflowAddr (load64i overflowAddr + 1L) |> ignore
+                0L
+            else
+                store64i (ringBase + w) op |> ignore
+                store64i (ringBase + w + 8L) a |> ignore
+                store64i (ringBase + w + 16L) b |> ignore
+                store64i wcAddr (w + 24L) |> ignore
+                store64i dirtyAddr 1L |> ignore
+                0L
+    @>
+    defineBuiltin "dom_ring_push3" quot.Raw
+
+let createDomRingPush4Builtin (_ctxAddr: int64) : Builtin =
+    let ringBase = Js.QuoteLang.DomRingLayout.ringBaseAddr
+    let wcAddr = Js.QuoteLang.DomRingLayout.writeCursorAddr
+    let dirtyAddr = Js.QuoteLang.DomRingLayout.dirtyAddr
+    let overflowAddr = Js.QuoteLang.DomRingLayout.overflowAddr
+    let ringCap = int64 Js.QuoteLang.DomRingLayout.RingBytes
+    let quot = <@
+        fun (op: int64) (a: int64) (b: int64) (c: int64) ->
+            let w = load64i wcAddr
+            if w + 32L > ringCap then
+                store64i overflowAddr (load64i overflowAddr + 1L) |> ignore
+                0L
+            else
+                store64i (ringBase + w) op |> ignore
+                store64i (ringBase + w + 8L) a |> ignore
+                store64i (ringBase + w + 16L) b |> ignore
+                store64i (ringBase + w + 24L) c |> ignore
+                store64i wcAddr (w + 32L) |> ignore
+                store64i dirtyAddr 1L |> ignore
+                0L
+    @>
+    defineBuiltin "dom_ring_push4" quot.Raw
+
+let createDomRingReadBuiltin (_ctxAddr: int64) : Builtin =
+    let headerBase = Js.QuoteLang.DomRingLayout.HeaderBase
+    let quot = <@
+        fun (slot: int64) ->
+            load64i (headerBase + slot * 8L)
+    @>
+    defineBuiltin "dom_ring_read" quot.Raw
+
+// Weak id -> wrapper cache for thin-DOM wrappers. Entries [id, wrapperBits] are
+// NOT GC roots: the minor collector's post-scan pass forwards live refs and
+// clears dead ones into the drop ring (the no-finalizer/no-revive cleaner).
+// Open addressing, linear probe; on probe exhaustion `set` overwrites the home
+// slot — losing an entry only costs identity/reclaim for that id, never safety.
+let createDomWeakGetBuiltin (_ctxAddr: int64) : Builtin =
+    let tableBase = Js.QuoteLang.DomRingLayout.WeakTableBase
+    let mask = Js.QuoteLang.DomRingLayout.WeakTableCapacity - 1L
+    let undef = int64 jsUndefined
+    let quot = <@
+        fun (id: int64) ->
+            let mutable idx = (id * 0x9E3779B97F4A7C15L >>> 40) &&& mask
+            let mutable probes = 0L
+            let mutable result = undef
+            let mutable searching = 1L
+            while searching = 1L do
+                let entryAddr = tableBase + idx * 16L
+                let slotId = load64i entryAddr
+                if slotId = id then
+                    result <- load64i (entryAddr + 8L)
+                    searching <- 0L
+                elif slotId = 0L || probes >= 64L then
+                    searching <- 0L
+                else
+                    idx <- (idx + 1L) &&& mask
+                    probes <- probes + 1L
+            result
+    @>
+    defineBuiltin "dom_weak_get" quot.Raw
+
+let createDomWeakSetBuiltin (_ctxAddr: int64) : Builtin =
+    let tableBase = Js.QuoteLang.DomRingLayout.WeakTableBase
+    let mask = Js.QuoteLang.DomRingLayout.WeakTableCapacity - 1L
+    let quot = <@
+        fun (id: int64) (wrapper: int64) ->
+            let home = (id * 0x9E3779B97F4A7C15L >>> 40) &&& mask
+            let mutable idx = home
+            let mutable probes = 0L
+            let mutable searching = 1L
+            while searching = 1L do
+                let entryAddr = tableBase + idx * 16L
+                let slotId = load64i entryAddr
+                if slotId = id || slotId = 0L then
+                    store64i entryAddr id |> ignore
+                    store64i (entryAddr + 8L) wrapper |> ignore
+                    searching <- 0L
+                elif probes >= 64L then
+                    let homeAddr = tableBase + home * 16L
+                    store64i homeAddr id |> ignore
+                    store64i (homeAddr + 8L) wrapper |> ignore
+                    searching <- 0L
+                else
+                    idx <- (idx + 1L) &&& mask
+                    probes <- probes + 1L
+            0L
+    @>
+    defineBuiltin "dom_weak_set" quot.Raw
 
 let createObjSetComputedKeyBuiltin (_ctxAddr: int64) : Builtin =
     let quot = <@

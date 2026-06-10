@@ -478,6 +478,11 @@ let private writeNameSymbolsSnapshot (w: BinaryWriter) (image: Js.Runtime.NameSy
     writeByteArray w image.MapBytes
 
 let private writeRuntimeImage (w: BinaryWriter) (image: Js.Runtime.RuntimeImageData.Image) =
+    eprintfn "[snap-size]   image: heap=%.1fMB permanent=%.1fMB shape=%.1fMB ctx=%dKB nameTbl=%dKB nameMap=%dKB validity=%dKB propNameCache=%d"
+        (float image.HeapBytes.Length / 1048576.0) (float image.PermanentBytes.Length / 1048576.0)
+        (float image.ShapeBytes.Length / 1048576.0) (image.ContextBytes.Length / 1024)
+        (image.NameSymbols.TableBytes.Length / 1024) (image.NameSymbols.MapBytes.Length / 1024)
+        (image.ValidityBytes.Length / 1024) image.PropNameStringCache.Length
     writeI64 w image.AllocPtrOffset
     writeI64 w image.ShapeCount
     writeI64 w image.ValidityCell
@@ -530,13 +535,18 @@ let saveWithRuntimeExtension
     writeI64 w (DateTimeOffset.UtcNow.ToUnixTimeSeconds())
     writeBytes w (computeSourceHash repoRoot)
     // Body
+    let mb (a: int64) = float a / 1048576.0
+    let mark (label: string) (prev: int64) = w.Flush(); eprintfn "[snap-size] %-16s %.1f MB" label (mb (fs.Position - prev)); fs.Position
+    let mutable p = fs.Position
     let jitSegments = captureJitSegments jit
-    writeJitSegments w jitSegments
-    writeJitRelocations w (buildJitRelocations jitSegments)
-    writeExternalCallTargets w jitSegments
-    writeCompileTimeAddrs w
-    writeBuiltinRegistry w jit
-    writeRuntimeExtension w jit extension
+    eprintfn "[snap-size] (jit segments: %d, total code %.1f MB)" jitSegments.Length (mb (jitSegments |> Array.sumBy (fun s -> int64 s.Bytes.Length)))
+    writeJitSegments w jitSegments; p <- mark "jitCode" p
+    writeJitRelocations w (buildJitRelocations jitSegments); p <- mark "relocations" p
+    writeExternalCallTargets w jitSegments; p <- mark "externalTargets" p
+    writeCompileTimeAddrs w; p <- mark "compileTimeAddrs" p
+    writeBuiltinRegistry w jit; p <- mark "builtinRegistry" p
+    writeRuntimeExtension w jit extension; p <- mark "runtimeExt(heap+shapes)" p
+    eprintfn "[snap-size] TOTAL %.1f MB" (mb fs.Length)
     fs.Length
 
 /// Write a snapshot of the current runtime state to `path`.  Caller is

@@ -281,6 +281,22 @@ let private baselineV4MonoICEnabled () =
     | "FALSE" -> false
     | _ -> true
 
+/// Inline the entry0 own-data fast path of the named-read IC directly at the
+/// access site instead of calling the shared IC word; misses fall through to the
+/// same word so semantics are identical.  DEFAULT OFF: a clean A/B on a warm
+/// YouTube load (2026-06-08) showed no measurable movement (totalApply 20.1s vs
+/// 19.8s control — within noise).  Reason: the receiver is already spilled to
+/// the value stack by withStackCacheSuppressed and the result must be written
+/// back there, so the inline path saves only the call/ret (~10-15 cyc) and keeps
+/// the same memory traffic; and the own-data monomorphic *hit* is the cheap path
+/// — the real property-runtime cost is proto-chain scans, dyn-map probes, and
+/// named writes, none of which this touches.  Kept behind the flag for reference
+/// (JS_BASELINE_V4_MIC_INLINE=1 to enable).
+let private baselineV4MICInlineEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_MIC_INLINE") with
+    | "1" | "true" | "True" | "TRUE" -> true
+    | _ -> false
+
 let private baselineV4ProfileNodeStatsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE_NODES") = "1"
 
@@ -840,8 +856,28 @@ let private emitFlushStackCache (emitter: ThreadedEmitter) =
     else
         emitter.StackCacheDepth <- 0
 
+let private envFrameDisp = -40
+let private valueStackBaseDisp = -48
+let private localRootTableDisp = -56
+let private localRootCountDisp = -64
+// JS_B4_STACK_CHECK=1 diagnostic: shadow copy of the body RSP. Threaded words
+// must be RSP-neutral; the check at every threaded call site compares live RSP
+// against this slot and ud2s on drift (perf-mapped rip names the call site).
+// Re-saved at the legitimate inline RSP transitions (try push/pop, catch entry).
+let private rspCheckDisp = -72
+let private fixedInternalLocalBytes = 72
+
 let private alignAssertEnabledLazy =
     lazy (System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_ALIGN_ASSERT") = "1")
+
+let private stackCheckEnabledLazy =
+    lazy (System.Environment.GetEnvironmentVariable("JS_B4_STACK_CHECK") = "1")
+
+/// JS_B4_STACK_CHECK=1: re-save the body RSP into the shadow slot at a
+/// legitimate inline RSP transition (prologue, try push/pop, catch entry).
+let private emitRspCheckSave (buf: CodeBuffer) =
+    if stackCheckEnabledLazy.Value then
+        buf.Emit(movMemDisp32Reg Reg.RBP rspCheckDisp Reg.RSP)
 
 let private emitThreadedCallUnchecked (emitter: ThreadedEmitter) (target: int64) =
     // Diagnostic: assert body-RSP at every threaded call site is 0 mod 16
@@ -850,6 +886,23 @@ let private emitThreadedCallUnchecked (emitter: ThreadedEmitter) (target: int64)
         emitter.Buffer.Emit([| 0xF7uy; 0xC4uy; 0x0Fuy; 0x00uy; 0x00uy; 0x00uy |]) // test esp, 0xf
         emitter.Buffer.Emit([| 0x74uy; 0x01uy |])  // jz +1
         emitter.Buffer.Emit([| 0xCCuy |])           // int3
+    // Diagnostic: threaded words must be RSP-neutral. Compare live RSP against
+    // the shadow slot; drift since the previous checkpoint dies HERE with a
+    // perf-mapped ud2 instead of a delayed stack-collision crash.
+    if stackCheckEnabledLazy.Value then
+        emitter.Buffer.Emit(movRegMemDisp32 Reg.R11 Reg.RBP rspCheckDisp)
+        emitter.Buffer.Emit(X64.cmpRegReg Reg.RSP Reg.R11)
+        emitter.Buffer.Emit([| 0x74uy; 0x02uy |])  // je +2
+        emitter.Buffer.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+        // Value-stack underflow check: R13 must never sink below the value
+        // stack base (body RSP). Underflow means a word popped operands that
+        // were never pushed on this control path — the next word's result
+        // store would land on a return-address slot (the observed ret-to-
+        // undefined crash). jae = unsigned R13 >= base.
+        emitter.Buffer.Emit(movRegMemDisp8 Reg.R11 Reg.RBP (int8 valueStackBaseDisp))
+        emitter.Buffer.Emit(X64.cmpRegReg Reg.R13 Reg.R11)
+        emitter.Buffer.Emit([| 0x73uy; 0x02uy |])  // jae +2
+        emitter.Buffer.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
     emitter.Buffer.Emit(X64.movImm64 Reg.R11 (uint64 target))
     emitter.Buffer.Emit(X64.callReg Reg.R11)
     emitter.WordCount <- emitter.WordCount + 1
@@ -1010,11 +1063,6 @@ let private tryCreateStaticObjectLiteralDescriptor (shapeRegistry: Js.Object.Sha
         Some(allocateObjectLiteralStaticDescriptor shape slotIndices)
     | _ -> None
 
-let private envFrameDisp = -40
-let private valueStackBaseDisp = -48
-let private localRootTableDisp = -56
-let private localRootCountDisp = -64
-let private fixedInternalLocalBytes = 64
 
 let private emitPushValueStackRootFrame (buf: CodeBuffer) consumedBytes =
     // Root every live B4 eval-stack slot plus activation locals/env across a
@@ -4690,10 +4738,12 @@ let private compileNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.cmpImm32 Reg.R10 4)
         buf.Emit(X64.jneRel32 0)
         dynMissPatches.Add(buf.Position - 4)
-        buf.Emit(X64.shrImm Reg.R11 16)
-        buf.Emit(X64.cmpImm32 Reg.R11 largeArrayLengthSentinel)
-        buf.Emit(X64.jeRel32 0)
-        dynMissPatches.Add(buf.Position - 4)
+        // Dyn-map entries sit at arrayDataDisp for BOTH small and large buckets — the
+        // QuoteLang readers use tailArr<JsArrayHeader> (offset 8) consistently, so a
+        // "large" buckets array just stores entry0 over the large header's spare
+        // fields. So do NOT bail on the large-array sentinel — proceed at
+        // arrayDataDisp. The original `je miss` here disengaged the inline IC for
+        // large dyn-maps (the +1.9s stride-4 regression and a pre-existing slow path).
 
         buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 ((entryShapeOffset entry) + 4))
         buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 (entryByteOffset entry)) // cached bucket pair index
@@ -5339,10 +5389,12 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         buf.Emit(X64.cmpImm32 Reg.R10 4)
         buf.Emit(X64.jneRel32 0)
         dynMissPatches.Add(buf.Position - 4)
-        buf.Emit(X64.shrImm Reg.R11 16)
-        buf.Emit(X64.cmpImm32 Reg.R11 largeArrayLengthSentinel)
-        buf.Emit(X64.jeRel32 0)
-        dynMissPatches.Add(buf.Position - 4)
+        // Dyn-map entries sit at arrayDataDisp for BOTH small and large buckets — the
+        // QuoteLang readers use tailArr<JsArrayHeader> (offset 8) consistently, so a
+        // "large" buckets array just stores entry0 over the large header's spare
+        // fields. So do NOT bail on the large-array sentinel — proceed at
+        // arrayDataDisp. The original `je miss` here disengaged the inline IC for
+        // large dyn-maps (the +1.9s stride-4 regression and a pre-existing slow path).
 
         buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 ((entryShapeOffset entry) + 4))
         buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 (entryByteOffset entry))
@@ -5374,7 +5426,7 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
         buf.Emit(andRegReg Reg.RCX Reg.RAX)
         let probeLoopPos = buf.Position
         buf.Emit(X64.movRegReg Reg.R11 Reg.RCX)
-        buf.Emit(X64.shlImm Reg.R11 1)
+        buf.Emit(X64.shlImm Reg.R11 1)                    // pair index = bucket * 2
         buf.Emit(movReg32MemSibDisp8 Reg.R11 Reg.RDX Reg.R11 4 arrayDataDisp)
         buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
         buf.Emit(X64.jeRel32 0)
@@ -5927,10 +5979,8 @@ let private compileGlobalBindingReadICWordCore (throwIfMissing: bool) (jit: JitC
     buf.Emit(X64.cmpImm32 Reg.R10 4)
     buf.Emit(X64.jneRel32 0)
     dynMissPatches.Add(buf.Position - 4)
-    buf.Emit(X64.shrImm Reg.R11 16)
-    buf.Emit(X64.cmpImm32 Reg.R11 largeArrayLengthSentinel)
-    buf.Emit(X64.jeRel32 0)
-    dynMissPatches.Add(buf.Position - 4)
+    // Do NOT bail on the large-array sentinel: dyn-map entries sit at arrayDataDisp
+    // for both small and large buckets (QuoteLang uses tailArr<JsArrayHeader>).
 
     buf.Emit(mov32RegMemDisp32 Reg.R10 Reg.R9 12)          // cached key pointer
     buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R9 16)          // cached bucket pair index
@@ -8735,6 +8785,70 @@ let private getSemanticNamedReadICWord jit =
     if wordSemanticNamedReadICAddr = 0L then wordSemanticNamedReadICAddr <- compileNamedReadICWord jit
     wordSemanticNamedReadICAddr
 
+/// Emit a named-property read through the per-site IC.  When MIC inlining is on,
+/// emit the entry0 own-data fast path inline (no threaded call, receiver kept in
+/// registers) and fall through to the shared IC word on any miss; otherwise emit
+/// the plain threaded call.  The inline path mirrors the entry0 own-shape path of
+/// compileNamedReadICWord exactly — heap-pointer check (low 3 bits 0, which also
+/// excludes undefined/null/smi/bool/symbol), ordinary-object tag (2), entry0
+/// shape match, own-data only (protoValidity == 0) — so every case it does not
+/// serve (non-ordinary/forwarded receivers, empty/poly/proto/dyn-map entries)
+/// bails to the word and keeps canonical semantics.  The receiver sits at
+/// [R13-8] (stack cache is flushed here) and the result replaces it in place, so
+/// the net stack effect is identical to the word (pop receiver, push value).
+let private emitNamedReadIC (jit: JitCompiler) (emitter: ThreadedEmitter) (symbolOperand: int32) (icSlotAddr: int64) =
+    let buf = emitter.Buffer
+    if baselineV4MICInlineEnabled () then
+        let missPatches = ResizeArray<int>()
+        // receiver (heap offset) at [R13-8]
+        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
+        // heap-pointer check: low 3 bits == 0
+        buf.Emit(X64.movRegReg Reg.RDX Reg.RDI)
+        buf.Emit(andImm32 Reg.RDX 7)
+        buf.Emit(X64.jneRel32 0); missPatches.Add(buf.Position - 4)
+        // abs(receiver) and ordinary-object heap tag (2)
+        buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
+        buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
+        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
+        buf.Emit(andImm32 Reg.RCX 0xFF)
+        buf.Emit(X64.cmpImm32 Reg.RCX 2)
+        buf.Emit(X64.jneRel32 0); missPatches.Add(buf.Position - 4)
+        // shape id and slot base
+        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
+        buf.Emit(X64.movImm64 Reg.R9 (uint64 icSlotAddr))
+        // entryCount >= 1
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (int32 icSlotEntryCountOffset))
+        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+        buf.Emit(X64.jeRel32 0); missPatches.Add(buf.Position - 4)
+        // entry0 shape match
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotShapeIdOffset))
+        buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
+        buf.Emit(X64.jneRel32 0); missPatches.Add(buf.Position - 4)
+        // entry0 own-data only (protoValidity == 0 excludes proto and dyn-map)
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotProtoValidityOffset))
+        buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
+        buf.Emit(X64.jneRel32 0); missPatches.Add(buf.Position - 4)
+        // HIT: value = [abs(props) + byteOffset - 4] (32-bit, zero-extended)
+        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (int32 icSlotByteOffsetOffset))
+        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
+        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+        buf.Emit(X64.subImm32 Reg.RDX 4)
+        buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
+        buf.Emit(movMemDisp8Reg Reg.R13 -8y Reg.RAX)
+        buf.Emit(X64.jmpRel32 0)
+        let afterPatch = buf.Position - 4
+        // MISS: shared named-read IC word (operands in the call stream)
+        let missPos = buf.Position
+        for p in missPatches do patchRel32 buf p missPos
+        emitThreadedCall emitter (getSemanticNamedReadICWord jit)
+        emitI32 emitter symbolOperand
+        emitI64 emitter icSlotAddr
+        patchRel32 buf afterPatch buf.Position
+    else
+        emitThreadedCall emitter (getSemanticNamedReadICWord jit)
+        emitI32 emitter symbolOperand
+        emitI64 emitter icSlotAddr
+
 let private getMethodNamedReadWord jit =
     if wordMethodNamedReadAddr = 0L then wordMethodNamedReadAddr <- compileMethodNamedReadWord jit
     wordMethodNamedReadAddr
@@ -9054,6 +9168,7 @@ let private emitReserveStackFrame emitter =
 
 let private emitInitializeRootMetadata emitter =
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RBP (int8 valueStackBaseDisp) Reg.RSP)
+    emitRspCheckSave emitter.Buffer
 
     emitter.Buffer.Emit(X64.movImm64 Reg.RAX 0UL)
     emitter.LocalRootTablePatches.Add(emitter.Buffer.Position - 8)
@@ -9697,12 +9812,14 @@ let private emitPushExceptionHandlerInline emitter =
     let catchTargetPatch = emitLeaRipRel32Placeholder emitter.Buffer Reg.RDX
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RSP 56y Reg.RDX)
     emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RSP)
+    emitRspCheckSave emitter.Buffer
     restoreStubPatch, catchTargetPatch
 
 let private emitPopExceptionHandlerInline emitter =
     emitter.Buffer.Emit(movRegMem Reg.RDX Reg.RSP)
     emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RDX)
     emitter.Buffer.Emit(X64.addImm32 Reg.RSP 64)
+    emitRspCheckSave emitter.Buffer
 
 let private emitPopActiveExceptionHandlersInline emitter =
     for _ = 1 to emitter.ActiveExceptionHandlers do
@@ -10657,17 +10774,13 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             match key with
             | Named name when baselineV4MonoICEnabled () ->
                 let icSlotAddr = allocNamedReadICSlot name
-                emitThreadedCall emitter (getSemanticNamedReadICWord jit)
-                emitI32 emitter (propertyKeyOperand key)
-                emitI64 emitter icSlotAddr
+                emitNamedReadIC jit emitter (propertyKeyOperand key) icSlotAddr
             | Named _ ->
                 emitThreadedCall emitter (getSemanticNamedReadWord jit)
                 emitI32 emitter (propertyKeyOperand key)
             | Computed(ELiteral(LString name)) when baselineV4MonoICEnabled () ->
                 let icSlotAddr = allocNamedReadICSlot name
-                emitThreadedCall emitter (getSemanticNamedReadICWord jit)
-                emitI32 emitter (getNameSymbol name)
-                emitI64 emitter icSlotAddr
+                emitNamedReadIC jit emitter (getNameSymbol name) icSlotAddr
             | Computed(ELiteral(LString name)) ->
                 emitThreadedCall emitter (getSemanticNamedReadWord jit)
                 emitI32 emitter (getNameSymbol name)
@@ -11127,6 +11240,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         patchRel32 emitter.Buffer catchTargetPatch catchPos
         // Match the 64-byte alloc in emitPushExceptionHandlerInline.
         emitter.Buffer.Emit(X64.addImm32 Reg.RSP 64)
+        emitRspCheckSave emitter.Buffer
         match catchClause with
         | Some c ->
             emitter.StackCacheDepth <- 0
@@ -11560,6 +11674,12 @@ let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: Re
         buf.Emit(X64.movImm64 Reg.RCX (uint64 (Js.Runtime.FuncTable.baseAddress())))
         buf.Emit(X64.addRegReg Reg.RAX Reg.RCX)
         buf.Emit(movRegMem Reg.RAX Reg.RAX)
+        // Guard the runtime-loaded jump target: an unpopulated/garbage func-table
+        // entry must die HERE (ud2 at a perf-mapped address) rather than as an
+        // anonymous jump to 0/3. Real code addresses are far above 64KB.
+        buf.Emit(X64.cmpImm32 Reg.RAX 0x10000)
+        buf.Emit([| 0x73uy; 0x02uy |])                 // jae +2 (skip ud2)
+        buf.Emit([| 0x0Fuy; 0x0Buy |])                 // ud2
         buf.Emit(jmpReg Reg.RAX)
 
         let code = buf.ToArray()
