@@ -740,6 +740,17 @@ let private defineAccessorByKey (targetBits: int64) (key: Js.Runtime.JsEntityDef
     if setterBits.IsSome then rawFlags <- rawFlags ||| 16
     setPropertyRawFlagsViaJit targetBits name rawFlags
 
+let defineAccessorProperty
+    (targetBits: int64)
+    (name: string)
+    (getterBits: int64 option)
+    (setterBits: int64 option)
+    (attrs: Js.Runtime.JsEntityDef.PropertyAttrs)
+    =
+    syncHeapFromContext ()
+    defineAccessorByKey targetBits (Js.Runtime.JsEntityDef.StringKey name) getterBits setterBits attrs
+    syncAllocPtrToContext ()
+
 let private realizeMemberDef (jit: Js.Asm.Jit.JitCompiler) (targetBits: int64) (memberDef: Js.Runtime.JsEntityDef.MemberDef) =
     let valueBits = realizeValueDef jit memberDef.Value
     defineKeyedProperty targetBits (memberKeyToKeyedSpec memberDef.Key valueBits (propertyFlagsFromAttrs memberDef.Attrs))
