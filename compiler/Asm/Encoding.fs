@@ -342,6 +342,8 @@ type CodeBuffer(?capacity: int) =
         let initialCapacity = defaultArg capacity 256
         Array.zeroCreate<byte> (max 256 initialCapacity)
     let mutable position = 0
+    let addressPatches = ResizeArray<int * int64>()
+    let movAddressPatches = ResizeArray<int * int64 * Reg>()
 
     let ensureCapacity additionalBytes =
         let needed = position + additionalBytes
@@ -358,6 +360,8 @@ type CodeBuffer(?capacity: int) =
         System.Array.Copy(bytes, 0, buffer, position, bytes.Length)
         position <- position + bytes.Length
     member _.Position = position
+    member _.AddressPatches = List.ofSeq addressPatches
+    member _.MovAddressPatches = List.ofSeq movAddressPatches
     member _.ToArray() =
         let result = Array.zeroCreate<byte> position
         System.Array.Copy(buffer, 0, result, 0, position)
@@ -384,6 +388,21 @@ type CodeBuffer(?capacity: int) =
 
     // Convenience emitters
     member this.MovImm64(dst, imm) = this.Emit(X64.movImm64 dst imm)
+    member this.EmitCallAddr(addr: int64) =
+        this.Emit(X64.callRel32 0)
+        addressPatches.Add(position - 4, addr)
+    member this.EmitJmpAddr(addr: int64) =
+        this.Emit(X64.jmpRel32 0)
+        addressPatches.Add(position - 4, addr)
+    member this.EmitLeaAddr(dst: Reg, addr: int64) =
+        let rexByte = rex 1 (Reg.rexBit dst) 0 0
+        this.Emit([| rexByte; 0x8Duy; modrm 0b00 (Reg.low3 dst) 0b101 |])
+        this.Emit([| 0uy; 0uy; 0uy; 0uy |])
+        addressPatches.Add(position - 4, addr)
+    member this.EmitMovAddrSlot(dst: Reg, addr: int64) =
+        let patchPos = position
+        this.Emit(X64.movImm64 dst (uint64 addr))
+        movAddressPatches.Add(patchPos, addr, dst)
     member this.MovImm32(dst, imm) = this.Emit(X64.movImm32 dst imm)
     member this.MovRegReg(dst, src) = this.Emit(X64.movRegReg dst src)
     member this.AddRegReg(dst, src) = this.Emit(X64.addRegReg dst src)

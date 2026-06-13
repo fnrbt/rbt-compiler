@@ -214,9 +214,28 @@ let private recordPerfMapBlock addr codeSize labelOffsets =
     | Some sink -> sink addr codeSize labelOffsets
     | None -> ()
 
+let private addrPatchesOfBuffer (buf: CodeBuffer) : Js.Asm.StructuredAsm.AddrPatch list =
+    let relPatches =
+        buf.AddressPatches
+        |> List.map (fun (offset, target) ->
+            ({ Offset = offset
+               Target = target
+               Kind = Js.Asm.StructuredAsm.Rel32Operand } : Js.Asm.StructuredAsm.AddrPatch))
+    let movPatches =
+        buf.MovAddressPatches
+        |> List.map (fun (offset, target, reg) ->
+            ({ Offset = offset
+               Target = target
+               Kind = Js.Asm.StructuredAsm.MovRegSlot reg } : Js.Asm.StructuredAsm.AddrPatch))
+    relPatches @ movPatches
+
 let private writePerfMappedBuffer (jit: JitCompiler) label (buf: CodeBuffer) =
     let code = buf.ToArray()
-    let addr = int64 (jit.WriteCode code)
+    let patches = addrPatchesOfBuffer buf
+    let addr =
+        match patches with
+        | [] -> int64 (jit.WriteCode code)
+        | _ -> int64 (jit.WriteCodeWithPatches(code, patches))
     recordPerfMapBlock addr code.Length (Map.ofList [ label, 0 ])
     addr
 
@@ -865,6 +884,7 @@ let private localRootCountDisp = -64
 // against this slot and ud2s on drift (perf-mapped rip names the call site).
 // Re-saved at the legitimate inline RSP transitions (try push/pop, catch entry).
 let private rspCheckDisp = -72
+let private effectCheckDisp = -80
 let private fixedInternalLocalBytes = 72
 
 let private alignAssertEnabledLazy =
@@ -873,11 +893,37 @@ let private alignAssertEnabledLazy =
 let private stackCheckEnabledLazy =
     lazy (System.Environment.GetEnvironmentVariable("JS_B4_STACK_CHECK") = "1")
 
+let private effectCheckEnabledLazy =
+    lazy (System.Environment.GetEnvironmentVariable("JS_B4_EFFECT_CHECK") = "1")
+
+let private initialInternalLocalBytes () =
+    if effectCheckEnabledLazy.Value then 80 else fixedInternalLocalBytes
+
 /// JS_B4_STACK_CHECK=1: re-save the body RSP into the shadow slot at a
 /// legitimate inline RSP transition (prologue, try push/pop, catch entry).
 let private emitRspCheckSave (buf: CodeBuffer) =
     if stackCheckEnabledLazy.Value then
         buf.Emit(movMemDisp32Reg Reg.RBP rspCheckDisp Reg.RSP)
+
+let private emitValueStackDepthCheckSlots (buf: CodeBuffer) requiredSlots =
+    if stackCheckEnabledLazy.Value then
+        buf.Emit(movRegMemDisp8 Reg.R11 Reg.RBP (int8 valueStackBaseDisp))
+        buf.Emit(X64.addImm32 Reg.R11 (requiredSlots * 8))
+        buf.Emit(X64.cmpRegReg Reg.R13 Reg.R11)
+        buf.Emit([| 0x73uy; 0x02uy |])  // jae +2
+        buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+
+let private emitValueStackDepthCheckCountedSlots (buf: CodeBuffer) fixedSlots countReg =
+    if stackCheckEnabledLazy.Value then
+        buf.Emit(movRegMemDisp8 Reg.R11 Reg.RBP (int8 valueStackBaseDisp))
+        buf.Emit(X64.movRegReg Reg.R9 countReg)
+        if fixedSlots <> 0 then
+            buf.Emit(X64.addImm32 Reg.R9 fixedSlots)
+        buf.Emit(X64.shlImm Reg.R9 3)
+        buf.Emit(X64.addRegReg Reg.R11 Reg.R9)
+        buf.Emit(X64.cmpRegReg Reg.R13 Reg.R11)
+        buf.Emit([| 0x73uy; 0x02uy |])  // jae +2
+        buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
 
 let private emitThreadedCallUnchecked (emitter: ThreadedEmitter) (target: int64) =
     // Diagnostic: assert body-RSP at every threaded call site is 0 mod 16
@@ -953,6 +999,28 @@ let private emitI64 (emitter: ThreadedEmitter) (value: int64) =
 
 let private emitI32 (emitter: ThreadedEmitter) (value: int32) =
     emitter.Buffer.Emit(BitConverter.GetBytes(value))
+
+let private emitValueStackEffectSave (emitter: ThreadedEmitter) =
+    if effectCheckEnabledLazy.Value then
+        emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP effectCheckDisp Reg.R13)
+
+let private emitValueStackEffectCheck (emitter: ThreadedEmitter) deltaBytes =
+    if effectCheckEnabledLazy.Value then
+        emitter.Buffer.Emit(movRegMemDisp32 Reg.R11 Reg.RBP effectCheckDisp)
+        if deltaBytes > 0 then
+            emitter.Buffer.Emit(X64.addImm32 Reg.R11 deltaBytes)
+        elif deltaBytes < 0 then
+            emitter.Buffer.Emit(X64.subImm32 Reg.R11 (-deltaBytes))
+        emitter.Buffer.Emit(X64.cmpRegReg Reg.R13 Reg.R11)
+        emitter.Buffer.Emit([| 0x74uy; 0x02uy |])  // je +2
+        emitter.Buffer.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+
+let private emitThreadedCallWithValueStackEffect (emitter: ThreadedEmitter) target deltaBytes emitOperands =
+    emitFlushStackCache emitter
+    emitValueStackEffectSave emitter
+    emitThreadedCallNoLiveCache emitter target
+    emitOperands()
+    emitValueStackEffectCheck emitter deltaBytes
 
 let private emitI32Placeholder (emitter: ThreadedEmitter) =
     let pos = emitter.Buffer.Position
@@ -3706,13 +3774,13 @@ let private compileActivationStub (jit: JitCompiler) (ftIdx: int) (actualAddr: i
     let ftSlotAddr = int64 (Js.Runtime.FuncTable.baseAddress()) + int64 (ftIdx * 8)
     let activationCounterAddr = int64 (Js.Runtime.FuncTable.activationCountAddress())
     buf.Emit(X64.movImm64 Reg.R11 (uint64 ftSlotAddr))
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 actualAddr))
+    buf.EmitMovAddrSlot(Reg.RAX, actualAddr)
     buf.Emit(movMemReg Reg.R11 Reg.RAX)
     buf.Emit(X64.movImm64 Reg.R11 (uint64 activationCounterAddr))
     buf.Emit(movRegMem Reg.RAX Reg.R11)
     buf.Emit(X64.addImm32 Reg.RAX 1)
     buf.Emit(movMemReg Reg.R11 Reg.RAX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 actualAddr))
+    buf.EmitMovAddrSlot(Reg.RAX, actualAddr)
     buf.Emit(jmpReg Reg.RAX)
     writePerfMappedBuffer jit (sprintf "b4_activation_stub_ft%d" ftIdx) buf
 
@@ -7027,6 +7095,7 @@ let private compileCallFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(andImm32 Reg.R8 0xFFFF)
+    emitValueStackDepthCheckCountedSlots buf 2 Reg.R8
 
     // Convert top N values into the call argument array in place:
     // before: [fn][this][arg0]...[argN-1]
@@ -7134,6 +7203,7 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(andImm32 Reg.R8 0xFFFF)
+    emitValueStackDepthCheckCountedSlots buf 1 Reg.R8
 
     // Convert top N values into [undefined this][argsArray] above the callee:
     // before: [fn][arg0]...[argN-1]
@@ -7239,6 +7309,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(andImm32 Reg.R8 0xFFFF)
+    emitValueStackDepthCheckCountedSlots buf 1 Reg.R8
 
     // Convert top N values into [newThis/proto/result][argsArray] above the ctor:
     // before: [ctor][arg0]...[argN-1]
@@ -7482,6 +7553,7 @@ let private compileCallWord (jit: JitCompiler) =
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(X64.addImm32 Reg.R10 4)
     buf.Emit(X64.push Reg.R10)
+    emitValueStackDepthCheckSlots buf 3
     buf.Emit(X64.subImm32 Reg.R13 24)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
@@ -9073,7 +9145,9 @@ let private emitObjectGetOwnPropertyDescriptorInline emitter =
     emitThreadedCall emitter (getObjectGetOwnPropertyDescriptorWord emitter.Jit)
 
 let private emitAddInline emitter =
-    if stackCacheActive emitter then
+    if effectCheckEnabledLazy.Value then
+        emitThreadedCallWithValueStackEffect emitter (getAddWord emitter.Jit) -8 (fun () -> ())
+    elif stackCacheActive emitter then
         let oldDepth = emitter.StackCacheDepth
         emitThreadedCallStackCacheAware emitter (getAddCachedWord emitter.Jit oldDepth)
         emitter.StackCacheDepth <- 1
@@ -9416,6 +9490,19 @@ let private emitLoadEnvSlotInline emitter depth slot =
     emitI32 emitter depth
     emitI32 emitter slot
 
+let private emitGlobalBindingReadInline jit emitter name =
+    // Global reads are a single-value push. The optional effect check catches
+    // rare JIT-word paths that fail to materialize that push before a later
+    // call observes an under-depth stack.
+    if globalICEnabled() then
+        let icSlotAddr = getOrAllocGlobalICSlot name
+        emitThreadedCallWithValueStackEffect emitter (getGlobalBindingReadICWord jit) 8 (fun () ->
+            emitI32 emitter (getNameSymbol name)
+            emitI64 emitter icSlotAddr)
+    else
+        emitThreadedCallWithValueStackEffect emitter (getGlobalBindingReadWord jit) 8 (fun () ->
+            emitI32 emitter (getNameSymbol name))
+
 let private emitLoadNameInline jit emitter name =
     match bindingRef emitter name with
     | StackLocal when stackCacheActive emitter ->
@@ -9431,14 +9518,7 @@ let private emitLoadNameInline jit emitter name =
     | Global ->
         // Global binding ICs are enabled by default and can be disabled with
         // JS_BASELINE_V4_GLOBAL_IC=0 for isolation.
-        if globalICEnabled() then
-            let icSlotAddr = getOrAllocGlobalICSlot name
-            emitThreadedCall emitter (getGlobalBindingReadICWord jit)
-            emitI32 emitter (getNameSymbol name)
-            emitI64 emitter icSlotAddr
-        else
-            emitThreadedCall emitter (getGlobalBindingReadWord jit)
-            emitI32 emitter (getNameSymbol name)
+        emitGlobalBindingReadInline jit emitter name
 
 let private emitPushGlobalThisInline emitter =
     if stackCacheActive emitter then
@@ -9473,8 +9553,11 @@ let private emitCallFromStackInline emitter count kind target =
         emitThreadedCall emitter (getRecordCallSiteWord emitter.Jit)
         emitI32 emitter callSite
     emitCallCounterInline emitter kind count dynamicCallCounterSlot
-    emitThreadedCall emitter (getCallFromStackWord emitter.Jit)
-    emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
+    emitThreadedCallWithValueStackEffect
+        emitter
+        (getCallFromStackWord emitter.Jit)
+        (-((count + 1) * 8))
+        (fun () -> emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16)))
 
 let private emitCallNoThisFromStackInline emitter count kind target =
     let wantCallSite = baselineV4CallSiteMetadataEnabled () || callCounterTracingEnabled ()
@@ -9494,8 +9577,11 @@ let private emitCallNoThisFromStackInline emitter count kind target =
         | Construct -> getConstructNoThisFromStackWord emitter.Jit
         | _ -> getCallNoThisFromStackWord emitter.Jit
     emitCallCounterInline emitter kind count dynamicCallCounterSlot
-    emitThreadedCall emitter word
-    emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16))
+    emitThreadedCallWithValueStackEffect
+        emitter
+        word
+        (-(count * 8))
+        (fun () -> emitI32 emitter (count ||| ((callKindOpcode kind) <<< 16)))
 
 let private emitObjectLiteralStaticInline emitter descriptorAddr =
     emitThreadedCall emitter (getObjectLiteralStaticWord emitter.Jit)
@@ -10398,7 +10484,7 @@ and private compileFunctionBodyIntoSlot
         Labels = System.Collections.Generic.Dictionary<string, LabelTarget>(StringComparer.Ordinal)
         WordCount = 0
         UnsupportedCount = 0
-        NextLocalDisp = fixedInternalLocalBytes
+        NextLocalDisp = initialInternalLocalBytes ()
         ActiveExceptionHandlers = 0
         NextChildIndex = 0
         NextTraceSite = 0
@@ -10548,7 +10634,7 @@ and private compileFunctionBodyIntoSlot
     emitter.Buffer.Emit(X64.ret())
     patchStackFrameSize emitter
     let code = emitter.Buffer.ToArray()
-    let patches = List.ofSeq emitter.Patches
+    let patches = List.ofSeq emitter.Patches @ addrPatchesOfBuffer emitter.Buffer
     let addr, writeTicks =
         measureTicks profileEnabled (fun () -> int64 (jit.WriteCodeWithPatches(code, patches)))
     match recordCodeBlockForPerfMap with
@@ -10863,14 +10949,7 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         | EFunction fn ->
             withStackCacheSuppressed emitter (fun () -> emitFunctionExpressionObject jit emitter fn false)
         | ERead(EGlobalThis, Named name, false) ->
-            if globalICEnabled() then
-                let icSlotAddr = getOrAllocGlobalICSlot name
-                emitThreadedCall emitter (getGlobalBindingReadICWord jit)
-                emitI32 emitter (getNameSymbol name)
-                emitI64 emitter icSlotAddr
-            else
-                emitThreadedCall emitter (getGlobalBindingReadWord jit)
-                emitI32 emitter (getNameSymbol name)
+            emitGlobalBindingReadInline jit emitter name
         | _ -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter target)
         match thisArg with
         | Some thisExpr ->
@@ -11127,14 +11206,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             | ForOf ->
                 let sourceTemp = sprintf "$b4$forOfSource%d" suffix
                 emitStoreTopToTempInline emitter sourceTemp
-                if globalICEnabled() then
-                    let icSlotAddr = getOrAllocGlobalICSlot "forOfIter"
-                    emitThreadedCall emitter (getGlobalBindingReadICWord jit)
-                    emitI32 emitter (getNameSymbol "forOfIter")
-                    emitI64 emitter icSlotAddr
-                else
-                    emitThreadedCall emitter (getGlobalBindingReadWord jit)
-                    emitI32 emitter (getNameSymbol "forOfIter")
+                emitGlobalBindingReadInline jit emitter "forOfIter"
                 emitPushTempInline emitter sourceTemp
                 emitCallNoThisFromStackInline emitter 1 Plain (EVar "forOfIter")
             | _ -> failwith "unreachable"
@@ -11396,7 +11468,7 @@ let compileProgramWithOptions
         Labels = System.Collections.Generic.Dictionary<string, LabelTarget>(StringComparer.Ordinal)
         WordCount = 0
         UnsupportedCount = 0
-        NextLocalDisp = fixedInternalLocalBytes
+        NextLocalDisp = initialInternalLocalBytes ()
         ActiveExceptionHandlers = 0
         NextChildIndex = 0
         NextTraceSite = 0
@@ -11492,7 +11564,7 @@ let compileProgramWithOptions
             emitter.Buffer.Emit(X64.pop Reg.RBP)
             emitter.Buffer.Emit(X64.ret())
             patchStackFrameSize emitter
-            emitter.Buffer.ToArray(), List.ofSeq emitter.Patches)
+            emitter.Buffer.ToArray(), List.ofSeq emitter.Patches @ addrPatchesOfBuffer emitter.Buffer)
     let profile =
         match profileAcc with
         | Some acc ->

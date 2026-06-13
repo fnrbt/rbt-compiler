@@ -93,7 +93,10 @@ let private withOptions (options: CompileOptions) (compile: unit -> 'T) =
     try compile()
     finally activeOptions.Value <- previous
 
-let private compilerStackSize = 64 * 1024 * 1024
+// Large generated browser-surface quotations are deeply nested after F# quote
+// capture. Keep them on a dedicated oversized compiler stack so fallback cold
+// starts do not abort the process while lowering non-persisted thunks.
+let private compilerStackSize = 256 * 1024 * 1024
 let private runningOnCompilerStack = new ThreadLocal<bool>(fun () -> false)
 let mutable private tempCounter = 0
 
@@ -2921,6 +2924,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (nodeImp, _, env') = compileExpr env nodeExpr
         let (chainImp, _, env'') = compileExpr env' chainExpr
         (HL.Builtin("dom_thin_query_scoped", [nodeImp; chainImp]), TInt64, env'')
+
+    | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "matches" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        let (chainImp, _, env'') = compileExpr env' chainExpr
+        (HL.Builtin("dom_thin_matches", [nodeImp; chainImp]), TInt64, env'')
 
     | Call(None, mi, [nodeExpr; modeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "queryAllCount" ->
         let (nodeImp, _, env') = compileExpr env nodeExpr

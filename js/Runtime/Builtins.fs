@@ -3327,7 +3327,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let slotCount = (header >>> 16) &&& 0xFFFFL
                 if tag = 6L then
                     rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 12L)
-                elif magic = 0x42L then
+                elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
                     let mutable startOff = 0L
                     let mutable scanCount = 0L
                     if tag = 2L then
@@ -14623,19 +14623,19 @@ let createJsArrayFromBuiltins
                     pos <- pos - 1L
             int64 (Str.finish s)
 
-        let mapValue (fnApplyAddrV: int64) (mapFn: int64) (thisArg: int64) (value: int64) (idx: int64) =
+        let mapValue (mapFn: int64) (thisArg: int64) (value: int64) (idx: int64) =
             let argsAbs = Arr.create 2L
             Arr.set argsAbs 0L (int32 value)
             Arr.set argsAbs 1L (mkSmi (int32 idx))
             let argsVal = int64 (Arr.finish argsAbs)
-            callIndirect3 fnApplyAddrV mapFn thisArg argsVal
+            callIndirect3 fnApplyAddr mapFn thisArg argsVal
 
-        let pushMappedOrValue (pushAddrV: int64) (fnApplyAddrV: int64) (result: int64) (mapFn: int64) (thisArg: int64) (hasMapperV: int64) (value: int64) (idx: int64) =
+        let pushMappedOrValue (result: int64) (mapFn: int64) (thisArg: int64) (hasMapperV: int64) (value: int64) (idx: int64) =
             if hasMapperV = 1L then
-                let mapped = mapValue fnApplyAddrV mapFn thisArg value idx
-                callIndirect2 pushAddrV result mapped |> ignore
+                let mapped = mapValue mapFn thisArg value idx
+                callIndirect2 methodArrPushAddr result mapped |> ignore
             else
-                callIndirect2 pushAddrV result value |> ignore
+                callIndirect2 methodArrPushAddr result value |> ignore
 
         let array_spread_append (result: int64) (source: int64) =
             let ctx = contextBase()
@@ -14724,7 +14724,7 @@ let createJsArrayFromBuiltins
                         done_ <- 1L
                     else
                         let value = obj_get_by_name step valueName
-                        pushMappedOrValue methodArrPushAddr fnApplyAddr result mapFn thisArg hasMapperV value idx
+                        pushMappedOrValue result mapFn thisArg hasMapperV value idx
                         idx <- idx + 1L
             else
                 let lenVal = obj_get_by_name arr lengthName
@@ -14735,7 +14735,7 @@ let createJsArrayFromBuiltins
                 while j < len do
                     let key = decimalKey j
                     let value = obj_get_by_name arr key
-                    pushMappedOrValue methodArrPushAddr fnApplyAddr result mapFn thisArg hasMapperV value j
+                    pushMappedOrValue result mapFn thisArg hasMapperV value j
                     j <- j + 1L
 
             result

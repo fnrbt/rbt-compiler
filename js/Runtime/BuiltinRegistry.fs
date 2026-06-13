@@ -316,9 +316,12 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
         |> Map.map (fun _ b ->
             ({ Address = b.Address; Effect = callEffectOfMode b.Mode } : Js.IR.Types.BuiltinInfo))
         |> Js.IR.Types.BuiltinRegistry.fromInfoMap
-    let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule false
+    let (code, addrPatches, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels be registry lowModule false
     let tCodegen = sw.ElapsedMilliseconds
-    let codeBase = jitCompiler.WriteCode(code)
+    let codeBase =
+        match addrPatches with
+        | [] -> jitCompiler.WriteCode(code)
+        | patches -> jitCompiler.WriteCodeWithPatches(code, patches)
     let tWrite = sw.ElapsedMilliseconds
     // JS_PERFMAP: retain the full per-label offset table of the CPS-compiled
     // builtin batch.  getAllNames() exposes only top-level builtins; the bulk of
@@ -7803,6 +7806,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // linearity_closure_create_env: allocate a Linearity/CPS closure with
         // the modern call-metadata slot. Captures begin at offset 20.
+        // Header magic 0x43 tells fn_apply that offset 16 is metadata, not cap0.
         define "linearity_closure_create_env" <@ fun (funcIdxSmi: Val) (nameVal: Val) (callMetaVal: Val) (capsArr: Val) ->
             store64i (contextBase() + plainCtxValueOff) (int64 capsArr) |> ignore
             let caps = Arr.open_ (int32 (load64i (contextBase() + plainCtxValueOff)))
@@ -7820,7 +7824,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     objAddr0
             let rawEnd = objAddr + 20L + capCount * 4L
             let objEnd = (rawEnd + 7L) &&& -8L
-            store32i objAddr (int32 (3L ||| (0x42L <<< 8) ||| (slotCount <<< 16))) |> ignore
+            store32i objAddr (int32 (3L ||| (0x43L <<< 8) ||| (slotCount <<< 16))) |> ignore
             store32i (objAddr + 4L) (int32 funcIdxSmi) |> ignore
             store32i (objAddr + 8L) 3 |> ignore
             store32i (objAddr + 12L) (int32 nameVal) |> ignore

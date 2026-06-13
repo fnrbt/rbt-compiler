@@ -1860,6 +1860,16 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.hiddenSet element JsHeap.HiddenSlot.customElementUpgraded (JsHeap.bool true) |> ignore
             JsHeap.hiddenSet element JsHeap.HiddenSlot.customElementState (JsHeap.int 1L) |> ignore
 
+        and customElementDisableUpgradeActive (element: JsHeap.Value) =
+            if JsHeap.get element (JsHeap.nameLiteral "__isUpgradeDisabled") <> JsHeap.bool true then
+                false
+            else
+                let hasAttribute = JsHeap.get element (JsHeap.nameLiteral "hasAttribute")
+                if isFunction hasAttribute then
+                    JsHeap.call1 hasAttribute element (JsHeap.stringLiteral "disable-upgrade") = JsHeap.bool true
+                else
+                    false
+
         and customElementInvokeLifecycle (element: JsHeap.Value) (callbackName: JsHeap.Name) =
             if customElementIsUpgraded element then
                 let callback = JsHeap.get element callbackName
@@ -1903,7 +1913,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 false
 
         and customElementConnected (element: JsHeap.Value) =
-            if customElementIsUpgraded element then
+            if customElementIsUpgraded element && not (customElementDisableUpgradeActive element) then
                 let connected = JsHeap.get element (JsHeap.nameLiteral "connectedCallback")
                 if isFunction connected then
                     JsHeap.call0 connected element |> ignore
@@ -1953,7 +1963,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 if cachedNodeTypeOfHandle handle = 1L then
                     let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
                     let ctor = customElementCtorForName name
-                    let element = objectForHandleWithNodeType (customElementPrototypeForCtor ctor) handle 1L
+                    let element = customElementObjectForHandle (customElementPrototypeForCtor ctor) handle 1L
                     let alreadyUpgraded = customElementIsUpgraded element
                     if isFunction ctor then
                         customElementUpgradeElement element name ctor |> ignore
@@ -1970,7 +1980,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and customElementDisconnectedSubtree (handle: HostDom.NodeHandle) =
             if HostDom.id handle > 0L then
                 if cachedNodeTypeOfHandle handle = 1L then
-                    let element = objectForHandleWithNodeType (currentHTMLElementPrototype()) handle 1L
+                    let element = customElementObjectForHandle (currentHTMLElementPrototype()) handle 1L
                     customElementDisconnected element |> ignore
 
                 let mutable child = HostDom.firstChild handle
@@ -2077,6 +2087,13 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                         JsHeap.call3 callback element name oldValue newValue |> ignore
             JsHeap.undefined()
 
+        and elementAttributeValueOrNull (element: JsHeap.Value) (name: JsHeap.Value) =
+            let handle = handleOf element
+            if HostDom.hasAttribute handle (textChain name) <> 0L then
+                textFromChainAndRelease (HostDom.getAttributeChain handle (textChain name))
+            else
+                JsHeap.null_()
+
         and customElementInvokeExistingAttributeCallbacks (element: JsHeap.Value) (ctor: JsHeap.Value) =
             if customElementIsUpgraded element && isFunction ctor then
                 let handle = handleOf element
@@ -2089,7 +2106,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     while i < count do
                         let name = textFromChainAndRelease (HostDom.attributeNameChain handle i)
                         if customElementObservedContains ctor name then
-                            let value = nullableTextFromChainAndRelease (HostDom.getAttributeChain handle (textChain name))
+                            let value = textFromChainAndRelease (HostDom.getAttributeChain handle (textChain name))
                             JsHeap.arrayPush names name |> ignore
                             JsHeap.arrayPush values value |> ignore
                         i <- i + 1L
@@ -2213,9 +2230,25 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     customElementConnected element |> ignore
             element
 
+        and customElementObjectForHandle (prototype: JsHeap.Value) (handle: HostDom.NodeHandle) (nodeKind: int64) =
+            let raw = HostDom.id handle
+            if raw > 0L then
+                let wrap = HostDom.nodeForHandleCallback()
+                let currentWrapper =
+                    if isFunction wrap then
+                        JsHeap.call1 wrap (JsHeap.globalThis()) (JsHeap.int raw)
+                    else
+                        JsHeap.undefined()
+                if isObjectLike currentWrapper then
+                    currentWrapper
+                else
+                    objectForHandleWithNodeType prototype handle nodeKind
+            else
+                JsHeap.null_()
+
         and customElementUpgradeHandle (handle: HostDom.NodeHandle) (name: JsHeap.Value) (ctor: JsHeap.Value) =
             if HostDom.id handle > 0L then
-                customElementUpgradeElement (objectForHandleWithNodeType (customElementPrototypeForCtor ctor) handle 1L) name ctor |> ignore
+                customElementUpgradeElement (customElementObjectForHandle (customElementPrototypeForCtor ctor) handle 1L) name ctor |> ignore
             JsHeap.undefined()
 
         and customElementUpgradeRootByName (root: JsHeap.Value) (name: JsHeap.Value) (ctor: JsHeap.Value) =
@@ -2233,6 +2266,33 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                     while i < count do
                         customElementUpgradeHandle (HostDom.querySelectorAllNth rootHandle (textChain name) i) name ctor |> ignore
                         i <- i + 1L
+                let querySelector = JsHeap.get root (JsHeap.nameLiteral "querySelector")
+                if isFunction querySelector then
+                    let element = JsHeap.call1 querySelector root name
+                    if isObjectLike element then
+                        customElementUpgradeElement element name ctor |> ignore
+                let querySelectorAll = JsHeap.get root (JsHeap.nameLiteral "querySelectorAll")
+                if isFunction querySelectorAll then
+                    let matches = JsHeap.call1 querySelectorAll root name
+                    if isObjectLike matches then
+                        let lengthValue = JsHeap.get matches (JsHeap.nameLiteral "length")
+                        let length =
+                            if JsHeap.kind lengthValue = JsHeap.ValueKind.number then
+                                JsHeap.intValue lengthValue
+                            elif JsHeap.kind matches = JsHeap.ValueKind.array then
+                                JsHeap.arrayLength matches
+                            else
+                                0L
+                        let mutable j = 0L
+                        while j < length do
+                            let element =
+                                if JsHeap.kind matches = JsHeap.ValueKind.array then
+                                    JsHeap.arrayGetIndex matches j
+                                else
+                                    JsHeap.getByValue matches (JsHeap.int j)
+                            if isObjectLike element then
+                                customElementUpgradeElement element name ctor |> ignore
+                            j <- j + 1L
             JsHeap.undefined()
 
         and customElementUpgradeAll (root: JsHeap.Value) =
@@ -2248,6 +2308,91 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             JsHeap.undefined()
 
+        and customElementUpgradeDefinedSubtree (handle: HostDom.NodeHandle) =
+            if HostDom.id handle > 0L then
+                if cachedNodeTypeOfHandle handle = 1L then
+                    let name = lowerText (textFromChainAndRelease (HostDom.tagNameChain handle))
+                    let ctor = customElementCtorForName name
+                    if isFunction ctor then
+                        let element = customElementObjectForHandle (customElementPrototypeForCtor ctor) handle 1L
+                        customElementUpgradeElement element name ctor |> ignore
+
+                let mutable child = HostDom.firstChild handle
+                while HostDom.id child > 0L do
+                    let next = HostDom.nextSibling child
+                    customElementUpgradeDefinedSubtree child |> ignore
+                    child <- next
+            JsHeap.undefined()
+
+        and activeDocumentObject () =
+            let active = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "document")
+            if isObjectLike active then active else documentObject()
+
+        and customElementUpgradeDocumentRootsByName (document: JsHeap.Value) (name: JsHeap.Value) (ctor: JsHeap.Value) =
+            if isObjectLike document then
+                customElementUpgradeRootByName document name ctor |> ignore
+                let documentElement = JsHeap.get document (JsHeap.nameLiteral "documentElement")
+                if isObjectLike documentElement then
+                    customElementUpgradeRootByName documentElement name ctor |> ignore
+                let body = JsHeap.get document (JsHeap.nameLiteral "body")
+                if isObjectLike body then
+                    customElementUpgradeRootByName body name ctor |> ignore
+            JsHeap.undefined()
+
+        and customElementUpgradeActiveRootsByName (name: JsHeap.Value) (ctor: JsHeap.Value) =
+            let document = documentObject()
+            customElementUpgradeDocumentRootsByName document name ctor |> ignore
+            let activeDocument = activeDocumentObject()
+            if activeDocument <> document then
+                customElementUpgradeDocumentRootsByName activeDocument name ctor |> ignore
+            JsHeap.undefined()
+
+        and customElementUpgradeDefinedRoot (root: JsHeap.Value) =
+            let rootHandle0 = handleOf root
+            let rootHandle =
+                if HostDom.id rootHandle0 > 0L then rootHandle0 else cachedDocumentElementHandle()
+            if HostDom.id rootHandle > 0L then
+                customElementUpgradeDefinedSubtree rootHandle |> ignore
+            JsHeap.undefined()
+
+        and customElementUpgradeDefinedDocumentRoots (document: JsHeap.Value) =
+            if isObjectLike document then
+                customElementUpgradeDefinedRoot document |> ignore
+                let documentElement = JsHeap.get document (JsHeap.nameLiteral "documentElement")
+                if isObjectLike documentElement then
+                    customElementUpgradeDefinedRoot documentElement |> ignore
+                let body = JsHeap.get document (JsHeap.nameLiteral "body")
+                if isObjectLike body then
+                    customElementUpgradeDefinedRoot body |> ignore
+            JsHeap.undefined()
+
+        and customElementUpgradeDefinedActiveRoots () =
+            let document = documentObject()
+            customElementUpgradeDefinedDocumentRoots document |> ignore
+            let activeDocument = activeDocumentObject()
+            if activeDocument <> document then
+                customElementUpgradeDefinedDocumentRoots activeDocument |> ignore
+            JsHeap.undefined()
+
+        and customElementUpgradeAllDocumentRoots (document: JsHeap.Value) =
+            if isObjectLike document then
+                customElementUpgradeAll document |> ignore
+                let documentElement = JsHeap.get document (JsHeap.nameLiteral "documentElement")
+                if isObjectLike documentElement then
+                    customElementUpgradeAll documentElement |> ignore
+                let body = JsHeap.get document (JsHeap.nameLiteral "body")
+                if isObjectLike body then
+                    customElementUpgradeAll body |> ignore
+            JsHeap.undefined()
+
+        and customElementUpgradeAllActiveRoots () =
+            let document = documentObject()
+            customElementUpgradeAllDocumentRoots document |> ignore
+            let activeDocument = activeDocumentObject()
+            if activeDocument <> document then
+                customElementUpgradeAllDocumentRoots activeDocument |> ignore
+            JsHeap.undefined()
+
         and customElementRegistryCtor (thisArg: JsHeap.Value) =
             let self = constructorTarget thisArg (JsHeap.nameLiteral "CustomElementRegistry")
             self
@@ -2260,8 +2405,8 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
                 if not (usable existing) then
                     JsHeap.arrayPush (customElementNames()) name |> ignore
                 JsHeap.setByValue definitions name ctor |> ignore
-                let document = documentObject()
-                customElementUpgradeRootByName document name ctor |> ignore
+                customElementUpgradeActiveRootsByName name ctor |> ignore
+                customElementUpgradeDefinedActiveRoots() |> ignore
             JsHeap.undefined()
 
         and customElementRegistryGet (_thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
@@ -2270,11 +2415,21 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and customElementRegistryUpgrade (_thisArg: JsHeap.Value) (root: JsHeap.Value) =
             customElementUpgradeAll root
 
+        and customElementRegistryConnectSubtree (_thisArg: JsHeap.Value) (root: JsHeap.Value) =
+            let handle = handleOf root
+            if HostDom.id handle > 0L then
+                customElementConnectedSubtree handle |> ignore
+            JsHeap.undefined()
+
+        and customElementRegistryHasDefinitions (_thisArg: JsHeap.Value) =
+            JsHeap.bool (JsHeap.arrayLength (customElementNames()) > 0L)
+
         and customElementRegistryFlush (thisArg: JsHeap.Value) =
             let callback = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.customElementFlushCallback
             if isFunction callback then
                 JsHeap.call0 callback thisArg |> ignore
-            customElementUpgradeAll (documentObject())
+            customElementUpgradeAllActiveRoots() |> ignore
+            customElementUpgradeDefinedActiveRoots()
 
         and customElementRegistryPolyfillWrapFlushCallback (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
             let value =
@@ -5778,7 +5933,7 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementSetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
             let attrName = lowerText name
             let attrValue = domStringValue value
-            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
+            let oldValue = elementAttributeValueOrNull thisArg attrName
             HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain attrValue) |> ignore
             customElementMaybeAttributeChanged thisArg attrName oldValue attrValue |> ignore
             JsHeap.undefined()
@@ -5795,16 +5950,16 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
         and elementSetAttributeNS (thisArg: JsHeap.Value) (_namespaceUri: JsHeap.Value) (qualifiedName: JsHeap.Value) (value: JsHeap.Value) =
             let attrName = namespacedAttributeName qualifiedName
             let attrValue = domStringValue value
-            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
+            let oldValue = elementAttributeValueOrNull thisArg attrName
             HostDom.setAttribute (handleOf thisArg) (textChain attrName) (textChain attrValue) |> ignore
             customElementMaybeAttributeChanged thisArg attrName oldValue attrValue |> ignore
             JsHeap.undefined()
 
         and elementGetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-            nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain name))
+            elementAttributeValueOrNull thisArg name
 
         and elementGetAttributeNS (thisArg: JsHeap.Value) (_namespaceUri: JsHeap.Value) (localName: JsHeap.Value) =
-            nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain (namespacedAttributeName localName)))
+            elementAttributeValueOrNull thisArg (namespacedAttributeName localName)
 
         and elementGetAttributeNames (thisArg: JsHeap.Value) =
             attributeNamesArray (handleOf thisArg)
@@ -5820,14 +5975,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
 
         and elementRemoveAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
             let attrName = lowerText name
-            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
+            let oldValue = elementAttributeValueOrNull thisArg attrName
             HostDom.removeAttribute (handleOf thisArg) (textChain attrName) |> ignore
             customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.null_()) |> ignore
             JsHeap.undefined()
 
         and elementRemoveAttributeNS (thisArg: JsHeap.Value) (_namespaceUri: JsHeap.Value) (localName: JsHeap.Value) =
             let attrName = namespacedAttributeName localName
-            let oldValue = nullableTextFromChainAndRelease (HostDom.getAttributeChain (handleOf thisArg) (textChain attrName))
+            let oldValue = elementAttributeValueOrNull thisArg attrName
             HostDom.removeAttribute (handleOf thisArg) (textChain attrName) |> ignore
             customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.null_()) |> ignore
             JsHeap.undefined()
@@ -7531,6 +7686,14 @@ let domGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.nameLiteral "upgrade")
             (JsHeap.nameLiteral "CustomElementRegistry.upgrade")
             customElementRegistryUpgrade
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "__connectSubtree")
+            (JsHeap.nameLiteral "CustomElementRegistry.__connectSubtree")
+            customElementRegistryConnectSubtree
+        |> JsObjectDef.defineNamedMethod
+            (JsHeap.nameLiteral "__hasDefinitions")
+            (JsHeap.nameLiteral "CustomElementRegistry.__hasDefinitions")
+            customElementRegistryHasDefinitions
         |> JsObjectDef.defineNamedMethod
             (JsHeap.nameLiteral "flush")
             (JsHeap.nameLiteral "CustomElementRegistry.flush")

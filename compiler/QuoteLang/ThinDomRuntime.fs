@@ -17,27 +17,127 @@ module JsObjectDef = Js.QuoteLang.JsObjectDef
 module JsClass = Js.QuoteLang.JsClass
 module HostBuffer = Js.QuoteLang.HostBuffer
 module HostDom = Js.QuoteLang.HostDom
+module HostTimer = Js.QuoteLang.HostTimer
 module DomRing = Js.QuoteLang.DomRing
 module Layout = Js.QuoteLang.DomRingLayout
 
 type ThinDocumentBrand = ThinDocumentBrand
 type ThinElementBrand = ThinElementBrand
 type ThinEventTargetBrand = ThinEventTargetBrand
+type ThinEventBrand = ThinEventBrand
+type ThinCustomEventBrand = ThinCustomEventBrand
+type ThinMouseEventBrand = ThinMouseEventBrand
+type ThinKeyboardEventBrand = ThinKeyboardEventBrand
+type ThinInputEventBrand = ThinInputEventBrand
+type ThinWheelEventBrand = ThinWheelEventBrand
+type ThinMessageEventBrand = ThinMessageEventBrand
 type ThinNodeBrand = ThinNodeBrand
+type ThinDocumentFragmentBrand = ThinDocumentFragmentBrand
+type ThinShadowRootBrand = ThinShadowRootBrand
 type ThinHTMLElementBrand = ThinHTMLElementBrand
+type ThinHTMLMediaElementBrand = ThinHTMLMediaElementBrand
+type ThinHTMLVideoElementBrand = ThinHTMLVideoElementBrand
+type ThinHTMLAudioElementBrand = ThinHTMLAudioElementBrand
 type ThinTextBrand = ThinTextBrand
+type ThinMediaSourceBrand = ThinMediaSourceBrand
+type ThinSourceBufferBrand = ThinSourceBufferBrand
+type ThinTimeRangesBrand = ThinTimeRangesBrand
+type ThinURLBrand = ThinURLBrand
+type ThinURLSearchParamsBrand = ThinURLSearchParamsBrand
+type ThinCustomElementRegistryBrand = ThinCustomElementRegistryBrand
+type ThinMutationObserverBrand = ThinMutationObserverBrand
+type ThinIntersectionObserverBrand = ThinIntersectionObserverBrand
+type ThinIntersectionObserverEntryBrand = ThinIntersectionObserverEntryBrand
+type ThinNodeFilterBrand = ThinNodeFilterBrand
+type ThinLocationBrand = ThinLocationBrand
+type ThinHistoryBrand = ThinHistoryBrand
+type ThinScreenBrand = ThinScreenBrand
+type ThinNavigatorBrand = ThinNavigatorBrand
+type ThinMediaCapabilitiesBrand = ThinMediaCapabilitiesBrand
+type ThinBatteryManagerBrand = ThinBatteryManagerBrand
+type ThinUserActivationBrand = ThinUserActivationBrand
+type ThinStorageBrand = ThinStorageBrand
+type ThinCacheStorageBrand = ThinCacheStorageBrand
+type ThinCacheBrand = ThinCacheBrand
+type ThinCryptoBrand = ThinCryptoBrand
+type ThinTrustedTypesBrand = ThinTrustedTypesBrand
+type ThinTrustedTypePolicyBrand = ThinTrustedTypePolicyBrand
+type ThinMediaQueryListBrand = ThinMediaQueryListBrand
+type ThinFontFaceSetBrand = ThinFontFaceSetBrand
+type ThinYtcsiBrand = ThinYtcsiBrand
 
 /// Thin DOM surface: `document` + element wrappers whose methods enqueue into
 /// the command ring (native, zero-crossing) or delegate sync reads to managed
 /// handlers that flush first. Wrappers carry their registry id in
 /// HiddenSlot.domNodeId; an id-indexed cache keeps `el === el` stable.
 let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
+    let isUndefinedOrNull (value: JsHeap.Value) =
+        let kind = JsHeap.kind value
+        kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
+
+    let usable (value: JsHeap.Value) =
+        not (isUndefinedOrNull value)
+
     let isObjectLike (value: JsHeap.Value) =
         let kind = JsHeap.kind value
         kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.array || kind = JsHeap.ValueKind.function_
 
     let isFunction (value: JsHeap.Value) =
         JsHeap.kind value = JsHeap.ValueKind.function_
+
+    let domStringValue (value: JsHeap.Value) =
+        if isObjectLike value then
+            let toStringFn = JsHeap.get value (JsHeap.nameLiteral "toString")
+            if isFunction toStringFn then
+                let result = JsHeap.call0 toStringFn value
+                if isObjectLike result then JsHeap.toString value else JsHeap.toString result
+            else
+                JsHeap.toString value
+        else
+            JsHeap.toString value
+
+    let truthyValue (value: JsHeap.Value) =
+        let kind = JsHeap.kind value
+        if kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_ || kind = JsHeap.ValueKind.false_ then
+            false
+        elif kind = JsHeap.ValueKind.number then
+            JsHeap.intValue value <> 0L
+        elif kind = JsHeap.ValueKind.string then
+            JsHeap.stringLength value > 0L
+        else
+            true
+
+    let numericInt (value: JsHeap.Value) =
+        if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
+
+    let lowerText (value: JsHeap.Value) =
+        let text = domStringValue value
+        let len = JsHeap.stringLength text
+        let mutable out = JsHeap.stringLiteral ""
+        let mutable i = 0L
+        while i < len do
+            let mutable code = JsHeap.stringCharCodeAt text i
+            if code >= 65L && code <= 90L then
+                code <- code + 32L
+            out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+            i <- i + 1L
+        out
+
+    let stringValueEquals (left: JsHeap.Value) (right: JsHeap.Value) =
+        let leftText = JsHeap.toString left
+        let rightText = JsHeap.toString right
+        let leftLen = JsHeap.stringLength leftText
+        let rightLen = JsHeap.stringLength rightText
+        if leftLen <> rightLen then
+            false
+        else
+            let mutable i = 0L
+            let mutable equal = true
+            while i < leftLen && equal do
+                if JsHeap.stringCharCodeAt leftText i <> JsHeap.stringCharCodeAt rightText i then
+                    equal <- false
+                i <- i + 1L
+            equal
 
     // Coerce to string and copy into a fresh shared-buffer chain (consumed managed-side).
     let textChainId (value: JsHeap.Value) =
@@ -88,6 +188,194 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             HostBuffer.release chain |> ignore
             out
 
+    let textChain (value: JsHeap.Value) =
+        HostBuffer.ofInt (textChainId value)
+
+    let arrayBufferData (value: JsHeap.Value) =
+        JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferData
+
+    let byteChain (value: JsHeap.Value) =
+        let byteLengthValue = JsHeap.get value (JsHeap.nameLiteral "byteLength")
+        let lengthValue = JsHeap.get value (JsHeap.nameLiteral "length")
+        let mutable len =
+            if JsHeap.kind byteLengthValue = JsHeap.ValueKind.number then
+                JsHeap.intValue byteLengthValue
+            elif JsHeap.kind lengthValue = JsHeap.ValueKind.number then
+                JsHeap.intValue lengthValue
+            else
+                0L
+        if len < 0L then
+            len <- 0L
+        let byteOffsetValue = JsHeap.get value (JsHeap.nameLiteral "byteOffset")
+        let byteOffset =
+            if JsHeap.kind byteOffsetValue = JsHeap.ValueKind.number then
+                JsHeap.intValue byteOffsetValue
+            else
+                0L
+        let buffer = JsHeap.get value (JsHeap.nameLiteral "buffer")
+        let bufferData =
+            if usable buffer then arrayBufferData buffer else JsHeap.undefined()
+        let directData = arrayBufferData value
+        let directHostChainValue = JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferHostChain
+        let bufferHostChainValue =
+            if usable buffer then
+                JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostChain
+            else
+                JsHeap.undefined()
+        let directHostChainId =
+            if JsHeap.kind directHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue directHostChainValue else 0L
+        let bufferHostChainId =
+            if JsHeap.kind bufferHostChainValue = JsHeap.ValueKind.number then JsHeap.intValue bufferHostChainValue else 0L
+        let hostChainId = if bufferHostChainId > 0L then bufferHostChainId else directHostChainId
+        if not (usable bufferData) && not (usable directData) && hostChainId > 0L then
+            let hostOffsetValue =
+                if bufferHostChainId > 0L then
+                    JsHeap.hiddenGet buffer JsHeap.HiddenSlot.arrayBufferHostOffset
+                else
+                    JsHeap.hiddenGet value JsHeap.HiddenSlot.arrayBufferHostOffset
+            let hostOffset =
+                if JsHeap.kind hostOffsetValue = JsHeap.ValueKind.number then JsHeap.intValue hostOffsetValue else 0L
+            let chain = HostBuffer.ofInt hostChainId
+            let start = hostOffset + (if bufferHostChainId > 0L then byteOffset else 0L)
+            let chainLen = HostBuffer.length chain
+            if start = 0L && len = chainLen && HostBuffer.retain chain <> 0L then
+                chain
+            elif start >= 0L && len >= 0L && start <= chainLen && len <= chainLen - start then
+                HostBuffer.slice chain start len
+            else
+                let builder = HostBuffer.beginBuilder()
+                let mutable ok = 1L
+                let mutable i = 0L
+                while i < len && ok <> 0L do
+                    let sourceIndex = start + i
+                    let byte = if sourceIndex >= 0L && sourceIndex < chainLen then HostBuffer.byteAt chain sourceIndex else 0L
+                    ok <- HostBuffer.writeBuilderByte builder byte
+                    i <- i + 1L
+                if ok = 0L then
+                    HostBuffer.abortBuilder builder |> ignore
+                    HostBuffer.none()
+                else
+                    HostBuffer.commitBuilder builder
+        else
+            let source =
+                if usable bufferData then bufferData
+                elif usable directData then directData
+                else value
+            let sourceOffset = if usable bufferData then byteOffset else 0L
+            let builder = HostBuffer.beginBuilder()
+            let mutable ok = 1L
+            let mutable i = 0L
+            while i < len && ok <> 0L do
+                let raw = JsHeap.getByValue source (JsHeap.int (sourceOffset + i))
+                let byte = if JsHeap.kind raw = JsHeap.ValueKind.number then JsHeap.intValue raw else 0L
+                ok <- HostBuffer.writeBuilderByte builder byte
+                i <- i + 1L
+            if ok = 0L then
+                HostBuffer.abortBuilder builder |> ignore
+                HostBuffer.none()
+            else
+                HostBuffer.commitBuilder builder
+
+    let locationComponent (part: int64) =
+        textFromChain (HostDom.locationComponentChain part)
+
+    let stringValueStartsWith (left: JsHeap.Value) (prefix: JsHeap.Value) =
+        let leftText = JsHeap.toString left
+        let prefixText = JsHeap.toString prefix
+        let leftLen = JsHeap.stringLength leftText
+        let prefixLen = JsHeap.stringLength prefixText
+        if prefixLen > leftLen then
+            false
+        else
+            let mutable i = 0L
+            let mutable equal = true
+            while i < prefixLen && equal do
+                if JsHeap.stringCharCodeAt leftText i <> JsHeap.stringCharCodeAt prefixText i then
+                    equal <- false
+                i <- i + 1L
+            equal
+
+    let stringValueIndexOf (left: JsHeap.Value) (needle: JsHeap.Value) =
+        let leftText = JsHeap.toString left
+        let needleText = JsHeap.toString needle
+        let leftLen = JsHeap.stringLength leftText
+        let needleLen = JsHeap.stringLength needleText
+        if needleLen = 0L then
+            0L
+        elif needleLen > leftLen then
+            -1L
+        else
+            let mutable found = -1L
+            let mutable i = 0L
+            while i <= leftLen - needleLen && found < 0L do
+                let mutable j = 0L
+                let mutable equal = true
+                while j < needleLen && equal do
+                    if JsHeap.stringCharCodeAt leftText (i + j) <> JsHeap.stringCharCodeAt needleText j then
+                        equal <- false
+                    j <- j + 1L
+                if equal then
+                    found <- i
+                i <- i + 1L
+            found
+
+    let stringValueContains (left: JsHeap.Value) (needle: JsHeap.Value) =
+        stringValueIndexOf left needle >= 0L
+
+    let numberAfterMarkerOrNegative (text: JsHeap.Value) (marker: JsHeap.Value) =
+        let raw = JsHeap.toString text
+        let markerText = JsHeap.toString marker
+        let start = stringValueIndexOf raw markerText
+        if start < 0L then
+            -1L
+        else
+            let len = JsHeap.stringLength raw
+            let mutable i = start + JsHeap.stringLength markerText
+            let mutable digits = 0L
+            let mutable number = 0L
+            let mutable reading = true
+            while i < len && reading do
+                let code = JsHeap.stringCharCodeAt raw i
+                if code >= 48L && code <= 57L then
+                    digits <- digits + 1L
+                    if number < 1000000000L then
+                        number <- number * 10L + (code - 48L)
+                else
+                    reading <- false
+                i <- i + 1L
+            if digits = 0L then -1L else number
+
+    let stringIndexOfCharFrom (text: JsHeap.Value) (code: int64) (start: int64) =
+        let len = JsHeap.stringLength text
+        let mutable i = if start < 0L then 0L else start
+        let mutable found = -1L
+        while i < len && found < 0L do
+            if JsHeap.stringCharCodeAt text i = code then
+                found <- i
+            i <- i + 1L
+        found
+
+    let stringIndexOfCharUntil (text: JsHeap.Value) (code: int64) (start: int64) (finish: int64) =
+        let len = JsHeap.stringLength text
+        let stop = if finish > len then len else finish
+        let mutable i = if start < 0L then 0L else start
+        let mutable found = -1L
+        while i < stop && found < 0L do
+            if JsHeap.stringCharCodeAt text i = code then
+                found <- i
+            i <- i + 1L
+        found
+
+    let stringLastIndexOfCharUntil (text: JsHeap.Value) (code: int64) (finish: int64) =
+        let len = JsHeap.stringLength text
+        let mutable i = (if finish > len then len else finish) - 1L
+        let mutable found = -1L
+        while i >= 0L && found < 0L do
+            if JsHeap.stringCharCodeAt text i = code then
+                found <- i
+            i <- i - 1L
+        found
+
     // id -> wrapper via the native WEAK table (DomRing.weakGet/weakSet): entries
     // hold no strong ref; the minor collector forwards live entries (identity
     // survives moves) and clears dead ones into the drop ring (the GC cleaner).
@@ -103,6 +391,17 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 DomRing.handleToId (JsHeap.intValue h)
             else 0L
 
+    let handleOf (value: JsHeap.Value) =
+        let raw = JsHeap.hiddenGet value JsHeap.HiddenSlot.hostHandle
+        if JsHeap.kind raw = JsHeap.ValueKind.number then
+            HostDom.nodeHandle (JsHeap.intValue raw)
+        else
+            let nodeId = idOf value
+            if nodeId > 0L then
+                HostDom.nodeHandle (DomRing.idToHandle nodeId)
+            else
+                HostDom.nodeHandle 0L
+
     let wrapId (proto: JsHeap.Value) (id: int64) =
         if id <= 0L then JsHeap.null_()
         else
@@ -114,17 +413,289 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                 DomRing.weakSet id w |> ignore
                 w
 
+    let customElementsRegistry () =
+        JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "customElements")
+
+    let customElementObservedListLike (value: JsHeap.Value) =
+        let valueKind = JsHeap.kind value
+        if valueKind = JsHeap.ValueKind.array then
+            true
+        elif isObjectLike value then
+            let lengthValue = JsHeap.get value (JsHeap.nameLiteral "length")
+            JsHeap.kind lengthValue = JsHeap.ValueKind.number && JsHeap.intValue lengthValue >= 0L
+        else
+            false
+
+    let customElementObservedDescriptor (ctor: JsHeap.Value) (key: JsHeap.Value) =
+        let mutable current = ctor
+        let mutable descriptor = JsHeap.undefined()
+        let mutable guard = 0L
+        while isObjectLike current && not (usable descriptor) && guard < 32L do
+            descriptor <- JsHeap.getOwnPropertyDescriptor current key
+            if not (usable descriptor) then
+                current <- JsHeap.prototypeOf current
+            guard <- guard + 1L
+        descriptor
+
+    let customElementObservedValueFromDescriptor (descriptor: JsHeap.Value) (thisArg: JsHeap.Value) =
+        if not (usable descriptor) then
+            JsHeap.undefined()
+        else
+            let getter = JsHeap.get descriptor (JsHeap.nameLiteral "get")
+            if isFunction getter then
+                JsHeap.call0 getter thisArg
+            else
+                let value = JsHeap.get descriptor (JsHeap.nameLiteral "value")
+                if usable value then value else JsHeap.undefined()
+
+    let customElementObservedAttributes (ctor: JsHeap.Value) =
+        let observedName = JsHeap.nameLiteral "observedAttributes"
+        let observedKey = JsHeap.stringLiteral "observedAttributes"
+        let observedByName = JsHeap.get ctor observedName
+        if customElementObservedListLike observedByName then
+            observedByName
+        else
+            let observedByValue = JsHeap.getByValue ctor observedKey
+            if customElementObservedListLike observedByValue then
+                observedByValue
+            else
+                let descriptor = customElementObservedDescriptor ctor observedKey
+                let descriptorValue = customElementObservedValueFromDescriptor descriptor ctor
+                if customElementObservedListLike descriptorValue then
+                    descriptorValue
+                else
+                    JsHeap.undefined()
+
+    let customElementObservedContains (ctor: JsHeap.Value) (name: JsHeap.Value) =
+        let observed = customElementObservedAttributes ctor
+        if not (usable observed) then
+            false
+        else
+            let observedKind = JsHeap.kind observed
+            let lengthValue = JsHeap.get observed (JsHeap.nameLiteral "length")
+            let rawLength =
+                if observedKind = JsHeap.ValueKind.array then
+                    JsHeap.arrayLength observed
+                elif JsHeap.kind lengthValue = JsHeap.ValueKind.number then
+                    JsHeap.intValue lengthValue
+                else
+                    0L
+            let length = if rawLength > 0L then rawLength else 0L
+            let needle = lowerText name
+            let mutable i = 0L
+            let mutable found = false
+            while i < length && not found do
+                let itemValue =
+                    if observedKind = JsHeap.ValueKind.array then
+                        JsHeap.arrayGetIndex observed i
+                    else
+                        JsHeap.getByValue observed (JsHeap.int i)
+                if stringValueEquals (lowerText itemValue) needle then
+                    found <- true
+                i <- i + 1L
+            found
+
+    let customElementCtorForElement (element: JsHeap.Value) =
+        let registry = customElementsRegistry()
+        if isObjectLike registry then
+            let get = JsHeap.get registry (JsHeap.nameLiteral "get")
+            if isFunction get then
+                JsHeap.call1 get registry (lowerText (textFromChain (DomRing.tagName (idOf element))))
+            else
+                JsHeap.undefined()
+        else
+            JsHeap.undefined()
+
+    let customElementMaybeAttributeChanged (element: JsHeap.Value) (name: JsHeap.Value) (oldValue: JsHeap.Value) (newValue: JsHeap.Value) =
+        let callback = JsHeap.get element (JsHeap.nameLiteral "attributeChangedCallback")
+        if isFunction callback then
+            let ctor = customElementCtorForElement element
+            if isFunction ctor && customElementObservedContains ctor name then
+                JsHeap.call3 callback element name oldValue newValue |> ignore
+        JsHeap.undefined()
+
+    let attributeValueOrNull (nodeId: int64) (name: JsHeap.Value) =
+        if DomRing.hasAttribute nodeId (textChainId name) <> 0L then
+            textFromChain (DomRing.getAttribute nodeId (textChainId name))
+        else
+            JsHeap.null_()
+
+    let customElementsHasDefinitions (registry: JsHeap.Value) =
+        if isObjectLike registry then
+            let hasDefinitions = JsHeap.get registry (JsHeap.nameLiteral "__hasDefinitions")
+            isFunction hasDefinitions && JsHeap.call0 hasDefinitions registry = JsHeap.bool true
+        else
+            false
+
+    let customElementsUpgradeRoot (root: JsHeap.Value) =
+        let registry = customElementsRegistry()
+        if isObjectLike registry && isObjectLike root then
+            let upgrade = JsHeap.get registry (JsHeap.nameLiteral "upgrade")
+            if isFunction upgrade then
+                JsHeap.call1 upgrade registry root |> ignore
+        JsHeap.undefined ()
+
+    let customElementsConnectSubtree (root: JsHeap.Value) =
+        let registry = customElementsRegistry()
+        if isObjectLike registry && isObjectLike root && customElementsHasDefinitions registry then
+            DomRing.isConnected (idOf root) |> ignore
+            let connect = JsHeap.get registry (JsHeap.nameLiteral "__connectSubtree")
+            if isFunction connect then
+                JsHeap.call1 connect registry root |> ignore
+        JsHeap.undefined ()
+
+    let customElementsDisconnectSubtree (root: JsHeap.Value) =
+        let registry = customElementsRegistry()
+        if isObjectLike registry && isObjectLike root && customElementsHasDefinitions registry then
+            let disconnect = JsHeap.get registry (JsHeap.nameLiteral "__disconnectSubtree")
+            if isFunction disconnect then
+                JsHeap.call1 disconnect registry root |> ignore
+        JsHeap.undefined ()
+
     // --- prototype chain: EventTarget <- Node <- Element <- HTMLElement, and
     //     Text under Node. Real JsClass ctors so polyfills can patch the protos
     //     (ShadyDOM/web-animations do prototype surgery) and instanceof works.
     let thinEventTargetCtor (thisArg: JsHeap.Value) = thisArg
     let thinNodeCtor (thisArg: JsHeap.Value) = thisArg
+    let thinDocumentFragmentCtor (thisArg: JsHeap.Value) = thisArg
+    let thinShadowRootCtor (thisArg: JsHeap.Value) = thisArg
     let thinElementCtor (thisArg: JsHeap.Value) = thisArg
     let thinHtmlElementCtor (thisArg: JsHeap.Value) = thisArg
+    let thinMediaElementCtor (thisArg: JsHeap.Value) = thisArg
     let thinTextCtor (thisArg: JsHeap.Value) = thisArg
 
     let objectCtorGlobal = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Object")
     let objectPrototype = JsHeap.get objectCtorGlobal (JsHeap.nameLiteral "prototype")
+
+    let prototypeForGlobal (name: JsHeap.Name) =
+        let ctor = JsHeap.get (JsHeap.globalThis()) name
+        let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+        if isObjectLike prototype then prototype else JsHeap.null_()
+
+    let constructorTarget (thisArg: JsHeap.Value) (ctorName: JsHeap.Name) =
+        if isObjectLike thisArg then
+            thisArg
+        else
+            let prototype = prototypeForGlobal ctorName
+            if isObjectLike prototype then JsHeap.newObjectWithPrototype prototype else JsHeap.newObject()
+
+    let eventPreventDefault (thisArg: JsHeap.Value) =
+        if JsHeap.get thisArg (JsHeap.nameLiteral "cancelable") = JsHeap.bool true then
+            JsHeap.set thisArg (JsHeap.nameLiteral "defaultPrevented") (JsHeap.bool true) |> ignore
+        JsHeap.undefined()
+
+    let eventStopPropagation (thisArg: JsHeap.Value) =
+        JsHeap.set thisArg (JsHeap.nameLiteral "cancelBubble") (JsHeap.bool true) |> ignore
+        JsHeap.undefined()
+
+    let eventStopImmediatePropagation (thisArg: JsHeap.Value) =
+        JsHeap.set thisArg (JsHeap.nameLiteral "cancelBubble") (JsHeap.bool true) |> ignore
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool true) |> ignore
+        JsHeap.undefined()
+
+    let eventComposedPath (thisArg: JsHeap.Value) =
+        let result = JsHeap.newArray 0L
+        let target = JsHeap.get thisArg (JsHeap.nameLiteral "target")
+        if usable target then
+            JsHeap.arrayPush result target |> ignore
+        let path = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.eventDispatchPath
+        if JsHeap.kind path = JsHeap.ValueKind.array then
+            let len = JsHeap.arrayLength path
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arrayPush result (JsHeap.arrayGetIndex path i) |> ignore
+                i <- i + 1L
+        result
+
+    let initEventObject (self: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        let initValue = if isObjectLike init then init else JsHeap.newObject()
+        JsObjectDef.ofValue<ThinEventBrand> self
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "type") (JsHeap.toString eventType)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "bubbles") (JsHeap.bool (truthyValue (JsHeap.get initValue (JsHeap.nameLiteral "bubbles"))))
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "cancelable") (JsHeap.bool (truthyValue (JsHeap.get initValue (JsHeap.nameLiteral "cancelable"))))
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "composed") (JsHeap.bool (truthyValue (JsHeap.get initValue (JsHeap.nameLiteral "composed"))))
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "defaultPrevented") (JsHeap.bool false)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "target") (JsHeap.null_())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "currentTarget") (JsHeap.null_())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "eventPhase") (JsHeap.int 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "cancelBubble") (JsHeap.bool false)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "timeStamp") (JsHeap.int (HostTimer.nowMs()))
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "preventDefault") (JsHeap.nameLiteral "Event.preventDefault") eventPreventDefault
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "stopPropagation") (JsHeap.nameLiteral "Event.stopPropagation") eventStopPropagation
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "stopImmediatePropagation") (JsHeap.nameLiteral "Event.stopImmediatePropagation") eventStopImmediatePropagation
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "composedPath") (JsHeap.nameLiteral "Event.composedPath") eventComposedPath
+        |> JsObjectDef.value
+
+    let eventCtor (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        initEventObject (constructorTarget thisArg (JsHeap.nameLiteral "Event")) eventType init
+
+    let customEventCtor (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        let self = initEventObject (constructorTarget thisArg (JsHeap.nameLiteral "CustomEvent")) eventType init
+        let detail =
+            if isObjectLike init then
+                let raw = JsHeap.get init (JsHeap.nameLiteral "detail")
+                if usable raw then raw else JsHeap.null_()
+            else
+                JsHeap.null_()
+        JsHeap.set self (JsHeap.nameLiteral "detail") detail |> ignore
+        self
+
+    let uiEventCtor (ctorName: JsHeap.Name) (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        let self = initEventObject (constructorTarget thisArg ctorName) eventType init
+        let initValue = if isObjectLike init then init else JsHeap.newObject()
+        let copyNumber name =
+            let raw = JsHeap.get initValue name
+            JsHeap.set self name (if JsHeap.kind raw = JsHeap.ValueKind.number then raw else JsHeap.int 0L) |> ignore
+        let copyValue name fallback =
+            let raw = JsHeap.get initValue name
+            JsHeap.set self name (if usable raw then raw else fallback) |> ignore
+        copyNumber (JsHeap.nameLiteral "clientX")
+        copyNumber (JsHeap.nameLiteral "clientY")
+        copyNumber (JsHeap.nameLiteral "screenX")
+        copyNumber (JsHeap.nameLiteral "screenY")
+        copyValue (JsHeap.nameLiteral "key") (JsHeap.stringLiteral "")
+        copyValue (JsHeap.nameLiteral "code") (JsHeap.stringLiteral "")
+        copyValue (JsHeap.nameLiteral "data") (JsHeap.null_())
+        self
+
+    let mouseEventCtor (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        uiEventCtor (JsHeap.nameLiteral "MouseEvent") thisArg eventType init
+
+    let keyboardEventCtor (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        uiEventCtor (JsHeap.nameLiteral "KeyboardEvent") thisArg eventType init
+
+    let inputEventCtor (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        uiEventCtor (JsHeap.nameLiteral "InputEvent") thisArg eventType init
+
+    let wheelEventCtor (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        uiEventCtor (JsHeap.nameLiteral "WheelEvent") thisArg eventType init
+
+    let messageEventCtor (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        let self = uiEventCtor (JsHeap.nameLiteral "MessageEvent") thisArg eventType init
+        if isObjectLike init then
+            let data = JsHeap.get init (JsHeap.nameLiteral "data")
+            let origin = JsHeap.get init (JsHeap.nameLiteral "origin")
+            let source = JsHeap.get init (JsHeap.nameLiteral "source")
+            JsHeap.set self (JsHeap.nameLiteral "data") (if usable data then data else JsHeap.null_()) |> ignore
+            JsHeap.set self (JsHeap.nameLiteral "origin") (if usable origin then origin else JsHeap.stringLiteral "") |> ignore
+            JsHeap.set self (JsHeap.nameLiteral "source") (if usable source then source else JsHeap.null_()) |> ignore
+        self
+
+    let eventClass =
+        JsClass.defineClass<ThinEventBrand, _> (JsHeap.nameLiteral "Event") eventCtor objectPrototype
+    let eventProtoValue = eventClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    let customEventClass =
+        JsClass.defineClass<ThinCustomEventBrand, _> (JsHeap.nameLiteral "CustomEvent") customEventCtor eventProtoValue
+    let mouseEventClass =
+        JsClass.defineClass<ThinMouseEventBrand, _> (JsHeap.nameLiteral "MouseEvent") mouseEventCtor eventProtoValue
+    let keyboardEventClass =
+        JsClass.defineClass<ThinKeyboardEventBrand, _> (JsHeap.nameLiteral "KeyboardEvent") keyboardEventCtor eventProtoValue
+    let inputEventClass =
+        JsClass.defineClass<ThinInputEventBrand, _> (JsHeap.nameLiteral "InputEvent") inputEventCtor eventProtoValue
+    let wheelEventClass =
+        JsClass.defineClass<ThinWheelEventBrand, _> (JsHeap.nameLiteral "WheelEvent") wheelEventCtor eventProtoValue
+    let messageEventClass =
+        JsClass.defineClass<ThinMessageEventBrand, _> (JsHeap.nameLiteral "MessageEvent") messageEventCtor eventProtoValue
 
     let eventTargetClass =
         JsClass.defineClass<ThinEventTargetBrand, _> (JsHeap.nameLiteral "EventTarget") thinEventTargetCtor objectPrototype
@@ -142,78 +713,403 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsClass.defineStaticValue (JsHeap.nameLiteral "DOCUMENT_POSITION_CONTAINS") (JsHeap.int 8L)
         |> JsClass.defineStaticValue (JsHeap.nameLiteral "DOCUMENT_POSITION_CONTAINED_BY") (JsHeap.int 16L)
     let nodeProtoValue = nodeClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    let documentFragmentClass =
+        JsClass.defineClass<ThinDocumentFragmentBrand, _> (JsHeap.nameLiteral "DocumentFragment") thinDocumentFragmentCtor nodeProtoValue
+    let documentFragmentProtoValue = documentFragmentClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    let shadowRootClass =
+        JsClass.defineClass<ThinShadowRootBrand, _> (JsHeap.nameLiteral "ShadowRoot") thinShadowRootCtor documentFragmentProtoValue
+    let shadowRootProtoValue = shadowRootClass |> JsClass.classPrototype |> JsClass.prototypeValue
     let elementClass =
         JsClass.defineClass<ThinElementBrand, _> (JsHeap.nameLiteral "Element") thinElementCtor nodeProtoValue
     let elementProtoChainValue = elementClass |> JsClass.classPrototype |> JsClass.prototypeValue
     let htmlElementClass =
         JsClass.defineClass<ThinHTMLElementBrand, _> (JsHeap.nameLiteral "HTMLElement") thinHtmlElementCtor elementProtoChainValue
     let htmlElementProtoValue = htmlElementClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    let htmlMediaElementClass =
+        JsClass.defineClass<ThinHTMLMediaElementBrand, _> (JsHeap.nameLiteral "HTMLMediaElement") thinMediaElementCtor htmlElementProtoValue
+    let htmlMediaElementProtoValue = htmlMediaElementClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    let htmlVideoElementClass =
+        JsClass.defineClass<ThinHTMLVideoElementBrand, _> (JsHeap.nameLiteral "HTMLVideoElement") thinMediaElementCtor htmlMediaElementProtoValue
+    let htmlVideoElementProtoValue = htmlVideoElementClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    let htmlAudioElementClass =
+        JsClass.defineClass<ThinHTMLAudioElementBrand, _> (JsHeap.nameLiteral "HTMLAudioElement") thinMediaElementCtor htmlMediaElementProtoValue
+    let htmlAudioElementProtoValue = htmlAudioElementClass |> JsClass.classPrototype |> JsClass.prototypeValue
     let textClass =
         JsClass.defineClass<ThinTextBrand, _> (JsHeap.nameLiteral "Text") thinTextCtor nodeProtoValue
     let textProtoValue = textClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    let documentClass =
+        JsClass.defineClass<ThinDocumentBrand, _> (JsHeap.nameLiteral "Document") thinNodeCtor nodeProtoValue
+    let documentProtoValue = documentClass |> JsClass.classPrototype |> JsClass.prototypeValue
 
     // Wrapping protos: element wrappers sit at the chain head; text under Node.
     // (Binding names kept from the flat-proto era to keep wrap sites unchanged.)
     let elementProto = htmlElementProtoValue
     let textProto = textProtoValue
 
+    let nodeTagLower (nodeId: int64) =
+        if nodeId <= 0L then JsHeap.stringLiteral ""
+        else lowerText (textFromChain (DomRing.tagName nodeId))
+
+    let isShadowRootId (nodeId: int64) =
+        stringValueEquals (nodeTagLower nodeId) (JsHeap.stringLiteral "#shadow-root")
+
+    let isShadowRootWrapper (value: JsHeap.Value) =
+        usable (JsHeap.hiddenGet value JsHeap.HiddenSlot.shadowHost)
+        || (isObjectLike value && isShadowRootId (idOf value))
+
+    let mediaPrototypeForTag (tagName: JsHeap.Value) =
+        let lower = lowerText tagName
+        if stringValueEquals lower (JsHeap.stringLiteral "video") then
+            htmlVideoElementProtoValue
+        elif stringValueEquals lower (JsHeap.stringLiteral "audio") then
+            htmlAudioElementProtoValue
+        else
+            elementProto
+
+    let tagNameIsMedia (tagName: JsHeap.Value) =
+        let lower = lowerText tagName
+        stringValueEquals lower (JsHeap.stringLiteral "video")
+        || stringValueEquals lower (JsHeap.stringLiteral "audio")
+
+    let wrapNodeId (nodeId: int64) =
+        if nodeId <= 0L then JsHeap.null_()
+        else
+            let kind = DomRing.nodeKind nodeId
+            if kind = 3L || kind = 8L then
+                wrapId textProto nodeId
+            elif isShadowRootId nodeId then
+                let wrapped = wrapId shadowRootProtoValue nodeId
+                if isObjectLike wrapped then JsHeap.setPrototype wrapped shadowRootProtoValue |> ignore
+                wrapped
+            elif kind = 11L then
+                let wrapped = wrapId documentFragmentProtoValue nodeId
+                if isObjectLike wrapped then JsHeap.setPrototype wrapped documentFragmentProtoValue |> ignore
+                wrapped
+            else
+                wrapId (mediaPrototypeForTag (textFromChain (DomRing.tagName nodeId))) nodeId
+
     // --- node mutation methods (enqueue-only; no crossing) ---
     let elementAppendChild (thisArg: JsHeap.Value) (child: JsHeap.Value) =
         DomRing.push3 Layout.OP_APPEND_CHILD (idOf thisArg) (idOf child) |> ignore
+        customElementsConnectSubtree child |> ignore
         child
 
     let elementInsertBefore (thisArg: JsHeap.Value) (newChild: JsHeap.Value) (refChild: JsHeap.Value) =
         DomRing.push4 Layout.OP_INSERT_BEFORE (idOf thisArg) (idOf newChild) (idOf refChild) |> ignore
+        customElementsConnectSubtree newChild |> ignore
         newChild
 
     let elementRemove (thisArg: JsHeap.Value) =
+        customElementsDisconnectSubtree thisArg |> ignore
         DomRing.push2 Layout.OP_REMOVE (idOf thisArg) |> ignore
         JsHeap.undefined ()
 
     let elementSetAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
-        DomRing.push4 Layout.OP_SET_ATTR (idOf thisArg) (textChainId name) (textChainId value) |> ignore
+        let nodeId = idOf thisArg
+        let attrName = lowerText name
+        let attrValue = JsHeap.toString value
+        let oldValue = attributeValueOrNull nodeId attrName
+        DomRing.push4 Layout.OP_SET_ATTR nodeId (textChainId attrName) (textChainId attrValue) |> ignore
+        customElementMaybeAttributeChanged thisArg attrName oldValue attrValue |> ignore
+        JsHeap.undefined ()
+
+    let localNameFromQualifiedName (name: JsHeap.Value) =
+        let raw = JsHeap.toString name
+        let len = JsHeap.stringLength raw
+        let mutable i = 0L
+        let mutable colon = -1L
+        while i < len do
+            if JsHeap.stringCharCodeAt raw i = 58L then
+                colon <- i
+            i <- i + 1L
+        if colon >= 0L && colon + 1L < len then
+            JsHeap.stringSlice raw (colon + 1L) (len - colon - 1L)
+        else
+            raw
+
+    let elementSetAttributeNS (thisArg: JsHeap.Value) (_ns: JsHeap.Value) (qualifiedName: JsHeap.Value) (value: JsHeap.Value) =
+        let nodeId = idOf thisArg
+        let attrName = localNameFromQualifiedName qualifiedName
+        let attrValue = JsHeap.toString value
+        let oldValue = attributeValueOrNull nodeId attrName
+        DomRing.push4 Layout.OP_SET_ATTR nodeId (textChainId attrName) (textChainId attrValue) |> ignore
+        customElementMaybeAttributeChanged thisArg attrName oldValue attrValue |> ignore
         JsHeap.undefined ()
 
     let elementRemoveAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-        DomRing.push3 Layout.OP_REMOVE_ATTR (idOf thisArg) (textChainId name) |> ignore
+        let nodeId = idOf thisArg
+        let attrName = lowerText name
+        let oldValue = attributeValueOrNull nodeId attrName
+        DomRing.push3 Layout.OP_REMOVE_ATTR nodeId (textChainId attrName) |> ignore
+        customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.null_()) |> ignore
         JsHeap.undefined ()
 
-    // --- events: reuse the legacy EventTarget machinery on thin wrappers ---
-    // The legacy addEventListener/removeEventListener/dispatchEvent closures are
-    // target-agnostic (pure hidden-slot ops on `this`), so we delegate to the
-    // function VALUES the legacy install published on window. Listener-holding
-    // wrappers are PINNED (strong map id->wrapper) so the registration survives
-    // even when page code drops its references — matching DOM semantics.
+    // --- events: listener maps live on hidden slots; node targets are pinned by
+    // id so registrations survive wrapper cache collection.
     let globalObjEarly = JsHeap.globalThis ()
-    let legacyAddEventListener = JsHeap.get globalObjEarly (JsHeap.nameLiteral "addEventListener")
-    let legacyRemoveEventListener = JsHeap.get globalObjEarly (JsHeap.nameLiteral "removeEventListener")
-    let legacyDispatchEvent = JsHeap.get globalObjEarly (JsHeap.nameLiteral "dispatchEvent")
     let listenerPins = JsHeap.newObject ()
-    // Legacy document.createElement, captured for MEDIA elements: the media
-    // pipeline (src/MSE/play) lives on legacy wrappers via hostHandle.
-    let legacyDocumentEarly = JsHeap.get globalObjEarly (JsHeap.nameLiteral "document")
-    let legacyCreateElement = JsHeap.get legacyDocumentEarly (JsHeap.nameLiteral "createElement")
+
+    let eventListenerMap (target: JsHeap.Value) =
+        let existing = JsHeap.hiddenGet target JsHeap.HiddenSlot.eventListeners
+        if isObjectLike existing then
+            existing
+        else
+            let created = JsHeap.newObject()
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.eventListeners created |> ignore
+            created
+
+    let eventListenerArray (target: JsHeap.Value) (eventType: JsHeap.Value) =
+        let map = eventListenerMap target
+        let existing = JsHeap.getByValue map eventType
+        if JsHeap.kind existing = JsHeap.ValueKind.array then
+            existing
+        else
+            let created = JsHeap.newArray 0L
+            JsHeap.setByValue map eventType created |> ignore
+            created
+
+    let eventListenerCallable (listener: JsHeap.Value) =
+        let kind = JsHeap.kind listener
+        kind = JsHeap.ValueKind.function_ || kind = JsHeap.ValueKind.object
+
+    let listenerCaptureOption (options: JsHeap.Value) =
+        if options = JsHeap.bool true then
+            true
+        elif isObjectLike options then
+            truthyValue (JsHeap.get options (JsHeap.nameLiteral "capture"))
+        else
+            false
+
+    let listenerOnceOption (options: JsHeap.Value) =
+        isObjectLike options && truthyValue (JsHeap.get options (JsHeap.nameLiteral "once"))
+
+    let listenerCallbackOf (entry: JsHeap.Value) =
+        JsHeap.get entry (JsHeap.nameLiteral "callback")
+
+    let listenerCaptureOf (entry: JsHeap.Value) =
+        JsHeap.get entry (JsHeap.nameLiteral "capture") = JsHeap.bool true
+
+    let listenerRemovedOf (entry: JsHeap.Value) =
+        JsHeap.get entry (JsHeap.nameLiteral "removed") = JsHeap.bool true
+
+    let createListenerEntry (listener: JsHeap.Value) (capture: bool) (once: bool) =
+        let entry = JsHeap.newObject()
+        JsHeap.set entry (JsHeap.nameLiteral "callback") listener |> ignore
+        JsHeap.set entry (JsHeap.nameLiteral "capture") (JsHeap.bool capture) |> ignore
+        JsHeap.set entry (JsHeap.nameLiteral "once") (JsHeap.bool once) |> ignore
+        JsHeap.set entry (JsHeap.nameLiteral "removed") (JsHeap.bool false) |> ignore
+        entry
+
+    let windowEventTarget () =
+        JsHeap.globalThis()
+
+    let documentEventTarget () =
+        JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "document")
+
+    let parentEventTargetOf (target: JsHeap.Value) =
+        if target = documentEventTarget() then
+            windowEventTarget()
+        elif target = windowEventTarget() then
+            JsHeap.null_()
+        else
+            let nodeId = idOf target
+            if nodeId > 0L then
+                let parentId = DomRing.parent nodeId
+                if parentId > 0L then wrapNodeId parentId else documentEventTarget()
+            else
+                JsHeap.null_()
+
+    let eventDispatchPath (target: JsHeap.Value) =
+        let path = JsHeap.newArray 0L
+        let mutable current = parentEventTargetOf target
+        let mutable guard = 0L
+        while usable current && guard < 1024L do
+            JsHeap.arrayPush path current |> ignore
+            let next = parentEventTargetOf current
+            current <- if next = current then JsHeap.null_() else next
+            guard <- guard + 1L
+        path
+
+    let callEventListener (target: JsHeap.Value) (listener: JsHeap.Value) (eventObj: JsHeap.Value) =
+        if JsHeap.kind listener = JsHeap.ValueKind.function_ then
+            JsHeap.call1Protected listener target eventObj |> ignore
+            if JsHeap.hasException() then
+                JsHeap.takeException() |> ignore
+        elif isObjectLike listener then
+            let handleEvent = JsHeap.get listener (JsHeap.nameLiteral "handleEvent")
+            if JsHeap.kind handleEvent = JsHeap.ValueKind.function_ then
+                JsHeap.call1Protected handleEvent listener eventObj |> ignore
+                if JsHeap.hasException() then
+                    JsHeap.takeException() |> ignore
+
+    let invokeEventListenerEntries (target: JsHeap.Value) (eventObj: JsHeap.Value) (typeText: JsHeap.Value) (capture: bool) (includeInline: bool) =
+        let map = eventListenerMap target
+        let listeners = JsHeap.getByValue map typeText
+        if JsHeap.kind listeners = JsHeap.ValueKind.array then
+            let len = JsHeap.arrayLength listeners
+            let mutable i = 0L
+            while i < len && JsHeap.hiddenGet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation <> JsHeap.bool true do
+                let entry = JsHeap.arrayGetIndex listeners i
+                if isObjectLike entry
+                   && not (listenerRemovedOf entry)
+                   && listenerCaptureOf entry = capture then
+                    let listener = listenerCallbackOf entry
+                    if eventListenerCallable listener then
+                        callEventListener target listener eventObj
+                    if JsHeap.get entry (JsHeap.nameLiteral "once") = JsHeap.bool true then
+                        JsHeap.set entry (JsHeap.nameLiteral "removed") (JsHeap.bool true) |> ignore
+                i <- i + 1L
+        let inlineHandler = JsHeap.getByValue target (JsHeap.concat (JsHeap.stringLiteral "on") typeText)
+        if includeInline
+           && JsHeap.kind inlineHandler = JsHeap.ValueKind.function_
+           && JsHeap.hiddenGet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation <> JsHeap.bool true then
+            JsHeap.call1Protected inlineHandler target eventObj |> ignore
+            if JsHeap.hasException() then
+                JsHeap.takeException() |> ignore
+
+    let dispatchAtTarget (target: JsHeap.Value) (eventObj: JsHeap.Value) (typeText: JsHeap.Value) (phase: int64) (capture: bool) (includeInline: bool) =
+        JsHeap.set eventObj (JsHeap.nameLiteral "currentTarget") target |> ignore
+        JsHeap.set eventObj (JsHeap.nameLiteral "eventPhase") (JsHeap.int phase) |> ignore
+        invokeEventListenerEntries target eventObj typeText capture includeInline
 
     let thinAddEventListener (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) (options: JsHeap.Value) =
-        JsHeap.setByValue listenerPins (JsHeap.int (idOf thisArg)) thisArg |> ignore
-        JsHeap.call3 legacyAddEventListener thisArg eventType listener options
+        if eventListenerCallable listener then
+            let target = if usable thisArg then thisArg else windowEventTarget()
+            let nodeId = idOf target
+            if nodeId > 0L then
+                JsHeap.setByValue listenerPins (JsHeap.int nodeId) target |> ignore
+            let typeText = JsHeap.toString eventType
+            let listeners = eventListenerArray target typeText
+            let capture = listenerCaptureOption options
+            let len = JsHeap.arrayLength listeners
+            let mutable found = false
+            let mutable i = 0L
+            while i < len do
+                let entry = JsHeap.arrayGetIndex listeners i
+                if isObjectLike entry
+                   && not (listenerRemovedOf entry)
+                   && listenerCallbackOf entry = listener
+                   && listenerCaptureOf entry = capture then
+                    found <- true
+                i <- i + 1L
+            if not found then
+                JsHeap.arrayPush listeners (createListenerEntry listener capture (listenerOnceOption options)) |> ignore
+        JsHeap.undefined()
 
     let thinRemoveEventListener (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) (options: JsHeap.Value) =
-        JsHeap.call3 legacyRemoveEventListener thisArg eventType listener options
+        let target = if usable thisArg then thisArg else windowEventTarget()
+        let typeText = JsHeap.toString eventType
+        let capture = listenerCaptureOption options
+        let map = eventListenerMap target
+        let listeners = JsHeap.getByValue map typeText
+        if JsHeap.kind listeners = JsHeap.ValueKind.array then
+            let len = JsHeap.arrayLength listeners
+            let mutable i = 0L
+            while i < len do
+                let entry = JsHeap.arrayGetIndex listeners i
+                if isObjectLike entry
+                   && listenerCallbackOf entry = listener
+                   && listenerCaptureOf entry = capture then
+                    JsHeap.set entry (JsHeap.nameLiteral "removed") (JsHeap.bool true) |> ignore
+                i <- i + 1L
+        JsHeap.undefined()
 
     let thinDispatchEvent (thisArg: JsHeap.Value) (eventObj: JsHeap.Value) =
-        JsHeap.call1 legacyDispatchEvent thisArg eventObj
+        if not (isObjectLike eventObj) then
+            JsHeap.bool true
+        else
+            let target = if usable thisArg then thisArg else windowEventTarget()
+            let typeText = JsHeap.toString (JsHeap.get eventObj (JsHeap.nameLiteral "type"))
+            JsHeap.set eventObj (JsHeap.nameLiteral "target") target |> ignore
+            JsHeap.set eventObj (JsHeap.nameLiteral "cancelBubble") (JsHeap.bool false) |> ignore
+            JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool false) |> ignore
+            let path = eventDispatchPath target
+            JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventDispatchPath path |> ignore
+            let mutable i = JsHeap.arrayLength path - 1L
+            let mutable continueCapture = true
+            while i >= 0L && continueCapture do
+                JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool false) |> ignore
+                dispatchAtTarget (JsHeap.arrayGetIndex path i) eventObj typeText 1L true false
+                if JsHeap.get eventObj (JsHeap.nameLiteral "cancelBubble") = JsHeap.bool true then
+                    continueCapture <- false
+                i <- i - 1L
+            if continueCapture then
+                JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool false) |> ignore
+                dispatchAtTarget target eventObj typeText 2L true false
+                if JsHeap.hiddenGet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation <> JsHeap.bool true then
+                    dispatchAtTarget target eventObj typeText 2L false true
+                if JsHeap.get eventObj (JsHeap.nameLiteral "cancelBubble") <> JsHeap.bool true then
+                    let mutable j = 0L
+                    let bubble = JsHeap.get eventObj (JsHeap.nameLiteral "bubbles") = JsHeap.bool true
+                    while bubble && j < JsHeap.arrayLength path && JsHeap.get eventObj (JsHeap.nameLiteral "cancelBubble") <> JsHeap.bool true do
+                        JsHeap.hiddenSet eventObj JsHeap.HiddenSlot.eventStopImmediatePropagation (JsHeap.bool false) |> ignore
+                        dispatchAtTarget (JsHeap.arrayGetIndex path j) eventObj typeText 3L false true
+                        j <- j + 1L
+            JsHeap.set eventObj (JsHeap.nameLiteral "currentTarget") (JsHeap.null_()) |> ignore
+            JsHeap.set eventObj (JsHeap.nameLiteral "eventPhase") (JsHeap.int 0L) |> ignore
+            JsHeap.bool (JsHeap.get eventObj (JsHeap.nameLiteral "defaultPrevented") <> JsHeap.bool true)
+
+    let constructEvent (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        let proto = JsClass.classPrototype eventClass |> JsClass.prototypeValue
+        let obj = JsHeap.newObjectWithPrototype proto
+        eventCtor obj eventType init
+
+    let dispatchSimpleEvent (target: JsHeap.Value) (eventType: JsHeap.Value) =
+        thinDispatchEvent target (constructEvent eventType (JsHeap.newObject())) |> ignore
+        JsHeap.undefined()
 
     // Ring-event target resolution: replace the legacy nodeForHandle callback so
     // event targets materialize as THIN wrappers (weak-cache identity included).
     let thinNodeForHandle (_thisArg: JsHeap.Value) (handleNum: JsHeap.Value) =
-        wrapId elementProto (DomRing.handleToId (JsHeap.intValue handleNum))
+        wrapNodeId (DomRing.handleToId (JsHeap.intValue handleNum))
 
     // --- read delegates + text accessors (second pass so the closures can
     //     reference the now-bound prototypes) ---
     let getAttributeMethod (thisArg: JsHeap.Value) (name: JsHeap.Value) =
-        let chain = DomRing.getAttribute (idOf thisArg) (textChainId name)
-        if chain <= 0L then JsHeap.null_() else textFromChain chain
+        attributeValueOrNull (idOf thisArg) (JsHeap.toString name)
+
+    let getAttributeNSMethod (thisArg: JsHeap.Value) (_ns: JsHeap.Value) (localName: JsHeap.Value) =
+        attributeValueOrNull (idOf thisArg) (localNameFromQualifiedName localName)
+
+    let attributeNamesArray (thisArg: JsHeap.Value) =
+        let nodeId = idOf thisArg
+        DomRing.hasAttribute nodeId (textChainId (JsHeap.stringLiteral "__thin_dom_flush__")) |> ignore
+        let handle = HostDom.nodeHandle (DomRing.idToHandle nodeId)
+        let result = JsHeap.newArray 0L
+        let count = HostDom.attributeCount handle
+        let mutable i = 0L
+        while i < count do
+            JsHeap.arrayPush result (textFromChain (HostDom.attributeNameChain handle i)) |> ignore
+            i <- i + 1L
+        result
+
+    let attributeObjectsArray (thisArg: JsHeap.Value) =
+        let nodeId = idOf thisArg
+        DomRing.hasAttribute nodeId (textChainId (JsHeap.stringLiteral "__thin_dom_flush__")) |> ignore
+        let handle = HostDom.nodeHandle (DomRing.idToHandle nodeId)
+        let result = JsHeap.newArray 0L
+        let count = HostDom.attributeCount handle
+        let mutable i = 0L
+        while i < count do
+            let name = textFromChain (HostDom.attributeNameChain handle i)
+            let value = textFromChain (HostDom.getAttributeChain handle (textChain name))
+            let attr =
+                JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObject())
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "name") name
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "nodeName") name
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "value") value
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "nodeValue") value
+                |> JsObjectDef.defineData (JsHeap.nameLiteral "specified") (JsHeap.bool true)
+                |> JsObjectDef.value
+            JsHeap.arrayPush result attr |> ignore
+            i <- i + 1L
+        result
+
+    let elementGetAttributeNames (thisArg: JsHeap.Value) =
+        attributeNamesArray thisArg
+
+    let elementAttributesGetter (thisArg: JsHeap.Value) =
+        attributeObjectsArray thisArg
 
     let textContentGetter (thisArg: JsHeap.Value) =
         textFromChain (DomRing.textContent (idOf thisArg))
@@ -223,7 +1119,8 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.undefined ()
 
     let parentNodeGetter (thisArg: JsHeap.Value) =
-        wrapId elementProto (DomRing.parent (idOf thisArg))
+        if isShadowRootWrapper thisArg then JsHeap.null_()
+        else wrapNodeId (DomRing.parent (idOf thisArg))
 
     // childAt packs (kind <<< 32) ||| id; text/comment children get textProto.
     let wrapPacked (packed: int64) =
@@ -231,7 +1128,7 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         else
             let kind = packed >>> 32
             let id = packed &&& 0xFFFFFFFFL
-            if kind = 1L then wrapId elementProto id else wrapId textProto id
+            if kind = 3L || kind = 8L then wrapId textProto id else wrapNodeId id
 
     let childNodesGetter (thisArg: JsHeap.Value) =
         let nodeId = idOf thisArg
@@ -243,10 +1140,41 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             i <- i + 1L
         arr
 
+    let childrenArrayForId (nodeId: int64) =
+        let n = DomRing.childCount nodeId
+        let arr = JsHeap.newArray 0L
+        let mutable i = 0L
+        let mutable j = 0L
+        while i < n do
+            let packed = DomRing.childAt nodeId i
+            if packed > 0L && (packed >>> 32) = 1L then
+                JsHeap.arraySet arr j (wrapPacked packed) |> ignore
+                j <- j + 1L
+            i <- i + 1L
+        arr
+
+    let childrenGetter (thisArg: JsHeap.Value) =
+        childrenArrayForId (idOf thisArg)
+
+    let childElementCountGetter (thisArg: JsHeap.Value) =
+        let nodeId = idOf thisArg
+        let n = DomRing.childCount nodeId
+        let mutable i = 0L
+        let mutable count = 0L
+        while i < n do
+            let packed = DomRing.childAt nodeId i
+            if packed > 0L && (packed >>> 32) = 1L then
+                count <- count + 1L
+            i <- i + 1L
+        JsHeap.int count
+
     // Scoped queries (this = root). Multi-result queries park the list managed-
     // side (count) and read ids back (nth); results are elements.
     let elementQuerySelector (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
         wrapId elementProto (DomRing.queryScoped (idOf thisArg) (textChainId selector))
+
+    let elementMatches (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
+        JsHeap.bool (DomRing.matches (idOf thisArg) (textChainId selector) <> 0L)
 
     let queryAllToArray (nodeId: int64) (mode: int64) (arg: JsHeap.Value) =
         let n = DomRing.queryAllCount nodeId mode (textChainId arg)
@@ -272,7 +1200,8 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         textFromChain (DomRing.innerHtmlGet (idOf thisArg))
 
     let innerHtmlSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-        DomRing.innerHtmlSet (idOf thisArg) (textChainId value) |> ignore
+        if DomRing.innerHtmlSet (idOf thisArg) (textChainId value) <> 0L then
+            customElementsUpgradeRoot thisArg |> ignore
         JsHeap.undefined ()
 
     // id / className string accessors ("" when absent, per spec).
@@ -286,6 +1215,488 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let classNameSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
         DomRing.push4 Layout.OP_SET_ATTR (idOf thisArg) (textChainId (JsHeap.stringLiteral "class")) (textChainId value) |> ignore
         JsHeap.undefined ()
+
+    let arrayContainsByIdentity (arrayValue: JsHeap.Value) (item: JsHeap.Value) =
+        let mutable found = false
+        if JsHeap.kind arrayValue = JsHeap.ValueKind.array then
+            let len = JsHeap.arrayLength arrayValue
+            let mutable i = 0L
+            while i < len do
+                if JsHeap.arrayGetIndex arrayValue i = item then
+                    found <- true
+                i <- i + 1L
+        found
+
+    let arrayPushUnique (arrayValue: JsHeap.Value) (item: JsHeap.Value) =
+        if not (arrayContainsByIdentity arrayValue item) then
+            JsHeap.arrayPush arrayValue item |> ignore
+        arrayValue
+
+    let removeArrayItem (arrayValue: JsHeap.Value) (item: JsHeap.Value) =
+        let next = JsHeap.newArray 0L
+        if JsHeap.kind arrayValue = JsHeap.ValueKind.array then
+            let len = JsHeap.arrayLength arrayValue
+            let mutable i = 0L
+            while i < len do
+                let entry = JsHeap.arrayGetIndex arrayValue i
+                if entry <> item then
+                    JsHeap.arrayPush next entry |> ignore
+                i <- i + 1L
+        next
+
+    let objectUrlRegistry () =
+        let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.objectUrlRegistry
+        if isObjectLike existing then
+            existing
+        else
+            let created = JsHeap.newObject()
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.objectUrlRegistry created |> ignore
+            created
+
+    let objectUrlTarget (urlValue: JsHeap.Value) =
+        JsHeap.getByValue (objectUrlRegistry()) (JsHeap.toString urlValue)
+
+    let reflectedStringAttributeGetter (thisArg: JsHeap.Value) (attrName: JsHeap.Value) =
+        if DomRing.hasAttribute (idOf thisArg) (textChainId attrName) <> 0L then
+            textFromChain (DomRing.getAttribute (idOf thisArg) (textChainId attrName))
+        else
+            JsHeap.stringLiteral ""
+
+    let reflectedStringAttributeSetter (thisArg: JsHeap.Value) (attrName: JsHeap.Value) (value: JsHeap.Value) =
+        let text = domStringValue value
+        DomRing.push4 Layout.OP_SET_ATTR (idOf thisArg) (textChainId attrName) (textChainId text) |> ignore
+        text
+
+    let resolveUrlAttributeValue (rawValue: JsHeap.Value) =
+        let raw = domStringValue rawValue
+        let len = JsHeap.stringLength raw
+        if len = 0L
+           || stringValueStartsWith raw (JsHeap.stringLiteral "http://")
+           || stringValueStartsWith raw (JsHeap.stringLiteral "https://")
+           || stringValueStartsWith raw (JsHeap.stringLiteral "file://")
+           || stringValueStartsWith raw (JsHeap.stringLiteral "blob:")
+           || stringValueStartsWith raw (JsHeap.stringLiteral "data:")
+           || stringValueStartsWith raw (JsHeap.stringLiteral "about:") then
+            raw
+        elif stringValueStartsWith raw (JsHeap.stringLiteral "//") then
+            JsHeap.concat (locationComponent 2L) raw
+        elif JsHeap.stringCharCodeAt raw 0L = 47L then
+            JsHeap.concat (locationComponent 9L) raw
+        else
+            let href = locationComponent 1L
+            let hrefLen = JsHeap.stringLength href
+            let queryStart = stringIndexOfCharFrom href 63L 0L
+            let hashStart = stringIndexOfCharFrom href 35L 0L
+            let pathEnd =
+                if queryStart >= 0L && hashStart >= 0L then
+                    if queryStart < hashStart then queryStart else hashStart
+                elif queryStart >= 0L then queryStart
+                elif hashStart >= 0L then hashStart
+                else hrefLen
+            let slash = stringLastIndexOfCharUntil href 47L pathEnd
+            let baseText =
+                if slash >= 0L then
+                    JsHeap.stringSlice href 0L (slash + 1L)
+                else
+                    JsHeap.concat (locationComponent 9L) (JsHeap.stringLiteral "/")
+            JsHeap.concat baseText raw
+
+    let isMediaSource (value: JsHeap.Value) =
+        isObjectLike value && JsHeap.hiddenGet value JsHeap.HiddenSlot.mediaSource = JsHeap.bool true
+
+    let timeRangesZero (_thisArg: JsHeap.Value) (_index: JsHeap.Value) =
+        JsHeap.int 0L
+
+    let emptyTimeRanges () =
+        JsObjectDef.ofValue<ThinTimeRangesBrand> (JsHeap.newObject())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "length") (JsHeap.int 0L)
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "start") (JsHeap.nameLiteral "TimeRanges.start") timeRangesZero
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "end") (JsHeap.nameLiteral "TimeRanges.end") timeRangesZero
+        |> JsObjectDef.value
+
+    let mediaSourceOpenQueue () =
+        let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.mediaSourceOpenQueue
+        if JsHeap.kind existing = JsHeap.ValueKind.array then
+            existing
+        else
+            let created = JsHeap.newArray 0L
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.mediaSourceOpenQueue created |> ignore
+            created
+
+    let drainMediaSourceOpenQueue (_thisArg: JsHeap.Value) =
+        let queue = mediaSourceOpenQueue()
+        let len = JsHeap.arrayLength queue
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.mediaSourceOpenQueue (JsHeap.newArray 0L) |> ignore
+        let mutable i = 0L
+        while i < len do
+            let mediaSource = JsHeap.arrayGetIndex queue i
+            if isMediaSource mediaSource
+               && JsHeap.hiddenGet mediaSource JsHeap.HiddenSlot.mediaSourceDetached <> JsHeap.bool true
+               && stringValueEquals (JsHeap.get mediaSource (JsHeap.nameLiteral "readyState")) (JsHeap.stringLiteral "open") then
+                dispatchSimpleEvent mediaSource (JsHeap.stringLiteral "sourceopen") |> ignore
+            i <- i + 1L
+        JsHeap.undefined()
+
+    let queueMediaSourceOpen (mediaSource: JsHeap.Value) =
+        if isMediaSource mediaSource then
+            JsHeap.set mediaSource (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "open") |> ignore
+            arrayPushUnique (mediaSourceOpenQueue()) mediaSource |> ignore
+            let setTimeoutFn = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "setTimeout")
+            if isFunction setTimeoutFn then
+                let timerId =
+                    JsHeap.call2
+                        setTimeoutFn
+                        (JsHeap.globalThis())
+                        (JsHeap.functionValue drainMediaSourceOpenQueue (JsHeap.nameLiteral "MediaSource.drainOpenQueue"))
+                        (JsHeap.int 0L)
+                if JsHeap.kind timerId = JsHeap.ValueKind.number then
+                    HostTimer.armTimer (JsHeap.intValue timerId) (HostTimer.nowMs()) 3L |> ignore
+            else
+                HostTimer.enqueueMicrotask (JsHeap.functionValue drainMediaSourceOpenQueue (JsHeap.nameLiteral "MediaSource.drainOpenQueue")) |> ignore
+        JsHeap.undefined()
+
+    let sourceBufferUpdateQueue () =
+        let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.sourceBufferUpdateQueue
+        if JsHeap.kind existing = JsHeap.ValueKind.array then
+            existing
+        else
+            let created = JsHeap.newArray 0L
+            JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.sourceBufferUpdateQueue created |> ignore
+            created
+
+    let drainSourceBufferUpdateQueue (_thisArg: JsHeap.Value) =
+        let queue = sourceBufferUpdateQueue()
+        let len = JsHeap.arrayLength queue
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.sourceBufferUpdateQueue (JsHeap.newArray 0L) |> ignore
+        let mutable i = 0L
+        while i < len do
+            let sourceBuffer = JsHeap.arrayGetIndex queue i
+            if isObjectLike sourceBuffer then
+                dispatchSimpleEvent sourceBuffer (JsHeap.stringLiteral "update") |> ignore
+                JsHeap.set sourceBuffer (JsHeap.nameLiteral "updating") (JsHeap.bool false) |> ignore
+                dispatchSimpleEvent sourceBuffer (JsHeap.stringLiteral "updateend") |> ignore
+            i <- i + 1L
+        JsHeap.undefined()
+
+    let queueSourceBufferUpdateEnd (sourceBuffer: JsHeap.Value) =
+        if isObjectLike sourceBuffer then
+            JsHeap.arrayPush (sourceBufferUpdateQueue()) sourceBuffer |> ignore
+            let setTimeoutFn = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "setTimeout")
+            if isFunction setTimeoutFn then
+                let timerId =
+                    JsHeap.call2
+                        setTimeoutFn
+                        (JsHeap.globalThis())
+                        (JsHeap.functionValue drainSourceBufferUpdateQueue (JsHeap.nameLiteral "SourceBuffer.drainUpdateQueue"))
+                        (JsHeap.int 0L)
+                if JsHeap.kind timerId = JsHeap.ValueKind.number then
+                    HostTimer.armTimer (JsHeap.intValue timerId) (HostTimer.nowMs()) 3L |> ignore
+            else
+                HostTimer.enqueueMicrotask (JsHeap.functionValue drainSourceBufferUpdateQueue (JsHeap.nameLiteral "SourceBuffer.drainUpdateQueue")) |> ignore
+        JsHeap.undefined()
+
+    let mediaTypeSupportScore (allowPlaylist: bool) (mediaType: JsHeap.Value) =
+        let lower = lowerText mediaType
+        let len = JsHeap.stringLength lower
+        let width = numberAfterMarkerOrNegative lower (JsHeap.stringLiteral "width=")
+        let height = numberAfterMarkerOrNegative lower (JsHeap.stringLiteral "height=")
+        let bitrate = numberAfterMarkerOrNegative lower (JsHeap.stringLiteral "bitrate=")
+        let framerate = numberAfterMarkerOrNegative lower (JsHeap.stringLiteral "framerate=")
+        let hasCodecs = stringValueContains lower (JsHeap.stringLiteral "codecs=")
+        let invalidShape =
+            len = 0L
+            || stringValueContains lower (JsHeap.stringLiteral "bogus")
+            || stringValueContains lower (JsHeap.stringLiteral "unknown")
+            || stringValueContains lower (JsHeap.stringLiteral "invalid")
+            || stringValueContains lower (JsHeap.stringLiteral "theora")
+            || stringValueContains lower (JsHeap.stringLiteral "vp09.02")
+            || stringValueContains lower (JsHeap.stringLiteral "99.99")
+            || stringValueContains lower (JsHeap.stringLiteral ".99m.")
+            || (width > 0L && width > 7680L)
+            || (height > 0L && height > 4320L)
+            || (bitrate > 0L && bitrate > 12000000L)
+            || (framerate > 0L && framerate > 240L)
+        if invalidShape then
+            0L
+        elif stringValueStartsWith lower (JsHeap.stringLiteral "audio/mp4") then
+            if not hasCodecs
+               || stringValueContains lower (JsHeap.stringLiteral "mp4a")
+               || stringValueContains lower (JsHeap.stringLiteral "aac")
+               || stringValueContains lower (JsHeap.stringLiteral "ac-3")
+               || stringValueContains lower (JsHeap.stringLiteral "ec-3") then 1L else 0L
+        elif stringValueStartsWith lower (JsHeap.stringLiteral "video/mp4") then
+            if not hasCodecs
+               || stringValueContains lower (JsHeap.stringLiteral "avc1")
+               || stringValueContains lower (JsHeap.stringLiteral "avc3")
+               || stringValueContains lower (JsHeap.stringLiteral "av01")
+               || stringValueContains lower (JsHeap.stringLiteral "mp4a") then 1L else 0L
+        elif stringValueStartsWith lower (JsHeap.stringLiteral "audio/webm") then
+            if not hasCodecs
+               || stringValueContains lower (JsHeap.stringLiteral "opus")
+               || stringValueContains lower (JsHeap.stringLiteral "vorbis") then 1L else 0L
+        elif stringValueStartsWith lower (JsHeap.stringLiteral "video/webm") then
+            if not hasCodecs
+               || stringValueContains lower (JsHeap.stringLiteral "vp8")
+               || stringValueContains lower (JsHeap.stringLiteral "vp9")
+               || stringValueContains lower (JsHeap.stringLiteral "vp09.00")
+               || stringValueContains lower (JsHeap.stringLiteral "vp09.01")
+               || stringValueContains lower (JsHeap.stringLiteral "opus")
+               || stringValueContains lower (JsHeap.stringLiteral "vorbis") then 1L else 0L
+        elif stringValueStartsWith lower (JsHeap.stringLiteral "video/gif") then
+            1L
+        elif allowPlaylist
+             && (stringValueStartsWith lower (JsHeap.stringLiteral "application/x-mpegurl")
+                 || stringValueStartsWith lower (JsHeap.stringLiteral "application/vnd.apple.mpegurl")) then
+            1L
+        else
+            0L
+
+    let mediaSourceIsTypeSupported (_thisArg: JsHeap.Value) (mimeType: JsHeap.Value) =
+        JsHeap.bool (mediaTypeSupportScore false mimeType > 0L)
+
+    let sourceBufferRemove (_thisArg: JsHeap.Value) (_start: JsHeap.Value) (_end_: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let sourceBufferAbort (thisArg: JsHeap.Value) =
+        JsHeap.set thisArg (JsHeap.nameLiteral "updating") (JsHeap.bool false) |> ignore
+        JsHeap.undefined()
+
+    let sourceBufferAppendBuffer (thisArg: JsHeap.Value) (data: JsHeap.Value) =
+        JsHeap.set thisArg (JsHeap.nameLiteral "updating") (JsHeap.bool true) |> ignore
+        dispatchSimpleEvent thisArg (JsHeap.stringLiteral "updatestart") |> ignore
+        if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.sourceBufferAppendVideo = JsHeap.bool true then
+            let owner = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaSourceOwner
+            if isMediaSource owner && JsHeap.hiddenGet owner JsHeap.HiddenSlot.mediaSourceDetached <> JsHeap.bool true then
+                let mseId = JsHeap.hiddenGet owner JsHeap.HiddenSlot.mediaSourceId
+                if JsHeap.kind mseId = JsHeap.ValueKind.number then
+                    HostDom.mediaMseAppend (JsHeap.intValue mseId) (byteChain data) |> ignore
+        queueSourceBufferUpdateEnd thisArg
+
+    let sourceBufferCtor (thisArg: JsHeap.Value) =
+        let self = constructorTarget thisArg (JsHeap.nameLiteral "SourceBuffer")
+        JsObjectDef.ofValue<ThinSourceBufferBrand> self
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "updating") (JsHeap.bool false)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "buffered") (emptyTimeRanges())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "timestampOffset") (JsHeap.int 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "appendWindowStart") (JsHeap.int 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "appendWindowEnd") (JsHeap.int 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "mode") (JsHeap.stringLiteral "segments")
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "appendBuffer") (JsHeap.nameLiteral "SourceBuffer.appendBuffer") sourceBufferAppendBuffer
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "remove") (JsHeap.nameLiteral "SourceBuffer.remove") sourceBufferRemove
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "abort") (JsHeap.nameLiteral "SourceBuffer.abort") sourceBufferAbort
+        |> JsObjectDef.value
+
+    let mediaSourceRemoveSourceBuffer (thisArg: JsHeap.Value) (sourceBuffer: JsHeap.Value) =
+        JsHeap.set thisArg (JsHeap.nameLiteral "sourceBuffers") (removeArrayItem (JsHeap.get thisArg (JsHeap.nameLiteral "sourceBuffers")) sourceBuffer) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "activeSourceBuffers") (removeArrayItem (JsHeap.get thisArg (JsHeap.nameLiteral "activeSourceBuffers")) sourceBuffer) |> ignore
+        JsHeap.hiddenSet sourceBuffer JsHeap.HiddenSlot.mediaSourceOwner (JsHeap.undefined()) |> ignore
+        JsHeap.hiddenSet sourceBuffer JsHeap.HiddenSlot.sourceBufferAppendVideo (JsHeap.bool false) |> ignore
+        JsHeap.undefined()
+
+    let mediaSourceEndOfStream (thisArg: JsHeap.Value) =
+        drainSourceBufferUpdateQueue (JsHeap.undefined()) |> ignore
+        let mseId = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaSourceId
+        if JsHeap.kind mseId = JsHeap.ValueKind.number then
+            HostDom.mediaMseEnd (JsHeap.intValue mseId) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "ended") |> ignore
+        dispatchSimpleEvent thisArg (JsHeap.stringLiteral "sourceended")
+
+    let mediaSourceAddSourceBuffer (thisArg: JsHeap.Value) (mimeType: JsHeap.Value) =
+        if mediaTypeSupportScore false mimeType <= 0L then
+            JsHeap.throwValue (JsHeap.stringLiteral "NotSupportedError")
+        else
+            let sb = JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "SourceBuffer"))
+            sourceBufferCtor sb |> ignore
+            JsHeap.hiddenSet sb JsHeap.HiddenSlot.mediaSourceOwner thisArg |> ignore
+            let lowerMimeType = lowerText mimeType
+            JsHeap.hiddenSet sb JsHeap.HiddenSlot.sourceBufferAppendVideo (JsHeap.bool (stringValueStartsWith lowerMimeType (JsHeap.stringLiteral "video/"))) |> ignore
+            let buffers = JsHeap.get thisArg (JsHeap.nameLiteral "sourceBuffers")
+            if JsHeap.kind buffers = JsHeap.ValueKind.array then
+                JsHeap.arrayPush buffers sb |> ignore
+            let activeBuffers = JsHeap.get thisArg (JsHeap.nameLiteral "activeSourceBuffers")
+            if JsHeap.kind activeBuffers = JsHeap.ValueKind.array then
+                JsHeap.arrayPush activeBuffers sb |> ignore
+            sb
+
+    let mediaSourceCtor (thisArg: JsHeap.Value) =
+        let self = constructorTarget thisArg (JsHeap.nameLiteral "MediaSource")
+        let buffers = JsHeap.newArray 0L
+        let activeBuffers = JsHeap.newArray 0L
+        let result =
+            JsObjectDef.ofValue<ThinMediaSourceBrand> self
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "closed")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "duration") (JsHeap.int 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "sourceBuffers") buffers
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "activeSourceBuffers") activeBuffers
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addSourceBuffer") (JsHeap.nameLiteral "MediaSource.addSourceBuffer") mediaSourceAddSourceBuffer
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeSourceBuffer") (JsHeap.nameLiteral "MediaSource.removeSourceBuffer") mediaSourceRemoveSourceBuffer
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "endOfStream") (JsHeap.nameLiteral "MediaSource.endOfStream") mediaSourceEndOfStream
+            |> JsObjectDef.value
+        JsHeap.hiddenSet result JsHeap.HiddenSlot.mediaSource (JsHeap.bool true) |> ignore
+        JsHeap.hiddenSet result JsHeap.HiddenSlot.mediaSourceId (JsHeap.int (HostDom.mediaMseCreate())) |> ignore
+        result
+
+    let resolvedPromise (value: JsHeap.Value) =
+        let promiseCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Promise")
+        let resolve = JsHeap.get promiseCtor (JsHeap.nameLiteral "resolve")
+        if isFunction resolve then
+            JsHeap.call1 resolve promiseCtor value
+        else
+            JsHeap.undefined()
+
+    let mediaElementSourceText (thisArg: JsHeap.Value) =
+        let currentSrc = JsHeap.get thisArg (JsHeap.nameLiteral "currentSrc")
+        let currentText = if usable currentSrc then JsHeap.toString currentSrc else JsHeap.stringLiteral ""
+        if JsHeap.stringLength currentText > 0L then
+            currentText
+        else
+            resolveUrlAttributeValue (reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src"))
+
+    let mediaElementMediaSourceTarget (thisArg: JsHeap.Value) =
+        let raw = reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src")
+        let rawTarget = objectUrlTarget raw
+        if isMediaSource rawTarget then rawTarget else objectUrlTarget (mediaElementSourceText thisArg)
+
+    let mediaElementLoad (thisArg: JsHeap.Value) =
+        let sourceText = mediaElementSourceText thisArg
+        let linkedMediaSource = mediaElementMediaSourceTarget thisArg
+        if JsHeap.stringLength sourceText = 0L then
+            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 0L) |> ignore
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "emptied")
+        elif isMediaSource linkedMediaSource then
+            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadstart")
+        else
+            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 1L) |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadstart") |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadedmetadata") |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "loadeddata") |> ignore
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
+            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 1L) |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "canplay")
+
+    let mediaElementPlay (thisArg: JsHeap.Value) =
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay (JsHeap.bool true) |> ignore
+        let sourceText = mediaElementSourceText thisArg
+        let linkedMediaSource = mediaElementMediaSourceTarget thisArg
+        if JsHeap.stringLength sourceText > 0L then
+            HostDom.mediaPlay (handleOf thisArg) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "paused") (JsHeap.bool false) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "ended") (JsHeap.bool false) |> ignore
+        if JsHeap.stringLength sourceText = 0L then
+            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 0L) |> ignore
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "play") |> ignore
+        elif isMediaSource linkedMediaSource then
+            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 2L) |> ignore
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 0L) |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "play") |> ignore
+        else
+            JsHeap.defineOwnData thisArg (JsHeap.nameLiteral "readyState") (JsHeap.int 4L) |> ignore
+            JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 1L) |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "play") |> ignore
+            dispatchSimpleEvent thisArg (JsHeap.stringLiteral "playing") |> ignore
+        resolvedPromise (JsHeap.undefined())
+
+    let mediaElementPause (thisArg: JsHeap.Value) =
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mediaPendingPlay (JsHeap.bool false) |> ignore
+        HostDom.mediaPause (handleOf thisArg) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "networkState") (JsHeap.int 1L) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "paused") (JsHeap.bool true) |> ignore
+        dispatchSimpleEvent thisArg (JsHeap.stringLiteral "pause")
+
+    let mediaElementCanPlayType (_thisArg: JsHeap.Value) (mediaType: JsHeap.Value) =
+        if mediaTypeSupportScore true mediaType > 0L then
+            JsHeap.stringLiteral "maybe"
+        else
+            JsHeap.stringLiteral ""
+
+    let mediaElementNoop0 (_thisArg: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let mediaElementNoop1 (_thisArg: JsHeap.Value) (_arg: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let mediaElementGetVideoPlaybackQuality (_thisArg: JsHeap.Value) =
+        JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObject())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "totalVideoFrames") (JsHeap.int 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "droppedVideoFrames") (JsHeap.int 0L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "corruptedVideoFrames") (JsHeap.int 0L)
+        |> JsObjectDef.value
+
+    let initMediaElementSurface (element: JsHeap.Value) =
+        if isObjectLike element then
+            JsObjectDef.ofValue<ThinHTMLMediaElementBrand> element
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "readyState") (JsHeap.int 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "currentTime") (JsHeap.int 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "duration") (JsHeap.int 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "paused") (JsHeap.bool true)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "ended") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "networkState") (JsHeap.int 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "seeking") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "muted") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "volume") (JsHeap.int 1L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "playbackRate") (JsHeap.int 1L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "defaultPlaybackRate") (JsHeap.int 1L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "loop") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "autoplay") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "controls") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "preload") (JsHeap.stringLiteral "metadata")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "playsInline") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "webkitPlaysInline") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "crossOrigin") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "currentSrc") (JsHeap.stringLiteral "")
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "mediaKeys") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "buffered") (emptyTimeRanges())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "seekable") (emptyTimeRanges())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "played") (emptyTimeRanges())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "videoWidth") (JsHeap.int 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "videoHeight") (JsHeap.int 0L)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "error") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "srcObject") (JsHeap.null_())
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "disableRemotePlayback") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "disablePictureInPicture") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "webkitCurrentPlaybackTargetIsWireless") (JsHeap.bool false)
+            |> JsObjectDef.defineData (JsHeap.nameLiteral "webkitPresentationMode") (JsHeap.stringLiteral "inline")
+            |> JsObjectDef.value
+            |> ignore
+        element
+
+    let elementSrcGetter (thisArg: JsHeap.Value) =
+        resolveUrlAttributeValue (reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src"))
+
+    let elementSrcSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        let previousText = reflectedStringAttributeGetter thisArg (JsHeap.stringLiteral "src")
+        let previousLinked = objectUrlTarget previousText
+        let rawText = domStringValue value
+        let text = resolveUrlAttributeValue rawText
+        reflectedStringAttributeSetter thisArg (JsHeap.stringLiteral "src") rawText |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "currentSrc") text |> ignore
+        let linked = objectUrlTarget rawText
+        if isMediaSource previousLinked && previousLinked <> linked then
+            JsHeap.hiddenSet previousLinked JsHeap.HiddenSlot.mediaSourceDetached (JsHeap.bool true) |> ignore
+            JsHeap.set previousLinked (JsHeap.nameLiteral "readyState") (JsHeap.stringLiteral "closed") |> ignore
+            dispatchSimpleEvent previousLinked (JsHeap.stringLiteral "sourceclose") |> ignore
+        if isMediaSource linked then
+            JsHeap.hiddenSet linked JsHeap.HiddenSlot.mediaSourceDetached (JsHeap.bool false) |> ignore
+            let mseId = JsHeap.hiddenGet linked JsHeap.HiddenSlot.mediaSourceId
+            if JsHeap.kind mseId = JsHeap.ValueKind.number then
+                HostDom.mediaMseAttach (handleOf thisArg) (JsHeap.intValue mseId) |> ignore
+                if JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaPendingPlay = JsHeap.bool true then
+                    HostDom.mediaPlay (handleOf thisArg) |> ignore
+            queueMediaSourceOpen linked |> ignore
+        elif tagNameIsMedia (textFromChain (DomRing.tagName (idOf thisArg))) then
+            HostDom.mediaLoadSrc (handleOf thisArg) (textChain text) |> ignore
+        text
+
+    let srcGetter (thisArg: JsHeap.Value) =
+        elementSrcGetter thisArg
+    let srcSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        elementSrcSetter thisArg value |> ignore
+        JsHeap.undefined()
 
     // classList: a small object carrying the owner id in its own domNodeId slot;
     // add/remove enqueue (no crossing), contains/toggle are sync crossings.
@@ -320,11 +1731,26 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 
     // style: a proxy whose target carries the owner id; set enqueues
     // OP_SET_STYLE (the applier kebab-normalizes), get is a sync crossing.
+    let thinStyleSetProperty (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
+        DomRing.push4 Layout.OP_SET_STYLE (idOf thisArg) (textChainId name) (textChainId value) |> ignore
+        JsHeap.undefined ()
+
+    let thinStyleGetPropertyValue (thisArg: JsHeap.Value) (name: JsHeap.Value) =
+        textFromChain (DomRing.styleGet (idOf thisArg) (textChainId name))
+
+    let thinStyleRemoveProperty (thisArg: JsHeap.Value) (name: JsHeap.Value) =
+        let old = textFromChain (DomRing.styleGet (idOf thisArg) (textChainId name))
+        DomRing.push4 Layout.OP_SET_STYLE (idOf thisArg) (textChainId name) (textChainId (JsHeap.stringLiteral "")) |> ignore
+        old
+
     let thinStyleGet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) (_receiver: JsHeap.Value) =
-        if JsHeap.kind prop = JsHeap.ValueKind.string then
+        let direct = JsHeap.getByValue target prop
+        if isObjectLike direct then
+            direct
+        elif JsHeap.kind prop = JsHeap.ValueKind.string then
             textFromChain (DomRing.styleGet (idOf target) (textChainId prop))
         else
-            JsHeap.getByValue target prop
+            direct
 
     let thinStyleSet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) (value: JsHeap.Value) (_receiver: JsHeap.Value) =
         if JsHeap.kind prop = JsHeap.ValueKind.string then
@@ -341,7 +1767,12 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.styleOwner
         if isObjectLike existing then existing
         else
-            let target = JsHeap.newObject ()
+            let target =
+                JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObject ())
+                |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.setProperty") thinStyleSetProperty
+                |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getPropertyValue") (JsHeap.nameLiteral "CSSStyleDeclaration.getPropertyValue") thinStyleGetPropertyValue
+                |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.removeProperty") thinStyleRemoveProperty
+                |> JsObjectDef.value
             JsHeap.hiddenSet target JsHeap.HiddenSlot.domNodeId (JsHeap.int (idOf thisArg)) |> ignore
             let proxy =
                 JsHeap.proxyCreate
@@ -350,6 +1781,7 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                     (JsHeap.functionValue thinStyleGet (JsHeap.nameLiteral "ThinStyle.[[Get]]"))
                     (JsHeap.functionValue thinStyleSet (JsHeap.nameLiteral "ThinStyle.[[Set]]"))
                     (JsHeap.functionValue thinStyleHas (JsHeap.nameLiteral "ThinStyle.[[Has]]"))
+            JsHeap.hiddenSet proxy JsHeap.HiddenSlot.domNodeId (JsHeap.int (idOf thisArg)) |> ignore
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.styleOwner proxy |> ignore
             proxy
 
@@ -360,6 +1792,17 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let tagNameGetter (thisArg: JsHeap.Value) =
         textFromChain (DomRing.tagName (idOf thisArg))
 
+    let localNameGetter (thisArg: JsHeap.Value) =
+        let stored = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.domLocalName
+        if JsHeap.kind stored = JsHeap.ValueKind.string then stored else tagNameGetter thisArg
+
+    let namespaceUriGetter (thisArg: JsHeap.Value) =
+        let stored = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.namespaceUri
+        if JsHeap.kind stored = JsHeap.ValueKind.string then stored else JsHeap.stringLiteral "http://www.w3.org/1999/xhtml"
+
+    let prefixGetter (_thisArg: JsHeap.Value) =
+        JsHeap.null_()
+
     let firstChildGetter (thisArg: JsHeap.Value) =
         wrapPacked (DomRing.childAt (idOf thisArg) 0L)
 
@@ -368,23 +1811,132 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         let n = DomRing.childCount nodeId
         if n > 0L then wrapPacked (DomRing.childAt nodeId (n - 1L)) else JsHeap.null_()
 
+    let firstElementChildGetter (thisArg: JsHeap.Value) =
+        let nodeId = idOf thisArg
+        let n = DomRing.childCount nodeId
+        let mutable i = 0L
+        let mutable res = JsHeap.null_()
+        let mutable searching = true
+        while searching && i < n do
+            let packed = DomRing.childAt nodeId i
+            if packed > 0L && (packed >>> 32) = 1L then
+                res <- wrapPacked packed
+                searching <- false
+            i <- i + 1L
+        res
+
+    let lastElementChildGetter (thisArg: JsHeap.Value) =
+        let nodeId = idOf thisArg
+        let mutable i = DomRing.childCount nodeId - 1L
+        let mutable res = JsHeap.null_()
+        let mutable searching = true
+        while searching && i >= 0L do
+            let packed = DomRing.childAt nodeId i
+            if packed > 0L && (packed >>> 32) = 1L then
+                res <- wrapPacked packed
+                searching <- false
+            i <- i - 1L
+        res
+
     let nextSiblingGetter (thisArg: JsHeap.Value) =
         wrapPacked (DomRing.nextSibling (idOf thisArg))
 
     let previousSiblingGetter (thisArg: JsHeap.Value) =
         wrapPacked (DomRing.prevSibling (idOf thisArg))
 
+    let nextElementSiblingGetter (thisArg: JsHeap.Value) =
+        let mutable nodeId = idOf thisArg
+        let mutable res = JsHeap.null_()
+        let mutable searching = true
+        while searching do
+            let packed = DomRing.nextSibling nodeId
+            if packed <= 0L then searching <- false
+            elif (packed >>> 32) = 1L then
+                res <- wrapPacked packed
+                searching <- false
+            else
+                nodeId <- packed &&& 0xFFFFFFFFL
+        res
+
+    let previousElementSiblingGetter (thisArg: JsHeap.Value) =
+        let mutable nodeId = idOf thisArg
+        let mutable res = JsHeap.null_()
+        let mutable searching = true
+        while searching do
+            let packed = DomRing.prevSibling nodeId
+            if packed <= 0L then searching <- false
+            elif (packed >>> 32) = 1L then
+                res <- wrapPacked packed
+                searching <- false
+            else
+                nodeId <- packed &&& 0xFFFFFFFFL
+        res
+
     let elementRemoveChild (_thisArg: JsHeap.Value) (child: JsHeap.Value) =
+        customElementsDisconnectSubtree child |> ignore
         DomRing.push2 Layout.OP_REMOVE (idOf child) |> ignore
         child
 
     let elementReplaceChild (thisArg: JsHeap.Value) (newChild: JsHeap.Value) (oldChild: JsHeap.Value) =
+        customElementsDisconnectSubtree oldChild |> ignore
         DomRing.push4 Layout.OP_INSERT_BEFORE (idOf thisArg) (idOf newChild) (idOf oldChild) |> ignore
         DomRing.push2 Layout.OP_REMOVE (idOf oldChild) |> ignore
+        customElementsConnectSubtree newChild |> ignore
         oldChild
 
     let elementHasAttribute (thisArg: JsHeap.Value) (name: JsHeap.Value) =
         JsHeap.bool (DomRing.hasAttribute (idOf thisArg) (textChainId name) <> 0L)
+
+    let elementHasAttributeNS (thisArg: JsHeap.Value) (_ns: JsHeap.Value) (localName: JsHeap.Value) =
+        JsHeap.bool (DomRing.hasAttribute (idOf thisArg) (textChainId (localNameFromQualifiedName localName)) <> 0L)
+
+    let elementAttachShadow (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowRoot
+        if usable existing then
+            existing
+        else
+            let rawMode =
+                if usable init then JsHeap.get init (JsHeap.nameLiteral "mode")
+                else JsHeap.undefined()
+            let mode =
+                if usable rawMode then lowerText rawMode else JsHeap.stringLiteral "open"
+            let normalizedMode =
+                if stringValueEquals mode (JsHeap.stringLiteral "closed") then mode else JsHeap.stringLiteral "open"
+            let hostId = idOf thisArg
+            DomRing.hasAttribute hostId (textChainId (JsHeap.stringLiteral "__thin_dom_flush__")) |> ignore
+            let shadowHandle = HostDom.createShadowRoot (textChain normalizedMode)
+            let shadowId = DomRing.handleToId (HostDom.id shadowHandle)
+            let shadowRoot = wrapId shadowRootProtoValue shadowId
+            if isObjectLike shadowRoot then JsHeap.setPrototype shadowRoot shadowRootProtoValue |> ignore
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.shadowRoot shadowRoot |> ignore
+            JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowHost thisArg |> ignore
+            JsHeap.hiddenSet shadowRoot JsHeap.HiddenSlot.shadowMode normalizedMode |> ignore
+            JsObjectDef.ofValue<ThinShadowRootBrand> shadowRoot
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "host") thisArg false true true
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "mode") normalizedMode false true true
+            |> JsObjectDef.value
+            |> ignore
+            HostDom.attachShadowRoot (HostDom.nodeHandle (DomRing.idToHandle hostId)) shadowHandle |> ignore
+            shadowRoot
+
+    let elementShadowRootGetter (thisArg: JsHeap.Value) =
+        let root = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowRoot
+        if usable root then
+            let mode = JsHeap.hiddenGet root JsHeap.HiddenSlot.shadowMode
+            if stringValueEquals mode (JsHeap.stringLiteral "closed") then JsHeap.null_() else root
+        else
+            JsHeap.null_()
+
+    let shadowRootHostGetter (thisArg: JsHeap.Value) =
+        let host = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowHost
+        if usable host then host else JsHeap.null_()
+
+    let shadowRootModeGetter (thisArg: JsHeap.Value) =
+        let mode = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.shadowMode
+        if usable mode then mode else JsHeap.stringLiteral "open"
+
+    let shadowRootGetSelection (_thisArg: JsHeap.Value) =
+        JsHeap.null_()
 
     let nodeContains (thisArg: JsHeap.Value) (other: JsHeap.Value) =
         JsHeap.bool (DomRing.containsNode (idOf thisArg) (idOf other) <> 0L)
@@ -403,7 +1955,7 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     // template.content: fragment owned managed-side (children move on access).
     let templateContentGetter (thisArg: JsHeap.Value) =
         let fragId = DomRing.templateContent (idOf thisArg)
-        if fragId > 0L then wrapId elementProto fragId else JsHeap.undefined ()
+        if fragId > 0L then wrapId documentFragmentProtoValue fragId else JsHeap.undefined ()
 
     let documentImportNode (_thisArg: JsHeap.Value) (node: JsHeap.Value) (deep: JsHeap.Value) =
         let deepI =
@@ -446,16 +1998,50 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.value
     |> ignore
 
+    JsObjectDef.ofValue<ThinDocumentFragmentBrand> documentFragmentProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelector") (JsHeap.nameLiteral "DocumentFragment.querySelector") elementQuerySelector
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelectorAll") (JsHeap.nameLiteral "DocumentFragment.querySelectorAll") elementQuerySelectorAll
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "children") (JsHeap.functionValue childrenGetter (JsHeap.nameLiteral "DocumentFragment.children.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "firstElementChild") (JsHeap.functionValue firstElementChildGetter (JsHeap.nameLiteral "DocumentFragment.firstElementChild.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "lastElementChild") (JsHeap.functionValue lastElementChildGetter (JsHeap.nameLiteral "DocumentFragment.lastElementChild.get")) true true
+    |> JsObjectDef.value
+    |> ignore
+
+    JsObjectDef.ofValue<ThinShadowRootBrand> shadowRootProtoValue
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "host") (JsHeap.functionValue shadowRootHostGetter (JsHeap.nameLiteral "ShadowRoot.host.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "mode") (JsHeap.functionValue shadowRootModeGetter (JsHeap.nameLiteral "ShadowRoot.mode.get")) true true
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getSelection") (JsHeap.nameLiteral "ShadowRoot.getSelection") shadowRootGetSelection
+    |> JsObjectDef.value
+    |> ignore
+
     JsObjectDef.ofValue<ThinElementBrand> elementProtoChainValue
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setAttribute") (JsHeap.nameLiteral "Element.setAttribute") elementSetAttribute
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setAttributeNS") (JsHeap.nameLiteral "Element.setAttributeNS") elementSetAttributeNS
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeAttribute") (JsHeap.nameLiteral "Element.removeAttribute") elementRemoveAttribute
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getAttribute") (JsHeap.nameLiteral "Element.getAttribute") getAttributeMethod
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getAttributeNS") (JsHeap.nameLiteral "Element.getAttributeNS") getAttributeNSMethod
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getAttributeNames") (JsHeap.nameLiteral "Element.getAttributeNames") elementGetAttributeNames
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasAttribute") (JsHeap.nameLiteral "Element.hasAttribute") elementHasAttribute
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasAttributeNS") (JsHeap.nameLiteral "Element.hasAttributeNS") elementHasAttributeNS
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "attachShadow") (JsHeap.nameLiteral "Element.attachShadow") elementAttachShadow
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "attributes") (JsHeap.functionValue elementAttributesGetter (JsHeap.nameLiteral "Element.attributes.get")) true true
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "remove") (JsHeap.nameLiteral "Element.remove") elementRemove
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelector") (JsHeap.nameLiteral "Element.querySelector") elementQuerySelector
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelectorAll") (JsHeap.nameLiteral "Element.querySelectorAll") elementQuerySelectorAll
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "matches") (JsHeap.nameLiteral "Element.matches") elementMatches
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "matchesSelector") (JsHeap.nameLiteral "Element.matchesSelector") elementMatches
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitMatchesSelector") (JsHeap.nameLiteral "Element.webkitMatchesSelector") elementMatches
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "mozMatchesSelector") (JsHeap.nameLiteral "Element.mozMatchesSelector") elementMatches
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "msMatchesSelector") (JsHeap.nameLiteral "Element.msMatchesSelector") elementMatches
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "oMatchesSelector") (JsHeap.nameLiteral "Element.oMatchesSelector") elementMatches
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByTagName") (JsHeap.nameLiteral "Element.getElementsByTagName") elementGetElementsByTagName
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByClassName") (JsHeap.nameLiteral "Element.getElementsByClassName") elementGetElementsByClassName
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "children") (JsHeap.functionValue childrenGetter (JsHeap.nameLiteral "Element.children.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "childElementCount") (JsHeap.functionValue childElementCountGetter (JsHeap.nameLiteral "Element.childElementCount.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "firstElementChild") (JsHeap.functionValue firstElementChildGetter (JsHeap.nameLiteral "Element.firstElementChild.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "lastElementChild") (JsHeap.functionValue lastElementChildGetter (JsHeap.nameLiteral "Element.lastElementChild.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nextElementSibling") (JsHeap.functionValue nextElementSiblingGetter (JsHeap.nameLiteral "Element.nextElementSibling.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "previousElementSibling") (JsHeap.functionValue previousElementSiblingGetter (JsHeap.nameLiteral "Element.previousElementSibling.get")) true true
     |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "innerHTML")
         (JsHeap.functionValue innerHtmlGetter (JsHeap.nameLiteral "Element.innerHTML.get"))
         (JsHeap.functionValue innerHtmlSetter (JsHeap.nameLiteral "Element.innerHTML.set"))
@@ -468,8 +2054,16 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         (JsHeap.functionValue classNameGetter (JsHeap.nameLiteral "Element.className.get"))
         (JsHeap.functionValue classNameSetter (JsHeap.nameLiteral "Element.className.set"))
         true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "src")
+        (JsHeap.functionValue srcGetter (JsHeap.nameLiteral "Element.src.get"))
+        (JsHeap.functionValue srcSetter (JsHeap.nameLiteral "Element.src.set"))
+        true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "classList") (JsHeap.functionValue classListGetter (JsHeap.nameLiteral "Element.classList.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "tagName") (JsHeap.functionValue tagNameGetter (JsHeap.nameLiteral "Element.tagName.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "localName") (JsHeap.functionValue localNameGetter (JsHeap.nameLiteral "Element.localName.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "namespaceURI") (JsHeap.functionValue namespaceUriGetter (JsHeap.nameLiteral "Element.namespaceURI.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "prefix") (JsHeap.functionValue prefixGetter (JsHeap.nameLiteral "Element.prefix.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "shadowRoot") (JsHeap.functionValue elementShadowRootGetter (JsHeap.nameLiteral "Element.shadowRoot.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "content") (JsHeap.functionValue templateContentGetter (JsHeap.nameLiteral "HTMLTemplateElement.content.get")) true true
     |> JsObjectDef.value
     |> ignore
@@ -513,6 +2107,42 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.value
     |> ignore
 
+    JsObjectDef.ofValue<ThinHTMLMediaElementBrand> htmlMediaElementProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "load") (JsHeap.nameLiteral "HTMLMediaElement.load") mediaElementLoad
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "play") (JsHeap.nameLiteral "HTMLMediaElement.play") mediaElementPlay
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "pause") (JsHeap.nameLiteral "HTMLMediaElement.pause") mediaElementPause
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "canPlayType") (JsHeap.nameLiteral "HTMLMediaElement.canPlayType") mediaElementCanPlayType
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitShowPlaybackTargetPicker") (JsHeap.nameLiteral "HTMLMediaElement.webkitShowPlaybackTargetPicker") mediaElementNoop0
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitSetPresentationMode") (JsHeap.nameLiteral "HTMLMediaElement.webkitSetPresentationMode") mediaElementNoop1
+    |> JsObjectDef.value
+    |> ignore
+
+    JsObjectDef.ofValue<ThinHTMLVideoElementBrand> htmlVideoElementProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getVideoPlaybackQuality") (JsHeap.nameLiteral "HTMLVideoElement.getVideoPlaybackQuality") mediaElementGetVideoPlaybackQuality
+    |> JsObjectDef.value
+    |> ignore
+
+    let mediaSourceClass =
+        JsClass.defineClass<ThinMediaSourceBrand, _> (JsHeap.nameLiteral "MediaSource") mediaSourceCtor eventTargetProtoValue
+        |> JsClass.defineNamedStaticMethod (JsHeap.nameLiteral "isTypeSupported") (JsHeap.nameLiteral "MediaSource.isTypeSupported") mediaSourceIsTypeSupported
+    let mediaSourcePrototypeValue = mediaSourceClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinMediaSourceBrand> mediaSourcePrototypeValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addSourceBuffer") (JsHeap.nameLiteral "MediaSource.addSourceBuffer") mediaSourceAddSourceBuffer
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeSourceBuffer") (JsHeap.nameLiteral "MediaSource.removeSourceBuffer") mediaSourceRemoveSourceBuffer
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "endOfStream") (JsHeap.nameLiteral "MediaSource.endOfStream") mediaSourceEndOfStream
+    |> JsObjectDef.value
+    |> ignore
+
+    let sourceBufferClass =
+        JsClass.defineClass<ThinSourceBufferBrand, _> (JsHeap.nameLiteral "SourceBuffer") sourceBufferCtor eventTargetProtoValue
+    let sourceBufferPrototypeValue = sourceBufferClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinSourceBufferBrand> sourceBufferPrototypeValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "appendBuffer") (JsHeap.nameLiteral "SourceBuffer.appendBuffer") sourceBufferAppendBuffer
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "remove") (JsHeap.nameLiteral "SourceBuffer.remove") sourceBufferRemove
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "abort") (JsHeap.nameLiteral "SourceBuffer.abort") sourceBufferAbort
+    |> JsObjectDef.value
+    |> ignore
+
     HostDom.setNodeForHandleCallback
         (JsHeap.functionValue thinNodeForHandle (JsHeap.nameLiteral "ThinDom.nodeForHandle"))
     |> ignore
@@ -528,16 +2158,14 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         && (JsHeap.stringCharCodeAt s 4L ||| 32L) = c4
 
     let documentCreateElement (_thisArg: JsHeap.Value) (tag: JsHeap.Value) =
-        // video=118 105 100 101 111, audio=97 117 100 105 111 (lowercase codes)
-        let isMedia =
-            strEqualsLower5 tag 118L 105L 100L 101L 111L
-            || strEqualsLower5 tag 97L 117L 100L 105L 111L
-        if isMedia && isFunction legacyCreateElement then
-            // Media elements need the legacy wrapper surface (src/MSE/play via
-            // hostHandle); idOf interop lets thin methods accept them.
-            JsHeap.call1 legacyCreateElement legacyDocumentEarly tag
-        else
-            wrapId elementProto (DomRing.create Layout.OP_CREATE_ELEMENT (textChainId tag))
+        let tagText = JsHeap.toString tag
+        let result = wrapId (mediaPrototypeForTag tagText) (DomRing.create Layout.OP_CREATE_ELEMENT (textChainId tag))
+        JsHeap.hiddenSet result JsHeap.HiddenSlot.domLocalName tagText |> ignore
+        JsHeap.hiddenSet result JsHeap.HiddenSlot.namespaceUri (JsHeap.stringLiteral "http://www.w3.org/1999/xhtml") |> ignore
+        if tagNameIsMedia tagText then
+            initMediaElementSurface result |> ignore
+        customElementsUpgradeRoot result |> ignore
+        result
 
     let documentCreateTextNode (_thisArg: JsHeap.Value) (text: JsHeap.Value) =
         wrapId textProto (DomRing.create Layout.OP_CREATE_TEXT (textChainId text))
@@ -558,8 +2186,17 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let documentHeadGetter (_thisArg: JsHeap.Value) =
         wrapId elementProto (DomRing.read 6L)
 
+    let documentNodeTypeGetter (_thisArg: JsHeap.Value) =
+        JsHeap.int 9L
+
+    let documentNodeNameGetter (_thisArg: JsHeap.Value) =
+        JsHeap.stringLiteral "#document"
+
+    let documentNullGetter (_thisArg: JsHeap.Value) =
+        JsHeap.null_()
+
     let documentCreateDocumentFragment (_thisArg: JsHeap.Value) =
-        wrapId elementProto (DomRing.create Layout.OP_CREATE_FRAGMENT 0L)
+        wrapId documentFragmentProtoValue (DomRing.create Layout.OP_CREATE_FRAGMENT 0L)
 
     let documentQuerySelectorAll (_thisArg: JsHeap.Value) (selector: JsHeap.Value) =
         queryAllToArray (DomRing.read 5L) 0L selector
@@ -573,9 +2210,17 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let documentCreateComment (_thisArg: JsHeap.Value) (text: JsHeap.Value) =
         wrapId textProto (DomRing.create Layout.OP_CREATE_COMMENT (textChainId text))
 
-    // Namespace ignored: the managed model is HTML-only.
-    let documentCreateElementNS (_thisArg: JsHeap.Value) (_ns: JsHeap.Value) (tag: JsHeap.Value) =
-        wrapId elementProto (DomRing.create Layout.OP_CREATE_ELEMENT (textChainId tag))
+    // Namespace is stored on the JS wrapper; the managed model keeps the same
+    // lightweight tag/attribute storage.
+    let documentCreateElementNS (_thisArg: JsHeap.Value) (ns: JsHeap.Value) (tag: JsHeap.Value) =
+        let tagText = JsHeap.toString tag
+        let result = wrapId (mediaPrototypeForTag tagText) (DomRing.create Layout.OP_CREATE_ELEMENT (textChainId tag))
+        JsHeap.hiddenSet result JsHeap.HiddenSlot.domLocalName tagText |> ignore
+        JsHeap.hiddenSet result JsHeap.HiddenSlot.namespaceUri (JsHeap.toString ns) |> ignore
+        if tagNameIsMedia tagText then
+            initMediaElementSurface result |> ignore
+        customElementsUpgradeRoot result |> ignore
+        result
 
     let documentReadyStateGetter (_thisArg: JsHeap.Value) =
         let state = HostDom.readyState ()
@@ -583,12 +2228,26 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         elif state = 1L then JsHeap.stringLiteral "interactive"
         else JsHeap.stringLiteral "complete"
 
+    let documentHiddenGetter (_thisArg: JsHeap.Value) =
+        JsHeap.bool false
+
+    let documentVisibilityStateGetter (_thisArg: JsHeap.Value) =
+        JsHeap.stringLiteral "visible"
+
     let documentCurrentScriptGetter (_thisArg: JsHeap.Value) =
         wrapId elementProto (DomRing.handleToId (HostDom.id (HostDom.currentScriptHandle ())))
 
     // Cookie: enough surface for feature checks (string ops never throw).
     let documentCookieGetter (_thisArg: JsHeap.Value) = JsHeap.stringLiteral ""
     let documentCookieSetter (_thisArg: JsHeap.Value) (_value: JsHeap.Value) = JsHeap.undefined ()
+
+    // The thin document overlays the legacy document object, so keep the common
+    // document URL aliases wired to the already-published global Location object.
+    let documentLocationGetter (_thisArg: JsHeap.Value) =
+        JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "location")
+
+    let documentUrlGetter (_thisArg: JsHeap.Value) =
+        textFromChain (HostDom.locationComponentChain 1L)
 
     // document.implementation: createHTMLDocument returns an "inert document" —
     // its creates enqueue normally but the nodes stay detached, which is exactly
@@ -614,16 +2273,16 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     // (documentEventTarget() resolves through the global, which the thin
     // install replaces) and lifecycle dispatch reach this object.
     let documentAddEventListener (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) (options: JsHeap.Value) =
-        JsHeap.call3 legacyAddEventListener thisArg eventType listener options
+        thinAddEventListener thisArg eventType listener options
 
     let documentRemoveEventListener (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (listener: JsHeap.Value) (options: JsHeap.Value) =
-        JsHeap.call3 legacyRemoveEventListener thisArg eventType listener options
+        thinRemoveEventListener thisArg eventType listener options
 
     let documentDispatchEvent (thisArg: JsHeap.Value) (eventObj: JsHeap.Value) =
-        JsHeap.call1 legacyDispatchEvent thisArg eventObj
+        thinDispatchEvent thisArg eventObj
 
     let documentObj =
-        JsObjectDef.ofValue<ThinDocumentBrand> (JsHeap.newObject())
+        JsObjectDef.ofValue<ThinDocumentBrand> (JsHeap.newObjectWithPrototype documentProtoValue)
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElement") (JsHeap.nameLiteral "Document.createElement") documentCreateElement
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTextNode") (JsHeap.nameLiteral "Document.createTextNode") documentCreateTextNode
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementById") (JsHeap.nameLiteral "Document.getElementById") documentGetElementById
@@ -637,35 +2296,1348 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "Document.contains") documentContains
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElementNS") (JsHeap.nameLiteral "Document.createElementNS") documentCreateElementNS
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "readyState") (JsHeap.functionValue documentReadyStateGetter (JsHeap.nameLiteral "Document.readyState.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "hidden") (JsHeap.functionValue documentHiddenGetter (JsHeap.nameLiteral "Document.hidden.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "visibilityState") (JsHeap.functionValue documentVisibilityStateGetter (JsHeap.nameLiteral "Document.visibilityState.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "currentScript") (JsHeap.functionValue documentCurrentScriptGetter (JsHeap.nameLiteral "Document.currentScript.get")) true true
         |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "cookie")
             (JsHeap.functionValue documentCookieGetter (JsHeap.nameLiteral "Document.cookie.get"))
             (JsHeap.functionValue documentCookieSetter (JsHeap.nameLiteral "Document.cookie.set"))
             true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "URL") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.URL.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentURI") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.documentURI.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
         |> JsObjectDef.defineData (JsHeap.nameLiteral "implementation") implementationObj
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.documentElement.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "head") (JsHeap.functionValue documentHeadGetter (JsHeap.nameLiteral "Document.head.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeType") (JsHeap.functionValue documentNodeTypeGetter (JsHeap.nameLiteral "Document.nodeType.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeName") (JsHeap.functionValue documentNodeNameGetter (JsHeap.nameLiteral "Document.nodeName.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ownerDocument") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.ownerDocument.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentNode") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentNode.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentElement") (JsHeap.functionValue documentNullGetter (JsHeap.nameLiteral "Document.parentElement.get")) true true
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "body") (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get")) true true
         |> JsObjectDef.value
 
+    JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElement") (JsHeap.nameLiteral "Document.createElement") documentCreateElement
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTextNode") (JsHeap.nameLiteral "Document.createTextNode") documentCreateTextNode
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementById") (JsHeap.nameLiteral "Document.getElementById") documentGetElementById
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelector") (JsHeap.nameLiteral "Document.querySelector") documentQuerySelector
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelectorAll") (JsHeap.nameLiteral "Document.querySelectorAll") documentQuerySelectorAll
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByTagName") (JsHeap.nameLiteral "Document.getElementsByTagName") documentGetElementsByTagName
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByClassName") (JsHeap.nameLiteral "Document.getElementsByClassName") documentGetElementsByClassName
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createDocumentFragment") (JsHeap.nameLiteral "Document.createDocumentFragment") documentCreateDocumentFragment
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createComment") (JsHeap.nameLiteral "Document.createComment") documentCreateComment
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "importNode") (JsHeap.nameLiteral "Document.importNode") documentImportNode
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "Document.contains") documentContains
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElementNS") (JsHeap.nameLiteral "Document.createElementNS") documentCreateElementNS
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "readyState") (JsHeap.functionValue documentReadyStateGetter (JsHeap.nameLiteral "Document.readyState.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "hidden") (JsHeap.functionValue documentHiddenGetter (JsHeap.nameLiteral "Document.hidden.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "visibilityState") (JsHeap.functionValue documentVisibilityStateGetter (JsHeap.nameLiteral "Document.visibilityState.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "currentScript") (JsHeap.functionValue documentCurrentScriptGetter (JsHeap.nameLiteral "Document.currentScript.get")) true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "cookie")
+        (JsHeap.functionValue documentCookieGetter (JsHeap.nameLiteral "Document.cookie.get"))
+        (JsHeap.functionValue documentCookieSetter (JsHeap.nameLiteral "Document.cookie.set"))
+        true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "URL") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.URL.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentURI") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.documentURI.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.documentElement.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "head") (JsHeap.functionValue documentHeadGetter (JsHeap.nameLiteral "Document.head.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "body") (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get")) true true
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
+    |> JsObjectDef.value
+    |> ignore
+
+    let customElementNameHasHyphen (name: JsHeap.Value) =
+        let len = JsHeap.stringLength name
+        let mutable i = 0L
+        let mutable found = false
+        while i < len && not found do
+            if JsHeap.stringCharCodeAt name i = 45L then
+                found <- true
+            i <- i + 1L
+        found
+
+    let customElementRegistryDefinitions (registry: JsHeap.Value) =
+        let existing = JsHeap.get registry (JsHeap.nameLiteral "__definitions")
+        if isObjectLike existing then
+            existing
+        else
+            let created = JsHeap.newObject()
+            JsHeap.set registry (JsHeap.nameLiteral "__definitions") created |> ignore
+            created
+
+    let customElementRegistryNames (registry: JsHeap.Value) =
+        let existing = JsHeap.get registry (JsHeap.nameLiteral "__names")
+        if JsHeap.kind existing = JsHeap.ValueKind.array then
+            existing
+        else
+            let created = JsHeap.newArray 0L
+            JsHeap.set registry (JsHeap.nameLiteral "__names") created |> ignore
+            created
+
+    let customElementCtorForNameInRegistry (registry: JsHeap.Value) (nameValue: JsHeap.Value) =
+        let name = lowerText nameValue
+        if isObjectLike registry && customElementNameHasHyphen name then
+            let ctor = JsHeap.getByValue (customElementRegistryDefinitions registry) name
+            if isFunction ctor then ctor else JsHeap.undefined()
+        else
+            JsHeap.undefined()
+
+    let customElementIsUpgraded (element: JsHeap.Value) =
+        JsHeap.hiddenGet element JsHeap.HiddenSlot.customElementUpgraded = JsHeap.bool true
+
+    let customElementMarkUpgraded (element: JsHeap.Value) =
+        JsHeap.hiddenSet element JsHeap.HiddenSlot.customElementUpgraded (JsHeap.bool true) |> ignore
+        JsHeap.hiddenSet element JsHeap.HiddenSlot.customElementState (JsHeap.int 1L) |> ignore
+
+    let customElementPrototypeForCtor (ctor: JsHeap.Value) =
+        if isFunction ctor then
+            let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+            if isObjectLike prototype then prototype else htmlElementProtoValue
+        else
+            htmlElementProtoValue
+
+    let customElementDisableUpgradeActive (element: JsHeap.Value) =
+        if JsHeap.get element (JsHeap.nameLiteral "__isUpgradeDisabled") <> JsHeap.bool true then
+            false
+        else
+            elementHasAttribute element (JsHeap.stringLiteral "disable-upgrade") = JsHeap.bool true
+
+    let customElementPatchedLifecycleController (element: JsHeap.Value) =
+        if truthyValue (JsHeap.get element (JsHeap.nameLiteral "usePatchedLifecycles")) then
+            let controller = JsHeap.get element (JsHeap.nameLiteral "polymerController")
+            if isObjectLike controller then controller else element
+        else
+            JsHeap.undefined()
+
+    let customElementInvokePatchedConnected (element: JsHeap.Value) =
+        let controller = customElementPatchedLifecycleController element
+        if isObjectLike controller then
+            let callback = JsHeap.get controller (JsHeap.nameLiteral "connectedCallback")
+            if isFunction callback then
+                if JsHeap.get element (JsHeap.nameLiteral "lifecycleIsConnected") <> JsHeap.bool true then
+                    JsHeap.set element (JsHeap.nameLiteral "lifecycleIsConnected") (JsHeap.bool true) |> ignore
+                    JsHeap.call0 callback controller |> ignore
+                true
+            else
+                false
+        else
+            false
+
+    let customElementInvokePatchedDisconnected (element: JsHeap.Value) =
+        let controller = customElementPatchedLifecycleController element
+        if isObjectLike controller then
+            let callback = JsHeap.get controller (JsHeap.nameLiteral "disconnectedCallback")
+            if isFunction callback then
+                if JsHeap.get element (JsHeap.nameLiteral "lifecycleIsConnected") = JsHeap.bool true then
+                    JsHeap.set element (JsHeap.nameLiteral "lifecycleIsConnected") (JsHeap.bool false) |> ignore
+                    JsHeap.call0 callback controller |> ignore
+                true
+            else
+                false
+        else
+            false
+
+    let customElementConnected (element: JsHeap.Value) =
+        if customElementIsUpgraded element && not (customElementDisableUpgradeActive element) then
+            let connected = JsHeap.get element (JsHeap.nameLiteral "connectedCallback")
+            if isFunction connected then
+                JsHeap.call0 connected element |> ignore
+            elif customElementInvokePatchedConnected element then
+                ()
+            else
+                let attached = JsHeap.get element (JsHeap.nameLiteral "attached")
+                if isFunction attached then
+                    JsHeap.call0 attached element |> ignore
+        JsHeap.undefined()
+
+    let customElementDisconnected (element: JsHeap.Value) =
+        if customElementIsUpgraded element then
+            let disconnected = JsHeap.get element (JsHeap.nameLiteral "disconnectedCallback")
+            if isFunction disconnected then
+                JsHeap.call0 disconnected element |> ignore
+            elif customElementInvokePatchedDisconnected element then
+                ()
+            else
+                let detached = JsHeap.get element (JsHeap.nameLiteral "detached")
+                if isFunction detached then
+                    JsHeap.call0 detached element |> ignore
+        JsHeap.undefined()
+
+    let customElementInvokeExistingAttributeCallbacks (element: JsHeap.Value) (ctor: JsHeap.Value) =
+        if customElementIsUpgraded element && isFunction ctor then
+            let handle = handleOf element
+            let callback = JsHeap.get element (JsHeap.nameLiteral "attributeChangedCallback")
+            if HostDom.id handle > 0L && isFunction callback then
+                let count = HostDom.attributeCount handle
+                let mutable i = 0L
+                while i < count do
+                    let name = textFromChain (HostDom.attributeNameChain handle i)
+                    if customElementObservedContains ctor name then
+                        let value = textFromChain (HostDom.getAttributeChain handle (textChain name))
+                        JsHeap.call3 callback element name (JsHeap.null_()) value |> ignore
+                    i <- i + 1L
+        JsHeap.undefined()
+
+    let customElementUpgradeElement (element: JsHeap.Value) (ctor: JsHeap.Value) =
+        if isObjectLike element && isFunction ctor && not (customElementIsUpgraded element) then
+            JsHeap.setPrototype element (customElementPrototypeForCtor ctor) |> ignore
+            customElementMarkUpgraded element
+            JsHeap.call0 ctor element |> ignore
+            customElementInvokeExistingAttributeCallbacks element ctor |> ignore
+            if DomRing.isConnected (idOf element) <> 0L then
+                customElementConnected element |> ignore
+        element
+
+    let customElementUpgradeRootByName (root: JsHeap.Value) (name: JsHeap.Value) (ctor: JsHeap.Value) =
+        if isFunction ctor && isObjectLike root then
+            if idOf root > 0L && elementMatches root name = JsHeap.bool true then
+                customElementUpgradeElement root ctor |> ignore
+            let queryAll = JsHeap.get root (JsHeap.nameLiteral "querySelectorAll")
+            if isFunction queryAll then
+                let matches = JsHeap.call1 queryAll root name
+                let length =
+                    if JsHeap.kind matches = JsHeap.ValueKind.array then
+                        JsHeap.arrayLength matches
+                    else
+                        let raw = JsHeap.get matches (JsHeap.nameLiteral "length")
+                        if JsHeap.kind raw = JsHeap.ValueKind.number then JsHeap.intValue raw else 0L
+                let mutable i = 0L
+                while i < length do
+                    let element =
+                        if JsHeap.kind matches = JsHeap.ValueKind.array then
+                            JsHeap.arrayGetIndex matches i
+                        else
+                            JsHeap.getByValue matches (JsHeap.int i)
+                    customElementUpgradeElement element ctor |> ignore
+                    i <- i + 1L
+        JsHeap.undefined()
+
+    let customElementUpgradeAll (registry: JsHeap.Value) (root: JsHeap.Value) =
+        let names = customElementRegistryNames registry
+        let definitions = customElementRegistryDefinitions registry
+        let length = JsHeap.arrayLength names
+        let mutable i = 0L
+        while i < length do
+            let name = JsHeap.arrayGetIndex names i
+            let ctor = JsHeap.getByValue definitions name
+            if isFunction ctor then
+                customElementUpgradeRootByName root name ctor |> ignore
+            i <- i + 1L
+        JsHeap.undefined()
+
+    let customElementUpgradeActiveRoots (registry: JsHeap.Value) =
+        customElementUpgradeAll registry documentObj |> ignore
+        let documentElement = documentElementGetter documentObj
+        if isObjectLike documentElement then customElementUpgradeAll registry documentElement |> ignore
+        let body = documentBodyGetter documentObj
+        if isObjectLike body then customElementUpgradeAll registry body |> ignore
+        JsHeap.undefined()
+
+    let rec customElementWalkSubtree (root: JsHeap.Value) (connected: bool) =
+        if isObjectLike root then
+            if connected then customElementConnected root |> ignore else customElementDisconnected root |> ignore
+            let children = childNodesGetter root
+            if JsHeap.kind children = JsHeap.ValueKind.array then
+                let len = JsHeap.arrayLength children
+                let mutable i = 0L
+                while i < len do
+                    customElementWalkSubtree (JsHeap.arrayGetIndex children i) connected |> ignore
+                    i <- i + 1L
+        JsHeap.undefined()
+
+    let customElementRegistryCtor (thisArg: JsHeap.Value) =
+        let self = constructorTarget thisArg (JsHeap.nameLiteral "CustomElementRegistry")
+        customElementRegistryDefinitions self |> ignore
+        customElementRegistryNames self |> ignore
+        self
+
+    let customElementRegistryDefine (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) (ctor: JsHeap.Value) (_options: JsHeap.Value) =
+        let name = lowerText nameValue
+        if JsHeap.stringLength name > 0L && customElementNameHasHyphen name && isFunction ctor then
+            let definitions = customElementRegistryDefinitions thisArg
+            let existing = JsHeap.getByValue definitions name
+            if not (usable existing) then
+                JsHeap.arrayPush (customElementRegistryNames thisArg) name |> ignore
+            JsHeap.setByValue definitions name ctor |> ignore
+            customElementUpgradeActiveRoots thisArg |> ignore
+        JsHeap.undefined()
+
+    let customElementRegistryGet (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+        customElementCtorForNameInRegistry thisArg nameValue
+
+    let customElementRegistryWhenDefined (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+        resolvedPromise (customElementRegistryGet thisArg nameValue)
+
+    let customElementRegistryUpgrade (thisArg: JsHeap.Value) (root: JsHeap.Value) =
+        customElementUpgradeAll thisArg root
+
+    let customElementRegistryConnectSubtree (thisArg: JsHeap.Value) (root: JsHeap.Value) =
+        customElementUpgradeAll thisArg root |> ignore
+        customElementWalkSubtree root true
+
+    let customElementRegistryDisconnectSubtree (_thisArg: JsHeap.Value) (root: JsHeap.Value) =
+        customElementWalkSubtree root false
+
+    let customElementRegistryHasDefinitions (thisArg: JsHeap.Value) =
+        JsHeap.bool (JsHeap.arrayLength (customElementRegistryNames thisArg) > 0L)
+
+    let customElementRegistryFlush (thisArg: JsHeap.Value) =
+        let callback = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.customElementFlushCallback
+        if isFunction callback then
+            JsHeap.call0 callback thisArg |> ignore
+        customElementUpgradeActiveRoots thisArg
+
+    let customElementRegistryPolyfillWrapFlushCallback (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.customElementFlushCallback (if isFunction callback then callback else JsHeap.null_()) |> ignore
+        JsHeap.undefined()
+
+    let customElementRegistryClass =
+        JsClass.defineClass<ThinCustomElementRegistryBrand, _>
+            (JsHeap.nameLiteral "CustomElementRegistry")
+            customElementRegistryCtor
+            objectPrototype
+    let customElementRegistryPrototypeValue = customElementRegistryClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinCustomElementRegistryBrand> customElementRegistryPrototypeValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "define") (JsHeap.nameLiteral "CustomElementRegistry.define") customElementRegistryDefine
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "get") (JsHeap.nameLiteral "CustomElementRegistry.get") customElementRegistryGet
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "whenDefined") (JsHeap.nameLiteral "CustomElementRegistry.whenDefined") customElementRegistryWhenDefined
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "upgrade") (JsHeap.nameLiteral "CustomElementRegistry.upgrade") customElementRegistryUpgrade
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "__connectSubtree") (JsHeap.nameLiteral "CustomElementRegistry.__connectSubtree") customElementRegistryConnectSubtree
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "__disconnectSubtree") (JsHeap.nameLiteral "CustomElementRegistry.__disconnectSubtree") customElementRegistryDisconnectSubtree
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "__hasDefinitions") (JsHeap.nameLiteral "CustomElementRegistry.__hasDefinitions") customElementRegistryHasDefinitions
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "flush") (JsHeap.nameLiteral "CustomElementRegistry.flush") customElementRegistryFlush
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "polyfillWrapFlushCallback") (JsHeap.nameLiteral "CustomElementRegistry.polyfillWrapFlushCallback") customElementRegistryPolyfillWrapFlushCallback
+    |> JsObjectDef.value
+    |> ignore
+    let customElementsObject =
+        customElementRegistryCtor (JsHeap.newObjectWithPrototype customElementRegistryPrototypeValue)
+    JsHeap.defineOwnData customElementsObject (JsHeap.nameLiteral "ready") (resolvedPromise (JsHeap.undefined())) |> ignore
+
+    let urlHexValue (code: int64) =
+        if code >= 48L && code <= 57L then code - 48L
+        elif code >= 65L && code <= 70L then code - 55L
+        elif code >= 97L && code <= 102L then code - 87L
+        else -1L
+
+    let urlHexDigit (value: int64) =
+        let digit = value &&& 15L
+        if digit < 10L then JsHeap.stringFromCodeUnit (48L + digit)
+        else JsHeap.stringFromCodeUnit (55L + digit)
+
+    let urlQueryDecode (value: JsHeap.Value) =
+        let text = JsHeap.toString value
+        let len = JsHeap.stringLength text
+        let mutable out = JsHeap.stringLiteral ""
+        let mutable i = 0L
+        while i < len do
+            let code = JsHeap.stringCharCodeAt text i
+            if code = 43L then
+                out <- JsHeap.concat out (JsHeap.stringLiteral " ")
+            elif code = 37L && i + 2L < len then
+                let hi = urlHexValue (JsHeap.stringCharCodeAt text (i + 1L))
+                let lo = urlHexValue (JsHeap.stringCharCodeAt text (i + 2L))
+                if hi >= 0L && lo >= 0L then
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit (hi * 16L + lo))
+                    i <- i + 2L
+                else
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+            else
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+            i <- i + 1L
+        out
+
+    let urlQueryEncode (value: JsHeap.Value) =
+        let text = JsHeap.toString value
+        let len = JsHeap.stringLength text
+        let mutable out = JsHeap.stringLiteral ""
+        let mutable i = 0L
+        while i < len do
+            let code = JsHeap.stringCharCodeAt text i
+            let safe =
+                (code >= 48L && code <= 57L)
+                || (code >= 65L && code <= 90L)
+                || (code >= 97L && code <= 122L)
+                || code = 45L || code = 46L || code = 95L || code = 42L
+            if code = 32L then
+                out <- JsHeap.concat out (JsHeap.stringLiteral "+")
+            elif safe then
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+            else
+                let byte = code &&& 255L
+                out <- JsHeap.concat out (JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "%") (urlHexDigit (byte / 16L))) (urlHexDigit byte))
+            i <- i + 1L
+        out
+
+    let urlStringEquals (left: JsHeap.Value) (right: JsHeap.Value) =
+        stringValueEquals (JsHeap.toString left) (JsHeap.toString right)
+
+    let urlSearchParamsPair (name: JsHeap.Value) (value: JsHeap.Value) =
+        let pair = JsHeap.newArray 0L
+        JsHeap.arrayPush pair (JsHeap.toString name) |> ignore
+        JsHeap.arrayPush pair (JsHeap.toString value) |> ignore
+        pair
+
+    let urlSearchParamsEntries (thisArg: JsHeap.Value) =
+        let entries = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.urlSearchParamsEntries
+        if JsHeap.kind entries = JsHeap.ValueKind.array then
+            entries
+        else
+            let created = JsHeap.newArray 0L
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.urlSearchParamsEntries created |> ignore
+            created
+
+    let urlSearchParamsSetEntries (thisArg: JsHeap.Value) (entries: JsHeap.Value) =
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.urlSearchParamsEntries entries |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.arrayLength entries)) |> ignore
+        entries
+
+    let urlSearchParamsAppendText (thisArg: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
+        let entries = urlSearchParamsEntries thisArg
+        JsHeap.arrayPush entries (urlSearchParamsPair name value) |> ignore
+        JsHeap.set thisArg (JsHeap.nameLiteral "size") (JsHeap.int (JsHeap.arrayLength entries)) |> ignore
+        JsHeap.undefined()
+
+    let urlSearchParamsParseString (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+        let raw = JsHeap.toString init
+        let len = JsHeap.stringLength raw
+        let mutable pos = if len > 0L && JsHeap.stringCharCodeAt raw 0L = 63L then 1L else 0L
+        while pos <= len do
+            let amp = stringIndexOfCharFrom raw 38L pos
+            let finish = if amp >= 0L then amp else len
+            if finish > pos then
+                let eq = stringIndexOfCharUntil raw 61L pos finish
+                let name =
+                    if eq >= 0L then JsHeap.stringSlice raw pos (eq - pos)
+                    else JsHeap.stringSlice raw pos (finish - pos)
+                let value =
+                    if eq >= 0L then JsHeap.stringSlice raw (eq + 1L) (finish - eq - 1L)
+                    else JsHeap.stringLiteral ""
+                urlSearchParamsAppendText thisArg (urlQueryDecode name) (urlQueryDecode value) |> ignore
+            if amp >= 0L then pos <- amp + 1L else pos <- len + 1L
+        JsHeap.undefined()
+
+    let urlSearchParamsCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
+        let self = constructorTarget thisArg (JsHeap.nameLiteral "URLSearchParams")
+        JsObjectDef.ofValue<ThinURLSearchParamsBrand> self |> JsObjectDef.value |> ignore
+        urlSearchParamsSetEntries self (JsHeap.newArray 0L) |> ignore
+        if usable init then urlSearchParamsParseString self init |> ignore
+        self
+
+    let urlSearchParamsGet (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+        let name = JsHeap.toString nameValue
+        let entries = urlSearchParamsEntries thisArg
+        let len = JsHeap.arrayLength entries
+        let mutable i = 0L
+        let mutable found = JsHeap.null_()
+        while i < len && found = JsHeap.null_() do
+            let pair = JsHeap.arrayGetIndex entries i
+            if urlStringEquals (JsHeap.arrayGetIndex pair 0L) name then
+                found <- JsHeap.arrayGetIndex pair 1L
+            i <- i + 1L
+        found
+
+    let urlSearchParamsGetAll (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+        let name = JsHeap.toString nameValue
+        let entries = urlSearchParamsEntries thisArg
+        let result = JsHeap.newArray 0L
+        let len = JsHeap.arrayLength entries
+        let mutable i = 0L
+        while i < len do
+            let pair = JsHeap.arrayGetIndex entries i
+            if urlStringEquals (JsHeap.arrayGetIndex pair 0L) name then
+                JsHeap.arrayPush result (JsHeap.arrayGetIndex pair 1L) |> ignore
+            i <- i + 1L
+        result
+
+    let urlSearchParamsHas (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+        JsHeap.bool (urlSearchParamsGet thisArg nameValue <> JsHeap.null_())
+
+    let urlSearchParamsSet (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) (value: JsHeap.Value) =
+        let name = JsHeap.toString nameValue
+        let next = JsHeap.newArray 0L
+        let entries = urlSearchParamsEntries thisArg
+        let len = JsHeap.arrayLength entries
+        let mutable i = 0L
+        let mutable replaced = false
+        while i < len do
+            let pair = JsHeap.arrayGetIndex entries i
+            if urlStringEquals (JsHeap.arrayGetIndex pair 0L) name then
+                if not replaced then
+                    JsHeap.arrayPush next (urlSearchParamsPair name value) |> ignore
+                    replaced <- true
+            else
+                JsHeap.arrayPush next pair |> ignore
+            i <- i + 1L
+        if not replaced then
+            JsHeap.arrayPush next (urlSearchParamsPair name value) |> ignore
+        urlSearchParamsSetEntries thisArg next |> ignore
+        JsHeap.undefined()
+
+    let urlSearchParamsAppend (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) (value: JsHeap.Value) =
+        urlSearchParamsAppendText thisArg (JsHeap.toString nameValue) (JsHeap.toString value)
+
+    let urlSearchParamsDelete (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+        let name = JsHeap.toString nameValue
+        let next = JsHeap.newArray 0L
+        let entries = urlSearchParamsEntries thisArg
+        let len = JsHeap.arrayLength entries
+        let mutable i = 0L
+        while i < len do
+            let pair = JsHeap.arrayGetIndex entries i
+            if not (urlStringEquals (JsHeap.arrayGetIndex pair 0L) name) then
+                JsHeap.arrayPush next pair |> ignore
+            i <- i + 1L
+        urlSearchParamsSetEntries thisArg next |> ignore
+        JsHeap.undefined()
+
+    let urlSearchParamsForEach (thisArg: JsHeap.Value) (callback: JsHeap.Value) (thisValue: JsHeap.Value) =
+        if isFunction callback then
+            let entries = urlSearchParamsEntries thisArg
+            let len = JsHeap.arrayLength entries
+            let callbackThis = if usable thisValue then thisValue else JsHeap.undefined()
+            let mutable i = 0L
+            while i < len do
+                let pair = JsHeap.arrayGetIndex entries i
+                JsHeap.call3 callback callbackThis (JsHeap.arrayGetIndex pair 1L) (JsHeap.arrayGetIndex pair 0L) thisArg |> ignore
+                i <- i + 1L
+        JsHeap.undefined()
+
+    let urlSearchParamsEntriesMethod (thisArg: JsHeap.Value) =
+        let entries = urlSearchParamsEntries thisArg
+        let result = JsHeap.newArray 0L
+        let len = JsHeap.arrayLength entries
+        let mutable i = 0L
+        while i < len do
+            let pair = JsHeap.arrayGetIndex entries i
+            JsHeap.arrayPush result (urlSearchParamsPair (JsHeap.arrayGetIndex pair 0L) (JsHeap.arrayGetIndex pair 1L)) |> ignore
+            i <- i + 1L
+        result
+
+    let urlSearchParamsKeys (thisArg: JsHeap.Value) =
+        let entries = urlSearchParamsEntries thisArg
+        let result = JsHeap.newArray 0L
+        let len = JsHeap.arrayLength entries
+        let mutable i = 0L
+        while i < len do
+            JsHeap.arrayPush result (JsHeap.arrayGetIndex (JsHeap.arrayGetIndex entries i) 0L) |> ignore
+            i <- i + 1L
+        result
+
+    let urlSearchParamsValues (thisArg: JsHeap.Value) =
+        let entries = urlSearchParamsEntries thisArg
+        let result = JsHeap.newArray 0L
+        let len = JsHeap.arrayLength entries
+        let mutable i = 0L
+        while i < len do
+            JsHeap.arrayPush result (JsHeap.arrayGetIndex (JsHeap.arrayGetIndex entries i) 1L) |> ignore
+            i <- i + 1L
+        result
+
+    let urlSearchParamsToString (thisArg: JsHeap.Value) =
+        let entries = urlSearchParamsEntries thisArg
+        let len = JsHeap.arrayLength entries
+        let mutable out = JsHeap.stringLiteral ""
+        let mutable i = 0L
+        while i < len do
+            let pair = JsHeap.arrayGetIndex entries i
+            if i > 0L then out <- JsHeap.concat out (JsHeap.stringLiteral "&")
+            out <- JsHeap.concat out (JsHeap.concat (JsHeap.concat (urlQueryEncode (JsHeap.arrayGetIndex pair 0L)) (JsHeap.stringLiteral "=")) (urlQueryEncode (JsHeap.arrayGetIndex pair 1L)))
+            i <- i + 1L
+        out
+
+    let urlSearchParamsSort (_thisArg: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let urlCtor (thisArg: JsHeap.Value) (urlValue: JsHeap.Value) (baseValue: JsHeap.Value) =
+        let self = constructorTarget thisArg (JsHeap.nameLiteral "URL")
+        let raw =
+            if usable baseValue && not (stringValueStartsWith (JsHeap.toString urlValue) (JsHeap.stringLiteral "http")) then
+                resolveUrlAttributeValue (JsHeap.toString urlValue)
+            else
+                resolveUrlAttributeValue urlValue
+        let queryStart = stringIndexOfCharFrom raw 63L 0L
+        let hashStart = stringIndexOfCharFrom raw 35L 0L
+        let searchEnd = if hashStart >= 0L then hashStart else JsHeap.stringLength raw
+        let search =
+            if queryStart >= 0L && queryStart < searchEnd then JsHeap.stringSlice raw queryStart (searchEnd - queryStart)
+            else JsHeap.stringLiteral ""
+        let searchParams = urlSearchParamsCtor (JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "URLSearchParams"))) search
+        JsObjectDef.ofValue<ThinURLBrand> self
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "href") raw
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "search") search
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "searchParams") searchParams
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "origin") (locationComponent 9L)
+        |> JsObjectDef.value
+        |> ignore
+        self
+
+    let urlToString (thisArg: JsHeap.Value) =
+        JsHeap.get thisArg (JsHeap.nameLiteral "href")
+
+    let urlCreateObjectURL (_thisArg: JsHeap.Value) (objectValue: JsHeap.Value) =
+        let current = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.objectUrlNext
+        let nextId =
+            if JsHeap.kind current = JsHeap.ValueKind.number && JsHeap.intValue current > 0L then JsHeap.intValue current else 1L
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.objectUrlNext (JsHeap.int (nextId + 1L)) |> ignore
+        let url = JsHeap.concat (JsHeap.stringLiteral "blob:null/") (JsHeap.toString (JsHeap.int nextId))
+        JsHeap.setByValue (objectUrlRegistry()) url objectValue |> ignore
+        url
+
+    let urlRevokeObjectURL (_thisArg: JsHeap.Value) (urlValue: JsHeap.Value) =
+        JsHeap.setByValue (objectUrlRegistry()) (JsHeap.toString urlValue) (JsHeap.undefined()) |> ignore
+        JsHeap.undefined()
+
+    let urlSearchParamsClass =
+        JsClass.defineClass<ThinURLSearchParamsBrand, _> (JsHeap.nameLiteral "URLSearchParams") urlSearchParamsCtor objectPrototype
+    let urlSearchParamsPrototypeValue = urlSearchParamsClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinURLSearchParamsBrand> urlSearchParamsPrototypeValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "get") (JsHeap.nameLiteral "URLSearchParams.get") urlSearchParamsGet
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getAll") (JsHeap.nameLiteral "URLSearchParams.getAll") urlSearchParamsGetAll
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "URLSearchParams.has") urlSearchParamsHas
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "set") (JsHeap.nameLiteral "URLSearchParams.set") urlSearchParamsSet
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "append") (JsHeap.nameLiteral "URLSearchParams.append") urlSearchParamsAppend
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "URLSearchParams.delete") urlSearchParamsDelete
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "forEach") (JsHeap.nameLiteral "URLSearchParams.forEach") urlSearchParamsForEach
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "entries") (JsHeap.nameLiteral "URLSearchParams.entries") urlSearchParamsEntriesMethod
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "URLSearchParams.keys") urlSearchParamsKeys
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "values") (JsHeap.nameLiteral "URLSearchParams.values") urlSearchParamsValues
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "URLSearchParams.toString") urlSearchParamsToString
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "sort") (JsHeap.nameLiteral "URLSearchParams.sort") urlSearchParamsSort
+    |> JsObjectDef.value
+    |> ignore
+
+    let urlClass =
+        JsClass.defineClass<ThinURLBrand, _> (JsHeap.nameLiteral "URL") urlCtor objectPrototype
+        |> JsClass.defineNamedStaticMethod (JsHeap.nameLiteral "createObjectURL") (JsHeap.nameLiteral "URL.createObjectURL") urlCreateObjectURL
+        |> JsClass.defineNamedStaticMethod (JsHeap.nameLiteral "revokeObjectURL") (JsHeap.nameLiteral "URL.revokeObjectURL") urlRevokeObjectURL
+    let urlPrototypeValue = urlClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinURLBrand> urlPrototypeValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "URL.toString") urlToString
+    |> JsObjectDef.value
+    |> ignore
+
+    let mutationObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
+        let self = constructorTarget thisArg (JsHeap.nameLiteral "MutationObserver")
+        JsObjectDef.ofValue<ThinMutationObserverBrand> self |> JsObjectDef.value |> ignore
+        JsHeap.hiddenSet self JsHeap.HiddenSlot.mutationObserverCallback callback |> ignore
+        JsHeap.hiddenSet self JsHeap.HiddenSlot.mutationObserverTargets (JsHeap.newArray 0L) |> ignore
+        JsHeap.hiddenSet self JsHeap.HiddenSlot.mutationObserverRecords (JsHeap.newArray 0L) |> ignore
+        self
+
+    let mutationObserverObserve (thisArg: JsHeap.Value) (target: JsHeap.Value) (_options: JsHeap.Value) =
+        let targets = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mutationObserverTargets
+        if JsHeap.kind targets = JsHeap.ValueKind.array then JsHeap.arrayPush targets target |> ignore
+        JsHeap.undefined()
+
+    let mutationObserverDisconnect (thisArg: JsHeap.Value) =
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mutationObserverTargets (JsHeap.newArray 0L) |> ignore
+        JsHeap.undefined()
+
+    let mutationObserverTakeRecords (thisArg: JsHeap.Value) =
+        let records = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mutationObserverRecords
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mutationObserverRecords (JsHeap.newArray 0L) |> ignore
+        if JsHeap.kind records = JsHeap.ValueKind.array then records else JsHeap.newArray 0L
+
+    let intersectionObserverCtor (thisArg: JsHeap.Value) (callback: JsHeap.Value) (options: JsHeap.Value) =
+        let self = constructorTarget thisArg (JsHeap.nameLiteral "IntersectionObserver")
+        JsObjectDef.ofValue<ThinIntersectionObserverBrand> self
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "root") (if isObjectLike options then JsHeap.get options (JsHeap.nameLiteral "root") else JsHeap.null_())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "rootMargin") (JsHeap.stringLiteral "0px")
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "thresholds") (JsHeap.newArray 0L)
+        |> JsObjectDef.value
+        |> ignore
+        JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverCallback callback |> ignore
+        JsHeap.hiddenSet self JsHeap.HiddenSlot.intersectionObserverTargets (JsHeap.newArray 0L) |> ignore
+        self
+
+    let intersectionObserverObserve (thisArg: JsHeap.Value) (target: JsHeap.Value) =
+        let targets = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.intersectionObserverTargets
+        if JsHeap.kind targets = JsHeap.ValueKind.array then JsHeap.arrayPush targets target |> ignore
+        JsHeap.undefined()
+
+    let intersectionObserverUnobserve (_thisArg: JsHeap.Value) (_target: JsHeap.Value) = JsHeap.undefined()
+    let intersectionObserverDisconnect (thisArg: JsHeap.Value) =
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.intersectionObserverTargets (JsHeap.newArray 0L) |> ignore
+        JsHeap.undefined()
+    let intersectionObserverTakeRecords (_thisArg: JsHeap.Value) = JsHeap.newArray 0L
+    let intersectionObserverEntryCtor (thisArg: JsHeap.Value) (_init: JsHeap.Value) =
+        constructorTarget thisArg (JsHeap.nameLiteral "IntersectionObserverEntry")
+
+    let mutationObserverClass =
+        JsClass.defineClass<ThinMutationObserverBrand, _> (JsHeap.nameLiteral "MutationObserver") mutationObserverCtor objectPrototype
+    let mutationObserverPrototypeValue = mutationObserverClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinMutationObserverBrand> mutationObserverPrototypeValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "observe") (JsHeap.nameLiteral "MutationObserver.observe") mutationObserverObserve
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "disconnect") (JsHeap.nameLiteral "MutationObserver.disconnect") mutationObserverDisconnect
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "takeRecords") (JsHeap.nameLiteral "MutationObserver.takeRecords") mutationObserverTakeRecords
+    |> JsObjectDef.value
+    |> ignore
+
+    let intersectionObserverClass =
+        JsClass.defineClass<ThinIntersectionObserverBrand, _> (JsHeap.nameLiteral "IntersectionObserver") intersectionObserverCtor objectPrototype
+    let intersectionObserverPrototypeValue = intersectionObserverClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    JsObjectDef.ofValue<ThinIntersectionObserverBrand> intersectionObserverPrototypeValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "observe") (JsHeap.nameLiteral "IntersectionObserver.observe") intersectionObserverObserve
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "unobserve") (JsHeap.nameLiteral "IntersectionObserver.unobserve") intersectionObserverUnobserve
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "disconnect") (JsHeap.nameLiteral "IntersectionObserver.disconnect") intersectionObserverDisconnect
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "takeRecords") (JsHeap.nameLiteral "IntersectionObserver.takeRecords") intersectionObserverTakeRecords
+    |> JsObjectDef.value
+    |> ignore
+    let intersectionObserverEntryClass =
+        JsClass.defineClass<ThinIntersectionObserverEntryBrand, _> (JsHeap.nameLiteral "IntersectionObserverEntry") intersectionObserverEntryCtor objectPrototype
+
+    let computedStyleGetPropertyValue (thisArg: JsHeap.Value) (name: JsHeap.Value) =
+        let owner = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.styleOwner
+        let handle = if isObjectLike owner then handleOf owner else HostDom.nodeHandle 0L
+        textFromChain (HostDom.getComputedStylePropertyChain handle (textChain name))
+
+    let computedStyleNoop2 (_thisArg: JsHeap.Value) (_name: JsHeap.Value) (_value: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let windowGetComputedStyle (_thisArg: JsHeap.Value) (element: JsHeap.Value) (_pseudo: JsHeap.Value) =
+        let style =
+            JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObject())
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getPropertyValue") (JsHeap.nameLiteral "CSSStyleDeclaration.getPropertyValue") computedStyleGetPropertyValue
+            |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "setProperty") (JsHeap.nameLiteral "CSSStyleDeclaration.setProperty") computedStyleNoop2
+            |> JsObjectDef.value
+        JsHeap.hiddenSet style JsHeap.HiddenSlot.styleOwner element |> ignore
+        JsHeap.hiddenSet style JsHeap.HiddenSlot.styleComputed (JsHeap.bool true) |> ignore
+        style
+
+    let noop0 (_thisArg: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let noop1 (_thisArg: JsHeap.Value) (_arg0: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let noop2 (_thisArg: JsHeap.Value) (_arg0: JsHeap.Value) (_arg1: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let returnNull0 (_thisArg: JsHeap.Value) =
+        JsHeap.null_()
+
+    let returnTrue0 (_thisArg: JsHeap.Value) =
+        JsHeap.bool true
+
+    let returnFalse0 (_thisArg: JsHeap.Value) =
+        JsHeap.bool false
+
+    let identity1 (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        value
+
+    let quoteLangInstanceOf (_thisArg: JsHeap.Value) (obj: JsHeap.Value) (ctor: JsHeap.Value) =
+        if not (isObjectLike obj) || not (isObjectLike ctor) then
+            JsHeap.bool false
+        else
+            let ctorPrototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+            if not (isObjectLike ctorPrototype) then
+                JsHeap.bool false
+            else
+                let mutable cur = JsHeap.prototypeOf obj
+                let mutable guard = 0L
+                let mutable found = false
+                while not found && isObjectLike cur && guard < 1024L do
+                    if cur = ctorPrototype then
+                        found <- true
+                    else
+                        cur <- JsHeap.prototypeOf cur
+                        guard <- guard + 1L
+                JsHeap.bool found
+
+    let createUserActivation () =
+        JsObjectDef.defineDefault<ThinUserActivationBrand> [
+            JsObjectDef.data (JsHeap.nameLiteral "isActive") (JsHeap.bool true)
+            JsObjectDef.data (JsHeap.nameLiteral "hasBeenActive") (JsHeap.bool true)
+        ]
+        |> JsObjectDef.value
+
+    let navigatorGetBattery (_thisArg: JsHeap.Value) =
+        let battery =
+            JsObjectDef.defineDefault<ThinBatteryManagerBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "charging") (JsHeap.bool true)
+                JsObjectDef.data (JsHeap.nameLiteral "chargingTime") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "dischargingTime") (JsHeap.int 0L)
+                JsObjectDef.data (JsHeap.nameLiteral "level") (JsHeap.int 1L)
+                JsObjectDef.data (JsHeap.nameLiteral "onchargingchange") (JsHeap.null_())
+                JsObjectDef.data (JsHeap.nameLiteral "onchargingtimechange") (JsHeap.null_())
+                JsObjectDef.data (JsHeap.nameLiteral "ondischargingtimechange") (JsHeap.null_())
+                JsObjectDef.data (JsHeap.nameLiteral "onlevelchange") (JsHeap.null_())
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "BatteryManager.addEventListener") noop2
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "BatteryManager.removeEventListener") noop2
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "BatteryManager.dispatchEvent") returnFalse0
+            ]
+            |> JsObjectDef.value
+        resolvedPromise battery
+
+    let navigatorGetAutoplayPolicy (_thisArg: JsHeap.Value) (target: JsHeap.Value) =
+        if isObjectLike target then
+            if JsHeap.get target (JsHeap.nameLiteral "muted") = JsHeap.bool true then
+                JsHeap.stringLiteral "allowed"
+            else
+                JsHeap.stringLiteral "allowed-muted"
+        else
+            let targetText = lowerText target
+            if stringValueContains targetText (JsHeap.stringLiteral "audio") then
+                JsHeap.stringLiteral "allowed"
+            else
+                JsHeap.stringLiteral "allowed-muted"
+
+    let mediaCapabilitiesDecodingInfo (_thisArg: JsHeap.Value) (config: JsHeap.Value) =
+        let supportedTrack (track: JsHeap.Value) =
+            if isObjectLike track then
+                let contentType = JsHeap.get track (JsHeap.nameLiteral "contentType")
+                usable contentType && mediaTypeSupportScore false contentType > 0L
+            else
+                false
+        let supported =
+            if isObjectLike config then
+                let configType = lowerText (JsHeap.get config (JsHeap.nameLiteral "type"))
+                let typeOk =
+                    stringValueStartsWith configType (JsHeap.stringLiteral "media-source")
+                    || stringValueStartsWith configType (JsHeap.stringLiteral "file")
+                let video = JsHeap.get config (JsHeap.nameLiteral "video")
+                let audio = JsHeap.get config (JsHeap.nameLiteral "audio")
+                let hasVideo = isObjectLike video
+                let hasAudio = isObjectLike audio
+                typeOk
+                && (hasVideo || hasAudio)
+                && (not hasVideo || supportedTrack video)
+                && (not hasAudio || supportedTrack audio)
+            else
+                false
+        let result =
+            JsObjectDef.defineDefault<ThinMediaCapabilitiesBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "supported") (JsHeap.bool supported)
+                JsObjectDef.data (JsHeap.nameLiteral "smooth") (JsHeap.bool supported)
+                JsObjectDef.data (JsHeap.nameLiteral "powerEfficient") (JsHeap.bool supported)
+                JsObjectDef.data (JsHeap.nameLiteral "keySystemAccess") (JsHeap.null_())
+            ]
+            |> JsObjectDef.value
+        resolvedPromise result
+
+    let windowAtob (_thisArg: JsHeap.Value) (inputValue: JsHeap.Value) =
+        JsHeap.base64DecodeLatin1 (JsHeap.toString inputValue)
+
+    let windowBtoa (_thisArg: JsHeap.Value) (inputValue: JsHeap.Value) =
+        JsHeap.base64EncodeLatin1 (JsHeap.toString inputValue)
+
+    let storageData (thisArg: JsHeap.Value) =
+        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.storageData
+        if isObjectLike existing then
+            existing
+        else
+            let created = JsHeap.newObject()
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.storageData created |> ignore
+            created
+
+    let storageGetItem (thisArg: JsHeap.Value) (keyValue: JsHeap.Value) =
+        let value = JsHeap.getOwnValueByKey (storageData thisArg) (JsHeap.toString keyValue)
+        if usable value then value else JsHeap.null_()
+
+    let storageSetItem (thisArg: JsHeap.Value) (keyValue: JsHeap.Value) (value: JsHeap.Value) =
+        let key = JsHeap.toString keyValue
+        let text = JsHeap.toString value
+        JsHeap.setByValue (storageData thisArg) key text |> ignore
+        JsHeap.setByValue thisArg key text |> ignore
+        JsHeap.undefined()
+
+    let storageRemoveItem (thisArg: JsHeap.Value) (keyValue: JsHeap.Value) =
+        let key = JsHeap.toString keyValue
+        JsHeap.setByValue (storageData thisArg) key (JsHeap.undefined()) |> ignore
+        JsHeap.setByValue thisArg key (JsHeap.undefined()) |> ignore
+        JsHeap.undefined()
+
+    let storageClear (thisArg: JsHeap.Value) =
+        let data = storageData thisArg
+        let keys = JsHeap.ownEnumerableStringKeys data
+        let len = JsHeap.arrayLength keys
+        let mutable i = 0L
+        while i < len do
+            let key = JsHeap.arrayGetIndex keys i
+            JsHeap.setByValue data key (JsHeap.undefined()) |> ignore
+            JsHeap.setByValue thisArg key (JsHeap.undefined()) |> ignore
+            i <- i + 1L
+        JsHeap.undefined()
+
+    let storageLengthGetter (thisArg: JsHeap.Value) =
+        let data = storageData thisArg
+        let keys = JsHeap.ownEnumerableStringKeys data
+        let len = JsHeap.arrayLength keys
+        let mutable i = 0L
+        let mutable count = 0L
+        while i < len do
+            if usable (JsHeap.getOwnValueByKey data (JsHeap.arrayGetIndex keys i)) then
+                count <- count + 1L
+            i <- i + 1L
+        JsHeap.int count
+
+    let storageKey (thisArg: JsHeap.Value) (index: JsHeap.Value) =
+        let target = numericInt index
+        let data = storageData thisArg
+        let keys = JsHeap.ownEnumerableStringKeys data
+        let len = JsHeap.arrayLength keys
+        let mutable i = 0L
+        let mutable count = 0L
+        let mutable found = JsHeap.null_()
+        while i < len do
+            let key = JsHeap.arrayGetIndex keys i
+            if usable (JsHeap.getOwnValueByKey data key) then
+                if count = target then
+                    found <- key
+                count <- count + 1L
+            i <- i + 1L
+        found
+
+    let createStorageObject () =
+        let storage =
+            JsObjectDef.defineDefault<ThinStorageBrand> [
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "getItem") (JsHeap.nameLiteral "Storage.getItem") storageGetItem
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "setItem") (JsHeap.nameLiteral "Storage.setItem") storageSetItem
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "removeItem") (JsHeap.nameLiteral "Storage.removeItem") storageRemoveItem
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "clear") (JsHeap.nameLiteral "Storage.clear") storageClear
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "key") (JsHeap.nameLiteral "Storage.key") storageKey
+            ]
+            |> JsObjectDef.defineGetter
+                (JsHeap.nameLiteral "length")
+                (JsHeap.functionValue storageLengthGetter (JsHeap.nameLiteral "Storage.length.get"))
+                true
+                true
+            |> JsObjectDef.value
+        JsHeap.hiddenSet storage JsHeap.HiddenSlot.storageData (JsHeap.newObject()) |> ignore
+        storage
+
+    let cacheEntries (thisArg: JsHeap.Value) =
+        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.cacheEntries
+        if isObjectLike existing then
+            existing
+        else
+            let entries = JsHeap.newObject()
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.cacheEntries entries |> ignore
+            entries
+
+    let cacheStorageEntries (thisArg: JsHeap.Value) =
+        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.cacheStorageEntries
+        if isObjectLike existing then
+            existing
+        else
+            let entries = JsHeap.newObject()
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.cacheStorageEntries entries |> ignore
+            entries
+
+    let cacheRequestKey (request: JsHeap.Value) =
+        if isObjectLike request then
+            let url = JsHeap.get request (JsHeap.nameLiteral "url")
+            if usable url then JsHeap.toString url else JsHeap.toString request
+        else
+            JsHeap.toString request
+
+    let cacheMatchValue (thisArg: JsHeap.Value) (request: JsHeap.Value) =
+        let value = JsHeap.getOwnValueByKey (cacheEntries thisArg) (cacheRequestKey request)
+        if usable value then value else JsHeap.undefined()
+
+    let cacheMatch (thisArg: JsHeap.Value) (request: JsHeap.Value) (_options: JsHeap.Value) =
+        resolvedPromise (cacheMatchValue thisArg request)
+
+    let cacheMatchAll (thisArg: JsHeap.Value) (request: JsHeap.Value) (_options: JsHeap.Value) =
+        let result = JsHeap.newArray 0L
+        let value = cacheMatchValue thisArg request
+        if usable value then JsHeap.arrayPush result value |> ignore
+        resolvedPromise result
+
+    let cachePut (thisArg: JsHeap.Value) (request: JsHeap.Value) (response: JsHeap.Value) =
+        JsHeap.setByValue (cacheEntries thisArg) (cacheRequestKey request) response |> ignore
+        resolvedPromise (JsHeap.undefined())
+
+    let cacheDelete (thisArg: JsHeap.Value) (request: JsHeap.Value) (_options: JsHeap.Value) =
+        let entries = cacheEntries thisArg
+        let key = cacheRequestKey request
+        let had = usable (JsHeap.getOwnValueByKey entries key)
+        if had then JsHeap.setByValue entries key (JsHeap.undefined()) |> ignore
+        resolvedPromise (JsHeap.bool had)
+
+    let cacheKeys (thisArg: JsHeap.Value) (_request: JsHeap.Value) (_options: JsHeap.Value) =
+        let entries = cacheEntries thisArg
+        let keys = JsHeap.ownEnumerableStringKeys entries
+        let result = JsHeap.newArray 0L
+        let len = JsHeap.arrayLength keys
+        let mutable i = 0L
+        while i < len do
+            let key = JsHeap.arrayGetIndex keys i
+            if usable (JsHeap.getOwnValueByKey entries key) then
+                JsHeap.arrayPush result key |> ignore
+            i <- i + 1L
+        resolvedPromise result
+
+    let cacheAdd (_thisArg: JsHeap.Value) (_request: JsHeap.Value) =
+        resolvedPromise (JsHeap.undefined())
+
+    let cacheAddAll (_thisArg: JsHeap.Value) (_requests: JsHeap.Value) =
+        resolvedPromise (JsHeap.undefined())
+
+    let createCacheObject (nameValue: JsHeap.Value) =
+        let cache =
+            JsObjectDef.defineDefault<ThinCacheBrand> [
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "match") (JsHeap.nameLiteral "Cache.match") cacheMatch
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "matchAll") (JsHeap.nameLiteral "Cache.matchAll") cacheMatchAll
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "put") (JsHeap.nameLiteral "Cache.put") cachePut
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "Cache.delete") cacheDelete
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "Cache.keys") cacheKeys
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "add") (JsHeap.nameLiteral "Cache.add") cacheAdd
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "addAll") (JsHeap.nameLiteral "Cache.addAll") cacheAddAll
+            ]
+            |> JsObjectDef.value
+        JsHeap.hiddenSet cache JsHeap.HiddenSlot.cacheName (JsHeap.toString nameValue) |> ignore
+        JsHeap.hiddenSet cache JsHeap.HiddenSlot.cacheEntries (JsHeap.newObject()) |> ignore
+        cache
+
+    let cacheStorageOpen (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+        let entries = cacheStorageEntries thisArg
+        let name = JsHeap.toString nameValue
+        let existing = JsHeap.getOwnValueByKey entries name
+        let cache =
+            if usable existing then
+                existing
+            else
+                let created = createCacheObject name
+                JsHeap.setByValue entries name created |> ignore
+                created
+        resolvedPromise cache
+
+    let cacheStorageMatch (thisArg: JsHeap.Value) (request: JsHeap.Value) (_options: JsHeap.Value) =
+        let entries = cacheStorageEntries thisArg
+        let names = JsHeap.ownEnumerableStringKeys entries
+        let len = JsHeap.arrayLength names
+        let mutable i = 0L
+        let mutable found = JsHeap.undefined()
+        while i < len && not (usable found) do
+            let cache = JsHeap.getOwnValueByKey entries (JsHeap.arrayGetIndex names i)
+            if usable cache then found <- cacheMatchValue cache request
+            i <- i + 1L
+        resolvedPromise found
+
+    let cacheStorageDelete (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+        let entries = cacheStorageEntries thisArg
+        let name = JsHeap.toString nameValue
+        let had = usable (JsHeap.getOwnValueByKey entries name)
+        if had then JsHeap.setByValue entries name (JsHeap.undefined()) |> ignore
+        resolvedPromise (JsHeap.bool had)
+
+    let cacheStorageHas (thisArg: JsHeap.Value) (nameValue: JsHeap.Value) =
+        resolvedPromise (JsHeap.bool (usable (JsHeap.getOwnValueByKey (cacheStorageEntries thisArg) (JsHeap.toString nameValue))))
+
+    let cacheStorageKeys (thisArg: JsHeap.Value) =
+        let entries = cacheStorageEntries thisArg
+        let keys = JsHeap.ownEnumerableStringKeys entries
+        let result = JsHeap.newArray 0L
+        let len = JsHeap.arrayLength keys
+        let mutable i = 0L
+        while i < len do
+            let key = JsHeap.arrayGetIndex keys i
+            if usable (JsHeap.getOwnValueByKey entries key) then
+                JsHeap.arrayPush result key |> ignore
+            i <- i + 1L
+        resolvedPromise result
+
+    let createCacheStorageObject () =
+        let cacheStorage =
+            JsObjectDef.defineDefault<ThinCacheStorageBrand> [
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "match") (JsHeap.nameLiteral "CacheStorage.match") cacheStorageMatch
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "open") (JsHeap.nameLiteral "CacheStorage.open") cacheStorageOpen
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "CacheStorage.delete") cacheStorageDelete
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "CacheStorage.has") cacheStorageHas
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "CacheStorage.keys") cacheStorageKeys
+            ]
+            |> JsObjectDef.value
+        JsHeap.hiddenSet cacheStorage JsHeap.HiddenSlot.cacheStorageEntries (JsHeap.newObject()) |> ignore
+        cacheStorage
+
+    let cryptoGetRandomValues (_thisArg: JsHeap.Value) (arrayValue: JsHeap.Value) =
+        let len = numericInt (JsHeap.get arrayValue (JsHeap.nameLiteral "length"))
+        let mutable i = 0L
+        while i < len do
+            let byteValue = ((i * 1103515245L) + 12345L) &&& 255L
+            JsHeap.setByValue arrayValue (JsHeap.int i) (JsHeap.int byteValue) |> ignore
+            i <- i + 1L
+        arrayValue
+
+    let cryptoRandomUuid (_thisArg: JsHeap.Value) =
+        JsHeap.stringLiteral "00000000-0000-4000-8000-000000000000"
+
+    let createCryptoObject () =
+        JsObjectDef.defineDefault<ThinCryptoBrand> [
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "getRandomValues") (JsHeap.nameLiteral "crypto.getRandomValues") cryptoGetRandomValues
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "randomUUID") (JsHeap.nameLiteral "crypto.randomUUID") cryptoRandomUuid
+        ]
+        |> JsObjectDef.value
+
+    let trustedResourceWrappedValue (value: JsHeap.Value) =
+        if isObjectLike value then
+            let trustedResource = JsHeap.get value (JsHeap.nameLiteral "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue")
+            if usable trustedResource then
+                trustedResource
+            else
+                let safeScript = JsHeap.get value (JsHeap.nameLiteral "privateDoNotAccessOrElseSafeScriptWrappedValue")
+                if usable safeScript then
+                    safeScript
+                else
+                    let safeHtml = JsHeap.get value (JsHeap.nameLiteral "privateDoNotAccessOrElseSafeHtmlWrappedValue")
+                    if usable safeHtml then safeHtml else value
+        else
+            value
+
+    let trustedTypePolicyApply (thisArg: JsHeap.Value) (methodName: JsHeap.Value) (value: JsHeap.Value) =
+        let rules = JsHeap.get thisArg (JsHeap.nameLiteral "__trustedTypesRules")
+        let callback = if isObjectLike rules then JsHeap.getByValue rules methodName else JsHeap.undefined()
+        let input = domStringValue (trustedResourceWrappedValue value)
+        let result =
+            if isFunction callback then JsHeap.call1 callback rules input else input
+        domStringValue (trustedResourceWrappedValue result)
+
+    let trustedTypePolicyCreateHtml (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        trustedTypePolicyApply thisArg (JsHeap.stringLiteral "createHTML") value
+
+    let trustedTypePolicyCreateScript (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        trustedTypePolicyApply thisArg (JsHeap.stringLiteral "createScript") value
+
+    let trustedTypePolicyCreateScriptUrl (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        trustedTypePolicyApply thisArg (JsHeap.stringLiteral "createScriptURL") value
+
+    let createTrustedTypePolicyObject () =
+        JsObjectDef.defineDefault<ThinTrustedTypePolicyBrand> [
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "createHTML") (JsHeap.nameLiteral "TrustedTypePolicy.createHTML") trustedTypePolicyCreateHtml
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "createScript") (JsHeap.nameLiteral "TrustedTypePolicy.createScript") trustedTypePolicyCreateScript
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "createScriptURL") (JsHeap.nameLiteral "TrustedTypePolicy.createScriptURL") trustedTypePolicyCreateScriptUrl
+        ]
+        |> JsObjectDef.value
+
+    let trustedTypesCreatePolicy (_thisArg: JsHeap.Value) (name: JsHeap.Value) (rules: JsHeap.Value) =
+        let policy = createTrustedTypePolicyObject()
+        JsHeap.defineOwnData policy (JsHeap.nameLiteral "__trustedTypesRules") rules |> ignore
+        JsHeap.defineOwnData policy (JsHeap.nameLiteral "name") (domStringValue name) |> ignore
+        policy
+
+    let trustedTypesIsTypedValue (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
+        JsHeap.bool false
+
+    let createTrustedTypesObject () =
+        JsObjectDef.defineDefault<ThinTrustedTypesBrand> [
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "createPolicy") (JsHeap.nameLiteral "trustedTypes.createPolicy") trustedTypesCreatePolicy
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "isHTML") (JsHeap.nameLiteral "trustedTypes.isHTML") trustedTypesIsTypedValue
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "isScript") (JsHeap.nameLiteral "trustedTypes.isScript") trustedTypesIsTypedValue
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "isScriptURL") (JsHeap.nameLiteral "trustedTypes.isScriptURL") trustedTypesIsTypedValue
+        ]
+        |> JsObjectDef.value
+
+    let mediaQueryAddListener (thisArg: JsHeap.Value) (listener: JsHeap.Value) =
+        let listeners = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mediaQueryListeners
+        if JsHeap.kind listeners = JsHeap.ValueKind.array then
+            JsHeap.arrayPush listeners listener |> ignore
+        JsHeap.undefined()
+
+    let mediaQueryRemoveListener (_thisArg: JsHeap.Value) (_listener: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let mediaQueryAddEventListener (thisArg: JsHeap.Value) (_typeName: JsHeap.Value) (listener: JsHeap.Value) =
+        mediaQueryAddListener thisArg listener
+
+    let mediaQueryRemoveEventListener (_thisArg: JsHeap.Value) (_typeName: JsHeap.Value) (_listener: JsHeap.Value) =
+        JsHeap.undefined()
+
+    let windowMatchMedia (_thisArg: JsHeap.Value) (query: JsHeap.Value) =
+        let matches = HostDom.matchMedia (textChain query) <> 0L
+        let list =
+            JsObjectDef.defineDefault<ThinMediaQueryListBrand> [
+                JsObjectDef.data (JsHeap.nameLiteral "matches") (JsHeap.bool matches)
+                JsObjectDef.data (JsHeap.nameLiteral "media") (JsHeap.toString query)
+                JsObjectDef.data (JsHeap.nameLiteral "onchange") (JsHeap.null_())
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "addListener") (JsHeap.nameLiteral "MediaQueryList.addListener") mediaQueryAddListener
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "removeListener") (JsHeap.nameLiteral "MediaQueryList.removeListener") mediaQueryRemoveListener
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "MediaQueryList.addEventListener") mediaQueryAddEventListener
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "MediaQueryList.removeEventListener") mediaQueryRemoveEventListener
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "MediaQueryList.dispatchEvent") returnFalse0
+            ]
+            |> JsObjectDef.value
+        JsHeap.hiddenSet list JsHeap.HiddenSlot.mediaQueryListeners (JsHeap.newArray 0L) |> ignore
+        list
+
+    let fontsLoad (_thisArg: JsHeap.Value) (_query: JsHeap.Value) =
+        resolvedPromise (JsHeap.newArray 0L)
+
+    let createFontsObject () =
+        let ready = resolvedPromise (JsHeap.newArray 0L)
+        JsObjectDef.defineDefault<ThinFontFaceSetBrand> [
+            JsObjectDef.data (JsHeap.nameLiteral "ready") ready
+            JsObjectDef.data (JsHeap.nameLiteral "status") (JsHeap.stringLiteral "loaded")
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "FontFaceSet.addEventListener") noop2
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "FontFaceSet.removeEventListener") noop2
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "FontFaceSet.dispatchEvent") returnFalse0
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "check") (JsHeap.nameLiteral "FontFaceSet.check") returnTrue0
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "load") (JsHeap.nameLiteral "FontFaceSet.load") fontsLoad
+        ]
+        |> JsObjectDef.value
+
+    let ytcsiNamespace () =
+        JsObjectDef.defineDefault<ThinYtcsiBrand> [
+            JsObjectDef.data (JsHeap.nameLiteral "tick") (JsHeap.newObject())
+            JsObjectDef.data (JsHeap.nameLiteral "info") (JsHeap.newObject())
+            JsObjectDef.data (JsHeap.nameLiteral "gel") (JsHeap.newObject())
+        ]
+        |> JsObjectDef.value
+
+    let ytcsiGt (thisArg: JsHeap.Value) (name: JsHeap.Value) =
+        let key = JsHeap.concat (JsHeap.toString name) (JsHeap.stringLiteral "data_")
+        let existing = JsHeap.getByValue thisArg key
+        if usable existing then
+            existing
+        else
+            let ns = ytcsiNamespace()
+            JsHeap.setByValue thisArg key ns |> ignore
+            ns
+
+    let ytcsiNow (_thisArg: JsHeap.Value) =
+        JsHeap.int 0L
+
+    let ytcsiTick (thisArg: JsHeap.Value) (label: JsHeap.Value) (timeValue: JsHeap.Value) (nsName: JsHeap.Value) =
+        let ns = ytcsiGt thisArg nsName
+        JsHeap.set (JsHeap.get ns (JsHeap.nameLiteral "tick")) (JsHeap.nameLiteral "last") (JsHeap.toString label) |> ignore
+        JsHeap.setByValue (JsHeap.get ns (JsHeap.nameLiteral "tick")) (JsHeap.toString label) timeValue |> ignore
+        JsHeap.undefined()
+
+    let ytcsiInfo (thisArg: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) (nsName: JsHeap.Value) =
+        let ns = ytcsiGt thisArg nsName
+        let info = JsHeap.get ns (JsHeap.nameLiteral "info")
+        JsHeap.setByValue info (JsHeap.toString key) value |> ignore
+        info
+
+    let ytcsiInfoGel (thisArg: JsHeap.Value) (payload: JsHeap.Value) (nsName: JsHeap.Value) =
+        let ns = ytcsiGt thisArg nsName
+        let gel = JsHeap.get ns (JsHeap.nameLiteral "gel")
+        let existing = JsHeap.get gel (JsHeap.nameLiteral "preLoggedGelInfos")
+        let arr =
+            if usable existing then existing
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.set gel (JsHeap.nameLiteral "preLoggedGelInfos") created |> ignore
+                created
+        JsHeap.arrayPush arr payload |> ignore
+        JsHeap.undefined()
+
+    let createYtcsiObject () =
+        JsObjectDef.defineDefault<ThinYtcsiBrand> [
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "gt") (JsHeap.nameLiteral "ytcsi.gt") ytcsiGt
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "now") (JsHeap.nameLiteral "ytcsi.now") ytcsiNow
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "tick") (JsHeap.nameLiteral "ytcsi.tick") ytcsiTick
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "mark") (JsHeap.nameLiteral "ytcsi.mark") noop1
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "setStartTime") (JsHeap.nameLiteral "ytcsi.setStartTime") ytcsiTick
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "setStart") (JsHeap.nameLiteral "ytcsi.setStart") ytcsiTick
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "getReportedTime") (JsHeap.nameLiteral "ytcsi.getReportedTime") ytcsiNow
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "info") (JsHeap.nameLiteral "ytcsi.info") ytcsiInfo
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "infoGel") (JsHeap.nameLiteral "ytcsi.infoGel") ytcsiInfoGel
+        ]
+        |> JsObjectDef.value
+
+    let dynamicImportStub (_thisArg: JsHeap.Value) (_specifier: JsHeap.Value) =
+        resolvedPromise (JsHeap.undefined())
+
+    let locationToString (thisArg: JsHeap.Value) =
+        let overrideHref = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.locationHref
+        if usable overrideHref then JsHeap.toString overrideHref else locationComponent 1L
+
+    let locationHrefGetter (thisArg: JsHeap.Value) =
+        locationToString thisArg
+
+    let locationHrefSetter (thisArg: JsHeap.Value) (href: JsHeap.Value) =
+        let text = JsHeap.toString href
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.locationHref text |> ignore
+        HostDom.navigate 1L (textChain text) |> ignore
+        text
+
+    let locationProtocolGetter (_thisArg: JsHeap.Value) = locationComponent 2L
+    let locationHostGetter (_thisArg: JsHeap.Value) = locationComponent 3L
+    let locationHostnameGetter (_thisArg: JsHeap.Value) = locationComponent 4L
+    let locationPortGetter (_thisArg: JsHeap.Value) = locationComponent 5L
+    let locationPathnameGetter (_thisArg: JsHeap.Value) = locationComponent 6L
+    let locationSearchGetter (_thisArg: JsHeap.Value) = locationComponent 7L
+    let locationHashGetter (_thisArg: JsHeap.Value) = locationComponent 8L
+    let locationOriginGetter (_thisArg: JsHeap.Value) = locationComponent 9L
+
+    let locationAssign (thisArg: JsHeap.Value) (href: JsHeap.Value) =
+        locationHrefSetter thisArg href |> ignore
+        JsHeap.undefined()
+
+    let locationReplace (thisArg: JsHeap.Value) (href: JsHeap.Value) =
+        let text = JsHeap.toString href
+        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.locationHref text |> ignore
+        HostDom.navigate 2L (textChain text) |> ignore
+        JsHeap.undefined()
+
+    let locationReload (_thisArg: JsHeap.Value) =
+        HostDom.navigate 3L (HostBuffer.none()) |> ignore
+        JsHeap.undefined()
+
+    let historyBack (_thisArg: JsHeap.Value) =
+        HostDom.history 3L -1L (HostBuffer.none()) |> ignore
+        JsHeap.undefined()
+
+    let historyForward (_thisArg: JsHeap.Value) =
+        HostDom.history 3L 1L (HostBuffer.none()) |> ignore
+        JsHeap.undefined()
+
+    let historyGo (_thisArg: JsHeap.Value) (delta: JsHeap.Value) =
+        HostDom.history 3L (numericInt delta) (HostBuffer.none()) |> ignore
+        JsHeap.undefined()
+
+    let historyPushState (thisArg: JsHeap.Value) (state: JsHeap.Value) (_title: JsHeap.Value) (url: JsHeap.Value) =
+        JsHeap.set thisArg (JsHeap.nameLiteral "state") state |> ignore
+        if usable url then
+            HostDom.history 1L 0L (textChain url) |> ignore
+        JsHeap.undefined()
+
+    let historyReplaceState (thisArg: JsHeap.Value) (state: JsHeap.Value) (_title: JsHeap.Value) (url: JsHeap.Value) =
+        JsHeap.set thisArg (JsHeap.nameLiteral "state") state |> ignore
+        if usable url then
+            HostDom.history 2L 0L (textChain url) |> ignore
+        JsHeap.undefined()
+
+    let nodeFilterObj =
+        JsObjectDef.ofValue<ThinNodeFilterBrand> (JsHeap.newObject())
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "FILTER_ACCEPT") (JsHeap.int 1L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "FILTER_REJECT") (JsHeap.int 2L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "FILTER_SKIP") (JsHeap.int 3L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "SHOW_ALL") (JsHeap.int -1L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "SHOW_ELEMENT") (JsHeap.int 1L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "SHOW_TEXT") (JsHeap.int 4L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "SHOW_COMMENT") (JsHeap.int 128L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "SHOW_DOCUMENT") (JsHeap.int 256L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "SHOW_DOCUMENT_FRAGMENT") (JsHeap.int 1024L)
+        |> JsObjectDef.value
+
     // Parent-resolver hook for the event dispatch path (see parentEventTargetOf
     // in the legacy runtime): called as fn(target) -> parent wrapper or null.
     let thinParentOf (_thisArg: JsHeap.Value) (node: JsHeap.Value) =
         wrapId elementProto (DomRing.parent (idOf node))
-    JsHeap.hiddenSet documentObj JsHeap.HiddenSlot.domThinParentFn
-        (JsHeap.functionValue thinParentOf (JsHeap.nameLiteral "ThinDom.parentOf"))
-    |> ignore
 
-    // Registry id -> HandleTable handle, callable from any legacy context (the
-    // thin-aware handleOf uses this; managed primitives can't lower there).
+    // Registry id -> HandleTable handle, callable from thin runtime helpers.
     let thinIdToHandle (_thisArg: JsHeap.Value) (idVal: JsHeap.Value) =
         JsHeap.int (DomRing.idToHandle (JsHeap.intValue idVal))
-    JsHeap.hiddenSet documentObj JsHeap.HiddenSlot.domThinIdToHandleFn
-        (JsHeap.functionValue thinIdToHandle (JsHeap.nameLiteral "ThinDom.idToHandle"))
-    |> ignore
+
+    let installThinDomInteropHooks (target: JsHeap.Value) =
+        if isObjectLike target then
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.domThinParentFn
+                (JsHeap.functionValue thinParentOf (JsHeap.nameLiteral "ThinDom.parentOf"))
+            |> ignore
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.domThinIdToHandleFn
+                (JsHeap.functionValue thinIdToHandle (JsHeap.nameLiteral "ThinDom.idToHandle"))
+            |> ignore
+
+    installThinDomInteropHooks documentObj
 
     // --- TreeWalker (the navigator subset ShadyDOM uses: assignable
     //     currentNode + parentNode/firstChild/lastChild/next/previousSibling,
@@ -689,7 +3661,7 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         if curId <= 0L then JsHeap.null_()
         else
             let pid = DomRing.parent curId
-            if pid > 0L then walkerMove thisArg (wrapId elementProto pid)
+            if pid > 0L then walkerMove thisArg (wrapNodeId pid)
             elif curId = DomRing.read 5L then walkerMove thisArg documentObj
             else JsHeap.null_()
 
@@ -811,18 +3783,78 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTreeWalker") (JsHeap.nameLiteral "Document.createTreeWalker") documentCreateTreeWalker
     |> JsObjectDef.value
     |> ignore
-
-    // ownerDocument / parentElement (late: they close over documentObj).
-    let ownerDocumentGetter (_thisArg: JsHeap.Value) = documentObj
-    let parentElementGetter (thisArg: JsHeap.Value) =
-        wrapId elementProto (DomRing.parent (idOf thisArg))
-    JsObjectDef.ofValue<ThinNodeBrand> nodeProtoValue
-    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ownerDocument") (JsHeap.functionValue ownerDocumentGetter (JsHeap.nameLiteral "Node.ownerDocument.get")) true true
-    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentElement") (JsHeap.functionValue parentElementGetter (JsHeap.nameLiteral "Node.parentElement.get")) true true
+    JsObjectDef.ofValue<ThinDocumentBrand> documentProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createTreeWalker") (JsHeap.nameLiteral "Document.createTreeWalker") documentCreateTreeWalker
     |> JsObjectDef.value
     |> ignore
 
-    let globalObj = JsHeap.globalThis()
+    // ownerDocument / parentElement (late: they close over documentObj).
+    let ownerDocumentGetter (_thisArg: JsHeap.Value) = documentObj
+    let nodeGetRootNode (thisArg: JsHeap.Value) =
+        let mutable current = thisArg
+        let mutable keepGoing = idOf current > 0L
+        let mutable guard = 0L
+        while keepGoing && guard < 1024L do
+            let parent = parentNodeGetter current
+            if usable parent then
+                current <- parent
+                guard <- guard + 1L
+            else
+                keepGoing <- false
+        let currentId = idOf current
+        if isShadowRootWrapper current then
+            current
+        elif currentId > 0L && DomRing.isConnected currentId <> 0L then
+            documentObj
+        else
+            current
+    let parentElementGetter (thisArg: JsHeap.Value) =
+        if isShadowRootWrapper thisArg then
+            JsHeap.null_()
+        else
+            let parentId = DomRing.parent (idOf thisArg)
+            if parentId <= 0L || isShadowRootId parentId || DomRing.nodeKind parentId <> 1L then
+                JsHeap.null_()
+            else
+                wrapNodeId parentId
+    JsObjectDef.ofValue<ThinNodeBrand> nodeProtoValue
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "ownerDocument") (JsHeap.functionValue ownerDocumentGetter (JsHeap.nameLiteral "Node.ownerDocument.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "parentElement") (JsHeap.functionValue parentElementGetter (JsHeap.nameLiteral "Node.parentElement.get")) true true
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getRootNode") (JsHeap.nameLiteral "Node.getRootNode") nodeGetRootNode
+    |> JsObjectDef.value
+    |> ignore
+
+    let repairGlobalAliases () =
+        let globalObj = JsHeap.globalThis()
+        JsHeap.setGlobal (JsHeap.nameLiteral "window") globalObj |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "self") globalObj |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "top") globalObj |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "parent") globalObj |> ignore
+        JsHeap.setGlobal (JsHeap.nameLiteral "globalThis") globalObj |> ignore
+        JsHeap.set globalObj (JsHeap.nameLiteral "window") globalObj |> ignore
+        JsHeap.set globalObj (JsHeap.nameLiteral "self") globalObj |> ignore
+        JsHeap.set globalObj (JsHeap.nameLiteral "top") globalObj |> ignore
+        JsHeap.set globalObj (JsHeap.nameLiteral "parent") globalObj |> ignore
+        JsHeap.set globalObj (JsHeap.nameLiteral "globalThis") globalObj |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "window") globalObj |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "self") globalObj |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "top") globalObj |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "parent") globalObj |> ignore
+        JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "globalThis") globalObj |> ignore
+        globalObj
+
+    let publish (name: JsHeap.Name) (value: JsHeap.Value) =
+        let globalObj = repairGlobalAliases()
+        JsHeap.setGlobal name value |> ignore
+        JsHeap.set globalObj name value |> ignore
+        JsHeap.defineOwnData globalObj name value |> ignore
+        let win = JsHeap.get globalObj (JsHeap.nameLiteral "window")
+        if usable win then
+            JsHeap.set win name value |> ignore
+            JsHeap.defineOwnData win name value |> ignore
+        value
+
+    let globalObj = repairGlobalAliases()
     JsHeap.setGlobal (JsHeap.nameLiteral "document") documentObj |> ignore
     JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "document") documentObj |> ignore
 
@@ -830,23 +3862,219 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     // prototype chain (window -> Window.prototype), which this engine's global
     // object doesn't have. ShadyDOM's own guard (`window.__shady_native_X ===
     // void 0 && ...`) makes pre-seeding them the sanctioned escape hatch.
-    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_addEventListener") legacyAddEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_removeEventListener") legacyRemoveEventListener |> ignore
-    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_dispatchEvent") legacyDispatchEvent |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_addEventListener") legacyAddEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_removeEventListener") legacyRemoveEventListener |> ignore
-    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_dispatchEvent") legacyDispatchEvent |> ignore
+    let windowAddEventListener = JsHeap.functionValue thinAddEventListener (JsHeap.nameLiteral "Window.addEventListener")
+    let windowRemoveEventListener = JsHeap.functionValue thinRemoveEventListener (JsHeap.nameLiteral "Window.removeEventListener")
+    let windowDispatchEvent = JsHeap.functionValue thinDispatchEvent (JsHeap.nameLiteral "Window.dispatchEvent")
+    JsHeap.setGlobal (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
+    JsHeap.setGlobal (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
+    JsHeap.setGlobal (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
+    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "addEventListener") windowAddEventListener |> ignore
+    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "removeEventListener") windowRemoveEventListener |> ignore
+    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "dispatchEvent") windowDispatchEvent |> ignore
+    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
+    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
+    JsHeap.setGlobal (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
+    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_addEventListener") windowAddEventListener |> ignore
+    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_removeEventListener") windowRemoveEventListener |> ignore
+    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "__shady_native_dispatchEvent") windowDispatchEvent |> ignore
+
+    let locationPrototype =
+        JsObjectDef.defineDefault<ThinLocationBrand> []
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "Location.toString") locationToString
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "assign") (JsHeap.nameLiteral "Location.assign") locationAssign
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "replace") (JsHeap.nameLiteral "Location.replace") locationReplace
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "reload") (JsHeap.nameLiteral "Location.reload") locationReload
+        |> JsObjectDef.value
+    let locationObj =
+        JsObjectDef.ofValue<ThinLocationBrand> (JsHeap.newObjectWithPrototype locationPrototype)
+        |> JsObjectDef.defineAccessor
+            (JsHeap.nameLiteral "href")
+            (JsHeap.functionValue locationHrefGetter (JsHeap.nameLiteral "Location.href.get"))
+            (JsHeap.functionValue locationHrefSetter (JsHeap.nameLiteral "Location.href.set"))
+            true
+            true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "protocol") (JsHeap.functionValue locationProtocolGetter (JsHeap.nameLiteral "Location.protocol.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "host") (JsHeap.functionValue locationHostGetter (JsHeap.nameLiteral "Location.host.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "hostname") (JsHeap.functionValue locationHostnameGetter (JsHeap.nameLiteral "Location.hostname.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "port") (JsHeap.functionValue locationPortGetter (JsHeap.nameLiteral "Location.port.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "pathname") (JsHeap.functionValue locationPathnameGetter (JsHeap.nameLiteral "Location.pathname.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "search") (JsHeap.functionValue locationSearchGetter (JsHeap.nameLiteral "Location.search.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "hash") (JsHeap.functionValue locationHashGetter (JsHeap.nameLiteral "Location.hash.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "origin") (JsHeap.functionValue locationOriginGetter (JsHeap.nameLiteral "Location.origin.get")) true true
+        |> JsObjectDef.value
+    publish (JsHeap.nameLiteral "location") locationObj |> ignore
+
+    let historyObj =
+        JsObjectDef.defineDefault<ThinHistoryBrand> [
+            JsObjectDef.data (JsHeap.nameLiteral "length") (JsHeap.int 1L)
+            JsObjectDef.data (JsHeap.nameLiteral "state") (JsHeap.null_())
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "back") (JsHeap.nameLiteral "History.back") historyBack
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "forward") (JsHeap.nameLiteral "History.forward") historyForward
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "go") (JsHeap.nameLiteral "History.go") historyGo
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "pushState") (JsHeap.nameLiteral "History.pushState") historyPushState
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "replaceState") (JsHeap.nameLiteral "History.replaceState") historyReplaceState
+        ]
+        |> JsObjectDef.value
+    publish (JsHeap.nameLiteral "history") historyObj |> ignore
+
+    let screenObj =
+        JsObjectDef.defineDefault<ThinScreenBrand> [
+            JsObjectDef.data (JsHeap.nameLiteral "width") (JsHeap.int 1280L)
+            JsObjectDef.data (JsHeap.nameLiteral "height") (JsHeap.int 800L)
+            JsObjectDef.data (JsHeap.nameLiteral "availWidth") (JsHeap.int 1280L)
+            JsObjectDef.data (JsHeap.nameLiteral "availHeight") (JsHeap.int 800L)
+            JsObjectDef.data (JsHeap.nameLiteral "colorDepth") (JsHeap.int 24L)
+            JsObjectDef.data (JsHeap.nameLiteral "pixelDepth") (JsHeap.int 24L)
+        ]
+        |> JsObjectDef.value
+    publish (JsHeap.nameLiteral "screen") screenObj |> ignore
+
+    let languagesObj = JsHeap.newArray 0L
+    JsHeap.arrayPush languagesObj (JsHeap.stringLiteral "en-US") |> ignore
+    JsHeap.arrayPush languagesObj (JsHeap.stringLiteral "en") |> ignore
+    let mediaCapabilitiesObj =
+        JsObjectDef.defineDefault<ThinMediaCapabilitiesBrand> [
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "decodingInfo") (JsHeap.nameLiteral "MediaCapabilities.decodingInfo") mediaCapabilitiesDecodingInfo
+        ]
+        |> JsObjectDef.value
+    let navigatorObj =
+        JsObjectDef.defineDefault<ThinNavigatorBrand> [
+            JsObjectDef.data (JsHeap.nameLiteral "userAgent") (JsHeap.stringLiteral "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            JsObjectDef.data (JsHeap.nameLiteral "appVersion") (JsHeap.stringLiteral "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+            JsObjectDef.data (JsHeap.nameLiteral "platform") (JsHeap.stringLiteral "Linux x86_64")
+            JsObjectDef.data (JsHeap.nameLiteral "vendor") (JsHeap.stringLiteral "Google Inc.")
+            JsObjectDef.data (JsHeap.nameLiteral "language") (JsHeap.stringLiteral "en-US")
+            JsObjectDef.data (JsHeap.nameLiteral "languages") languagesObj
+            JsObjectDef.data (JsHeap.nameLiteral "cookieEnabled") (JsHeap.bool true)
+            JsObjectDef.data (JsHeap.nameLiteral "onLine") (JsHeap.bool true)
+            JsObjectDef.data (JsHeap.nameLiteral "hardwareConcurrency") (JsHeap.int 8L)
+            JsObjectDef.data (JsHeap.nameLiteral "deviceMemory") (JsHeap.int 8L)
+            JsObjectDef.data (JsHeap.nameLiteral "maxTouchPoints") (JsHeap.int 0L)
+            JsObjectDef.data (JsHeap.nameLiteral "webdriver") (JsHeap.bool false)
+            JsObjectDef.data (JsHeap.nameLiteral "userActivation") (createUserActivation())
+            JsObjectDef.data (JsHeap.nameLiteral "mediaCapabilities") mediaCapabilitiesObj
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "getBattery") (JsHeap.nameLiteral "Navigator.getBattery") navigatorGetBattery
+            JsObjectDef.namedMethod (JsHeap.nameLiteral "getAutoplayPolicy") (JsHeap.nameLiteral "Navigator.getAutoplayPolicy") navigatorGetAutoplayPolicy
+        ]
+        |> JsObjectDef.value
+    publish (JsHeap.nameLiteral "navigator") navigatorObj |> ignore
+
+    publish (JsHeap.nameLiteral "localStorage") (createStorageObject()) |> ignore
+    publish (JsHeap.nameLiteral "sessionStorage") (createStorageObject()) |> ignore
+    publish (JsHeap.nameLiteral "caches") (createCacheStorageObject()) |> ignore
+    publish (JsHeap.nameLiteral "alert") (JsHeap.functionValue noop1 (JsHeap.nameLiteral "window.alert")) |> ignore
+    publish (JsHeap.nameLiteral "confirm") (JsHeap.functionValue returnTrue0 (JsHeap.nameLiteral "window.confirm")) |> ignore
+    publish (JsHeap.nameLiteral "prompt") (JsHeap.functionValue returnNull0 (JsHeap.nameLiteral "window.prompt")) |> ignore
+    publish (JsHeap.nameLiteral "open") (JsHeap.functionValue returnNull0 (JsHeap.nameLiteral "window.open")) |> ignore
+    publish (JsHeap.nameLiteral "close") (JsHeap.functionValue noop0 (JsHeap.nameLiteral "window.close")) |> ignore
+    publish (JsHeap.nameLiteral "print") (JsHeap.functionValue noop0 (JsHeap.nameLiteral "window.print")) |> ignore
+    publish (JsHeap.nameLiteral "focus") (JsHeap.functionValue noop0 (JsHeap.nameLiteral "window.focus")) |> ignore
+    publish (JsHeap.nameLiteral "blur") (JsHeap.functionValue noop0 (JsHeap.nameLiteral "window.blur")) |> ignore
+    publish (JsHeap.nameLiteral "stop") (JsHeap.functionValue noop0 (JsHeap.nameLiteral "window.stop")) |> ignore
+    publish (JsHeap.nameLiteral "atob") (JsHeap.functionValue windowAtob (JsHeap.nameLiteral "window.atob")) |> ignore
+    publish (JsHeap.nameLiteral "btoa") (JsHeap.functionValue windowBtoa (JsHeap.nameLiteral "window.btoa")) |> ignore
+    publish (JsHeap.nameLiteral "structuredClone") (JsHeap.functionValue identity1 (JsHeap.nameLiteral "window.structuredClone")) |> ignore
+    publish (JsHeap.nameLiteral "crypto") (createCryptoObject()) |> ignore
+    publish (JsHeap.nameLiteral "trustedTypes") (createTrustedTypesObject()) |> ignore
+    publish (JsHeap.nameLiteral "matchMedia") (JsHeap.functionValue windowMatchMedia (JsHeap.nameLiteral "window.matchMedia")) |> ignore
+    publish (JsHeap.nameLiteral "ytcsi") (createYtcsiObject()) |> ignore
+    publish (JsHeap.nameLiteral "dynamicImportImpl") (JsHeap.functionValue dynamicImportStub (JsHeap.nameLiteral "dynamicImportImpl")) |> ignore
+    publish (JsHeap.nameLiteral "jsInstanceOfOp") (JsHeap.functionValue quoteLangInstanceOf (JsHeap.nameLiteral "jsInstanceOfOp")) |> ignore
+    JsHeap.defineOwnData documentObj (JsHeap.nameLiteral "fonts") (createFontsObject()) |> ignore
 
     // Publish the thin ctor globals (overwriting the legacy ones) so polyfill
     // prototype surgery and instanceof land on the protos thin wrappers use.
     let publishCtor (name: JsHeap.Name) (ctor: JsHeap.Value) =
         JsHeap.setGlobal name ctor |> ignore
         JsHeap.defineOwnData globalObj name ctor |> ignore
+    let defineMediaElementConstants (target: JsHeap.Value) =
+        JsHeap.defineOwnData target (JsHeap.nameLiteral "NETWORK_EMPTY") (JsHeap.int 0L) |> ignore
+        JsHeap.defineOwnData target (JsHeap.nameLiteral "NETWORK_IDLE") (JsHeap.int 1L) |> ignore
+        JsHeap.defineOwnData target (JsHeap.nameLiteral "NETWORK_LOADING") (JsHeap.int 2L) |> ignore
+        JsHeap.defineOwnData target (JsHeap.nameLiteral "NETWORK_NO_SOURCE") (JsHeap.int 3L) |> ignore
+        JsHeap.defineOwnData target (JsHeap.nameLiteral "HAVE_NOTHING") (JsHeap.int 0L) |> ignore
+        JsHeap.defineOwnData target (JsHeap.nameLiteral "HAVE_METADATA") (JsHeap.int 1L) |> ignore
+        JsHeap.defineOwnData target (JsHeap.nameLiteral "HAVE_CURRENT_DATA") (JsHeap.int 2L) |> ignore
+        JsHeap.defineOwnData target (JsHeap.nameLiteral "HAVE_FUTURE_DATA") (JsHeap.int 3L) |> ignore
+        JsHeap.defineOwnData target (JsHeap.nameLiteral "HAVE_ENOUGH_DATA") (JsHeap.int 4L) |> ignore
+        target
+    let htmlElementCtor = JsClass.classConstructor htmlElementClass
+    let htmlMediaElementCtor = JsClass.classConstructor htmlMediaElementClass
+    let htmlVideoElementCtor = JsClass.classConstructor htmlVideoElementClass
+    let htmlAudioElementCtor = JsClass.classConstructor htmlAudioElementClass
     publishCtor (JsHeap.nameLiteral "EventTarget") (JsClass.classConstructor eventTargetClass)
+    publishCtor (JsHeap.nameLiteral "Event") (JsClass.classConstructor eventClass)
+    publishCtor (JsHeap.nameLiteral "CustomEvent") (JsClass.classConstructor customEventClass)
+    publishCtor (JsHeap.nameLiteral "MouseEvent") (JsClass.classConstructor mouseEventClass)
+    publishCtor (JsHeap.nameLiteral "KeyboardEvent") (JsClass.classConstructor keyboardEventClass)
+    publishCtor (JsHeap.nameLiteral "InputEvent") (JsClass.classConstructor inputEventClass)
+    publishCtor (JsHeap.nameLiteral "WheelEvent") (JsClass.classConstructor wheelEventClass)
+    publishCtor (JsHeap.nameLiteral "MessageEvent") (JsClass.classConstructor messageEventClass)
     publishCtor (JsHeap.nameLiteral "Node") (JsClass.classConstructor nodeClass)
     publishCtor (JsHeap.nameLiteral "Element") (JsClass.classConstructor elementClass)
-    publishCtor (JsHeap.nameLiteral "HTMLElement") (JsClass.classConstructor htmlElementClass)
+    publishCtor (JsHeap.nameLiteral "HTMLElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLUnknownElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLDivElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLSpanElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLAnchorElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLBodyElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLInputElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLCanvasElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLImageElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "Image") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLButtonElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLFormElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLSelectElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLOptionElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLTextAreaElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLTableElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLTableRowElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLTableCellElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLLabelElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLParagraphElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLHeadingElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLUListElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLOListElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLLIElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLPreElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLHRElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLBRElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLQuoteElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLSourceElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLIFrameElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLStyleElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLScriptElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLLinkElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLMetaElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLTemplateElement") htmlElementCtor
+    publishCtor (JsHeap.nameLiteral "SVGElement") (JsClass.classConstructor elementClass)
+    publishCtor (JsHeap.nameLiteral "HTMLMediaElement") htmlMediaElementCtor
+    defineMediaElementConstants htmlMediaElementCtor |> ignore
+    defineMediaElementConstants htmlMediaElementProtoValue |> ignore
+    publishCtor (JsHeap.nameLiteral "HTMLVideoElement") htmlVideoElementCtor
+    publishCtor (JsHeap.nameLiteral "HTMLAudioElement") htmlAudioElementCtor
+    publishCtor (JsHeap.nameLiteral "Audio") htmlAudioElementCtor
     publishCtor (JsHeap.nameLiteral "Text") (JsClass.classConstructor textClass)
+    publishCtor (JsHeap.nameLiteral "CharacterData") (JsClass.classConstructor textClass)
+    publishCtor (JsHeap.nameLiteral "Comment") (JsClass.classConstructor textClass)
+    publishCtor (JsHeap.nameLiteral "DocumentFragment") (JsClass.classConstructor documentFragmentClass)
+    publishCtor (JsHeap.nameLiteral "ShadowRoot") (JsClass.classConstructor shadowRootClass)
+    publishCtor (JsHeap.nameLiteral "Document") (JsClass.classConstructor documentClass)
+    publishCtor (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass)
+    publishCtor (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass)
+    publishCtor (JsHeap.nameLiteral "URL") (JsClass.classConstructor urlClass)
+    publishCtor (JsHeap.nameLiteral "URLSearchParams") (JsClass.classConstructor urlSearchParamsClass)
+    publishCtor (JsHeap.nameLiteral "CustomElementRegistry") (JsClass.classConstructor customElementRegistryClass)
+    publishCtor (JsHeap.nameLiteral "MutationObserver") (JsClass.classConstructor mutationObserverClass)
+    publishCtor (JsHeap.nameLiteral "IntersectionObserver") (JsClass.classConstructor intersectionObserverClass)
+    publishCtor (JsHeap.nameLiteral "IntersectionObserverEntry") (JsClass.classConstructor intersectionObserverEntryClass)
+    JsHeap.setGlobal (JsHeap.nameLiteral "customElements") customElementsObject |> ignore
+    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "customElements") customElementsObject |> ignore
+    JsHeap.setGlobal (JsHeap.nameLiteral "NodeFilter") nodeFilterObj |> ignore
+    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "NodeFilter") nodeFilterObj |> ignore
+    let getComputedStyleFn = JsHeap.functionValue windowGetComputedStyle (JsHeap.nameLiteral "window.getComputedStyle")
+    JsHeap.setGlobal (JsHeap.nameLiteral "getComputedStyle") getComputedStyleFn |> ignore
+    JsHeap.defineOwnData globalObj (JsHeap.nameLiteral "getComputedStyle") getComputedStyleFn |> ignore
     JsHeap.undefined ()
 @>
 

@@ -268,7 +268,29 @@ let private buildJitRelocations (segs: JitSegmentSnapshot[]) : JitRelocationSnap
                               TargetSegment = targetIdx
                               TargetOffset = targetOff })
                     | None -> ()
-    relocs.ToArray()
+    let result = relocs.ToArray()
+    match Environment.GetEnvironmentVariable("JS_SNAPSHOT_RELOC_DEBUG") with
+    | "1" | "true" | "True" | "TRUE" ->
+        let counts = System.Collections.Generic.Dictionary<string, int>()
+        for reloc in result do
+            let instrAddr = int64 segs.[reloc.SourceSegment].ExecBase + int64 (reloc.SourceOffset - 2)
+            let sourceLabel =
+                match Js.Compile.Compile.tryDescribeCodeAddress instrAddr with
+                | Some desc -> desc
+                | None -> sprintf "seg%d+0x%X" reloc.SourceSegment (reloc.SourceOffset - 2)
+            let targetAddr = int64 segs.[reloc.TargetSegment].ExecBase + int64 reloc.TargetOffset
+            let targetLabel =
+                match Js.Compile.Compile.tryDescribeCodeAddress targetAddr with
+                | Some desc -> desc
+                | None -> sprintf "seg%d+0x%X" reloc.TargetSegment reloc.TargetOffset
+            let label = sprintf "%s -> %s" sourceLabel targetLabel
+            counts.[label] <- (match counts.TryGetValue label with true, v -> v + 1 | _ -> 1)
+        counts
+        |> Seq.sortByDescending (fun kv -> kv.Value)
+        |> Seq.truncate 60
+        |> Seq.iter (fun kv -> eprintfn "[snapshot-reloc] %5d %s" kv.Value kv.Key)
+    | _ -> ()
+    result
 
 let private writeJitRelocations (w: BinaryWriter) (relocs: JitRelocationSnapshot[]) =
     writeU32 w (uint32 relocs.Length)

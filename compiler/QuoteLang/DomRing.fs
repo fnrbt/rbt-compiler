@@ -42,6 +42,8 @@ let childAt (_nodeId: int64) (_index: int64) : int64 = failwith "QuoteLang marke
 let handleToId (_handle: int64) : int64 = failwith "QuoteLang marker"
 /// Scoped querySelector with the given node as root; consumes the selector chain.
 let queryScoped (_nodeId: int64) (_selectorChain: int64) : int64 = failwith "QuoteLang marker"
+/// Element.matches; consumes the selector chain. Returns 1/0.
+let matches (_nodeId: int64) (_selectorChain: int64) : int64 = failwith "QuoteLang marker"
 /// Run a multi-result query and park the result managed-side; returns count.
 /// Modes: 0=querySelectorAll, 1=getElementsByTagName, 2=getElementsByClassName.
 let queryAllCount (_nodeId: int64) (_mode: int64) (_argChain: int64) : int64 = failwith "QuoteLang marker"

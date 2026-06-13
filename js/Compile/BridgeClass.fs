@@ -27,7 +27,7 @@ let syncAllocPtr () : unit =
     Marshal.WriteInt64(Context.contextPtr, int64 freePtr)
 
 /// Create a function value from a FuncTable index.
-/// Allocates a closure on heap: [tag=3][magic=0x42][gcSlotCount=2][funcIdx:SMI][companion=undefined]
+/// Allocates a closure on heap: [tag=3][magic=0x43][gcSlotCount=4][funcIdx:SMI][companion=undefined][name=undefined][callMeta]
 /// Returns compressed heap offset.
 let createFunctionFromIndex (funcTableIdx: int) : int32 =
     syncHeapFromContext()
@@ -37,7 +37,7 @@ let createFunctionFromIndex (funcTableIdx: int) : int32 =
     // a normal JsCall frame: [this, argc, arg0...].
     let ptr = heap.AllocRaw(24)
     let gcSlotCount = 4
-    let header = 3 ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16)
+    let header = 3 ||| (0x43 <<< 8) ||| (gcSlotCount <<< 16)
     Marshal.WriteInt32(ptr, header)
     // FuncIdx as SMI at offset 4: (idx << 3) | 1
     let smi = (funcTableIdx <<< 3) ||| 1

@@ -524,7 +524,15 @@ let saveRuntimeSnapshotWithQuoteLangExtension
         loadedRuntimeExtension
         |> Option.map (fun extension -> extension.Thunks.Length)
         |> Option.defaultValue 0
-    if Option.isNone explicitPath && loadedRuntimeExtensionApplied && thunks.Length <= loadedThunkCount then
+    let loadedThunkLabelsMatch =
+        loadedRuntimeExtension
+        |> Option.map (fun extension ->
+            extension.Thunks.Length = thunks.Length
+            && thunks
+               |> Array.forall (fun (label, _) ->
+                   extension.Thunks |> Array.exists (fun entry -> entry.Label = label)))
+        |> Option.defaultValue false
+    if Option.isNone explicitPath && loadedRuntimeExtensionApplied && loadedThunkLabelsMatch then
         ()
     else
         let path =

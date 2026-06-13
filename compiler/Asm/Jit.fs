@@ -134,12 +134,45 @@ type JitCompiler(regionSize: int, segmentSizes: (int * nativeint) list) =
         let (seg, baseOffset, execAddr) = writeBlock code
         // Apply patches - patch through write view, addresses relative to exec view
         for patch in patches do
-            let callSiteRip = int64 execAddr + int64 patch.Offset + 4L  // RIP after the call instruction
-            let rel32 = patch.Target - callSiteRip
-            if rel32 < int64 System.Int32.MinValue || rel32 > int64 System.Int32.MaxValue then
-                failwithf "Direct call target too far: offset %d exceeds ±2GB" rel32
-            // Patch through the write pointer
-            seg.Patch(baseOffset + patch.Offset, BitConverter.GetBytes(int32 rel32))
+            match patch.Kind with
+            | Js.Asm.StructuredAsm.Rel32Operand ->
+                let callSiteRip = int64 execAddr + int64 patch.Offset + 4L
+                let rel32 = patch.Target - callSiteRip
+                if rel32 < int64 System.Int32.MinValue || rel32 > int64 System.Int32.MaxValue then
+                    failwithf "Direct call target too far: target=0x%X site=0x%X offset=%d exceeds +/-2GB" patch.Target callSiteRip rel32
+                seg.Patch(baseOffset + patch.Offset, BitConverter.GetBytes(int32 rel32))
+            | Js.Asm.StructuredAsm.CallRaxSlot ->
+                if this.ContainsExecAddress(patch.Target) then
+                    let leaRip = int64 execAddr + int64 patch.Offset + 7L
+                    let rel32 = patch.Target - leaRip
+                    if rel32 >= int64 System.Int32.MinValue && rel32 <= int64 System.Int32.MaxValue then
+                        let bytes = Array.zeroCreate<byte> 12
+                        bytes.[0] <- 0x48uy
+                        bytes.[1] <- 0x8Duy
+                        bytes.[2] <- 0x05uy
+                        let disp = BitConverter.GetBytes(int32 rel32)
+                        System.Array.Copy(disp, 0, bytes, 3, 4)
+                        bytes.[7] <- 0xFFuy
+                        bytes.[8] <- 0xD0uy
+                        bytes.[9] <- 0x90uy
+                        bytes.[10] <- 0x90uy
+                        bytes.[11] <- 0x90uy
+                        seg.Patch(baseOffset + patch.Offset, bytes)
+            | Js.Asm.StructuredAsm.MovRegSlot reg ->
+                if this.ContainsExecAddress(patch.Target) then
+                    let leaRip = int64 execAddr + int64 patch.Offset + 7L
+                    let rel32 = patch.Target - leaRip
+                    if rel32 >= int64 System.Int32.MinValue && rel32 <= int64 System.Int32.MaxValue then
+                        let bytes = Array.zeroCreate<byte> 10
+                        bytes.[0] <- rex 1 (Reg.rexBit reg) 0 0
+                        bytes.[1] <- 0x8Duy
+                        bytes.[2] <- modrm 0b00 (Reg.low3 reg) 0b101
+                        let disp = BitConverter.GetBytes(int32 rel32)
+                        System.Array.Copy(disp, 0, bytes, 3, 4)
+                        bytes.[7] <- 0x90uy
+                        bytes.[8] <- 0x90uy
+                        bytes.[9] <- 0x90uy
+                        seg.Patch(baseOffset + patch.Offset, bytes)
         execAddr
 
     /// Compile code bytes and return a callable function

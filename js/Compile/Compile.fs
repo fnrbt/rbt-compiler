@@ -719,9 +719,55 @@ let private registerExternalPerfMapCodeBlock (codeBase: int64) (codeSize: int) (
     lock codeBlocksLock (fun () ->
         externalPerfMapCodeBlocks.Add(codeBase, codeSize, labelOffsets))
 
-let private writeExternalPerfMappedBuffer (jit: JitCompiler) label (buf: CodeBuffer) =
+let private describeCodeAddressInBlock (codeBase: int64) (codeSize: int) (labelOffsets: Map<string, int>) (addr: int64) =
+    if addr < codeBase || addr >= codeBase + int64 codeSize then
+        None
+    else
+        let rel = int (addr - codeBase)
+        let sortedLabels = labelOffsets |> Map.toList |> List.sortBy snd
+        match sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel) |> List.tryLast with
+        | Some (name, off) -> Some(sprintf "%s+0x%X" name (rel - off))
+        | None -> Some(sprintf "block@0x%X+0x%X" codeBase rel)
+
+let tryDescribeCodeAddress (addr: int64) : string option =
+    lock codeBlocksLock (fun () ->
+        allCodeBlocks
+        |> Seq.append externalPerfMapCodeBlocks
+        |> Seq.tryPick (fun (codeBase, codeSize, labels) ->
+            describeCodeAddressInBlock codeBase codeSize labels addr))
+
+let private addrPatchesOfBuffer (buf: CodeBuffer) : Js.Asm.StructuredAsm.AddrPatch list =
+    let relPatches =
+        buf.AddressPatches
+        |> List.map (fun (offset, target) ->
+            ({ Offset = offset
+               Target = target
+               Kind = Js.Asm.StructuredAsm.Rel32Operand } : Js.Asm.StructuredAsm.AddrPatch))
+    let movPatches =
+        buf.MovAddressPatches
+        |> List.map (fun (offset, target, reg) ->
+            ({ Offset = offset
+               Target = target
+               Kind = Js.Asm.StructuredAsm.MovRegSlot reg } : Js.Asm.StructuredAsm.AddrPatch))
+    relPatches @ movPatches
+
+let private writeCodeBuffer (jit: JitCompiler) (buf: CodeBuffer) =
     let code = buf.ToArray()
-    let addr = int64 (jit.WriteCode code)
+    let patches = addrPatchesOfBuffer buf
+    let addr =
+        match patches with
+        | [] -> jit.WriteCode code
+        | _ -> jit.WriteCodeWithPatches(code, patches)
+    addr, code
+
+let private writeCodeWithAddrPatches (jit: JitCompiler) (code: byte[]) (patches: Js.Asm.StructuredAsm.AddrPatch list) =
+    match patches with
+    | [] -> jit.WriteCode code
+    | _ -> jit.WriteCodeWithPatches(code, patches)
+
+let private writeExternalPerfMappedBuffer (jit: JitCompiler) label (buf: CodeBuffer) =
+    let addrNative, code = writeCodeBuffer jit buf
+    let addr = int64 addrNative
     registerExternalPerfMapCodeBlock addr code.Length (Map.ofList [ label, 0 ])
     addr
 
@@ -1014,7 +1060,7 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
             with ex ->
                 eprintfn "[dump-ir-lowir] failed: %s" ex.Message
         eprintfn "[compile-ir] stage=codegen"
-        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         let t4 = sw.ElapsedMilliseconds
         (match System.Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN") with
          | "*" -> eprintfn "[trace-main] %d bytes (main-pipeline module compile, %d labels)" code.Length labelOffsets.Count
@@ -1033,7 +1079,7 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
         timeTotal <- timeTotal + t4
-        let codeBase = jit.WriteCode(code)
+        let codeBase = writeCodeWithAddrPatches jit code addrPatches
         registerCodeBlock (int64 codeBase) code.Length labelOffsets
         for KeyValue(funcName, ftIdx) in LowerToLowIR.getLinearityFuncTableIndices() do
             match Map.tryFind funcName labelOffsets with
@@ -1112,7 +1158,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
                 eprintfn "[dump-main-lowir] failed: %s" ex.Message
         dumpLowIR <- false
         eprintfn "[compile-main] stage=codegen"
-        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_CODE_PREFIX") with
         | null | "" -> ()
         | prefix ->
@@ -1141,7 +1187,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
         timeTotal <- timeTotal + t4
-        let codeBase = jit.WriteCode(code)
+        let codeBase = writeCodeWithAddrPatches jit code addrPatches
         registerCodeBlock (int64 codeBase) code.Length labelOffsets
         eprintfn "[code-base] 0x%X (size=%d)" (int64 codeBase) code.Length
         // Patch FuncTable entries with absolute function addresses
@@ -2525,9 +2571,9 @@ let private compileMiniModule (jit: JitCompiler) (prog: HL.Module) =
         let tLin = mark()
         let lowProg = LowerToLowIR.lowerProgram linearProg true false
         let tLow = mark()
-        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         let tCode = mark()
-        let codeBase = jit.WriteCode(code)
+        let codeBase = writeCodeWithAddrPatches jit code addrPatches
         let tWrite = mark()
         let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
         for KeyValue(funcName, ftIdx) in linearityFtIndices do
@@ -2555,8 +2601,8 @@ let private compileLowProgramModule (jit: JitCompiler) (prog: Low.Program) =
     runWithLargeStack (fun () ->
         configureIndirectCallSafety jit
         let backend = X64Backend() :> IBackend
-        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) prog true
-        let codeBase = jit.WriteCode(code)
+        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) prog true
+        let codeBase = writeCodeWithAddrPatches jit code addrPatches
         registerCodeBlock (int64 codeBase) code.Length labelOffsets
         (codeBase, labelOffsets, code.Length)
     )
@@ -2997,8 +3043,7 @@ let initLazyCompilation (jit: JitCompiler) =
     buf.Emit(X64.orImm32 Reg.RAX 1)
     // ret
     buf.Emit(X64.ret ())
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
+    let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "lazy_compiled_count" funcAddr 0
     eprintfn "[lazy] initialized: counter at 0x%X, __compiledCount builtin at 0x%X (%d bytes)"
@@ -3389,14 +3434,14 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
         let t2 = sw.ElapsedMilliseconds
         let lowProg = LowerToLowIR.lowerProgram linearProg true false
         let t3 = sw.ElapsedMilliseconds
-        let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
         let t4 = sw.ElapsedMilliseconds
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
         timeTotal <- timeTotal + t4
         lastMainModuleCodeSize <- code.Length
-        let codeBase = jit.WriteCode(code)
+        let codeBase = writeCodeWithAddrPatches jit code addrPatches
         // Patch Linearity funcTable entries (escaping function entries handled separately)
         let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
         for KeyValue(funcName, ftIdx) in linearityFtIndices do
@@ -4621,8 +4666,8 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                 lastAwaitResumeDescriptorLowerMs <- stageSw.ElapsedMilliseconds
                 lastAwaitResumeDescriptorLoweredFunctionCount <- lowProg.Functions.Length
                 let stageSw = System.Diagnostics.Stopwatch.StartNew()
-                let (code, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
-                let codeBase = jit.WriteCode(code)
+                let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+                let codeBase = writeCodeWithAddrPatches jit code addrPatches
                 stageSw.Stop()
                 lastAwaitResumeDescriptorCodegenMs <- stageSw.ElapsedMilliseconds
                 lastAwaitResumeDescriptorCodeSize <- code.Length
@@ -7240,8 +7285,7 @@ let initTypeErrorThrow (jit: JitCompiler) =
     buf.Emit(X64.pop Reg.RBX)
     buf.Emit(X64.ret ())
 
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
+    let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr
     Js.IR.LowCodeGen.setTypeErrorThrow funcAddr
     if builtinRegistrationTraceEnabled() then
@@ -7581,8 +7625,7 @@ let private compileManagedICSlowPathCaller (jit: JitCompiler) : int64 =
     // Dispatch through the shared runtime object lookup builtin.
     buf.Emit(X64.push Reg.RCX)
     buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 getAddr))
-    buf.Emit(X64.callReg Reg.RAX)
+    buf.EmitCallAddr getAddr
     buf.Emit(X64.addImm32 Reg.RSP 16)
 
     // Keep the caller-visible alloc pointer in sync with the shared builtin.
@@ -7616,12 +7659,12 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
 
     // Compile all functions together (ic_slow_get + any sub-functions from LetRec)
     let builtins = getBuiltinRegistry()
-    let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
+    let (code, addrPatches, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
     if debug then
         eprintfn "[ic-slow-path] code size = %d bytes, %d labels, %d functions" code.Length labels.Count lowProg.Functions.Length
         for f in lowProg.Functions do
             eprintfn "[ic-func] name='%s' params=%d" f.Name f.Params
-    let baseAddr = jit.WriteCode(code)
+    let baseAddr = writeCodeWithAddrPatches jit code addrPatches
     if debug then
         eprintfn "[ic-slow-path] baseAddr = 0x%X, size = %d" baseAddr code.Length
 
@@ -7680,7 +7723,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let linearProg = Linearity.linearizeProgram cpsProg
     let lowProg = LowerToLowIR.lowerProgram linearProg false false
     let builtins = getBuiltinRegistry()
-    let (code, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
+    let (code, addrPatches, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
     if debug then
         eprintfn "[obj_set_prop] code size = %d bytes, %d labels, %d functions" code.Length labels.Count lowProg.Functions.Length
         for f in lowProg.Functions do
@@ -7713,7 +7756,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
         let funcLabels = sortedLabels |> List.filter (fun (name, _) -> name = "<main>" || lowProg.Functions |> List.exists (fun f -> f.Name = name))
         for (name, offset) in funcLabels do
             eprintfn "[obj_set_prop-func-label] %s @ +0x%X (%d)" name offset offset
-    let baseAddr = jit.WriteCode(code)
+    let baseAddr = writeCodeWithAddrPatches jit code addrPatches
     if debug then
         eprintfn "[obj_set_prop] baseAddr = 0x%X, size = %d" baseAddr code.Length
     match labels |> Map.tryFind (Id.toLabel (Id.gen "obj_set_prop")) with
@@ -7836,7 +7879,7 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     let lowProg = LowerToLowIR.lowerProgram linearProg false false
     let tLower = sw.ElapsedMilliseconds
     let registry = getBuiltinRegistry()
-    let (code, labels) = compileProgramToBytesWithLabels backend registry lowProg false
+    let (code, addrPatches, labels) = compileProgramToBytesWithLabels backend registry lowProg false
     let tCodegen = sw.ElapsedMilliseconds
     (match System.Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN") with
      | "*" -> eprintfn "[trace-size] %d %s" code.Length builtin.Name
@@ -7850,7 +7893,7 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
         try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.hl" builtin.Name, hl) with _ -> ()
         try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.lowir" builtin.Name, low) with _ -> ()
      | _ -> ())
-    let codeBase = jit.WriteCode(code)
+    let codeBase = writeCodeWithAddrPatches jit code addrPatches
     let tWrite = sw.ElapsedMilliseconds
     registerCodeBlock (int64 codeBase) code.Length labels
     if profile then
@@ -7936,9 +7979,9 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
     let lowProg = LowerToLowIR.lowerProgram linearProg false false
     let tLower = sw.ElapsedMilliseconds
     let registry = getBuiltinRegistry()
-    let (code, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels backend registry lowProg false
+    let (code, addrPatches, labelOffsets) = Js.IR.LowCodeGen.compileProgramToBytesWithLabels backend registry lowProg false
     let tCodegen = sw.ElapsedMilliseconds
-    let codeBase = jit.WriteCode(code)
+    let codeBase = writeCodeWithAddrPatches jit code addrPatches
     let tWrite = sw.ElapsedMilliseconds
     if profile then
         eprintfn
@@ -8021,8 +8064,7 @@ let private emitReloadAllocPtrForAdapter (buf: CodeBuffer) =
 
 let private emitAdapterRawCall (buf: CodeBuffer) (addr: int64) (argBytes: int) =
     emitReloadAllocPtrForAdapter buf
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 addr))
-    buf.Emit(X64.callReg Reg.RAX)
+    buf.EmitCallAddr addr
     buf.Emit(X64.movsxd Reg.RAX)
     if argBytes > 0 then
         buf.Emit(X64.addImm32 Reg.RSP argBytes)
@@ -8035,8 +8077,7 @@ let private emitAdapterSaveR13BeforeRawArgs (buf: CodeBuffer) (argCount: int) =
 
 let private emitAdapterRawCallAfterArgs (buf: CodeBuffer) (addr: int64) (argCount: int) =
     emitReloadAllocPtrForAdapter buf
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 addr))
-    buf.Emit(X64.callReg Reg.RAX)
+    buf.EmitCallAddr addr
     buf.Emit(X64.movsxd Reg.RAX)
     if argCount > 0 then
         buf.Emit(X64.addImm32 Reg.RSP (argCount * 8))
@@ -8784,6 +8825,12 @@ let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
         metadataDecodedJumps.Add(jmpDecodedPos)
 
     buf.Emit([| 0x8Buy; 0x06uy |])                   // mov eax, [rsi] header
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RAX)
+    buf.Emit(X64.shrImm Reg.R10 8)
+    buf.Emit(andImm32 Reg.R10 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.R10 0x43)              // modern call-metadata layout
+    let jneNoCallMetaMagicPos = buf.Position
+    buf.Emit(X64.jneRel32 0)
     buf.Emit(X64.shrImm Reg.RAX 16)
     buf.Emit(X64.cmpImm32 Reg.RAX 4)
     let jbNoCallMetaPos = buf.Position
@@ -8791,6 +8838,7 @@ let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
     buf.Emit([| 0x48uy; 0x63uy; 0x46uy; 0x10uy |])   // movsxd rax, [rsi+16]
     emitDecodeClosureMetaFromRax ()
     let noCallMetaPos = buf.Position
+    buf.PatchInt32(jneNoCallMetaMagicPos + 2, noCallMetaPos - (jneNoCallMetaMagicPos + 6))
     buf.PatchInt32(jbNoCallMetaPos + 2, noCallMetaPos - (jbNoCallMetaPos + 6))
     buf.Emit([| 0x48uy; 0x63uy; 0x46uy; 0x08uy |])   // movsxd rax, [rsi+8]
     emitDecodeClosureMetaFromRax ()
@@ -8908,8 +8956,7 @@ let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
         buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
         buf.Emit(movMemReg Reg.RDX Reg.RBX)
         buf.Emit(X64.push Reg.RBX)
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
-        buf.Emit(X64.callReg Reg.RAX)
+        buf.EmitCallAddr teAddr
         buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.movImm64 Reg.RAX 3UL)
     buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
@@ -9512,6 +9559,12 @@ let private compileFnApply (jit: JitCompiler) : int64 =
         metadataDecodedJumps.Add(jmpDecodedPos)
 
     buf.Emit([| 0x8Buy; 0x06uy |])                   // mov eax, [rsi] header
+    buf.Emit(X64.movRegReg Reg.R10 Reg.RAX)
+    buf.Emit(X64.shrImm Reg.R10 8)
+    buf.Emit(andImm32 Reg.R10 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.R10 0x43)              // modern call-metadata layout
+    let jneNoCallMetaMagicPos = buf.Position
+    buf.Emit(X64.jneRel32 0)
     buf.Emit(X64.shrImm Reg.RAX 16)                  // slot count
     buf.Emit(X64.cmpImm32 Reg.RAX 4)
     let jbNoCallMetaPos = buf.Position
@@ -9519,6 +9572,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit([| 0x48uy; 0x63uy; 0x46uy; 0x10uy |])   // movsxd rax, [rsi+16] call metadata
     emitDecodeClosureMetaFromRax ()
     let noCallMetaPos = buf.Position
+    buf.PatchInt32(jneNoCallMetaMagicPos + 2, noCallMetaPos - (jneNoCallMetaMagicPos + 6))
     buf.PatchInt32(jbNoCallMetaPos + 2, noCallMetaPos - (jbNoCallMetaPos + 6))
     // Compatibility for closures produced before the call-metadata slot existed.
     buf.Emit([| 0x48uy; 0x63uy; 0x46uy; 0x08uy |])   // movsxd rax, [rsi+8] companion metadata
@@ -9780,14 +9834,12 @@ let private compileFnApply (jit: JitCompiler) : int64 =
         buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
         buf.Emit(movMemReg Reg.RDX Reg.RBX)
         buf.Emit(X64.push Reg.RBX)  // push the fn value as argument
-        buf.Emit(X64.movImm64 Reg.RAX (uint64 teAddr))
-        buf.Emit(X64.callReg Reg.RAX)
+        buf.EmitCallAddr teAddr
         buf.Emit(X64.addImm32 Reg.RSP 8)
     buf.Emit(X64.movImm64 Reg.RAX 3UL)
     buf.Emit(X64.jmpRel32 (epiloguePos - (buf.Position + 5)))
 
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
+    let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "fn_apply" funcAddr 3
     printfn "  compiled fn_apply (%d bytes) @ 0x%X" code.Length funcAddr
@@ -9829,8 +9881,7 @@ let private compileFnApplyProtected (jit: JitCompiler) (fnApplyAddr: int64) : in
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RCX)
     buf.Emit(X64.push Reg.RBX)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
-    buf.Emit(X64.callReg Reg.RAX)
+    buf.EmitCallAddr fnApplyAddr
     buf.Emit(X64.truncate32 Reg.RAX)
 
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
@@ -9847,8 +9898,7 @@ let private compileFnApplyProtected (jit: JitCompiler) (fnApplyAddr: int64) : in
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
 
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
+    let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "fn_apply_protected" funcAddr 3
     printfn "  compiled fn_apply_protected (%d bytes) @ 0x%X" code.Length funcAddr
@@ -9990,8 +10040,7 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RDX)                           // argsArray
     buf.Emit(X64.push Reg.RCX)                           // thisArg
     buf.Emit(X64.push Reg.RBX)                           // fn
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
-    buf.Emit(X64.callReg Reg.RAX)
+    buf.EmitCallAddr fnApplyAddr
 
     // .setter_return
     let setterReturnPos = buf.Position
@@ -10032,8 +10081,7 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
 
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
+    let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "invoke_accessor_setter" funcAddr 1
     printfn "  compiled invoke_accessor_setter (%d bytes) @ 0x%X" code.Length funcAddr
@@ -10130,8 +10178,7 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RDX)                               // argsArray
     buf.Emit(X64.push Reg.RCX)                               // thisArg = handler
     buf.Emit(X64.push Reg.RBX)                               // fn = getTrap
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
-    buf.Emit(X64.callReg Reg.RAX)
+    buf.EmitCallAddr fnApplyAddr
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.subImm32 Reg.RSP 16)
     buf.Emit(X64.movRegReg Reg.R15 Reg.RSP)
@@ -10163,8 +10210,7 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RDX)                         // argsArray = undefined => no args
     buf.Emit(X64.push Reg.RCX)                         // thisArg
     buf.Emit(X64.push Reg.RBX)                         // fn
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 fnApplyAddr))
-    buf.Emit(X64.callReg Reg.RAX)
+    buf.EmitCallAddr fnApplyAddr
 
     // .getter_return
     let getterReturnPos = buf.Position
@@ -10200,8 +10246,7 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
 
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
+    let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr
     Js.Runtime.BuiltinRegistry.registerByAddress "invoke_accessor_getter" funcAddr 1
     printfn "  compiled invoke_accessor_getter (%d bytes) @ 0x%X" code.Length funcAddr
@@ -10311,8 +10356,7 @@ let private compileMicrotaskCaller (jit: JitCompiler) : int64 =
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
 
-    let code = buf.ToArray()
-    let addr = jit.WriteCode(code)
+    let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr
     printfn "  compiled call_microtask (%d bytes) @ 0x%X" code.Length funcAddr
     // Cache the delegate
@@ -10479,8 +10523,7 @@ let private emitNativeMicrotaskCheckpointBody
     buf.Emit(X64.push Reg.RAX)                        // thisArg = undefined
     buf.Emit(X64.push Reg.RBX)                        // fn
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
-    buf.Emit(X64.movImm64 Reg.RAX fnApplyAddr)
-    buf.Emit(callReg Reg.RAX)
+    buf.EmitCallAddr (int64 fnApplyAddr)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.subImm32 Reg.RSP baseStackBytes)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
@@ -10580,8 +10623,7 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     // The compiled builtin expects stack args: [ret][arg1=currentRbp][arg2=currentRsp].
     buf.Emit(X64.push Reg.RSI)
     buf.Emit(X64.push Reg.RDI)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 gcCollectAddr))
-    buf.Emit(X64.callReg Reg.RAX)
+    buf.EmitCallAddr gcCollectAddr
     buf.Emit(X64.movRegReg Reg.RSP Reg.R15)
     buf.Emit(X64.pop Reg.R15)
     buf.Emit(X64.pop Reg.R14)

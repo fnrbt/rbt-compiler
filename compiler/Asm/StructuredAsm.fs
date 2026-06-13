@@ -22,7 +22,8 @@ type S =
     | LabelBlock of (string * S) list
     | CallSym of string
     | CallLabel of string  // Call internal function by label
-    | CallAddr of int64    // Direct call to absolute address (uses rel32)
+    | CallAddr of int64    // Direct call to absolute address
+    | MovAddrSlot of Reg * int64  // Fixed-size movabs slot, optionally rewritten to RIP-relative LEA
     | LeaLabel of Reg * string  // Load address of label into register (LEA with RIP-relative)
 
 /// Helper: sequence statements, dropping Nil
@@ -47,6 +48,7 @@ type CInstr =
     | CCallSym of string
     | CCallLabel of int     // Call internal function by block index (resolved during lowering)
     | CCallAddr of int64    // Direct call to absolute address
+    | CMovAddrSlot of Reg * int64  // Fixed-size movabs slot, optionally rewritten to RIP-relative LEA
     | CLeaLabel of Reg * int  // LEA reg, [rip + block] (resolved during lowering)
 
 type CTerm =
@@ -159,6 +161,10 @@ let rec private lowerStmt (ctx: LowerCtx) (stmt: S) (cur: int) : int =
             appendInstr ctx c (CCallAddr addr)
             running <- false
 
+        | MovAddrSlot(reg, addr) ->
+            appendInstr ctx c (CMovAddrSlot(reg, addr))
+            running <- false
+
         | LeaLabel(reg, label) ->
             let blockIdx = resolveLabel ctx label
             appendInstr ctx c (CLeaLabel(reg, blockIdx))
@@ -259,7 +265,7 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
     while countStack.Count > 0 do
         sNodeCount <- sNodeCount + 1
         match countStack.Pop() with
-        | Nil | Instr _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallAddr _ | LeaLabel _ -> ()
+        | Nil | Instr _ | Goto _ | Ret | CallSym _ | CallLabel _ | CallAddr _ | MovAddrSlot _ | LeaLabel _ -> ()
         | Br _ -> ()
         | Seq(a, b) -> countStack.Push(a); countStack.Push(b)
         | LabelBlock items ->
@@ -459,12 +465,19 @@ type private CallPatch = {
 type private AddrCallPatch = {
     Pos: int          // Position in code buffer (after E8 opcode)
     TargetAddr: int64 // Absolute target address
+    TargetReg: Reg option
 }
 
 /// Address patch to be applied after loading code
+type AddrPatchKind =
+    | Rel32Operand
+    | CallRaxSlot
+    | MovRegSlot of Reg
+
 type AddrPatch = {
     Offset: int      // Offset in code where to patch
     Target: int64    // Absolute target address
+    Kind: AddrPatchKind
 }
 
 let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch list * Map<string, int> =
@@ -490,6 +503,7 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 | CCallSym _ -> 1
                 | CCallLabel _ -> 5
                 | CCallAddr _ -> 12
+                | CMovAddrSlot _ -> 10
                 | CLeaLabel _ -> 7
         estimatedCodeSize <-
             estimatedCodeSize +
@@ -521,14 +535,19 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 callPatches.Add({ Pos = patchPos; TargetBlock = blockIdx })
                 code.AddRange([| 0uy; 0uy; 0uy; 0uy |])  // Placeholder offset
             | CCallAddr addr ->
-                // Use indirect call to avoid patching: mov rax, imm64; call rax
-                // This is larger but doesn't require post-load patching
-                code.Add(0x48uy)  // REX.W
-                code.Add(0xB8uy)  // mov rax, imm64
-                let addrBytes = System.BitConverter.GetBytes(addr)
-                code.AddRange(addrBytes)
-                code.Add(0xFFuy)  // call r/m64
-                code.Add(0xD0uy)  // ModRM: call rax
+                // Fixed-size call slot. The writer rewrites this to
+                // LEA RAX,[RIP+disp32]; CALL RAX; NOP*3 when the target is
+                // near, preserving the old RAX=target convention without a
+                // relocatable movabs immediate. Far process-local targets keep
+                // the movabs form and are handled by the external patch path.
+                let patchPos = code.Count
+                code.AddRange(X64.movImm64 Reg.RAX (uint64 addr))
+                code.AddRange(X64.callReg Reg.RAX)
+                addrPatches.Add({ Pos = patchPos; TargetAddr = addr; TargetReg = None })
+            | CMovAddrSlot(reg, addr) ->
+                let patchPos = code.Count
+                code.AddRange(X64.movImm64 reg (uint64 addr))
+                addrPatches.Add({ Pos = patchPos; TargetAddr = addr; TargetReg = Some reg })
             | CLeaLabel(reg, blockIdx) ->
                 // LEA reg, [RIP + disp32]
                 // Encoding: REX.W + 8D /r (ModRM with RIP-relative)
@@ -635,7 +654,13 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
     let t2 = sw.ElapsedMilliseconds
     if t2 > 1000L then
         eprintfn "      [emit] blocks=%d branchFold=%dms placement=%dms emitCode=%dms codeSize=%d" func.Blocks.Length t0 (t1-t0) (t2-t1) code.Count
-    let resultPatches = addrPatches |> Seq.map (fun p -> { Offset = p.Pos; Target = p.TargetAddr }) |> List.ofSeq
+    let resultPatches =
+        addrPatches
+        |> Seq.map (fun p ->
+            match p.TargetReg with
+            | Some reg -> { Offset = p.Pos; Target = p.TargetAddr; Kind = MovRegSlot reg }
+            | None -> { Offset = p.Pos; Target = p.TargetAddr; Kind = CallRaxSlot })
+        |> List.ofSeq
     // Build label → byte-offset map from func.LabelMap and blockOffsets
     let labelOffsets =
         func.LabelMap

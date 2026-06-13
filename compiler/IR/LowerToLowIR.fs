@@ -37,12 +37,15 @@ module BoxLayout =
 
 /// Closure layout: [header:4][funcIdx:4][companion:4][name:4][callMeta:4][capture0:4][capture1:4]...
 /// header = tag=3 | (slotCount << 16)
+/// Modern call-metadata closures use header magic 0x43. Legacy/B4 closures keep
+/// magic 0x42 and treat offset 16 as the first capture/env slot.
 /// funcIdx = Smi-encoded FuncTable index
 /// companion = heap-relative offset of companion object for properties (or 3=undefined)
 /// name = function.name string value (or 3=undefined)
 /// callMeta = negative Smi encoding function.length and whether the callee expects an env arg
 /// captures = captured variable values
 module ClosureLayout =
+    let HeaderMagic = 0x43L
     /// Uniform header at offset 0 (tag=3 Closure, slotCount=4+numCaptures)
     let HeaderOffset = 0L
     /// FuncTable Smi index at offset 4
@@ -531,7 +534,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let allocPtrReg = fresh ctx
                     let newAllocPtrReg = fresh ctx
                     let smiIdx = reserveFuncTableSlot funcLabel
-                    let headerVal = 3L ||| (0x42L <<< 8) ||| ((4L + int64 captures.Length) <<< 16)
+                    let headerVal = 3L ||| (ClosureLayout.HeaderMagic <<< 8) ||| ((4L + int64 captures.Length) <<< 16)
                     let callMetaVal =
                         match funcUserParamCounts.TryGetValue(funcName) with
                         | true, pc ->
