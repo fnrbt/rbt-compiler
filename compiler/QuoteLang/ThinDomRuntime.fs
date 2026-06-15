@@ -1341,6 +1341,140 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
                     JsHeap.concat (locationComponent 9L) (JsHeap.stringLiteral "/")
             JsHeap.concat baseText raw
 
+    let absoluteOrSpecialUrl (raw: JsHeap.Value) =
+        let len = JsHeap.stringLength raw
+        len = 0L
+        || stringValueStartsWith raw (JsHeap.stringLiteral "http://")
+        || stringValueStartsWith raw (JsHeap.stringLiteral "https://")
+        || stringValueStartsWith raw (JsHeap.stringLiteral "file://")
+        || stringValueStartsWith raw (JsHeap.stringLiteral "blob:")
+        || stringValueStartsWith raw (JsHeap.stringLiteral "data:")
+        || stringValueStartsWith raw (JsHeap.stringLiteral "about:")
+
+    let urlBaseDirectory (baseText: JsHeap.Value) =
+        let href =
+            if absoluteOrSpecialUrl baseText then baseText else locationComponent 1L
+        let hrefLen = JsHeap.stringLength href
+        let queryStart = stringIndexOfCharFrom href 63L 0L
+        let hashStart = stringIndexOfCharFrom href 35L 0L
+        let pathEnd =
+            if queryStart >= 0L && hashStart >= 0L then
+                if queryStart < hashStart then queryStart else hashStart
+            elif queryStart >= 0L then queryStart
+            elif hashStart >= 0L then hashStart
+            else hrefLen
+        let slash = stringLastIndexOfCharUntil href 47L pathEnd
+        if slash >= 0L then
+            JsHeap.stringSlice href 0L (slash + 1L)
+        else
+            JsHeap.concat (locationComponent 9L) (JsHeap.stringLiteral "/")
+
+    let resolveUrlConstructorValue (urlValue: JsHeap.Value) (baseValue: JsHeap.Value) =
+        let raw = domStringValue urlValue
+        if not (usable baseValue) then
+            resolveUrlAttributeValue raw
+        elif absoluteOrSpecialUrl raw then
+            raw
+        elif stringValueStartsWith raw (JsHeap.stringLiteral "//") then
+            JsHeap.concat (locationComponent 2L) raw
+        elif JsHeap.stringLength raw > 0L && JsHeap.stringCharCodeAt raw 0L = 47L then
+            JsHeap.concat (locationComponent 9L) raw
+        else
+            let baseText =
+                if isObjectLike baseValue then
+                    let href = JsHeap.get baseValue (JsHeap.nameLiteral "href")
+                    if usable href then JsHeap.toString href else JsHeap.toString baseValue
+                else
+                    JsHeap.toString baseValue
+            let baseDir = urlBaseDirectory baseText
+            let rawLen = JsHeap.stringLength raw
+            if stringValueEquals raw (JsHeap.stringLiteral ".")
+               || stringValueEquals raw (JsHeap.stringLiteral "./") then
+                baseDir
+            elif stringValueStartsWith raw (JsHeap.stringLiteral "./") then
+                JsHeap.concat baseDir (JsHeap.stringSlice raw 2L (rawLen - 2L))
+            else
+                JsHeap.concat baseDir raw
+
+    let urlSchemeColon (raw: JsHeap.Value) =
+        let colon = stringIndexOfCharFrom raw 58L 0L
+        let slash = stringIndexOfCharFrom raw 47L 0L
+        if colon >= 0L && (slash < 0L || colon < slash) then colon else -1L
+
+    let urlFirstOf3From (raw: JsHeap.Value) (start: int64) (a: int64) (b: int64) (c: int64) =
+        let len = JsHeap.stringLength raw
+        let mutable i = if start < 0L then 0L else start
+        let mutable found = -1L
+        while i < len && found < 0L do
+            let ch = JsHeap.stringCharCodeAt raw i
+            if ch = a || ch = b || ch = c then found <- i
+            i <- i + 1L
+        found
+
+    let urlComponentEnd (raw: JsHeap.Value) =
+        let len = JsHeap.stringLength raw
+        let queryStart = stringIndexOfCharFrom raw 63L 0L
+        let hashStart = stringIndexOfCharFrom raw 35L 0L
+        if queryStart >= 0L && hashStart >= 0L then
+            if queryStart < hashStart then queryStart else hashStart
+        elif queryStart >= 0L then queryStart
+        elif hashStart >= 0L then hashStart
+        else len
+
+    let urlAuthorityStart (raw: JsHeap.Value) =
+        let colon = urlSchemeColon raw
+        let len = JsHeap.stringLength raw
+        if colon >= 0L
+           && colon + 2L < len
+           && JsHeap.stringCharCodeAt raw (colon + 1L) = 47L
+           && JsHeap.stringCharCodeAt raw (colon + 2L) = 47L then
+            colon + 3L
+        else
+            -1L
+
+    let urlHostEnd (raw: JsHeap.Value) =
+        let authStart = urlAuthorityStart raw
+        if authStart < 0L then -1L
+        else
+            let endAt = urlFirstOf3From raw authStart 47L 63L 35L
+            if endAt >= 0L then endAt else JsHeap.stringLength raw
+
+    let urlProtocol (raw: JsHeap.Value) =
+        let colon = urlSchemeColon raw
+        if colon >= 0L then JsHeap.stringSlice raw 0L (colon + 1L) else JsHeap.stringLiteral ""
+
+    let urlHost (raw: JsHeap.Value) =
+        let authStart = urlAuthorityStart raw
+        let hostEnd = urlHostEnd raw
+        if authStart >= 0L && hostEnd >= authStart then JsHeap.stringSlice raw authStart (hostEnd - authStart)
+        else JsHeap.stringLiteral ""
+
+    let urlHostname (raw: JsHeap.Value) =
+        let host = urlHost raw
+        let colon = stringIndexOfCharFrom host 58L 0L
+        if colon >= 0L then JsHeap.stringSlice host 0L colon else host
+
+    let urlPathname (raw: JsHeap.Value) =
+        let componentEnd = urlComponentEnd raw
+        let authStart = urlAuthorityStart raw
+        let pathStart =
+            if authStart >= 0L then
+                let slash = stringIndexOfCharFrom raw 47L authStart
+                if slash >= 0L && slash < componentEnd then slash else componentEnd
+            else
+                let colon = urlSchemeColon raw
+                if colon >= 0L then colon + 1L else 0L
+        if pathStart >= componentEnd then
+            JsHeap.stringLiteral "/"
+        else
+            let path = JsHeap.stringSlice raw pathStart (componentEnd - pathStart)
+            if JsHeap.stringLength path = 0L then JsHeap.stringLiteral "/" else path
+
+    let urlHash (raw: JsHeap.Value) =
+        let hashStart = stringIndexOfCharFrom raw 35L 0L
+        if hashStart >= 0L then JsHeap.stringSlice raw hashStart (JsHeap.stringLength raw - hashStart)
+        else JsHeap.stringLiteral ""
+
     let isMediaSource (value: JsHeap.Value) =
         isObjectLike value && JsHeap.hiddenGet value JsHeap.HiddenSlot.mediaSource = JsHeap.bool true
 
@@ -2973,11 +3107,7 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 
     let urlCtor (thisArg: JsHeap.Value) (urlValue: JsHeap.Value) (baseValue: JsHeap.Value) =
         let self = constructorTarget thisArg (JsHeap.nameLiteral "URL")
-        let raw =
-            if usable baseValue && not (stringValueStartsWith (JsHeap.toString urlValue) (JsHeap.stringLiteral "http")) then
-                resolveUrlAttributeValue (JsHeap.toString urlValue)
-            else
-                resolveUrlAttributeValue urlValue
+        let raw = resolveUrlConstructorValue urlValue baseValue
         let queryStart = stringIndexOfCharFrom raw 63L 0L
         let hashStart = stringIndexOfCharFrom raw 35L 0L
         let searchEnd = if hashStart >= 0L then hashStart else JsHeap.stringLength raw
@@ -2985,11 +3115,22 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             if queryStart >= 0L && queryStart < searchEnd then JsHeap.stringSlice raw queryStart (searchEnd - queryStart)
             else JsHeap.stringLiteral ""
         let searchParams = urlSearchParamsCtor (JsHeap.newObjectWithPrototype (prototypeForGlobal (JsHeap.nameLiteral "URLSearchParams"))) search
+        let protocol = urlProtocol raw
+        let host = urlHost raw
         JsObjectDef.ofValue<ThinURLBrand> self
         |> JsObjectDef.defineData (JsHeap.nameLiteral "href") raw
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "protocol") protocol
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "host") host
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "hostname") (urlHostname raw)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "pathname") (urlPathname raw)
         |> JsObjectDef.defineData (JsHeap.nameLiteral "search") search
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "hash") (urlHash raw)
         |> JsObjectDef.defineData (JsHeap.nameLiteral "searchParams") searchParams
-        |> JsObjectDef.defineData (JsHeap.nameLiteral "origin") (locationComponent 9L)
+        |> JsObjectDef.defineData (JsHeap.nameLiteral "origin")
+            (if JsHeap.stringLength protocol > 0L && JsHeap.stringLength host > 0L then
+                JsHeap.concat (JsHeap.concat protocol (JsHeap.stringLiteral "//")) host
+             else
+                locationComponent 9L)
         |> JsObjectDef.value
         |> ignore
         self
