@@ -313,7 +313,7 @@ let private gcArrayWriteBarrierExpr (arrayAbs: HL.Expr) (value: HL.Expr) =
     let lt a b = HL.Op(ICmp(W64, Lt), [a; b])
     let ge a b = HL.Op(ICmp(W64, Ge), [a; b])
     let gt a b = HL.Op(ICmp(W64, Gt), [a; b])
-    let orElse a b = HL.If(a, intLit 1L, b)
+    let orElse a b = HL.IfRawBool(a, intLit 1L, b)
     let ctxCardTableBase = 40L
     let ctxYoungFromBase = 64L
     let ctxYoungSize = 80L
@@ -343,7 +343,7 @@ let private gcArrayWriteBarrierExpr (arrayAbs: HL.Expr) (value: HL.Expr) =
         HL.Let(
             [oldMinId],
             HL.Load(W64, dirtyMinAddr),
-            HL.If(
+            HL.IfRawBool(
                 orElse (lt oldMin (intLit 0L)) (lt cardIdx oldMin),
                 HL.Store(W64, dirtyMinAddr, cardIdx),
                 intLit 0L))
@@ -351,7 +351,7 @@ let private gcArrayWriteBarrierExpr (arrayAbs: HL.Expr) (value: HL.Expr) =
         HL.Let(
             [oldMaxId],
             HL.Load(W64, dirtyMaxAddr),
-            HL.If(
+            HL.IfRawBool(
                 orElse (lt oldMax (intLit 0L)) (gt cardIdx oldMax),
                 HL.Store(W64, dirtyMaxAddr, cardIdx),
                 intLit 0L))
@@ -364,7 +364,7 @@ let private gcArrayWriteBarrierExpr (arrayAbs: HL.Expr) (value: HL.Expr) =
                 HL.Op(IShrU W64, [HL.Op(ISub W64, [arrayAbs; heapBase]); intLit 9L]),
                 HL.seqList [markCard; updateMin; updateMax; intLit 0L]))
 
-    HL.If(
+    HL.IfRawBool(
         nonHeapValue,
         intLit 0L,
         HL.Let(
@@ -379,7 +379,7 @@ let private gcArrayWriteBarrierExpr (arrayAbs: HL.Expr) (value: HL.Expr) =
                     HL.Let(
                         [oldEndId],
                         loadCtx ctxOldGenEnd,
-                        HL.If(
+                        HL.IfRawBool(
                             notOldTarget,
                             intLit 0L,
                             HL.Let(
@@ -391,7 +391,7 @@ let private gcArrayWriteBarrierExpr (arrayAbs: HL.Expr) (value: HL.Expr) =
                                     HL.Let(
                                         [youngSizeId],
                                         loadCtx ctxYoungSize,
-                                        HL.If(notYoungChild, intLit 0L, mark))))))))))
+                                        HL.IfRawBool(notYoungChild, intLit 0L, mark))))))))))
 
 let private mkSmiExpr (value: HL.Expr) =
     HL.Op(IOr W64, [HL.Op(IShl W64, [value; intLit 3L]); intLit Tag.Smi])
@@ -421,7 +421,7 @@ let private stringFromCodeUnitExpr (code: HL.Expr) =
     HL.Let([v], HL.Builtin("AllocPtr", []), HL.Seq(storeHeader, HL.Seq(storeCodeUnit, HL.Seq(bump, offset))))
 
 let private boolValueExpr (value: HL.Expr) =
-    HL.If(value, HL.Lit(HL.LBool true), HL.Lit(HL.LBool false))
+    HL.IfRawBool(value, HL.Lit(HL.LBool true), HL.Lit(HL.LBool false))
 
 let private jsStringLiteralExpr (s: string) =
     HL.Lit(HL.LString s)
@@ -482,26 +482,26 @@ let private jsNumberFloat64BitsExpr (value: HL.Expr) =
     let isSmi = HL.Op(ICmp(W64, Eq), [tagExpr; intLit Tag.Smi])
     let isHeapTag = HL.Op(ICmp(W64, Eq), [tagExpr; intLit Tag.Heap])
     let isNonZero = HL.Op(ICmp(W64, Ne), [numberRef; intLit 0L])
-    let isHeap = HL.If(isHeapTag, isNonZero, intLit 0L)
+    let isHeap = HL.IfRawBool(isHeapTag, isNonZero, intLit 0L)
     let nanBits = intLit 0x7FF8000000000000L
     let heapBits =
         HL.Let(
             [absId],
             jsHeapAbsExpr numberRef,
-            HL.If(
+            HL.IfRawBool(
                 HL.Op(ICmp(W64, Eq), [HL.Load(W8, absRef); intLit HeapTag.Number]),
                 HL.Load(W64, HL.Op(IAdd W64, [absRef; intLit 4L])),
                 nanBits))
     HL.Let(
         [numberId],
         HL.Builtin("to_number", [value]),
-        HL.If(
+        HL.IfRawBool(
             isSmi,
             HL.Intrinsic(FloatFromInt, [decodeSmiExpr numberRef]),
-            HL.If(isHeap, heapBits, nanBits)))
+            HL.IfRawBool(isHeap, heapBits, nanBits)))
 
 let private dataPropertyFlagsExpr writable enumerable configurable =
-    let flag bit cond = HL.If(cond, intLit bit, intLit 0L)
+    let flag bit cond = HL.IfRawBool(cond, intLit bit, intLit 0L)
     HL.Op(
         IOr W64,
         [
@@ -540,7 +540,7 @@ let private defineDataPropertyWithFlagsExpr target name value flags =
                         HL.Let(
                             [fusedOk],
                             HL.Builtin("objDefineOwnPropertyByNameFlags", [targetRef; nameRef; valueRef; HL.Lit HL.LUndefined; flagsRef]),
-                            HL.If(
+                            HL.IfRawBool(
                                 HL.Op(ICmp(W64, Eq), [HL.Var fusedOk; intLit 5L]),
                                 valueRef,
                                 HL.Seq(
@@ -613,7 +613,7 @@ let private defineAccessorPropertyValueExpr
     (hasGetter: bool)
     (hasSetter: bool)
     =
-    let flag bit cond = HL.If(cond, intLit bit, intLit 0L)
+    let flag bit cond = HL.IfRawBool(cond, intLit bit, intLit 0L)
     let flags =
         [ flag 2L enumerable
           flag 4L configurable
@@ -1388,21 +1388,21 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let (thenImp, thenType, env'') = compileExpr env' thenExpr
             let (elseImp, _, env''') = compileExpr env'' elseExpr
             // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
-            (HL.If(condImp, thenImp, elseImp), thenType, env''')
+            (HL.IfRawBool(condImp, thenImp, elseImp), thenType, env''')
 
     // Boolean && (short-circuit AND) - F# compiles to IfThenElse but we can also match directly
     | SpecificCall <@ (&&) @> (_, _, [left; right]) ->
         let (leftImp, _, env') = compileExpr env left
         let (rightImp, _, env'') = compileExpr env' right
         // a && b = if a then b else false
-        (HL.If(leftImp, rightImp, HL.Lit (HL.LInt 0L)), TInt64, env'')
+        (HL.IfRawBool(leftImp, rightImp, HL.Lit (HL.LInt 0L)), TInt64, env'')
 
     // Boolean || (short-circuit OR)
     | SpecificCall <@ (||) @> (_, _, [left; right]) ->
         let (leftImp, _, env') = compileExpr env left
         let (rightImp, _, env'') = compileExpr env' right
         // a || b = if a then true (1) else b
-        (HL.If(leftImp, HL.Lit (HL.LInt 1L), rightImp), TInt64, env'')
+        (HL.IfRawBool(leftImp, HL.Lit (HL.LInt 1L), rightImp), TInt64, env'')
 
     // Boolean not
     | SpecificCall <@ not @> (_, _, [arg]) ->
@@ -2525,7 +2525,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Let(
             [argcId],
             HL.Builtin("js_arg_count", []),
-            HL.Let([indexId], indexImp, HL.If(inRange, loadArg, HL.Lit HL.LUndefined))),
+            HL.Let([indexId], indexImp, HL.IfRawBool(inRange, loadArg, HL.Lit HL.LUndefined))),
          TInt64,
          env')
 
@@ -3976,7 +3976,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
         let propsRef = HL.Load(W32, propsRefAddr)
         let propsPacked = zext32To64 (HL.Load(W32, jsHeapAbsExpr propsRef))
-        (HL.If(
+        (HL.IfRawBool(
             HL.Op(ICmp(W64, Eq), [zext32To64 propsRef; HL.Lit(HL.LInt 0L)]),
             HL.Lit(HL.LInt 0L),
             HL.Op(IShrU W64, [propsPacked; HL.Lit(HL.LInt 16L)])),
@@ -3997,7 +3997,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             else HL.Op(IAdd W64, [hdrImp; HL.Lit(HL.LInt propsOff)])
         let propsRef = HL.Load(W32, propsRefAddr)
         let propsPacked = zext32To64 (HL.Load(W32, jsHeapAbsExpr propsRef))
-        (HL.If(
+        (HL.IfRawBool(
             HL.Op(ICmp(W64, Eq), [zext32To64 propsRef; HL.Lit(HL.LInt 0L)]),
             HL.Lit(HL.LInt 0L),
             HL.Op(IShrU W64, [propsPacked; HL.Lit(HL.LInt 16L)])),
@@ -4554,7 +4554,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let dstAddr = HL.Op(IAdd W64, [HL.Var (Ident.gen v); HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); dstByteOff])])
         let copyOne = HL.Store(W16, dstAddr, HL.Load(W16, srcAddr))
         let loopBody =
-            HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen iVar); HL.Var (Ident.gen endVar)]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen iVar); HL.Var (Ident.gen endVar)]),
                 HL.Seq(copyOne,
                     HL.Seq(HL.Set(Ident.gen iVar, HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); HL.Lit (HL.LInt 1L)])),
                         HL.Continue 0)),
@@ -4598,9 +4598,9 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let srGet idx = HL.Load(W16, HL.Op(IAdd W64, [searchImp; HL.Op(IAdd W64, [lit 4L; HL.Op(IShl W64, [idx; lit 1L])])]))
         // Inner loop: compare bytes
         let innerBody =
-            HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen kVar); HL.Var (Ident.gen srLenVar)]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen kVar); HL.Var (Ident.gen srLenVar)]),
                 HL.Seq(
-                    HL.If(HL.Op(ICmp(W64, Ne), [sGet (HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); HL.Var (Ident.gen kVar)])); srGet (HL.Var (Ident.gen kVar))]),
+                    HL.IfRawBool(HL.Op(ICmp(W64, Ne), [sGet (HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); HL.Var (Ident.gen kVar)])); srGet (HL.Var (Ident.gen kVar))]),
                         HL.Seq(HL.Set(Ident.gen matchVar, lit 0L), HL.Set(Ident.gen kVar, HL.Var (Ident.gen srLenVar))),
                         lit 0L),
                     HL.Seq(HL.Set(Ident.gen kVar, HL.Op(IAdd W64, [HL.Var (Ident.gen kVar); lit 1L])),
@@ -4608,14 +4608,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 HL.Break(0, []))
         // Outer loop
         let outerBody =
-            HL.If(HL.Op(ICmp(W64, Le), [HL.Var (Ident.gen iVar); HL.Op(ISub W64, [HL.Var (Ident.gen sLenVar); HL.Var (Ident.gen srLenVar)])]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Le), [HL.Var (Ident.gen iVar); HL.Op(ISub W64, [HL.Var (Ident.gen sLenVar); HL.Var (Ident.gen srLenVar)])]),
                 HL.Seq(HL.Set(Ident.gen matchVar, lit 1L),
                     HL.Seq(HL.Set(Ident.gen kVar, lit 0L),
                         HL.Seq(HL.Loop(innerBody),
                             HL.Seq(
-                                HL.If(HL.Op(ICmp(W64, Eq), [HL.Var (Ident.gen matchVar); lit 1L]),
+                                HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var (Ident.gen matchVar); lit 1L]),
                                     HL.Seq(
-                                        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var (Ident.gen foundVar); lit -1L]),
+                                        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var (Ident.gen foundVar); lit -1L]),
                                             HL.Set(Ident.gen foundVar, HL.Var (Ident.gen iVar)), lit 0L),
                                         HL.Set(Ident.gen iVar, HL.Var (Ident.gen sLenVar))),
                                     lit 0L),
@@ -4700,11 +4700,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let result1byte =
             HL.Op(IOr W64, [HL.Op(IShl W64, [HL.Var (Ident.gen b0Var); lit 3L]); lit 1L])
         let decodeBody =
-            HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen b0Var); lit 0x80L]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen b0Var); lit 0x80L]),
                 result1byte,
-                HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen b0Var); lit 0xE0L]),
+                HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen b0Var); lit 0xE0L]),
                     result2byte,
-                    HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen b0Var); lit 0xF0L]),
+                    HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen b0Var); lit 0xF0L]),
                         result3byte,
                         result4byte)))
         (HL.Let([Ident.gen b0Var], HL.Load(W8, addr0), decodeBody), TInt64, e2)
@@ -4742,11 +4742,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                         HL.Seq(HL.Store(W8, addr3, HL.Op(IOr W64, [lit 0x80L; HL.Op(IAnd W64, [HL.Var (Ident.gen cpVar); lit 0x3FL])])),
                             lit 4L))))
         let encodeBody =
-            HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen cpVar); lit 0x80L]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen cpVar); lit 0x80L]),
                 enc1,
-                HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen cpVar); lit 0x800L]),
+                HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen cpVar); lit 0x800L]),
                     enc2,
-                    HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen cpVar); lit 0x10000L]),
+                    HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen cpVar); lit 0x10000L]),
                         enc3,
                         enc4)))
         (HL.Let([Ident.gen cpVar], cpImp, encodeBody), TInt64, e3)
@@ -4763,7 +4763,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let absExpr = HL.Builtin("heap_abs_from_ref", [argImp])
         // Loop to follow forwarding chain: while tag==7, read forwarding offset at +4
         let loopBody =
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Load(W8, HL.Var (Ident.gen absVar)); HL.Lit(HL.LInt 7L)]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Load(W8, HL.Var (Ident.gen absVar)); HL.Lit(HL.LInt 7L)]),
                 HL.Seq(
                     HL.Set(Ident.gen absVar,
                         HL.Op(IAdd W64, [
@@ -4785,7 +4785,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let largeLen = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
         let result =
             HL.Let([aVar], argImp,
-                HL.If(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
+                HL.IfRawBool(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
                       largeLen, smallLen))
         (result, TInt64, env')
 
@@ -4800,7 +4800,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let iRef = HL.Var iId
         let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
         let elemBase =
-            HL.If(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.ArrayData))
         let addr = HL.Op(IAdd W64, [aRef; HL.Op(IAdd W64, [elemBase; HL.Op(IMul W64, [iRef; HL.Lit (HL.LInt 4L)])])])
@@ -4819,7 +4819,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let vRef = HL.Var vId
         let smallLen = HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)])
         let elemBase =
-            HL.If(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [smallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.ArrayData))
         let addr = HL.Op(IAdd W64, [aRef; HL.Op(IAdd W64, [elemBase; HL.Op(IMul W64, [iRef; HL.Lit (HL.LInt 4L)])])])
@@ -4858,7 +4858,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let curSmallLen = HL.Op(IShrU W64, [HL.Load(W32, aRef); HL.Lit (HL.LInt 16L)])
         (HL.Let([aVar], aImp,
             HL.Let([nVar], nImp,
-                HL.If(HL.Op(ICmp(W64, Eq), [curSmallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
+                HL.IfRawBool(HL.Op(ICmp(W64, Eq), [curSmallLen; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel)]),
                       largeStore, smallStore))), TInt64, env'')
 
     // Arr.create: int64 → int64 (alloc + write uniform header + capacity, return absolute ptr)
@@ -4868,7 +4868,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let countVar = Ident.gen "__arr_count"
         let countRef = HL.Var countVar
         let cap =
-            HL.If(
+            HL.IfRawBool(
                 HL.Op(ICmp(W64, Eq), [countRef; HL.Lit (HL.LInt 0L)]),
                 HL.Lit (HL.LInt 4L),
                 countRef)
@@ -4890,7 +4890,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef)]), HL.Lit (HL.LInt 0L)), vRef))))
         (HL.Let([countVar], countImp,
             HL.Let([v], HL.Builtin("AllocPtr", []),
-                HL.If(HL.Op(ICmp(W64, Ge), [countRef; HL.Lit (HL.LInt sentinel)]), largeInit, smallInit))), TInt64, env')
+                HL.IfRawBool(HL.Op(ICmp(W64, Ge), [countRef; HL.Lit (HL.LInt sentinel)]), largeInit, smallInit))), TInt64, env')
 
     // Arr.finish: int64 → int64 (reserve capacity, bump alloc, return offset)
     // Only bumps alloc pointer forward — never backward.  This prevents arr_push
@@ -4909,19 +4909,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let capValue = HL.Op(IShr W64, [capRaw; HL.Lit (HL.LInt 3L)])
         let hasCap = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [capRaw; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt 1L)])
         let capBeatsLen = HL.Op(ICmp(W64, Gt), [capValue; len])
-        let reserveLen = HL.If(HL.Op(IAnd W64, [hasCap; capBeatsLen]), capValue, len)
+        let reserveLen = HL.IfRawBool(HL.Op(IAnd W64, [hasCap; capBeatsLen]), capValue, len)
         let smallTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [reserveLen; HL.Lit (HL.LInt 4L)])])
         // Large layout: len32 @+4, capacity (raw) @+8, map ref @+12,
         // elements at LargeArrayData.
         let largeLen = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
         let largeCap = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]))
-        let largeReserve = HL.If(HL.Op(ICmp(W64, Gt), [largeCap; largeLen]), largeCap, largeLen)
+        let largeReserve = HL.IfRawBool(HL.Op(ICmp(W64, Gt), [largeCap; largeLen]), largeCap, largeLen)
         let largeTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData); HL.Op(IMul W64, [largeReserve; HL.Lit (HL.LInt 4L)])])
-        let total = HL.If(isLarge, largeTotal, smallTotal)
+        let total = HL.IfRawBool(isLarge, largeTotal, smallTotal)
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let newEnd = HL.Op(IAdd W64, [aRef; aligned])
         let bump = HL.Let([curVar], HL.Builtin("AllocPtr", []),
-            HL.If(HL.Op(ICmp(W64, Gt), [newEnd; HL.Var curVar]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Gt), [newEnd; HL.Var curVar]),
                 HL.Builtin("AllocPtrSet", [newEnd]),
                 HL.Lit(HL.LInt 0L)))
         let offset = HL.Op(ISub W64, [aRef; HL.Builtin("HeapBase", [])])
@@ -4947,14 +4947,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         // Each side's element base is ArrayData (small) or LargeArrayData
         // (large), per its own sentinel.
         let baseOf (r: HL.Expr) =
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, r); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)]); HL.Lit (HL.LInt sentinel)]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, r); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)]); HL.Lit (HL.LInt sentinel)]),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.ArrayData))
         let srcAddr = HL.Op(IAdd W64, [srcRef; HL.Op(IAdd W64, [HL.Var (Ident.gen sBaseVar); HL.Op(IMul W64, [HL.Op(IAdd W64, [srcIdxImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 4L)])])])
         let dstAddr = HL.Op(IAdd W64, [dstRef; HL.Op(IAdd W64, [HL.Var (Ident.gen dBaseVar); HL.Op(IMul W64, [HL.Op(IAdd W64, [dstIdxImp; HL.Var (Ident.gen iVar)]); HL.Lit (HL.LInt 4L)])])])
         let copyOne = HL.Store(W32, dstAddr, HL.Load(W32, srcAddr))
         let loopBody =
-            HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen iVar); HL.Var (Ident.gen endVar)]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.gen iVar); HL.Var (Ident.gen endVar)]),
                 HL.Seq(copyOne,
                     HL.Seq(HL.Set(Ident.gen iVar, HL.Op(IAdd W64, [HL.Var (Ident.gen iVar); HL.Lit (HL.LInt 1L)])),
                         HL.Continue 0)),
@@ -5062,7 +5062,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let w = inferWidth varTy varTy
         // let i = start in let __end = end_ in loop { if i <= __end then { body; i := i + 1; continue } else break }
         let loopBody =
-            HL.If(
+            HL.IfRawBool(
                 HL.Op(ICmp(w, Le), [HL.Var loopVarId; HL.Var endVarId]),
                 HL.Seq(bodyImp,
                     HL.Seq(HL.Set(loopVarId, HL.Op(IAdd w, [HL.Var loopVarId; HL.Lit (HL.LInt 1L)])),
@@ -5114,7 +5114,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (condImp, _, env') = compileExpr env cond
         let (bodyImp, _, _) = compileExpr env' body
         // while cond do body → loop { if cond then { body; continue } else break }
-        (HL.Loop(HL.If(condImp, HL.Seq(bodyImp, HL.Continue 0), HL.Break(0, []))), TInt64, env')
+        (HL.Loop(HL.IfRawBool(condImp, HL.Seq(bodyImp, HL.Continue 0), HL.Break(0, []))), TInt64, env')
 
     // Mutable variable assignment: x <- value
     | VarSet(var, value) ->
@@ -5250,13 +5250,13 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Ident)
             let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
             // tag = 2 (Null)
             let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Null)])
-            (HL.If(cmp, thenImp, elseImp), TInt64, env')
+            (HL.IfRawBool(cmp, thenImp, elseImp), TInt64, env')
         | Some "Undefined" ->
             let (thenImp, _, env') = compileExpr env thenBranch
             let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
             // tag = 3 (Undefined)
             let cmp = HL.Op(ICmp(W64, Eq), [tagExpr; HL.Lit (HL.LInt Tag.Undefined)])
-            (HL.If(cmp, thenImp, elseImp), TInt64, env')
+            (HL.IfRawBool(cmp, thenImp, elseImp), TInt64, env')
         | Some "Bool" ->
             // Extract bound variable for boolean value
             let boolVar = extractBoundVar cond "Bool"
@@ -5267,7 +5267,7 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Ident)
             let env', boolId = bindName env boolVar TInt64
             let (thenImp, _, env'') = compileExpr env' thenBranch
             let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
-            (HL.If(isBool, HL.Let([boolId], boolValue, thenImp), elseImp), TInt64, env'')
+            (HL.IfRawBool(isBool, HL.Let([boolId], boolValue, thenImp), elseImp), TInt64, env'')
         | Some "Smi" ->
             // Extract bound variable for Smi value
             let smiVar = extractBoundVar cond "Smi"
@@ -5278,7 +5278,7 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Ident)
             let env', smiId = bindName env smiVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
             let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
-            (HL.If(isSmi, HL.Let([smiId], smiValue, thenImp), elseImp), TInt64, env'')
+            (HL.IfRawBool(isSmi, HL.Let([smiId], smiValue, thenImp), elseImp), TInt64, env'')
         | Some "Heap" ->
             // Extract bound variable for heap pointer
             let heapVar = extractBoundVar cond "Heap"
@@ -5291,7 +5291,7 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Ident)
             let env', heapId = bindName env heapVar TInt64
             let (thenImp, _, env'') = compileExpr env' thenBranch
             let (elseImp, _, _) = compileJsValCases env targetVar targetId tagExpr elseBranch
-            (HL.If(isValidHeap, HL.Let([heapId], absPtr, thenImp), elseImp), TInt64, env'')
+            (HL.IfRawBool(isValidHeap, HL.Let([heapId], absPtr, thenImp), elseImp), TInt64, env'')
         | _ ->
             // Unknown case - treat as default
             compileExpr env thenBranch
@@ -5354,7 +5354,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Iden
             let env', ptrId = bindName env ptrVar TPtr
             let (thenImp, _, env'') = compileExpr env' thenBranch
             let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
-            (HL.If(isNumber, HL.Let([ptrId], HL.Var targetId, thenImp), elseImp), TInt64, env'')
+            (HL.IfRawBool(isNumber, HL.Let([ptrId], HL.Var targetId, thenImp), elseImp), TInt64, env'')
         | Some "String" ->
             let lenVar = extractHeapValVar cond "String" 0
             let ptrVar = extractHeapValVar cond "String" 1
@@ -5365,7 +5365,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Iden
             let env', lenId = bindName env' lenVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
             let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
-            (HL.If(isString, HL.Let([lenId], lenExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
+            (HL.IfRawBool(isString, HL.Let([lenId], lenExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
         | Some "Object" ->
             let shapeVar = extractHeapValVar cond "Object" 0
             let ptrVar = extractHeapValVar cond "Object" 1
@@ -5376,7 +5376,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Iden
             let env', shapeId = bindName env' shapeVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
             let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
-            (HL.If(isObject, HL.Let([shapeId], shapeExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
+            (HL.IfRawBool(isObject, HL.Let([shapeId], shapeExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
         | Some "Function" ->
             let funcIdVar = extractHeapValVar cond "Function" 0
             let ptrVar = extractHeapValVar cond "Function" 1
@@ -5387,7 +5387,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Iden
             let env', funcId = bindName env' funcIdVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
             let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
-            (HL.If(isFunction, HL.Let([funcId], funcIdExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
+            (HL.IfRawBool(isFunction, HL.Let([funcId], funcIdExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
         | Some "Array" ->
             let lenVar = extractHeapValVar cond "Array" 0
             let ptrVar = extractHeapValVar cond "Array" 1
@@ -5398,7 +5398,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Iden
             let env', lenId = bindName env' lenVar TInt32
             let (thenImp, _, env'') = compileExpr env' thenBranch
             let (elseImp, _, _) = compileHeapValCases env targetVar targetId tagExpr elseBranch
-            (HL.If(isArray, HL.Let([lenId], lenExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
+            (HL.IfRawBool(isArray, HL.Let([lenId], lenExpr, HL.Let([ptrId], HL.Var targetId, thenImp)), elseImp), TInt64, env'')
         | _ ->
             compileExpr env thenBranch
     | _ ->
@@ -5491,7 +5491,7 @@ let rec private compileStmtWithCtxTail (tail: bool) (ctx: CompileCtx) (expr: Exp
         let (thenStmt, _) = compileStmtWithCtxTail tail ctx' thenBranch
         let (elseStmt, _) = compileStmtWithCtxTail tail ctx' elseBranch
         // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
-        (HL.If(condImp, thenStmt, elseStmt), ctx')
+        (HL.IfRawBool(condImp, thenStmt, elseStmt), ctx')
 
     | Sequential(first, second) ->
         let rec compileParts ctx parts =
@@ -5511,7 +5511,7 @@ let rec private compileStmtWithCtxTail (tail: bool) (ctx: CompileCtx) (expr: Exp
         let (bodyStmt, _) = compileStmtWithCtxTail false ctx' body
         // while cond do body → loop { if cond then { body; continue } else break }
         // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
-        let loop = HL.Loop(HL.If(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, [])))
+        let loop = HL.Loop(HL.IfRawBool(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, [])))
         let stmt =
             if tail then HL.Seq(loop, HL.Return [HL.Lit(HL.LInt 0L)])
             else loop

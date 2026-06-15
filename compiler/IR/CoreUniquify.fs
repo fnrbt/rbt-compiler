@@ -67,7 +67,8 @@ let rec private maxNsTerm (t: C.Term) : int =
     | C.TSeq(stmts, term) ->
         max (stmts |> List.fold (fun acc s -> max acc (maxNsStmt s)) 0) (maxNsTerm term)
     | C.TSeqTerm(t1, t2) -> max (maxNsTerm t1) (maxNsTerm t2)
-    | C.TIf(c, thn, els) -> max (maxNsExpr c) (max (maxNsTerm thn) (maxNsTerm els))
+    | C.TIf(c, thn, els)
+    | C.TIfRawBool(c, thn, els) -> max (maxNsExpr c) (max (maxNsTerm thn) (maxNsTerm els))
     | C.TBlock body | C.TLoop body -> maxNsTerm body
     | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
         vs |> List.fold (fun acc v -> max acc (maxNsExpr v)) 0
@@ -135,6 +136,7 @@ let rec private rewriteTerm (gen: FreshGen) (env: Env) (t: C.Term) : C.Term =
         C.TSeq(List.rev stmts', rewriteTerm gen env' term)
     | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rewriteTerm gen env t1, rewriteTerm gen env t2)
     | C.TIf(c, thn, els) -> C.TIf(rewriteExpr gen env c, rewriteTerm gen env thn, rewriteTerm gen env els)
+    | C.TIfRawBool(c, thn, els) -> C.TIfRawBool(rewriteExpr gen env c, rewriteTerm gen env thn, rewriteTerm gen env els)
     | C.TBlock body -> C.TBlock(rewriteTerm gen env body)
     | C.TLoop body -> C.TLoop(rewriteTerm gen env body)
     | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (rewriteExpr gen env))

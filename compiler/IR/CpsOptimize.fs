@@ -169,7 +169,8 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
             || (k <> name && not (List.contains name pars) && go contBody)
         | CpsAppCont(k, args) ->
             k = name || valuesUse name args
-        | CpsIf(cond, thn, els) ->
+        | CpsIf(cond, thn, els)
+        | CpsIfRawBool(cond, thn, els) ->
             valueUses name cond || go thn || go els
         | CpsAppFun(func, args, cont) ->
             func = name || cont = name || valuesUse name args
@@ -229,7 +230,8 @@ let measureExpr (expr: CpsExpr) : ProgramMetrics =
         | CpsLetFuncAddr(_, _, body)
         | CpsLetICGet(_, _, _, _, body) ->
             work.Push body
-        | CpsIf(_, thn, els) ->
+        | CpsIf(_, thn, els)
+        | CpsIfRawBool(_, thn, els) ->
             work.Push thn
             work.Push els
         | CpsTry(body, catches, catchAll) ->
@@ -359,6 +361,7 @@ let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
             | None ->
                 CpsLetCont(name, pars, kind, contBody', body')
         | CpsIf(cond, thn, els) -> CpsIf(cond, go thn, go els)
+        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(
                 go body,
@@ -446,7 +449,8 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsLetFuncAddr(_, _, body)
         | CpsLetICGet(_, _, _, _, body) ->
             collectDefs body
-        | CpsIf(_, thn, els) ->
+        | CpsIf(_, thn, els)
+        | CpsIfRawBool(_, thn, els) ->
             collectDefs thn
             collectDefs els
         | CpsTry(body, catches, catchAll) ->
@@ -564,7 +568,8 @@ let private collectContinuationFacts (program: CpsProgram) =
             collectUnsafe body
         | CpsAppCont(_, args) ->
             markValues args
-        | CpsIf(cond, thn, els) ->
+        | CpsIf(cond, thn, els)
+        | CpsIfRawBool(cond, thn, els) ->
             markValue cond
             collectUnsafe thn
             collectUnsafe els
@@ -621,7 +626,8 @@ let private collectContinuationFacts (program: CpsProgram) =
             collectDirectCalls body
         | CpsAppCont(name, _) ->
             addDirectCall name
-        | CpsIf(_, thn, els) ->
+        | CpsIf(_, thn, els)
+        | CpsIfRawBool(_, thn, els) ->
             collectDirectCalls thn
             collectDirectCalls els
         | CpsTry(body, catches, catchAll) ->
@@ -722,6 +728,7 @@ let private pruneContinuationParams (program: CpsProgram) =
         | CpsAppCont(name, args) ->
             CpsAppCont(name, filterArgs name args)
         | CpsIf(cond, thn, els) -> CpsIf(cond, go thn, go els)
+        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(
                 go body,
@@ -814,6 +821,8 @@ let private substituteExpr subst expr =
                 CpsAppCont(name, args |> List.map (substituteValue subst))
             | CpsIf(cond, thn, els) ->
                 CpsIf(substituteValue subst cond, go subst thn, go subst els)
+            | CpsIfRawBool(cond, thn, els) ->
+                CpsIfRawBool(substituteValue subst cond, go subst thn, go subst els)
             | CpsAppFun(func, args, cont) ->
                 CpsAppFun(func, args |> List.map (substituteValue subst), cont)
             | CpsAppFunIndirect(addr, args, cont) ->
@@ -921,7 +930,8 @@ let private collectValueUseCounts (program: CpsProgram) =
             go body
         | CpsAppCont(_, args) ->
             addValues args
-        | CpsIf(cond, thn, els) ->
+        | CpsIf(cond, thn, els)
+        | CpsIfRawBool(cond, thn, els) ->
             addValue cond
             go thn
             go els
@@ -1002,6 +1012,8 @@ let private forwardJumpContinuations (program: CpsProgram) =
             CpsLetCont(k, ps, kind, retarget name pars target targetArgs contBody, retarget name pars target targetArgs body)
         | CpsIf(cond, thn, els) ->
             CpsIf(cond, retarget name pars target targetArgs thn, retarget name pars target targetArgs els)
+        | CpsIfRawBool(cond, thn, els) ->
+            CpsIfRawBool(cond, retarget name pars target targetArgs thn, retarget name pars target targetArgs els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(
                 retarget name pars target targetArgs body,
@@ -1060,6 +1072,7 @@ let private forwardJumpContinuations (program: CpsProgram) =
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsIf(cond, thn, els) -> CpsIf(cond, go thn, go els)
+        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(
                 go body,
@@ -1123,6 +1136,10 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
             match replaceCall name pars contBody thn with
             | Some thn' -> Some(CpsIf(cond, thn', els))
             | None -> replaceCall name pars contBody els |> Option.map (fun els' -> CpsIf(cond, thn, els'))
+        | CpsIfRawBool(cond, thn, els) ->
+            match replaceCall name pars contBody thn with
+            | Some thn' -> Some(CpsIfRawBool(cond, thn', els))
+            | None -> replaceCall name pars contBody els |> Option.map (fun els' -> CpsIfRawBool(cond, thn, els'))
         | CpsTry(body, catches, catchAll) ->
             match replaceCall name pars contBody body with
             | Some body' -> Some(CpsTry(body', catches, catchAll))
@@ -1199,6 +1216,7 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsIf(cond, thn, els) -> CpsIf(cond, go thn, go els)
+        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(
                 go body,
@@ -1222,7 +1240,8 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
 let private continuationBodyCanDuplicate expr =
     let rec go e =
         match e with
-        | CpsIf(_, thn, els) ->
+        | CpsIf(_, thn, els)
+        | CpsIfRawBool(_, thn, els) ->
             go thn && go els
         | CpsAppFun _
         | CpsAppFunIndirect _
@@ -1336,6 +1355,10 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
             let thnCount, thn' = replaceCalls name pars contBody thn
             let elsCount, els' = replaceCalls name pars contBody els
             thnCount + elsCount, CpsIf(cond, thn', els')
+        | CpsIfRawBool(cond, thn, els) ->
+            let thnCount, thn' = replaceCalls name pars contBody thn
+            let elsCount, els' = replaceCalls name pars contBody els
+            thnCount + elsCount, CpsIfRawBool(cond, thn', els')
         | CpsTry(body, catches, catchAll) ->
             let bodyCount, body' = replaceCalls name pars contBody body
             let mutable catchCount = 0
@@ -1417,6 +1440,7 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsIf(cond, thn, els) -> CpsIf(cond, go thn, go els)
+        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(
                 go body,
@@ -1470,6 +1494,7 @@ let private removeUnusedContinuations (program: CpsProgram) =
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsIf(cond, thn, els) -> CpsIf(cond, go thn, go els)
+        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(
                 go body,
@@ -1565,6 +1590,18 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
                 CpsIf(CpsConst cond, go thn, go els)
         | CpsIf(cond, thn, els) ->
             CpsIf(cond, go thn, go els)
+        | CpsIfRawBool(CpsConst cond, thn, els) when foldBranches ->
+            match tryRawBoolLiteral cond with
+            | Some true ->
+                branchesFolded <- branchesFolded + 1L
+                go thn
+            | Some false ->
+                branchesFolded <- branchesFolded + 1L
+                go els
+            | None ->
+                CpsIfRawBool(CpsConst cond, go thn, go els)
+        | CpsIfRawBool(cond, thn, els) ->
+            CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(
                 go body,

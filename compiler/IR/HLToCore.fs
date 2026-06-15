@@ -92,7 +92,7 @@ let rec isSimple (e: HL.Expr) : bool =
 /// Check if an HL expression contains control flow (can't be flattened to Stmt list)
 let rec hasControlFlow (e: HL.Expr) : bool =
     match e with
-    | HL.If _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.If _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
     | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
     | HL.Await _ | HL.Yield _ | HL.Lambda _ -> true
     | HL.Seq(e1, e2) -> hasControlFlow e1 || hasControlFlow e2
@@ -107,7 +107,9 @@ let rec private hasSuspension (e: HL.Expr) : bool =
     | HL.Seq(e1, e2) -> hasSuspension e1 || hasSuspension e2
     | HL.Let(_, rhs, body) -> hasSuspension rhs || hasSuspension body
     | HL.Set(_, value) -> hasSuspension value
-    | HL.If(cond, thn, els) -> hasSuspension cond || hasSuspension thn || hasSuspension els
+    | HL.If(cond, thn, els)
+    | HL.IfRawBool(cond, thn, els)
+    | HL.IfJsTruthy(cond, thn, els) -> hasSuspension cond || hasSuspension thn || hasSuspension els
     | HL.Block body
     | HL.Loop body -> hasSuspension body
     | HL.LetRec(_, body) ->
@@ -131,6 +133,7 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
     | C.TSeq(stmts, inner) -> C.TSeq(stmts, replaceHalt cont inner)
     | C.TSeqTerm(t1, t2) -> C.TSeqTerm(t1, replaceHalt cont t2)
     | C.TIf(cond, thn, els) -> C.TIf(cond, replaceHalt cont thn, replaceHalt cont els)
+    | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(cond, replaceHalt cont thn, replaceHalt cont els)
     | C.TLetRec(funs, body) -> C.TLetRec(funs, replaceHalt cont body)
     | C.TTry(body, exn, handler) -> C.TTry(replaceHalt cont body, exn, replaceHalt cont handler)
     | C.TAwait(e, ap, r, k) -> C.TAwait(e, ap, r, replaceHalt cont k)
@@ -145,6 +148,9 @@ let private coreExprIsDiscardable = function
     | C.EString _ | C.EFloat _ -> true
     | _ -> false
 
+let private jsTruthyAsBoolValue (cond: HL.Expr) =
+    HL.Builtin("js_not", [HL.Builtin("js_not", [cond])])
+
 let rec private appendSequencedTail (t1: C.Term) (t2: C.Term) : C.Term =
     match t1 with
     | C.TSeq(stmts, term) -> C.TSeq(stmts, appendSequencedTail term t2)
@@ -153,6 +159,7 @@ let rec private appendSequencedTail (t1: C.Term) (t2: C.Term) : C.Term =
         if coreExprIsDiscardable expr then t2
         else C.TSeq([C.SDo expr], t2)
     | C.TIf(cond, thn, els) -> C.TIf(cond, appendSequencedTail thn t2, appendSequencedTail els t2)
+    | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(cond, appendSequencedTail thn t2, appendSequencedTail els t2)
     | C.TLetRec(funs, body) -> C.TLetRec(funs, appendSequencedTail body t2)
     | C.TTry(body, exn, handler) -> C.TTry(appendSequencedTail body t2, exn, appendSequencedTail handler t2)
     | C.TAwait(e, ap, r, k) -> C.TAwait(e, ap, r, appendSequencedTail k t2)
@@ -269,6 +276,12 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     | HL.If(cond, thn, els) ->
         let cond', binds = liftArg gen cond
         wrapBinds binds (HL.If(cond', liftCF gen thn, liftCF gen els))
+    | HL.IfRawBool(cond, thn, els) ->
+        let cond', binds = liftArg gen cond
+        wrapBinds binds (HL.IfRawBool(cond', liftCF gen thn, liftCF gen els))
+    | HL.IfJsTruthy(cond, thn, els) ->
+        let cond', binds = liftArg gen cond
+        wrapBinds binds (HL.IfJsTruthy(cond', liftCF gen thn, liftCF gen els))
     | HL.Block body -> HL.Block(liftCF gen body)
     | HL.Loop body -> HL.Loop(liftCF gen body)
     | HL.Break(n, vs) ->
@@ -425,7 +438,7 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     // Control flow in value position: compile as term with result variable.
     // This arises when control-flow HL expressions are nested in non-tail positions.
     | HL.Let _ | HL.Set _ | HL.Seq _
-    | HL.If _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.If _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
     | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
     | HL.Await _ | HL.Yield _ ->
         failwithf "Control flow in value position: %A (should be handled by convertTerm)" (e.GetType().Name)
@@ -567,6 +580,14 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.If(cond, thn, els) ->
         let ss, condE = exprOf gen cond
+        wrapStmts ss (C.TIf(condE, convertTerm gen thn, convertTerm gen els))
+
+    | HL.IfRawBool(cond, thn, els) ->
+        let ss, condE = exprOf gen cond
+        wrapStmts ss (C.TIfRawBool(condE, convertTerm gen thn, convertTerm gen els))
+
+    | HL.IfJsTruthy(cond, thn, els) ->
+        let ss, condE = exprOf gen (jsTruthyAsBoolValue cond)
         wrapStmts ss (C.TIf(condE, convertTerm gen thn, convertTerm gen els))
 
     | HL.Block(body) -> C.TBlock(convertTerm gen body)
@@ -728,6 +749,14 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
         let ss, condE = exprOf gen cond
         wrapStmts ss (C.TIf(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
+    | HL.IfRawBool(cond, thn, els) ->
+        let ss, condE = exprOf gen cond
+        wrapStmts ss (C.TIfRawBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
+
+    | HL.IfJsTruthy(cond, thn, els) ->
+        let ss, condE = exprOf gen (jsTruthyAsBoolValue cond)
+        wrapStmts ss (C.TIf(condE, convertTermLoop gen thn, convertTermLoop gen els))
+
     | HL.Store(w, ptr, value) ->
         let s1, p = exprOf gen ptr
         let s2, v = exprOf gen value
@@ -751,6 +780,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
         wrapStmts (s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]) (C.TContinue(0, []))
 
     // Control flow: these don't fall through, so delegate to convertTerm
+    | HL.IfRawBool _ | HL.IfJsTruthy _
     | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _ | HL.Return _
     | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
     | HL.Await _ | HL.Yield _ | HL.Lambda _ ->

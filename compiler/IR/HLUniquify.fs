@@ -69,7 +69,9 @@ let rec private maxNs (e: HL.Expr) : int =
     | HL.Seq _ ->
         let prefix, tail = collectSeq e
         prefix |> List.fold (fun acc part -> max acc (maxNs part)) (maxNs tail)
-    | HL.If(c, t, e2) -> max (maxNs c) (max (maxNs t) (maxNs e2))
+    | HL.If(c, t, e2)
+    | HL.IfRawBool(c, t, e2)
+    | HL.IfJsTruthy(c, t, e2) -> max (maxNs c) (max (maxNs t) (maxNs e2))
     | HL.Block body | HL.Loop body -> maxNs body
     | HL.Break(_, vs) | HL.Return vs -> maxExprs vs
     | HL.Continue _ | HL.Rethrow _ -> 0
@@ -151,6 +153,8 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
         let tail' = rewrite gen env tail
         rebuildSeq prefix' tail'
     | HL.If(c, t, e2) -> HL.If(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
+    | HL.IfRawBool(c, t, e2) -> HL.IfRawBool(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
+    | HL.IfJsTruthy(c, t, e2) -> HL.IfJsTruthy(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
     | HL.Block body -> HL.Block(rewrite gen env body)
     | HL.Loop body -> HL.Loop(rewrite gen env body)
     | HL.Break(d, vs) -> HL.Break(d, vs |> List.map (rewrite gen env))

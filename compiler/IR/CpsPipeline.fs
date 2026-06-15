@@ -103,7 +103,7 @@ module EhRuntime =
             HL.Loop(
                 HL.seqList [
                     // Check if handler is null (uncaught)
-                    HL.If(HL.Op(ICmp(W64, Eq), [HL.Var handler; HL.lit 0L]),
+                    HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var handler; HL.lit 0L]),
                         // Uncaught exception - abort
                         HL.Builtin("AbortUncaughtException", [HL.lit (int64 tag); HL.Var payload]),
                         HL.seqList [
@@ -111,7 +111,7 @@ module EhRuntime =
                             HL.Let([tagMask], HL.Load(W64, HL.Op(IAdd W64, [HL.Var handler; HL.lit TagMaskOffset])), HL.Var tagMask)
                             // Check if this handler catches our tag
                             // 0 = catch-all, otherwise check bit
-                            HL.If(HL.Op(IOr W64, [
+                            HL.IfRawBool(HL.Op(IOr W64, [
                                     HL.Op(ICmp(W64, Eq), [HL.Var tagMask; HL.lit 0L])  // catch-all
                                     HL.Op(IAnd W64, [HL.Var tagMask; HL.lit (1L <<< tag)])  // specific tag
                                 ]),
@@ -258,7 +258,7 @@ let exampleTryCatch () =
 /// Example: loop with break
 let exampleLoop () =
     let body =
-        HL.If(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.src "x"); HL.lit 10L]),
+        HL.IfRawBool(HL.Op(ICmp(W64, Lt), [HL.Var (Ident.src "x"); HL.lit 10L]),
             HL.seqList [
                 HL.Set(Ident.src "x", HL.Op(IAdd W64, [HL.Var (Ident.src "x"); HL.lit 1L]))
                 HL.Continue 0

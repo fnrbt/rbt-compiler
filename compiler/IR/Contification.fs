@@ -97,7 +97,8 @@ let private collectHaltConts (expr: CpsExpr) : Set<Ident> =
             | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
             | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body) ->
                 cur <- body
-            | CpsIf(_, thn, els) ->
+            | CpsIf(_, thn, els)
+            | CpsIfRawBool(_, thn, els) ->
                 worklist.Push(els)
                 cur <- thn
             | CpsTry(body, catches, catchAll) ->
@@ -185,7 +186,8 @@ let private analyzeGroup (haltConts: Set<Ident>) (funs: CpsFunDef list) (body: C
         | CpsLetCont(_, _, _, contBody, body) ->
             walk enclosing contBody; walk enclosing body
         | CpsAppCont(_, args) -> checkValues args
-        | CpsIf(cond, thn, els) ->
+        | CpsIf(cond, thn, els)
+        | CpsIfRawBool(cond, thn, els) ->
             checkValue cond; walk enclosing thn; walk enclosing els
         | CpsAppFunIndirect(addr, args, _) ->
             checkValue addr; checkValues args
@@ -326,6 +328,8 @@ let private renameBody (pars: Ident list) (body: CpsExpr) : Ident list * CpsExpr
             CpsAppCont(rename env cont, renameVals env args)
         | CpsIf(cond, thn, els) ->
             CpsIf(renameVal env cond, walk env thn, walk env els)
+        | CpsIfRawBool(cond, thn, els) ->
+            CpsIfRawBool(renameVal env cond, walk env thn, walk env els)
         | CpsAppFun(f, args, cont) ->
             let args' = renameVals env args
             CpsAppFun(rename env f, args', rename env cont)
@@ -392,6 +396,7 @@ let private rewriteCalls (haltConts: Set<Ident>) (contifiable: Set<Ident>) (expr
             CpsLetCont(name, pars, kind, walk contBody, walk body)
         | CpsAppCont _ -> e
         | CpsIf(cond, thn, els) -> CpsIf(cond, walk thn, walk els)
+        | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, walk thn, walk els)
         | CpsAppFunIndirect(addr, args, k) -> CpsAppFunIndirect(addr, args, k)
         | CpsAppClosure(clo, args, k) -> CpsAppClosure(clo, args, k)
         | CpsTry(body', catches, catchAll) ->
@@ -551,6 +556,9 @@ let contify (expr: CpsExpr) : CpsExpr =
             // Branching / terminal nodes — stop iteration
             | CpsIf(cond, thn, els) ->
                 cur <- CpsIf(cond, contifyBranch thn, contifyBranch els)
+                keepGoing <- false
+            | CpsIfRawBool(cond, thn, els) ->
+                cur <- CpsIfRawBool(cond, contifyBranch thn, contifyBranch els)
                 keepGoing <- false
             | CpsTry(body', catches, catchAll) ->
                 cur <- CpsTry(contifyBranch body',

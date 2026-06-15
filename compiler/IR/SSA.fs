@@ -86,7 +86,8 @@ let private stmtUseVars = function
 
 let private termVars = function
     | TGoto _ -> Set.empty
-    | TIf(cond, _, _) -> atomVars cond
+    | TIf(cond, _, _)
+    | TIfRawBool(cond, _, _) -> atomVars cond
     | TReturn atom
     | THalt atom -> atomVars atom
     | TThrow(_, payload) -> atomsVars payload
@@ -296,6 +297,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
         match t with
         | TGoto bid -> TGoto bid
         | TIf(c, tb, eb) -> TIf(renameAtom c, tb, eb)
+        | TIfRawBool(c, tb, eb) -> TIfRawBool(renameAtom c, tb, eb)
         | TReturn a -> TReturn(renameAtom a)
         | TThrow(tag, payload) -> TThrow(tag, payload |> List.map renameAtom)
         | THalt a -> THalt(renameAtom a)

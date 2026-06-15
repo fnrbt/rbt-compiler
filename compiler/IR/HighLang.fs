@@ -37,7 +37,12 @@ type Expr =
     | Seq of Expr * Expr
 
     // Control flow
+    // If keeps the historical boolean-value branch contract used by JS lowering:
+    // raw 0/1 and tagged false/true values are both accepted. F#/helper scalar
+    // booleans should use IfRawBool so later stages can branch with a zero test.
     | If of cond:Expr * thn:Expr * els:Expr
+    | IfRawBool of cond:Expr * thn:Expr * els:Expr
+    | IfJsTruthy of cond:Expr * thn:Expr * els:Expr
     | Block of body:Expr                       // labeled scope - Break exits (for WASM block)
     | Loop of body:Expr                        // break exits with value(s), continue restarts
     | Break of depth:int * values:Expr list    // break N levels, multi-value
@@ -117,7 +122,7 @@ let seqList = function
 
 /// Create a while loop (sugar for Loop + If + Break/Continue)
 let whileLoop cond body =
-    Loop(If(cond, Seq(body, Continue 0), Break(0, [])))
+    Loop(IfRawBool(cond, Seq(body, Continue 0), Break(0, [])))
 
 // ============================================================================
 // Imperative-style helpers (for compatibility with old-style IR code)
@@ -186,7 +191,11 @@ let rec prettyPrint (expr: Expr) : string =
     | Seq(a, b) ->
         sprintf "%s;\n%s" (prettyPrint a) (prettyPrint b)
     | If(c, t, e) ->
-        sprintf "if %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
+        sprintf "if[bool-value] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
+    | IfRawBool(c, t, e) ->
+        sprintf "if[raw-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
+    | IfJsTruthy(c, t, e) ->
+        sprintf "if[js-truthy] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
     | Block body ->
         sprintf "block {\n  %s\n}" (indent (prettyPrint body))
     | Loop body ->
@@ -258,7 +267,9 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
         Set.union bindingMods (modifiedVars body)
     | Lambda(_, _, body) -> modifiedVars body
     | Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
-    | If(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
+    | If(c, t, e)
+    | IfRawBool(c, t, e)
+    | IfJsTruthy(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
     | Block body -> modifiedVars body
     | Loop body -> modifiedVars body
     | Break(_, vs) -> vs |> List.map modifiedVars |> Set.unionMany
@@ -330,7 +341,9 @@ let freeVars (expr: Expr) : Set<Ident> =
         | Seq(a, b) ->
             work.Push(b, bound)
             work.Push(a, bound)
-        | If(c, t, e) ->
+        | If(c, t, e)
+        | IfRawBool(c, t, e)
+        | IfJsTruthy(c, t, e) ->
             work.Push(e, bound)
             work.Push(t, bound)
             work.Push(c, bound)

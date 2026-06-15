@@ -243,6 +243,8 @@ let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
         | HL.Lambda(ps, rest, b) -> HL.Lambda(ps, rest, rw b)
         | HL.Seq(a, b) -> HL.Seq(rw a, rw b)
         | HL.If(c, t, el) -> HL.If(rw c, rw t, rw el)
+        | HL.IfRawBool(c, t, el) -> HL.IfRawBool(rw c, rw t, rw el)
+        | HL.IfJsTruthy(c, t, el) -> HL.IfJsTruthy(rw c, rw t, rw el)
         | HL.Block b -> HL.Block(rw b)
         | HL.Loop b -> HL.Loop(rw b)
         | HL.Break(d, vs) -> HL.Break(d, List.map rw vs)

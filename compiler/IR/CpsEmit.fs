@@ -55,6 +55,11 @@ let private atomToValue (a: Atom) : CpsValue =
     | ANull -> CpsConst Tag.Null
     | AUndefined -> CpsConst Tag.Undefined
 
+let private atomToRawBoolValue (a: Atom) : CpsValue =
+    match a with
+    | ABool b -> CpsConst(if b then 1L else 0L)
+    | _ -> atomToValue a
+
 let private atomsToValues (atoms: Atom list) : CpsValue list =
     atoms |> List.map atomToValue
 
@@ -406,6 +411,12 @@ let private emitTerm (ssa: SSACFG) (bid: BlockId) (t: Term) : CpsExpr =
         CpsIf(atomToValue cond,
               CpsAppCont(contName thenBlock, thenArgs),
               CpsAppCont(contName elseBlock, elseArgs))
+    | TIfRawBool(cond, thenBlock, elseBlock) ->
+        let thenArgs = phiArgsForEdge ssa bid thenBlock
+        let elseArgs = phiArgsForEdge ssa bid elseBlock
+        CpsIfRawBool(atomToRawBoolValue cond,
+                     CpsAppCont(contName thenBlock, thenArgs),
+                     CpsAppCont(contName elseBlock, elseArgs))
     | TReturn a -> CpsHalt(atomToValue a)
     | THalt a -> CpsHalt(atomToValue a)
     | TThrow(tag, payload) -> CpsThrow(tag, atomsToValues payload)
@@ -440,7 +451,8 @@ let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ide
                 cur <- body
             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
                 linear <- false
-            | CpsIf(_, thn, els) -> worklist.Push(els); cur <- thn
+            | CpsIf(_, thn, els)
+            | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
             | CpsTry(body, catches, catchAll) ->
                 for (_, _, h) in catches do worklist.Push(h)
                 match catchAll with Some c -> worklist.Push(c) | None -> ()
@@ -476,7 +488,8 @@ let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
                 cur <- body
             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
                 linear <- false
-            | CpsIf(_, thn, els) -> worklist.Push(els); cur <- thn
+            | CpsIf(_, thn, els)
+            | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
             | CpsTry(body, catches, catchAll) ->
                 for (_, _, h) in catches do worklist.Push(h)
                 match catchAll with Some c -> worklist.Push(c) | None -> ()
@@ -521,7 +534,8 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
                                 cur <- b
                             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
                                 lin <- false
-                            | CpsIf(_, t, e) -> wl.Push(e); cur <- t
+                            | CpsIf(_, t, e)
+                            | CpsIfRawBool(_, t, e) -> wl.Push(e); cur <- t
                             | CpsTry(b, catches, catchAll) ->
                                 for (_, _, h) in catches do wl.Push(h)
                                 match catchAll with Some c -> wl.Push(c) | None -> ()
@@ -584,6 +598,7 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
             // but continuation args don't include one (unlike regular JS closure calls).
             CpsLetCont(k, [retVar], OneShot, CpsHalt(CpsVar retVar), CpsAppClosure(CpsVar cont, CpsConst Tag.Undefined :: args, k))
         | CpsIf(c, thn, els) -> CpsIf(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
+        | CpsIfRawBool(c, thn, els) -> CpsIfRawBool(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(rewriteEscaping mustEscape body,
                    catches |> List.map (fun (tag, pars, h) -> (tag, pars, rewriteEscaping mustEscape h)),

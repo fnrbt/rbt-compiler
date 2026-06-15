@@ -1774,7 +1774,8 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
             collectAssigned assigned body
         | PushCatchFrame(_, _, body, afterBody)
         | Loop(_, _, _, body, afterBody)
-        | Case(_, body, afterBody) ->
+        | Case(_, body, afterBody)
+        | CaseRawBool(_, body, afterBody) ->
             collectAssigned (collectAssigned assigned body) afterBody
         | MultiLabel blocks ->
             blocks |> List.fold (fun acc (_, _, body) -> collectAssigned acc body) assigned
@@ -2042,7 +2043,8 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
             | Label(_, body) ->
                 scan body
             | PushCatchFrame(_, _, body, afterBody)
-            | Case(_, body, afterBody) ->
+            | Case(_, body, afterBody)
+            | CaseRawBool(_, body, afterBody) ->
                 let changedBody = scan body
                 let changedAfter = scan afterBody
                 changedBody || changedAfter
@@ -2253,6 +2255,7 @@ let rec private mutatesExceptionChain expr =
     | LetJsNewObject(_, _, body) ->
         mutatesExceptionChain body
     | Case(_, thn, els)
+    | CaseRawBool(_, thn, els)
     | Loop(_, _, _, thn, els) ->
         mutatesExceptionChain thn || mutatesExceptionChain els
     | MultiLabel blocks ->
@@ -2283,7 +2286,8 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
         let names = blocks |> List.map (fun (name, _, _) -> name) |> Set.ofList
         blocks
         |> List.fold (fun acc (_, _, body) -> union2 acc (collectLabelsInExpr body)) names
-    | Case(_, thn, els) ->
+    | Case(_, thn, els)
+    | CaseRawBool(_, thn, els) ->
         union2 (collectLabelsInExpr thn) (collectLabelsInExpr els)
     | Loop(_, _, _, body, after) ->
         union2 (collectLabelsInExpr body) (collectLabelsInExpr after)
@@ -2358,7 +2362,8 @@ let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
             add contLabel
         | Js.IR.LowIR.Goto name ->
             add name
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
         | MultiLabel blocks ->
@@ -2396,7 +2401,8 @@ let rec private freeVRegsWithLabels (labelLiveIns: Map<string, Set<VReg>>) (expr
         Set.union (atomUses a) (Set.remove v (freeVRegsWithLabels labelLiveIns b))
     | LetPrim(v, _, args, b) ->
         Set.union (atomsUse args) (Set.remove v (freeVRegsWithLabels labelLiveIns b))
-    | Case(cond, thn, els) ->
+    | Case(cond, thn, els)
+    | CaseRawBool(cond, thn, els) ->
         Set.union (atomUses cond) (Set.union (freeVRegsWithLabels labelLiveIns thn) (freeVRegsWithLabels labelLiveIns els))
     | Js.IR.LowIR.Return a ->
         atomUses a
@@ -2482,7 +2488,8 @@ let rec private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list
         let here = blocks |> List.map (fun (name, pars, body) -> (name, pars, body))
         let nested = blocks |> List.collect (fun (_, _, body) -> collectLabelDefs body)
         here @ nested
-    | Case(_, thn, els) ->
+    | Case(_, thn, els)
+    | CaseRawBool(_, thn, els) ->
         collectLabelDefs thn @ collectLabelDefs els
     | Loop(_, _, _, body, after) ->
         collectLabelDefs body @ collectLabelDefs after
@@ -2666,6 +2673,7 @@ let private canSkipDeadPrimResultStore (ctx: AllocCtx) (vr: VReg) (primop: Primo
 
 type private BranchTest =
     | BranchTruthy of Atom
+    | BranchRawBool of Atom
     | BranchRaxTruthy
     | BranchRaxScalarBool
     | BranchIntCmp64 of unsignedCmp: bool * cmpOp: CmpOp * left: Atom * right: Atom
@@ -2899,7 +2907,14 @@ let private tryBranchFromExpr ctx expr =
     match expr with
     | Case(cond, thn, els) ->
         Some(BranchTruthy cond, thn, els)
+    | CaseRawBool(cond, thn, els) ->
+        Some(BranchRawBool cond, thn, els)
     | LetPrim(vr, primop, args, Case(Vreg condVr, thn, els))
+        when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
+        match tryDirectBranchTest primop args with
+        | Some test -> Some(test, thn, els)
+        | None -> None
+    | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
         when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
         match tryDirectBranchTest primop args with
         | Some test -> Some(test, thn, els)
@@ -2924,6 +2939,15 @@ let private genBranchTest ctx test thenLabel elseLabel =
                 loadAtom ctx cond
                 Instr(X64.orImmBest Reg.RAX 4)
                 Br(Cond.CEqualImm32(Reg.RAX, 4), elseLabel, thenLabel)
+            ]
+    | BranchRawBool cond ->
+        match cond with
+        | Lit 0L -> Goto elseLabel
+        | Lit _ -> Goto thenLabel
+        | _ ->
+            seqList [
+                loadAtom ctx cond
+                Br(Cond.CZero Reg.RAX, elseLabel, thenLabel)
             ]
     | BranchRaxTruthy ->
         seqList [
@@ -3064,7 +3088,8 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
             | PopCatch(body)
             | Label(_, body) ->
                 cur <- body
-            | Case(_, thn, els) ->
+            | Case(_, thn, els)
+            | CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
             | MultiLabel blocks ->
@@ -3148,7 +3173,8 @@ let private computeScalarBoolVRegs (expr: Expr) : Set<VReg> =
             | PopCatch(body)
             | Label(_, body) ->
                 cur <- body
-            | Case(_, thn, els) ->
+            | Case(_, thn, els)
+            | CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
             | MultiLabel blocks ->
@@ -3248,7 +3274,8 @@ let private computeSafepointRoots
             | LetFSharpPackedAggregate(_, _, _, b)
             | LetJsNewObject(_, _, b) ->
                 work.Push(VisitSafepoint b)
-            | Case(_, thn, els) ->
+            | Case(_, thn, els)
+            | CaseRawBool(_, thn, els) ->
                 work.Push(VisitSafepoint els)
                 work.Push(VisitSafepoint thn)
             | MultiLabel blocks ->
@@ -3277,7 +3304,8 @@ let private computeSafepointRoots
                     | Some roots -> roots :: safepoints
                     | None -> safepoints
                 results.Push(free, safepoints)
-            | Case(cond, _, _) ->
+            | Case(cond, _, _)
+            | CaseRawBool(cond, _, _) ->
                 let (elsFree, elsSafepoints) = popResult ()
                 let (thnFree, thnSafepoints) = popResult ()
                 results.Push(
@@ -3555,7 +3583,8 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
             true
         | PushCatchFrame(_, _, body, afterBody)
         | Loop(_, _, _, body, afterBody)
-        | Case(_, body, afterBody) ->
+        | Case(_, body, afterBody)
+        | CaseRawBool(_, body, afterBody) ->
             exprMaySafepoint known body || exprMaySafepoint known afterBody
         | MultiLabel blocks ->
             blocks |> List.exists (fun (_, _, body) -> exprMaySafepoint known body)
@@ -3628,6 +3657,8 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
     | JsCallIndirect(v, addr, thisArg, args, b) -> JsCallIndirect(v, addr, thisArg, args, ensurePopCatchOnNormalExit localLabels b)
     | Case(cond, thn, els) ->
         Case(cond, ensurePopCatchOnNormalExit localLabels thn, ensurePopCatchOnNormalExit localLabels els)
+    | CaseRawBool(cond, thn, els) ->
+        CaseRawBool(cond, ensurePopCatchOnNormalExit localLabels thn, ensurePopCatchOnNormalExit localLabels els)
     | MultiLabel blocks ->
         MultiLabel(blocks |> List.map (fun (name, pars, b) -> (name, pars, ensurePopCatchOnNormalExit localLabels b)))
     | Loop(loopVars, initVals, cond, body, after) ->
@@ -9111,6 +9142,27 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 acc.Add(genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 acc.Add(storeTo ctx loc)
                 advance body args
+        | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
+            when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
+            let body = CaseRawBool(Vreg condVr, thn, els)
+            match tryDirectBranchTest primop args with
+            | Some test ->
+                terminal <- Some(TerminalBranch(test, thn, els))
+                running <- false
+            | None when directPrimBranchEnabled() ->
+                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                acc.Add(genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
+                releaseDeadAtomUses ctx body args
+                terminal <- Some(TerminalBranch(BranchRaxScalarBool, thn, els))
+                running <- false
+            | None ->
+                let loc = allocate ctx vr
+                ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
+                setKnownFactsFromPrim ctx vr primop args
+                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                acc.Add(genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
+                acc.Add(storeTo ctx loc)
+                advance body args
         | LetPrim(vr, primop, args, body) when canSkipDeadPrimResultStore ctx vr primop body ->
             let callerSaved = callerSavedRegsForBody ctx body
             acc.Add(genPrimopEffectOnlyWithCallerSaved ctx builtins (Some callerSaved) primop args)
@@ -9911,6 +9963,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 blocks.Add((thenLabel, withProtectedCurrentlyAllocated ctx (fun () -> compile ctx builtins t)))
             blocks.Add(("if_els", withProtectedCurrentlyAllocated ctx (fun () -> compile ctx builtins cur_else)))
             acc.Add(LabelBlock (List.ofSeq blocks))
+        | CaseRawBool(cond, thenBranch, elseBranch) ->
+            emitBranchChain (BranchRawBool cond) thenBranch elseBranch
 
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             let exnChainOffset = 112  // RuntimeContext.ExceptionHandlerChain offset
@@ -10846,7 +10900,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                     cur <- b
                 | Label(_, b) ->
                     cur <- b
-                | Case(_, thn, els) ->
+                | Case(_, thn, els)
+                | CaseRawBool(_, thn, els) ->
                     work.Push(els)
                     cur <- thn
                 | MultiLabel blocks ->
@@ -11064,7 +11119,8 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                     | JsCall(_, fn, _, _, b) ->
                         if fn = target then sources.Add(sprintf "%s:JsCall" owner)
                         work.Push(b)
-                    | Case(_, thn, els) ->
+                    | Case(_, thn, els)
+                    | CaseRawBool(_, thn, els) ->
                         work.Push(thn); work.Push(els)
                     | MultiLabel blocks ->
                         for (_, _, b) in blocks do work.Push(b)
@@ -11411,6 +11467,16 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
             cur <- jitFlattenS cfg cur (loadAtom ctx cond)
             jitEmit cfg cur (CRaw (X64.orImmBest Reg.RAX 4))
             jitTerm cfg cur (CJcc(Cond.CEqualImm32(Reg.RAX, 4), elseBlock, thenBlock))
+    | BranchRawBool cond ->
+        match cond with
+        | Lit 0L ->
+            jitTerm cfg block (CJmp elseBlock)
+        | Lit _ ->
+            jitTerm cfg block (CJmp thenBlock)
+        | _ ->
+            let mutable cur = block
+            cur <- jitFlattenS cfg cur (loadAtom ctx cond)
+            jitTerm cfg cur (CJcc(Cond.CZero Reg.RAX, elseBlock, thenBlock))
     | BranchRaxTruthy ->
         jitEmit cfg block (CRaw (X64.orImmBest Reg.RAX 4))
         jitTerm cfg block (CJcc(Cond.CEqualImm32(Reg.RAX, 4), elseBlock, thenBlock))
@@ -11545,6 +11611,27 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 block <- jitFlattenS cfg block (genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 releaseDeadAtomUses ctx body args
                 terminal <- Some(TerminalBranch((if primReturnsScalarBool primop then BranchRaxScalarBool else BranchRaxTruthy), thn, els))
+                running <- false
+            | None ->
+                let loc = allocate ctx vr
+                ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
+                setKnownFactsFromPrim ctx vr primop args
+                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                block <- jitFlattenS cfg block (genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
+                block <- jitFlattenS cfg block (storeTo ctx loc)
+                advance body args
+        | LetPrim(vr, primop, args, CaseRawBool(Vreg condVr, thn, els))
+            when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
+            let body = CaseRawBool(Vreg condVr, thn, els)
+            match tryDirectBranchTest primop args with
+            | Some test ->
+                terminal <- Some(TerminalBranch(test, thn, els))
+                running <- false
+            | None when directPrimBranchEnabled() ->
+                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                block <- jitFlattenS cfg block (genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
+                releaseDeadAtomUses ctx body args
+                terminal <- Some(TerminalBranch(BranchRaxScalarBool, thn, els))
                 running <- false
             | None ->
                 let loc = allocate ctx vr
@@ -12585,6 +12672,8 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
 
                 | TerminalExpr(Case(cond, thenBranch, elseBranch)) ->
                     emitBranchChain (BranchTruthy cond) thenBranch elseBranch
+                | TerminalExpr(CaseRawBool(cond, thenBranch, elseBranch)) ->
+                    emitBranchChain (BranchRawBool cond) thenBranch elseBranch
 
                 | TerminalExpr(PushCatchFrame(ctxAddr, handlerLabel, body, afterBody)) ->
                     let exnChainOffset = 112

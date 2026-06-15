@@ -18,6 +18,12 @@ let private tryRawBoolOfInt =
     | 1L -> Some true
     | _ -> None
 
+let private rebuildIfLike original cond thn els =
+    match original with
+    | HL.IfRawBool _ -> HL.IfRawBool(cond, thn, els)
+    | HL.IfJsTruthy _ -> HL.IfJsTruthy(cond, thn, els)
+    | _ -> HL.If(cond, thn, els)
+
 let private isFalseExpr =
     function
     | HL.Lit(HL.LBool false)
@@ -28,14 +34,17 @@ let rec private branchOnShortCircuitAnd cond ifTrue ifFalse =
     match cond with
     | HL.If(left, right, falseExpr) when isFalseExpr falseExpr ->
         branchOnShortCircuitAnd left (branchOnShortCircuitAnd right ifTrue ifFalse) ifFalse
+    | HL.IfRawBool(left, right, falseExpr) when isFalseExpr falseExpr ->
+        branchOnShortCircuitAnd left (branchOnShortCircuitAnd right ifTrue ifFalse) ifFalse
     | _ ->
-        HL.If(cond, ifTrue, ifFalse)
+        HL.IfRawBool(cond, ifTrue, ifFalse)
 
 let private compactShortCircuitAndLoopBody =
     function
-    | HL.If(cond, HL.Seq(loopBody, HL.Continue 0), HL.Break(0, [])) ->
+    | HL.IfRawBool(cond, HL.Seq(loopBody, HL.Continue 0), HL.Break(0, [])) ->
         match cond with
-        | HL.If(_, _, falseExpr) when isFalseExpr falseExpr ->
+        | HL.If(_, _, falseExpr)
+        | HL.IfRawBool(_, _, falseExpr) when isFalseExpr falseExpr ->
             Some(branchOnShortCircuitAnd cond (HL.Seq(loopBody, HL.Continue 0)) (HL.Break(0, [])))
         | _ ->
             None
@@ -102,7 +111,9 @@ let rec private freeVars expr =
         let bound = Set.ofList ps |> fun s -> rest |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
         Set.difference (freeVars body) bound
     | HL.Seq(a, b) -> Set.union (freeVars a) (freeVars b)
-    | HL.If(c, t, e) -> Set.unionMany [freeVars c; freeVars t; freeVars e]
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) -> Set.unionMany [freeVars c; freeVars t; freeVars e]
     | HL.Block body | HL.Loop body -> freeVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Continue _ -> Set.empty
@@ -166,7 +177,9 @@ let rec private nodeCount expr =
         1 + nodeCount body + (bindings |> List.sumBy (fun (_, _, _, b) -> nodeCount b))
     | HL.Lambda(_, _, body) -> 1 + nodeCount body
     | HL.Seq(a, b) -> 1 + nodeCount a + nodeCount b
-    | HL.If(c, t, e) -> 1 + nodeCount c + nodeCount t + nodeCount e
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) -> 1 + nodeCount c + nodeCount t + nodeCount e
     | HL.Block body | HL.Loop body -> 1 + nodeCount body
     | HL.Break(_, values) | HL.Return values -> 1 + many values
     | HL.Op(_, args)
@@ -212,7 +225,9 @@ let rec private hasHeavyControl expr =
     | HL.Let(_, value, body) -> hasHeavyControl value || hasHeavyControl body
     | HL.Set(_, value) -> hasHeavyControl value
     | HL.Seq(a, b) -> hasHeavyControl a || hasHeavyControl b
-    | HL.If(c, t, e) -> hasHeavyControl c || hasHeavyControl t || hasHeavyControl e
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) -> hasHeavyControl c || hasHeavyControl t || hasHeavyControl e
     | HL.Op(_, args)
     | HL.JsOp(_, args)
     | HL.Builtin(_, args)
@@ -241,7 +256,9 @@ let rec private modifiedVars expr =
         Set.union (modifiedVars body) (bindings |> List.map (fun (_, _, _, b) -> modifiedVars b) |> Set.unionMany)
     | HL.Lambda(_, _, body) -> modifiedVars body
     | HL.Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
-    | HL.If(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
     | HL.Block body | HL.Loop body -> modifiedVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
@@ -297,7 +314,9 @@ let rec private boundVars expr =
             boundVars body
         ]
     | HL.Seq(a, b) -> Set.union (boundVars a) (boundVars b)
-    | HL.If(c, t, e) -> Set.unionMany [boundVars c; boundVars t; boundVars e]
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) -> Set.unionMany [boundVars c; boundVars t; boundVars e]
     | HL.Block body | HL.Loop body -> boundVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
@@ -375,7 +394,9 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
                 |> fun s -> rest |> Option.map (fun r -> Map.remove r s) |> Option.defaultValue s
             HL.Lambda(ps, rest, substitute subst' body)
         | HL.Seq(a, b) -> HL.Seq(go a, go b)
-        | HL.If(c, t, e) -> HL.If(go c, go t, go e)
+        | HL.If(c, t, e)
+        | HL.IfRawBool(c, t, e)
+        | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
         | HL.Block body -> HL.Block(go body)
         | HL.Loop body -> HL.Loop(go body)
         | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
@@ -434,7 +455,9 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
         HL.LetRec(bindings |> List.map (fun (n, ps, rest, b) -> n, ps, rest, go b), go body)
     | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.If(c, t, e) -> HL.If(go c, go t, go e)
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
     | HL.Block body -> HL.Block(go body)
     | HL.Loop body ->
         let body' = go body
@@ -496,7 +519,9 @@ let rec private containsArrayToListCons source result expr =
         || (bindings |> List.exists (fun (_, _, _, b) -> containsArrayToListCons source result b))
     | HL.Lambda(_, _, body) -> containsArrayToListCons source result body
     | HL.Seq(a, b) -> containsArrayToListCons source result a || containsArrayToListCons source result b
-    | HL.If(c, t, e) ->
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) ->
         containsArrayToListCons source result c
         || containsArrayToListCons source result t
         || containsArrayToListCons source result e
@@ -531,7 +556,8 @@ let rec private containsArrayToListCons source result expr =
 
 let private isFcsArrayToListLoop source result =
     function
-    | HL.Loop(HL.If(_, HL.Seq(loopBody, HL.Continue 0), HL.Break(0, []))) ->
+    | HL.Loop(HL.If(_, HL.Seq(loopBody, HL.Continue 0), HL.Break(0, [])))
+    | HL.Loop(HL.IfRawBool(_, HL.Seq(loopBody, HL.Continue 0), HL.Break(0, []))) ->
         containsArrayToListCons source result loopBody
     | _ ->
         false
@@ -560,25 +586,37 @@ let private tryArrayToListSource =
         None
 
 let private isFcsListLengthLoop cur len =
-    function
-    | HL.Loop(
-        HL.If(
+    let isLoopBody =
+        function
+        | HL.If(
             HL.Op(ICmp(W64, Ne), [HL.Var cur'; zero]),
             HL.Seq(
                 HL.Seq(
                     HL.Set(len', HL.Op(IAdd W64, [HL.Var lenUse; one])),
                     HL.Set(curSet, HL.Builtin("arr_get_index", [HL.Var curUse; tailSlot]))),
                 HL.Continue 0),
-            HL.Break(0, [])))
-        when cur' = cur
-             && len' = len
-             && lenUse = len
-             && curSet = cur
-             && curUse = cur
-             && isIntLit 0L zero
-             && isIntLit 1L one
-             && isIntLit 1L tailSlot ->
-        true
+            HL.Break(0, []))
+        | HL.IfRawBool(
+            HL.Op(ICmp(W64, Ne), [HL.Var cur'; zero]),
+            HL.Seq(
+                HL.Seq(
+                    HL.Set(len', HL.Op(IAdd W64, [HL.Var lenUse; one])),
+                    HL.Set(curSet, HL.Builtin("arr_get_index", [HL.Var curUse; tailSlot]))),
+                HL.Continue 0),
+            HL.Break(0, []))
+            when cur' = cur
+                 && len' = len
+                 && lenUse = len
+                 && curSet = cur
+                 && curUse = cur
+                 && isIntLit 0L zero
+                 && isIntLit 1L one
+                 && isIntLit 1L tailSlot ->
+            true
+        | _ ->
+            false
+    function
+    | HL.Loop body when isLoopBody body -> true
     | _ ->
         false
 
@@ -634,7 +672,9 @@ let rec private hasUseOutsideListLengthAliases aliases expr =
                 |> fun s -> rest |> Option.map (fun r -> Set.remove r s) |> Option.defaultValue s
             hasUseOutsideListLengthAliases aliases' body
         | HL.Seq(a, b) -> hasUseOutsideListLengthAliases aliases a || hasUseOutsideListLengthAliases aliases b
-        | HL.If(c, t, e) ->
+        | HL.If(c, t, e)
+        | HL.IfRawBool(c, t, e)
+        | HL.IfJsTruthy(c, t, e) ->
             hasUseOutsideListLengthAliases aliases c
             || hasUseOutsideListLengthAliases aliases t
             || hasUseOutsideListLengthAliases aliases e
@@ -707,7 +747,9 @@ let rec private rewriteListLengthUsesAliases aliases replacement expr =
                 |> fun s -> rest |> Option.map (fun r -> Set.remove r s) |> Option.defaultValue s
             HL.Lambda(ps, rest, rewriteListLengthUsesAliases aliases' replacement body)
         | HL.Seq(a, b) -> HL.Seq(go a, go b)
-        | HL.If(c, t, e) -> HL.If(go c, go t, go e)
+        | HL.If(c, t, e)
+        | HL.IfRawBool(c, t, e)
+        | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
         | HL.Block body -> HL.Block(go body)
         | HL.Loop body -> HL.Loop(go body)
         | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
@@ -778,7 +820,9 @@ let rec private rewriteListWrapperLengthCalls (summaries: Map<Ident.Ident, ListW
         HL.LetRec(bindings |> List.map (fun (n, ps, rest, b) -> n, ps, rest, go b), go body)
     | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.If(c, t, e) -> HL.If(go c, go t, go e)
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
     | HL.Block body -> HL.Block(go body)
     | HL.Loop body ->
         let body' = go body
@@ -884,7 +928,9 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
         else
             HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.If(c, t, e) -> HL.If(go c, go t, go e)
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
     | HL.Block body -> HL.Block(go body)
     | HL.Loop body -> HL.Loop(go body)
     | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
@@ -987,7 +1033,10 @@ let rec optimizeExpr expr =
         if isNoop a' then b'
         elif isNoop b' && isPure a' then a'
         else HL.Seq(a', b')
-    | HL.If(cond, thn, els) ->
+    | HL.If(cond, thn, els)
+    | HL.IfRawBool(cond, thn, els)
+    | HL.IfJsTruthy(cond, thn, els) ->
+        let rebuild = rebuildIfLike expr
         match go cond with
         | HL.Lit(HL.LBool true) -> go thn
         | HL.Lit(HL.LBool false) -> go els
@@ -995,8 +1044,8 @@ let rec optimizeExpr expr =
             match tryRawBoolOfInt n with
             | Some true -> go thn
             | Some false -> go els
-            | None -> HL.If(HL.Lit(HL.LInt n), go thn, go els)
-        | cond' -> HL.If(cond', go thn, go els)
+            | None -> rebuild (HL.Lit(HL.LInt n)) (go thn) (go els)
+        | cond' -> rebuild cond' (go thn) (go els)
     | HL.Block body -> HL.Block(go body)
     | HL.Loop body ->
         let body' = go body

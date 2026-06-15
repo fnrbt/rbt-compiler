@@ -43,7 +43,8 @@ type Expr =
     | LetPrim of VReg * Primop * Atom list * Expr
 
     // Nested control flow
-    | Case of Atom * Expr * Expr  // if-then-else
+    | Case of Atom * Expr * Expr  // legacy bool-value branch: raw 0/1 or tagged false/true
+    | CaseRawBool of Atom * Expr * Expr
     | Return of Atom
 
     // Loop label and jump (for while loops)

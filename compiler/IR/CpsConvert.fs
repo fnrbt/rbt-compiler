@@ -69,6 +69,7 @@ type CpsExpr =
 
     // Conditional
     | CpsIf of cond: CpsValue * thn: CpsExpr * els: CpsExpr
+    | CpsIfRawBool of cond: CpsValue * thn: CpsExpr * els: CpsExpr
 
     // Calls (no return; continuation is explicit)
     | CpsAppFun of func: Ident * args: CpsValue list * cont: Ident
@@ -134,7 +135,9 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%s%s(%s)" indent (Ident.toLabel cont) argsStr
     | CpsIf(c, t, e) ->
-        sprintf "%sif %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
+        sprintf "%sif[bool-value] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
+    | CpsIfRawBool(c, t, e) ->
+        sprintf "%sif[raw-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
     | CpsAppFun(f, args, k) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%scall %s(%s) -> %s" indent (Ident.toLabel f) argsStr (Ident.toLabel k)

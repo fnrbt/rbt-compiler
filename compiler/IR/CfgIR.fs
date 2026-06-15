@@ -82,6 +82,7 @@ type Stmt =
 type Term =
     | TGoto of BlockId
     | TIf of Atom * BlockId * BlockId
+    | TIfRawBool of Atom * BlockId * BlockId
     | TReturn of Atom
     | TThrow of int * Atom list
     | THalt of Atom
@@ -174,7 +175,8 @@ let prettyTerm (t: Term) : string =
     let atoms xs = xs |> List.map prettyAtom |> String.concat ", "
     match t with
     | TGoto bid -> sprintf "goto B%d" bid
-    | TIf(c, t, e) -> sprintf "if %s then B%d else B%d" (prettyAtom c) t e
+    | TIf(c, t, e) -> sprintf "if[bool-value] %s then B%d else B%d" (prettyAtom c) t e
+    | TIfRawBool(c, t, e) -> sprintf "if[raw-bool] %s then B%d else B%d" (prettyAtom c) t e
     | TReturn a -> sprintf "return %s" (prettyAtom a)
     | TThrow(tag, payload) -> sprintf "throw #%d(%s)" tag (atoms payload)
     | THalt a -> sprintf "halt %s" (prettyAtom a)
