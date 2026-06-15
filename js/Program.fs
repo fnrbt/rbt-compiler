@@ -232,19 +232,6 @@ let private envValueIsExplicitFalse (value: string) =
     | "OFF" -> true
     | _ -> false
 
-let private envValueIsExplicitTrue (value: string) =
-    match value with
-    | null
-    | ""
-    | "0"
-    | "false"
-    | "False"
-    | "FALSE"
-    | "off"
-    | "Off"
-    | "OFF" -> false
-    | _ -> true
-
 let private snapshotRepoRoot () =
     match Environment.GetEnvironmentVariable("JS_SNAPSHOT_REPO_ROOT") with
     | null
@@ -313,15 +300,6 @@ let private saveSnapshotAtomicallyWithRuntimeExtension
     finally
         if System.IO.File.Exists(tmpPath) then
             try System.IO.File.Delete(tmpPath) with _ -> ()
-
-let private fullQuoteLangBrowserDomEnabled () =
-    if Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
-        true
-    else
-        let configured = Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER")
-        if envValueIsExplicitFalse configured then false
-        elif envValueIsExplicitTrue configured then true
-        else true
 
 let private snapshotPropNameStringCache () =
     Js.Compile.Compile.getPropNameStringCache()
@@ -637,7 +615,6 @@ let ensureJitInitialized() =
         // Browser-mode inline scripts can trigger many dynamic compiles in one process.
         // Keep a larger executable region to avoid JIT code-space exhaustion.
         let t0 = sw.ElapsedMilliseconds
-        let fullQuoteLangBrowserDom = fullQuoteLangBrowserDomEnabled()
         let useLoadedRuntimeExtension = loadedRuntimeExtension.IsSome
 
         // GC must be compiled before the builtin batch so allocPtr() sites inside
@@ -693,9 +670,8 @@ let ensureJitInitialized() =
         // explicitly so runWithHeapNamed and browser event-loop checkpoints can
         // drain QueueMicrotask/Promise/MessageChannel callbacks after reset.
         Js.Compile.Compile.initEventLoopBoundary jit
-        // Full QuoteLang DOM uses browser_dom_* primitives and JIT-owned DOM
-        // objects; raw `bridge_*` managed callbacks are no longer installed
-        // by runtime startup.
+        // Browser DOM runtime owns DOM globals/prototypes; raw `bridge_*`
+        // managed callbacks are no longer installed by runtime startup.
         // Date and Unicode globals are installed by JIT-owned runtime code.
         // Host date input crosses only through `runtime_host_date_now_ms`.
         // Function.name still needs a native heap/prototype path.

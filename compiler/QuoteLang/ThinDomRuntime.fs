@@ -13,8 +13,10 @@ module Js.QuoteLang.ThinDomRuntime
 
 open Microsoft.FSharp.Quotations
 module JsHeap = Js.QuoteLang.JsHeap
+module JsArgs = Js.QuoteLang.JsArgs
 module JsObjectDef = Js.QuoteLang.JsObjectDef
 module JsClass = Js.QuoteLang.JsClass
+module Float = Js.QuoteLang.Float
 module HostBuffer = Js.QuoteLang.HostBuffer
 module HostDom = Js.QuoteLang.HostDom
 module HostTimer = Js.QuoteLang.HostTimer
@@ -65,6 +67,7 @@ type ThinTrustedTypePolicyBrand = ThinTrustedTypePolicyBrand
 type ThinMediaQueryListBrand = ThinMediaQueryListBrand
 type ThinFontFaceSetBrand = ThinFontFaceSetBrand
 type ThinYtcsiBrand = ThinYtcsiBrand
+type ThinDOMParserBrand = ThinDOMParserBrand
 
 /// Thin DOM surface: `document` + element wrappers whose methods enqueue into
 /// the command ring (native, zero-crossing) or delegate sync reads to managed
@@ -579,6 +582,9 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             let prototype = prototypeForGlobal ctorName
             if isObjectLike prototype then JsHeap.newObjectWithPrototype prototype else JsHeap.newObject()
 
+    let domParserCtor (thisArg: JsHeap.Value) =
+        constructorTarget thisArg (JsHeap.nameLiteral "DOMParser")
+
     let eventPreventDefault (thisArg: JsHeap.Value) =
         if JsHeap.get thisArg (JsHeap.nameLiteral "cancelable") = JsHeap.bool true then
             JsHeap.set thisArg (JsHeap.nameLiteral "defaultPrevented") (JsHeap.bool true) |> ignore
@@ -740,6 +746,9 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let documentClass =
         JsClass.defineClass<ThinDocumentBrand, _> (JsHeap.nameLiteral "Document") thinNodeCtor nodeProtoValue
     let documentProtoValue = documentClass |> JsClass.classPrototype |> JsClass.prototypeValue
+    let domParserClass =
+        JsClass.defineClass<ThinDOMParserBrand, _> (JsHeap.nameLiteral "DOMParser") domParserCtor objectPrototype
+    let domParserProtoValue = domParserClass |> JsClass.classPrototype |> JsClass.prototypeValue
 
     // Wrapping protos: element wrappers sit at the chain head; text under Node.
     // (Binding names kept from the flat-proto era to keep wrap sites unchanged.)
@@ -843,6 +852,9 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         DomRing.push3 Layout.OP_REMOVE_ATTR nodeId (textChainId attrName) |> ignore
         customElementMaybeAttributeChanged thisArg attrName oldValue (JsHeap.null_()) |> ignore
         JsHeap.undefined ()
+
+    let elementRemoveAttributeNS (thisArg: JsHeap.Value) (_ns: JsHeap.Value) (localName: JsHeap.Value) =
+        elementRemoveAttribute thisArg (localNameFromQualifiedName localName)
 
     // --- events: listener maps live on hidden slots; node targets are pinned by
     // id so registrations survive wrapper cache collection.
@@ -1194,15 +1206,43 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let elementGetElementsByClassName (thisArg: JsHeap.Value) (cls: JsHeap.Value) =
         queryAllToArray (idOf thisArg) 2L cls
 
+    let elementHasAttributes (thisArg: JsHeap.Value) =
+        JsHeap.bool (JsHeap.arrayLength (attributeNamesArray thisArg) > 0L)
+
+    let innerHtmlTargetId (thisArg: JsHeap.Value) =
+        let nodeId = idOf thisArg
+        if stringValueEquals (nodeTagLower nodeId) (JsHeap.stringLiteral "template") then
+            let fragId = DomRing.templateContent nodeId
+            if fragId > 0L then fragId else nodeId
+        else
+            nodeId
+
     // innerHTML: get serializes managed-side; set parses + rebuilds the subtree
     // managed-side (a sync crossing, so ring ordering is preserved by the flush).
     let innerHtmlGetter (thisArg: JsHeap.Value) =
-        textFromChain (DomRing.innerHtmlGet (idOf thisArg))
+        textFromChain (DomRing.innerHtmlGet (innerHtmlTargetId thisArg))
 
     let innerHtmlSetter (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-        if DomRing.innerHtmlSet (idOf thisArg) (textChainId value) <> 0L then
+        if DomRing.innerHtmlSet (innerHtmlTargetId thisArg) (textChainId value) <> 0L then
             customElementsUpgradeRoot thisArg |> ignore
         JsHeap.undefined ()
+
+    let elementInsertAdjacentHtml (thisArg: JsHeap.Value) (position: JsHeap.Value) (html: JsHeap.Value) =
+        if HostDom.insertAdjacentHtml (handleOf thisArg) (textChain position) (textChain html) <> 0L then
+            customElementsUpgradeRoot thisArg |> ignore
+        JsHeap.undefined()
+
+    let elementClosest (thisArg: JsHeap.Value) (selector: JsHeap.Value) =
+        let mutable current = thisArg
+        let mutable result = JsHeap.null_()
+        let mutable guard = 0L
+        while not (usable result) && isObjectLike current && idOf current > 0L && guard < 1024L do
+            if DomRing.matches (idOf current) (textChainId selector) <> 0L then
+                result <- current
+            else
+                current <- parentNodeGetter current
+            guard <- guard + 1L
+        result
 
     // id / className string accessors ("" when absent, per spec).
     let idGetter (thisArg: JsHeap.Value) =
@@ -1754,7 +1794,10 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
 
     let thinStyleSet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) (value: JsHeap.Value) (_receiver: JsHeap.Value) =
         if JsHeap.kind prop = JsHeap.ValueKind.string then
-            DomRing.push4 Layout.OP_SET_STYLE (idOf target) (textChainId prop) (textChainId value) |> ignore
+            if stringValueEquals prop (JsHeap.stringLiteral "cssText") then
+                DomRing.push4 Layout.OP_SET_ATTR (idOf target) (textChainId (JsHeap.stringLiteral "style")) (textChainId value) |> ignore
+            else
+                DomRing.push4 Layout.OP_SET_STYLE (idOf target) (textChainId prop) (textChainId value) |> ignore
         else
             JsHeap.setByValue target prop value |> ignore
         JsHeap.bool true
@@ -2023,19 +2066,29 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getAttributeNames") (JsHeap.nameLiteral "Element.getAttributeNames") elementGetAttributeNames
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasAttribute") (JsHeap.nameLiteral "Element.hasAttribute") elementHasAttribute
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasAttributeNS") (JsHeap.nameLiteral "Element.hasAttributeNS") elementHasAttributeNS
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasAttributes") (JsHeap.nameLiteral "Element.hasAttributes") elementHasAttributes
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeAttributeNS") (JsHeap.nameLiteral "Element.removeAttributeNS") elementRemoveAttributeNS
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "attachShadow") (JsHeap.nameLiteral "Element.attachShadow") elementAttachShadow
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "attributes") (JsHeap.functionValue elementAttributesGetter (JsHeap.nameLiteral "Element.attributes.get")) true true
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "remove") (JsHeap.nameLiteral "Element.remove") elementRemove
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelector") (JsHeap.nameLiteral "Element.querySelector") elementQuerySelector
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "querySelectorAll") (JsHeap.nameLiteral "Element.querySelectorAll") elementQuerySelectorAll
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "matches") (JsHeap.nameLiteral "Element.matches") elementMatches
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "closest") (JsHeap.nameLiteral "Element.closest") elementClosest
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "matchesSelector") (JsHeap.nameLiteral "Element.matchesSelector") elementMatches
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitMatchesSelector") (JsHeap.nameLiteral "Element.webkitMatchesSelector") elementMatches
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "mozMatchesSelector") (JsHeap.nameLiteral "Element.mozMatchesSelector") elementMatches
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "msMatchesSelector") (JsHeap.nameLiteral "Element.msMatchesSelector") elementMatches
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "oMatchesSelector") (JsHeap.nameLiteral "Element.oMatchesSelector") elementMatches
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "insertAdjacentHTML") (JsHeap.nameLiteral "Element.insertAdjacentHTML") elementInsertAdjacentHtml
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByTagName") (JsHeap.nameLiteral "Element.getElementsByTagName") elementGetElementsByTagName
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "getElementsByClassName") (JsHeap.nameLiteral "Element.getElementsByClassName") elementGetElementsByClassName
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "load") (JsHeap.nameLiteral "HTMLMediaElement.load") mediaElementLoad
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "play") (JsHeap.nameLiteral "HTMLMediaElement.play") mediaElementPlay
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "pause") (JsHeap.nameLiteral "HTMLMediaElement.pause") mediaElementPause
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "canPlayType") (JsHeap.nameLiteral "HTMLMediaElement.canPlayType") mediaElementCanPlayType
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitShowPlaybackTargetPicker") (JsHeap.nameLiteral "HTMLMediaElement.webkitShowPlaybackTargetPicker") mediaElementNoop0
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitSetPresentationMode") (JsHeap.nameLiteral "HTMLMediaElement.webkitSetPresentationMode") mediaElementNoop1
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "children") (JsHeap.functionValue childrenGetter (JsHeap.nameLiteral "Element.children.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "childElementCount") (JsHeap.functionValue childElementCountGetter (JsHeap.nameLiteral "Element.childElementCount.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "firstElementChild") (JsHeap.functionValue firstElementChildGetter (JsHeap.nameLiteral "Element.firstElementChild.get")) true true
@@ -2108,12 +2161,6 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> ignore
 
     JsObjectDef.ofValue<ThinHTMLMediaElementBrand> htmlMediaElementProtoValue
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "load") (JsHeap.nameLiteral "HTMLMediaElement.load") mediaElementLoad
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "play") (JsHeap.nameLiteral "HTMLMediaElement.play") mediaElementPlay
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "pause") (JsHeap.nameLiteral "HTMLMediaElement.pause") mediaElementPause
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "canPlayType") (JsHeap.nameLiteral "HTMLMediaElement.canPlayType") mediaElementCanPlayType
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitShowPlaybackTargetPicker") (JsHeap.nameLiteral "HTMLMediaElement.webkitShowPlaybackTargetPicker") mediaElementNoop0
-    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "webkitSetPresentationMode") (JsHeap.nameLiteral "HTMLMediaElement.webkitSetPresentationMode") mediaElementNoop1
     |> JsObjectDef.value
     |> ignore
 
@@ -2249,6 +2296,46 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let documentUrlGetter (_thisArg: JsHeap.Value) =
         textFromChain (HostDom.locationComponentChain 1L)
 
+    let documentDefaultViewGetter (_thisArg: JsHeap.Value) =
+        JsHeap.globalThis()
+
+    let documentTagCollection (tag: JsHeap.Value) =
+        queryAllToArray (DomRing.read 5L) 1L tag
+
+    let documentScriptsGetter (_thisArg: JsHeap.Value) =
+        documentTagCollection (JsHeap.stringLiteral "script")
+
+    let documentFormsGetter (_thisArg: JsHeap.Value) =
+        documentTagCollection (JsHeap.stringLiteral "form")
+
+    let documentImagesGetter (_thisArg: JsHeap.Value) =
+        documentTagCollection (JsHeap.stringLiteral "img")
+
+    let documentLinksGetter (_thisArg: JsHeap.Value) =
+        documentTagCollection (JsHeap.stringLiteral "a")
+
+    let documentAnchorsGetter (_thisArg: JsHeap.Value) =
+        documentTagCollection (JsHeap.stringLiteral "a")
+
+    let documentHasFocus (_thisArg: JsHeap.Value) =
+        JsHeap.bool false
+
+    let documentTitleElement () =
+        wrapId elementProto (DomRing.querySelector (textChainId (JsHeap.stringLiteral "title")))
+
+    let documentTitleGetter (_thisArg: JsHeap.Value) =
+        let title = documentTitleElement()
+        if usable title then textContentGetter title else JsHeap.stringLiteral ""
+
+    let documentTitleSetter (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+        let title = documentTitleElement()
+        if usable title then
+            textContentSetter title value |> ignore
+        JsHeap.undefined()
+
+    let domParserParseFromString (_thisArg: JsHeap.Value) (html: JsHeap.Value) (_mimeType: JsHeap.Value) =
+        wrapNodeId (DomRing.handleToId (HostDom.id (HostDom.parseHtml (textChain html))))
+
     // document.implementation: createHTMLDocument returns an "inert document" —
     // its creates enqueue normally but the nodes stay detached, which is exactly
     // inert semantics (ShadyDOM parses template content through one of these).
@@ -2295,10 +2382,21 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "importNode") (JsHeap.nameLiteral "Document.importNode") documentImportNode
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "Document.contains") documentContains
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElementNS") (JsHeap.nameLiteral "Document.createElementNS") documentCreateElementNS
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasFocus") (JsHeap.nameLiteral "Document.hasFocus") documentHasFocus
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "readyState") (JsHeap.functionValue documentReadyStateGetter (JsHeap.nameLiteral "Document.readyState.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "hidden") (JsHeap.functionValue documentHiddenGetter (JsHeap.nameLiteral "Document.hidden.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "visibilityState") (JsHeap.functionValue documentVisibilityStateGetter (JsHeap.nameLiteral "Document.visibilityState.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "currentScript") (JsHeap.functionValue documentCurrentScriptGetter (JsHeap.nameLiteral "Document.currentScript.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "defaultView") (JsHeap.functionValue documentDefaultViewGetter (JsHeap.nameLiteral "Document.defaultView.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scripts") (JsHeap.functionValue documentScriptsGetter (JsHeap.nameLiteral "Document.scripts.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "forms") (JsHeap.functionValue documentFormsGetter (JsHeap.nameLiteral "Document.forms.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "images") (JsHeap.functionValue documentImagesGetter (JsHeap.nameLiteral "Document.images.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "links") (JsHeap.functionValue documentLinksGetter (JsHeap.nameLiteral "Document.links.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "anchors") (JsHeap.functionValue documentAnchorsGetter (JsHeap.nameLiteral "Document.anchors.get")) true true
+        |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "title")
+            (JsHeap.functionValue documentTitleGetter (JsHeap.nameLiteral "Document.title.get"))
+            (JsHeap.functionValue documentTitleSetter (JsHeap.nameLiteral "Document.title.set"))
+            true true
         |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "cookie")
             (JsHeap.functionValue documentCookieGetter (JsHeap.nameLiteral "Document.cookie.get"))
             (JsHeap.functionValue documentCookieSetter (JsHeap.nameLiteral "Document.cookie.set"))
@@ -2308,6 +2406,7 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
         |> JsObjectDef.defineData (JsHeap.nameLiteral "implementation") implementationObj
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.documentElement.get")) true true
+        |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scrollingElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "head") (JsHeap.functionValue documentHeadGetter (JsHeap.nameLiteral "Document.head.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeType") (JsHeap.functionValue documentNodeTypeGetter (JsHeap.nameLiteral "Document.nodeType.get")) true true
         |> JsObjectDef.defineGetter (JsHeap.nameLiteral "nodeName") (JsHeap.functionValue documentNodeNameGetter (JsHeap.nameLiteral "Document.nodeName.get")) true true
@@ -2333,10 +2432,21 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "importNode") (JsHeap.nameLiteral "Document.importNode") documentImportNode
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "Document.contains") documentContains
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "createElementNS") (JsHeap.nameLiteral "Document.createElementNS") documentCreateElementNS
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "hasFocus") (JsHeap.nameLiteral "Document.hasFocus") documentHasFocus
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "readyState") (JsHeap.functionValue documentReadyStateGetter (JsHeap.nameLiteral "Document.readyState.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "hidden") (JsHeap.functionValue documentHiddenGetter (JsHeap.nameLiteral "Document.hidden.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "visibilityState") (JsHeap.functionValue documentVisibilityStateGetter (JsHeap.nameLiteral "Document.visibilityState.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "currentScript") (JsHeap.functionValue documentCurrentScriptGetter (JsHeap.nameLiteral "Document.currentScript.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "defaultView") (JsHeap.functionValue documentDefaultViewGetter (JsHeap.nameLiteral "Document.defaultView.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scripts") (JsHeap.functionValue documentScriptsGetter (JsHeap.nameLiteral "Document.scripts.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "forms") (JsHeap.functionValue documentFormsGetter (JsHeap.nameLiteral "Document.forms.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "images") (JsHeap.functionValue documentImagesGetter (JsHeap.nameLiteral "Document.images.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "links") (JsHeap.functionValue documentLinksGetter (JsHeap.nameLiteral "Document.links.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "anchors") (JsHeap.functionValue documentAnchorsGetter (JsHeap.nameLiteral "Document.anchors.get")) true true
+    |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "title")
+        (JsHeap.functionValue documentTitleGetter (JsHeap.nameLiteral "Document.title.get"))
+        (JsHeap.functionValue documentTitleSetter (JsHeap.nameLiteral "Document.title.set"))
+        true true
     |> JsObjectDef.defineAccessor (JsHeap.nameLiteral "cookie")
         (JsHeap.functionValue documentCookieGetter (JsHeap.nameLiteral "Document.cookie.get"))
         (JsHeap.functionValue documentCookieSetter (JsHeap.nameLiteral "Document.cookie.set"))
@@ -2345,11 +2455,17 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentURI") (JsHeap.functionValue documentUrlGetter (JsHeap.nameLiteral "Document.documentURI.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "location") (JsHeap.functionValue documentLocationGetter (JsHeap.nameLiteral "Document.location.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "documentElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.documentElement.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "scrollingElement") (JsHeap.functionValue documentElementGetter (JsHeap.nameLiteral "Document.scrollingElement.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "head") (JsHeap.functionValue documentHeadGetter (JsHeap.nameLiteral "Document.head.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "body") (JsHeap.functionValue documentBodyGetter (JsHeap.nameLiteral "Document.body.get")) true true
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "addEventListener") (JsHeap.nameLiteral "Document.addEventListener") documentAddEventListener
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "removeEventListener") (JsHeap.nameLiteral "Document.removeEventListener") documentRemoveEventListener
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "dispatchEvent") (JsHeap.nameLiteral "Document.dispatchEvent") documentDispatchEvent
+    |> JsObjectDef.value
+    |> ignore
+
+    JsObjectDef.ofValue<ThinDOMParserBrand> domParserProtoValue
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "parseFromString") (JsHeap.nameLiteral "DOMParser.parseFromString") domParserParseFromString
     |> JsObjectDef.value
     |> ignore
 
@@ -3606,6 +3722,35 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             HostDom.history 2L 0L (textChain url) |> ignore
         JsHeap.undefined()
 
+    let scrollCoordinateFromOptions (options: JsHeap.Value) (name: JsHeap.Name) =
+        if isObjectLike options then
+            JsHeap.get options name
+        else
+            JsHeap.undefined()
+
+    let scrollArgumentPair (first: JsHeap.Value) =
+        let args = JsArgs.current()
+        if isObjectLike first then
+            scrollCoordinateFromOptions first (JsHeap.nameLiteral "left"),
+            scrollCoordinateFromOptions first (JsHeap.nameLiteral "top")
+        else
+            let second =
+                if JsArgs.count args > 1L then JsArgs.at args 1L else JsHeap.undefined()
+            first, second
+
+    let scrollBits (value: JsHeap.Value) =
+        if usable value then JsHeap.float64Bits value else Float.fromInt 0L
+
+    let windowScrollTo (_thisArg: JsHeap.Value) (first: JsHeap.Value) =
+        let x, y = scrollArgumentPair first
+        HostDom.scrollTo (scrollBits x) (scrollBits y) |> ignore
+        JsHeap.undefined()
+
+    let windowScrollBy (_thisArg: JsHeap.Value) (first: JsHeap.Value) =
+        let x, y = scrollArgumentPair first
+        HostDom.scrollBy (scrollBits x) (scrollBits y) |> ignore
+        JsHeap.undefined()
+
     let nodeFilterObj =
         JsObjectDef.ofValue<ThinNodeFilterBrand> (JsHeap.newObject())
         |> JsObjectDef.defineData (JsHeap.nameLiteral "FILTER_ACCEPT") (JsHeap.int 1L)
@@ -3977,6 +4122,11 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     publish (JsHeap.nameLiteral "crypto") (createCryptoObject()) |> ignore
     publish (JsHeap.nameLiteral "trustedTypes") (createTrustedTypesObject()) |> ignore
     publish (JsHeap.nameLiteral "matchMedia") (JsHeap.functionValue windowMatchMedia (JsHeap.nameLiteral "window.matchMedia")) |> ignore
+    publish (JsHeap.nameLiteral "innerWidth") (JsHeap.int (HostDom.viewportWidth())) |> ignore
+    publish (JsHeap.nameLiteral "innerHeight") (JsHeap.int (HostDom.viewportHeight())) |> ignore
+    publish (JsHeap.nameLiteral "scrollTo") (JsHeap.functionValue windowScrollTo (JsHeap.nameLiteral "window.scrollTo")) |> ignore
+    publish (JsHeap.nameLiteral "scroll") (JsHeap.functionValue windowScrollTo (JsHeap.nameLiteral "window.scroll")) |> ignore
+    publish (JsHeap.nameLiteral "scrollBy") (JsHeap.functionValue windowScrollBy (JsHeap.nameLiteral "window.scrollBy")) |> ignore
     publish (JsHeap.nameLiteral "ytcsi") (createYtcsiObject()) |> ignore
     publish (JsHeap.nameLiteral "dynamicImportImpl") (JsHeap.functionValue dynamicImportStub (JsHeap.nameLiteral "dynamicImportImpl")) |> ignore
     publish (JsHeap.nameLiteral "jsInstanceOfOp") (JsHeap.functionValue quoteLangInstanceOf (JsHeap.nameLiteral "jsInstanceOfOp")) |> ignore
@@ -4060,6 +4210,7 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     publishCtor (JsHeap.nameLiteral "DocumentFragment") (JsClass.classConstructor documentFragmentClass)
     publishCtor (JsHeap.nameLiteral "ShadowRoot") (JsClass.classConstructor shadowRootClass)
     publishCtor (JsHeap.nameLiteral "Document") (JsClass.classConstructor documentClass)
+    publishCtor (JsHeap.nameLiteral "DOMParser") (JsClass.classConstructor domParserClass)
     publishCtor (JsHeap.nameLiteral "MediaSource") (JsClass.classConstructor mediaSourceClass)
     publishCtor (JsHeap.nameLiteral "SourceBuffer") (JsClass.classConstructor sourceBufferClass)
     publishCtor (JsHeap.nameLiteral "URL") (JsClass.classConstructor urlClass)
