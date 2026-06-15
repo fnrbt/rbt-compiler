@@ -1672,7 +1672,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (bitsImp, _, env') = compileExpr env bitsExpr
         let elemType = mi.GetGenericArguments().[0]
         let elemLayout = typeToLayout elemType
-        let addr = jsHeapAbsExpr bitsImp
+        let addr = HL.Builtin("heap_abs_from_ref", [bitsImp])
         let resultType =
             match elemLayout with
             | Struct s -> TStructPtr s
@@ -4447,7 +4447,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // Str.open_: int64 → int64 (heap offset → absolute pointer)
     | Call(None, mi, [arg]) when mi.Name = "open_" && mi.DeclaringType.Name = "Str" ->
         let (argImp, _, env') = compileExpr env arg
-        (HL.Op(IAdd W64, [zext32To64 argImp; HL.Builtin("HeapBase", [])]), TInt64, env')
+        (HL.Builtin("heap_abs_from_ref", [argImp]), TInt64, env')
 
     // Str.length: int64 -> int64 (bits 8-31 of header at offset 0)
     | Call(None, mi, [arg]) when mi.Name = "length" && mi.DeclaringType.Name = "Str" ->
@@ -4760,7 +4760,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [arg]) when mi.Name = "open_" && mi.DeclaringType.Name = "Arr" ->
         let (argImp, _, env') = compileExpr env arg
         let absVar = "__ao_a"
-        let absExpr = HL.Op(IAdd W64, [zext32To64 argImp; HL.Builtin("HeapBase", [])])
+        let absExpr = HL.Builtin("heap_abs_from_ref", [argImp])
         // Loop to follow forwarding chain: while tag==7, read forwarding offset at +4
         let loopBody =
             HL.If(HL.Op(ICmp(W64, Eq), [HL.Load(W8, HL.Var (Ident.gen absVar)); HL.Lit(HL.LInt 7L)]),
@@ -4789,8 +4789,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                       largeLen, smallLen))
         (result, TInt64, env')
 
-    // Arr.get: int64 → int64 → int64. Element base is 8 (small) or 12 (large),
-    // discriminated by the length-field sentinel.
+    // Arr.get: int64 -> int64 -> int64. Element base is ArrayData (small) or
+    // LargeArrayData (large), discriminated by the length-field sentinel.
     | Call(None, mi, [aExpr; iExpr]) when mi.Name = "get" && mi.DeclaringType.Name = "Arr" ->
         let (aImp, _, env') = compileExpr env aExpr
         let (iImp, _, env'') = compileExpr env' iExpr
@@ -4880,8 +4880,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let smallInit =
             HL.Seq(HL.Store(W32, vRef, smallHeader),
                 HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt 4L)]), capSmi), vRef))
-        // Large (count >= sentinel): header length bits = sentinel; full len32@+4
-        // (transient, set by setLength); raw capacity@+8; elements@+12.
+        // Large (count >= sentinel): header length bits = sentinel; full len32@+4,
+        // raw capacity@+8, map ref@+12, elements at LargeArrayData.
         let largeHeader = HL.Lit (HL.LInt (0x4204L ||| (sentinel <<< 16)))
         let largeInit =
             HL.Seq(HL.Store(W32, vRef, largeHeader),
@@ -4911,7 +4911,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let capBeatsLen = HL.Op(ICmp(W64, Gt), [capValue; len])
         let reserveLen = HL.If(HL.Op(IAnd W64, [hasCap; capBeatsLen]), capValue, len)
         let smallTotal = HL.Op(IAdd W64, [HL.Lit (HL.LInt 8L); HL.Op(IMul W64, [reserveLen; HL.Lit (HL.LInt 4L)])])
-        // Large layout: len32 @+4, capacity (raw) @+8, elements @+12.
+        // Large layout: len32 @+4, capacity (raw) @+8, map ref @+12,
+        // elements at LargeArrayData.
         let largeLen = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]))
         let largeCap = HL.Load(W32, HL.Op(IAdd W64, [aRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayCapacity)]))
         let largeReserve = HL.If(HL.Op(ICmp(W64, Gt), [largeCap; largeLen]), largeCap, largeLen)
@@ -4943,7 +4944,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let srcRef = HL.Var (Ident.gen srcVar)
         let dstRef = HL.Var (Ident.gen dstVar)
         let sentinel = Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel
-        // Each side's element base is 8 (small) or 12 (large), per its own sentinel.
+        // Each side's element base is ArrayData (small) or LargeArrayData
+        // (large), per its own sentinel.
         let baseOf (r: HL.Expr) =
             HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Op(IShrU W64, [HL.Load(W32, r); HL.Lit (HL.LInt 16L)]); HL.Lit (HL.LInt 0xFFFFL)]); HL.Lit (HL.LInt sentinel)]),
                   HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayData),

@@ -18,6 +18,9 @@ let private isEnvParam (p: Ident) =
         name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
 module Low = Js.IR.LowIR
 
+let private smi (n: int64) =
+    (n <<< 3) ||| 1L
+
 // ============================================================================
 // Heap layout constants
 // ============================================================================
@@ -140,6 +143,9 @@ type LowerCtx = {
     /// Direct-call target env-param metadata. Runtime closure values encode this
     /// bit so generic fn_apply can decide whether the closure itself is an env arg.
     FuncEnvParams: System.Collections.Generic.Dictionary<Ident, bool>
+    /// Functions that can use the cheaper internal direct-call ABI even when the
+    /// enclosing module uses JS-call convention at public/closure boundaries.
+    DirectCallFuncs: System.Collections.Generic.HashSet<Ident>
     /// When true, current function has env param (closure-converted).
     /// js_arg_count/js_args_base must adjust to exclude the env slot.
     mutable HasEnvParam: bool
@@ -154,9 +160,89 @@ type LowerCtx = {
     ForceOneShotLabels: bool
 }
 
+type private LinearPrimCseKey = {
+    Prim: Low.Primop
+    Args: Low.Atom list
+}
+
+type private LinearPrimCse = System.Collections.Generic.Dictionary<LinearPrimCseKey, Low.VReg>
+
 type private LowerWorkItem =
-    | LowerExpr of LowerCtx * LExpr * (Low.Expr -> unit)
+    | LowerExpr of LowerCtx * LinearPrimCse * LExpr * (Low.Expr -> unit)
     | DeliverResult of (Low.Expr -> unit) * Low.Expr
+
+let private linearPrimCseEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_CPS_CSE") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private newLinearPrimCse () : LinearPrimCse =
+    System.Collections.Generic.Dictionary<LinearPrimCseKey, Low.VReg>()
+
+let private copyLinearPrimCse (cse: LinearPrimCse) : LinearPrimCse =
+    System.Collections.Generic.Dictionary<LinearPrimCseKey, Low.VReg>(cse)
+
+let private clearLinearPrimCse (cse: LinearPrimCse) =
+    if cse.Count <> 0 then cse.Clear()
+
+let private fsharpStaticStringRgbaMapTryFindPrefix = "fsharp_static_string_rgba_map_tryfind:"
+let private fsharpStaticStringPairSetContainsPrefix = "fsharp_static_string_pair_set_contains:"
+let private fsharpStaticStringStringMapTryFindPrefix = "fsharp_static_string_string_map_tryfind:"
+
+let private isFSharpCharPredicateBuiltinName (name: string) =
+    name = "fsharp_char_is_whitespace_ascii"
+    || name = "fsharp_char_is_digit_ascii"
+    || name = "fsharp_char_is_hex_digit_ascii"
+    || name = "fsharp_char_is_letter_ascii"
+    || name = "fsharp_char_is_letter_or_digit_ascii"
+    || name = "fsharp_char_is_css_ident_start_ascii"
+    || name = "fsharp_char_is_css_ident_char_ascii"
+    || name = "fsharp_char_is_html_ident_start_ascii"
+    || name = "fsharp_char_is_html_ident_char_ascii"
+    || name = "fsharp_char_is_html_attr_name_ascii"
+
+let private pureLinearCseBuiltin (name: string) =
+    match name with
+    | name when name.StartsWith(fsharpStaticStringRgbaMapTryFindPrefix, System.StringComparison.Ordinal) -> true
+    | name when name.StartsWith(fsharpStaticStringPairSetContainsPrefix, System.StringComparison.Ordinal) -> true
+    | name when name.StartsWith(fsharpStaticStringStringMapTryFindPrefix, System.StringComparison.Ordinal) -> true
+    | name when isFSharpCharPredicateBuiltinName name -> true
+    | "fsharp_list_head"
+    | "fsharp_list_tail"
+    | "fsharp_union_tag"
+    | "fsharp_private_union_tag"
+    | "fsharp_compact_field_get"
+    | "fsharp_compact_field_get_smi"
+    | "fsharp_private_field_get_smi_unchecked"
+    | "fsharp_private_field_get_smi"
+    | "fsharp_private_immutable_field_get"
+    | "fsharp_private_immutable_field_get_unchecked"
+    | "fsharp_private_immutable_field_get_raw"
+    | "fsharp_private_immutable_field_get_smi"
+    | "js_string_length_value"
+    | "js_string_char_code_at"
+    | "fsharp_string_length_value"
+    | "fsharp_string_char_code_at"
+    | "fsharp_string_length_unchecked_value"
+    | "fsharp_string_char_code_at_unchecked"
+    | "fsharp_string_index_of_char"
+    | "fsharp_string_eq_lower_lit"
+    | "fsharp_string_eq_lit"
+    | "fsharp_string_eq_lit_value"
+    | "fsharp_string_starts_with"
+    | "fsharp_string_starts_with_lit"
+    | "fsharp_string_starts_with_lower_lit"
+    | "fsharp_string_ends_with" -> true
+    | "fsharp_string_ends_with_lit" -> true
+    | "fsharp_string_ends_with_lower_lit" -> true
+    | _ -> false
+
+let private pureLinearCsePrim =
+    function
+    | Low.LowBuiltin name -> pureLinearCseBuiltin name
+    | Low.LowOp _
+    | Low.LowIntrinsic _
+    | Low.LowJsOp _ -> false
 
 /// Check if an expression contains AppCont to a specific continuation
 let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
@@ -220,6 +306,32 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
         countAppCont contName body +
         (catches |> List.sumBy (fun (_, _, h) -> countAppCont contName h)) +
         (catchAll |> Option.map (countAppCont contName) |> Option.defaultValue 0)
+    | LThrow _ | LRethrow _ | LHalt _ -> 0
+
+let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) : int =
+    match e with
+    | LAppCont(name, _) -> if name = contName then 1 else 0
+    | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
+    | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+    | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+    | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
+    | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
+    | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
+    | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
+    | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+    | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+    | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
+    | LClosureCall(_, _, _, body) ->
+        countAppContInCurrentContinuation contName body
+    | LLetAwait(_, _, _, _, resumeBody) -> countAppContInCurrentContinuation contName resumeBody
+    | LLetCont(_, _, _, _nestedContBody, body) ->
+        countAppContInCurrentContinuation contName body
+    | LIf(_, thn, els) ->
+        countAppContInCurrentContinuation contName thn + countAppContInCurrentContinuation contName els
+    | LTry(body, catches, catchAll) ->
+        countAppContInCurrentContinuation contName body +
+        (catches |> List.sumBy (fun (_, _, h) -> countAppContInCurrentContinuation contName h)) +
+        (catchAll |> Option.map (countAppContInCurrentContinuation contName) |> Option.defaultValue 0)
     | LThrow _ | LRethrow _ | LHalt _ -> 0
 
 /// Pre-scan LExpr to find handler continuation names from push_catch builtins
@@ -333,6 +445,12 @@ let lowerValue (ctx: LowerCtx) (v: LValue) : Low.Atom =
 let lowerValues (ctx: LowerCtx) (vs: LValue list) : Low.Atom list =
     vs |> List.map (lowerValue ctx)
 
+let private bindContArgsAsLets (pars: Ident list) (args: LValue list) (body: LExpr) : LExpr =
+    if pars.Length <> args.Length then
+        failwithf "Continuation argument count mismatch: params=%d args=%d" pars.Length args.Length
+    (List.zip pars args, body)
+    ||> List.foldBack (fun (p, arg) acc -> LLetVal(p, arg, acc))
+
 // ============================================================================
 // Primitive conversion
 // ============================================================================
@@ -343,6 +461,20 @@ let lowerPrim (p: LPrim) : Low.Primop =
     | LJsOp op -> Low.LowJsOp op
     | LBuiltin name -> Low.LowBuiltin name
     | LIntrinsic intr -> Low.LowIntrinsic intr
+
+let private tryBindLinearPrimCse (ctx: LowerCtx) (cse: LinearPrimCse) (var: Ident) (prim: Low.Primop) (args: Low.Atom list) =
+    if not (linearPrimCseEnabled()) || not (pureLinearCsePrim prim) then
+        None
+    else
+        let key = { Prim = prim; Args = args }
+        match cse.TryGetValue key with
+        | true, existing ->
+            ctx.Vars.[var] <- existing
+            Some existing
+        | false, _ ->
+            let vreg = bindVar ctx var
+            cse.[key] <- vreg
+            None
 
 // ============================================================================
 // Main lowering
@@ -387,6 +519,134 @@ let private containsEnvGetL (expr: LExpr) : bool =
         | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
     found
 
+let private inlineSingleUseOneShotContsEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_LOWIR_INLINE_ONESHOT") <> "0"
+
+let private collectAddressTakenFunctions (prog: LProgram) =
+    let taken = System.Collections.Generic.HashSet<Ident>()
+    let rec walk e =
+        match e with
+        | LLetMakeClosure(_, funcName, _, body)
+        | LLetFuncAddr(_, funcName, body) ->
+            taken.Add(funcName) |> ignore
+            walk body
+        | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
+        | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+        | LLetEnvGet(_, _, _, body)
+        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+        | LLetICGet(_, _, _, _, body)
+        | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body)
+        | LLetAwait(_, _, _, _, body) ->
+            walk body
+        | LLetCont(_, _, _, contBody, body) ->
+            walk contBody
+            walk body
+        | LIf(_, thn, els) ->
+            walk thn
+            walk els
+        | LTry(body, catches, catchAll) ->
+            walk body
+            catches |> List.iter (fun (_, _, h) -> walk h)
+            catchAll |> Option.iter walk
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+    prog.Functions |> List.iter (fun f -> walk f.Body)
+    walk prog.Main
+    taken
+
+let private collectDirectCallArgCounts (prog: LProgram) =
+    let counts = System.Collections.Generic.Dictionary<Ident, ResizeArray<int>>()
+    let add func argCount =
+        match counts.TryGetValue(func) with
+        | true, values -> values.Add(argCount)
+        | false, _ ->
+            let values = ResizeArray<int>()
+            values.Add(argCount)
+            counts.[func] <- values
+    let rec walk e =
+        match e with
+        | LCall(_, funcName, args, body) ->
+            add funcName args.Length
+            walk body
+        | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
+        | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
+        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
+        | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
+        | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+        | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+        | LCallIndirect(_, _, _, body)
+        | LClosureCall(_, _, _, body)
+        | LLetAwait(_, _, _, _, body) ->
+            walk body
+        | LLetCont(_, _, _, contBody, body) ->
+            walk contBody
+            walk body
+        | LIf(_, thn, els) ->
+            walk thn
+            walk els
+        | LTry(body, catches, catchAll) ->
+            walk body
+            catches |> List.iter (fun (_, _, h) -> walk h)
+            catchAll |> Option.iter walk
+        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+    prog.Functions |> List.iter (fun f -> walk f.Body)
+    walk prog.Main
+    counts
+
+let private containsJsArgumentsBuiltin (expr: LExpr) =
+    let mutable found = false
+    let rec walk e =
+        if not found then
+            match e with
+            | LLetPrim(_, LBuiltin "js_arg_count", [], _)
+            | LLetPrim(_, LBuiltin "js_args_base", [], _) ->
+                found <- true
+            | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
+            | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+            | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+            | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
+            | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
+            | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
+            | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
+            | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+            | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+            | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
+            | LClosureCall(_, _, _, body)
+            | LLetAwait(_, _, _, _, body) ->
+                walk body
+            | LLetCont(_, _, _, contBody, body) ->
+                walk contBody
+                walk body
+            | LIf(_, thn, els) ->
+                walk thn
+                walk els
+            | LTry(body, catches, catchAll) ->
+                walk body
+                catches |> List.iter (fun (_, _, h) -> walk h)
+                catchAll |> Option.iter walk
+            | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+    walk expr
+    found
+
+let private computeDirectCallAbiCandidates (prog: LProgram) =
+    let result = System.Collections.Generic.HashSet<Ident>()
+    let addressTaken = collectAddressTakenFunctions prog
+    let directCalls = collectDirectCallArgCounts prog
+    for f in prog.Functions do
+        if not f.HasThisParam && not f.HasEnvParam && not (addressTaken.Contains f.Name) && not (containsJsArgumentsBuiltin f.Body) then
+            match directCalls.TryGetValue(f.Name) with
+            | true, counts when counts |> Seq.forall (fun count -> count = f.Params.Length) ->
+                result.Add(f.Name) |> ignore
+            | _ -> ()
+    result
+
 let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     let applyFrames (result: Low.Expr) (frames: ResizeArray<Low.Expr -> Low.Expr>) =
         let mutable r = result
@@ -396,7 +656,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
 
     let work = System.Collections.Generic.Stack<LowerWorkItem>()
     let mutable result : Low.Expr option = None
-    let push ctx expr cont = work.Push(LowerExpr(ctx, expr, cont))
+    let push ctx expr cont = work.Push(LowerExpr(ctx, newLinearPrimCse(), expr, cont))
+    let pushWithCse ctx cse expr cont = work.Push(LowerExpr(ctx, copyLinearPrimCse cse, expr, cont))
     let deliver cont expr = work.Push(DeliverResult(cont, expr))
 
     let bindParamsIter (ctx: LowerCtx) (pars: Ident list) (args: LValue list) (tail: Low.Expr) : Low.Expr =
@@ -439,12 +700,15 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
         match work.Pop() with
         | DeliverResult(cont, expr) ->
             cont expr
-        | LowerExpr(ctx, expr, itemCont) ->
+        | LowerExpr(ctx, cse, expr, itemCont) ->
             let frames = ResizeArray<Low.Expr -> Low.Expr>()
             let mutable cur = expr
             let mutable keepGoing = true
             while keepGoing do
                 match cur with
+                | LLetVal(var, LVar source, body) ->
+                    ctx.Vars.[var] <- getVar ctx source
+                    cur <- body
                 | LLetVal(var, value, body) ->
                     let vreg = bindVar ctx var
                     let atom = lowerValue ctx value
@@ -471,6 +735,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         frames.Add(fun b -> Low.LetJsArgsBase(vreg, b))
                     cur <- body
                 | LLetPrim(var, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
+                    clearLinearPrimCse cse
                     let contLabel = name.Substring(11)
                     let _ = bindVar ctx var
                     match ctx.LoopContsByLabel.TryGetValue(contLabel) with
@@ -478,22 +743,54 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     | false, _ -> failwithf "push_catch references unknown handler continuation: %s" contLabel
                     cur <- body
                 | LLetPrim(var, LBuiltin "pop_catch", [], body) ->
+                    clearLinearPrimCse cse
                     let _ = bindVar ctx var
                     frames.Add(fun b -> Low.PopCatch(b))
                     cur <- body
                 | LLetPrim(var, LBuiltin "AllocPtr", [], body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     frames.Add(fun b -> Low.LetAllocPtr(vreg, b))
                     cur <- body
-                | LLetPrim(var, prim, args, body) ->
+                | LLetPrim(var, LBuiltin "fsharp_resize_array_new", [], body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
+                    frames.Add(fun b -> Low.LetPrim(vreg, Low.LowBuiltin "arr_alloc_empty_capacity", [Low.Lit (smi 4L)], b))
+                    cur <- body
+                | LLetPrim(var, LBuiltin name, args, body) when Low.isFSharpPackedAggregateConstructorName name ->
+                    clearLinearPrimCse cse
+                    let vreg = bindVar ctx var
+                    let elemAtoms = lowerValues ctx args
+                    frames.Add(fun b -> Low.LetFSharpPackedAggregate(vreg, name, elemAtoms, b))
+                    cur <- body
+                | LLetPrim(var, prim, args, body) ->
+                    let prim' = lowerPrim prim
                     let largs = lowerValues ctx args
-                    frames.Add(fun b -> Low.LetPrim(vreg, lowerPrim prim, largs, b)); cur <- body
+                    if linearPrimCseEnabled() && pureLinearCsePrim prim' then
+                        match tryBindLinearPrimCse ctx cse var prim' largs with
+                        | Some _ ->
+                            cur <- body
+                        | None ->
+                            let vreg = getVar ctx var
+                            frames.Add(fun b -> Low.LetPrim(vreg, prim', largs, b))
+                            cur <- body
+                    else
+                        clearLinearPrimCse cse
+                        let vreg = bindVar ctx var
+                        frames.Add(fun b -> Low.LetPrim(vreg, prim', largs, b))
+                        cur <- body
                 | LLetDup(var1, var2, src, body) ->
-                    let srcAtom = lowerValue ctx src
-                    let vreg1 = bindVar ctx var1
-                    let vreg2 = bindVar ctx var2
-                    frames.Add(fun b -> Low.LetAtom(vreg1, srcAtom, Low.LetAtom(vreg2, srcAtom, b))); cur <- body
+                    match src with
+                    | LVar source ->
+                        let sourceReg = getVar ctx source
+                        ctx.Vars.[var1] <- sourceReg
+                        ctx.Vars.[var2] <- sourceReg
+                    | _ ->
+                        let srcAtom = lowerValue ctx src
+                        let vreg1 = bindVar ctx var1
+                        let vreg2 = bindVar ctx var2
+                        frames.Add(fun b -> Low.LetAtom(vreg1, srcAtom, Low.LetAtom(vreg2, srcAtom, b)))
+                    cur <- body
                 | LDrop(_, body) ->
                     cur <- body
                 | LLetLoad(var, width, ptr, body) ->
@@ -501,17 +798,19 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let ptrAtom = lowerValue ctx ptr
                     frames.Add(fun b -> Low.LetLoad(vreg, width, ptrAtom, b)); cur <- body
                 | LStore(width, ptr, value, body) ->
+                    clearLinearPrimCse cse
                     let ptrAtom = lowerValue ctx ptr
                     let valAtom = lowerValue ctx value
                     frames.Add(fun b -> Low.Store(width, ptrAtom, valAtom, b)); cur <- body
                 | LLetAllocBox(var, initial, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let initAtom = lowerValue ctx initial
                     let allocPtrReg = fresh ctx
                     let newAllocPtrReg = fresh ctx
                     frames.Add(fun b ->
                         Low.LetAllocPtr(allocPtrReg,
-                            Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg allocPtrReg; Low.Lit heapBaseAddr],
+                            Low.LetPrim(vreg, Low.LowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
                                 Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
                                     Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
                                         Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.HeaderOffset, Low.Lit BoxLayout.Header,
@@ -523,11 +822,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, boxAtom, BoxLayout.ValueOffset, b))
                     cur <- body
                 | LStoreBox(box, value, body) ->
+                    clearLinearPrimCse cse
                     let boxAtom = lowerValue ctx box
                     let valAtom = lowerValue ctx value
                     frames.Add(fun b -> Low.HeapStore(W32, boxAtom, BoxLayout.ValueOffset, valAtom, b))
                     cur <- body
                 | LLetMakeClosure(var, funcName, captures, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let funcLabel = Ident.toLabel funcName
                     let closureSize = ClosureLayout.size (List.length captures)
@@ -573,7 +874,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             let (idx, capAtom) = captureAtoms.[i]
                             cont <- Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.captureOffset idx, capAtom, cont)
                         Low.LetAllocPtr(allocPtrReg,
-                            Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg allocPtrReg; Low.Lit heapBaseAddr],
+                            Low.LetPrim(vreg, Low.LowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
                                 Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit closureSize,
                                     Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
                                         Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit headerVal,
@@ -588,40 +889,48 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, Low.Vreg envReg, ClosureLayout.captureOffset slot, b))
                     cur <- body
                 | LLetJsPropGet(var, obj, prop, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
                     frames.Add(fun b -> Low.LetPrim(vreg, Low.LowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
                 | LJsPropSet(obj, prop, value, body) ->
+                    clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
                     let valAtom = lowerValue ctx value
                     frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.LowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsPropGetDyn(var, obj, key, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
                     frames.Add(fun b -> Low.LetPrim(vreg, Low.LowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
                 | LJsPropSetDyn(obj, key, value, body) ->
+                    clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
                     let valAtom = lowerValue ctx value
                     frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.LowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsArrayGet(var, arr, idx, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let arrAtom = lowerValue ctx arr
                     let idxAtom = lowerValue ctx idx
                     frames.Add(fun b -> Low.LetJsArrayGet(vreg, arrAtom, idxAtom, b)); cur <- body
                 | LJsArraySet(arr, idx, value, body) ->
+                    clearLinearPrimCse cse
                     let arrAtom = lowerValue ctx arr
                     let idxAtom = lowerValue ctx idx
                     let valAtom = lowerValue ctx value
                     frames.Add(fun b -> Low.JsArraySet(arrAtom, idxAtom, valAtom, b)); cur <- body
                 | LLetJsNewArray(var, elems, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let elemAtoms = lowerValues ctx elems
                     frames.Add(fun b -> Low.LetJsNewArray(vreg, elemAtoms, b)); cur <- body
                 | LLetJsNewObject(var, props, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let propAtoms = props |> List.map (fun (k, v) -> (k, lowerValue ctx v))
                     frames.Add(fun b -> Low.LetJsNewObject(vreg, propAtoms, b)); cur <- body
@@ -629,16 +938,21 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var
                     frames.Add(fun b -> Low.LetFuncAddr(vreg, Ident.toLabel funcName, b)); cur <- body
                 | LLetICGet(var, obj, propHash, icDataAddr, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
                     frames.Add(fun b -> Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b)); cur <- body
                 | LLetAwait _ ->
+                    clearLinearPrimCse cse
                     keepGoing <- false
                 | LCall(var, func, args, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let argAtoms = lowerValues ctx args
                     let funcLabel = Ident.toLabel func
-                    if ctx.JsCallConvention then
+                    if ctx.DirectCallFuncs.Contains(func) then
+                        frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b))
+                    elif ctx.JsCallConvention then
                         let calleeHasThis =
                             match ctx.FuncThisParams.TryGetValue(func) with
                             | true, value -> value
@@ -651,8 +965,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             frames.Add(fun b -> Low.JsCall(vreg, funcLabel, Low.Lit 3L, argAtoms, b))
                     else
                         frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b))
+                    clearLinearPrimCse cse
                     cur <- body
                 | LCallIndirect(var, addr, args, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let addrAtom = lowerValue ctx addr
                     let argAtoms = lowerValues ctx args
@@ -662,8 +978,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         | [] -> frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b))
                     else
                         frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b))
+                    clearLinearPrimCse cse
                     cur <- body
                 | LClosureCall(var, closure, args, body) ->
+                    clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let closureAtom = lowerValue ctx closure
                     let argAtoms = lowerValues ctx args
@@ -685,8 +1003,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                             Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b)
                                          else
                                             Low.CallIndirect(vreg, Low.Vreg funcPtrReg, thisArg :: closureAtom :: restArgs, b)))))))
+                    clearLinearPrimCse cse
                     cur <- body
-                | LLetCont _ | LAppCont _ | LIf _ | LTry _ | LThrow _ | LRethrow _ | LHalt _ ->
+                | LIf _ | LHalt _ ->
+                    keepGoing <- false
+                | LLetCont _ | LAppCont _ | LTry _ | LThrow _ | LRethrow _ ->
+                    clearLinearPrimCse cse
                     keepGoing <- false
 
             match cur with
@@ -694,33 +1016,46 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 let nameLabel = Ident.toLabel name
                 match kind with
                 | Linearity.OneShot ->
-                    let ensureLoopCont () =
-                        if ctx.ForceOneShotLabels then
-                            match ctx.LoopConts.TryGetValue(name) with
-                            | true, (existingLabel, regs) -> existingLabel, regs
-                            | _ ->
-                                let labelName = "join_" + nameLabel
-                                let regs = pars |> List.map (bindVar ctx)
-                                ctx.LoopConts.[name] <- (labelName, regs)
-                                ctx.LoopContsByLabel.[Ident.toLabel name] <- (labelName, regs)
-                                labelName, regs
-                        elif ctx.CatchHandlerConts.Contains(nameLabel) then
-                            if not (ctx.LoopConts.ContainsKey(name)) then
+                    let canInline =
+                        inlineSingleUseOneShotContsEnabled()
+                        && not ctx.ForceOneShotLabels
+                        && not (ctx.CatchHandlerConts.Contains(nameLabel))
+                        && countAppCont name body = 1
+                        && countAppContInCurrentContinuation name body = 1
+                        && not (containsAppCont name contBody)
+                    if canInline then
+                        ctx.PendingConts.[name] <- (pars, contBody)
+                        push ctx body (fun lowBody ->
+                            ctx.PendingConts.Remove(name) |> ignore
+                            deliver itemCont (applyFrames lowBody frames))
+                    else
+                        let ensureLoopCont () =
+                            if ctx.ForceOneShotLabels then
+                                match ctx.LoopConts.TryGetValue(name) with
+                                | true, (existingLabel, regs) -> existingLabel, regs
+                                | _ ->
+                                    let labelName = "join_" + nameLabel
+                                    let regs = pars |> List.map (bindVar ctx)
+                                    ctx.LoopConts.[name] <- (labelName, regs)
+                                    ctx.LoopContsByLabel.[Ident.toLabel name] <- (labelName, regs)
+                                    labelName, regs
+                            elif ctx.CatchHandlerConts.Contains(nameLabel) then
+                                if not (ctx.LoopConts.ContainsKey(name)) then
+                                    let labelName = "join_" + nameLabel
+                                    let regs = pars |> List.map (bindVar ctx)
+                                    ctx.LoopConts.[name] <- (labelName, regs)
+                                    ctx.LoopContsByLabel.[nameLabel] <- (labelName, regs)
+                                ctx.LoopConts.[name]
+                            else
                                 let labelName = "join_" + nameLabel
                                 let regs = pars |> List.map (bindVar ctx)
                                 ctx.LoopConts.[name] <- (labelName, regs)
                                 ctx.LoopContsByLabel.[nameLabel] <- (labelName, regs)
-                            ctx.LoopConts.[name]
-                        else
-                            let labelName = "join_" + nameLabel
-                            let regs = pars |> List.map (bindVar ctx)
-                            ctx.LoopConts.[name] <- (labelName, regs)
-                            ctx.LoopContsByLabel.[nameLabel] <- (labelName, regs)
-                            labelName, regs
-                    let (labelName, paramVregs) = ensureLoopCont()
-                    push ctx contBody (fun lowContBody ->
-                        push ctx body (fun lowBody ->
-                            deliver itemCont (applyFrames (Low.MultiLabel([("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)])) frames)))
+                                labelName, regs
+                        let (labelName, paramVregs) = ensureLoopCont()
+                        push ctx contBody (fun lowContBody ->
+                            push ctx body (fun lowBody ->
+                                deliver itemCont (applyFrames (Low.MultiLabel([("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)])) frames)))
                 | Linearity.AwaitResume | Linearity.Escaping ->
                     let contHasEnvParam =
                         match pars with
@@ -743,6 +1078,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         JsCallConvention = ctx.JsCallConvention
                         FuncThisParams = ctx.FuncThisParams
                         FuncEnvParams = ctx.FuncEnvParams
+                        DirectCallFuncs = ctx.DirectCallFuncs
                         HasEnvParam = contHasEnvParam
                         CaptureParamCount = 0
                         UninitVRegs = ResizeArray<Low.VReg>()
@@ -757,6 +1093,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             Params = List.length pars
                             ThisParam = false
                             EnvParam = contHasEnvParam
+                            DirectCallAbi = false
                             Body = prependUninitInits contCtx lowContBody
                         }
                         ctx.LiftedConts.Add(contFun)
@@ -849,15 +1186,15 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     | false, _ ->
                         match ctx.PendingConts.TryGetValue(cont) with
                         | true, (pars, contBody) ->
-                            push ctx contBody (fun lowBody ->
-                                let low = bindParamsIter ctx pars args lowBody
-                                deliver itemCont (applyFrames low frames))
+                            let inlineBody = bindContArgsAsLets pars args contBody
+                            push ctx inlineBody (fun lowBody ->
+                                deliver itemCont (applyFrames lowBody frames))
                         | false, _ ->
                             failwithf "Unknown continuation: %s" (Ident.toLabel cont)
             | LIf(cond, thn, els) ->
                 let condAtom = lowerValue ctx cond
-                push ctx thn (fun lowThn ->
-                    push ctx els (fun lowEls ->
+                pushWithCse ctx cse thn (fun lowThn ->
+                    pushWithCse ctx cse els (fun lowEls ->
                         deliver itemCont (
                             applyFrames
                                 (Low.Case(condAtom, lowThn, lowEls))
@@ -921,7 +1258,12 @@ let resetProcessLocalStateForTesting () =
     preseedIndices <- []
 
 /// Lower a linear program to LowIR
-let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: bool) : Low.Program =
+let lowerProgramWithOptimizationContract
+    (optimizationContract: ProgramOptimizationContract)
+    (prog: LProgram)
+    (jsCallConvention: bool)
+    (forceOneShotLabels: bool)
+    : Low.Program =
     // Reset Linearity funcTable tracking for fresh compilation
     linearityFuncTableIndices <- System.Collections.Generic.Dictionary<string, int>()
     // Apply pre-seeded FuncTable indices (for lazy compilation — reuse JsToIR indices)
@@ -934,6 +1276,9 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
     funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
     let funcThisParams = System.Collections.Generic.Dictionary<Ident, bool>()
     let funcEnvParams = System.Collections.Generic.Dictionary<Ident, bool>()
+    let directCallFuncs =
+        if jsCallConvention then computeDirectCallAbiCandidates prog
+        else System.Collections.Generic.HashSet<Ident>()
     let explicitFunctionNames = System.Collections.Generic.Dictionary<string, string>()
     for (funcLabel, jsName) in preseedFunctionNames do
         explicitFunctionNames.[funcLabel] <- jsName
@@ -984,6 +1329,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             JsCallConvention = jsCallConvention
             FuncThisParams = funcThisParams
             FuncEnvParams = funcEnvParams
+            DirectCallFuncs = directCallFuncs
             HasEnvParam = false
             CaptureParamCount = 0
             UninitVRegs = ResizeArray<Low.VReg>()
@@ -1013,6 +1359,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
           Low.Params = List.length f.Params
           Low.ThisParam = hasThisParam
           Low.EnvParam = hasEnvParam
+          Low.DirectCallAbi = directCallFuncs.Contains(f.Name)
           Low.Body = prependUninitInits ctx body }
 
     let mainCtx = {
@@ -1027,6 +1374,7 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
         JsCallConvention = jsCallConvention
         FuncThisParams = funcThisParams
         FuncEnvParams = funcEnvParams
+        DirectCallFuncs = directCallFuncs
         HasEnvParam = false
         CaptureParamCount = 0
         UninitVRegs = ResizeArray<Low.VReg>()
@@ -1098,7 +1446,8 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b)
             | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b) | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b) | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
-            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b) | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b) | Low.LetJsNewArray(_, _, b)
+            | Low.LetFSharpPackedAggregate(_, _, _, b) | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) ->
                 stack.Push(b)
             | Low.Case(_, thn, els) -> stack.Push(thn); stack.Push(els)
@@ -1116,5 +1465,37 @@ let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: 
             eprintfn "[LowIR-INDIRECT] func '%s' has indirect+FuncAddr: %s" func.Name (callTargets |> Seq.toArray |> String.concat ", ")
     eprintfn "[LowIR] Total functions: %d, indirect callers of wa/Ta: %d" allFuncs.Length indirectCallerCount
     // Combine original functions with lifted continuations
-    { Low.Functions = allFuncs
-      Low.Main = loweredMain }
+    let program =
+        { Low.Functions = allFuncs
+          Low.Main = loweredMain }
+
+    if LowIROptimize.optionsEnabled() then
+        let optimized, stats = LowIROptimize.optimizeProgramWithContractAndStats optimizationContract program
+        if LowIROptimize.traceEnabled() then
+            eprintfn
+                "[lowir-opt] letAtom=%d litAtom=%d alias=%d prim=%d cse=%d ptr=%d funcAddr=%d branch=%d cmpBranch=%d labelParams=%d constLabelParams=%d boolLabelParams=%d jumpLabels=%d retargetGotos=%d inlineCalls=%d removedFuncs=%d smiFieldUpdates=%d fsharpAggFields=%d deadFsharpAggs=%d"
+                stats.LetAtomsRemoved
+                stats.LiteralBindingsForwarded
+                stats.AliasBindingsForwarded
+                stats.PrimitiveBindingsRemoved
+                stats.PrimitiveCseReuses
+                stats.PointerBindingsRemoved
+                stats.FuncAddrBindingsRemoved
+                stats.BranchesFolded
+                stats.CompareBranchesExposed
+                stats.MultiLabelParamsRemoved
+                stats.LabelConstParamsSpecialized
+                stats.LabelBoolParamsSpecialized
+                stats.JumpLabelsRemoved
+                stats.GotosRetargeted
+                stats.DirectCallsInlined
+                stats.DirectFunctionsRemoved
+                stats.SmiFieldUpdatesFolded
+                stats.FSharpAggregateFieldsForwarded
+                stats.DeadFSharpAggregatesRemoved
+        optimized
+    else
+        program
+
+let lowerProgram (prog: LProgram) (jsCallConvention: bool) (forceOneShotLabels: bool) : Low.Program =
+    lowerProgramWithOptimizationContract ProgramOptimizationContract.openWorld prog jsCallConvention forceOneShotLabels

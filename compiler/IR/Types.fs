@@ -110,6 +110,14 @@ module HeapTag =
     let Function = 3L
     [<Literal>]
     let Array    = 4L
+    [<Literal>]
+    let Symbol   = 5L
+    [<Literal>]
+    let RegExp   = 6L
+    [<Literal>]
+    let Forwarded = 7L
+    [<Literal>]
+    let FSharpAggregate = 10L
 
 /// Builtin = string (open set, just function calls)
 /// For runtime helpers that don't need compiler reasoning
@@ -128,6 +136,27 @@ type BuiltinInfo = {
     Address: int64
     Effect: BuiltinCallEffect
 }
+
+/// Boundary facts for optimizations that may only rewrite private code/data.
+///
+/// This is separate from effect metadata. A builtin can be pure/no-GC and still
+/// be a pinned shared ABI entry whose name, arity, and implementation are not
+/// private to the program being optimized.
+type ProgramOptimizationContract = {
+    WholeProgram: bool
+    IsSharedRecordType: string -> bool
+    IsSharedGlobalName: string -> bool
+    IsPinnedRuntimeContract: string -> bool
+    IsPinnedFunction: string -> bool
+}
+
+module ProgramOptimizationContract =
+    let openWorld =
+        { WholeProgram = false
+          IsSharedRecordType = fun _ -> false
+          IsSharedGlobalName = fun _ -> false
+          IsPinnedRuntimeContract = fun _ -> false
+          IsPinnedFunction = fun _ -> false }
 
 /// Registry of pre-compiled builtin functions.
 /// Passed through compilation to resolve builtin calls to addresses and to

@@ -11,6 +11,20 @@ module HL = Js.IR.HighLang
 let private traceEnabled () =
     System.Environment.GetEnvironmentVariable("JS_CPS_TRACE") = "1"
 
+let private optimizeEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_CPS_OPTIMIZE") <> "0"
+
+let private optimizeTraceEnabled () =
+    traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1"
+
+let private contificationEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CPS_CONTIFY") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private contificationTraceEnabled () =
+    traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_CONTIFY_TRACE") = "1"
+
 // ============================================================================
 // Exception edge helpers
 // ============================================================================
@@ -129,10 +143,54 @@ let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
     if t5 > 500L then
         eprintfn "[cps-pipeline] cfg-functions=%dms main=%dms total=%dms" t4 (t5-t4) t5
 
-    // Keep CPS direct for now; contification can be reintroduced once catch-handler
-    // continuation naming is made robust across all lowering paths.
-    { Functions = functions
-      Main = main }
+    let program =
+        { Functions = functions
+          Main = main }
+
+    let program =
+        if contificationEnabled() then
+            let before = CpsOptimize.measureProgram program
+            let contified =
+                { Functions = program.Functions |> List.map (fun f -> { f with Body = Contification.contify f.Body })
+                  Main = Contification.contify program.Main }
+            if contificationTraceEnabled() then
+                let after = CpsOptimize.measureProgram contified
+                eprintfn
+                    "[cps-contify] nodes=%d->%d conts=%d->%d"
+                    before.Nodes
+                    after.Nodes
+                    before.Continuations
+                    after.Continuations
+            contified
+        else
+            program
+
+    if optimizeEnabled() then
+        let optimized, stats = CpsOptimize.optimizeProgramWithStats program
+        if optimizeTraceEnabled() then
+            eprintfn
+                "[cps-opt] iter=%d admin=%d fwd=%d retarget=%d inline=%d beta=%d multiInline=%d multiBeta=%d pruneParams=%d pruneArgs=%d deadCont=%d let=%d prim=%d branch=%d nodes=%d->%d conts=%d->%d"
+                stats.FixedPointIterations
+                stats.AdminContinuationsRemoved
+                stats.ContinuationsForwarded
+                stats.ContinuationAppsRetargeted
+                stats.ContinuationsInlined
+                stats.ContinuationBetaSubstitutions
+                stats.ContinuationsMultiInlined
+                stats.ContinuationMultiBetaSubstitutions
+                stats.ContinuationParamsRemoved
+                stats.ContinuationArgsRemoved
+                stats.ContinuationsRemoved
+                stats.LetBindingsRemoved
+                stats.PrimitiveBindingsRemoved
+                stats.BranchesFolded
+                stats.Before.Nodes
+                stats.After.Nodes
+                stats.Before.Continuations
+                stats.After.Continuations
+        optimized
+    else
+        program
 
 /// Compile a HighLang module through the new pipeline to CpsProgram
 let compile (m: HL.Module) : CpsProgram =

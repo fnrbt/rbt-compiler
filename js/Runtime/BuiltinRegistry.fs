@@ -538,18 +538,33 @@ let getAddressByMethod (mi: MethodInfo) : int64 =
 // ============================================================================
 
 /// Define a builtin by name.
-let private define (name: string) (quotation: Expr<_>) =
+let private defineWithMode (mode: QLang.BuiltinMode option) (name: string) (quotation: Expr<_>) =
     let profile = System.Environment.GetEnvironmentVariable("JS_BUILTIN_COMPILE_PROFILE") = "1"
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let (parameters, body) = extractParams quotation.Raw
-    let hlBody = QLang.compileTypedQuotationOnCompilerStack name body
+    let hlBody =
+        match mode with
+        | Some mode -> QLang.compileBuiltinQuotationOnCompilerStack mode name body
+        | None -> QLang.compileTypedQuotationOnCompilerStack name body
     if profile then
+        let kind =
+            match mode with
+            | Some QLang.RuntimeGc -> "define-runtime-gc"
+            | Some QLang.LowLevelNoGc -> "define-low-no-gc"
+            | None -> "define"
         eprintfn
-            "[builtin-quote] source=BuiltinRegistry kind=define name=%s params=%d total=%dms"
+            "[builtin-quote] source=BuiltinRegistry kind=%s name=%s params=%d total=%dms"
+            kind
             name
             parameters.Length
             sw.ElapsedMilliseconds
-    pendingBuiltins.Add((name, parameters, hlBody, None, None))
+    pendingBuiltins.Add((name, parameters, hlBody, None, mode))
+
+let private define (name: string) (quotation: Expr<_>) =
+    defineWithMode None name quotation
+
+let private defineLowLevel (name: string) (quotation: Expr<_>) =
+    defineWithMode (Some QLang.LowLevelNoGc) name quotation
 
 /// Initialize the builtin registry
 /// Must be called before any builtin lookup.
@@ -1285,6 +1300,64 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Arr.finish a
         @>
 
+        // Allocate a compact F# array as an F# aggregate: [packed][root-mask][items...].
+        // Length is Smi-encoded to match arr_alloc's ABI. Root arrays use the
+        // all-root bitmap sentinel so arrays longer than 32 fields remain precise
+        // enough for refs; raw arrays use a zero bitmap.
+        define "fsharp_array_alloc_root" <@ fun (len: int32) ->
+            let rawLen = int64 (decodeSmi len)
+            let slotCount = rawLen + 1L
+            if rawLen < 0L || slotCount >= 0xFFFFL then
+                0
+            else
+                let a = allocPtr()
+                let header = int32 (10L ||| (0x42L <<< 8) ||| (slotCount <<< 16))
+                store32i a header |> ignore
+                store32i (a + 4L) -1 |> ignore
+                let mutable i = 0L
+                while i < rawLen do
+                    store32i (a + 8L + i * 4L) 0 |> ignore
+                    i <- i + 1L
+                let total = 8L + rawLen * 4L
+                let aligned = (total + 7L) &&& ~~~7L
+                allocPtrSet (a + aligned) |> ignore
+                int32 (a - heapBase())
+        @>
+
+        define "fsharp_array_alloc_raw" <@ fun (len: int32) ->
+            let rawLen = int64 (decodeSmi len)
+            let slotCount = rawLen + 1L
+            if rawLen < 0L || slotCount >= 0xFFFFL then
+                0
+            else
+                let a = allocPtr()
+                let header = int32 (10L ||| (0x42L <<< 8) ||| (slotCount <<< 16))
+                store32i a header |> ignore
+                store32i (a + 4L) 0 |> ignore
+                let mutable i = 0L
+                while i < rawLen do
+                    store32i (a + 8L + i * 4L) 0 |> ignore
+                    i <- i + 1L
+                let total = 8L + rawLen * 4L
+                let aligned = (total + 7L) &&& ~~~7L
+                allocPtrSet (a + aligned) |> ignore
+                int32 (a - heapBase())
+        @>
+
+        define "fsharp_array_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
+            if arr <> 0 then
+                let mutable a = toAbsolute arr
+                while load8i a = 7L do
+                    a <- toAbsolute (load32i (a + 4L))
+                let tag = load8i a
+                if tag = 10L && (idx &&& 7) = 1 then
+                    let i = int64 (decodeSmi idx)
+                    let slotCount = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L
+                    if i >= 0L && i < slotCount then
+                        store32i (a + 8L + i * 4L) value |> ignore
+            0
+        @>
+
         // Allocate an empty array with reserved inline capacity. The current
         // small-array layout has no capacity field, so reserve by finishing with
         // the requested length, then reset the visible length to zero.
@@ -1331,7 +1404,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let a = Arr.open_ arr
                 let len = Arr.length a
                 if index < len then
-                    // Arr.get discriminates small (+8) vs large (+12) element base.
+                    // Arr.get discriminates small ArrayData vs large LargeArrayData.
                     let mutable value = int32 (Arr.get a index)
                     if value = 7 then
                         value <- 3
@@ -1382,7 +1455,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let a = Arr.open_ arr
                 let len = Arr.length a
                 if index < len then
-                    // Arr.get discriminates small (+8) vs large (+12) element base.
+                    // Arr.get discriminates small ArrayData vs large LargeArrayData.
                     let value = int64 (Arr.get a index)
                     if value <> 7L then 1L else 0L
                 else
@@ -2699,7 +2772,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.sub s start (end_ - start)
         @>
 
-        define "method_str_indexOf" <@ fun (str: Val) (search: Val) (fromIdx: int32) ->
+        defineLowLevel "method_str_indexOf" <@ fun (str: Val) (search: Val) (fromIdx: int32) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             let mutable from' =
@@ -2757,7 +2830,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             mkSmi (int32 result)
         @>
 
-        define "method_str_lastIndexOf" <@ fun (str: Val) (search: Val) ->
+        defineLowLevel "method_str_lastIndexOf" <@ fun (str: Val) (search: Val) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             // Find all occurrences forward, keep the last one
@@ -2774,9 +2847,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "method_str_toUpperCase" <@ fun (str: Val) ->
-            let s = Str.open_ str
-            let len = Str.length s
+            let s0 = Str.open_ str
+            let len = Str.length s0
             let newStr = Str.create len
+            // Str.create can trigger GC, so reopen from the tagged root before reading.
+            let s = Str.open_ str
             for i = 0 to int len - 1 do
                 let ch = Str.get s (int64 i)
                 Str.set newStr (int64 i) (if ch >= 97L && ch <= 122L then ch - 32L else ch)
@@ -2784,9 +2859,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         define "method_str_toLowerCase" <@ fun (str: Val) ->
-            let s = Str.open_ str
-            let len = Str.length s
+            let s0 = Str.open_ str
+            let len = Str.length s0
             let newStr = Str.create len
+            // Str.create can trigger GC, so reopen from the tagged root before reading.
+            let s = Str.open_ str
             for i = 0 to int len - 1 do
                 let ch = Str.get s (int64 i)
                 Str.set newStr (int64 i) (if ch >= 65L && ch <= 90L then ch + 32L else ch)
@@ -2823,7 +2900,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.sub s 0L end'
         @>
 
-        define "method_str_startsWith" <@ fun (str: Val) (prefix: int32) ->
+        defineLowLevel "method_str_startsWith" <@ fun (str: Val) (prefix: int32) ->
             let s = Str.open_ str
             let p = Str.open_ prefix
             let len = Str.length s
@@ -2837,7 +2914,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if ok <> 0L then 5 else 4
         @>
 
-        define "method_str_endsWith" <@ fun (str: Val) (suffix: int32) ->
+        defineLowLevel "method_str_endsWith" <@ fun (str: Val) (suffix: int32) ->
             let s = Str.open_ str
             let sf = Str.open_ suffix
             let len = Str.length s
@@ -2852,7 +2929,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if ok <> 0L then 5 else 4
         @>
 
-        define "method_str_includes" <@ fun (str: Val) (search: Val) ->
+        defineLowLevel "method_str_includes" <@ fun (str: Val) (search: Val) ->
             let s = Str.open_ str
             let sr = Str.open_ search
             if Str.find s sr 0L >= 0L then 5 else 4
@@ -3046,6 +3123,91 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let curArr = Arr.open_ newArrOff
                     Arr.set curArr arrIdx lastPiece
                     Arr.finish (Arr.open_ newArrOff)
+        @>
+
+        define "method_str_split_remove_empty" <@ fun (str: Val) (sep: Val) ->
+            let s = Str.open_ str
+            let sp = Str.open_ sep
+            let len = Str.length s
+            let sepLen = Str.length sp
+            if sepLen = 0L then
+                let newArr = Arr.create len
+                let newArrOff = toOffset newArr
+                let totalBytes = 8L + len * 4L
+                let aligned = (totalBytes + 7L) &&& -8L
+                allocPtrSet (newArr + aligned) |> ignore
+                for i = 0 to int len - 1 do
+                    let curArr = Arr.open_ newArrOff
+                    Arr.set curArr (int64 i) (Str.char (Str.get s (int64 i)))
+                Arr.finish (Arr.open_ newArrOff)
+            elif len <= 128L then
+                let newArr = Arr.create len
+                let newArrOff = toOffset newArr
+                let totalBytes = 8L + len * 4L
+                let aligned = (totalBytes + 7L) &&& -8L
+                allocPtrSet (newArr + aligned) |> ignore
+                let mutable segStart = 0L
+                let mutable arrIdx = 0L
+                let mutable splitting = 1L
+                while splitting = 1L do
+                    let idx = Str.find s sp segStart
+                    if idx = -1L then
+                        splitting <- 0L
+                    else
+                        if idx > segStart then
+                            let piece = Str.sub s segStart (idx - segStart)
+                            let curArr = Arr.open_ newArrOff
+                            Arr.set curArr arrIdx piece
+                            arrIdx <- arrIdx + 1L
+                        segStart <- idx + sepLen
+                if len > segStart then
+                    let lastPiece = Str.sub s segStart (len - segStart)
+                    let curArr = Arr.open_ newArrOff
+                    Arr.set curArr arrIdx lastPiece
+                    arrIdx <- arrIdx + 1L
+                let curArr = Arr.open_ newArrOff
+                let mutable fill = arrIdx
+                while fill < len do
+                    Arr.set curArr fill 7
+                    fill <- fill + 1L
+                Arr.setLength curArr arrIdx
+                Arr.finish curArr
+            else
+                let mutable count = 0L
+                let mutable p = 0L
+                let mutable counting = 1L
+                while counting = 1L do
+                    let idx = Str.find s sp p
+                    if idx = -1L then
+                        counting <- 0L
+                    else
+                        if idx > p then count <- count + 1L
+                        p <- idx + sepLen
+                if len > p then count <- count + 1L
+                let newArr = Arr.create count
+                let newArrOff = toOffset newArr
+                let totalBytes = 8L + count * 4L
+                let aligned = (totalBytes + 7L) &&& -8L
+                allocPtrSet (newArr + aligned) |> ignore
+                let mutable segStart = 0L
+                let mutable arrIdx = 0L
+                let mutable splitting = 1L
+                while splitting = 1L do
+                    let idx = Str.find s sp segStart
+                    if idx = -1L then
+                        splitting <- 0L
+                    else
+                        if idx > segStart then
+                            let piece = Str.sub s segStart (idx - segStart)
+                            let curArr = Arr.open_ newArrOff
+                            Arr.set curArr arrIdx piece
+                            arrIdx <- arrIdx + 1L
+                        segStart <- idx + sepLen
+                if len > segStart then
+                    let lastPiece = Str.sub s segStart (len - segStart)
+                    let curArr = Arr.open_ newArrOff
+                    Arr.set curArr arrIdx lastPiece
+                Arr.finish (Arr.open_ newArrOff)
         @>
 
         // String equality: compare byte-by-byte, return tagged bool
@@ -4229,6 +4391,99 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             if (man &&& fracMask) = 0L then 5 else 4
                 else 4
             else 4
+        @>
+
+        define "number_to_int_raw" <@ fun (x: Val) ->
+            let tag = x &&& 7
+            if tag = 1 then
+                int64 (decodeSmi x)
+            elif tag = 0 && x <> 0 then
+                let absX = toAbsolute x
+                let heapTag = load8i absX
+                if heapTag = 0L then FloatI.toInt (Num.bits absX)
+                else 0L
+            elif x = 5 then 1L
+            else 0L
+        @>
+
+        define "fsharp_float_arith" <@ fun (op: int64) (a: Val) (b: Val) ->
+            let mutable fa = 0x7FF8000000000000L
+            let mutable fb = 0x7FF8000000000000L
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            if tagA = 1 then
+                fa <- FloatI.fromInt (int64 (decodeSmi a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                if load8i absA = 0L then fa <- Num.bits absA
+            elif a = 5 then
+                fa <- FloatI.fromInt 1L
+            elif a = 4 || a = 2 then
+                fa <- FloatI.fromInt 0L
+            if tagB = 1 then
+                fb <- FloatI.fromInt (int64 (decodeSmi b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                if load8i absB = 0L then fb <- Num.bits absB
+            elif b = 5 then
+                fb <- FloatI.fromInt 1L
+            elif b = 4 || b = 2 then
+                fb <- FloatI.fromInt 0L
+            let resultBits =
+                if op = 0L then FloatI.add fa fb
+                elif op = 1L then FloatI.sub fa fb
+                elif op = 2L then FloatI.mul fa fb
+                elif op = 3L then FloatI.div fa fb
+                else
+                    let quotient = FloatI.div fa fb
+                    let truncQ = FloatI.fromInt (FloatI.toInt quotient)
+                    FloatI.sub fa (FloatI.mul truncQ fb)
+            let ri = FloatI.toInt resultBits
+            if FloatI.fromInt ri = resultBits && ri >= -268435456L && ri <= 268435455L then
+                mkSmi (int32 ri)
+            else
+                Num.create resultBits
+        @>
+
+        define "fsharp_float_compare_raw" <@ fun (op: int64) (a: Val) (b: Val) ->
+            let mutable fa = 0x7FF8000000000000L
+            let mutable fb = 0x7FF8000000000000L
+            let tagA = a &&& 7
+            let tagB = b &&& 7
+            if tagA = 1 then
+                fa <- FloatI.fromInt (int64 (decodeSmi a))
+            elif tagA = 0 && a <> 0 then
+                let absA = toAbsolute a
+                if load8i absA = 0L then fa <- Num.bits absA
+            elif a = 5 then
+                fa <- FloatI.fromInt 1L
+            elif a = 4 || a = 2 then
+                fa <- FloatI.fromInt 0L
+            if tagB = 1 then
+                fb <- FloatI.fromInt (int64 (decodeSmi b))
+            elif tagB = 0 && b <> 0 then
+                let absB = toAbsolute b
+                if load8i absB = 0L then fb <- Num.bits absB
+            elif b = 5 then
+                fb <- FloatI.fromInt 1L
+            elif b = 4 || b = 2 then
+                fb <- FloatI.fromInt 0L
+            let expA = (fa >>> 52) &&& 0x7FFL
+            let manA = fa &&& 0x000FFFFFFFFFFFFFL
+            let expB = (fb >>> 52) &&& 0x7FFL
+            let manB = fb &&& 0x000FFFFFFFFFFFFFL
+            if (expA = 0x7FFL && manA <> 0L) || (expB = 0x7FFL && manB <> 0L) then
+                0L
+            else
+                let cmp = FloatI.cmp fa fb
+                if op = 0L then
+                    if cmp < 0L then 1L else 0L
+                elif op = 1L then
+                    if cmp <= 0L then 1L else 0L
+                elif op = 2L then
+                    if cmp > 0L then 1L else 0L
+                else
+                    if cmp >= 0L then 1L else 0L
         @>
 
         define "number_isSafeInteger" <@ fun (x: Val) ->
@@ -10148,6 +10403,12 @@ let tryGet (name: string) : CompiledBuiltin option =
 /// Check if a name is a builtin.
 let isBuiltin (name: string) : bool =
     Map.containsKey name builtinsByName
+
+/// Registered builtins are shared runtime ABI entries. Whole-program optimizer
+/// passes may use explicit metadata such as effect mode, but must not treat a
+/// registered builtin body/name/arity as private F# code.
+let isPinnedRuntimeContract (name: string) : bool =
+    isBuiltin name
 
 /// Get all builtin names
 let getAllNames () : string list =

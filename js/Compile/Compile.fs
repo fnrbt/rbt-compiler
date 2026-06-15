@@ -1010,8 +1010,14 @@ let private validateFuncTableState (phase: string) (entries: (string * int) list
     if not (List.isEmpty missing) then
         failwithf "[%s] unpatched FuncTable entries (%d): %A" phase missing.Length (missing |> List.truncate 12)
 
-/// Compile HL.Expr through full pipeline to machine code
-let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
+/// Compile HL.Expr through full pipeline to machine code using the supplied
+/// optimization contract. Default callers should use the open-world wrapper.
+let compileIRToMachineCodeWithOptimizationContract
+    (optimizationContract: ProgramOptimizationContract)
+    (backend: IBackend)
+    (jit: JitCompiler)
+    (ir: HL.Expr)
+    : nativeint =
     runWithLargeStack (fun () ->
         configureIndirectCallSafety jit
         LowerToLowIR.funcTableBaseAddr <- int64 (Js.Runtime.FuncTable.baseAddress())
@@ -1029,7 +1035,7 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
         let cpsProg = compileModuleToCps prog
         let t1 = sw.ElapsedMilliseconds
         eprintfn "[compile-ir] stage=linearity"
-        let linearProg = Linearity.linearizeProgram cpsProg
+        let linearProg = Linearity.linearizeProgramWithOptimizationContract optimizationContract cpsProg
         let t2 = sw.ElapsedMilliseconds
         match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_LINEARITY_PRETTY") with
         | null | "" -> ()
@@ -1050,7 +1056,7 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
             with ex ->
                 eprintfn "[dump-ir-linearity-pretty] failed: %s" ex.Message
         eprintfn "[compile-ir] stage=lower"
-        let lowProg = LowerToLowIR.lowerProgram linearProg true false
+        let lowProg = LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linearProg true false
         let t3 = sw.ElapsedMilliseconds
         match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_LOWIR") with
         | null | "" -> ()
@@ -1061,6 +1067,19 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
                 eprintfn "[dump-ir-lowir] failed: %s" ex.Message
         eprintfn "[compile-ir] stage=codegen"
         let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+        match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_CODE_PREFIX") with
+        | null | "" -> ()
+        | prefix ->
+            try
+                System.IO.File.WriteAllBytes(prefix + ".bin", code)
+                let lines =
+                    labelOffsets
+                    |> Map.toList
+                    |> List.sortBy snd
+                    |> List.map (fun (name, off) -> sprintf "%08X %s" off name)
+                System.IO.File.WriteAllLines(prefix + ".labels", lines)
+            with ex ->
+                eprintfn "[dump-ir-code] failed: %s" ex.Message
         let t4 = sw.ElapsedMilliseconds
         (match System.Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN") with
          | "*" -> eprintfn "[trace-main] %d bytes (main-pipeline module compile, %d labels)" code.Length labelOffsets.Count
@@ -1090,11 +1109,20 @@ let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) 
         codeBase
     )
 
+/// Compile HL.Expr through full pipeline to machine code
+let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
+    compileIRToMachineCodeWithOptimizationContract ProgramOptimizationContract.openWorld backend jit ir
+
 /// Debug flag: when true, dump LowIR for the next compilation
 let mutable dumpLowIR = false
 
 /// Compile Module (with functions) through full pipeline to machine code
-let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
+let compileProgramToMachineCodeWithOptimizationContract
+    (optimizationContract: ProgramOptimizationContract)
+    (backend: IBackend)
+    (jit: JitCompiler)
+    (prog: HL.Module)
+    : nativeint =
     runWithLargeStack (fun () ->
         configureIndirectCallSafety jit
         // Set up funcTable callbacks and heap base for Linearity closure format
@@ -1118,7 +1146,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
         let t1 = sw.ElapsedMilliseconds
         eprintfn "[compile-main] cps done (counter=%d, delta=%d)" cpsCountAfter (cpsCountAfter - cpsCountBefore)
         eprintfn "[compile-main] stage=linearity"
-        let linearProg = Linearity.linearizeProgram cpsProg
+        let linearProg = Linearity.linearizeProgramWithOptimizationContract optimizationContract cpsProg
         dumpLinearityAwaitResumeMap "main" linearProg
         let t2 = sw.ElapsedMilliseconds
         match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_LINEARITY") with
@@ -1147,7 +1175,7 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
             with ex ->
                 eprintfn "[dump-main-linearity-pretty] failed: %s" ex.Message
         eprintfn "[compile-main] stage=lower"
-        let lowProg = LowerToLowIR.lowerProgram linearProg true false
+        let lowProg = LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linearProg true false
         let t3 = sw.ElapsedMilliseconds
         match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_LOWIR") with
         | null | "" -> ()
@@ -1211,6 +1239,10 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
                 eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in labels" funcName ftIdx
         codeBase
     )
+
+/// Compile Module (with functions) through full pipeline to machine code
+let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
+    compileProgramToMachineCodeWithOptimizationContract ProgramOptimizationContract.openWorld backend jit prog
 
 // ============================================================================
 // Separate Compilation for Escaping Functions
@@ -1599,7 +1631,8 @@ let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
             | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
             | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
-            | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
+            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) ->
@@ -1641,7 +1674,8 @@ let private collectActuallyCalledLowExpr (expr: Low.Expr) : Set<string> =
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
             | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
             | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
-            | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
+            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
@@ -1681,7 +1715,8 @@ let private lowExprNodeCount (expr: Low.Expr) : int =
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
             | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
             | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
-            | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
+            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
             | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
@@ -1725,7 +1760,8 @@ let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
             | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
             | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
-            | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
+            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
@@ -1765,7 +1801,8 @@ let private lowExprJsCalliSamples (expr: Low.Expr) : string list =
             | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b)
             | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
             | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
-            | Low.LetJsNewArray(_, _, b) | Low.LetJsNewObject(_, _, b)
+            | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
+            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
@@ -2606,6 +2643,10 @@ let private compileLowProgramModule (jit: JitCompiler) (prog: Low.Program) =
         registerCodeBlock (int64 codeBase) code.Length labelOffsets
         (codeBase, labelOffsets, code.Length)
     )
+
+let compileLowProgramForTesting (jit: JitCompiler) (prog: Low.Program) : CompiledFuncWithHeap * int =
+    let (codeBase, _, codeLength) = compileLowProgramModule jit prog
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(codeBase), codeLength
 
 /// Lazy compilation callback — called from JIT stub when a deferred function is first invoked
 let mutable private lazyCallCount = 0
@@ -11119,6 +11160,8 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let traceJitExec =
         System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_EXEC") = "1"
+    let traceJitHeap =
+        System.Environment.GetEnvironmentVariable("JS_TRACE_JIT_HEAP") = "1"
     let traceJitExecSummaryOnly =
         match System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_SUMMARY_ONLY") with
         | "1" | "true" | "True" | "TRUE" -> true
@@ -11260,6 +11303,42 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     let perfStart =
         if traceJitExec then Js.Runtime.Builtins.readBuiltinPerfCounters ()
         else Unchecked.defaultof<Js.Runtime.Builtins.BuiltinPerfSnapshot>
+    let gcStart = if traceJitHeap then Js.Runtime.Builtins.gcMinorCount() else 0L
+    let heapTrace labelPrefix =
+        if traceJitHeap then
+            let allocPtr = readCtx(int ContextOffsets.AllocPtr)
+            let allocEnd = readCtx(int ContextOffsets.AllocEnd)
+            let youngFrom = readCtx(int ContextOffsets.YoungFromBase)
+            let youngTo = readCtx(int ContextOffsets.YoungToBase)
+            let oldAlloc = readCtx(int ContextOffsets.OldAllocPtr)
+            let oldEnd = readCtx(int ContextOffsets.OldGenEnd)
+            let rootBase = readCtx(int ContextOffsets.GcRootSpillBase)
+            let rootCount = readCtx(int ContextOffsets.GcRootSpillCount)
+            let gcNow = Js.Runtime.Builtins.gcMinorCount()
+            let gcSite =
+                let siteId = Js.IR.LowCodeGen.getLastGcSiteId()
+                if gcNow > gcStart && siteId <> 0L then
+                    match Js.IR.LowCodeGen.describeGcSite siteId with
+                    | Some desc -> sprintf " site=%d %s" siteId desc
+                    | None -> sprintf " site=%d <unknown>" siteId
+                else
+                    ""
+            eprintfn
+                "[jit-heap] %s %s elapsedMs=%d gcDelta=%d alloc=0x%X end=0x%X remaining=%d youngFrom=0x%X youngTo=0x%X old=0x%X oldEnd=0x%X roots=0x%X/%d%s"
+                labelPrefix
+                label
+                sw.ElapsedMilliseconds
+                (gcNow - gcStart)
+                allocPtr
+                allocEnd
+                (int64 allocEnd - int64 allocPtr)
+                youngFrom
+                youngTo
+                oldAlloc
+                oldEnd
+                rootBase
+                (int64 rootCount)
+                gcSite
     let mutable lastPerf = perfStart
     let twuStart = if traceJitExec then Js.IR.LowCodeGen.getThrowWithUnwindCount() else 0L
     let abortStart = if traceJitExec then Js.IR.LowCodeGen.getTypeErrorAbortCountRaw() else 0L
@@ -11300,6 +11379,7 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     let mutable reportedLongRun = false
     while not (thread.Join(jitExecTraceIntervalMs)) do
         reportedLongRun <- true
+        heapTrace "still-running"
         if traceJitExec then
             let perfNow = Js.Runtime.Builtins.readBuiltinPerfCounters ()
             let dGet = perfNow.ObjGetByName - lastPerf.ObjGetByName
@@ -11385,6 +11465,7 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     if jitException <> null then
         eprintfn "[JIT-CRASH] JIT thread crashed, result defaulted to 0"
     let result = result
+    heapTrace "completed"
     if traceJitExec && (reportedLongRun || sw.ElapsedMilliseconds >= 100L) then
         let perfEnd = Js.Runtime.Builtins.readBuiltinPerfCounters ()
         let twuEnd = Js.IR.LowCodeGen.getThrowWithUnwindCount()

@@ -119,6 +119,79 @@ let movMemDisp32Reg (dst: Reg) (disp: int32) (src: Reg) =
         writeInt32LE arr 3 disp
         arr
 
+/// MOV qword [r64+disp8], sign-extended imm32
+let movMemDisp8Imm32 (dst: Reg) (disp: int8) (imm: int32) =
+    if lo dst = 4 then
+        let arr = Array.zeroCreate<byte> 9
+        arr.[0] <- rex 1 0 0 (hi dst)
+        arr.[1] <- 0xC7uy
+        arr.[2] <- modrm 0b01 0 4
+        arr.[3] <- 0x24uy
+        arr.[4] <- byte disp
+        writeInt32LE arr 5 imm
+        arr
+    else
+        let arr = Array.zeroCreate<byte> 8
+        arr.[0] <- rex 1 0 0 (hi dst)
+        arr.[1] <- 0xC7uy
+        arr.[2] <- modrm 0b01 0 (lo dst)
+        arr.[3] <- byte disp
+        writeInt32LE arr 4 imm
+        arr
+
+/// MOV qword [r64+disp32], sign-extended imm32
+let movMemDisp32Imm32 (dst: Reg) (disp: int32) (imm: int32) =
+    if lo dst = 4 then
+        let arr = Array.zeroCreate<byte> 12
+        arr.[0] <- rex 1 0 0 (hi dst)
+        arr.[1] <- 0xC7uy
+        arr.[2] <- modrm 0b10 0 4
+        arr.[3] <- 0x24uy
+        writeInt32LE arr 4 disp
+        writeInt32LE arr 8 imm
+        arr
+    else
+        let arr = Array.zeroCreate<byte> 11
+        arr.[0] <- rex 1 0 0 (hi dst)
+        arr.[1] <- 0xC7uy
+        arr.[2] <- modrm 0b10 0 (lo dst)
+        writeInt32LE arr 3 disp
+        writeInt32LE arr 7 imm
+        arr
+
+/// MOV dword [r64+disp8], imm32
+let movMemDisp8Imm32_32 (dst: Reg) (disp: int8) (imm: int32) =
+    let rexByte = 0x40uy ||| byte (hi dst)
+    let prefix = if rexByte <> 0x40uy then [| rexByte |] else [||]
+    let modrmSib =
+        if lo dst = 4 then
+            [| modrm 0b01 0 4; 0x24uy; byte disp |]
+        else
+            [| modrm 0b01 0 (lo dst); byte disp |]
+    Array.concat [prefix; [| 0xC7uy |]; modrmSib; System.BitConverter.GetBytes(imm)]
+
+/// MOV dword [r64+disp32], imm32
+let movMemDisp32Imm32_32 (dst: Reg) (disp: int32) (imm: int32) =
+    let rexByte = 0x40uy ||| byte (hi dst)
+    let prefix = if rexByte <> 0x40uy then [| rexByte |] else [||]
+    let modrmSib =
+        if lo dst = 4 then
+            [| modrm 0b10 0 4; 0x24uy |]
+        else
+            [| modrm 0b10 0 (lo dst) |]
+    Array.concat [prefix; [| 0xC7uy |]; modrmSib; System.BitConverter.GetBytes(disp); System.BitConverter.GetBytes(imm)]
+
+/// PUSH sign-extended imm8
+let pushImm8 (imm: int8) =
+    [| 0x6Auy; byte imm |]
+
+/// PUSH sign-extended imm32
+let pushImm32 (imm: int32) =
+    let arr = Array.zeroCreate<byte> 5
+    arr.[0] <- 0x68uy
+    writeInt32LE arr 1 imm
+    arr
+
 /// MOV r64, [r64]
 let movRegMem (dst: Reg) (baseReg: Reg) = regMemOp 0x8Buy 0b00 dst baseReg
 
@@ -299,6 +372,57 @@ let addRegMemDisp8 (dst: Reg) (src: Reg) (disp: int8) =
     [| 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
        0x03uy; 0x40uy + ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy); byte disp |]
 
+/// ADD dword [r64+disp32], imm32.
+let addMemDisp32Imm32_32 (dst: Reg) (disp: int32) (imm: int32) =
+    let r = optRex (enum 0) (enum 0) dst
+    if lo dst = 4 then
+        if r <> 0uy then
+            let arr = Array.zeroCreate<byte> 12
+            arr.[0] <- r
+            arr.[1] <- 0x81uy
+            arr.[2] <- modrm 0b10 0 4
+            arr.[3] <- 0x24uy
+            writeInt32LE arr 4 disp
+            writeInt32LE arr 8 imm
+            arr
+        else
+            let arr = Array.zeroCreate<byte> 11
+            arr.[0] <- 0x81uy
+            arr.[1] <- modrm 0b10 0 4
+            arr.[2] <- 0x24uy
+            writeInt32LE arr 3 disp
+            writeInt32LE arr 7 imm
+            arr
+    else
+        if r <> 0uy then
+            let arr = Array.zeroCreate<byte> 11
+            arr.[0] <- r
+            arr.[1] <- 0x81uy
+            arr.[2] <- modrm 0b10 0 (lo dst)
+            writeInt32LE arr 3 disp
+            writeInt32LE arr 7 imm
+            arr
+        else
+            let arr = Array.zeroCreate<byte> 10
+            arr.[0] <- 0x81uy
+            arr.[1] <- modrm 0b10 0 (lo dst)
+            writeInt32LE arr 2 disp
+            writeInt32LE arr 6 imm
+            arr
+
+/// ADD dword [r64+disp32], sign-extended imm8 when possible, otherwise imm32.
+let addMemDisp32ImmBest32 (dst: Reg) (disp: int32) (imm: int32) =
+    let r = optRex (enum 0) (enum 0) dst
+    if imm >= -128 && imm <= 127 then
+        if lo dst = 4 then
+            if r <> 0uy then [| r; 0x83uy; modrm 0b10 0 4; 0x24uy; yield! System.BitConverter.GetBytes(disp); byte (imm &&& 0xFF) |]
+            else [| 0x83uy; modrm 0b10 0 4; 0x24uy; yield! System.BitConverter.GetBytes(disp); byte (imm &&& 0xFF) |]
+        else
+            if r <> 0uy then [| r; 0x83uy; modrm 0b10 0 (lo dst); yield! System.BitConverter.GetBytes(disp); byte (imm &&& 0xFF) |]
+            else [| 0x83uy; modrm 0b10 0 (lo dst); yield! System.BitConverter.GetBytes(disp); byte (imm &&& 0xFF) |]
+    else
+        addMemDisp32Imm32_32 dst disp imm
+
 // ============================================================================
 // SETcc instructions
 // ============================================================================
@@ -398,6 +522,13 @@ let testRegReg (left: Reg) (right: Reg) = rrOp 0x85uy left right
 let andImm32 (dst: Reg) (imm: int32) =
     Array.append (extOp 0x81uy 4 dst) (System.BitConverter.GetBytes(imm))
 
+/// AND r64, sign-extended imm8 when possible, otherwise imm32.
+let andImmBest (dst: Reg) (imm: int32) =
+    if imm >= -128 && imm <= 127 then
+        Array.append (extOp 0x83uy 4 dst) [| byte (imm &&& 0xFF) |]
+    else
+        andImm32 dst imm
+
 // ============================================================================
 // Shift operations (64-bit, REX.W)
 // ============================================================================
@@ -459,11 +590,23 @@ let xorRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x31uy dst src
 /// SHL r32, CL  (0xD3 /4, 32-bit)
 let shlRegCl32 (dst: Reg) = extOp32 0xD3uy 4 dst
 
+/// SHL r32, imm8  (0xC1 /4, 32-bit)
+let shlRegImm8_32 (dst: Reg) (imm: byte) =
+    Array.append (extOp32 0xC1uy 4 dst) [| imm |]
+
 /// SHR r32, CL  (0xD3 /5, 32-bit, logical)
 let shrRegCl32 (dst: Reg) = extOp32 0xD3uy 5 dst
 
+/// SHR r32, imm8  (0xC1 /5, 32-bit, logical)
+let shrRegImm8_32 (dst: Reg) (imm: byte) =
+    Array.append (extOp32 0xC1uy 5 dst) [| imm |]
+
 /// SAR r32, CL  (0xD3 /7, 32-bit, arithmetic)
 let sarRegCl32 (dst: Reg) = extOp32 0xD3uy 7 dst
+
+/// SAR r32, imm8  (0xC1 /7, 32-bit, arithmetic)
+let sarRegImm8_32 (dst: Reg) (imm: byte) =
+    Array.append (extOp32 0xC1uy 7 dst) [| imm |]
 
 /// CMP r32, r32
 let cmpRegReg32 (dst: Reg) (src: Reg) = rrOp32 0x39uy dst src

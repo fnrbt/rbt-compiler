@@ -107,6 +107,17 @@ module X64 =
         writeInt32LE arr 3 imm
         arr
 
+    /// SUB r64, sign-extended imm8 when possible, otherwise imm32.
+    let subImmBest (dst: Reg) (imm: int32) =
+        if imm >= -128 && imm <= 127 then
+            bytes (fun b ->
+                b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+                b.WriteByte(0x83uy)
+                b.WriteByte(modrm 0b11 5 (Reg.low3 dst))
+                b.WriteByte(byte (imm &&& 0xFF)))
+        else
+            subImm32 dst imm
+
     /// ADD r64, imm32
     let addImm32 (dst: Reg) (imm: int32) =
         let arr = Array.zeroCreate<byte> 7
@@ -115,6 +126,17 @@ module X64 =
         arr.[2] <- modrm 0b11 0 (Reg.low3 dst)
         writeInt32LE arr 3 imm
         arr
+
+    /// ADD r64, sign-extended imm8 when possible, otherwise imm32.
+    let addImmBest (dst: Reg) (imm: int32) =
+        if imm >= -128 && imm <= 127 then
+            bytes (fun b ->
+                b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+                b.WriteByte(0x83uy)
+                b.WriteByte(modrm 0b11 0 (Reg.low3 dst))
+                b.WriteByte(byte (imm &&& 0xFF)))
+        else
+            addImm32 dst imm
 
     /// XOR r64, r64 (useful for zeroing)
     let xorRegReg (dst: Reg) (src: Reg) =
@@ -280,6 +302,17 @@ module X64 =
             b.WriteByte(modrm 0b11 1 (Reg.low3 dst))  // /1 = OR
             b.WriteInt32LE(imm))
 
+    /// OR r64, sign-extended imm8 when possible, otherwise imm32.
+    let orImmBest (dst: Reg) (imm: int32) =
+        if imm >= -128 && imm <= 127 then
+            bytes (fun b ->
+                b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+                b.WriteByte(0x83uy)
+                b.WriteByte(modrm 0b11 1 (Reg.low3 dst))  // /1 = OR
+                b.WriteByte(byte (imm &&& 0xFF)))
+        else
+            orImm32 dst imm
+
     /// CMP r64, imm32
     let cmpImm32 (dst: Reg) (imm: int32) =
         let arr = Array.zeroCreate<byte> 7
@@ -288,6 +321,17 @@ module X64 =
         arr.[2] <- modrm 0b11 7 (Reg.low3 dst)  // /7 = CMP
         writeInt32LE arr 3 imm
         arr
+
+    /// CMP r64, sign-extended imm8 when possible, otherwise imm32.
+    let cmpImmBest (dst: Reg) (imm: int32) =
+        if imm >= -128 && imm <= 127 then
+            bytes (fun b ->
+                b.WriteByte(rex 1 0 0 (Reg.rexBit dst))
+                b.WriteByte(0x83uy)
+                b.WriteByte(modrm 0b11 7 (Reg.low3 dst))  // /7 = CMP
+                b.WriteByte(byte (imm &&& 0xFF)))
+        else
+            cmpImm32 dst imm
 
     /// CMOVE r64, r64 (conditional move if equal/zero)
     let cmove (dst: Reg) (src: Reg) =

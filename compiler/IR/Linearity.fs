@@ -9,6 +9,7 @@ module Js.IR.Linearity
 open Js.IR.Ident
 open Js.IR.CpsConvert
 open Js.IR.FrameState
+open Js.IR.Types
 open System.Threading
 
 // ============================================================================
@@ -271,6 +272,1530 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
 
     | LHalt v ->
         freeValue v
+
+type private LinearFSharpAggregateStats = {
+    ConstructorsRemoved: int64
+    ProjectionsForwarded: int64
+    LengthsForwarded: int64
+    DropsInserted: int64
+}
+
+let private emptyLinearFSharpAggregateStats = {
+    ConstructorsRemoved = 0L
+    ProjectionsForwarded = 0L
+    LengthsForwarded = 0L
+    DropsInserted = 0L
+}
+
+let private addLinearFSharpAggregateStats a b = {
+    ConstructorsRemoved = a.ConstructorsRemoved + b.ConstructorsRemoved
+    ProjectionsForwarded = a.ProjectionsForwarded + b.ProjectionsForwarded
+    LengthsForwarded = a.LengthsForwarded + b.LengthsForwarded
+    DropsInserted = a.DropsInserted + b.DropsInserted
+}
+
+let private linearFSharpAggregateOptimizeEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_FSHARP_AGG") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private shouldTraceLinearFSharpAggregateOptimize () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_FSHARP_AGG_TRACE") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private isFSharpAggregateConstructorName name =
+    name = "fsharp_array_new"
+    || name.StartsWith("fsharp_array_new:", System.StringComparison.Ordinal)
+    || name = "fsharp_tuple_new"
+    || name.StartsWith("fsharp_tuple_new:", System.StringComparison.Ordinal)
+    || name = "fsharp_list_cons"
+    || name.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal)
+    || name = "fsharp_resize_array_new"
+    || name.StartsWith("fsharp_record_new:", System.StringComparison.Ordinal)
+    || name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
+
+type private FreshAggregateUsePlan = {
+    SlotUses: Map<int64, int>
+    Projections: int64
+    Lengths: int64
+}
+
+let private emptyFreshAggregateUsePlan = {
+    SlotUses = Map.empty
+    Projections = 0L
+    Lengths = 0L
+}
+
+let private addFreshAggregateSlotUse slot plan =
+    let count =
+        plan.SlotUses
+        |> Map.tryFind slot
+        |> Option.defaultValue 0
+    { plan with
+        SlotUses = Map.add slot (count + 1) plan.SlotUses
+        Projections = plan.Projections + 1L }
+
+let private addFreshAggregateLengthUse plan =
+    { plan with Lengths = plan.Lengths + 1L }
+
+let private smiConst (n: int) =
+    int64 ((n <<< 3) ||| 1)
+
+let private valueUsesAny aliases = function
+    | LVar id -> Set.contains id aliases
+    | LConst _ -> false
+
+let private valuesUseAny aliases values =
+    values |> List.exists (valueUsesAny aliases)
+
+let private propsUseAny aliases props =
+    props |> List.exists (fun (_, value) -> valueUsesAny aliases value)
+
+let rec private exprMentionsAliases aliases expr =
+    if Set.isEmpty aliases then
+        false
+    else
+        let many values = values |> List.exists (valueUsesAny aliases)
+        match expr with
+        | LLetVal(var, value, body) ->
+            valueUsesAny aliases value
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LLetPrim(var, _, args, body) ->
+            many args
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LLetDup(var1, var2, source, body) ->
+            valueUsesAny aliases source
+            || exprMentionsAliases (aliases |> Set.remove var1 |> Set.remove var2) body
+        | LDrop(var, body) ->
+            Set.contains var aliases
+            || exprMentionsAliases aliases body
+        | LLetLoad(var, _, ptr, body) ->
+            valueUsesAny aliases ptr
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LStore(_, ptr, value, body) ->
+            valueUsesAny aliases ptr
+            || valueUsesAny aliases value
+            || exprMentionsAliases aliases body
+        | LLetAllocBox(var, initial, body) ->
+            valueUsesAny aliases initial
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LLetLoadBox(var, box, body) ->
+            valueUsesAny aliases box
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LStoreBox(box, value, body) ->
+            valueUsesAny aliases box
+            || valueUsesAny aliases value
+            || exprMentionsAliases aliases body
+        | LLetMakeClosure(var, _, captures, body) ->
+            many captures
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LLetEnvGet(var, env, _, body) ->
+            Set.contains env aliases
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LLetJsPropGet(var, obj, _, body) ->
+            valueUsesAny aliases obj
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LJsPropSet(obj, _, value, body) ->
+            valueUsesAny aliases obj
+            || valueUsesAny aliases value
+            || exprMentionsAliases aliases body
+        | LLetJsPropGetDyn(var, obj, key, body)
+        | LLetJsArrayGet(var, obj, key, body) ->
+            valueUsesAny aliases obj
+            || valueUsesAny aliases key
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LJsPropSetDyn(obj, key, value, body)
+        | LJsArraySet(obj, key, value, body) ->
+            valueUsesAny aliases obj
+            || valueUsesAny aliases key
+            || valueUsesAny aliases value
+            || exprMentionsAliases aliases body
+        | LLetJsNewArray(var, elems, body) ->
+            many elems
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LLetJsNewObject(var, props, body) ->
+            propsUseAny aliases props
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LLetFuncAddr(var, _, body) ->
+            exprMentionsAliases (Set.remove var aliases) body
+        | LLetICGet(var, obj, _, _, body) ->
+            valueUsesAny aliases obj
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+            valueUsesAny aliases promise
+            || Set.contains asyncPromise aliases
+            || Set.contains resumeCont aliases
+            || exprMentionsAliases (Set.remove var aliases) resumeBody
+        | LLetCont(name, pars, _, contBody, body) ->
+            let aliasesForCont =
+                pars
+                |> List.fold (fun acc p -> Set.remove p acc) aliases
+                |> Set.remove name
+            let aliasesForBody = Set.remove name aliases
+            exprMentionsAliases aliasesForCont contBody
+            || exprMentionsAliases aliasesForBody body
+        | LAppCont(cont, args) ->
+            Set.contains cont aliases || many args
+        | LIf(cond, thn, els) ->
+            valueUsesAny aliases cond
+            || exprMentionsAliases aliases thn
+            || exprMentionsAliases aliases els
+        | LCall(var, func, args, body) ->
+            Set.contains func aliases
+            || many args
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LCallIndirect(var, addr, args, body) ->
+            valueUsesAny aliases addr
+            || many args
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LClosureCall(var, closure, args, body) ->
+            valueUsesAny aliases closure
+            || many args
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LTry(body, catches, catchAll) ->
+            exprMentionsAliases aliases body
+            || (catches
+                |> List.exists (fun (_, pars, handler) ->
+                    let aliasesForHandler =
+                        pars |> List.fold (fun acc p -> Set.remove p acc) aliases
+                    exprMentionsAliases aliasesForHandler handler))
+            || (catchAll |> Option.exists (exprMentionsAliases aliases))
+        | LThrow(_, payload) ->
+            many payload
+        | LRethrow _ ->
+            false
+        | LHalt value ->
+            valueUsesAny aliases value
+
+let private tryConstNonNegativeSlot elems index =
+    if index >= 0L && index < int64 (List.length elems) then
+        Some index
+    else
+        None
+
+let private tryFreshAggregateProjectionSlot aliases elems prim args =
+    match prim, args with
+    | LBuiltin "fsharp_list_head", [LVar aggregate] when Set.contains aggregate aliases ->
+        tryConstNonNegativeSlot elems 0L
+        |> Option.map (fun slot -> aggregate, slot)
+    | LBuiltin "fsharp_list_tail", [LVar aggregate] when Set.contains aggregate aliases ->
+        tryConstNonNegativeSlot elems 1L
+        |> Option.map (fun slot -> aggregate, slot)
+    | LBuiltin "fsharp_union_tag", [LVar aggregate] when Set.contains aggregate aliases ->
+        tryConstNonNegativeSlot elems 0L
+        |> Option.map (fun slot -> aggregate, slot)
+    | LBuiltin ("fsharp_compact_field_get" | "fsharp_compact_field_get_smi" | "fsharp_private_field_get_smi" | "fsharp_private_field_get_smi_unchecked" | "fsharp_private_immutable_field_get" | "fsharp_private_immutable_field_get_smi"), [LVar aggregate; LConst index]
+    | LBuiltin "arr_get_index", [LVar aggregate; LConst index] when Set.contains aggregate aliases ->
+        tryConstNonNegativeSlot elems index
+        |> Option.map (fun slot -> aggregate, slot)
+    | _ ->
+        None
+
+let private tryFreshAggregateLengthRead aliases prim args =
+    match prim, args with
+    | LBuiltin "arr_len_smi", [LVar aggregate] when Set.contains aggregate aliases -> Some aggregate
+    | _ -> None
+
+let private aggregatePlanIsLinearSafe elems plan =
+    let elemVars =
+        elems
+        |> List.choose (function LVar id -> Some id | LConst _ -> None)
+    let distinctElemVars = elemVars.Length = (elemVars |> Set.ofList |> Set.count)
+    distinctElemVars
+    && (plan.SlotUses
+        |> Map.forall (fun slot count ->
+            match List.tryItem (int slot) elems with
+            | Some (LConst _) -> true
+            | Some (LVar _) -> count <= 1
+            | None -> false))
+
+let private aggregatePlanDroppedVarCount elems plan =
+    elems
+    |> List.mapi (fun i value -> int64 i, value)
+    |> List.sumBy (fun (slot, value) ->
+        if Map.containsKey slot plan.SlotUses then
+            0L
+        else
+            match value with
+            | LVar _ -> 1L
+            | LConst _ -> 0L)
+
+let private aggregatePlanIsProfitable elems plan =
+    let forwarded = plan.Projections + plan.Lengths
+    let droppedVars = aggregatePlanDroppedVarCount elems plan
+    forwarded > 0L && forwarded >= droppedVars
+
+let private optimizeLinearFSharpAggregates (prog: LProgram) =
+    if not (linearFSharpAggregateOptimizeEnabled()) then
+        prog, emptyLinearFSharpAggregateStats
+    else
+        let rec optExpr expr : LExpr * LinearFSharpAggregateStats =
+            match expr with
+            | LLetPrim(var, LBuiltin ctorName, elems, body) when isFSharpAggregateConstructorName ctorName ->
+                match tryEliminateFreshAggregate var elems body with
+                | Some(body', stats) ->
+                    body', { stats with ConstructorsRemoved = stats.ConstructorsRemoved + 1L }
+                | None ->
+                    let body', stats = optExpr body
+                    LLetPrim(var, LBuiltin ctorName, elems, body'), stats
+            | LLetVal(var, value, body) ->
+                let body', stats = optExpr body
+                LLetVal(var, value, body'), stats
+            | LLetPrim(var, prim, args, body) ->
+                let body', stats = optExpr body
+                LLetPrim(var, prim, args, body'), stats
+            | LLetDup(var1, var2, source, body) ->
+                let body', stats = optExpr body
+                LLetDup(var1, var2, source, body'), stats
+            | LDrop(var, body) ->
+                let body', stats = optExpr body
+                LDrop(var, body'), stats
+            | LLetLoad(var, width, ptr, body) ->
+                let body', stats = optExpr body
+                LLetLoad(var, width, ptr, body'), stats
+            | LStore(width, ptr, value, body) ->
+                let body', stats = optExpr body
+                LStore(width, ptr, value, body'), stats
+            | LLetAllocBox(var, initial, body) ->
+                let body', stats = optExpr body
+                LLetAllocBox(var, initial, body'), stats
+            | LLetLoadBox(var, box, body) ->
+                let body', stats = optExpr body
+                LLetLoadBox(var, box, body'), stats
+            | LStoreBox(box, value, body) ->
+                let body', stats = optExpr body
+                LStoreBox(box, value, body'), stats
+            | LLetMakeClosure(var, funcName, captures, body) ->
+                let body', stats = optExpr body
+                LLetMakeClosure(var, funcName, captures, body'), stats
+            | LLetEnvGet(var, env, slot, body) ->
+                let body', stats = optExpr body
+                LLetEnvGet(var, env, slot, body'), stats
+            | LLetJsPropGet(var, obj, prop, body) ->
+                let body', stats = optExpr body
+                LLetJsPropGet(var, obj, prop, body'), stats
+            | LJsPropSet(obj, prop, value, body) ->
+                let body', stats = optExpr body
+                LJsPropSet(obj, prop, value, body'), stats
+            | LLetJsPropGetDyn(var, obj, key, body) ->
+                let body', stats = optExpr body
+                LLetJsPropGetDyn(var, obj, key, body'), stats
+            | LJsPropSetDyn(obj, key, value, body) ->
+                let body', stats = optExpr body
+                LJsPropSetDyn(obj, key, value, body'), stats
+            | LLetJsArrayGet(var, arr, idx, body) ->
+                let body', stats = optExpr body
+                LLetJsArrayGet(var, arr, idx, body'), stats
+            | LJsArraySet(arr, idx, value, body) ->
+                let body', stats = optExpr body
+                LJsArraySet(arr, idx, value, body'), stats
+            | LLetJsNewArray(var, elems, body) ->
+                let body', stats = optExpr body
+                LLetJsNewArray(var, elems, body'), stats
+            | LLetJsNewObject(var, props, body) ->
+                let body', stats = optExpr body
+                LLetJsNewObject(var, props, body'), stats
+            | LLetFuncAddr(var, funcName, body) ->
+                let body', stats = optExpr body
+                LLetFuncAddr(var, funcName, body'), stats
+            | LLetICGet(var, obj, propHash, icDataAddr, body) ->
+                let body', stats = optExpr body
+                LLetICGet(var, obj, propHash, icDataAddr, body'), stats
+            | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+                let resumeBody', stats = optExpr resumeBody
+                LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody'), stats
+            | LLetCont(name, pars, kind, contBody, body) ->
+                let contBody', contStats = optExpr contBody
+                let body', bodyStats = optExpr body
+                LLetCont(name, pars, kind, contBody', body'), addLinearFSharpAggregateStats contStats bodyStats
+            | LIf(cond, thn, els) ->
+                let thn', thnStats = optExpr thn
+                let els', elsStats = optExpr els
+                LIf(cond, thn', els'), addLinearFSharpAggregateStats thnStats elsStats
+            | LCall(var, func, args, body) ->
+                let body', stats = optExpr body
+                LCall(var, func, args, body'), stats
+            | LCallIndirect(var, addr, args, body) ->
+                let body', stats = optExpr body
+                LCallIndirect(var, addr, args, body'), stats
+            | LClosureCall(var, closure, args, body) ->
+                let body', stats = optExpr body
+                LClosureCall(var, closure, args, body'), stats
+            | LTry(body, catches, catchAll) ->
+                let body', bodyStats = optExpr body
+                let catches', catchStats =
+                    (([], emptyLinearFSharpAggregateStats), catches)
+                    ||> List.fold (fun (items, stats) (tag, pars, handler) ->
+                        let handler', handlerStats = optExpr handler
+                        (tag, pars, handler') :: items, addLinearFSharpAggregateStats stats handlerStats)
+                let catchAll', allStats =
+                    match catchAll with
+                    | Some handler ->
+                        let handler', handlerStats = optExpr handler
+                        Some handler', handlerStats
+                    | None ->
+                        None, emptyLinearFSharpAggregateStats
+                LTry(body', List.rev catches', catchAll'),
+                    addLinearFSharpAggregateStats bodyStats (addLinearFSharpAggregateStats catchStats allStats)
+            | LAppCont _
+            | LThrow _
+            | LRethrow _
+            | LHalt _ ->
+                expr, emptyLinearFSharpAggregateStats
+
+        and tryAnalyzeFreshAggregate aliases elems plan expr =
+            if Set.isEmpty aliases then
+                Some plan
+            else
+                match expr with
+                | LLetVal(alias, LVar source, body) when Set.contains source aliases ->
+                    let aliases' = aliases |> Set.remove source |> Set.add alias
+                    tryAnalyzeFreshAggregate aliases' elems plan body
+                | LLetVal(alias, value, body) ->
+                    if Set.contains alias aliases || valueUsesAny aliases value then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetDup(alias1, alias2, LVar source, body) when Set.contains source aliases ->
+                    let aliases' =
+                        aliases
+                        |> Set.remove source
+                        |> Set.add alias1
+                        |> Set.add alias2
+                    tryAnalyzeFreshAggregate aliases' elems plan body
+                | LLetDup(alias1, alias2, source, body) ->
+                    if Set.contains alias1 aliases || Set.contains alias2 aliases || valueUsesAny aliases source then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LDrop(alias, body) when Set.contains alias aliases ->
+                    tryAnalyzeFreshAggregate (Set.remove alias aliases) elems plan body
+                | LDrop(_, body) ->
+                    tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetPrim(var, prim, args, body) ->
+                    match tryFreshAggregateProjectionSlot aliases elems prim args with
+                    | Some(aggregate, slot) ->
+                        tryAnalyzeFreshAggregate (Set.remove aggregate aliases) elems (addFreshAggregateSlotUse slot plan) body
+                    | None ->
+                        match tryFreshAggregateLengthRead aliases prim args with
+                        | Some aggregate ->
+                            tryAnalyzeFreshAggregate (Set.remove aggregate aliases) elems (addFreshAggregateLengthUse plan) body
+                        | None ->
+                            if Set.contains var aliases || valuesUseAny aliases args then None
+                            else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetLoad(var, _, ptr, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases ptr then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LStore(_, ptr, value, body) ->
+                    if valueUsesAny aliases ptr || valueUsesAny aliases value then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetAllocBox(var, initial, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases initial then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetLoadBox(var, box, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases box then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LStoreBox(box, value, body) ->
+                    if valueUsesAny aliases box || valueUsesAny aliases value then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetMakeClosure(var, _, captures, body) ->
+                    if Set.contains var aliases || valuesUseAny aliases captures then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetEnvGet(var, env, _, body) ->
+                    if Set.contains var aliases || Set.contains env aliases then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetJsPropGet(var, obj, _, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases obj then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LJsPropSet(obj, _, value, body) ->
+                    if valueUsesAny aliases obj || valueUsesAny aliases value then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetJsPropGetDyn(var, obj, key, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases obj || valueUsesAny aliases key then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LJsPropSetDyn(obj, key, value, body) ->
+                    if valueUsesAny aliases obj || valueUsesAny aliases key || valueUsesAny aliases value then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetJsArrayGet(var, arr, idx, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases arr || valueUsesAny aliases idx then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LJsArraySet(arr, idx, value, body) ->
+                    if valueUsesAny aliases arr || valueUsesAny aliases idx || valueUsesAny aliases value then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetJsNewArray(var, arrayElems, body) ->
+                    if Set.contains var aliases || valuesUseAny aliases arrayElems then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetJsNewObject(var, props, body) ->
+                    if Set.contains var aliases || propsUseAny aliases props then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetFuncAddr(var, _, body) ->
+                    if Set.contains var aliases then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetICGet(var, obj, _, _, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases obj then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+                    if Set.contains var aliases || valueUsesAny aliases promise || Set.contains asyncPromise aliases || Set.contains resumeCont aliases || exprMentionsAliases aliases resumeBody then None
+                    else Some plan
+                | LCall(var, func, args, body) ->
+                    if Set.contains var aliases || Set.contains func aliases || valuesUseAny aliases args then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LCallIndirect(var, addr, args, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases addr || valuesUseAny aliases args then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LClosureCall(var, closure, args, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases closure || valuesUseAny aliases args then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LLetCont _
+                | LIf _
+                | LTry _
+                | LAppCont _
+                | LThrow _
+                | LRethrow _
+                | LHalt _ ->
+                    if exprMentionsAliases aliases expr then None else Some plan
+
+        and rewriteFreshAggregateUses aliases elems expr =
+            if Set.isEmpty aliases then
+                optExpr expr
+            else
+                match expr with
+                | LLetVal(alias, LVar source, body) when Set.contains source aliases ->
+                    let aliases' = aliases |> Set.remove source |> Set.add alias
+                    rewriteFreshAggregateUses aliases' elems body
+                | LLetVal(var, value, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetVal(var, value, body'), stats
+                | LLetDup(alias1, alias2, LVar source, body) when Set.contains source aliases ->
+                    let aliases' =
+                        aliases
+                        |> Set.remove source
+                        |> Set.add alias1
+                        |> Set.add alias2
+                    rewriteFreshAggregateUses aliases' elems body
+                | LLetDup(var1, var2, source, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetDup(var1, var2, source, body'), stats
+                | LDrop(alias, body) when Set.contains alias aliases ->
+                    rewriteFreshAggregateUses (Set.remove alias aliases) elems body
+                | LDrop(var, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LDrop(var, body'), stats
+                | LLetPrim(var, prim, args, body) ->
+                    match tryFreshAggregateProjectionSlot aliases elems prim args with
+                    | Some(aggregate, slot) ->
+                        let body', stats = rewriteFreshAggregateUses (Set.remove aggregate aliases) elems body
+                        let value = List.item (int slot) elems
+                        LLetVal(var, value, body'),
+                            { stats with ProjectionsForwarded = stats.ProjectionsForwarded + 1L }
+                    | None ->
+                        match tryFreshAggregateLengthRead aliases prim args with
+                        | Some aggregate ->
+                            let body', stats = rewriteFreshAggregateUses (Set.remove aggregate aliases) elems body
+                            LLetVal(var, LConst(smiConst elems.Length), body'),
+                                { stats with LengthsForwarded = stats.LengthsForwarded + 1L }
+                        | None ->
+                            let body', stats = rewriteFreshAggregateUses aliases elems body
+                            LLetPrim(var, prim, args, body'), stats
+                | LLetLoad(var, width, ptr, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetLoad(var, width, ptr, body'), stats
+                | LStore(width, ptr, value, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LStore(width, ptr, value, body'), stats
+                | LLetAllocBox(var, initial, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetAllocBox(var, initial, body'), stats
+                | LLetLoadBox(var, box, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetLoadBox(var, box, body'), stats
+                | LStoreBox(box, value, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LStoreBox(box, value, body'), stats
+                | LLetMakeClosure(var, funcName, captures, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetMakeClosure(var, funcName, captures, body'), stats
+                | LLetEnvGet(var, env, slot, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetEnvGet(var, env, slot, body'), stats
+                | LLetJsPropGet(var, obj, prop, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetJsPropGet(var, obj, prop, body'), stats
+                | LJsPropSet(obj, prop, value, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LJsPropSet(obj, prop, value, body'), stats
+                | LLetJsPropGetDyn(var, obj, key, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetJsPropGetDyn(var, obj, key, body'), stats
+                | LJsPropSetDyn(obj, key, value, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LJsPropSetDyn(obj, key, value, body'), stats
+                | LLetJsArrayGet(var, arr, idx, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetJsArrayGet(var, arr, idx, body'), stats
+                | LJsArraySet(arr, idx, value, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LJsArraySet(arr, idx, value, body'), stats
+                | LLetJsNewArray(var, arrayElems, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetJsNewArray(var, arrayElems, body'), stats
+                | LLetJsNewObject(var, props, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetJsNewObject(var, props, body'), stats
+                | LLetFuncAddr(var, funcName, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetFuncAddr(var, funcName, body'), stats
+                | LLetICGet(var, obj, propHash, icDataAddr, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LLetICGet(var, obj, propHash, icDataAddr, body'), stats
+                | LCall(var, func, args, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LCall(var, func, args, body'), stats
+                | LCallIndirect(var, addr, args, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LCallIndirect(var, addr, args, body'), stats
+                | LClosureCall(var, closure, args, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LClosureCall(var, closure, args, body'), stats
+                | _ ->
+                    if exprMentionsAliases aliases expr then
+                        failwith "unexpected escaping use while rewriting fresh F# aggregate"
+                    else
+                        optExpr expr
+
+        and tryEliminateFreshAggregate aggregate elems body =
+            let aliases = Set.singleton aggregate
+            match tryAnalyzeFreshAggregate aliases elems emptyFreshAggregateUsePlan body with
+            | Some plan when aggregatePlanIsLinearSafe elems plan && aggregatePlanIsProfitable elems plan ->
+                let body', stats = rewriteFreshAggregateUses aliases elems body
+                let mutable drops = 0L
+                let bodyWithDrops =
+                    elems
+                    |> List.mapi (fun i value -> int64 i, value)
+                    |> List.foldBack (fun (slot, value) acc ->
+                        if Map.containsKey slot plan.SlotUses then
+                            acc
+                        else
+                            match value with
+                            | LVar id ->
+                                drops <- drops + 1L
+                                LDrop(id, acc)
+                            | LConst _ ->
+                                acc) <| body'
+                Some(bodyWithDrops, { stats with DropsInserted = stats.DropsInserted + drops })
+            | _ ->
+                None
+
+        let functions, functionStats =
+            (([], emptyLinearFSharpAggregateStats), prog.Functions)
+            ||> List.fold (fun (items, stats) f ->
+                let body', bodyStats = optExpr f.Body
+                ({ f with Body = body' } :: items, addLinearFSharpAggregateStats stats bodyStats))
+        let main, mainStats = optExpr prog.Main
+        { Functions = List.rev functions; Main = main },
+            addLinearFSharpAggregateStats functionStats mainStats
+
+type private LinearFunctionInlineStats = {
+    Candidates: int64
+    CallsInlined: int64
+    Iterations: int64
+}
+
+let private emptyLinearFunctionInlineStats = {
+    Candidates = 0L
+    CallsInlined = 0L
+    Iterations = 0L
+}
+
+let private addLinearFunctionInlineStats a b = {
+    Candidates = a.Candidates + b.Candidates
+    CallsInlined = a.CallsInlined + b.CallsInlined
+    Iterations = a.Iterations + b.Iterations
+}
+
+let private linearFunctionInlineEnabled (contract: ProgramOptimizationContract) =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_INLINE_FUNS") with
+    | "1" | "true" | "TRUE" -> contract.WholeProgram
+    | _ -> false
+
+let private shouldTraceLinearFunctionInline () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_INLINE_FUNS_TRACE") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private linearFunctionInlineMaxNodes () =
+    match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_LINEAR_INLINE_FUN_MAX_NODES")) with
+    | true, n when n > 0 -> n
+    | _ -> 44
+
+let private linearEffectfulFunctionInlineEnabled (contract: ProgramOptimizationContract) =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_INLINE_EFFECTFUL_FUNS") with
+    | "1" | "true" | "TRUE" -> contract.WholeProgram
+    | _ -> false
+
+let private linearEffectfulFunctionInlineMaxNodes () =
+    match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_LINEAR_INLINE_EFFECTFUL_FUN_MAX_NODES")) with
+    | true, n when n > 0 -> n
+    | _ -> 260
+
+let private linearFunctionInlineMaxIterations () =
+    match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_LINEAR_INLINE_FUN_MAX_ITERATIONS")) with
+    | true, n when n > 0 -> n
+    | _ -> 3
+
+let mutable private linearFunctionInlineFreshNamespace = 2000000
+
+let private linearFunctionInlineFreshName name =
+    (name, System.Threading.Interlocked.Increment(&linearFunctionInlineFreshNamespace))
+
+let rec private linearInlineNodeCount expr =
+    match expr with
+    | LLetVal(_, _, body)
+    | LLetPrim(_, _, _, body)
+    | LLetDup(_, _, _, body)
+    | LDrop(_, body)
+    | LLetLoad(_, _, _, body)
+    | LStore(_, _, _, body)
+    | LLetAllocBox(_, _, body)
+    | LLetLoadBox(_, _, body)
+    | LStoreBox(_, _, body)
+    | LLetMakeClosure(_, _, _, body)
+    | LLetEnvGet(_, _, _, body)
+    | LLetJsPropGet(_, _, _, body)
+    | LJsPropSet(_, _, _, body)
+    | LLetJsPropGetDyn(_, _, _, body)
+    | LJsPropSetDyn(_, _, _, body)
+    | LLetJsArrayGet(_, _, _, body)
+    | LJsArraySet(_, _, _, body)
+    | LLetJsNewArray(_, _, body)
+    | LLetJsNewObject(_, _, body)
+    | LLetFuncAddr(_, _, body)
+    | LLetICGet(_, _, _, _, body)
+    | LLetAwait(_, _, _, _, body)
+    | LCall(_, _, _, body)
+    | LCallIndirect(_, _, _, body)
+    | LClosureCall(_, _, _, body) ->
+        1 + linearInlineNodeCount body
+    | LLetCont(_, _, _, contBody, body) ->
+        1 + linearInlineNodeCount contBody + linearInlineNodeCount body
+    | LIf(_, thn, els) ->
+        1 + linearInlineNodeCount thn + linearInlineNodeCount els
+    | LTry(body, catches, catchAll) ->
+        1
+        + linearInlineNodeCount body
+        + (catches |> List.sumBy (fun (_, _, handler) -> linearInlineNodeCount handler))
+        + (catchAll |> Option.map linearInlineNodeCount |> Option.defaultValue 0)
+    | LAppCont _
+    | LThrow _
+    | LRethrow _
+    | LHalt _ ->
+        1
+
+let rec private linearInlineHaltCount expr =
+    match expr with
+    | LLetVal(_, _, body)
+    | LLetPrim(_, _, _, body)
+    | LLetDup(_, _, _, body)
+    | LDrop(_, body)
+    | LLetLoad(_, _, _, body)
+    | LStore(_, _, _, body)
+    | LLetAllocBox(_, _, body)
+    | LLetLoadBox(_, _, body)
+    | LStoreBox(_, _, body)
+    | LLetMakeClosure(_, _, _, body)
+    | LLetEnvGet(_, _, _, body)
+    | LLetJsPropGet(_, _, _, body)
+    | LJsPropSet(_, _, _, body)
+    | LLetJsPropGetDyn(_, _, _, body)
+    | LJsPropSetDyn(_, _, _, body)
+    | LLetJsArrayGet(_, _, _, body)
+    | LJsArraySet(_, _, _, body)
+    | LLetJsNewArray(_, _, body)
+    | LLetJsNewObject(_, _, body)
+    | LLetFuncAddr(_, _, body)
+    | LLetICGet(_, _, _, _, body)
+    | LLetAwait(_, _, _, _, body)
+    | LCall(_, _, _, body)
+    | LCallIndirect(_, _, _, body)
+    | LClosureCall(_, _, _, body) ->
+        linearInlineHaltCount body
+    | LLetCont(_, _, _, contBody, body) ->
+        linearInlineHaltCount contBody + linearInlineHaltCount body
+    | LIf(_, thn, els) ->
+        linearInlineHaltCount thn + linearInlineHaltCount els
+    | LTry(body, catches, catchAll) ->
+        linearInlineHaltCount body
+        + (catches |> List.sumBy (fun (_, _, handler) -> linearInlineHaltCount handler))
+        + (catchAll |> Option.map linearInlineHaltCount |> Option.defaultValue 0)
+    | LHalt _ -> 1
+    | LAppCont _
+    | LThrow _
+    | LRethrow _ ->
+        0
+
+let private isLinearInlinePureBuiltin =
+    function
+    | "arr_get_index"
+    | "arr_len_smi"
+    | "fsharp_list_head"
+    | "fsharp_list_tail"
+    | "fsharp_union_tag"
+    | "fsharp_private_union_tag"
+    | "fsharp_compact_field_get"
+    | "fsharp_compact_field_get_smi"
+    | "fsharp_private_immutable_field_get"
+    | "fsharp_private_immutable_field_get_smi"
+    | "fsharp_private_field_get_smi_unchecked"
+    | "fsharp_private_field_get_smi"
+    | "js_string_char_code_at"
+    | "js_string_length_value"
+    | "fsharp_string_char_code_at"
+    | "fsharp_string_char_code_at_unchecked"
+    | "fsharp_string_index_of_char"
+    | "fsharp_string_eq_lower_lit"
+    | "fsharp_string_eq_lit"
+    | "fsharp_string_eq_lit_value"
+    | "fsharp_string_starts_with"
+    | "fsharp_string_starts_with_lower_lit"
+    | "fsharp_string_ends_with"
+    | "fsharp_string_ends_with_lower_lit"
+    | "fsharp_string_length_value"
+    | "fsharp_string_length_unchecked_value"
+    | "str_eq" -> true
+    | name when name.StartsWith("fsharp_static_string_string_map_tryfind:", System.StringComparison.Ordinal) -> true
+    | _ -> false
+
+let private isLinearInlinePurePrim =
+    function
+    | LOp _
+    | LJsOp _
+    | LIntrinsic _ -> true
+    | LBuiltin name -> isLinearInlinePureBuiltin name
+
+let rec private linearInlineHasDisallowed allowEffects self expr =
+    match expr with
+    | LLetVal(_, _, body)
+    | LLetDup(_, _, _, body)
+    | LDrop(_, body) ->
+        linearInlineHasDisallowed allowEffects self body
+    | LLetPrim(_, prim, _, body) ->
+        (not allowEffects && not (isLinearInlinePurePrim prim))
+        || linearInlineHasDisallowed allowEffects self body
+    | LCall(_, func, _, body) ->
+        func = self
+        || (not allowEffects)
+        || linearInlineHasDisallowed allowEffects self body
+    | LIf(_, thn, els) ->
+        linearInlineHasDisallowed allowEffects self thn || linearInlineHasDisallowed allowEffects self els
+    | LHalt _ ->
+        false
+    | LLetLoad(_, _, _, body)
+    | LStore(_, _, _, body)
+    | LLetAllocBox(_, _, body)
+    | LLetLoadBox(_, _, body)
+    | LStoreBox(_, _, body)
+    | LLetJsPropGet(_, _, _, body)
+    | LJsPropSet(_, _, _, body)
+    | LLetJsPropGetDyn(_, _, _, body)
+    | LJsPropSetDyn(_, _, _, body)
+    | LLetJsArrayGet(_, _, _, body)
+    | LJsArraySet(_, _, _, body)
+    | LLetJsNewArray(_, _, body)
+    | LLetJsNewObject(_, _, body)
+    | LLetICGet(_, _, _, _, body) ->
+        not allowEffects || linearInlineHasDisallowed allowEffects self body
+    | LLetCont(_, _, _, contBody, body) ->
+        not allowEffects
+        || linearInlineHasDisallowed allowEffects self contBody
+        || linearInlineHasDisallowed allowEffects self body
+    | LAppCont _ ->
+        not allowEffects
+    | LLetMakeClosure _
+    | LLetEnvGet _
+    | LLetFuncAddr _
+    | LLetAwait _
+    | LCallIndirect _
+    | LClosureCall _
+    | LTry _
+    | LThrow _
+    | LRethrow _ ->
+        true
+
+type private LinearInlineCandidate = {
+    Params: Ident list
+    Body: LExpr
+    HaltCount: int
+}
+
+let private isPinnedLinearFunction (contract: ProgramOptimizationContract) (name: Ident) =
+    let label = Ident.toLabel name
+    contract.IsPinnedFunction label || contract.IsPinnedRuntimeContract label
+
+let private collectLinearInlineCandidates (contract: ProgramOptimizationContract) maxNodes (prog: LProgram) =
+    let allowEffects = linearEffectfulFunctionInlineEnabled contract
+    let maxNodes =
+        if allowEffects then
+            max maxNodes (linearEffectfulFunctionInlineMaxNodes())
+        else
+            maxNodes
+    prog.Functions
+    |> List.choose (fun f ->
+        let nodeCount = linearInlineNodeCount f.Body
+        let haltCount = linearInlineHaltCount f.Body
+        if isPinnedLinearFunction contract f.Name
+           || f.HasEnvParam
+           || f.HasThisParam
+           || f.Params.Length > 5
+           || nodeCount > maxNodes
+           || haltCount = 0
+           || (allowEffects && haltCount <> 1)
+           || linearInlineHasDisallowed allowEffects f.Name f.Body then
+            None
+        else
+            Some(f.Name, { Params = f.Params; Body = f.Body; HaltCount = haltCount }))
+    |> Map.ofList
+
+let private freshenLinearInlineFunction params body =
+    let freshLike id =
+        let id' = linearFunctionInlineFreshName (Ident.name id)
+        FrameState.copy id' id
+        id'
+    let addId oldId newId env = Map.add oldId newId env
+    let addIds oldIds newIds env =
+        (env, List.zip oldIds newIds)
+        ||> List.fold (fun acc (oldId, newId) -> addId oldId newId acc)
+    let substId env id = env |> Map.tryFind id |> Option.defaultValue id
+    let substCont contEnv id = contEnv |> Map.tryFind id |> Option.defaultValue id
+    let substValue env =
+        function
+        | LVar id -> LVar(substId env id)
+        | LConst _ as c -> c
+    let params' = params |> List.map freshLike
+    let env0 = addIds params params' Map.empty
+    let rec go env contEnv =
+        function
+        | LLetVal(v, value, body) ->
+            let v' = freshLike v
+            LLetVal(v', substValue env value, go (addId v v' env) contEnv body)
+        | LLetPrim(v, prim, args, body) ->
+            let v' = freshLike v
+            LLetPrim(v', prim, args |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LLetDup(a, b, source, body) ->
+            let a' = freshLike a
+            let b' = freshLike b
+            LLetDup(a', b', substValue env source, go (addIds [a; b] [a'; b'] env) contEnv body)
+        | LDrop(v, body) ->
+            LDrop(substId env v, go env contEnv body)
+        | LLetLoad(v, width, ptr, body) ->
+            let v' = freshLike v
+            LLetLoad(v', width, substValue env ptr, go (addId v v' env) contEnv body)
+        | LStore(width, ptr, value, body) ->
+            LStore(width, substValue env ptr, substValue env value, go env contEnv body)
+        | LLetAllocBox(v, initial, body) ->
+            let v' = freshLike v
+            LLetAllocBox(v', substValue env initial, go (addId v v' env) contEnv body)
+        | LLetLoadBox(v, box, body) ->
+            let v' = freshLike v
+            LLetLoadBox(v', substValue env box, go (addId v v' env) contEnv body)
+        | LStoreBox(box, value, body) ->
+            LStoreBox(substValue env box, substValue env value, go env contEnv body)
+        | LLetMakeClosure(v, funcName, captures, body) ->
+            let v' = freshLike v
+            LLetMakeClosure(v', substCont contEnv funcName, captures |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LLetEnvGet(v, envId, slot, body) ->
+            let v' = freshLike v
+            LLetEnvGet(v', substId env envId, slot, go (addId v v' env) contEnv body)
+        | LLetJsPropGet(v, obj, prop, body) ->
+            let v' = freshLike v
+            LLetJsPropGet(v', substValue env obj, prop, go (addId v v' env) contEnv body)
+        | LJsPropSet(obj, prop, value, body) ->
+            LJsPropSet(substValue env obj, prop, substValue env value, go env contEnv body)
+        | LLetJsPropGetDyn(v, obj, key, body) ->
+            let v' = freshLike v
+            LLetJsPropGetDyn(v', substValue env obj, substValue env key, go (addId v v' env) contEnv body)
+        | LJsPropSetDyn(obj, key, value, body) ->
+            LJsPropSetDyn(substValue env obj, substValue env key, substValue env value, go env contEnv body)
+        | LLetJsArrayGet(v, arr, idx, body) ->
+            let v' = freshLike v
+            LLetJsArrayGet(v', substValue env arr, substValue env idx, go (addId v v' env) contEnv body)
+        | LJsArraySet(arr, idx, value, body) ->
+            LJsArraySet(substValue env arr, substValue env idx, substValue env value, go env contEnv body)
+        | LLetJsNewArray(v, elems, body) ->
+            let v' = freshLike v
+            LLetJsNewArray(v', elems |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LLetJsNewObject(v, props, body) ->
+            let v' = freshLike v
+            LLetJsNewObject(v', props |> List.map (fun (name, value) -> name, substValue env value), go (addId v v' env) contEnv body)
+        | LLetFuncAddr(v, funcName, body) ->
+            let v' = freshLike v
+            LLetFuncAddr(v', substCont contEnv funcName, go (addId v v' env) contEnv body)
+        | LLetICGet(v, obj, propHash, icDataAddr, body) ->
+            let v' = freshLike v
+            LLetICGet(v', substValue env obj, propHash, icDataAddr, go (addId v v' env) contEnv body)
+        | LLetAwait(v, promise, asyncPromise, resumeCont, body) ->
+            let v' = freshLike v
+            LLetAwait(v', substValue env promise, substId env asyncPromise, substId env resumeCont, go (addId v v' env) contEnv body)
+        | LCall(v, func, args, body) ->
+            let v' = freshLike v
+            LCall(v', substCont contEnv func, args |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LCallIndirect(v, addr, args, body) ->
+            let v' = freshLike v
+            LCallIndirect(v', substValue env addr, args |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LClosureCall(v, closure, args, body) ->
+            let v' = freshLike v
+            LClosureCall(v', substValue env closure, args |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LIf(cond, thn, els) ->
+            LIf(substValue env cond, go env contEnv thn, go env contEnv els)
+        | LTry(body, catches, catchAll) ->
+            let catches' =
+                catches
+                |> List.map (fun (tag, pars, handler) ->
+                    let pars' = pars |> List.map freshLike
+                    tag, pars', go (addIds pars pars' env) contEnv handler)
+            LTry(go env contEnv body, catches', catchAll |> Option.map (go env contEnv))
+        | LLetCont(name, pars, kind, contBody, body) ->
+            let name' = freshLike name
+            let pars' = pars |> List.map freshLike
+            let contEnv' = Map.add name name' contEnv
+            LLetCont(name', pars', kind, go (addIds pars pars' env) contEnv' contBody, go env contEnv' body)
+        | LAppCont(cont, args) ->
+            LAppCont(substCont contEnv cont, args |> List.map (substValue env))
+        | LThrow(tag, payload) ->
+            LThrow(tag, payload |> List.map (substValue env))
+        | LRethrow depth ->
+            LRethrow depth
+        | LHalt value ->
+            LHalt(substValue env value)
+    params', go env0 Map.empty body
+
+let private bindLinearInlineArgs (pars: Ident list) (args: LValue list) body =
+    (List.zip pars args, body)
+    ||> List.foldBack (fun (p, arg) acc -> LLetVal(p, arg, acc))
+
+let private replaceLinearInlineHaltsWithCont cont expr =
+    let rec go =
+        function
+        | LHalt value ->
+            LAppCont(cont, [value])
+        | LLetVal(v, value, body) -> LLetVal(v, value, go body)
+        | LLetPrim(v, prim, args, body) -> LLetPrim(v, prim, args, go body)
+        | LLetDup(a, b, source, body) -> LLetDup(a, b, source, go body)
+        | LDrop(v, body) -> LDrop(v, go body)
+        | LLetLoad(v, width, ptr, body) -> LLetLoad(v, width, ptr, go body)
+        | LStore(width, ptr, value, body) -> LStore(width, ptr, value, go body)
+        | LLetAllocBox(v, initial, body) -> LLetAllocBox(v, initial, go body)
+        | LLetLoadBox(v, box, body) -> LLetLoadBox(v, box, go body)
+        | LStoreBox(box, value, body) -> LStoreBox(box, value, go body)
+        | LLetMakeClosure(v, funcName, captures, body) -> LLetMakeClosure(v, funcName, captures, go body)
+        | LLetEnvGet(v, env, slot, body) -> LLetEnvGet(v, env, slot, go body)
+        | LLetJsPropGet(v, obj, prop, body) -> LLetJsPropGet(v, obj, prop, go body)
+        | LJsPropSet(obj, prop, value, body) -> LJsPropSet(obj, prop, value, go body)
+        | LLetJsPropGetDyn(v, obj, key, body) -> LLetJsPropGetDyn(v, obj, key, go body)
+        | LJsPropSetDyn(obj, key, value, body) -> LJsPropSetDyn(obj, key, value, go body)
+        | LLetJsArrayGet(v, arr, idx, body) -> LLetJsArrayGet(v, arr, idx, go body)
+        | LJsArraySet(arr, idx, value, body) -> LJsArraySet(arr, idx, value, go body)
+        | LLetJsNewArray(v, elems, body) -> LLetJsNewArray(v, elems, go body)
+        | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, go body)
+        | LLetFuncAddr(v, funcName, body) -> LLetFuncAddr(v, funcName, go body)
+        | LLetICGet(v, obj, propHash, icDataAddr, body) -> LLetICGet(v, obj, propHash, icDataAddr, go body)
+        | LLetAwait(v, promise, asyncPromise, resumeCont, body) -> LLetAwait(v, promise, asyncPromise, resumeCont, go body)
+        | LLetCont(name, pars, kind, contBody, body) -> LLetCont(name, pars, kind, go contBody, go body)
+        | LIf(cond, thn, els) -> LIf(cond, go thn, go els)
+        | LCall(v, func, args, body) -> LCall(v, func, args, go body)
+        | LCallIndirect(v, addr, args, body) -> LCallIndirect(v, addr, args, go body)
+        | LClosureCall(v, closure, args, body) -> LClosureCall(v, closure, args, go body)
+        | LTry(body, catches, catchAll) ->
+            LTry(
+                go body,
+                catches |> List.map (fun (tag, pars, handler) -> tag, pars, go handler),
+                catchAll |> Option.map go)
+        | (LAppCont _
+        | LThrow _
+        | LRethrow _) as expr ->
+            expr
+    go expr
+
+let private inlineLinearFunctionsOnce (contract: ProgramOptimizationContract) (prog: LProgram) =
+    let maxNodes = linearFunctionInlineMaxNodes()
+    let candidates = collectLinearInlineCandidates contract maxNodes prog
+    if Map.isEmpty candidates then
+        prog, { emptyLinearFunctionInlineStats with Candidates = 0L; Iterations = 1L }
+    else
+        let mutable inlinedCalls = 0L
+        let rec rewriteExpr active expr =
+            match expr with
+            | LCall(var, func, args, body) ->
+                let body' = rewriteExpr active body
+                match Map.tryFind func candidates with
+                | Some candidate when candidate.Params.Length = args.Length && not (Set.contains func active) ->
+                    let params', inlinedBody = freshenLinearInlineFunction candidate.Params candidate.Body
+                    let inlinedBody = rewriteExpr (Set.add func active) inlinedBody
+                    let retCont = linearFunctionInlineFreshName "linInlineRet"
+                    let retParam = linearFunctionInlineFreshName (Ident.name var + "Ret")
+                    FrameState.copy retParam var
+                    let contBody = LLetVal(var, LVar retParam, body')
+                    let inlineBody =
+                        if candidate.HaltCount = 1 then
+                            replaceLinearInlineHaltsWithCont retCont inlinedBody
+                        else
+                            replaceLinearInlineHaltsWithCont retCont inlinedBody
+                    inlinedCalls <- inlinedCalls + 1L
+                    bindLinearInlineArgs params' args (LLetCont(retCont, [retParam], OneShot, contBody, inlineBody))
+                | _ ->
+                    LCall(var, func, args, body')
+            | LLetVal(v, value, body) -> LLetVal(v, value, rewriteExpr active body)
+            | LLetPrim(v, prim, args, body) -> LLetPrim(v, prim, args, rewriteExpr active body)
+            | LLetDup(a, b, source, body) -> LLetDup(a, b, source, rewriteExpr active body)
+            | LDrop(v, body) -> LDrop(v, rewriteExpr active body)
+            | LLetLoad(v, width, ptr, body) -> LLetLoad(v, width, ptr, rewriteExpr active body)
+            | LStore(width, ptr, value, body) -> LStore(width, ptr, value, rewriteExpr active body)
+            | LLetAllocBox(v, initial, body) -> LLetAllocBox(v, initial, rewriteExpr active body)
+            | LLetLoadBox(v, box, body) -> LLetLoadBox(v, box, rewriteExpr active body)
+            | LStoreBox(box, value, body) -> LStoreBox(box, value, rewriteExpr active body)
+            | LLetMakeClosure(v, funcName, captures, body) -> LLetMakeClosure(v, funcName, captures, rewriteExpr active body)
+            | LLetEnvGet(v, env, slot, body) -> LLetEnvGet(v, env, slot, rewriteExpr active body)
+            | LLetJsPropGet(v, obj, prop, body) -> LLetJsPropGet(v, obj, prop, rewriteExpr active body)
+            | LJsPropSet(obj, prop, value, body) -> LJsPropSet(obj, prop, value, rewriteExpr active body)
+            | LLetJsPropGetDyn(v, obj, key, body) -> LLetJsPropGetDyn(v, obj, key, rewriteExpr active body)
+            | LJsPropSetDyn(obj, key, value, body) -> LJsPropSetDyn(obj, key, value, rewriteExpr active body)
+            | LLetJsArrayGet(v, arr, idx, body) -> LLetJsArrayGet(v, arr, idx, rewriteExpr active body)
+            | LJsArraySet(arr, idx, value, body) -> LJsArraySet(arr, idx, value, rewriteExpr active body)
+            | LLetJsNewArray(v, elems, body) -> LLetJsNewArray(v, elems, rewriteExpr active body)
+            | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, rewriteExpr active body)
+            | LLetFuncAddr(v, funcName, body) -> LLetFuncAddr(v, funcName, rewriteExpr active body)
+            | LLetICGet(v, obj, propHash, icDataAddr, body) -> LLetICGet(v, obj, propHash, icDataAddr, rewriteExpr active body)
+            | LLetAwait(v, promise, asyncPromise, resumeCont, body) -> LLetAwait(v, promise, asyncPromise, resumeCont, rewriteExpr active body)
+            | LLetCont(name, pars, kind, contBody, body) ->
+                LLetCont(name, pars, kind, rewriteExpr active contBody, rewriteExpr active body)
+            | LIf(cond, thn, els) ->
+                LIf(cond, rewriteExpr active thn, rewriteExpr active els)
+            | LCallIndirect(v, addr, args, body) -> LCallIndirect(v, addr, args, rewriteExpr active body)
+            | LClosureCall(v, closure, args, body) -> LClosureCall(v, closure, args, rewriteExpr active body)
+            | LTry(body, catches, catchAll) ->
+                LTry(
+                    rewriteExpr active body,
+                    catches |> List.map (fun (tag, pars, handler) -> tag, pars, rewriteExpr active handler),
+                    catchAll |> Option.map (rewriteExpr active))
+            | LAppCont _
+            | LThrow _
+            | LRethrow _
+            | LHalt _ ->
+                expr
+
+        let functions =
+            prog.Functions
+            |> List.map (fun f -> { f with Body = rewriteExpr (Set.singleton f.Name) f.Body })
+        let main = rewriteExpr Set.empty prog.Main
+        { Functions = functions; Main = main },
+            { Candidates = int64 candidates.Count; CallsInlined = inlinedCalls; Iterations = 1L }
+
+let private inlineLinearFunctions (contract: ProgramOptimizationContract) (prog: LProgram) =
+    if not (linearFunctionInlineEnabled contract) then
+        prog, emptyLinearFunctionInlineStats
+    else
+        let maxIterations = linearFunctionInlineMaxIterations()
+        let rec loop remaining current stats =
+            if remaining <= 0 then
+                current, stats
+            else
+                let next, iterStats = inlineLinearFunctionsOnce contract current
+                let stats' = addLinearFunctionInlineStats stats iterStats
+                if iterStats.CallsInlined = 0L then
+                    next, stats'
+                else
+                    loop (remaining - 1) next stats'
+        loop maxIterations prog emptyLinearFunctionInlineStats
+
+type private LinearCompactFieldForwardStats = {
+    GetsForwarded: int64
+    GetsCached: int64
+    ValueDupsInserted: int64
+}
+
+let private emptyLinearCompactFieldForwardStats = {
+    GetsForwarded = 0L
+    GetsCached = 0L
+    ValueDupsInserted = 0L
+}
+
+let private linearCompactFieldForwardEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_FIELD_FORWARD") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private shouldTraceLinearCompactFieldForward () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_FIELD_FORWARD_TRACE") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let mutable private linearFieldForwardFreshNamespace = 3000000
+
+let private linearFieldForwardFreshName name =
+    (name, System.Threading.Interlocked.Increment(&linearFieldForwardFreshNamespace))
+
+type private CompactFieldForwardState = {
+    Roots: Map<Ident, Ident>
+    Fields: Map<Ident * int64 * string, LValue>
+}
+
+let private emptyCompactFieldForwardState = {
+    Roots = Map.empty
+    Fields = Map.empty
+}
+
+let private compactFieldRoot state id =
+    let rec loop seen current =
+        match Map.tryFind current state.Roots with
+        | Some next when next <> current && not (Set.contains next seen) ->
+            loop (Set.add current seen) next
+        | _ ->
+            current
+    loop Set.empty id
+
+let private bindCompactAlias source alias state =
+    let root = compactFieldRoot state source
+    { state with Roots = Map.add alias root state.Roots }
+
+let private bindCompactAliases source aliases state =
+    aliases |> List.fold (fun acc alias -> bindCompactAlias source alias acc) state
+
+let private clearCompactFieldFacts state =
+    { state with Fields = Map.empty }
+
+let private clearVolatileCompactFieldFacts state =
+    { state with
+        Fields =
+            state.Fields
+            |> Map.filter (fun (_, _, kind) _ -> kind = "immut-ref" || kind = "immut-smi") }
+
+let private compactFieldForwardPreservesFacts prim =
+    match prim with
+    | LOp _
+    | LJsOp _
+    | LIntrinsic _ -> true
+    | LBuiltin name ->
+        name = "arr_get_index"
+        || name = "arr_len_smi"
+        || name = "fsharp_list_head"
+        || name = "fsharp_list_tail"
+        || name = "fsharp_union_tag"
+        || name = "fsharp_private_union_tag"
+        || name = "fsharp_compact_field_get"
+        || name = "fsharp_compact_field_get_smi"
+        || name = "fsharp_private_field_get_smi_unchecked"
+        || name = "fsharp_private_field_get_smi"
+        || name = "fsharp_private_immutable_field_get"
+        || name = "fsharp_private_immutable_field_get_unchecked"
+        || name = "fsharp_private_immutable_field_get_raw"
+        || name = "fsharp_private_immutable_field_get_smi"
+        || name = "js_string_char_code_at"
+        || name = "js_string_length_value"
+        || name = "fsharp_string_char_code_at"
+        || name = "fsharp_string_char_code_at_unchecked"
+        || name = "fsharp_string_index_of_char"
+        || name = "fsharp_string_eq_lower_lit"
+        || name = "fsharp_string_eq_lit"
+        || name = "fsharp_string_eq_lit_value"
+        || name = "fsharp_string_starts_with"
+        || name = "fsharp_string_starts_with_lower_lit"
+        || name = "fsharp_string_ends_with"
+        || name = "fsharp_string_ends_with_lower_lit"
+        || name = "fsharp_string_length_value"
+        || name = "fsharp_string_length_unchecked_value"
+        || name.StartsWith("fsharp_static_string_string_map_tryfind:", System.StringComparison.Ordinal)
+        || name = "str_eq"
+
+let private compactFieldFactKind =
+    function
+    | "fsharp_compact_field_get_smi"
+    | "fsharp_private_field_get_smi_unchecked"
+    | "fsharp_private_field_get_smi"
+    | "fsharp_compact_field_set_smi"
+    | "fsharp_private_field_set_smi_unchecked"
+    | "fsharp_private_field_set_smi" -> Some "smi"
+    | "fsharp_private_field_set_unchecked" -> Some "ref"
+    | "fsharp_private_immutable_field_get_smi" -> Some "immut-smi"
+    | "fsharp_private_immutable_field_get"
+    | "fsharp_private_immutable_field_get_unchecked"
+    | "fsharp_private_immutable_field_get_raw" -> Some "immut-ref"
+    | "fsharp_compact_field_get" -> Some "ref"
+    | _ -> None
+
+let private compactFieldGetBuiltin =
+    function
+    | "fsharp_compact_field_get"
+    | "fsharp_compact_field_get_smi"
+    | "fsharp_private_field_get_smi_unchecked"
+    | "fsharp_private_field_get_smi"
+    | "fsharp_private_immutable_field_get"
+    | "fsharp_private_immutable_field_get_unchecked"
+    | "fsharp_private_immutable_field_get_raw"
+    | "fsharp_private_immutable_field_get_smi" -> true
+    | _ -> false
+
+let private compactFieldFactKindIsImmutable kind =
+    kind = "immut-ref" || kind = "immut-smi"
+
+let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
+    if not (linearCompactFieldForwardEnabled()) then
+        prog, emptyLinearCompactFieldForwardStats
+    else
+        let mutable stats = emptyLinearCompactFieldForwardStats
+        let bumpForwarded () =
+            stats <- { stats with GetsForwarded = stats.GetsForwarded + 1L }
+        let bumpCached () =
+            stats <- { stats with GetsCached = stats.GetsCached + 1L }
+        let bumpDup () =
+            stats <- { stats with ValueDupsInserted = stats.ValueDupsInserted + 1L }
+        let freshCopy prefix id =
+            let id' = linearFieldForwardFreshName (prefix + Ident.name id)
+            FrameState.copy id' id
+            id'
+
+        let rec willReadCompactFieldBeforeKill state root slot kind expr =
+            match expr with
+            | LLetVal(alias, LVar source, body) ->
+                willReadCompactFieldBeforeKill (bindCompactAlias source alias state) root slot kind body
+            | LLetVal(_, _, body) ->
+                willReadCompactFieldBeforeKill state root slot kind body
+            | LLetDup(alias1, alias2, LVar source, body) ->
+                let state' = bindCompactAliases source [alias1; alias2] state
+                willReadCompactFieldBeforeKill state' root slot kind body
+            | LLetDup(_, _, _, body)
+            | LDrop(_, body) ->
+                willReadCompactFieldBeforeKill state root slot kind body
+            | LLetPrim(_, LBuiltin name, [LVar obj; LConst slot'], _) when compactFieldGetBuiltin name ->
+                slot' = slot
+                && compactFieldRoot state obj = root
+                && (compactFieldFactKind name |> Option.defaultValue "ref") = kind
+            | LLetPrim(_, LBuiltin ("fsharp_compact_field_set_smi" | "fsharp_private_field_set_smi_unchecked" | "fsharp_private_field_set_smi" | "fsharp_private_field_set_unchecked"), [LVar obj; LConst slot'; _], body) ->
+                if slot' = slot && compactFieldRoot state obj = root then
+                    false
+                else
+                    willReadCompactFieldBeforeKill state root slot kind body
+            | LLetPrim(_, prim, _, body) when compactFieldForwardPreservesFacts prim || compactFieldFactKindIsImmutable kind ->
+                willReadCompactFieldBeforeKill state root slot kind body
+            | LCall(_, _, _, body)
+            | LCallIndirect(_, _, _, body)
+            | LClosureCall(_, _, _, body) when compactFieldFactKindIsImmutable kind ->
+                willReadCompactFieldBeforeKill state root slot kind body
+            | LIf(_, thn, els) when compactFieldFactKindIsImmutable kind ->
+                willReadCompactFieldBeforeKill state root slot kind thn
+                || willReadCompactFieldBeforeKill state root slot kind els
+            | LCall _
+            | LCallIndirect _
+            | LClosureCall _
+            | LIf _ ->
+                false
+            | LLetPrim _
+            | LLetLoad _
+            | LStore _
+            | LLetAllocBox _
+            | LLetLoadBox _
+            | LStoreBox _
+            | LLetMakeClosure _
+            | LLetEnvGet _
+            | LLetJsPropGet _
+            | LJsPropSet _
+            | LLetJsPropGetDyn _
+            | LJsPropSetDyn _
+            | LLetJsArrayGet _
+            | LJsArraySet _
+            | LLetJsNewArray _
+            | LLetJsNewObject _
+            | LLetFuncAddr _
+            | LLetICGet _
+            | LLetAwait _
+            | LLetCont _
+            | LTry _
+            | LAppCont _
+            | LThrow _
+            | LRethrow _
+            | LHalt _ ->
+                false
+
+        let rec rewrite state expr =
+            match expr with
+            | LLetVal(alias, LVar source, body) ->
+                LLetVal(alias, LVar source, rewrite (bindCompactAlias source alias state) body)
+            | LLetVal(var, value, body) ->
+                LLetVal(var, value, rewrite state body)
+            | LLetDup(alias1, alias2, LVar source, body) ->
+                let state' = bindCompactAliases source [alias1; alias2] state
+                LLetDup(alias1, alias2, LVar source, rewrite state' body)
+            | LLetDup(var1, var2, source, body) ->
+                LLetDup(var1, var2, source, rewrite state body)
+            | LLetPrim(var, LBuiltin (("fsharp_compact_field_set_smi" | "fsharp_private_field_set_smi_unchecked" | "fsharp_private_field_set_smi" | "fsharp_private_field_set_unchecked") as setBuiltin), [LVar obj; LConst slot; value], body) ->
+                let root = compactFieldRoot state obj
+                let kind = compactFieldFactKind setBuiltin |> Option.defaultValue "smi"
+                let key = (root, slot, kind)
+                match value with
+                | LConst _ ->
+                    let fields = Map.add key value state.Fields
+                    LLetPrim(var, LBuiltin setBuiltin, [LVar obj; LConst slot; value], rewrite { state with Fields = fields } body)
+                | LVar valueId when willReadCompactFieldBeforeKill state root slot kind body ->
+                    let storeId = freshCopy "fieldStore_" valueId
+                    let forwardId = freshCopy "fieldForward_" valueId
+                    let fields = Map.add key (LVar forwardId) state.Fields
+                    bumpDup()
+                    LLetDup(
+                        storeId,
+                        forwardId,
+                        LVar valueId,
+                        LLetPrim(
+                            var,
+                            LBuiltin setBuiltin,
+                            [LVar obj; LConst slot; LVar storeId],
+                            rewrite { state with Fields = fields } body))
+                | LVar _ ->
+                    let fields = Map.remove key state.Fields
+                    LLetPrim(var, LBuiltin setBuiltin, [LVar obj; LConst slot; value], rewrite { state with Fields = fields } body)
+            | LLetPrim(var, LBuiltin getBuiltin, [LVar obj; LConst slot], body) when compactFieldGetBuiltin getBuiltin ->
+                let root = compactFieldRoot state obj
+                let kind = compactFieldFactKind getBuiltin |> Option.defaultValue "ref"
+                let key = (root, slot, kind)
+                match Map.tryFind key state.Fields with
+                | Some (LConst _ as value) ->
+                    bumpForwarded()
+                    LDrop(obj, LLetVal(var, value, rewrite state body))
+                | Some (LVar valueId) ->
+                    bumpForwarded()
+                    if willReadCompactFieldBeforeKill state root slot kind body then
+                        let useId = freshCopy "fieldUse_" valueId
+                        let nextId = freshCopy "fieldNext_" valueId
+                        let fields = Map.add key (LVar nextId) state.Fields
+                        bumpDup()
+                        LLetDup(
+                            useId,
+                            nextId,
+                            LVar valueId,
+                            LDrop(obj, LLetVal(var, LVar useId, rewrite { state with Fields = fields } body)))
+                    else
+                        let fields = Map.remove key state.Fields
+                        LDrop(obj, LLetVal(var, LVar valueId, rewrite { state with Fields = fields } body))
+                | None ->
+                    if willReadCompactFieldBeforeKill state root slot kind body then
+                        let loadId = freshCopy "fieldLoad_" var
+                        let cacheId = freshCopy "fieldCache_" var
+                        let fields = Map.add key (LVar cacheId) state.Fields
+                        bumpCached()
+                        bumpDup()
+                        LLetPrim(
+                            loadId,
+                            LBuiltin getBuiltin,
+                            [LVar obj; LConst slot],
+                            LLetDup(var, cacheId, LVar loadId, rewrite { state with Fields = fields } body))
+                    else
+                        LLetPrim(var, LBuiltin getBuiltin, [LVar obj; LConst slot], rewrite state body)
+            | LLetPrim(var, prim, args, body) ->
+                let state' =
+                    if compactFieldForwardPreservesFacts prim then state
+                    else clearVolatileCompactFieldFacts state
+                LLetPrim(var, prim, args, rewrite state' body)
+            | LDrop(var, body) ->
+                LDrop(var, rewrite state body)
+            | LLetLoad(var, width, ptr, body) ->
+                LLetLoad(var, width, ptr, rewrite (clearCompactFieldFacts state) body)
+            | LStore(width, ptr, value, body) ->
+                LStore(width, ptr, value, rewrite (clearCompactFieldFacts state) body)
+            | LLetAllocBox(var, initial, body) ->
+                LLetAllocBox(var, initial, rewrite (clearCompactFieldFacts state) body)
+            | LLetLoadBox(var, box, body) ->
+                LLetLoadBox(var, box, rewrite (clearCompactFieldFacts state) body)
+            | LStoreBox(box, value, body) ->
+                LStoreBox(box, value, rewrite (clearCompactFieldFacts state) body)
+            | LLetMakeClosure(var, funcName, captures, body) ->
+                LLetMakeClosure(var, funcName, captures, rewrite (clearCompactFieldFacts state) body)
+            | LLetEnvGet(var, env, slot, body) ->
+                LLetEnvGet(var, env, slot, rewrite (clearCompactFieldFacts state) body)
+            | LLetJsPropGet(var, obj, prop, body) ->
+                LLetJsPropGet(var, obj, prop, rewrite (clearCompactFieldFacts state) body)
+            | LJsPropSet(obj, prop, value, body) ->
+                LJsPropSet(obj, prop, value, rewrite (clearCompactFieldFacts state) body)
+            | LLetJsPropGetDyn(var, obj, key, body) ->
+                LLetJsPropGetDyn(var, obj, key, rewrite (clearCompactFieldFacts state) body)
+            | LJsPropSetDyn(obj, key, value, body) ->
+                LJsPropSetDyn(obj, key, value, rewrite (clearCompactFieldFacts state) body)
+            | LLetJsArrayGet(var, arr, idx, body) ->
+                LLetJsArrayGet(var, arr, idx, rewrite (clearCompactFieldFacts state) body)
+            | LJsArraySet(arr, idx, value, body) ->
+                LJsArraySet(arr, idx, value, rewrite (clearCompactFieldFacts state) body)
+            | LLetJsNewArray(var, elems, body) ->
+                LLetJsNewArray(var, elems, rewrite (clearCompactFieldFacts state) body)
+            | LLetJsNewObject(var, props, body) ->
+                LLetJsNewObject(var, props, rewrite (clearCompactFieldFacts state) body)
+            | LLetFuncAddr(var, funcName, body) ->
+                LLetFuncAddr(var, funcName, rewrite (clearCompactFieldFacts state) body)
+            | LLetICGet(var, obj, propHash, icDataAddr, body) ->
+                LLetICGet(var, obj, propHash, icDataAddr, rewrite (clearCompactFieldFacts state) body)
+            | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+                LLetAwait(var, promise, asyncPromise, resumeCont, rewrite emptyCompactFieldForwardState resumeBody)
+            | LLetCont(name, pars, kind, contBody, body) ->
+                LLetCont(name, pars, kind, rewrite emptyCompactFieldForwardState contBody, rewrite (clearCompactFieldFacts state) body)
+            | LIf(cond, thn, els) ->
+                let state' = clearVolatileCompactFieldFacts state
+                let branchExpr =
+                    if Map.isEmpty state'.Fields then
+                        LIf(cond, rewrite state' thn, rewrite state' els)
+                    else
+                        let folder (thnFields, elsFields, wrappers) (key, value) =
+                            let root, slot, kind = key
+                            match value with
+                            | LConst _ ->
+                                thnFields, elsFields, wrappers
+                            | LVar valueId ->
+                                let thnNeeds = willReadCompactFieldBeforeKill state' root slot kind thn
+                                let elsNeeds = willReadCompactFieldBeforeKill state' root slot kind els
+                                match thnNeeds, elsNeeds with
+                                | true, true ->
+                                    let thnId = freshCopy "fieldThen_" valueId
+                                    let elsId = freshCopy "fieldElse_" valueId
+                                    bumpDup()
+                                    Map.add key (LVar thnId) thnFields,
+                                    Map.add key (LVar elsId) elsFields,
+                                    ((fun body -> LLetDup(thnId, elsId, LVar valueId, body)) :: wrappers)
+                                | true, false ->
+                                    Map.add key (LVar valueId) thnFields,
+                                    Map.remove key elsFields,
+                                    wrappers
+                                | false, true ->
+                                    Map.remove key thnFields,
+                                    Map.add key (LVar valueId) elsFields,
+                                    wrappers
+                                | false, false ->
+                                    Map.remove key thnFields,
+                                    Map.remove key elsFields,
+                                    ((fun body -> LDrop(valueId, body)) :: wrappers)
+
+                        let thnFields, elsFields, wrappers =
+                            state'.Fields
+                            |> Map.toList
+                            |> List.fold folder (state'.Fields, state'.Fields, [])
+
+                        let thnState = { state' with Fields = thnFields }
+                        let elsState = { state' with Fields = elsFields }
+                        let inner = LIf(cond, rewrite thnState thn, rewrite elsState els)
+                        wrappers |> List.fold (fun acc wrapper -> wrapper acc) inner
+                branchExpr
+            | LCall(var, func, args, body) ->
+                LCall(var, func, args, rewrite (clearVolatileCompactFieldFacts state) body)
+            | LCallIndirect(var, addr, args, body) ->
+                LCallIndirect(var, addr, args, rewrite (clearVolatileCompactFieldFacts state) body)
+            | LClosureCall(var, closure, args, body) ->
+                LClosureCall(var, closure, args, rewrite (clearVolatileCompactFieldFacts state) body)
+            | LTry(body, catches, catchAll) ->
+                LTry(
+                    rewrite emptyCompactFieldForwardState body,
+                    catches |> List.map (fun (tag, pars, handler) -> tag, pars, rewrite emptyCompactFieldForwardState handler),
+                    catchAll |> Option.map (rewrite emptyCompactFieldForwardState))
+            | LAppCont _
+            | LThrow _
+            | LRethrow _
+            | LHalt _ ->
+                expr
+
+        let functions =
+            prog.Functions
+            |> List.map (fun f -> { f with Body = rewrite emptyCompactFieldForwardState f.Body })
+        let main = rewrite emptyCompactFieldForwardState prog.Main
+        { Functions = functions; Main = main }, stats
 
 type AwaitResumeInfo = {
     EnclosingFunction: Ident option
@@ -1311,8 +2836,10 @@ let private continuationRefs expr =
     let rec walk expr =
         match expr with
         | LLetMakeClosure(_, f, _, _) -> refs.Add f |> ignore
+        | LLetFuncAddr(_, f, _) -> refs.Add f |> ignore
         | LLetAwait(_, _, _, resumeCont, _) -> refs.Add resumeCont |> ignore
         | LCall(_, f, _, _) -> refs.Add f |> ignore
+        | LClosureCall(_, LVar f, _, _) -> refs.Add f |> ignore
         | LAppCont(cont, _) -> refs.Add cont |> ignore
         | _ -> ()
         mapOsrChildren (fun child -> walk child; child) expr |> ignore
@@ -1329,6 +2856,896 @@ let private dropUnusedContinuations expr =
                 body'
         | expr -> mapOsrChildren go expr
     go expr
+
+type LinearContinuationOptimizeStats = {
+    Iterations: int
+    ContinuationsForwarded: int64
+    ContinuationAppsRetargeted: int64
+    ContinuationsRemoved: int64
+    ContinuationParamsRemoved: int64
+    ContinuationArgsRemoved: int64
+    ContinuationParamDropsRemoved: int64
+    ContinuationArgDropsInserted: int64
+}
+
+let private emptyLinearContinuationOptimizeStats = {
+    Iterations = 0
+    ContinuationsForwarded = 0L
+    ContinuationAppsRetargeted = 0L
+    ContinuationsRemoved = 0L
+    ContinuationParamsRemoved = 0L
+    ContinuationArgsRemoved = 0L
+    ContinuationParamDropsRemoved = 0L
+    ContinuationArgDropsInserted = 0L
+}
+
+let private addLinearContinuationOptimizeStats a b = {
+    Iterations = a.Iterations + b.Iterations
+    ContinuationsForwarded = a.ContinuationsForwarded + b.ContinuationsForwarded
+    ContinuationAppsRetargeted = a.ContinuationAppsRetargeted + b.ContinuationAppsRetargeted
+    ContinuationsRemoved = a.ContinuationsRemoved + b.ContinuationsRemoved
+    ContinuationParamsRemoved = a.ContinuationParamsRemoved + b.ContinuationParamsRemoved
+    ContinuationArgsRemoved = a.ContinuationArgsRemoved + b.ContinuationArgsRemoved
+    ContinuationParamDropsRemoved = a.ContinuationParamDropsRemoved + b.ContinuationParamDropsRemoved
+    ContinuationArgDropsInserted = a.ContinuationArgDropsInserted + b.ContinuationArgDropsInserted
+}
+
+let private linearContinuationShrinkEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_LINEAR_CONT_SHRINK") <> "0"
+
+let private linearContinuationParamPruneEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_CONT_PRUNE_PARAMS") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private shouldTraceLinearContinuationShrink () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_CONT_SHRINK_TRACE") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private substituteLinearValue subst =
+    function
+    | LVar id ->
+        subst
+        |> Map.tryFind id
+        |> Option.defaultValue (LVar id)
+    | LConst _ as c -> c
+
+let private tryForwardingContinuationBody self contBody =
+    let rec go subst =
+        function
+        | LLetVal(alias, value, body) ->
+            let value' = substituteLinearValue subst value
+            go (Map.add alias value' subst) body
+        | LDrop(_, body) ->
+            go subst body
+        | LAppCont(target, targetArgs) when target <> self ->
+            Some(target, targetArgs |> List.map (substituteLinearValue subst))
+        | _ ->
+            None
+    go Map.empty contBody
+
+let private collectLinearPushCatchHandlers expr =
+    let handlers = System.Collections.Generic.HashSet<string>()
+    let rec walk expr =
+        match expr with
+        | LLetPrim(_, LBuiltin name, _, _) when name.StartsWith("push_catch:", System.StringComparison.Ordinal) ->
+            handlers.Add(name.Substring("push_catch:".Length)) |> ignore
+        | _ ->
+            ()
+        mapOsrChildren (fun child -> walk child; child) expr |> ignore
+    walk expr
+    handlers
+
+type private LinearContinuationParamPruneInfo = {
+    Params: Ident list
+    Keep: bool list
+}
+
+type private LinearContinuationRefFacts = {
+    DirectAppArities: System.Collections.Generic.Dictionary<Ident, ResizeArray<int>>
+    UnsafeRefs: System.Collections.Generic.HashSet<Ident>
+}
+
+type private LinearContinuationParamPruneStats = {
+    ParamsRemoved: int64
+    ArgsRemoved: int64
+    ParamDropsRemoved: int64
+    ArgDropsInserted: int64
+}
+
+let private emptyLinearContinuationParamPruneStats = {
+    ParamsRemoved = 0L
+    ArgsRemoved = 0L
+    ParamDropsRemoved = 0L
+    ArgDropsInserted = 0L
+}
+
+let private collectLinearContinuationRefFacts expr =
+    let facts = {
+        DirectAppArities = System.Collections.Generic.Dictionary<Ident, ResizeArray<int>>()
+        UnsafeRefs = System.Collections.Generic.HashSet<Ident>()
+    }
+    let addDirectApp cont arity =
+        match facts.DirectAppArities.TryGetValue cont with
+        | true, arities -> arities.Add arity
+        | false, _ ->
+            let arities = ResizeArray<int>()
+            arities.Add arity
+            facts.DirectAppArities.[cont] <- arities
+    let markIdent id =
+        facts.UnsafeRefs.Add id |> ignore
+    let markValue = function
+        | LVar id -> markIdent id
+        | LConst _ -> ()
+    let markValues values =
+        values |> List.iter markValue
+    let rec walk expr =
+        match expr with
+        | LLetVal(_, value, body) ->
+            markValue value
+            walk body
+        | LLetPrim(_, _, args, body) ->
+            markValues args
+            walk body
+        | LLetDup(_, _, source, body) ->
+            markValue source
+            walk body
+        | LDrop(_, body) ->
+            walk body
+        | LLetLoad(_, _, ptr, body) ->
+            markValue ptr
+            walk body
+        | LStore(_, ptr, value, body) ->
+            markValue ptr
+            markValue value
+            walk body
+        | LLetAllocBox(_, initial, body) ->
+            markValue initial
+            walk body
+        | LLetLoadBox(_, box, body) ->
+            markValue box
+            walk body
+        | LStoreBox(box, value, body) ->
+            markValue box
+            markValue value
+            walk body
+        | LLetMakeClosure(_, funcName, captures, body) ->
+            markIdent funcName
+            markValues captures
+            walk body
+        | LLetEnvGet(_, env, _, body) ->
+            markIdent env
+            walk body
+        | LLetJsPropGet(_, obj, _, body) ->
+            markValue obj
+            walk body
+        | LJsPropSet(obj, _, value, body) ->
+            markValue obj
+            markValue value
+            walk body
+        | LLetJsPropGetDyn(_, obj, key, body)
+        | LLetJsArrayGet(_, obj, key, body) ->
+            markValue obj
+            markValue key
+            walk body
+        | LJsPropSetDyn(obj, key, value, body)
+        | LJsArraySet(obj, key, value, body) ->
+            markValue obj
+            markValue key
+            markValue value
+            walk body
+        | LLetJsNewArray(_, elems, body) ->
+            markValues elems
+            walk body
+        | LLetJsNewObject(_, props, body) ->
+            props |> List.iter (snd >> markValue)
+            walk body
+        | LLetFuncAddr(_, funcName, body) ->
+            markIdent funcName
+            walk body
+        | LLetICGet(_, obj, _, _, body) ->
+            markValue obj
+            walk body
+        | LLetAwait(_, promise, asyncPromise, resumeCont, resumeBody) ->
+            markValue promise
+            markIdent asyncPromise
+            markIdent resumeCont
+            walk resumeBody
+        | LLetCont(_, _, _, contBody, body) ->
+            walk contBody
+            walk body
+        | LAppCont(cont, args) ->
+            addDirectApp cont args.Length
+            markValues args
+        | LIf(cond, thn, els) ->
+            markValue cond
+            walk thn
+            walk els
+        | LCall(_, func, args, body) ->
+            markIdent func
+            markValues args
+            walk body
+        | LCallIndirect(_, addr, args, body) ->
+            markValue addr
+            markValues args
+            walk body
+        | LClosureCall(_, closure, args, body) ->
+            markValue closure
+            markValues args
+            walk body
+        | LTry(body, catches, catchAll) ->
+            walk body
+            catches |> List.iter (fun (_, _, handler) -> walk handler)
+            catchAll |> Option.iter walk
+        | LThrow(_, payload) ->
+            markValues payload
+        | LRethrow _
+        | LHalt _ ->
+            ()
+    walk expr
+    facts
+
+let rec private linearExprHasMeaningfulUse names expr =
+    if Set.isEmpty names then
+        false
+    else
+        match expr with
+        | LLetVal(var, value, body) ->
+            valueUsesAny names value
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LLetPrim(var, _, args, body) ->
+            valuesUseAny names args
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LLetDup(var1, var2, source, body) ->
+            valueUsesAny names source
+            || linearExprHasMeaningfulUse (names |> Set.remove var1 |> Set.remove var2) body
+        | LDrop(_, body) ->
+            linearExprHasMeaningfulUse names body
+        | LLetLoad(var, _, ptr, body) ->
+            valueUsesAny names ptr
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LStore(_, ptr, value, body) ->
+            valueUsesAny names ptr
+            || valueUsesAny names value
+            || linearExprHasMeaningfulUse names body
+        | LLetAllocBox(var, initial, body) ->
+            valueUsesAny names initial
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LLetLoadBox(var, box, body) ->
+            valueUsesAny names box
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LStoreBox(box, value, body) ->
+            valueUsesAny names box
+            || valueUsesAny names value
+            || linearExprHasMeaningfulUse names body
+        | LLetMakeClosure(var, funcName, captures, body) ->
+            Set.contains funcName names
+            || valuesUseAny names captures
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LLetEnvGet(var, env, _, body) ->
+            Set.contains env names
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LLetJsPropGet(var, obj, _, body) ->
+            valueUsesAny names obj
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LJsPropSet(obj, _, value, body) ->
+            valueUsesAny names obj
+            || valueUsesAny names value
+            || linearExprHasMeaningfulUse names body
+        | LLetJsPropGetDyn(var, obj, key, body)
+        | LLetJsArrayGet(var, obj, key, body) ->
+            valueUsesAny names obj
+            || valueUsesAny names key
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LJsPropSetDyn(obj, key, value, body)
+        | LJsArraySet(obj, key, value, body) ->
+            valueUsesAny names obj
+            || valueUsesAny names key
+            || valueUsesAny names value
+            || linearExprHasMeaningfulUse names body
+        | LLetJsNewArray(var, elems, body) ->
+            valuesUseAny names elems
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LLetJsNewObject(var, props, body) ->
+            propsUseAny names props
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LLetFuncAddr(var, funcName, body) ->
+            Set.contains funcName names
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LLetICGet(var, obj, _, _, body) ->
+            valueUsesAny names obj
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+            valueUsesAny names promise
+            || Set.contains asyncPromise names
+            || Set.contains resumeCont names
+            || linearExprHasMeaningfulUse (Set.remove var names) resumeBody
+        | LLetCont(name, pars, _, contBody, body) ->
+            let contNames =
+                pars |> List.fold (fun acc p -> Set.remove p acc) names
+            Set.contains name names
+            || linearExprHasMeaningfulUse contNames contBody
+            || linearExprHasMeaningfulUse names body
+        | LAppCont(cont, args) ->
+            Set.contains cont names || valuesUseAny names args
+        | LIf(cond, thn, els) ->
+            valueUsesAny names cond
+            || linearExprHasMeaningfulUse names thn
+            || linearExprHasMeaningfulUse names els
+        | LCall(var, func, args, body) ->
+            Set.contains func names
+            || valuesUseAny names args
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LCallIndirect(var, addr, args, body) ->
+            valueUsesAny names addr
+            || valuesUseAny names args
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LClosureCall(var, closure, args, body) ->
+            valueUsesAny names closure
+            || valuesUseAny names args
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LTry(body, catches, catchAll) ->
+            linearExprHasMeaningfulUse names body
+            || (catches |> List.exists (fun (_, pars, handler) ->
+                let handlerNames = pars |> List.fold (fun acc p -> Set.remove p acc) names
+                linearExprHasMeaningfulUse handlerNames handler))
+            || (catchAll |> Option.exists (linearExprHasMeaningfulUse names))
+        | LThrow(_, payload) ->
+            valuesUseAny names payload
+        | LRethrow _ ->
+            false
+        | LHalt value ->
+            valueUsesAny names value
+
+let private collectLinearContinuationParamPruneInfo (catchHandlers: System.Collections.Generic.HashSet<string>) expr =
+    let refFacts = collectLinearContinuationRefFacts expr
+    let info = System.Collections.Generic.Dictionary<Ident, LinearContinuationParamPruneInfo>()
+    let hasExactDirectApps name paramCount =
+        match refFacts.DirectAppArities.TryGetValue name with
+        | true, arities when arities.Count > 0 ->
+            arities |> Seq.forall (fun arity -> arity = paramCount)
+        | _ ->
+            false
+    let rec walk expr =
+        match expr with
+        | LLetCont(name, pars, OneShot, contBody, body) ->
+            let label = Ident.toLabel name
+            if pars.Length > 0
+               && not (catchHandlers.Contains label)
+               && not (refFacts.UnsafeRefs.Contains name)
+               && hasExactDirectApps name pars.Length then
+                let keep =
+                    pars
+                    |> List.map (fun param -> linearExprHasMeaningfulUse (Set.singleton param) contBody)
+                if keep.Length = pars.Length && List.exists not keep then
+                    info.[name] <- { Params = pars; Keep = keep }
+            walk contBody
+            walk body
+        | LLetCont(_, _, _, contBody, body) ->
+            walk contBody
+            walk body
+        | expr ->
+            mapOsrChildren (fun child -> walk child; child) expr |> ignore
+    walk expr
+    info
+
+let private removeLinearParamDrops removed expr =
+    let mutable dropsRemoved = 0L
+    let removeBound id names = Set.remove id names
+    let removeBounds ids names = ids |> List.fold (fun acc id -> Set.remove id acc) names
+    let rec go names expr =
+        if Set.isEmpty names then
+            expr
+        else
+            match expr with
+            | LDrop(var, body) when Set.contains var names ->
+                dropsRemoved <- dropsRemoved + 1L
+                go names body
+            | LLetVal(var, value, body) ->
+                LLetVal(var, value, go (removeBound var names) body)
+            | LLetPrim(var, prim, args, body) ->
+                LLetPrim(var, prim, args, go (removeBound var names) body)
+            | LLetDup(var1, var2, source, body) ->
+                LLetDup(var1, var2, source, go (names |> removeBound var1 |> removeBound var2) body)
+            | LDrop(var, body) ->
+                LDrop(var, go names body)
+            | LLetLoad(var, width, ptr, body) ->
+                LLetLoad(var, width, ptr, go (removeBound var names) body)
+            | LStore(width, ptr, value, body) ->
+                LStore(width, ptr, value, go names body)
+            | LLetAllocBox(var, initial, body) ->
+                LLetAllocBox(var, initial, go (removeBound var names) body)
+            | LLetLoadBox(var, box, body) ->
+                LLetLoadBox(var, box, go (removeBound var names) body)
+            | LStoreBox(box, value, body) ->
+                LStoreBox(box, value, go names body)
+            | LLetMakeClosure(var, funcName, captures, body) ->
+                LLetMakeClosure(var, funcName, captures, go (removeBound var names) body)
+            | LLetEnvGet(var, env, slot, body) ->
+                LLetEnvGet(var, env, slot, go (removeBound var names) body)
+            | LLetJsPropGet(var, obj, prop, body) ->
+                LLetJsPropGet(var, obj, prop, go (removeBound var names) body)
+            | LJsPropSet(obj, prop, value, body) ->
+                LJsPropSet(obj, prop, value, go names body)
+            | LLetJsPropGetDyn(var, obj, key, body) ->
+                LLetJsPropGetDyn(var, obj, key, go (removeBound var names) body)
+            | LJsPropSetDyn(obj, key, value, body) ->
+                LJsPropSetDyn(obj, key, value, go names body)
+            | LLetJsArrayGet(var, arr, idx, body) ->
+                LLetJsArrayGet(var, arr, idx, go (removeBound var names) body)
+            | LJsArraySet(arr, idx, value, body) ->
+                LJsArraySet(arr, idx, value, go names body)
+            | LLetJsNewArray(var, elems, body) ->
+                LLetJsNewArray(var, elems, go (removeBound var names) body)
+            | LLetJsNewObject(var, props, body) ->
+                LLetJsNewObject(var, props, go (removeBound var names) body)
+            | LLetFuncAddr(var, funcName, body) ->
+                LLetFuncAddr(var, funcName, go (removeBound var names) body)
+            | LLetICGet(var, obj, propHash, icDataAddr, body) ->
+                LLetICGet(var, obj, propHash, icDataAddr, go (removeBound var names) body)
+            | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
+                LLetAwait(var, promise, asyncPromise, resumeCont, go (removeBound var names) resumeBody)
+            | LLetCont(name, pars, kind, contBody, body) ->
+                LLetCont(name, pars, kind, go (removeBounds pars names) contBody, go names body)
+            | LIf(cond, thn, els) ->
+                LIf(cond, go names thn, go names els)
+            | LCall(var, func, args, body) ->
+                LCall(var, func, args, go (removeBound var names) body)
+            | LCallIndirect(var, addr, args, body) ->
+                LCallIndirect(var, addr, args, go (removeBound var names) body)
+            | LClosureCall(var, closure, args, body) ->
+                LClosureCall(var, closure, args, go (removeBound var names) body)
+            | LTry(body, catches, catchAll) ->
+                LTry(
+                    go names body,
+                    catches |> List.map (fun (tag, pars, handler) -> tag, pars, go (removeBounds pars names) handler),
+                    catchAll |> Option.map (go names))
+            | LAppCont _
+            | LThrow _
+            | LRethrow _
+            | LHalt _ ->
+                expr
+    go removed expr, dropsRemoved
+
+let private rewriteLinearContinuationParamPruning
+    (info: System.Collections.Generic.Dictionary<Ident, LinearContinuationParamPruneInfo>)
+    expr =
+    if info.Count = 0 then
+        expr, emptyLinearContinuationParamPruneStats
+    else
+        let mutable stats = emptyLinearContinuationParamPruneStats
+        let bumpParams n = stats <- { stats with ParamsRemoved = stats.ParamsRemoved + int64 n }
+        let bumpArgs n = stats <- { stats with ArgsRemoved = stats.ArgsRemoved + int64 n }
+        let bumpParamDrops n = stats <- { stats with ParamDropsRemoved = stats.ParamDropsRemoved + n }
+        let bumpArgDrops n = stats <- { stats with ArgDropsInserted = stats.ArgDropsInserted + int64 n }
+        let dropRemovedArgs removedArgs body =
+            let varDrops =
+                removedArgs
+                |> List.choose (function LVar id -> Some id | LConst _ -> None)
+            bumpArgDrops varDrops.Length
+            varDrops |> List.foldBack (fun id acc -> LDrop(id, acc)) <| body
+        let rec go expr =
+            match expr with
+            | LLetCont(name, pars, kind, contBody, body) ->
+                match info.TryGetValue name with
+                | true, pinfo when pinfo.Params.Length = pars.Length ->
+                    let keptPars, removedPars =
+                        (List.zip pinfo.Keep pars, ([], []))
+                        ||> List.foldBack (fun (keep, param) (kept, removed) ->
+                            if keep then param :: kept, removed else kept, param :: removed)
+                    let contBodyWithoutParamDrops, paramDropsRemoved =
+                        removeLinearParamDrops (Set.ofList removedPars) contBody
+                    bumpParams removedPars.Length
+                    bumpParamDrops paramDropsRemoved
+                    LLetCont(name, keptPars, kind, go contBodyWithoutParamDrops, go body)
+                | _ ->
+                    LLetCont(name, pars, kind, go contBody, go body)
+            | LAppCont(cont, args) ->
+                match info.TryGetValue cont with
+                | true, pinfo when pinfo.Keep.Length = args.Length ->
+                    let keptArgs, removedArgs =
+                        (List.zip pinfo.Keep args, ([], []))
+                        ||> List.foldBack (fun (keep, arg) (kept, removed) ->
+                            if keep then arg :: kept, removed else kept, arg :: removed)
+                    bumpArgs removedArgs.Length
+                    dropRemovedArgs removedArgs (LAppCont(cont, keptArgs))
+                | _ ->
+                    expr
+            | expr ->
+                mapOsrChildren go expr
+        go expr, stats
+
+let private retargetLinearContinuationApps name pars target targetArgs expr =
+    let mutable retargeted = 0L
+    let mutable failed = false
+
+    let buildSubst args =
+        if List.length pars = List.length args then
+            Some(List.zip pars args |> Map.ofList)
+        else
+            failed <- true
+            None
+
+    let rec go =
+        function
+        | LAppCont(cont, args) when cont = name ->
+            match buildSubst args with
+            | Some subst ->
+                retargeted <- retargeted + 1L
+                LAppCont(target, targetArgs |> List.map (substituteLinearValue subst))
+            | None ->
+                LAppCont(cont, args)
+        | LLetVal(v, value, body) -> LLetVal(v, value, go body)
+        | LLetPrim(v, prim, args, body) -> LLetPrim(v, prim, args, go body)
+        | LLetDup(a, b, source, body) -> LLetDup(a, b, source, go body)
+        | LDrop(v, body) -> LDrop(v, go body)
+        | LLetLoad(v, width, ptr, body) -> LLetLoad(v, width, ptr, go body)
+        | LStore(width, ptr, value, body) -> LStore(width, ptr, value, go body)
+        | LLetAllocBox(v, initial, body) -> LLetAllocBox(v, initial, go body)
+        | LLetLoadBox(v, box, body) -> LLetLoadBox(v, box, go body)
+        | LStoreBox(box, value, body) -> LStoreBox(box, value, go body)
+        | LLetMakeClosure(v, funcName, captures, body) -> LLetMakeClosure(v, funcName, captures, go body)
+        | LLetEnvGet(v, env, slot, body) -> LLetEnvGet(v, env, slot, go body)
+        | LLetJsPropGet(v, obj, prop, body) -> LLetJsPropGet(v, obj, prop, go body)
+        | LJsPropSet(obj, prop, value, body) -> LJsPropSet(obj, prop, value, go body)
+        | LLetJsPropGetDyn(v, obj, key, body) -> LLetJsPropGetDyn(v, obj, key, go body)
+        | LJsPropSetDyn(obj, key, value, body) -> LJsPropSetDyn(obj, key, value, go body)
+        | LLetJsArrayGet(v, arr, idx, body) -> LLetJsArrayGet(v, arr, idx, go body)
+        | LJsArraySet(arr, idx, value, body) -> LJsArraySet(arr, idx, value, go body)
+        | LLetJsNewArray(v, elems, body) -> LLetJsNewArray(v, elems, go body)
+        | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, go body)
+        | LLetFuncAddr(v, funcName, body) -> LLetFuncAddr(v, funcName, go body)
+        | LLetICGet(v, obj, propHash, icDataAddr, body) -> LLetICGet(v, obj, propHash, icDataAddr, go body)
+        | LLetAwait(v, promise, asyncPromise, resumeCont, body) -> LLetAwait(v, promise, asyncPromise, resumeCont, go body)
+        | LCall(v, func, args, body) -> LCall(v, func, args, go body)
+        | LCallIndirect(v, addr, args, body) -> LCallIndirect(v, addr, args, go body)
+        | LClosureCall(v, closure, args, body) -> LClosureCall(v, closure, args, go body)
+        | LLetCont(n, ps, kind, contBody, body) ->
+            LLetCont(n, ps, kind, go contBody, go body)
+        | LIf(cond, thn, els) ->
+            LIf(cond, go thn, go els)
+        | LTry(body, catches, catchAll) ->
+            LTry(
+                go body,
+                catches |> List.map (fun (tag, ps, handler) -> tag, ps, go handler),
+                catchAll |> Option.map go)
+        | LAppCont _
+        | LThrow _
+        | LRethrow _
+        | LHalt _ as expr ->
+            expr
+
+    let result = go expr
+    result, retargeted, failed
+
+let private optimizeLinearContinuationsExpr expr =
+    let catchHandlers = collectLinearPushCatchHandlers expr
+    let mutable stats = emptyLinearContinuationOptimizeStats
+    let expr =
+        if linearContinuationParamPruneEnabled() then
+            let pruneInfo = collectLinearContinuationParamPruneInfo catchHandlers expr
+            let pruned, pruneStats = rewriteLinearContinuationParamPruning pruneInfo expr
+            stats <-
+                { stats with
+                    ContinuationParamsRemoved = stats.ContinuationParamsRemoved + pruneStats.ParamsRemoved
+                    ContinuationArgsRemoved = stats.ContinuationArgsRemoved + pruneStats.ArgsRemoved
+                    ContinuationParamDropsRemoved = stats.ContinuationParamDropsRemoved + pruneStats.ParamDropsRemoved
+                    ContinuationArgDropsInserted = stats.ContinuationArgDropsInserted + pruneStats.ArgDropsInserted }
+            pruned
+        else
+            expr
+
+    let rec go =
+        function
+        | LLetCont(name, pars, kind, contBody, body) ->
+            let contBody' = go contBody
+            let body' = go body
+            let nameLabel = Ident.toLabel name
+            let refs = lazy (continuationRefs body')
+            let isDead () = not (Set.contains name refs.Value)
+            if kind = OneShot && not (catchHandlers.Contains nameLabel) then
+                match tryForwardingContinuationBody name contBody' with
+                | Some(target, targetArgs) ->
+                    let body'', retargeted, failed =
+                        retargetLinearContinuationApps name pars target targetArgs body'
+                    if not failed && retargeted > 0L then
+                        stats <-
+                            { stats with
+                                ContinuationsForwarded = stats.ContinuationsForwarded + 1L
+                                ContinuationAppsRetargeted = stats.ContinuationAppsRetargeted + retargeted
+                                ContinuationsRemoved = stats.ContinuationsRemoved + 1L }
+                        body''
+                    elif isDead() then
+                        stats <- { stats with ContinuationsRemoved = stats.ContinuationsRemoved + 1L }
+                        body'
+                    else
+                        LLetCont(name, pars, kind, contBody', body')
+                | None ->
+                    if isDead() then
+                        stats <- { stats with ContinuationsRemoved = stats.ContinuationsRemoved + 1L }
+                        body'
+                    else
+                        LLetCont(name, pars, kind, contBody', body')
+            else
+                LLetCont(name, pars, kind, contBody', body')
+        | expr ->
+            mapOsrChildren go expr
+
+    go expr, stats
+
+let optimizeLinearContinuationsWithStats (prog: LProgram) : LProgram * LinearContinuationOptimizeStats =
+    if not (linearContinuationShrinkEnabled()) then
+        prog, emptyLinearContinuationOptimizeStats
+    else
+        let optimizeOne program =
+            let functions, fnStats =
+                (([], emptyLinearContinuationOptimizeStats), program.Functions)
+                ||> List.fold (fun (acc, stats) f ->
+                    let body, bodyStats = optimizeLinearContinuationsExpr f.Body
+                    ({ f with Body = body } :: acc, addLinearContinuationOptimizeStats stats bodyStats))
+            let main, mainStats = optimizeLinearContinuationsExpr program.Main
+            { Functions = List.rev functions; Main = main },
+            addLinearContinuationOptimizeStats fnStats mainStats
+
+        let maxIterations = 6
+        let rec loop remaining current totalStats =
+            if remaining <= 0 then
+                current, totalStats
+            else
+                let next, iterStats = optimizeOne current
+                let totalStats' =
+                    addLinearContinuationOptimizeStats
+                        totalStats
+                        { iterStats with Iterations = 1 }
+                if iterStats.ContinuationsForwarded = 0L
+                   && iterStats.ContinuationAppsRetargeted = 0L
+                   && iterStats.ContinuationsRemoved = 0L
+                   && iterStats.ContinuationParamsRemoved = 0L
+                   && iterStats.ContinuationArgsRemoved = 0L
+                   && iterStats.ContinuationParamDropsRemoved = 0L
+                   && iterStats.ContinuationArgDropsInserted = 0L then
+                    next, totalStats'
+                else
+                    loop (remaining - 1) next totalStats'
+        loop maxIterations prog emptyLinearContinuationOptimizeStats
+
+let optimizeLinearContinuations prog =
+    optimizeLinearContinuationsWithStats prog |> fst
+
+type LinearPredicateBranchStats = {
+    CompareBranchesSunk: int64
+}
+
+let private emptyLinearPredicateBranchStats = {
+    CompareBranchesSunk = 0L
+}
+
+let private linearPredicateBranchEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_PRED_BRANCH") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private shouldTraceLinearPredicateBranch () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_PRED_BRANCH_TRACE") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private isLinearDirectBranchComparePrim =
+    function
+    | LOp(ICmp(W64, _))
+    | LOp(ICmpU(W64, _)) -> true
+    | _ -> false
+
+let private trySinkCompareToBranch var prim args body =
+    let varSet = Set.singleton var
+    let argVars = valuesVars args
+    let bindsOrConsumesCompareInput ids =
+        ids |> List.exists (fun id -> Set.contains id argVars || id = var)
+    let rec sink expr =
+        match expr with
+        | LIf(LVar cond, thn, els) when cond = var && not (exprUses varSet thn) && not (exprUses varSet els) ->
+            Some(LLetPrim(var, prim, args, LIf(LVar var, thn, els)))
+        | LLetCont(name, pars, kind, contBody, contBodyExpr) when not (exprUses varSet contBody) ->
+            sink contBodyExpr
+            |> Option.map (fun body' -> LLetCont(name, pars, kind, contBody, body'))
+        | LLetVal(bound, value, next)
+            when not (valueUses varSet value)
+                 && not (bindsOrConsumesCompareInput [bound]) ->
+            sink next
+            |> Option.map (fun next' -> LLetVal(bound, value, next'))
+        | LLetDup(a, b, source, next)
+            when not (valueUses varSet source)
+                 && not (valuesUseAny argVars [source])
+                 && not (bindsOrConsumesCompareInput [a; b]) ->
+            sink next
+            |> Option.map (fun next' -> LLetDup(a, b, source, next'))
+        | LDrop(dropped, next)
+            when dropped <> var && not (Set.contains dropped argVars) ->
+            sink next
+            |> Option.map (fun next' -> LDrop(dropped, next'))
+        | _ ->
+            None
+    sink body
+
+let optimizeLinearPredicateBranchesWithStats (prog: LProgram) : LProgram * LinearPredicateBranchStats =
+    if not (linearPredicateBranchEnabled()) then
+        prog, emptyLinearPredicateBranchStats
+    else
+        let mutable stats = emptyLinearPredicateBranchStats
+        let bump () =
+            stats <- { stats with CompareBranchesSunk = stats.CompareBranchesSunk + 1L }
+
+        let rec go =
+            function
+            | LLetPrim(var, prim, args, body) when isLinearDirectBranchComparePrim prim ->
+                let body' = go body
+                match trySinkCompareToBranch var prim args body' with
+                | Some sunk ->
+                    bump()
+                    sunk
+                | None ->
+                    LLetPrim(var, prim, args, body')
+            | LLetVal(var, value, body) -> LLetVal(var, value, go body)
+            | LLetPrim(var, prim, args, body) -> LLetPrim(var, prim, args, go body)
+            | LLetDup(var1, var2, source, body) -> LLetDup(var1, var2, source, go body)
+            | LDrop(var, body) -> LDrop(var, go body)
+            | LLetLoad(var, width, ptr, body) -> LLetLoad(var, width, ptr, go body)
+            | LStore(width, ptr, value, body) -> LStore(width, ptr, value, go body)
+            | LLetAllocBox(var, initial, body) -> LLetAllocBox(var, initial, go body)
+            | LLetLoadBox(var, box, body) -> LLetLoadBox(var, box, go body)
+            | LStoreBox(box, value, body) -> LStoreBox(box, value, go body)
+            | LLetMakeClosure(var, funcName, captures, body) -> LLetMakeClosure(var, funcName, captures, go body)
+            | LLetEnvGet(var, env, slot, body) -> LLetEnvGet(var, env, slot, go body)
+            | LLetJsPropGet(var, obj, prop, body) -> LLetJsPropGet(var, obj, prop, go body)
+            | LJsPropSet(obj, prop, value, body) -> LJsPropSet(obj, prop, value, go body)
+            | LLetJsPropGetDyn(var, obj, key, body) -> LLetJsPropGetDyn(var, obj, key, go body)
+            | LJsPropSetDyn(obj, key, value, body) -> LJsPropSetDyn(obj, key, value, go body)
+            | LLetJsArrayGet(var, arr, idx, body) -> LLetJsArrayGet(var, arr, idx, go body)
+            | LJsArraySet(arr, idx, value, body) -> LJsArraySet(arr, idx, value, go body)
+            | LLetJsNewArray(var, elems, body) -> LLetJsNewArray(var, elems, go body)
+            | LLetJsNewObject(var, props, body) -> LLetJsNewObject(var, props, go body)
+            | LLetFuncAddr(var, funcName, body) -> LLetFuncAddr(var, funcName, go body)
+            | LLetICGet(var, obj, propHash, icDataAddr, body) -> LLetICGet(var, obj, propHash, icDataAddr, go body)
+            | LLetAwait(var, promise, asyncPromise, resumeCont, body) -> LLetAwait(var, promise, asyncPromise, resumeCont, go body)
+            | LCall(var, func, args, body) -> LCall(var, func, args, go body)
+            | LCallIndirect(var, addr, args, body) -> LCallIndirect(var, addr, args, go body)
+            | LClosureCall(var, closure, args, body) -> LClosureCall(var, closure, args, go body)
+            | LLetCont(name, pars, kind, contBody, body) ->
+                LLetCont(name, pars, kind, go contBody, go body)
+            | LIf(cond, thn, els) ->
+                LIf(cond, go thn, go els)
+            | LTry(body, catches, catchAll) ->
+                LTry(
+                    go body,
+                    catches |> List.map (fun (tag, pars, handler) -> tag, pars, go handler),
+                    catchAll |> Option.map go)
+            | LAppCont _
+            | LThrow _
+            | LRethrow _
+            | LHalt _ as expr ->
+                expr
+
+        let functions = prog.Functions |> List.map (fun f -> { f with Body = go f.Body })
+        let main = go prog.Main
+        { Functions = functions; Main = main }, stats
+
+let optimizeLinearPredicateBranches prog =
+    optimizeLinearPredicateBranchesWithStats prog |> fst
+
+type LinearLoopInvariantHoistStats = {
+    StringLengthsHoisted: int64
+}
+
+let private emptyLinearLoopInvariantHoistStats = {
+    StringLengthsHoisted = 0L
+}
+
+let private linearLoopInvariantHoistEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_LOOP_INVARIANT_HOIST") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private shouldTraceLinearLoopInvariantHoist () =
+    match System.Environment.GetEnvironmentVariable("JS_LINEAR_LOOP_INVARIANT_HOIST_TRACE") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private isHoistableLoopInvariantPrim =
+    function
+    | LBuiltin ("fsharp_string_length_unchecked_value" | "fsharp_string_length_value" | "js_string_length_value") -> true
+    | _ -> false
+
+let private lvalueMentionsAny (blocked: Set<Ident>) =
+    function
+    | LVar id -> Set.contains id blocked
+    | LConst _ -> false
+
+let private loopInvariantArgs params_ args =
+    let blocked = Set.ofList params_
+    args |> List.forall (fun arg -> not (lvalueMentionsAny blocked arg))
+
+let private unconditionallyEntersContinuation target expr =
+    let rec go =
+        function
+        | LLetVal(_, _, body)
+        | LLetDup(_, _, _, body)
+        | LDrop(_, body) ->
+            go body
+        | LAppCont(name, _) ->
+            name = target
+        | _ ->
+            false
+    go expr
+
+let optimizeLinearLoopInvariantHoistsWithStats (prog: LProgram) : LProgram * LinearLoopInvariantHoistStats =
+    if not (linearLoopInvariantHoistEnabled()) then
+        prog, emptyLinearLoopInvariantHoistStats
+    else
+        let mutable stats = emptyLinearLoopInvariantHoistStats
+        let bumpStringLength () =
+            stats <- { stats with StringLengthsHoisted = stats.StringLengthsHoisted + 1L }
+
+        let rec go =
+            function
+            | LLetCont(name, pars, OneShot, contBody, body) ->
+                let contBody' = go contBody
+                let body' = go body
+                match contBody' with
+                | LLetPrim(var, prim, args, rest)
+                    when isHoistableLoopInvariantPrim prim
+                         && loopInvariantArgs pars args
+                         && unconditionallyEntersContinuation name body' ->
+                    bumpStringLength()
+                    LLetPrim(var, prim, args, LLetCont(name, pars, OneShot, rest, body'))
+                | _ ->
+                    LLetCont(name, pars, OneShot, contBody', body')
+            | LLetCont(name, pars, kind, contBody, body) ->
+                LLetCont(name, pars, kind, go contBody, go body)
+            | LLetVal(var, value, body) -> LLetVal(var, value, go body)
+            | LLetPrim(var, prim, args, body) -> LLetPrim(var, prim, args, go body)
+            | LLetDup(var1, var2, source, body) -> LLetDup(var1, var2, source, go body)
+            | LDrop(var, body) -> LDrop(var, go body)
+            | LLetLoad(var, width, ptr, body) -> LLetLoad(var, width, ptr, go body)
+            | LStore(width, ptr, value, body) -> LStore(width, ptr, value, go body)
+            | LLetAllocBox(var, initial, body) -> LLetAllocBox(var, initial, go body)
+            | LLetLoadBox(var, box, body) -> LLetLoadBox(var, box, go body)
+            | LStoreBox(box, value, body) -> LStoreBox(box, value, go body)
+            | LLetMakeClosure(var, funcName, captures, body) -> LLetMakeClosure(var, funcName, captures, go body)
+            | LLetEnvGet(var, env, slot, body) -> LLetEnvGet(var, env, slot, go body)
+            | LLetJsPropGet(var, obj, prop, body) -> LLetJsPropGet(var, obj, prop, go body)
+            | LJsPropSet(obj, prop, value, body) -> LJsPropSet(obj, prop, value, go body)
+            | LLetJsPropGetDyn(var, obj, key, body) -> LLetJsPropGetDyn(var, obj, key, go body)
+            | LJsPropSetDyn(obj, key, value, body) -> LJsPropSetDyn(obj, key, value, go body)
+            | LLetJsArrayGet(var, arr, idx, body) -> LLetJsArrayGet(var, arr, idx, go body)
+            | LJsArraySet(arr, idx, value, body) -> LJsArraySet(arr, idx, value, go body)
+            | LLetJsNewArray(var, elems, body) -> LLetJsNewArray(var, elems, go body)
+            | LLetJsNewObject(var, props, body) -> LLetJsNewObject(var, props, go body)
+            | LLetFuncAddr(var, funcName, body) -> LLetFuncAddr(var, funcName, go body)
+            | LLetICGet(var, obj, propHash, icDataAddr, body) -> LLetICGet(var, obj, propHash, icDataAddr, go body)
+            | LLetAwait(var, promise, asyncPromise, resumeCont, body) -> LLetAwait(var, promise, asyncPromise, resumeCont, go body)
+            | LCall(var, func, args, body) -> LCall(var, func, args, go body)
+            | LCallIndirect(var, addr, args, body) -> LCallIndirect(var, addr, args, go body)
+            | LClosureCall(var, closure, args, body) -> LClosureCall(var, closure, args, go body)
+            | LIf(cond, thn, els) ->
+                LIf(cond, go thn, go els)
+            | LTry(body, catches, catchAll) ->
+                LTry(
+                    go body,
+                    catches |> List.map (fun (tag, pars, handler) -> tag, pars, go handler),
+                    catchAll |> Option.map go)
+            | LAppCont _
+            | LThrow _
+            | LRethrow _
+            | LHalt _ as expr ->
+                expr
+
+        let functions = prog.Functions |> List.map (fun f -> { f with Body = go f.Body })
+        let main = go prog.Main
+        { Functions = functions; Main = main }, stats
+
+let optimizeLinearLoopInvariantHoists prog =
+    optimizeLinearLoopInvariantHoistsWithStats prog |> fst
 
 let private collectOneShotContinuationDefs (prog: LProgram) =
     let defs = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
@@ -2922,7 +5339,7 @@ let private propagateContParamOrigins (prog: CpsProgram) =
     walk Map.empty prog.Main
 
 /// Linearize a CPS program
-let private linearizeProgramDirect (prog: CpsProgram) : LProgram =
+let private linearizeProgramDirect (optimizationContract: ProgramOptimizationContract) (prog: CpsProgram) : LProgram =
     propagateContParamOrigins prog
     let fresh = FreshGen()
     let hoisted = ResizeArray<LFunDef>()
@@ -2941,16 +5358,79 @@ let private linearizeProgramDirect (prog: CpsProgram) : LProgram =
           HasEnvParam = hasEnvParam
           Body = body }
 
-    { Functions = (prog.Functions |> List.map linearizeFun) @ (hoisted |> Seq.toList)
-      Main = linearize { Fresh = fresh; Copies = System.Collections.Generic.Dictionary<Ident, Ident list>(); HoistedFuns = hoisted } prog.Main }
+    let linearProgram =
+        { Functions = (prog.Functions |> List.map linearizeFun) @ (hoisted |> Seq.toList)
+          Main = linearize { Fresh = fresh; Copies = System.Collections.Generic.Dictionary<Ident, Ident list>(); HoistedFuns = hoisted } prog.Main }
+    let inlined, inlineStats = inlineLinearFunctions optimizationContract linearProgram
+    if shouldTraceLinearFunctionInline()
+       && (inlineStats.Candidates <> 0L || inlineStats.CallsInlined <> 0L) then
+        eprintfn
+            "[linear-inline-funs] iterations=%d candidates=%d callsInlined=%d"
+            inlineStats.Iterations
+            inlineStats.Candidates
+            inlineStats.CallsInlined
+    let continuationShrunk, continuationStats = optimizeLinearContinuationsWithStats inlined
+    if shouldTraceLinearContinuationShrink()
+       && (continuationStats.ContinuationsForwarded <> 0L
+           || continuationStats.ContinuationAppsRetargeted <> 0L
+           || continuationStats.ContinuationsRemoved <> 0L
+           || continuationStats.ContinuationParamsRemoved <> 0L
+           || continuationStats.ContinuationArgsRemoved <> 0L
+           || continuationStats.ContinuationParamDropsRemoved <> 0L
+           || continuationStats.ContinuationArgDropsInserted <> 0L) then
+        eprintfn
+            "[linear-cont-shrink] iterations=%d forwarded=%d retargeted=%d removed=%d paramsRemoved=%d argsRemoved=%d paramDropsRemoved=%d argDropsInserted=%d"
+            continuationStats.Iterations
+            continuationStats.ContinuationsForwarded
+            continuationStats.ContinuationAppsRetargeted
+            continuationStats.ContinuationsRemoved
+            continuationStats.ContinuationParamsRemoved
+            continuationStats.ContinuationArgsRemoved
+            continuationStats.ContinuationParamDropsRemoved
+            continuationStats.ContinuationArgDropsInserted
+    let predicateBranched, predicateBranchStats = optimizeLinearPredicateBranchesWithStats continuationShrunk
+    if shouldTraceLinearPredicateBranch()
+       && predicateBranchStats.CompareBranchesSunk <> 0L then
+        eprintfn
+            "[linear-pred-branch] compareBranchesSunk=%d"
+            predicateBranchStats.CompareBranchesSunk
+    let loopInvariantHoisted, loopInvariantHoistStats = optimizeLinearLoopInvariantHoistsWithStats predicateBranched
+    if shouldTraceLinearLoopInvariantHoist()
+       && loopInvariantHoistStats.StringLengthsHoisted <> 0L then
+        eprintfn
+            "[linear-loop-hoist] stringLengthsHoisted=%d"
+            loopInvariantHoistStats.StringLengthsHoisted
+    let fieldForwarded, fieldForwardStats = optimizeLinearCompactFieldForwarding loopInvariantHoisted
+    if shouldTraceLinearCompactFieldForward()
+       && (fieldForwardStats.GetsForwarded <> 0L
+           || fieldForwardStats.GetsCached <> 0L
+           || fieldForwardStats.ValueDupsInserted <> 0L) then
+        eprintfn
+            "[linear-field-forward] getsForwarded=%d getsCached=%d valueDupsInserted=%d"
+            fieldForwardStats.GetsForwarded
+            fieldForwardStats.GetsCached
+            fieldForwardStats.ValueDupsInserted
+    let optimized, aggregateStats = optimizeLinearFSharpAggregates fieldForwarded
+    if shouldTraceLinearFSharpAggregateOptimize()
+       && (aggregateStats.ConstructorsRemoved <> 0L
+           || aggregateStats.ProjectionsForwarded <> 0L
+           || aggregateStats.LengthsForwarded <> 0L
+           || aggregateStats.DropsInserted <> 0L) then
+        eprintfn
+            "[linear-fsharp-agg] constructorsRemoved=%d projectionsForwarded=%d lengthsForwarded=%d dropsInserted=%d"
+            aggregateStats.ConstructorsRemoved
+            aggregateStats.ProjectionsForwarded
+            aggregateStats.LengthsForwarded
+            aggregateStats.DropsInserted
+    optimized
 
-let linearizeProgram (prog: CpsProgram) : LProgram =
+let linearizeProgramWithOptimizationContract (optimizationContract: ProgramOptimizationContract) (prog: CpsProgram) : LProgram =
     let mutable result = Unchecked.defaultof<LProgram>
     let mutable error: exn option = None
     let worker =
         Thread(ThreadStart(fun () ->
             try
-                result <- linearizeProgramDirect prog
+                result <- linearizeProgramDirect optimizationContract prog
             with ex ->
                 error <- Some ex
         ), 1024 * 1024 * 1024)
@@ -2959,6 +5439,9 @@ let linearizeProgram (prog: CpsProgram) : LProgram =
     match error with
     | Some ex -> raise ex
     | None -> result
+
+let linearizeProgram (prog: CpsProgram) : LProgram =
+    linearizeProgramWithOptimizationContract ProgramOptimizationContract.openWorld prog
 
 // ============================================================================
 // Pretty printer

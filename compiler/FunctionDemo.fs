@@ -72,16 +72,37 @@ let transformWithParams (paramNames: string list) (stmt: HL.Expr) : LinearCps.Ex
 let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.Expr) : byte[] =
     let ctx : LowCodeGen.AllocCtx = {
         FreeRegs = LowCodeGen.allocatableRegs
+        FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
+        VRegBindCounts = System.Collections.Generic.Dictionary()
+        ScalarBoolVRegs = Set.empty
         RootKinds = System.Collections.Generic.Dictionary()
+        KnownAllocPtrs = System.Collections.Generic.HashSet()
+        KnownFreshHeapRefs = System.Collections.Generic.HashSet()
+        GcHomes = System.Collections.Generic.Dictionary()
+        ReleaseProtected = System.Collections.Generic.HashSet()
+        LabelLiveIns = Map.empty
+        VRegRootFacts = Set.empty
+        LabelRefCounts = Map.empty
+        FunctionReturnRoots = Map.empty
+        FunctionParamRoots = Map.empty
+        FunctionMaySafepoints = Map.empty
+        DirectRegCallAbiFunctions = Set.empty
         AllocSafepointRoots = LowCodeGen.computeAllocSafepointRoots expr
         NextAllocSafepoint = 0
         JsCallSafepointRoots = LowCodeGen.computeJsCallSafepointRoots expr
         NextJsCallSafepoint = 0
         StackOffset = -8
+        InitialStackOffset = 0
         ExnChainSlot = None
         IsMainEntry = true  // For standalone function demo
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
+        GcStackMapCount = 0
+        GcStackMapRootSlots = 0
+        GcStackMapBitmapWords = 0
+        LocalRaReleases = 0
+        LocalRaRegReuses = 0
+        LocalRaStackReuses = 0
     }
 
     // Allocate locations for parameter vregs

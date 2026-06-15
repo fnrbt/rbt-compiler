@@ -27,21 +27,25 @@
     <Compile Include="IR\CpsConvert.fs" />
     <Compile Include="IR\SSA.fs" />
     <Compile Include="IR\CpsEmit.fs" />
+    <Compile Include="IR\CpsOptimize.fs" />
     <Compile Include="IR\Contification.fs" />
     <Compile Include="IR\Pipeline.fs" />
     <Compile Include="IR\Linearity.fs" />
     <Compile Include="IR\LowIR.fs" />
+    <Compile Include="IR\LowIROptimize.fs" />
     <Compile Include="IR\RuntimeContextLayout.fs" />
     <Compile Include="IR\LowerToLowIR.fs" />
     <Compile Include="IR\CpsPipeline.fs" />
     <Compile Include="IR\CpsPipelineTest.fs" />
+
+    <!-- Shared heap layout definitions used by CodeGen and QuoteLang -->
+    <Compile Include="QuoteLang\TypedPtr.fs" />
 
     <!-- CodeGen: HighLang → machine code -->
     <Compile Include="CodeGen\LinearCodeGen.fs" />
     <Compile Include="CodeGen\LowCodeGen.fs" />
 
     <!-- QuoteLang: F# quotations support -->
-    <Compile Include="QuoteLang\TypedPtr.fs" />
     <Compile Include="QuoteLang\QuoteLang.fs" />
     <Compile Include="QuoteLang\Float.fs" />
     <Compile Include="QuoteLang\DomRingLayout.fs" />

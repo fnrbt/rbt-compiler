@@ -3217,8 +3217,13 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let forwardMarker = 7L
     // Array layout offsets derived from struct layout (no hand-maintained offsets).
     let largeArrayLengthOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("Length"))
+    let largeArrayCapacityOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("Capacity"))
     let largeArrayMapRefOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>("MapRef"))
+    let largeArrayDataOff = int64 (Marshal.SizeOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>())
     let smallArrayCompanionOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsArrayHeader>("Companion"))
+    let fsharpAggregateTag = Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateTag
+    let fsharpAggregateMetaOff = Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateMeta
+    let fsharpAggregateDataOff = Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
     let dynMapSize = (Js.QuoteLang.TypedPtr.Offsets.DynMapSize + 7L) &&& ~~~7L
     let dynMapFlagsOff = Js.QuoteLang.TypedPtr.Offsets.DynMapFlags
@@ -3260,14 +3265,19 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 elif tag = 0L then 16L
                 elif tag = 1L then (4L + stringLen * 2L + 7L) &&& ~~~7L
                 elif tag = 4L then
-                    let capOrCompanion = load32i (absPtr + 4L)
                     let capacity =
-                        if (capOrCompanion &&& 7) = 1 then
-                            let rawCapacity = int64 (decodeSmi capOrCompanion)
-                            if rawCapacity > slotCount then rawCapacity else slotCount
-                        else slotCount
-                    (8L + capacity * 4L + 7L) &&& ~~~7L
+                        if slotCount = 0xFFFFL then
+                            int64 (load32i (absPtr + largeArrayCapacityOff))
+                        else
+                            let capOrCompanion = load32i (absPtr + 4L)
+                            if (capOrCompanion &&& 7) = 1 then
+                                let rawCapacity = int64 (decodeSmi capOrCompanion)
+                                if rawCapacity > slotCount then rawCapacity else slotCount
+                            else slotCount
+                    let dataOff = if slotCount = 0xFFFFL then largeArrayDataOff else 8L
+                    (dataOff + capacity * 4L + 7L) &&& ~~~7L
                 elif tag = 5L then 8L
+                elif tag = fsharpAggregateTag then (4L + slotCount * 4L + 7L) &&& ~~~7L
                 elif tag = dynMapTag then dynMapSize
                 else (4L + slotCount * 4L + 7L) &&& ~~~7L
 
@@ -3344,8 +3354,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif tag = 4L then
                         // Small array: length in header bits 16-31, scan companion(+4)
                         // + elements(+8). Large array (length bits == 0xFFFF sentinel):
-                        // flat layout with raw length@+4 and capacity@+8 (not heap refs,
-                        // skipped), elements@+12.
+                        // flat layout with raw length@+4/capacity@+8 (not heap refs),
+                        // map ref@+12, and elements at LargeArrayData.
                         if slotCount = 0xFFFFL then
                             // Scan the dynamic-map ref slot then the elements (both heap refs).
                             startOff <- largeArrayMapRefOff
@@ -3356,6 +3366,19 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif tag = 5L then
                         startOff <- 4L
                         scanCount <- 1L
+                    elif tag = fsharpAggregateTag then
+                        // F# aggregate: meta@+4 is a field root bitmap. Legacy
+                        // meta 0xFFFFFFFF keeps the old all-fields-root behavior.
+                        let fieldCount = if slotCount > 0L then slotCount - 1L else 0L
+                        let rootMask = (int64 (load32i (scanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
+                        let scanAll = rootMask = 0xFFFFFFFFL
+                        let mutable fieldIndex = 0L
+                        let mutable bit = 1L
+                        while fieldIndex < fieldCount do
+                            if scanAll || (rootMask &&& bit) <> 0L then
+                                rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + fsharpAggregateDataOff + fieldIndex * 4L)
+                            fieldIndex <- fieldIndex + 1L
+                            bit <- bit <<< 1
                     elif tag = 8L then
                         // Out-of-line props array: [packed:cap@16-31][slot0][slot1]...
                         // Scan all `capacity` value slots (prop values may be heap refs).
@@ -3522,10 +3545,28 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             while rootFrame <> 0L do
                 let prevFrame = load64i rootFrame
                 let rootCount = load64i (rootFrame + 8L)
-                let mutable gri = 0L
-                while gri < rootCount do
-                    rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (rootFrame + 16L + gri * 8L)
-                    gri <- gri + 1L
+                if rootCount = -1L then
+                    let frameRbp = load64i (rootFrame + 16L)
+                    let baseOffset = load64i (rootFrame + 24L)
+                    let slotCount = load64i (rootFrame + 32L)
+                    let wordCount = load64i (rootFrame + 40L)
+                    let mutable wi = 0L
+                    while wi < wordCount do
+                        let word = load64i (rootFrame + 48L + wi * 8L)
+                        let mutable bit = 0L
+                        let mutable mask = 1L
+                        while bit < 64L do
+                            let slotIndex = wi * 64L + bit
+                            if slotIndex < slotCount && (word &&& mask) <> 0L then
+                                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (frameRbp + baseOffset - slotIndex * 8L)
+                            mask <- mask <<< 1
+                            bit <- bit + 1L
+                        wi <- wi + 1L
+                else
+                    let mutable gri = 0L
+                    while gri < rootCount do
+                        rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (rootFrame + 16L + gri * 8L)
+                        gri <- gri + 1L
                 rootFrame <- prevFrame
 
             let shapeTableBase = load64i (ctxAddr + shapeTableBaseOffset)
@@ -4035,7 +4076,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     pi <- pi + 1L
                 if valid = 1L then
                     if (((int64 (load32i rawAbsPtr)) >>> 16) &&& 0xFFFFL) = 0xFFFFL then
-                        // Large flat layout (len32@+4, cap@+8, elems@+12). Mirrors the
+                        // Large flat layout stores elements at LargeArrayData. Mirrors the
                         // small path below but layout-aware, via the discriminating Arr.*.
                         let arrLenL = int64 (load32i (rawAbsPtr + 4L))
                         let curCapL = int64 (load32i (rawAbsPtr + 8L))

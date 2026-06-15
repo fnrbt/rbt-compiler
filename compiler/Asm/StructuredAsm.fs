@@ -392,8 +392,10 @@ let private blockPlacement (func: CFunc) : BlockOrder =
                 match func.Blocks.[idx].Term with
                 | Some (CJmp tgt) -> succs.Add(tgt)
                 | Some (CJcc(_, t, f)) ->
-                    succs.Add(t)
+                    // Prefer the false arm next so conditional branches can
+                    // fall through on the common miss path in test chains.
                     succs.Add(f)
+                    succs.Add(t)
                 | Some CRet | None -> ()
 
                 // Push in reverse order so first successor is popped first
@@ -422,7 +424,6 @@ let private blockPlacement (func: CFunc) : BlockOrder =
             // Jump to next block => can eliminate jump
             fallsThrough.[i] <- true
         | Some (CJcc(_, t, f)) ->
-            // TODO: Prefer false branch as fall-through, invert condition if needed
             if f = nextBlockIdx then
                 fallsThrough.[i] <- true
         | _ -> ()
@@ -432,20 +433,132 @@ let private blockPlacement (func: CFunc) : BlockOrder =
 /// P3: Jump relaxation (rel8 vs rel32)
 type private JumpSize = Short | Near
 
-let private jumpRelaxation (func: CFunc) (ordering: BlockOrder) : Map<int, JumpSize> =
-    // For now, use Near (rel32) for all jumps
-    // TODO: Compute actual distances and use Short (rel8) when possible
-    // This requires iterating to fixpoint as sizes affect offsets
+type private BranchJumpSizes = {
+    Primary: JumpSize
+    Secondary: JumpSize
+}
 
-    let jumpSizes = Dictionary<int, JumpSize>()
+let private jumpSizeBytes (backend: IBackend) size =
+    match size with
+    | Short -> backend.JmpRel8Size
+    | Near -> backend.JmpRel32Size
+
+let private jccSizeBytes (backend: IBackend) size =
+    match size with
+    | Short -> backend.JccRel8Size
+    | Near -> backend.JccRel32Size
+
+let private instrSize instr =
+    match instr with
+    | CRaw bytes -> bytes.Length
+    | CCallSym _ -> 1
+    | CCallLabel _ -> 5
+    | CCallAddr _ -> 12
+    | CMovAddrSlot _ -> 10
+    | CLeaLabel _ -> 7
+
+let private blockInsnSize (block: CBlock) =
+    let mutable size = 0
+    for instr in block.Insns do
+        size <- size + instrSize instr
+    size
+
+let private getJumpSizes (sizes: Dictionary<int, BranchJumpSizes>) blockIdx =
+    match sizes.TryGetValue blockIdx with
+    | true, s -> s
+    | false, _ -> { Primary = Near; Secondary = Near }
+
+let private setJumpSizes (sizes: Dictionary<int, BranchJumpSizes>) blockIdx next =
+    let old = getJumpSizes sizes blockIdx
+    if old <> next then
+        sizes.[blockIdx] <- next
+        true
+    else
+        false
+
+let private rel8Fits offset =
+    offset >= -128 && offset <= 127
+
+let private computeBlockOffsets
+    (backend: IBackend)
+    (func: CFunc)
+    (ordering: BlockOrder)
+    (sizes: Dictionary<int, BranchJumpSizes>)
+    =
+    let blockOffsets = Array.create func.Blocks.Length -1
+    let mutable pos = 0
     for i = 0 to ordering.Order.Length - 1 do
-        let blockIdx = ordering.Order.[i]
-        match func.Blocks.[blockIdx].Term with
-        | Some (CJmp _) -> jumpSizes.[blockIdx] <- Near
-        | Some (CJcc _) -> jumpSizes.[blockIdx] <- Near
+        let idx = ordering.Order.[i]
+        let block = func.Blocks.[idx]
+        blockOffsets.[idx] <- pos
+        pos <- pos + blockInsnSize block
+        let canFallThrough = i < ordering.Order.Length - 1
+        let nextBlock = if canFallThrough then Some ordering.Order.[i + 1] else None
+        let j = getJumpSizes sizes idx
+        pos <-
+            pos +
+            match block.Term with
+            | Some CRet -> 1
+            | Some (CJmp tgt) ->
+                if ordering.FallsThrough.[i] && Some tgt = nextBlock then 0
+                else jumpSizeBytes backend j.Primary
+            | Some (CJcc(cond, _, f)) ->
+                let useFallThrough = ordering.FallsThrough.[i] && Some f = nextBlock
+                let falseJumpSize = if useFallThrough then 0 else jumpSizeBytes backend j.Secondary
+                backend.EncodeCondTest cond |> Array.length
+                |> fun condBytes -> condBytes + jccSizeBytes backend j.Primary + falseJumpSize
+            | None -> 1
+    blockOffsets, pos
+
+let private jumpRelaxation (backend: IBackend) (func: CFunc) (ordering: BlockOrder) =
+    let sizes = Dictionary<int, BranchJumpSizes>()
+    for i = 0 to ordering.Order.Length - 1 do
+        let idx = ordering.Order.[i]
+        match func.Blocks.[idx].Term with
+        | Some (CJmp _) | Some (CJcc _) ->
+            sizes.[idx] <- { Primary = Near; Secondary = Near }
         | _ -> ()
 
-    jumpSizes |> Seq.map (fun kvp -> kvp.Key, kvp.Value) |> Map.ofSeq
+    let mutable changed = true
+    let mutable pass = 0
+    while changed && pass < 20 do
+        pass <- pass + 1
+        changed <- false
+        let blockOffsets, _ = computeBlockOffsets backend func ordering sizes
+        for i = 0 to ordering.Order.Length - 1 do
+            let idx = ordering.Order.[i]
+            let block = func.Blocks.[idx]
+            let blockStart = blockOffsets.[idx]
+            let bodySize = blockInsnSize block
+            let termStart = blockStart + bodySize
+            let canFallThrough = i < ordering.Order.Length - 1
+            let nextBlock = if canFallThrough then Some ordering.Order.[i + 1] else None
+            match block.Term with
+            | Some (CJmp tgt) ->
+                if not (ordering.FallsThrough.[i] && Some tgt = nextBlock) then
+                    let targetOffset = blockOffsets.[tgt]
+                    let shortOffset = targetOffset - (termStart + backend.JmpRel8Size)
+                    let primary = if rel8Fits shortOffset then Short else Near
+                    if setJumpSizes sizes idx { Primary = primary; Secondary = Near } then
+                        changed <- true
+            | Some (CJcc(cond, t, f)) ->
+                let condSize = backend.EncodeCondTest cond |> Array.length
+                let jccStart = termStart + condSize
+                let trueTarget = blockOffsets.[t]
+                let trueShortOffset = trueTarget - (jccStart + backend.JccRel8Size)
+                let primary = if rel8Fits trueShortOffset then Short else Near
+                let useFallThrough = ordering.FallsThrough.[i] && Some f = nextBlock
+                let secondary =
+                    if useFallThrough then Near
+                    else
+                        let falseJmpStart = jccStart + jccSizeBytes backend primary
+                        let falseTarget = blockOffsets.[f]
+                        let falseShortOffset = falseTarget - (falseJmpStart + backend.JmpRel8Size)
+                        if rel8Fits falseShortOffset then Short else Near
+                if setJumpSizes sizes idx { Primary = primary; Secondary = secondary } then
+                    changed <- true
+            | _ -> ()
+    sizes
 
 // ============================================================================
 // Emitter - CFG → bytes using X64 encoder
@@ -487,6 +600,7 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
     let t0 = sw.ElapsedMilliseconds
     let ordering = blockPlacement func
     let t1 = sw.ElapsedMilliseconds
+    let jumpSizes = jumpRelaxation backend func ordering
     let blockOffsets = Array.create func.Blocks.Length -1
     let jumpPatches = ResizeArray<JumpPatch>()
     let callPatches = ResizeArray<CallPatch>()
@@ -496,21 +610,21 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
     for i = 0 to ordering.Order.Length - 1 do
         let block = func.Blocks.[ordering.Order.[i]]
         for instr in block.Insns do
-            estimatedCodeSize <-
-                estimatedCodeSize +
-                match instr with
-                | CRaw bytes -> bytes.Length
-                | CCallSym _ -> 1
-                | CCallLabel _ -> 5
-                | CCallAddr _ -> 12
-                | CMovAddrSlot _ -> 10
-                | CLeaLabel _ -> 7
+            estimatedCodeSize <- estimatedCodeSize + instrSize instr
+        let canFallThrough = i < ordering.Order.Length - 1
+        let nextBlock = if canFallThrough then Some ordering.Order.[i + 1] else None
+        let j = getJumpSizes jumpSizes ordering.Order.[i]
         estimatedCodeSize <-
             estimatedCodeSize +
             match block.Term with
             | Some CRet -> 1
-            | Some (CJmp _) -> 5
-            | Some (CJcc _) -> 16
+            | Some (CJmp tgt) ->
+                if ordering.FallsThrough.[i] && Some tgt = nextBlock then 0
+                else jumpSizeBytes backend j.Primary
+            | Some (CJcc(cond, _, f)) ->
+                let useFallThrough = ordering.FallsThrough.[i] && Some f = nextBlock
+                let falseJumpSize = if useFallThrough then 0 else jumpSizeBytes backend j.Secondary
+                (backend.EncodeCondTest cond |> Array.length) + jccSizeBytes backend j.Primary + falseJumpSize
             | None -> 1
     let code = ResizeArray<byte>(max 1024 estimatedCodeSize)
 
@@ -594,27 +708,46 @@ let emitWithAddrPatches (backend: IBackend) (func: CFunc) : byte[] * AddrPatch l
                 () // Fall through, no jump needed
             else
                 // Emit jump - will be patched later
-                let patchPos = code.Count + 1  // After 0xE9 opcode
-                jumpPatches.Add({ Pos = patchPos; Target = tgt; IsRel32 = true })
-                code.AddRange(backend.EncodeJmpRel32 0)
+                match (getJumpSizes jumpSizes idx).Primary with
+                | Short ->
+                    let patchPos = code.Count + 1  // After EB opcode
+                    jumpPatches.Add({ Pos = patchPos; Target = tgt; IsRel32 = false })
+                    code.AddRange(backend.EncodeJmpRel8 0y)
+                | Near ->
+                    let patchPos = code.Count + 1  // After E9 opcode
+                    jumpPatches.Add({ Pos = patchPos; Target = tgt; IsRel32 = true })
+                    code.AddRange(backend.EncodeJmpRel32 0)
 
         | Some (CJcc(cond, t, f)) ->
             // Check if we can use fall-through for false branch
             let useFallThrough = ordering.FallsThrough.[i] && Some f = nextBlock
+            let sizes = getJumpSizes jumpSizes idx
 
             // Emit condition test
             code.AddRange(backend.EncodeCondTest cond)
 
             // Emit conditional jump to true branch - will be patched later
-            let condPatchPos = code.Count + 2  // After 0F 8x opcodes
-            jumpPatches.Add({ Pos = condPatchPos; Target = t; IsRel32 = true })
-            code.AddRange(backend.EncodeJccRel32 cond 0)
+            match sizes.Primary with
+            | Short ->
+                let condPatchPos = code.Count + 1  // After 7x opcode
+                jumpPatches.Add({ Pos = condPatchPos; Target = t; IsRel32 = false })
+                code.AddRange(backend.EncodeJccRel8 cond 0y)
+            | Near ->
+                let condPatchPos = code.Count + 2  // After 0F 8x opcodes
+                jumpPatches.Add({ Pos = condPatchPos; Target = t; IsRel32 = true })
+                code.AddRange(backend.EncodeJccRel32 cond 0)
 
             // Emit unconditional jump to false branch (unless falling through)
             if not useFallThrough then
-                let uncondPatchPos = code.Count + 1
-                jumpPatches.Add({ Pos = uncondPatchPos; Target = f; IsRel32 = true })
-                code.AddRange(backend.EncodeJmpRel32 0)
+                match sizes.Secondary with
+                | Short ->
+                    let uncondPatchPos = code.Count + 1
+                    jumpPatches.Add({ Pos = uncondPatchPos; Target = f; IsRel32 = false })
+                    code.AddRange(backend.EncodeJmpRel8 0y)
+                | Near ->
+                    let uncondPatchPos = code.Count + 1
+                    jumpPatches.Add({ Pos = uncondPatchPos; Target = f; IsRel32 = true })
+                    code.AddRange(backend.EncodeJmpRel32 0)
 
         | None ->
             eprintfn "[structured-asm] block %d reached without terminator; emitting implicit ret" idx

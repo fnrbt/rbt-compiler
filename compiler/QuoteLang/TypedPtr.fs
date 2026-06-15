@@ -235,6 +235,15 @@ type JsNumberHeader =
 type JsNumberValue =
     val mutable Bits: int64
 
+/// F# aggregate: records/tuples/list cons/DU payloads.
+/// [packed:4 = tag:8|magic:8|gcSlotCount:16][meta:4][field0][field1]...
+/// gcSlotCount includes the metadata slot so the generic object sizer can use
+/// 4 + gcSlotCount * 4; the collector skips meta and scans only fields.
+[<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
+type FSharpAggregateHeader =
+    val mutable Packed: int32
+    val mutable Meta: int32
+
 /// Forwarding header written into relocated heap objects during GC/reallocation.
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=4)>]
 type JsForwardingHeader =
@@ -413,6 +422,7 @@ module Sizes =
     let StringChar = 2L    // sizeOf<JsStringChar>()
     let NumberHeader = 4L  // sizeOf<JsNumberHeader>()
     let NumberValue = 8L   // sizeOf<JsNumberValue>()
+    let FSharpAggregateHeader = 8L // sizeOf<FSharpAggregateHeader>()
     let ShapeHeader = 16L  // sizeOf<NativeShapeHeader>()
     let ShapePropDesc = 24L // sizeOf<NativePropDescriptor>()
     let ShapeBlock = 1024L
@@ -471,6 +481,13 @@ module Offsets =
     let LargeArrayCapacity = int64 (Marshal.OffsetOf<JsLargeArrayHeader>("Capacity"))
     let LargeArrayMapRef = int64 (Marshal.OffsetOf<JsLargeArrayHeader>("MapRef"))
     let LargeArrayData = int64 (Marshal.SizeOf<JsLargeArrayHeader>())
+
+    // F# aggregate layout: [packed][meta][fields...].
+    // Keep in sync with Js.Value.Tagged.HeapTag.FSharpAggregate and Js.IR.Types.HeapTag.FSharpAggregate.
+    let FSharpAggregateTag = 10L
+    let FSharpAggregateMagic = 0x42L
+    let FSharpAggregateMeta = int64 (Marshal.OffsetOf<FSharpAggregateHeader>("Meta"))
+    let FSharpAggregateData = int64 (Marshal.SizeOf<FSharpAggregateHeader>())
 
     // Number layout: [tag:4][float64:8]
     let NumberBits = 4L        // Offset to float64 bits

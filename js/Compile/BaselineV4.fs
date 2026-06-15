@@ -6570,8 +6570,8 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     // length = (header >> 16) & 0xFFFF
     buf.Emit(X64.shrImm Reg.RCX 16)
     buf.Emit(andImm32 Reg.RCX 0xFFFF)
-    // 0xFFFF sentinel = large array (flat layout: len32 @ +4, elements @ +12);
-    // jump to the inline large fast path below.
+    // 0xFFFF sentinel = large array (flat layout has a map ref before
+    // LargeArrayData); jump to the inline large fast path below.
     buf.Emit(X64.cmpImm32 Reg.RCX 0xFFFF)
     buf.Emit(X64.jeRel32 0)
     let jeLargeRead = buf.Position - 4
@@ -6767,8 +6767,8 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     slowPatch ()
     buf.Emit(X64.shrImm Reg.RCX 16)
     buf.Emit(andImm32 Reg.RCX 0xFFFF)
-    // 0xFFFF sentinel = large array (flat layout: len32 @ +4, elements @ +12);
-    // jump to the inline large write path below.
+    // 0xFFFF sentinel = large array (flat layout has a map ref before
+    // LargeArrayData); jump to the inline large write path below.
     buf.Emit(X64.cmpImm32 Reg.RCX 0xFFFF)
     buf.Emit(X64.jeRel32 0)
     let jeLargeWrite = buf.Position - 4

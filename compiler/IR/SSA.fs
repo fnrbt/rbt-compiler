@@ -39,6 +39,63 @@ type SSACFG = {
 }
 
 // ============================================================================
+// SSA use collection
+// ============================================================================
+
+let private atomVars = function
+    | AVar v -> Set.singleton v
+    | AInt _ | AFloat _ | ABool _ | AString _ | ANull | AUndefined -> Set.empty
+
+let private atomsVars atoms =
+    atoms |> List.fold (fun acc atom -> Set.union acc (atomVars atom)) Set.empty
+
+let private exprVars = function
+    | EAtom atom -> atomVars atom
+    | EOp(_, args)
+    | EJsOp(_, args)
+    | EJsNewArray args
+    | EMakeClosure(_, args) -> atomsVars args
+    | ELoad(_, ptr)
+    | EJsPropGet(ptr, _)
+    | EICGet(ptr, _, _)
+    | EAllocBox ptr
+    | ELoadBox ptr -> atomVars ptr
+    | EJsPropGetDyn(obj, key)
+    | EJsArrayGet(obj, key) -> atomsVars [obj; key]
+    | EJsNewObject props -> props |> List.map snd |> atomsVars
+    | EFuncAddr _
+    | EEnvGet _ -> Set.empty
+
+let private stmtUseVars = function
+    | SLet(_, expr) -> exprVars expr
+    | SSet(_, atom) -> atomVars atom
+    | SStore(_, ptr, value)
+    | SStoreBox(ptr, value) -> atomsVars [ptr; value]
+    | SJsArraySet(arr, idx, value) -> atomsVars [arr; idx; value]
+    | SJsPropSet(obj, _, value) -> atomsVars [obj; value]
+    | SJsPropSetDyn(obj, key, value) -> atomsVars [obj; key; value]
+    | SCall(_, _, args)
+    | SBuiltin(_, _, args)
+    | SIntrinsic(_, _, args) -> atomsVars args
+    | SCallIndirect(_, addr, args)
+    | SClosureCall(_, addr, args) -> Set.union (atomVars addr) (atomsVars args)
+    | SAwait(_, promise, asyncPromise, _) -> Set.add asyncPromise (atomVars promise)
+    | SYield(_, value, genState) -> Set.add genState (atomVars value)
+    | SPushCatch _
+    | SPopCatch -> Set.empty
+
+let private termVars = function
+    | TGoto _ -> Set.empty
+    | TIf(cond, _, _) -> atomVars cond
+    | TReturn atom
+    | THalt atom -> atomVars atom
+    | TThrow(_, payload) -> atomsVars payload
+
+let private phiArgVars (phi: Phi) =
+    phi.Args
+    |> Seq.fold (fun acc kv -> Set.union acc (atomVars kv.Value)) Set.empty
+
+// ============================================================================
 // Phi placement (Cytron et al.)
 // ============================================================================
 
@@ -340,13 +397,61 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
       Blocks = resultBlocks |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq }
 
 // ============================================================================
+// Dead phi pruning
+// ============================================================================
+
+/// Remove SSA phis whose results are only used by other dead phis.
+///
+/// Cytron placement creates loop-header phis for variables defined in loop bodies,
+/// even when those variables are block-local temporaries. CPS read-off turns every
+/// block phi into a continuation parameter, so dead phi cycles become large
+/// self-sustaining continuation argument lists unless they are removed here.
+let private pruneDeadPhis (ssa: SSACFG) : SSACFG =
+    let phiByResult = System.Collections.Generic.Dictionary<Ident, Phi>()
+
+    for KeyValue(_, block) in ssa.Blocks do
+        for phi in block.Phis do
+            phiByResult.[phi.Result] <- phi
+
+    if phiByResult.Count = 0 then
+        ssa
+    else
+        let work = System.Collections.Generic.Stack<Ident>()
+        let mutable live = Set.empty
+
+        let addLive v =
+            if not (Set.contains v live) then
+                live <- Set.add v live
+                work.Push v
+
+        for KeyValue(_, block) in ssa.Blocks do
+            for stmt in block.Stmts do
+                for v in stmtUseVars stmt do addLive v
+            for v in termVars block.Term do addLive v
+
+        while work.Count > 0 do
+            let v = work.Pop()
+            match phiByResult.TryGetValue v with
+            | true, phi ->
+                for argVar in phiArgVars phi do
+                    addLive argVar
+            | false, _ -> ()
+
+        let blocks' =
+            ssa.Blocks
+            |> Map.map (fun _ block ->
+                { block with Phis = block.Phis |> List.filter (fun phi -> Set.contains phi.Result live) })
+
+        { ssa with Blocks = blocks' }
+
+// ============================================================================
 // Combined: place phis + rename
 // ============================================================================
 
 /// Run full SSA construction: phi placement followed by rename
 let constructSSA (cfg: FunCFG) (dom: DomInfo) : SSACFG =
     let phiMap = placePhis cfg dom
-    rename cfg dom phiMap
+    rename cfg dom phiMap |> pruneDeadPhis
 
 // ============================================================================
 // Pretty printing

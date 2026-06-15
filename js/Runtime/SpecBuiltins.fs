@@ -89,7 +89,9 @@ module HeapTagI64 =
     let Function = 3L
     let Array = 4L
     let Symbol = 5L
+    let RegExp = 6L
     let Forwarded = 7L
+    let FSharpAggregate = 10L
 
 // ============================================================================
 // IEEE 754 Float64 Bit Manipulation

@@ -228,108 +228,134 @@ let private fresh (prefix: string) : Ident =
     Ident.gen (sprintf "%s$%d" prefix freshCounter)
 
 let private renameBody (pars: Ident list) (body: CpsExpr) : Ident list * CpsExpr =
-    let m = System.Collections.Generic.Dictionary<Ident, Ident>()
+    let rename env (v: Ident) =
+        env |> Map.tryFind v |> Option.defaultValue v
 
-    let rename (v: Ident) = match m.TryGetValue(v) with true, n -> n | _ -> v
+    let renameVal env (v: CpsValue) =
+        match v with CpsVar n -> CpsVar(rename env n) | c -> c
 
-    let renameVal (v: CpsValue) =
-        match v with CpsVar n -> CpsVar(rename n) | c -> c
+    let renameVals env vs = vs |> List.map (renameVal env)
 
-    let renameVals vs = vs |> List.map renameVal
+    let bind env (v: Ident) =
+        let n = fresh (Ident.name v)
+        n, Map.add v n env
 
-    let bind (v: Ident) = let n = fresh (Ident.name v) in m.[v] <- n; n
+    let bindMany env values =
+        let names, env' =
+            (([], env), values)
+            ||> List.fold (fun (acc, envAcc) value ->
+                let name', envNext = bind envAcc value
+                (name' :: acc, envNext))
+        List.rev names, env'
 
-    let newPars = pars |> List.map bind
+    let newPars, initialEnv = bindMany Map.empty pars
 
-    let rec walk (e: CpsExpr) =
+    let rec walk env (e: CpsExpr) =
         match e with
         | CpsLetVal(v, value, body) ->
-            let value' = renameVal value in let v' = bind v
-            CpsLetVal(v', value', walk body)
+            let value' = renameVal env value
+            let v', env' = bind env v
+            CpsLetVal(v', value', walk env' body)
         | CpsLetPrim(v, prim, args, body) ->
-            let args' = renameVals args in let v' = bind v
-            CpsLetPrim(v', prim, args', walk body)
+            let args' = renameVals env args
+            let v', env' = bind env v
+            CpsLetPrim(v', prim, args', walk env' body)
         | CpsLetLoad(v, w, ptr, body) ->
-            let ptr' = renameVal ptr in let v' = bind v
-            CpsLetLoad(v', w, ptr', walk body)
+            let ptr' = renameVal env ptr
+            let v', env' = bind env v
+            CpsLetLoad(v', w, ptr', walk env' body)
         | CpsStore(w, ptr, value, body) ->
-            CpsStore(w, renameVal ptr, renameVal value, walk body)
+            CpsStore(w, renameVal env ptr, renameVal env value, walk env body)
         | CpsLetAllocBox(v, initial, body) ->
-            let i' = renameVal initial in let v' = bind v
-            CpsLetAllocBox(v', i', walk body)
+            let i' = renameVal env initial
+            let v', env' = bind env v
+            CpsLetAllocBox(v', i', walk env' body)
         | CpsLetLoadBox(v, box, body) ->
-            let b' = renameVal box in let v' = bind v
-            CpsLetLoadBox(v', b', walk body)
+            let b' = renameVal env box
+            let v', env' = bind env v
+            CpsLetLoadBox(v', b', walk env' body)
         | CpsStoreBox(box, value, body) ->
-            CpsStoreBox(renameVal box, renameVal value, walk body)
+            CpsStoreBox(renameVal env box, renameVal env value, walk env body)
         | CpsLetMakeClosure(v, fn, caps, body) ->
-            let caps' = renameVals caps in let v' = bind v
-            CpsLetMakeClosure(v', fn, caps', walk body)
+            let caps' = renameVals env caps
+            let v', env' = bind env v
+            CpsLetMakeClosure(v', rename env fn, caps', walk env' body)
         | CpsLetEnvGet(v, slot, body) ->
-            let v' = bind v in CpsLetEnvGet(v', slot, walk body)
+            let v', env' = bind env v
+            CpsLetEnvGet(v', slot, walk env' body)
         | CpsLetJsPropGet(v, obj, prop, body) ->
-            let obj' = renameVal obj in let v' = bind v
-            CpsLetJsPropGet(v', obj', prop, walk body)
+            let obj' = renameVal env obj
+            let v', env' = bind env v
+            CpsLetJsPropGet(v', obj', prop, walk env' body)
         | CpsJsPropSet(obj, prop, value, body) ->
-            CpsJsPropSet(renameVal obj, prop, renameVal value, walk body)
+            CpsJsPropSet(renameVal env obj, prop, renameVal env value, walk env body)
         | CpsLetJsPropGetDyn(v, obj, key, body) ->
-            let obj' = renameVal obj in let key' = renameVal key in let v' = bind v
-            CpsLetJsPropGetDyn(v', obj', key', walk body)
+            let obj' = renameVal env obj
+            let key' = renameVal env key
+            let v', env' = bind env v
+            CpsLetJsPropGetDyn(v', obj', key', walk env' body)
         | CpsJsPropSetDyn(obj, key, value, body) ->
-            CpsJsPropSetDyn(renameVal obj, renameVal key, renameVal value, walk body)
+            CpsJsPropSetDyn(renameVal env obj, renameVal env key, renameVal env value, walk env body)
         | CpsLetJsArrayGet(v, arr, idx, body) ->
-            let arr' = renameVal arr in let idx' = renameVal idx in let v' = bind v
-            CpsLetJsArrayGet(v', arr', idx', walk body)
+            let arr' = renameVal env arr
+            let idx' = renameVal env idx
+            let v', env' = bind env v
+            CpsLetJsArrayGet(v', arr', idx', walk env' body)
         | CpsJsArraySet(arr, idx, value, body) ->
-            CpsJsArraySet(renameVal arr, renameVal idx, renameVal value, walk body)
+            CpsJsArraySet(renameVal env arr, renameVal env idx, renameVal env value, walk env body)
         | CpsLetJsNewArray(v, elems, body) ->
-            let elems' = renameVals elems in let v' = bind v
-            CpsLetJsNewArray(v', elems', walk body)
+            let elems' = renameVals env elems
+            let v', env' = bind env v
+            CpsLetJsNewArray(v', elems', walk env' body)
         | CpsLetJsNewObject(v, props, body) ->
-            let props' = props |> List.map (fun (k, pv) -> (k, renameVal pv))
-            let v' = bind v
-            CpsLetJsNewObject(v', props', walk body)
+            let props' = props |> List.map (fun (k, pv) -> (k, renameVal env pv))
+            let v', env' = bind env v
+            CpsLetJsNewObject(v', props', walk env' body)
         | CpsLetFuncAddr(v, fn, body) ->
-            let v' = bind v in CpsLetFuncAddr(v', fn, walk body)
+            let v', env' = bind env v
+            CpsLetFuncAddr(v', rename env fn, walk env' body)
         | CpsLetICGet(v, obj, ph, ic, body) ->
-            let obj' = renameVal obj in let v' = bind v
-            CpsLetICGet(v', obj', ph, ic, walk body)
+            let obj' = renameVal env obj
+            let v', env' = bind env v
+            CpsLetICGet(v', obj', ph, ic, walk env' body)
         | CpsLetCont(name, ps, kind, contBody, body) ->
-            let name' = bind name
-            let ps' = ps |> List.map bind
-            CpsLetCont(name', ps', kind, walk contBody, walk body)
+            let name', envWithName = bind env name
+            let ps', envWithParams = bindMany envWithName ps
+            CpsLetCont(name', ps', kind, walk envWithParams contBody, walk envWithName body)
         | CpsAppCont(cont, args) ->
-            CpsAppCont(rename cont, renameVals args)
+            CpsAppCont(rename env cont, renameVals env args)
         | CpsIf(cond, thn, els) ->
-            CpsIf(renameVal cond, walk thn, walk els)
+            CpsIf(renameVal env cond, walk env thn, walk env els)
         | CpsAppFun(f, args, cont) ->
-            let args' = renameVals args
-            CpsAppFun(f, args', rename cont)
+            let args' = renameVals env args
+            CpsAppFun(rename env f, args', rename env cont)
         | CpsAppFunIndirect(addr, args, cont) ->
-            let addr' = renameVal addr
-            let args' = renameVals args
-            CpsAppFunIndirect(addr', args', rename cont)
+            let addr' = renameVal env addr
+            let args' = renameVals env args
+            CpsAppFunIndirect(addr', args', rename env cont)
         | CpsAppClosure(clo, args, cont) ->
-            let clo' = renameVal clo
-            let args' = renameVals args
-            CpsAppClosure(clo', args', rename cont)
+            let clo' = renameVal env clo
+            let args' = renameVals env args
+            CpsAppClosure(clo', args', rename env cont)
         | CpsTry(body', catches, catchAll) ->
-            CpsTry(walk body',
+            CpsTry(walk env body',
                    catches |> List.map (fun (tag, binds, h) ->
-                       let binds' = binds |> List.map bind
-                       (tag, binds', walk h)),
-                   catchAll |> Option.map walk)
-        | CpsThrow(tag, payload) -> CpsThrow(tag, renameVals payload)
+                       let binds', envWithBinds = bindMany env binds
+                       (tag, binds', walk envWithBinds h)),
+                   catchAll |> Option.map (walk env))
+        | CpsThrow(tag, payload) -> CpsThrow(tag, renameVals env payload)
         | CpsRethrow d -> CpsRethrow d
         | CpsLetRec(funs, body) ->
-            let funs' = funs |> List.map (fun f ->
-                let n' = bind f.Name
-                let ps' = f.Params |> List.map bind
-                { Name = n'; Params = ps'; Body = walk f.Body })
-            CpsLetRec(funs', walk body)
-        | CpsHalt v -> CpsHalt(renameVal v)
+            let funNames, envWithFuns = bindMany env (funs |> List.map _.Name)
+            let funs' =
+                (funs, funNames)
+                ||> List.map2 (fun f n' ->
+                    let ps', envWithParams = bindMany envWithFuns f.Params
+                    { Name = n'; Params = ps'; Body = walk envWithParams f.Body })
+            CpsLetRec(funs', walk envWithFuns body)
+        | CpsHalt v -> CpsHalt(renameVal env v)
 
-    (newPars, walk body)
+    (newPars, walk initialEnv body)
 
 // ============================================================================
 // Rewrite: tail calls to contified functions → CpsAppCont

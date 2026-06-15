@@ -21,6 +21,19 @@ type Primop =
     | LowBuiltin of Builtin     // Runtime calls ("ArrayGet", "NewRecord", etc.)
     | LowJsOp of JsOp           // JS semantics operations
 
+let isFSharpPackedAggregateConstructorName (name: string) =
+    name = "fsharp_array_new"
+    || name.StartsWith("fsharp_array_new:", System.StringComparison.Ordinal)
+    || name = "fsharp_tuple_new"
+    || name.StartsWith("fsharp_tuple_new:", System.StringComparison.Ordinal)
+    || name = "fsharp_list_cons"
+    || name.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal)
+    || name.StartsWith("fsharp_record_new:", System.StringComparison.Ordinal)
+    || name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
+
+let private smi (n: int64) =
+    (n <<< 3) ||| 1L
+
 /// Low-level expression (nested, like STG)
 type Expr =
     // Let vreg = atom in body
@@ -109,6 +122,10 @@ type Expr =
     | LetJsArrayGet of VReg * arr:Atom * idx:Atom * body:Expr
     | JsArraySet of arr:Atom * idx:Atom * value:Atom * body:Expr
     | LetJsNewArray of VReg * elems:Atom list * body:Expr
+    // F# private aggregate/vector constructors. The current backend may share a
+    // compact physical allocation path with JS arrays, but this node preserves
+    // F# semantics so later passes cannot treat normal F# data as JS arrays.
+    | LetFSharpPackedAggregate of VReg * ctorName:string * elems:Atom list * body:Expr
     | LetJsNewObject of VReg * props:(string * Atom) list * body:Expr
 
 /// Function definition
@@ -117,6 +134,7 @@ type FunDef = {
     Params: int  // Number of parameters (including __this if ThisParam=true, and env if EnvParam=true)
     ThisParam: bool  // If true, param 0 = this from JsCall [RBP+16]; params 1+ from [RBP+32+]
     EnvParam: bool   // If true, param 1 = closure env from [RBP+32]; user params from [RBP+40+]
+    DirectCallAbi: bool  // If true under JsCallConvention, params are loaded from direct-call stack slots.
     Body: Expr
 }
 
@@ -189,6 +207,10 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
             match prim with
             | LinearCps.POp op -> LetPrim(r, LowOp op, List.map atomOf args, lowerWithCont go contName contParams contBody body)
             | LinearCps.PIntrinsic intr -> LetPrim(r, LowIntrinsic intr, List.map atomOf args, lowerWithCont go contName contParams contBody body)
+            | LinearCps.PBuiltin "fsharp_resize_array_new" ->
+                LetPrim(r, LowBuiltin "arr_alloc_empty_capacity", [Lit (smi 4L)], lowerWithCont go contName contParams contBody body)
+            | LinearCps.PBuiltin b when isFSharpPackedAggregateConstructorName b ->
+                LetFSharpPackedAggregate(r, b, List.map atomOf args, lowerWithCont go contName contParams contBody body)
             | LinearCps.PBuiltin b -> LetPrim(r, LowBuiltin b, List.map atomOf args, lowerWithCont go contName contParams contBody body)
             | LinearCps.PJsOp jsOp -> LetPrim(r, LowJsOp jsOp, List.map atomOf args, lowerWithCont go contName contParams contBody body)
         | LinearCps.Call(v, func, args, body) ->
@@ -296,6 +318,12 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
             | LinearCps.PIntrinsic intrinsic ->
                 // CPU-level intrinsics - pass through directly
                 LetPrim(r, LowIntrinsic intrinsic, List.map atomOf args, go body)
+
+            | LinearCps.PBuiltin "fsharp_resize_array_new" ->
+                LetPrim(r, LowBuiltin "arr_alloc_empty_capacity", [Lit (smi 4L)], go body)
+
+            | LinearCps.PBuiltin builtin when isFSharpPackedAggregateConstructorName builtin ->
+                LetFSharpPackedAggregate(r, builtin, List.map atomOf args, go body)
 
             | LinearCps.PBuiltin builtin ->
                 // Runtime builtins - pass through directly
@@ -635,6 +663,7 @@ let lowerProgram (cpsProg: LinearCps.Program) : Program =
               Params = List.length cpsFunc.Params
               ThisParam = false
               EnvParam = false
+              DirectCallAbi = false
               Body = lowerWithVars paramVars cpsFunc.Body })
 
     // Lower main
@@ -654,4 +683,5 @@ let lowerFunction (cpsFunc: LinearCps.FunDef) : FunDef =
       Params = List.length cpsFunc.Params
       ThisParam = false
       EnvParam = false
+      DirectCallAbi = false
       Body = lowerWithVars paramVars cpsFunc.Body }
