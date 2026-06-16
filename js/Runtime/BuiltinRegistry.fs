@@ -3855,6 +3855,31 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
+        define "fsharp_int64_to_string" <@ fun (num: int64) ->
+            let isNeg = num < 0L
+            let mutable digitCount = 0L
+            let mutable tmp = num
+            if tmp = 0L then digitCount <- 1L
+            else
+                while tmp <> 0L do
+                    digitCount <- digitCount + 1L
+                    tmp <- tmp / 10L
+            let strLen = if isNeg then digitCount + 1L else digitCount
+            let newStr = Str.create strLen
+            let mutable pos = strLen - 1L
+            let mutable n = num
+            if n = 0L then
+                Str.set newStr 0L 48L
+            else
+                while n <> 0L do
+                    let digit = if isNeg then -(n % 10L) else n % 10L
+                    Str.set newStr pos (digit + 48L)
+                    n <- n / 10L
+                    pos <- pos - 1L
+            if isNeg then Str.set newStr 0L 45L
+            Str.finish newStr
+        @>
+
         define "num_to_str" <@ fun (absPtr: int64) ->
             let bits = Num.bits absPtr
             let sign = (bits >>> 63) &&& 1L
@@ -3952,6 +3977,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // String.fromCharCode: create 1-char string from Smi char code
         define "str_fromCharCode" <@ fun (code: int32) ->
             Str.char (int64 (decodeSmi code))
+        @>
+
+        define "fsharp_char_to_string" <@ fun (code: int64) ->
+            Str.char code
         @>
 
         define "js_base64_encode_latin1" <@ fun (input: Val) ->
