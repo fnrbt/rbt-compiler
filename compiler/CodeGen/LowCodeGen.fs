@@ -3461,15 +3461,12 @@ let computeAllocSafepointRoots (expr: Expr) : VReg array array =
                 Some (Set.remove v bodyFree |> Set.toArray)
             | LetAllocPtr(v, _) -> Some (Set.remove v bodyFree |> Set.toArray)
             | LetPrim(v, LowBuiltin name, args, _)
-                when inlineSmallArraysEnabled()
-                     && isFSharpPackedAggregateConstructor name
-                     && args.Length < smallArrayLengthSentinel ->
+                when isFSharpPackedAggregateConstructor name ->
                 Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetJsNewArray(v, elems, _)
                 when inlineSmallArraysEnabled() && elems.Length < smallArrayLengthSentinel ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
-            | LetFSharpPackedAggregate(v, _, elems, _)
-                when inlineSmallArraysEnabled() && elems.Length < smallArrayLengthSentinel ->
+            | LetFSharpPackedAggregate(v, _, elems, _) ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
             | _ -> None)
         expr
@@ -3486,46 +3483,125 @@ let computeJsCallSafepointRoots (expr: Expr) : VReg array array =
             | _ -> None)
         expr
 
+let private registeredBuiltinMaySafepoint (builtins: BuiltinRegistry) name =
+    BuiltinRegistry.isRegistered builtins name
+    && name <> "fsharp_array_set"
+    && BuiltinRegistry.maySafepoint builtins name
+
+let private lowBuiltinIsInlineOnlyCodegen name args =
+    match name, args with
+    | "NewRecord", _
+    | "load_exn_value", _
+    | "get_exn_payload", _
+    | "load_global_this", _
+    | "load_array_prototype", _
+    | "load_string_prototype", _ ->
+        true
+    | "FieldGet", [_; Lit _]
+    | "FieldSet", [_; Lit _; _]
+    | "NewArray", [_; _]
+    | "ArrayGet", [_; _]
+    | "ArraySet", [_; _; _]
+    | "AllocPtrSet", [_]
+    | "HeapBase", []
+    | "CtxPtr", []
+    | "MemCopy", [_; _; _]
+    | "heap_ref_from_abs_ptr", [_]
+    | "heap_abs_from_ref", [_]
+    | "store_exn_value", [_]
+    | "js_string_length_value", [_]
+    | "js_string_char_code_at", [_; _]
+    | "fsharp_string_length_value", [_]
+    | "fsharp_string_length_unchecked_value", [_]
+    | "fsharp_string_char_code_at", [_; _]
+    | "fsharp_string_char_code_at_unchecked", [_; _]
+    | "fsharp_char_is_whitespace_ascii", [_]
+    | "fsharp_char_is_digit_ascii", [_]
+    | "fsharp_char_is_hex_digit_ascii", [_]
+    | "fsharp_char_is_letter_ascii", [_]
+    | "fsharp_char_is_letter_or_digit_ascii", [_]
+    | "fsharp_char_is_css_ident_start_ascii", [_]
+    | "fsharp_char_is_css_ident_char_ascii", [_]
+    | "fsharp_char_is_html_ident_start_ascii", [_]
+    | "fsharp_char_is_html_ident_char_ascii", [_]
+    | "fsharp_char_is_html_attr_name_ascii", [_]
+    | "fsharp_string_eq_lit", _
+    | "fsharp_string_eq_lit_value", _
+    | "fsharp_string_eq_lower_lit", _
+    | "fsharp_string_index_of_char", [_; _; _]
+    | "fsharp_string_starts_with", [_; _]
+    | "fsharp_string_starts_with_lit", _
+    | "fsharp_string_starts_with_lower_lit", _
+    | "fsharp_string_ends_with", [_; _]
+    | "fsharp_string_ends_with_lit", _
+    | "fsharp_string_ends_with_lower_lit", _
+    | "fsharp_compact_field_get", [_; Lit _]
+    | "fsharp_private_immutable_field_get_raw", [_; Lit _]
+    | "fsharp_private_immutable_field_get_unchecked", [_; Lit _]
+    | "fsharp_private_field_get_smi_unchecked", [_; Lit _]
+    | "fsharp_private_immutable_field_get", [_; Lit _]
+    | "fsharp_compact_field_get_smi", [_; Lit _]
+    | "fsharp_private_union_tag", [_]
+    | "fsharp_union_tag", [_]
+    | "fsharp_private_field_get_smi", [_; Lit _]
+    | "fsharp_private_immutable_field_get_smi", [_; Lit _]
+    | "fsharp_compact_field_set_smi", [_; Lit _; _]
+    | "fsharp_private_field_set_smi_unchecked", [_; Lit _; _]
+    | "fsharp_private_field_set_unchecked", [_; Lit _; _]
+    | "fsharp_private_field_add_smi_unchecked", [_; Lit _; Lit _]
+    | "fsharp_private_field_set_smi", [_; Lit _; _]
+    | "fsharp_list_head", [_]
+    | "fsharp_list_tail", [_]
+    | "arr_len_smi", [_]
+    | "arr_get_index", [_; _]
+    | "fsharp_array_len_smi", [_]
+    | "fsharp_array_get_index", [_; _]
+    | "fsharp_array_get_index_raw", [_; _]
+    | "fsharp_array_set", [_; _; _] ->
+        true
+    | builtinName, [_] when builtinName.StartsWith(fsharpStaticStringRgbaMapTryFindPrefix, System.StringComparison.Ordinal) ->
+        true
+    | builtinName, [_] when builtinName.StartsWith(fsharpStaticStringStringMapTryFindPrefix, System.StringComparison.Ordinal) ->
+        true
+    | builtinName, [_; _] when builtinName.StartsWith(fsharpStaticStringPairSetContainsPrefix, System.StringComparison.Ordinal) ->
+        true
+    | _ ->
+        false
+
+let private lowBuiltinEmitsCallSafepoint (builtins: BuiltinRegistry) name args =
+    match name, args with
+    | "fsharp_array_alloc", [_] ->
+        registeredBuiltinMaySafepoint builtins "fsharp_array_alloc_root"
+        || registeredBuiltinMaySafepoint builtins "arr_alloc"
+    | "method_arr_push", [_; _] ->
+        registeredBuiltinMaySafepoint builtins "method_arr_push"
+    | _ when lowBuiltinIsInlineOnlyCodegen name args ->
+        false
+    | _ ->
+        registeredBuiltinMaySafepoint builtins name
+
 let computeCallSafepointRoots (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
-    let registeredMaySafepoint name =
-        BuiltinRegistry.isRegistered builtins name
-        && name <> "fsharp_array_set"
-        && BuiltinRegistry.maySafepoint builtins name
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
             | LetPrim(v, LowBuiltin name, args, _)
-                when registeredMaySafepoint name ->
-                Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
-            | LetPrim(v, LowBuiltin name, args, _)
-                when isFSharpPackedAggregateConstructor name
-                     && not (inlineSmallArraysEnabled() && args.Length < smallArrayLengthSentinel)
-                     && registeredMaySafepoint "arr_alloc" ->
-                Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
-            | LetPrim(v, LowBuiltin "fsharp_array_alloc", args, _)
-                when registeredMaySafepoint "arr_alloc" ->
+                when lowBuiltinEmitsCallSafepoint builtins name args ->
                 Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetJsNewArray(v, elems, _)
                 when not (inlineSmallArraysEnabled() && elems.Length < smallArrayLengthSentinel)
-                     && registeredMaySafepoint "arr_alloc" ->
-                Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
-            | LetFSharpPackedAggregate(v, _, elems, _)
-                when not (inlineSmallArraysEnabled() && elems.Length < smallArrayLengthSentinel)
-                     && registeredMaySafepoint "arr_alloc" ->
+                     && registeredBuiltinMaySafepoint builtins "arr_alloc" ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
             | _ -> None)
         expr
+
+let computeCallSafepointRootsForTesting (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
+    computeCallSafepointRoots builtins expr
 
 let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Program) : Map<string, bool> =
     let functionsByName =
         prog.Functions
         |> List.map (fun f -> f.Name, f)
         |> Map.ofList
-
-    let registeredMaySafepoint name =
-        BuiltinRegistry.isRegistered builtins name
-        && name <> "fsharp_array_set"
-        && BuiltinRegistry.maySafepoint builtins name
 
     let functionMaySafepoint (known: Map<string, bool>) name =
         if Map.containsKey name functionsByName then
@@ -3558,7 +3634,7 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
             exprMaySafepoint known body
         | LetPrim(_, LowBuiltin name, args, body) ->
             name = "AllocPtr"
-            || registeredMaySafepoint name
+            || lowBuiltinEmitsCallSafepoint builtins name args
             || isFSharpPackedAggregateConstructor name
             || name = "fsharp_array_alloc"
             || name = "fsharp_array_alloc_root"
@@ -4703,6 +4779,8 @@ let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry)
         ]
 
 let private genArrPushFastPathRaw (ctx: AllocCtx) (arr: Atom) (value: Atom) =
+    let ctxOldGenBase = 88
+    let ctxOldGenEnd = 104
     let b = RawCodeBuilder()
     let emit bytes = b.Emit(bytes)
     let label name = b.Label(name)
@@ -4711,6 +4789,7 @@ let private genArrPushFastPathRaw (ctx: AllocCtx) (arr: Atom) (value: Atom) =
     let jne name = b.Jcc8(0x75uy, name)
     let jl name = b.Jcc8(0x7Cuy, name)
     let jmpNear name = b.Jmp(name)
+    let jbNear name = b.Jcc(0x82uy, name)
     let jeNear name = b.Jcc(0x84uy, name)
     let jneNear name = b.Jcc(0x85uy, name)
 
@@ -4743,13 +4822,21 @@ let private genArrPushFastPathRaw (ctx: AllocCtx) (arr: Atom) (value: Atom) =
     emit (movReg32MemDisp8 Reg.RCX Reg.RDX 4y)
     emit (X64.shrImm Reg.RCX 3)
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
-    jl "write"
+    jl "old_gen_check"
     jmpNear "fail"
 
     label "arr_forwarded"
     emit (movReg32MemDisp8 Reg.RDX Reg.RDX 4y)
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
     jmp "arr_forward_check"
+
+    label "old_gen_check"
+    emit (loadContextFieldBytes Reg.RCX ctxOldGenBase)
+    emit (X64.cmpRegReg Reg.RDX Reg.RCX)
+    jbNear "write"
+    emit (loadContextFieldBytes Reg.RCX ctxOldGenEnd)
+    emit (X64.cmpRegReg Reg.RDX Reg.RCX)
+    jbNear "fail"
 
     label "write"
     emit (loadAtomToBytes ctx value Reg.RCX)

@@ -359,6 +359,30 @@ let private fsharpAggregateFieldForwardEnabled () =
 let private deadFSharpAggregateDceEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_DEAD_FSHARP_AGG") <> "0"
 
+let private fsharpAggregateRootMask (ctorName: string) =
+    let marker = ":gc="
+    let idx = ctorName.LastIndexOf(marker, System.StringComparison.Ordinal)
+    if idx < 0 then
+        None
+    else
+        let raw = ctorName.Substring(idx + marker.Length)
+        let mutable mask = 0L
+        let parsed =
+            System.Int64.TryParse(
+                raw,
+                System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture,
+                &mask)
+        if parsed then
+            Some mask
+        else
+            None
+
+let private canRemoveDeadFSharpAggregate (ctorName: string) =
+    match fsharpAggregateRootMask ctorName with
+    | Some 0L -> true
+    | _ -> false
+
 let private atomMentionsVReg target = function
     | Lit _ -> false
     | Vreg v -> v = target
@@ -2547,7 +2571,7 @@ let private optimizeExpr foldBranches purePrimDce expr =
             LetJsNewArray(v, elems, body'), Set.union (atomsUse elems) (Set.remove v bodyFree)
         | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
             let body', bodyFree = go body
-            if removeDeadFSharpAggregates && bindingIsDead v bodyFree then
+            if removeDeadFSharpAggregates && canRemoveDeadFSharpAggregate ctorName && bindingIsDead v bodyFree then
                 stats <- { stats with DeadFSharpAggregatesRemoved = stats.DeadFSharpAggregatesRemoved + 1L }
                 body', bodyFree
             else

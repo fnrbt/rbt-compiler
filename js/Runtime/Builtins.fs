@@ -3259,7 +3259,15 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let tag = header &&& 0xFFL
                 let slotCount = (header >>> 16) &&& 0xFFFFL
                 let stringLen = header >>> 8
-                if tag = 6L then
+                if tag = forwardMarker then
+                    let capacity =
+                        if slotCount = 0xFFFFL then
+                            int64 (load32i (absPtr + largeArrayCapacityOff))
+                        else
+                            slotCount
+                    let dataOff = if slotCount = 0xFFFFL then largeArrayDataOff else 8L
+                    (dataOff + capacity * 4L + 7L) &&& ~~~7L
+                elif tag = 6L then
                     let bcLen = int64 (load32i (absPtr + 8L))
                     (16L + bcLen + 7L) &&& ~~~7L
                 elif tag = 0L then 16L
@@ -3335,7 +3343,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let tag = header &&& 0xFFL
                 let magic = (header >>> 8) &&& 0xFFL
                 let slotCount = (header >>> 16) &&& 0xFFFFL
-                if tag = 6L then
+                if tag = forwardMarker then
+                    rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 4L)
+                elif tag = 6L then
                     rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 12L)
                 elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
                     let mutable startOff = 0L
@@ -4108,8 +4118,11 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let newEndL = newArrL + 12L + newCapL * 4L
                             let newAlignedL = (newEndL + 7L) &&& -8L
                             store64i (ctxAddr + allocPtrOffset) newAlignedL |> ignore
-                            store32i rawAbsPtr (int32 7L) |> ignore
-                            store32i (rawAbsPtr + 4L) (int32 (newArrL - QMarkers.heapBase())) |> ignore
+                            let oldHeaderL = int64 (load32i rawAbsPtr)
+                            store32i rawAbsPtr (int32 ((oldHeaderL &&& ~~~0xFFL) ||| 7L)) |> ignore
+                            let newOffsetL = newArrL - QMarkers.heapBase()
+                            maybeMarkWrite rawAbsPtr newOffsetL |> ignore
+                            store32i (rawAbsPtr + 4L) (int32 newOffsetL) |> ignore
                         value
                     else
                     // Numeric index: write element
@@ -4145,8 +4158,10 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             let newEnd = newArr + 8L + newCap * 4L
                             let newAligned = (newEnd + 7L) &&& -8L
                             store64i(ctxAddr + allocPtrOffset) newAligned |> ignore
-                            store32i rawAbsPtr (int32 7L) |> ignore
+                            let oldHeader = int64 (load32i rawAbsPtr)
+                            store32i rawAbsPtr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                             let newOffset = int32 (newArr - QMarkers.heapBase())
+                            maybeMarkWrite rawAbsPtr (int64 newOffset) |> ignore
                             store32i (rawAbsPtr + 4L) newOffset |> ignore
                         else
                             // No collision: write in place and grow length.

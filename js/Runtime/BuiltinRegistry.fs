@@ -1537,8 +1537,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newEnd = newArr + 12L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
                         allocPtrSet newAligned |> ignore
-                        store32i oldArr (int32 7L) |> ignore
+                        let oldHeader = int64 (load32i oldArr)
+                        store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                         let newOffset = int32 (newArr - heapBase())
+                        writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                         store32i (oldArr + 4L) newOffset |> ignore
                 else
                     // Extension write: check for collision like method_arr_push
@@ -1576,8 +1578,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newEnd = newArr + 8L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
                         allocPtrSet newAligned |> ignore
-                        store32i oldArr (int32 7L) |> ignore
+                        let oldHeader = int64 (load32i oldArr)
+                        store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                         let newOffset = int32 (newArr - heapBase())
+                        writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                         store32i (oldArr + 4L) newOffset |> ignore
                     else
                         // No collision: write in place
@@ -1657,8 +1661,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let newEnd = newArr + 8L + newCap * 4L
                         let newAligned = (newEnd + 7L) &&& -8L
                         allocPtrSet newAligned |> ignore
-                        store32i oldArr (int32 7L) |> ignore
+                        let oldHeader = int64 (load32i oldArr)
+                        store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                         let newOffset = int32 (newArr - heapBase())
+                        writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                         store32i (oldArr + 4L) newOffset |> ignore
                     else
                         let mutable zi = len
@@ -1727,6 +1733,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if aLarge || newLen >= 0xFFFFL then
                 let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                 if aLarge && newLen <= curCap then
+                    writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                     Arr.set a oldLen valueLive
                     Arr.setLength a newLen
                     mkSmi (int32 newLen)
@@ -1748,8 +1755,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newEnd = newArr + 12L + newCap * 4L
                     let newAligned = (newEnd + 7L) &&& -8L
                     allocPtrSet newAligned |> ignore
-                    store32i oldArr (int32 7L) |> ignore
+                    let oldHeader = int64 (load32i oldArr)
+                    store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                     let newOffset = int32 (newArr - heapBase())
+                    writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                     store32i (oldArr + 4L) newOffset |> ignore
                     mkSmi (int32 newLen)
             else
@@ -1782,11 +1791,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newEnd = newArr + 8L + newCap * 4L
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
-                store32i oldArr (int32 7L) |> ignore
+                let oldHeader = int64 (load32i oldArr)
+                store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                 let newOffset = int32 (newArr - heapBase())
+                writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                 store32i (oldArr + 4L) newOffset |> ignore
             else
                 // No collision: write in place
+                writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
                 Arr.finish a |> ignore
@@ -1890,6 +1902,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if aLarge || newLen >= 0xFFFFL then
                 let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                 if aLarge && newLen <= curCap then
+                    writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                     Arr.set a oldLen valueLive
                     Arr.setLength a newLen
                     mkSmi (int32 newLen)
@@ -1911,8 +1924,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newEnd = newArr + 12L + newCap * 4L
                     let newAligned = (newEnd + 7L) &&& -8L
                     allocPtrSet newAligned |> ignore
-                    store32i oldArr (int32 7L) |> ignore
+                    let oldHeader = int64 (load32i oldArr)
+                    store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                     let newOffset = int32 (newArr - heapBase())
+                    writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                     store32i (oldArr + 4L) newOffset |> ignore
                     mkSmi (int32 newLen)
             else
@@ -1949,12 +1964,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
                 // Write forwarding marker at old location: tag=7 at byte 0, new heap offset at +4
-                store32i oldArr (int32 7L) |> ignore
+                let oldHeader = int64 (load32i oldArr)
+                store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                 let newOffset = int32 (newArr - heapBase())
+                writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                 store32i (oldArr + 4L) newOffset |> ignore
                 mkSmi (int32 newLen)
             else
                 // No collision: write in place (array is at allocation frontier)
+                writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
                 Arr.finish a |> ignore
@@ -1990,6 +2008,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if aLarge || newLen >= 0xFFFFL then
                 let curCap = if aLarge then int64 (load32i (a + 8L)) else 0L
                 if aLarge && newLen <= curCap then
+                    writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                     Arr.set a oldLen valueLive
                     Arr.setLength a newLen
                     mkSmi (int32 newLen)
@@ -2010,8 +2029,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let newEnd = newArr + 12L + newCap * 4L
                     let newAligned = (newEnd + 7L) &&& -8L
                     allocPtrSet newAligned |> ignore
-                    store32i oldArr (int32 7L) |> ignore
+                    let oldHeader = int64 (load32i oldArr)
+                    store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                     let newOffset = int32 (newArr - heapBase())
+                    writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                     store32i (oldArr + 4L) newOffset |> ignore
                     mkSmi (int32 newLen)
             else
@@ -2040,12 +2061,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newEnd = newArr + 8L + newCap * 4L
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
-                store32i oldArr (int32 7L) |> ignore
+                let oldHeader = int64 (load32i oldArr)
+                store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                 let newOffset = int32 (newArr - heapBase())
+                writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                 store32i (oldArr + 4L) newOffset |> ignore
                 store64i (ctx + ctxArrOff) (int64 newOffset) |> ignore
                 mkSmi (int32 newLen)
             else
+                writeBarrier (ptr<JsArrayHeader> a) (int64 valueLive)
                 Arr.set a oldLen valueLive
                 Arr.setLength a newLen
                 Arr.finish a |> ignore
@@ -2138,8 +2162,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let newAligned = (newEnd + 7L) &&& -8L
                 allocPtrSet newAligned |> ignore
                 // Write forwarding marker at old location
-                store32i oldArr (int32 7L) |> ignore
+                let oldHeader = int64 (load32i oldArr)
+                store32i oldArr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                 let newOffset = int32 (newArr - heapBase())
+                writeBarrier (ptr<JsArrayHeader> oldArr) (int64 newOffset)
                 store32i (oldArr + 4L) newOffset |> ignore
                 mkSmi (int32 newLen)
             else
@@ -2650,6 +2676,75 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             pos <- writeString result pos sepNow
                         let elemText = resolveAbs (Arr.get partsNow j)
                         pos <- writeString result pos elemText
+                        j <- j + 1L
+                    Str.finish result
+        @>
+
+        // F# StringBuilder lowering stores string chunks and tagged char codes in
+        // a private array-backed buffer. Join without allocating a one-char string
+        // for every appended char.
+        define "fsharp_string_builder_to_string" <@ fun (arr: Val) ->
+            let resolveAbs (value: Val) =
+                let mutable abs = toAbsolute value
+                let mutable heapTag = int64 (JsString.tag (JsString.header abs))
+                while heapTag = 7L do
+                    let fwd = JsForwarding.forwarded (JsForwarding.header abs)
+                    abs <- toAbsolute fwd
+                    heapTag <- int64 (JsString.tag (JsString.header abs))
+                abs
+
+            let writeString (dst: int64) (pos0: int64) (src: int64) =
+                let len = Str.length src
+                Str.copy dst pos0 src 0L len
+                pos0 + len
+
+            let elemStringAbs (elem: Val) =
+                if elem = 2 || elem = 3 then
+                    Str.open_ (Str.literal "")
+                elif elem = 4 then
+                    Str.open_ (Str.literal "false")
+                elif elem = 5 then
+                    Str.open_ (Str.literal "true")
+                elif (elem &&& 7) = 0 && elem <> 0 then
+                    let absElem = resolveAbs elem
+                    let elemHeapTag = int64 (JsString.tag (JsString.header absElem))
+                    if elemHeapTag = 1L then absElem
+                    else Str.open_ (Str.literal "")
+                else
+                    Str.open_ (Str.literal "")
+
+            let arrAbs0 = resolveAbs arr
+            let arrHeapTag = int64 (JsString.tag (JsString.header arrAbs0))
+            if arrHeapTag <> 4L then
+                Str.literal ""
+            else
+                let len = Arr.length arrAbs0
+                if len = 0L then
+                    Str.literal ""
+                else
+                    let mutable totalLen = 0L
+                    let mutable i = 0L
+                    while i < len do
+                        let arrNow = resolveAbs arr
+                        let elem = Arr.get arrNow i
+                        if (elem &&& 7) = 1 then
+                            totalLen <- totalLen + 1L
+                        else
+                            let elemText = elemStringAbs elem
+                            totalLen <- totalLen + Str.length elemText
+                        i <- i + 1L
+                    let result = Str.create totalLen
+                    let mutable pos = 0L
+                    let mutable j = 0L
+                    while j < len do
+                        let arrNow = resolveAbs arr
+                        let elem = Arr.get arrNow j
+                        if (elem &&& 7) = 1 then
+                            Str.set result pos (int64 (decodeSmi elem))
+                            pos <- pos + 1L
+                        else
+                            let elemText = elemStringAbs elem
+                            pos <- writeString result pos elemText
                         j <- j + 1L
                     Str.finish result
         @>
