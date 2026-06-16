@@ -3,6 +3,7 @@
 /// Supports multi-value returns, WASM-style exceptions, multi-level break/continue
 module Js.IR.HighLang
 
+open System
 open Js.IR.Types
 open Js.IR.Ident
 
@@ -161,6 +162,305 @@ let loadN width ptr =
 let storeN width ptr value =
     let w = match width with 8 -> W8 | 16 -> W16 | 32 -> W32 | 64 -> W64 | _ -> W64
     Store(w, ptr, value)
+
+// ============================================================================
+// Semantic domains
+// ============================================================================
+
+/// Coarse source/runtime semantics attached to HighLang operations.
+/// This is intentionally separate from physical representation: an F# aggregate
+/// may still use the same compact allocation machinery as JS objects/arrays, but
+/// its optimizer-visible semantics must remain F#.
+type SemanticDomain =
+    | SourceNeutralSemantics
+    | FSharpSemantics
+    | JavaScriptSemantics
+    | SharedAbiSemantics
+    | RuntimeSemantics
+    | MachineSemantics
+    | UnknownSemantics
+
+type ConditionSemantics =
+    | LegacyBoolValueCondition
+    | RawBoolCondition
+    | JsTruthyCondition
+
+type SemanticWarningKind =
+    | DisallowedSemanticDomain
+    | UnknownBuiltinSemanticDomain
+    | LegacyBoolValueConditionWarning
+
+type SemanticWarning = {
+    Kind: SemanticWarningKind
+    Path: string
+    Domain: SemanticDomain option
+    Message: string
+}
+
+type SemanticValidationOptions = {
+    AllowedDomains: Set<SemanticDomain>
+    WarnOnUnknownBuiltin: bool
+    WarnOnLegacyBoolValueIf: bool
+}
+
+let semanticDomainName = function
+    | SourceNeutralSemantics -> "source-neutral"
+    | FSharpSemantics -> "fsharp"
+    | JavaScriptSemantics -> "javascript"
+    | SharedAbiSemantics -> "shared-abi"
+    | RuntimeSemantics -> "runtime"
+    | MachineSemantics -> "machine"
+    | UnknownSemantics -> "unknown"
+
+let private hasPrefix (prefix: string) (value: string) =
+    value.StartsWith(prefix, StringComparison.Ordinal)
+
+let private isFSharpAggregateConstructorName (name: string) =
+    name = "fsharp_array_new"
+    || name = "fsharp_tuple_new"
+    || name = "fsharp_list_cons"
+    || hasPrefix "fsharp_array_new:" name
+    || hasPrefix "fsharp_tuple_new:" name
+    || hasPrefix "fsharp_list_cons:" name
+    || hasPrefix "fsharp_record_new:" name
+    || hasPrefix "fsharp_union_new:" name
+
+let builtinSemanticDomain (name: string) =
+    match name with
+    | _ when hasPrefix "fsharp_" name -> FSharpSemantics
+    | _ when isFSharpAggregateConstructorName name -> FSharpSemantics
+    | "NewArray"
+    | "ArrayGet"
+    | "ArraySet"
+    | "NewRecord"
+    | "FieldGet"
+    | "FieldSet" -> FSharpSemantics
+
+    | _ when hasPrefix "hidden_slot_" name -> SharedAbiSemantics
+    | _ when hasPrefix "dom_ring_" name -> SharedAbiSemantics
+    | _ when hasPrefix "dom_thin_" name -> SharedAbiSemantics
+    | _ when hasPrefix "browser_dom_" name -> SharedAbiSemantics
+    | _ when hasPrefix "browser_canvas_" name -> SharedAbiSemantics
+    | _ when hasPrefix "browser_media_" name -> SharedAbiSemantics
+    | _ when hasPrefix "browser_host_" name -> SharedAbiSemantics
+    | _ when hasPrefix "browser_test_" name -> SharedAbiSemantics
+    | _ when hasPrefix "program_result_" name -> SharedAbiSemantics
+    | _ when hasPrefix "runtime_host_" name -> SharedAbiSemantics
+    | "str_eq"
+    | "str_concat"
+    | "str_fromCharCode" -> SharedAbiSemantics
+
+    | "AllocPtr"
+    | "AllocPtrSet"
+    | "HeapBase"
+    | "CtxPtr"
+    | "MemCopy"
+    | "heap_ref_from_abs_ptr"
+    | "heap_abs_from_ref"
+    | "AllocEhFrame"
+    | "FreeEhFrame"
+    | "GetFramePtr"
+    | "AbortUncaughtException"
+    | "StoreExnPayload"
+    | "UnwindAndJump"
+    | "get_exn_tag"
+    | "get_exn_payload"
+    | "store_exn_value"
+    | "load_exn_value"
+    | "await"
+    | "gen_check_throw"
+    | "gen_save_cont"
+    | "pop_catch"
+    | "microtask_checkpoint"
+    | "microtask_enqueue" -> RuntimeSemantics
+    | _ when hasPrefix "push_catch:" name -> RuntimeSemantics
+
+    | _ when hasPrefix "arr_" name -> JavaScriptSemantics
+    | _ when hasPrefix "method_arr_" name -> JavaScriptSemantics
+    | _ when hasPrefix "method_str_" name -> JavaScriptSemantics
+    | _ when hasPrefix "obj_" name -> JavaScriptSemantics
+    | _ when hasPrefix "js_" name -> JavaScriptSemantics
+    | _ when hasPrefix "fn_" name -> JavaScriptSemantics
+    | _ when hasPrefix "promise_" name -> JavaScriptSemantics
+    | _ when hasPrefix "number_" name -> JavaScriptSemantics
+    | "load_global_this"
+    | "load_array_prototype"
+    | "load_string_prototype"
+    | "parseInt"
+    | "parseInt_radix"
+    | "parseFloat"
+    | "to_number"
+    | "to_string"
+    | "runtime_length"
+    | "num_from_f64_bits" -> JavaScriptSemantics
+
+    | _ -> UnknownSemantics
+
+let conditionSemantics = function
+    | If _ -> Some LegacyBoolValueCondition
+    | IfRawBool _ -> Some RawBoolCondition
+    | IfJsTruthy _ -> Some JsTruthyCondition
+    | _ -> None
+
+let exprNodeSemanticDomain = function
+    | Lit _
+    | Var _
+    | Let _
+    | Set _
+    | LetRec _
+    | Lambda _
+    | Seq _
+    | Block _
+    | Loop _
+    | Break _
+    | Continue _
+    | Return _
+    | Call _
+    | Throw _
+    | Try _
+    | Rethrow _ -> SourceNeutralSemantics
+
+    | If _ -> SourceNeutralSemantics
+    | IfRawBool _ -> SourceNeutralSemantics
+    | IfJsTruthy _ -> JavaScriptSemantics
+
+    | Op _
+    | Load _
+    | Store _
+    | Intrinsic _ -> MachineSemantics
+
+    | JsOp _
+    | JsPropGet _
+    | JsPropSet _
+    | JsPropGetDyn _
+    | JsPropSetDyn _
+    | JsArrayGet _
+    | JsArraySet _
+    | JsNewArray _
+    | JsNewObject _
+    | ICGet _
+    | Await _
+    | Yield _ -> JavaScriptSemantics
+
+    | Builtin(name, _) -> builtinSemanticDomain name
+
+let fsharpSemanticValidationOptions = {
+    AllowedDomains =
+        Set.ofList [
+            SourceNeutralSemantics
+            FSharpSemantics
+            SharedAbiSemantics
+            RuntimeSemantics
+            MachineSemantics
+        ]
+    WarnOnUnknownBuiltin = true
+    WarnOnLegacyBoolValueIf = true
+}
+
+let javaScriptSemanticValidationOptions = {
+    AllowedDomains =
+        Set.ofList [
+            SourceNeutralSemantics
+            JavaScriptSemantics
+            SharedAbiSemantics
+            RuntimeSemantics
+            MachineSemantics
+        ]
+    WarnOnUnknownBuiltin = true
+    WarnOnLegacyBoolValueIf = false
+}
+
+let rec private semanticChildren (expr: Expr) : (string * Expr) list =
+    match expr with
+    | Lit _ | Var _ | Continue _ | Rethrow _ -> []
+    | Let(_, value, body) -> ["value", value; "body", body]
+    | Set(_, value) -> ["value", value]
+    | LetRec(bindings, body) ->
+        ("body", body)
+        :: (bindings |> List.mapi (fun i (_, _, _, bindingBody) -> sprintf "binding%d" i, bindingBody))
+    | Lambda(_, _, body) -> ["body", body]
+    | Seq(a, b) -> ["first", a; "second", b]
+    | If(c, t, e)
+    | IfRawBool(c, t, e)
+    | IfJsTruthy(c, t, e) -> ["cond", c; "then", t; "else", e]
+    | Block body | Loop body -> ["body", body]
+    | Break(_, values) | Return values ->
+        values |> List.mapi (fun i value -> sprintf "value%d" i, value)
+    | Op(_, args)
+    | JsOp(_, args)
+    | Builtin(_, args)
+    | Intrinsic(_, args) ->
+        args |> List.mapi (fun i arg -> sprintf "arg%d" i, arg)
+    | Load(_, ptr) -> ["ptr", ptr]
+    | Store(_, ptr, value) -> ["ptr", ptr; "value", value]
+    | JsPropGet(obj, _) | ICGet(obj, _, _) -> ["obj", obj]
+    | JsPropSet(obj, _, value) -> ["obj", obj; "value", value]
+    | JsPropGetDyn(obj, key)
+    | JsArrayGet(obj, key) -> ["obj", obj; "key", key]
+    | JsPropSetDyn(obj, key, value)
+    | JsArraySet(obj, key, value) -> ["obj", obj; "key", key; "value", value]
+    | JsNewArray elems ->
+        elems |> List.mapi (fun i elem -> sprintf "elem%d" i, elem)
+    | JsNewObject props ->
+        props |> List.mapi (fun i (_, value) -> sprintf "prop%d" i, value)
+    | Call(func, args) ->
+        ("func", func) :: (args |> List.mapi (fun i arg -> sprintf "arg%d" i, arg))
+    | Throw(_, payload) ->
+        payload |> List.mapi (fun i value -> sprintf "payload%d" i, value)
+    | Try(body, catches, catchAll) ->
+        let catchChildren =
+            catches |> List.mapi (fun i (_, _, handler) -> sprintf "catch%d" i, handler)
+        match catchAll with
+        | Some handler -> ("body", body) :: catchChildren @ ["catchAll", handler]
+        | None -> ("body", body) :: catchChildren
+    | Await(promise, _) -> ["promise", promise]
+    | Yield(value, _) -> ["value", value]
+
+let collectSemanticDomains (expr: Expr) =
+    let rec loop acc expr =
+        let acc' = Set.add (exprNodeSemanticDomain expr) acc
+        semanticChildren expr
+        |> List.fold (fun state (_, child) -> loop state child) acc'
+    loop Set.empty expr
+
+let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
+    let appendPath parent child =
+        if String.IsNullOrEmpty parent then child else parent + "." + child
+
+    let rec loop path expr =
+        let domain = exprNodeSemanticDomain expr
+        let domainWarnings =
+            [ if not (Set.contains domain options.AllowedDomains) then
+                  yield {
+                      Kind = DisallowedSemanticDomain
+                      Path = path
+                      Domain = Some domain
+                      Message = sprintf "node has %s semantics outside the allowed semantic set" (semanticDomainName domain)
+                  }
+              match expr with
+              | Builtin(name, _) when options.WarnOnUnknownBuiltin && domain = UnknownSemantics ->
+                  yield {
+                      Kind = UnknownBuiltinSemanticDomain
+                      Path = path
+                      Domain = Some domain
+                      Message = sprintf "builtin '%s' has no semantic-domain classification" name
+                  }
+              | _ -> ()
+              match expr with
+              | If _ when options.WarnOnLegacyBoolValueIf ->
+                  yield {
+                      Kind = LegacyBoolValueConditionWarning
+                      Path = path
+                      Domain = Some UnknownSemantics
+                      Message = "legacy bool-value If mixes raw bools and tagged JS truth values; use IfRawBool or IfJsTruthy"
+                  }
+              | _ -> () ]
+        let childWarnings =
+            semanticChildren expr
+            |> List.collect (fun (label, child) -> loop (appendPath path label) child)
+        domainWarnings @ childWarnings
+
+    loop "root" expr
 
 // ============================================================================
 // Pretty printing

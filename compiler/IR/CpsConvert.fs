@@ -30,6 +30,12 @@ type CpsPrim =
     | CpsBuiltin of string
     | CpsIntrinsic of Intrinsic
 
+let cpsPrimSemanticDomain = function
+    | CpsOp _
+    | CpsIntrinsic _ -> HighLang.MachineSemantics
+    | CpsJsOp _ -> HighLang.JavaScriptSemantics
+    | CpsBuiltin name -> HighLang.builtinSemanticDomain name
+
 /// CPS expressions (all tail position)
 type CpsExpr =
     // Bind value

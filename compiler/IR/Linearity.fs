@@ -34,6 +34,12 @@ type LPrim =
     | LBuiltin of string
     | LIntrinsic of Js.IR.Types.Intrinsic
 
+let lprimSemanticDomain = function
+    | LOp _
+    | LIntrinsic _ -> HighLang.MachineSemantics
+    | LJsOp _ -> HighLang.JavaScriptSemantics
+    | LBuiltin name -> HighLang.builtinSemanticDomain name
+
 /// Linear CPS expressions
 type LExpr =
     // Bind value

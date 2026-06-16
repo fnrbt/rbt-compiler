@@ -21,6 +21,12 @@ type Primop =
     | LowBuiltin of Builtin     // Runtime calls ("ArrayGet", "NewRecord", etc.)
     | LowJsOp of JsOp           // JS semantics operations
 
+let primopSemanticDomain = function
+    | LowOp _
+    | LowIntrinsic _ -> HighLang.MachineSemantics
+    | LowJsOp _ -> HighLang.JavaScriptSemantics
+    | LowBuiltin name -> HighLang.builtinSemanticDomain name
+
 let isFSharpPackedAggregateConstructorName (name: string) =
     name = "fsharp_array_new"
     || name.StartsWith("fsharp_array_new:", System.StringComparison.Ordinal)
