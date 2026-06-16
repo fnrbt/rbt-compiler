@@ -35,6 +35,7 @@ module SpecialValues =
     let falseValue () = Tag.False
 
 let private jsUndefined = HL.Const(SpecialValues.undefinedValue())
+let private rawBool value = HL.Const(if value then 1L else 0L)
 
 /// Check if a number can be represented as a Smi (29-bit signed integer with 3-bit tag)
 let canBeSmi (n: float) : bool =
@@ -618,7 +619,7 @@ let private emitPropGet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) : HL.Exp
     let tmp = fresh ctx "pgt"
     let isNullish = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 0xFFFFFFFFFFFFFFFEL]); HL.Const 2L])
     let typeErrorObj =
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
+        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
     let objExprText = HL.prettyPrint obj
@@ -626,16 +627,16 @@ let private emitPropGet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) : HL.Exp
         let nameOffset = getPermanentPropString prop
         (HL.Var valTmp,
          [HL.Set(objTmp, obj)
-          HL.If(isNullish, (emitNullishThrow ctx "named-get" prop objTmp objExprText typeErrorObj), HL.Const 0L)
+          HL.IfRawBool(isNullish, (emitNullishThrow ctx "named-get" prop objTmp objExprText typeErrorObj), HL.Const 0L)
           HL.Set(tmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; HL.Const nameOffset]))
           HL.Set(valTmp,
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
                   HL.Builtin("invoke_accessor_getter", [HL.Const 3L]),
                   HL.Var tmp))])
     else
         (HL.Var valTmp,
          [HL.Set(objTmp, obj)
-          HL.If(isNullish, (emitNullishThrow ctx "named-get" prop objTmp objExprText typeErrorObj), HL.Const 0L)
+          HL.IfRawBool(isNullish, (emitNullishThrow ctx "named-get" prop objTmp objExprText typeErrorObj), HL.Const 0L)
           HL.Set(valTmp, HL.JsPropGet(HL.Var objTmp, prop))])
 
 /// Emit property SET using obj_set_prop builtin
@@ -650,15 +651,15 @@ let private emitPropSet (ctx: CompileCtx) (obj: HL.Expr) (prop: string) (value: 
     let setterTmp = fresh ctx "pss"
     let isNullish = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 0xFFFFFFFFFFFFFFFEL]); HL.Const 2L])
     let typeErrorObj =
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
+        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
     let objExprText = HL.prettyPrint obj
     [HL.Set(objTmp, obj)
-     HL.If(isNullish, (emitNullishThrow ctx "named-set" prop objTmp objExprText typeErrorObj), HL.Const 0L)
+     HL.IfRawBool(isNullish, (emitNullishThrow ctx "named-set" prop objTmp objExprText typeErrorObj), HL.Const 0L)
      HL.Set(tmp, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Const nameOffset; value]))
      HL.Set(setterTmp,
-        HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
+        HL.IfJsBool(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
               HL.Builtin("invoke_accessor_setter", [HL.Const 3L]),
               HL.Const 3L))]
 
@@ -696,7 +697,7 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
     let isNullish = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 0xFFFFFFFFFFFFFFFEL]); HL.Const 2L])
     // Read pre-built TypeError from context: null→offset 232, undefined→offset 240
     let typeErrorObj =
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
+        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
     let objExprText = HL.prettyPrint obj
@@ -709,13 +710,13 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
         (HL.Var valTmp,
          keyPre @ [
             HL.Set(objTmp, obj)
-            HL.If(isNullish, (emitNullishThrow ctx "dyn-get-index" (string n) objTmp objExprText typeErrorObj), HL.Const 0L)
+            HL.IfRawBool(isNullish, (emitNullishThrow ctx "dyn-get-index" (string n) objTmp objExprText typeErrorObj), HL.Const 0L)
             HL.Set(tmp,
-                HL.If(HL.Op(ICmp(W64, Ne), [arrCheck; HL.Const(SpecialValues.falseValue())]),
+                HL.IfRawBool(HL.Op(ICmp(W64, Ne), [arrCheck; HL.Const(SpecialValues.falseValue())]),
                       HL.Builtin("arr_get", [HL.Var objTmp; smiIdx]),
                       HL.Builtin("obj_get_by_name", [HL.Var objTmp; strKey])))
             HL.Set(valTmp,
-                HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
+                HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
                       HL.Builtin("invoke_accessor_getter", [HL.Const 3L]),
                       HL.Var tmp))
          ])
@@ -725,11 +726,11 @@ let private emitPropGetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) : HL.
         (HL.Var valTmp, keyPre @
          [HL.Set(objTmp, obj)
           // Throw TypeError if null or undefined
-          HL.If(isNullish, (emitNullishThrow ctx "dyn-get" (HL.prettyPrint key) objTmp objExprText typeErrorObj), HL.Const 0L)
+          HL.IfRawBool(isNullish, (emitNullishThrow ctx "dyn-get" (HL.prettyPrint key) objTmp objExprText typeErrorObj), HL.Const 0L)
           // Normal path
           HL.Set(tmp, HL.Builtin("obj_get_by_name", [HL.Var objTmp; strKey]))
           HL.Set(valTmp,
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var tmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L]),
                   HL.Builtin("invoke_accessor_getter", [HL.Const 3L]),
                   HL.Var tmp))])
 
@@ -742,7 +743,7 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
     let setterTmp = fresh ctx "dpss"
     let isNullish = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var objTmp; HL.Const 0xFFFFFFFFFFFFFFFEL]); HL.Const 2L])
     let typeErrorObj =
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
+        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var objTmp; HL.Const 2L]),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 232L)),
               HL.Load(W64, HL.PtrAdd(HL.CtxPtr, HL.Const 240L)))
     let objExprText = HL.prettyPrint obj
@@ -754,9 +755,9 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
         let (strKey, keyPre) = emitKeyToString ctx smiIdx
         keyPre @ [
             HL.Set(objTmp, obj)
-            HL.If(isNullish, (emitNullishThrow ctx "dyn-set-index" (string n) objTmp objExprText typeErrorObj), HL.Const 0L)
+            HL.IfRawBool(isNullish, (emitNullishThrow ctx "dyn-set-index" (string n) objTmp objExprText typeErrorObj), HL.Const 0L)
             HL.Set(tmp,
-                HL.If(HL.Op(ICmp(W64, Ne), [arrCheck; HL.Const(SpecialValues.falseValue())]),
+                HL.IfRawBool(HL.Op(ICmp(W64, Ne), [arrCheck; HL.Const(SpecialValues.falseValue())]),
                       HL.Builtin("arr_set", [HL.Var objTmp; smiIdx; value]),
                       emitComputedObjSetProp (HL.Var objTmp) strKey value))
             HL.Set(setterTmp, HL.Const 3L)
@@ -765,10 +766,10 @@ let private emitPropSetDyn (ctx: CompileCtx) (obj: HL.Expr) (key: HL.Expr) (valu
         debugNullishGuard "dyn-set" obj (HL.prettyPrint key)
         let (strKey, keyPre) = emitKeyToString ctx key
         keyPre @ [HL.Set(objTmp, obj)
-                  HL.If(isNullish, (emitNullishThrow ctx "dyn-set" (HL.prettyPrint key) objTmp objExprText typeErrorObj), HL.Const 0L)
+                  HL.IfRawBool(isNullish, (emitNullishThrow ctx "dyn-set" (HL.prettyPrint key) objTmp objExprText typeErrorObj), HL.Const 0L)
                   HL.Set(tmp, emitComputedObjSetProp (HL.Var objTmp) strKey value)
                   HL.Set(setterTmp,
-                    HL.If(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
+                    HL.IfJsBool(HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var tmp; HL.Const 0x7L]),
                           HL.Builtin("invoke_accessor_setter", [HL.Const 3L]),
                           HL.Const 3L))]
 
@@ -904,7 +905,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
         let (t, tpre) = compileExpr ctx thenE
         let (e, epre) = compileExpr ctx elseE
         (HL.Var tmp, pre @ [HL.Set(tmp,
-            HL.If(condE,
+            HL.IfJsBool(condE,
                 HL.seqList(tpre @ [t]),
                 HL.seqList(epre @ [e])))])
 
@@ -988,7 +989,7 @@ let rec compileExpr (ctx: CompileCtx) (expr: Expr) : HL.Expr * HL.Expr list =
             // done = res.done
             @ donePre @ [HL.Set(doneVar, doneExpr)]
             // if (done) { ysVal = res.value; break; } else { yield res.value; }
-            @ [HL.If(HL.Var doneVar,
+            @ [HL.IfJsTruthy(HL.Var doneVar,
                 HL.seqList (valPre @ [HL.Set(ysVal, valExpr); HL.Break(0, [])]),
                 HL.seqList (yieldValPre @ [HL.Set(yieldTmp, HL.Yield(yieldValExpr, genState)); HL.Continue 0]))])
         (HL.Var ysVal,
@@ -1131,13 +1132,13 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let tmp = fresh ctx "and"
         let (r, rpre) = compileExpr ctx right
         let boolL = ensureBoolCond left l
-        (HL.Var tmp, lpre @ [HL.Set(tmp, l); HL.If(boolL, HL.seqList(rpre @ [HL.Set(tmp, r)]), HL.seqList [])])
+        (HL.Var tmp, lpre @ [HL.Set(tmp, l); HL.IfJsBool(boolL, HL.seqList(rpre @ [HL.Set(tmp, r)]), HL.seqList [])])
     | BinOp.Or ->
         let (l, lpre) = compileExpr ctx left
         let tmp = fresh ctx "or"
         let (r, rpre) = compileExpr ctx right
         let boolL = ensureBoolCond left l
-        (HL.Var tmp, lpre @ [HL.Set(tmp, l); HL.If(boolL, HL.seqList [], HL.seqList(rpre @ [HL.Set(tmp, r)]))])
+        (HL.Var tmp, lpre @ [HL.Set(tmp, l); HL.IfJsBool(boolL, HL.seqList [], HL.seqList(rpre @ [HL.Set(tmp, r)]))])
     | BinOp.NullCoalesce ->
         let (l, lpre) = compileExpr ctx left
         let tmp = fresh ctx "nc"
@@ -1146,7 +1147,7 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         let isNull = HL.JsOp(JsStrictEq, [HL.Var tmp; HL.Const(SpecialValues.nullValue())])
         let isUndef = HL.JsOp(JsStrictEq, [HL.Var tmp; HL.Const(SpecialValues.undefinedValue())])
         let isNullish = HL.JsOp(JsOr, [isNull; isUndef])
-        (HL.Var tmp, lpre @ [HL.Set(tmp, l); HL.If(isNullish, HL.seqList(rpre @ [HL.Set(tmp, r)]), HL.seqList [])])
+        (HL.Var tmp, lpre @ [HL.Set(tmp, l); HL.IfJsBool(isNullish, HL.seqList(rpre @ [HL.Set(tmp, r)]), HL.seqList [])])
     // Arithmetic
     | BinOp.Add -> compileSimple JsAdd
     | BinOp.Sub -> compileSimple JsSub
@@ -1220,12 +1221,12 @@ and private compileBinaryOp (ctx: CompileCtx) (op: BinOp) (left: Expr) (right: E
         // Fallback: IC-based get handles array indices and proto chain.
         // Note: undefined values in arrays (from holes or explicit) are treated as "not found"
         // by this fallback — an acceptable trade-off since proper hole tracking isn't implemented.
-        let protoResult = HL.If(isDeleted, HL.Const(SpecialValues.falseValue()),
-                            HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue())))
-        let normalPath = HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
+        let protoResult = HL.IfRawBool(isDeleted, HL.Const(SpecialValues.falseValue()),
+                            HL.IfRawBool(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue())))
+        let normalPath = HL.IfRawBool(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
                               HL.seqList (getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, protoResult)]))
         let isSentinel = HL.Op(ICmp(W64, Eq), [HL.Op(IAnd W64, [HL.Var proxyCheckTmp; HL.Const 0xFFFFFFFFL]); HL.Const 0x7L])
-        let fullCheck = HL.If(isSentinel, proxyPath,
+        let fullCheck = HL.IfRawBool(isSentinel, proxyPath,
                             HL.seqList [HL.Set(flagsTmp, flagsExpr); normalPath])
         (HL.Var resTmp, lpre @ rpre @ [HL.Set(objTmp, r)] @ keyPre @
             [HL.Set(resTmp, HL.Const(SpecialValues.falseValue()))
@@ -1291,9 +1292,9 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
             let smiNegOne = int64 ((-1 <<< 3) ||| 1)
             let configurableBitSmi = 32L
             let oldDelete =
-                HL.If(HL.Op(ICmp(W64, Eq), [HL.Var flagsTmp; HL.Const smiNegOne]),
+                HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var flagsTmp; HL.Const smiNegOne]),
                     HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())),
-                    HL.If(HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Var flagsTmp; HL.Const configurableBitSmi]); HL.Const 0L]),
+                    HL.IfRawBool(HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Var flagsTmp; HL.Const configurableBitSmi]); HL.Const 0L]),
                         HL.seqList [
                             HL.Set(trash1, HL.Builtin("obj_set_prop_flags", [o; HL.Const nameOffset; HL.Const(int64 ((7 <<< 3) ||| 1))]));
                             HL.Set(trash2, HL.Builtin("obj_set_prop", [o; HL.Const nameOffset; HL.Const deletedSentinel]));
@@ -1305,7 +1306,7 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
                 HL.Set(trash1, HL.Const 0L);
                 HL.Set(trash2, HL.Const 0L);
                 HL.Set(fastTmp, HL.Builtin("objDeleteOwnByNameFast", [o; HL.Const nameOffset]));
-                HL.If(HL.Op(ICmp(W64, Ne), [HL.Var fastTmp; HL.Const 0L]),
+                HL.IfRawBool(HL.Op(ICmp(W64, Ne), [HL.Var fastTmp; HL.Const 0L]),
                     HL.Set(resultTmp, HL.Var fastTmp),
                     HL.seqList [
                         HL.Set(flagsTmp, HL.Builtin("obj_get_prop_flags", [o; HL.Const nameOffset]));
@@ -1337,13 +1338,13 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
             let doDelete =
                 HL.seqList [
                     HL.Set(fastTmp, HL.Builtin("objDeleteOwnByNameFast", [HL.Var objTmp; HL.Var strKeyTmp]));
-                    HL.If(HL.Op(ICmp(W64, Ne), [HL.Var fastTmp; HL.Const 0L]),
+                    HL.IfRawBool(HL.Op(ICmp(W64, Ne), [HL.Var fastTmp; HL.Const 0L]),
                         HL.Set(resultTmp, HL.Var fastTmp),
                         HL.seqList [
                             HL.Set(flagsTmp, HL.Builtin("obj_get_prop_flags", [HL.Var objTmp; HL.Var strKeyTmp]));
-                            HL.If(HL.Op(ICmp(W64, Eq), [HL.Var flagsTmp; HL.Const smiNegOne]),
+                            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var flagsTmp; HL.Const smiNegOne]),
                                 HL.Set(resultTmp, HL.Const(SpecialValues.trueValue())),
-                                HL.If(HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Var flagsTmp; HL.Const configurableBitSmi]); HL.Const 0L]),
+                                HL.IfRawBool(HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Var flagsTmp; HL.Const configurableBitSmi]); HL.Const 0L]),
                                     HL.seqList [
                                         HL.Set(trash2, HL.Builtin("obj_set_prop_flags", [HL.Var objTmp; HL.Var strKeyTmp; HL.Const(int64 ((7 <<< 3) ||| 1))]));
                                         HL.Set(trash3, HL.Builtin("obj_set_prop", [HL.Var objTmp; HL.Var strKeyTmp; HL.Const deletedSentinel]));
@@ -1362,8 +1363,8 @@ and private compileUnaryOp (ctx: CompileCtx) (op: UnaryOp) (operand: Expr) : HL.
                 HL.Set(trash3, HL.Const 0L)
              ] @ keyPre @ [
                 HL.Set(strKeyTmp, strKey)
-                HL.If(HL.Op(ICmp(W64, Ne), [isArr; HL.Const(SpecialValues.falseValue())]),
-                    HL.If(isSmi, arrDelete, doDelete),
+                HL.IfRawBool(HL.Op(ICmp(W64, Ne), [isArr; HL.Const(SpecialValues.falseValue())]),
+                    HL.IfRawBool(isSmi, arrDelete, doDelete),
                     doDelete)
              ])
         | _ ->
@@ -1625,16 +1626,16 @@ and private compileBinaryOpDirect (ctx: CompileCtx) (op: BinOp) (l: HL.Expr) (r:
     | BinOp.UShr -> (HL.Builtin("js_ushr", [l; r]), [])
     | BinOp.And ->
         let tmp = fresh ctx "and"
-        (HL.Var tmp, [HL.Set(tmp, l); HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var tmp])]), HL.Set(tmp, r), HL.seqList [])])
+        (HL.Var tmp, [HL.Set(tmp, l); HL.IfJsBool(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var tmp])]), HL.Set(tmp, r), HL.seqList [])])
     | BinOp.Or ->
         let tmp = fresh ctx "or"
-        (HL.Var tmp, [HL.Set(tmp, l); HL.If(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var tmp])]), HL.seqList [], HL.Set(tmp, r))])
+        (HL.Var tmp, [HL.Set(tmp, l); HL.IfJsBool(HL.Builtin("js_not", [HL.Builtin("js_not", [HL.Var tmp])]), HL.seqList [], HL.Set(tmp, r))])
     | BinOp.NullCoalesce ->
         let tmp = fresh ctx "nc"
         let isNull = HL.JsOp(JsStrictEq, [HL.Var tmp; HL.Const(SpecialValues.nullValue())])
         let isUndef = HL.JsOp(JsStrictEq, [HL.Var tmp; HL.Const(SpecialValues.undefinedValue())])
         let isNullish = HL.JsOp(JsOr, [isNull; isUndef])
-        (HL.Var tmp, [HL.Set(tmp, l); HL.If(isNullish, HL.Set(tmp, r), HL.seqList [])])
+        (HL.Var tmp, [HL.Set(tmp, l); HL.IfJsBool(isNullish, HL.Set(tmp, r), HL.seqList [])])
     | BinOp.In ->
         let objTmp = fresh ctx "inobj"
         let resTmp = fresh ctx "inres"
@@ -1646,8 +1647,8 @@ and private compileBinaryOpDirect (ctx: CompileCtx) (op: BinOp) (l: HL.Expr) (r:
         let valTmp = fresh ctx "inval"
         let (getExpr, getPre) = emitPropGetDyn ctx (HL.Var objTmp) l
         let isUndef = HL.Op(ICmp(W64, Eq), [HL.Var valTmp; HL.Const(SpecialValues.undefinedValue())])
-        let protoResult = HL.If(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
-        let fullCheck = HL.If(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
+        let protoResult = HL.IfRawBool(isUndef, HL.Const(SpecialValues.falseValue()), HL.Const(SpecialValues.trueValue()))
+        let fullCheck = HL.IfRawBool(isOwn, HL.Set(resTmp, HL.Const(SpecialValues.trueValue())),
                               HL.seqList (getPre @ [HL.Set(valTmp, getExpr); HL.Set(resTmp, protoResult)]))
         (HL.Var resTmp, [HL.Set(objTmp, r)] @ keyPre @ [HL.Set(resTmp, HL.Const(SpecialValues.falseValue())); HL.Set(flagsTmp, flagsExpr); fullCheck])
     | BinOp.InstanceOf ->
@@ -1743,15 +1744,15 @@ and private compileDirectWindowDefineProperty (ctx: CompileCtx) (obj: Expr) (key
             match condAst with
             | Some ast -> ensureBoolCond ast condExpr
             | None -> condExpr
-        HL.If(cond, smiFlag bit, smiZero)
+        HL.IfJsBool(cond, smiFlag bit, smiZero)
     let sumFlags (terms: HL.Expr list) =
         terms |> List.fold (fun acc term -> HL.JsOp(JsAdd, [acc; term])) smiZero
     let accessorFlagsExpr =
         sumFlags [
             addFlagExpr 2L (findProp "enumerable") enumExpr
             addFlagExpr 4L (findProp "configurable") confExpr
-            HL.If(getterDefined, smiFlag 8L, smiZero)
-            HL.If(setterDefined, smiFlag 16L, smiZero)
+            HL.IfJsBool(getterDefined, smiFlag 8L, smiZero)
+            HL.IfJsBool(setterDefined, smiFlag 16L, smiZero)
         ]
     let valueFlagsExpr =
         sumFlags [
@@ -1760,10 +1761,10 @@ and private compileDirectWindowDefineProperty (ctx: CompileCtx) (obj: Expr) (key
             addFlagExpr 4L (findProp "configurable") confExpr
         ]
     let accessorBody =
-        [HL.If(getterDefined,
+        [HL.IfJsBool(getterDefined,
                HL.seqList setMainGetter,
                HL.seqList setMainUndef)] @
-        [HL.If(setterDefined,
+        [HL.IfJsBool(setterDefined,
                HL.seqList setSetter,
                HL.seqList [])] @
         setFlags accessorFlagsExpr
@@ -1776,7 +1777,7 @@ and private compileDirectWindowDefineProperty (ctx: CompileCtx) (obj: Expr) (key
             HL.Set(keyTmp, keyExpr)
         ] @ mainKeyStrPre @ [
             HL.Set(mainKeyStrTmp, mainKeyStrExpr)
-            HL.If(isAccessor, HL.seqList accessorBody, HL.seqList valueBody)
+            HL.IfJsBool(isAccessor, HL.seqList accessorBody, HL.seqList valueBody)
         ])
 
 and private compileCall (ctx: CompileCtx) (callee: Expr) (args: Expr list) : HL.Expr * HL.Expr list =
@@ -2280,7 +2281,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let condE = ensureBoolCond cond c
         let thenCode = compileStmt ctx thenBr
         let elseCode = match elseBr with Some e -> compileStmt ctx e | None -> HL.seqList []
-        HL.seqList (pre @ [HL.If(condE, thenCode, elseCode)])
+        HL.seqList (pre @ [HL.IfJsBool(condE, thenCode, elseCode)])
 
     // --- While ---
     | SWhile(cond, body) ->
@@ -2290,10 +2291,10 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let (c, cpre) = compileExpr ctx cond
         let condE = ensureBoolCond cond c
         let bodyCode = compileStmt ctx body
-        let result = HL.Loop(HL.If(condE, HL.Seq(bodyCode, HL.Continue 0), HL.Break(0, [])))
+        let result = HL.Loop(HL.IfJsBool(condE, HL.Seq(bodyCode, HL.Continue 0), HL.Break(0, [])))
         // If cond has prefix stmts, they need to run each iteration
         if cpre.IsEmpty then result
-        else HL.Loop(HL.seqList(cpre @ [HL.If(condE, HL.Seq(bodyCode, HL.Continue 0), HL.Break(0, []))]))
+        else HL.Loop(HL.seqList(cpre @ [HL.IfJsBool(condE, HL.Seq(bodyCode, HL.Continue 0), HL.Break(0, []))]))
 
     // --- Do-While ---
     | SDoWhile(body, cond) ->
@@ -2301,7 +2302,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let bodyCode = compileStmt ctx body
         let (c, cpre) = compileExpr ctx cond
         let condE = ensureBoolCond cond c
-        HL.Loop(HL.seqList([bodyCode] @ cpre @ [HL.If(condE, HL.Continue 0, HL.Break(0, []))]))
+        HL.Loop(HL.seqList([bodyCode] @ cpre @ [HL.IfJsBool(condE, HL.Continue 0, HL.Break(0, []))]))
 
     // --- For ---
     | SFor(init, cond, incr, body) ->
@@ -2333,7 +2334,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | Some c ->
                     let (cv, cpre) = compileExpr ctx c
                     let condE = ensureBoolCond c cv
-                    HL.seqList(cpre @ [HL.If(condE, HL.seqList [], HL.Break(0, []))])
+                    HL.seqList(cpre @ [HL.IfJsBool(condE, HL.seqList [], HL.Break(0, []))])
                 | None -> HL.seqList []
             let incrCode = match incrExprForEnd with Some e -> e | None -> HL.seqList []
             let result = HL.Seq(initCode, HL.Loop(HL.seqList [condCheck; bodyCode; incrCode; HL.Continue 0]))
@@ -2372,7 +2373,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | Some c ->
                     let (cv, cpre) = compileExpr iterCtx c
                     let condE = ensureBoolCond c cv
-                    HL.seqList(cpre @ [HL.If(condE, HL.seqList [], HL.Break(0, []))])
+                    HL.seqList(cpre @ [HL.IfJsBool(condE, HL.seqList [], HL.Break(0, []))])
                 | None -> HL.seqList []
             let incrCode = match rawIncrExpr with Some e -> e | None -> HL.seqList []
             // Structure: Let([loopName], undef, Seq(init, Loop(Let([iterName], loopName, ...body...) copyBack incrCode Continue)))
@@ -2440,7 +2441,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             HL.Set(lenTmp, lenExpr)
             HL.Set(idxTmp, HL.Const((0L <<< 3) ||| 1L))
             HL.Loop(HL.seqList [
-                HL.If(HL.JsOp(JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
+                HL.IfJsBool(HL.JsOp(JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
                     HL.seqList (valPre @ assignCode @ [
                         bodyCode
                         HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
@@ -2498,7 +2499,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             HL.Set(lenTmp, lenExpr)
             HL.Set(idxTmp, HL.Const((0L <<< 3) ||| 1L))
             HL.Loop(HL.seqList [
-                HL.If(HL.JsOp(JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
+                HL.IfJsBool(HL.JsOp(JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
                     HL.seqList (valPre @ ofAssignCode @ [
                         bodyCode
                         HL.Set(idxTmp, HL.JsOp(JsAdd, [HL.Var idxTmp; one]))
@@ -2529,8 +2530,8 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | Some test ->
                     let (t, tpre) = compileExpr ctx test
                     tpre @ [
-                        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchIdx; HL.Const(int64 numCases <<< 1 ||| 1L)]),
-                            HL.If(HL.JsOp(JsStrictEq, [HL.Var switchTmp; t]),
+                        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var matchIdx; HL.Const(int64 numCases <<< 1 ||| 1L)]),
+                            HL.IfJsBool(HL.JsOp(JsStrictEq, [HL.Var switchTmp; t]),
                                 HL.Set(matchIdx, HL.Const(int64 i <<< 1 ||| 1L)),
                                 HL.seqList []),
                             HL.seqList [])
@@ -2540,7 +2541,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
         let defaultFallback =
             match defaultIdx with
             | Some di ->
-                [HL.If(HL.Op(ICmp(W64, Eq), [HL.Var matchIdx; HL.Const(int64 numCases <<< 1 ||| 1L)]),
+                [HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var matchIdx; HL.Const(int64 numCases <<< 1 ||| 1L)]),
                     HL.Set(matchIdx, HL.Const(int64 di <<< 1 ||| 1L)),
                     HL.seqList [])]
             | None -> []
@@ -2563,7 +2564,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 // Execute if matchIdx <= i (i.e., this case is at or after matched index)
                 // Since we use SMI encoding (val <<< 1 ||| 1), compare directly
                 let iVal = int64 i <<< 1 ||| 1L
-                [HL.If(HL.Op(ICmp(W64, Le), [HL.Var matchIdx; HL.Const(iVal)]),
+                [HL.IfRawBool(HL.Op(ICmp(W64, Le), [HL.Var matchIdx; HL.Const(iVal)]),
                     caseBody, HL.seqList [])]
             ) |> List.collect id
         // matchIdx starts at numCases (meaning "no match")
@@ -2738,7 +2739,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                     finallyStmts |> List.map (compileStmt finCtx) |> HL.seqList |> finWrap
 
             // When finally has its own return, use flag vars to communicate the override.
-            // finDidReturn: false = no, true = yes
+            // finDidReturn is an internal raw 0/1 flag, not a JS boolean value.
             // finRetVal: the value from finally's return
             let finDidReturn = if finallyHasReturn then Some (fresh ctx "finDid") else None
             let finRetVal = if finallyHasReturn then Some (fresh ctx "finVal") else None
@@ -2750,7 +2751,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | HL.Return values ->
                     let retVal = match values with [v] -> v | [] -> jsUndefined | _ -> List.head values
                     HL.seqList [
-                        HL.Set(finDidReturn.Value, HL.Lit(HL.LBool true))
+                        HL.Set(finDidReturn.Value, rawBool true)
                         HL.Set(finRetVal.Value, retVal)
                     ]
                 | HL.LetRec(bindings, body) ->
@@ -2759,7 +2760,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | HL.Seq(a, b) -> HL.Seq(transformFinallyReturns a, transformFinallyReturns b)
                 | HL.Let(names, value, body) -> HL.Let(names, transformFinallyReturns value, transformFinallyReturns body)
                 | HL.Set(name, value) -> HL.Set(name, transformFinallyReturns value)
-                | HL.If(c, t, el) -> HL.If(transformFinallyReturns c, transformFinallyReturns t, transformFinallyReturns el)
+                | HL.IfJsBool(c, t, el) -> HL.IfJsBool(transformFinallyReturns c, transformFinallyReturns t, transformFinallyReturns el)
+                | HL.IfRawBool(c, t, el) -> HL.IfRawBool(transformFinallyReturns c, transformFinallyReturns t, transformFinallyReturns el)
+                | HL.IfJsTruthy(c, t, el) -> HL.IfJsTruthy(transformFinallyReturns c, transformFinallyReturns t, transformFinallyReturns el)
                 | HL.Block(body) -> HL.Block(transformFinallyReturns body)
                 | HL.Loop(body) -> HL.Loop(transformFinallyReturns body)
                 | HL.Try(body, catches, catchAll) ->
@@ -2781,7 +2784,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let finCallThenCheckReturn retExpr =
                 if finallyHasReturn then
                     HL.Seq(finCall,
-                        HL.If(HL.Var finDidReturn.Value,
+                        HL.IfRawBool(HL.Var finDidReturn.Value,
                             HL.Return [HL.Var finRetVal.Value],
                             retExpr))
                 else
@@ -2803,7 +2806,9 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 | HL.Seq(a, b) -> HL.Seq(transformReturns a, transformReturns b)
                 | HL.Let(names, value, body) -> HL.Let(names, transformReturns value, transformReturns body)
                 | HL.Set(name, value) -> HL.Set(name, transformReturns value)
-                | HL.If(c, t, el) -> HL.If(transformReturns c, transformReturns t, transformReturns el)
+                | HL.IfJsBool(c, t, el) -> HL.IfJsBool(transformReturns c, transformReturns t, transformReturns el)
+                | HL.IfRawBool(c, t, el) -> HL.IfRawBool(transformReturns c, transformReturns t, transformReturns el)
+                | HL.IfJsTruthy(c, t, el) -> HL.IfJsTruthy(transformReturns c, transformReturns t, transformReturns el)
                 | HL.Block(body) -> HL.Block(transformReturns body)
                 | HL.Loop(body) -> HL.Loop(transformReturns body)
                 | HL.Try(body, catches, catchAll) ->
@@ -2833,7 +2838,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let outerHandler =
                 if finallyHasReturn then
                     HL.Seq(finCall,
-                        HL.If(HL.Var finDidReturn.Value,
+                        HL.IfRawBool(HL.Var finDidReturn.Value,
                             HL.Return [HL.Var finRetVal.Value],
                             HL.Throw(0, [HL.Var finExnVar])))
                 else
@@ -2844,7 +2849,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
             let normalCompletion =
                 if finallyHasReturn then
                     HL.Seq(finCall,
-                        HL.If(HL.Var finDidReturn.Value,
+                        HL.IfRawBool(HL.Var finDidReturn.Value,
                             HL.Return [HL.Var finRetVal.Value],
                             jsUndefined))
                 else finCall
@@ -2853,7 +2858,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                 // Generator mode: inline finally code, no letrec function
                 let body = HL.Seq(outerTry, normalCompletion)
                 if finallyHasReturn then
-                    HL.Let([finDidReturn.Value], HL.Lit(HL.LBool false),
+                    HL.Let([finDidReturn.Value], rawBool false,
                         HL.Let([finRetVal.Value], jsUndefined, body))
                 else body
             else
@@ -2864,7 +2869,7 @@ and compileStmt (ctx: CompileCtx) (stmt: Stmt) : HL.Expr =
                                 [(finFuncName, [finThisParam], None, HL.Seq(finallyCodeForFin, jsUndefined))],
                                 HL.Seq(outerTry, normalCompletion))
                 if finallyHasReturn then
-                    HL.Let([finDidReturn.Value], HL.Lit(HL.LBool false),
+                    HL.Let([finDidReturn.Value], rawBool false,
                         HL.Let([finRetVal.Value], jsUndefined, body))
                 else body
 

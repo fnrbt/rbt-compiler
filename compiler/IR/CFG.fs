@@ -70,7 +70,7 @@ and exprMayThrow (e: Expr) : bool =
 let termSuccs (t: Term) : BlockId list =
     match t with
     | TGoto bid -> [bid]
-    | TIf(_, t, e)
+    | TIfJsBool(_, t, e)
     | TIfRawBool(_, t, e) -> [t; e]
     | TReturn _ | THalt _ | TThrow _ -> []
 

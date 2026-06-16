@@ -448,7 +448,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let falseVal, ctx2 = pop ctx1
         let trueVal, ctx3 = pop ctx2
         // if cond != 0 then trueVal else falseVal
-        id, push ctx3 (HL.If(cond, trueVal, falseVal))
+        id, push ctx3 (HL.IfRawBool(cond, trueVal, falseVal))
 
     // ========== Control Flow ==========
     | Wasm.Nop ->
@@ -502,10 +502,10 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         match bt with
         | Wasm.BlockVal _ | Wasm.BlockTypeIdx _ ->
             // If with result - both branches return value
-            id, push ctx3 (HL.If(cond, thenExpr, elseExpr))
+            id, push ctx3 (HL.IfRawBool(cond, thenExpr, elseExpr))
         | Wasm.BlockEmpty ->
             // If without result
-            let wrap rest = HL.Seq(HL.If(cond, thenExpr, elseExpr), rest)
+            let wrap rest = HL.Seq(HL.IfRawBool(cond, thenExpr, elseExpr), rest)
             wrap, ctx3
 
     | Wasm.Br labelIdx ->
@@ -532,7 +532,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         match targetKind with
         | BlockLoop ->
             // Conditional continue: if cond then continue else <rest>
-            let wrap rest = HL.If(cond, HL.Continue labelIdx, rest)
+            let wrap rest = HL.IfRawBool(cond, HL.Continue labelIdx, rest)
             wrap, ctx1
         | BlockBlock | BlockIf ->
             // Conditional break: if cond then break else <rest>
@@ -540,7 +540,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
                 match ctx1.Stack with
                 | v :: _ -> v
                 | [] -> HL.Const 0L
-            let wrap rest = HL.If(cond, HL.Break(labelIdx, [value]), rest)
+            let wrap rest = HL.IfRawBool(cond, HL.Break(labelIdx, [value]), rest)
             wrap, ctx1
 
     | Wasm.Return ->
@@ -949,7 +949,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
                     | BlockBlock | BlockIf ->
                         let value = match ctx1.Stack with v :: _ -> v | [] -> HL.Const 0L
                         HL.Break(label, [value])
-                HL.If(HL.Op(ICmp(W64, Eq), [idx; HL.Const (int64 i)]), branchExpr, elseExpr)
+                HL.IfRawBool(HL.Op(ICmp(W64, Eq), [idx; HL.Const (int64 i)]), branchExpr, elseExpr)
             ) indexed defaultTarget
         id, { ctx1 with Stack = [chain] }
 
@@ -1158,7 +1158,7 @@ let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : 
                      HL.Load(W64, HL.Const(argsPtr + int64((i+1)*8)))]
             let args = memBase :: paramArgs
             let call = HL.Return [HL.Call(HL.Var funcName, args)]
-            HL.If(HL.Op(ICmp(W64, Eq), [funcIdxExpr; HL.Const (int64 exportedIdx)]),
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [funcIdxExpr; HL.Const (int64 exportedIdx)]),
                   call, elseExpr)
         ) (HL.Return [HL.Const 0L])
 

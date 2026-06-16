@@ -38,10 +38,10 @@ type Expr =
     | Seq of Expr * Expr
 
     // Control flow
-    // If keeps the historical boolean-value branch contract used by JS lowering:
-    // raw 0/1 and tagged false/true values are both accepted. F#/helper scalar
-    // booleans should use IfRawBool so later stages can branch with a zero test.
-    | If of cond:Expr * thn:Expr * els:Expr
+    // IfJsBool branches on a value already normalized to the JS boolean value
+    // representation. F#/helper scalar booleans must use IfRawBool; raw JS
+    // conditions must use IfJsTruthy so lowering inserts the normalization.
+    | IfJsBool of cond:Expr * thn:Expr * els:Expr
     | IfRawBool of cond:Expr * thn:Expr * els:Expr
     | IfJsTruthy of cond:Expr * thn:Expr * els:Expr
     | Block of body:Expr                       // labeled scope - Break exits (for WASM block)
@@ -181,14 +181,14 @@ type SemanticDomain =
     | UnknownSemantics
 
 type ConditionSemantics =
-    | LegacyBoolValueCondition
+    | JsBoolValueCondition
     | RawBoolCondition
     | JsTruthyCondition
 
 type SemanticWarningKind =
     | DisallowedSemanticDomain
     | UnknownBuiltinSemanticDomain
-    | LegacyBoolValueConditionWarning
+    | JsBoolValueConditionWarning
 
 type SemanticWarning = {
     Kind: SemanticWarningKind
@@ -200,7 +200,7 @@ type SemanticWarning = {
 type SemanticValidationOptions = {
     AllowedDomains: Set<SemanticDomain>
     WarnOnUnknownBuiltin: bool
-    WarnOnLegacyBoolValueIf: bool
+    WarnOnJsBoolValueIf: bool
 }
 
 let semanticDomainName = function
@@ -297,7 +297,7 @@ let builtinSemanticDomain (name: string) =
     | _ -> UnknownSemantics
 
 let conditionSemantics = function
-    | If _ -> Some LegacyBoolValueCondition
+    | IfJsBool _ -> Some JsBoolValueCondition
     | IfRawBool _ -> Some RawBoolCondition
     | IfJsTruthy _ -> Some JsTruthyCondition
     | _ -> None
@@ -320,7 +320,7 @@ let exprNodeSemanticDomain = function
     | Try _
     | Rethrow _ -> SourceNeutralSemantics
 
-    | If _ -> SourceNeutralSemantics
+    | IfJsBool _ -> JavaScriptSemantics
     | IfRawBool _ -> SourceNeutralSemantics
     | IfJsTruthy _ -> JavaScriptSemantics
 
@@ -352,9 +352,9 @@ let fsharpSemanticValidationOptions = {
             SharedAbiSemantics
             RuntimeSemantics
             MachineSemantics
-        ]
+    ]
     WarnOnUnknownBuiltin = true
-    WarnOnLegacyBoolValueIf = true
+    WarnOnJsBoolValueIf = true
 }
 
 let javaScriptSemanticValidationOptions = {
@@ -365,9 +365,9 @@ let javaScriptSemanticValidationOptions = {
             SharedAbiSemantics
             RuntimeSemantics
             MachineSemantics
-        ]
+    ]
     WarnOnUnknownBuiltin = true
-    WarnOnLegacyBoolValueIf = false
+    WarnOnJsBoolValueIf = false
 }
 
 let rec private semanticChildren (expr: Expr) : (string * Expr) list =
@@ -380,7 +380,7 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
         :: (bindings |> List.mapi (fun i (_, _, _, bindingBody) -> sprintf "binding%d" i, bindingBody))
     | Lambda(_, _, body) -> ["body", body]
     | Seq(a, b) -> ["first", a; "second", b]
-    | If(c, t, e)
+    | IfJsBool(c, t, e)
     | IfRawBool(c, t, e)
     | IfJsTruthy(c, t, e) -> ["cond", c; "then", t; "else", e]
     | Block body | Loop body -> ["body", body]
@@ -447,12 +447,12 @@ let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
                   }
               | _ -> ()
               match expr with
-              | If _ when options.WarnOnLegacyBoolValueIf ->
+              | IfJsBool _ when options.WarnOnJsBoolValueIf ->
                   yield {
-                      Kind = LegacyBoolValueConditionWarning
+                      Kind = JsBoolValueConditionWarning
                       Path = path
-                      Domain = Some UnknownSemantics
-                      Message = "legacy bool-value If mixes raw bools and tagged JS truth values; use IfRawBool or IfJsTruthy"
+                      Domain = Some JavaScriptSemantics
+                      Message = "JS bool-value branch in this semantic context; use IfRawBool for scalar bools or IfJsTruthy for raw JS conditions"
                   }
               | _ -> () ]
         let childWarnings =
@@ -490,8 +490,8 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "fun(%s%s) -> %s" (params |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint body)
     | Seq(a, b) ->
         sprintf "%s;\n%s" (prettyPrint a) (prettyPrint b)
-    | If(c, t, e) ->
-        sprintf "if[bool-value] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
+    | IfJsBool(c, t, e) ->
+        sprintf "if[js-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
     | IfRawBool(c, t, e) ->
         sprintf "if[raw-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
     | IfJsTruthy(c, t, e) ->
@@ -567,7 +567,7 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
         Set.union bindingMods (modifiedVars body)
     | Lambda(_, _, body) -> modifiedVars body
     | Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
-    | If(c, t, e)
+    | IfJsBool(c, t, e)
     | IfRawBool(c, t, e)
     | IfJsTruthy(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
     | Block body -> modifiedVars body
@@ -641,7 +641,7 @@ let freeVars (expr: Expr) : Set<Ident> =
         | Seq(a, b) ->
             work.Push(b, bound)
             work.Push(a, bound)
-        | If(c, t, e)
+        | IfJsBool(c, t, e)
         | IfRawBool(c, t, e)
         | IfJsTruthy(c, t, e) ->
             work.Push(e, bound)

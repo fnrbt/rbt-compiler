@@ -246,7 +246,6 @@ type AllocCtx = {
     mutable FreeStackSlots: int list
     VRegLoc: System.Collections.Generic.Dictionary<VReg, Location>
     VRegBindCounts: System.Collections.Generic.Dictionary<VReg, int>
-    ScalarBoolVRegs: Set<VReg>
     RootKinds: System.Collections.Generic.Dictionary<VReg, bool>
     KnownAllocPtrs: System.Collections.Generic.HashSet<VReg>
     KnownFreshHeapRefs: System.Collections.Generic.HashSet<VReg>
@@ -779,11 +778,6 @@ let private directPrimBranchEnabled () =
 
 let private asciiPredicateBranchEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_ASCII_PRED_BRANCH") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private scalarBoolBranchEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_SCALAR_BOOL_BRANCH") with
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
@@ -1774,7 +1768,7 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
             collectAssigned assigned body
         | PushCatchFrame(_, _, body, afterBody)
         | Loop(_, _, _, body, afterBody)
-        | Case(_, body, afterBody)
+        | CaseJsBool(_, body, afterBody)
         | CaseRawBool(_, body, afterBody) ->
             collectAssigned (collectAssigned assigned body) afterBody
         | MultiLabel blocks ->
@@ -2043,7 +2037,7 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
             | Label(_, body) ->
                 scan body
             | PushCatchFrame(_, _, body, afterBody)
-            | Case(_, body, afterBody)
+            | CaseJsBool(_, body, afterBody)
             | CaseRawBool(_, body, afterBody) ->
                 let changedBody = scan body
                 let changedAfter = scan afterBody
@@ -2254,7 +2248,7 @@ let rec private mutatesExceptionChain expr =
     | LetFSharpPackedAggregate(_, _, _, body)
     | LetJsNewObject(_, _, body) ->
         mutatesExceptionChain body
-    | Case(_, thn, els)
+    | CaseJsBool(_, thn, els)
     | CaseRawBool(_, thn, els)
     | Loop(_, _, _, thn, els) ->
         mutatesExceptionChain thn || mutatesExceptionChain els
@@ -2286,7 +2280,7 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
         let names = blocks |> List.map (fun (name, _, _) -> name) |> Set.ofList
         blocks
         |> List.fold (fun acc (_, _, body) -> union2 acc (collectLabelsInExpr body)) names
-    | Case(_, thn, els)
+    | CaseJsBool(_, thn, els)
     | CaseRawBool(_, thn, els) ->
         union2 (collectLabelsInExpr thn) (collectLabelsInExpr els)
     | Loop(_, _, _, body, after) ->
@@ -2362,7 +2356,7 @@ let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
             add contLabel
         | Js.IR.LowIR.Goto name ->
             add name
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
@@ -2401,7 +2395,7 @@ let rec private freeVRegsWithLabels (labelLiveIns: Map<string, Set<VReg>>) (expr
         Set.union (atomUses a) (Set.remove v (freeVRegsWithLabels labelLiveIns b))
     | LetPrim(v, _, args, b) ->
         Set.union (atomsUse args) (Set.remove v (freeVRegsWithLabels labelLiveIns b))
-    | Case(cond, thn, els)
+    | CaseJsBool(cond, thn, els)
     | CaseRawBool(cond, thn, els) ->
         Set.union (atomUses cond) (Set.union (freeVRegsWithLabels labelLiveIns thn) (freeVRegsWithLabels labelLiveIns els))
     | Js.IR.LowIR.Return a ->
@@ -2488,7 +2482,7 @@ let rec private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list
         let here = blocks |> List.map (fun (name, pars, body) -> (name, pars, body))
         let nested = blocks |> List.collect (fun (_, _, body) -> collectLabelDefs body)
         here @ nested
-    | Case(_, thn, els)
+    | CaseJsBool(_, thn, els)
     | CaseRawBool(_, thn, els) ->
         collectLabelDefs thn @ collectLabelDefs els
     | Loop(_, _, _, body, after) ->
@@ -2672,9 +2666,9 @@ let private canSkipDeadPrimResultStore (ctx: AllocCtx) (vr: VReg) (primop: Primo
         bindCount = 1 && not (Set.contains vr (freeVRegsWithLabels ctx.LabelLiveIns body))
 
 type private BranchTest =
-    | BranchTruthy of Atom
+    | BranchJsBool of Atom
     | BranchRawBool of Atom
-    | BranchRaxTruthy
+    | BranchRaxJsBool
     | BranchRaxScalarBool
     | BranchIntCmp64 of unsignedCmp: bool * cmpOp: CmpOp * left: Atom * right: Atom
     | BranchAsciiPredicate of name: string * value: Atom
@@ -2689,12 +2683,6 @@ type private StringLitPredicateFlavor = {
     IsEndsWith: bool
     AsciiLower: bool
 }
-
-type private ScalarBoolDef =
-    | ScalarBoolValue
-    | ScalarBoolAlias of VReg
-    | ScalarBoolSelfAlias
-    | ScalarBoolNonBool
 
 let private tryAsciiPredicateSpec name =
     let eq n = AsciiEq n
@@ -2750,9 +2738,8 @@ let private tryLiteralStringPredicateArgs length charAtoms =
         if chars.Length = charAtoms.Length && int64 chars.Length = length then Some chars else None
 
 let private primReturnsScalarBool = function
-    // Scalar-bool here means a raw 0/1 machine value. It is only a branch-shape
-    // fact for LowIR/codegen; arbitrary JS values must continue through the
-    // generic truthiness path.
+    // Scalar-bool here means a raw 0/1 machine value. It may only direct-branch
+    // through CaseRawBool; CaseJsBool branches compare exact JS false/true tags.
     | LowOp(ICmp _)
     | LowOp(ICmpU _) ->
         true
@@ -2860,8 +2847,7 @@ let private genAsciiPredicateBranch ctx name value thenLabel elseLabel =
     | None ->
         seqList [
             loadAtom ctx value
-            Instr(X64.orImmBest Reg.RAX 4)
-            Br(Cond.CEqualImm32(Reg.RAX, 4), elseLabel, thenLabel)
+            Br(Cond.CZero Reg.RAX, elseLabel, thenLabel)
         ]
     | Some(matchMeansTrue, parts) ->
         let successLabel = if matchMeansTrue then thenLabel else elseLabel
@@ -2894,23 +2880,14 @@ let private canBranchOnFreshPrimResult ctx vr thn els =
             (freeVRegsWithLabels ctx.LabelLiveIns els)
     not (Set.contains vr live)
 
-let private isScalarBoolBranchAtom ctx atom =
-    scalarBoolBranchEnabled()
-    &&
-    match atom with
-    | Lit 0L
-    | Lit 1L -> true
-    | Vreg vr -> Set.contains vr ctx.ScalarBoolVRegs
-    | Lit _ -> false
-
 let private tryBranchFromExpr ctx expr =
     match expr with
-    | Case(cond, thn, els) ->
-        Some(BranchTruthy cond, thn, els)
+    | CaseJsBool(cond, thn, els) ->
+        Some(BranchJsBool cond, thn, els)
     | CaseRawBool(cond, thn, els) ->
         Some(BranchRawBool cond, thn, els)
-    | LetPrim(vr, primop, args, Case(Vreg condVr, thn, els))
-        when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
+    | LetPrim(vr, primop, args, CaseJsBool(Vreg condVr, thn, els))
+        when condVr = vr && not (primReturnsScalarBool primop) && canBranchOnFreshPrimResult ctx vr thn els ->
         match tryDirectBranchTest primop args with
         | Some test -> Some(test, thn, els)
         | None -> None
@@ -2924,34 +2901,26 @@ let private tryBranchFromExpr ctx expr =
 
 let private genBranchTest ctx test thenLabel elseLabel =
     match test with
-    | BranchTruthy cond ->
-        if isScalarBoolBranchAtom ctx cond then
-            match cond with
-            | Lit 0L -> Goto elseLabel
-            | Lit 1L -> Goto thenLabel
-            | _ ->
-                seqList [
-                    loadAtom ctx cond
-                    Br(Cond.CZero Reg.RAX, elseLabel, thenLabel)
-                ]
-        else
+    | BranchJsBool cond ->
+        match cond with
+        | Lit n when n = Tag.False -> Goto elseLabel
+        | Lit n when n = Tag.True -> Goto thenLabel
+        | _ ->
             seqList [
                 loadAtom ctx cond
-                Instr(X64.orImmBest Reg.RAX 4)
                 Br(Cond.CEqualImm32(Reg.RAX, 4), elseLabel, thenLabel)
             ]
     | BranchRawBool cond ->
         match cond with
         | Lit 0L -> Goto elseLabel
-        | Lit _ -> Goto thenLabel
+        | Lit 1L -> Goto thenLabel
         | _ ->
             seqList [
                 loadAtom ctx cond
                 Br(Cond.CZero Reg.RAX, elseLabel, thenLabel)
             ]
-    | BranchRaxTruthy ->
+    | BranchRaxJsBool ->
         seqList [
-            Instr(X64.orImmBest Reg.RAX 4)
             Br(Cond.CEqualImm32(Reg.RAX, 4), elseLabel, thenLabel)
         ]
     | BranchRaxScalarBool ->
@@ -2977,8 +2946,7 @@ let private genBranchTest ctx test thenLabel elseLabel =
         | None ->
             seqList [
                 loadAtom ctx value
-                Instr(X64.orImmBest Reg.RAX 4)
-                Br(Cond.CEqualImm32(Reg.RAX, 4), elseLabel, thenLabel)
+                Br(Cond.CZero Reg.RAX, elseLabel, thenLabel)
             ]
         | Some flavor ->
             let p = freshGuardLabel flavor.LabelPrefix
@@ -3088,7 +3056,7 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
             | PopCatch(body)
             | Label(_, body) ->
                 cur <- body
-            | Case(_, thn, els)
+            | CaseJsBool(_, thn, els)
             | CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -3110,116 +3078,6 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
             | ThrowWithUnwind _ ->
                 linear <- false
     counts
-
-let private computeScalarBoolVRegs (expr: Expr) : Set<VReg> =
-    let defs = System.Collections.Generic.Dictionary<VReg, ResizeArray<ScalarBoolDef>>()
-    let addDef v def =
-        match defs.TryGetValue(v) with
-        | true, bucket -> bucket.Add def
-        | false, _ ->
-            let bucket = ResizeArray()
-            bucket.Add def
-            defs.[v] <- bucket
-    let defOfAtom target atom =
-        match atom with
-        | Lit 0L
-        | Lit 1L -> ScalarBoolValue
-        | Lit _ -> ScalarBoolNonBool
-        | Vreg src when src = target -> ScalarBoolSelfAlias
-        | Vreg src -> ScalarBoolAlias src
-    let addNonBool v = addDef v ScalarBoolNonBool
-
-    let work = System.Collections.Generic.Stack<Expr>()
-    work.Push(expr)
-    while work.Count > 0 do
-        let mutable cur = work.Pop()
-        let mutable linear = true
-        while linear do
-            match cur with
-            | LetAtom(v, atom, body) ->
-                addDef v (defOfAtom v atom)
-                cur <- body
-            | LetPrim(v, primop, _, body) ->
-                addDef v (if primReturnsScalarBool primop then ScalarBoolValue else ScalarBoolNonBool)
-                cur <- body
-            | LetLoad(v, _, _, body)
-            | LetPtrAdd(v, _, _, body)
-            | LetHeapLoad(v, _, _, _, body)
-            | LetAllocPtr(v, body)
-            | LetFuncAddr(v, _, body)
-            | LetJsArgCount(v, body)
-            | LetJsArgsBase(v, body)
-            | LetJsPropGet(v, _, _, body)
-            | LetJsPropGetDyn(v, _, _, body)
-            | LetJsArrayGet(v, _, _, body)
-            | LetJsNewArray(v, _, body)
-            | LetFSharpPackedAggregate(v, _, _, body)
-            | LetJsNewObject(v, _, body)
-            | LetICGet(v, _, _, _, body)
-            | Call(v, _, _, body)
-            | CallIndirect(v, _, _, body)
-            | CallDirect(v, _, _, body)
-            | JsCall(v, _, _, _, body)
-            | JsCallIndirect(v, _, _, _, body) ->
-                addNonBool v
-                cur <- body
-            | Store(_, _, _, body)
-            | HeapStore(_, _, _, _, body)
-            | SetAllocPtr(_, body)
-            | JsPropSet(_, _, _, body)
-            | JsPropSetDyn(_, _, _, body)
-            | JsArraySet(_, _, _, body)
-            | PushCatch(_, body)
-            | PopCatch(body)
-            | Label(_, body) ->
-                cur <- body
-            | Case(_, thn, els)
-            | CaseRawBool(_, thn, els) ->
-                work.Push(els)
-                cur <- thn
-            | MultiLabel blocks ->
-                for (_, _, body) in blocks do
-                    work.Push(body)
-                linear <- false
-            | Loop(loopVars, initValues, _, body, after) ->
-                for (v, atom) in List.zip loopVars initValues do
-                    addDef v (defOfAtom v atom)
-                work.Push(after)
-                cur <- body
-            | PushCatchFrame(_, _, body, afterBody) ->
-                work.Push(afterBody)
-                cur <- body
-            | LowIR.Return _
-            | LowIR.Goto _
-            | Throw _
-            | ThrowWithUnwind _ ->
-                linear <- false
-
-    let scalarBools = System.Collections.Generic.HashSet<VReg>()
-    let mutable changed = true
-    while changed do
-        changed <- false
-        for kv in defs do
-            if not (scalarBools.Contains kv.Key) then
-                let mutable hasNonSelfDef = false
-                let mutable ok = true
-                for def in kv.Value do
-                    match def with
-                    | ScalarBoolValue ->
-                        hasNonSelfDef <- true
-                    | ScalarBoolAlias src ->
-                        hasNonSelfDef <- true
-                        if not (scalarBools.Contains src) then
-                            ok <- false
-                    | ScalarBoolSelfAlias ->
-                        ()
-                    | ScalarBoolNonBool ->
-                        hasNonSelfDef <- true
-                        ok <- false
-                if hasNonSelfDef && ok && scalarBools.Add kv.Key then
-                    changed <- true
-
-    scalarBools |> Seq.toList |> Set.ofList
 
 type private SafepointWorkItem =
     | VisitSafepoint of Expr
@@ -3274,7 +3132,7 @@ let private computeSafepointRoots
             | LetFSharpPackedAggregate(_, _, _, b)
             | LetJsNewObject(_, _, b) ->
                 work.Push(VisitSafepoint b)
-            | Case(_, thn, els)
+            | CaseJsBool(_, thn, els)
             | CaseRawBool(_, thn, els) ->
                 work.Push(VisitSafepoint els)
                 work.Push(VisitSafepoint thn)
@@ -3304,7 +3162,7 @@ let private computeSafepointRoots
                     | Some roots -> roots :: safepoints
                     | None -> safepoints
                 results.Push(free, safepoints)
-            | Case(cond, _, _)
+            | CaseJsBool(cond, _, _)
             | CaseRawBool(cond, _, _) ->
                 let (elsFree, elsSafepoints) = popResult ()
                 let (thnFree, thnSafepoints) = popResult ()
@@ -3659,7 +3517,7 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
             true
         | PushCatchFrame(_, _, body, afterBody)
         | Loop(_, _, _, body, afterBody)
-        | Case(_, body, afterBody)
+        | CaseJsBool(_, body, afterBody)
         | CaseRawBool(_, body, afterBody) ->
             exprMaySafepoint known body || exprMaySafepoint known afterBody
         | MultiLabel blocks ->
@@ -3731,8 +3589,8 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
     | CallDirect(v, addr, args, b) -> CallDirect(v, addr, args, ensurePopCatchOnNormalExit localLabels b)
     | JsCall(v, f, thisArg, args, b) -> JsCall(v, f, thisArg, args, ensurePopCatchOnNormalExit localLabels b)
     | JsCallIndirect(v, addr, thisArg, args, b) -> JsCallIndirect(v, addr, thisArg, args, ensurePopCatchOnNormalExit localLabels b)
-    | Case(cond, thn, els) ->
-        Case(cond, ensurePopCatchOnNormalExit localLabels thn, ensurePopCatchOnNormalExit localLabels els)
+    | CaseJsBool(cond, thn, els) ->
+        CaseJsBool(cond, ensurePopCatchOnNormalExit localLabels thn, ensurePopCatchOnNormalExit localLabels els)
     | CaseRawBool(cond, thn, els) ->
         CaseRawBool(cond, ensurePopCatchOnNormalExit localLabels thn, ensurePopCatchOnNormalExit localLabels els)
     | MultiLabel blocks ->
@@ -9208,20 +9066,20 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             current <- LetAllocPtr(vr, body)
         | LetPrim(vr, LowBuiltin name, args, body) when isFSharpPackedAggregateConstructor name ->
             current <- LetFSharpPackedAggregate(vr, name, args, body)
-        | LetPrim(vr, primop, args, Case(Vreg condVr, thn, els))
+        | LetPrim(vr, primop, args, CaseJsBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
-            let body = Case(Vreg condVr, thn, els)
+            let body = CaseJsBool(Vreg condVr, thn, els)
             match tryDirectBranchTest primop args with
-            | Some test ->
+            | Some test when not (primReturnsScalarBool primop) ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
-            | None when directPrimBranchEnabled() ->
+            | _ when directPrimBranchEnabled() && not (primReturnsScalarBool primop) ->
                 let callerSaved = callerSavedRegsAfterBinding ctx vr body
                 acc.Add(genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 releaseDeadAtomUses ctx body args
-                terminal <- Some(TerminalBranch((if primReturnsScalarBool primop then BranchRaxScalarBool else BranchRaxTruthy), thn, els))
+                terminal <- Some(TerminalBranch(BranchRaxJsBool, thn, els))
                 running <- false
-            | None ->
+            | _ ->
                 let loc = allocate ctx vr
                 ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
                 setKnownFactsFromPrim ctx vr primop args
@@ -10018,8 +9876,8 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             failwith "Loop construct not yet implemented"
 
         // === Branching cases: flatten if-else chains iteratively ===
-        | Case(cond, thenBranch, elseBranch) ->
-            // Flatten chained Case(c1, t1, Case(c2, t2, Case(c3, t3, ...else)))
+        | CaseJsBool(cond, thenBranch, elseBranch) ->
+            // Flatten chained CaseJsBool(c1, t1, CaseJsBool(c2, t2, CaseJsBool(c3, t3, ...else)))
             let cases = ResizeArray<_>()
             let mutable idx = 0
             let mutable cur_cond = cond
@@ -10030,7 +9888,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 cases.Add((idx, cur_cond, cur_then))
                 idx <- idx + 1
                 match cur_else with
-                | Case(c, t, e) ->
+                | CaseJsBool(c, t, e) ->
                     cur_cond <- c
                     cur_then <- t
                     cur_else <- e
@@ -10044,7 +9902,6 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     else "if_els"
                 blocks.Add((checkLabel, seqList [
                     loadAtom ctx c
-                    Instr(X64.orImmBest Reg.RAX 4)
                     Br(Cond.CEqualImm32(Reg.RAX, 4), nextLabel, thenLabel)
                 ]))
                 blocks.Add((thenLabel, withProtectedCurrentlyAllocated ctx (fun () -> compile ctx builtins t)))
@@ -10631,7 +10488,6 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts expr
-        ScalarBoolVRegs = computeScalarBoolVRegs expr
         RootKinds = System.Collections.Generic.Dictionary()
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -10698,7 +10554,6 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts expr
-        ScalarBoolVRegs = computeScalarBoolVRegs expr
         RootKinds = System.Collections.Generic.Dictionary()
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -10765,7 +10620,6 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts func.Body
-        ScalarBoolVRegs = computeScalarBoolVRegs func.Body
         RootKinds = System.Collections.Generic.Dictionary()
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -10987,7 +10841,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                     cur <- b
                 | Label(_, b) ->
                     cur <- b
-                | Case(_, thn, els)
+                | CaseJsBool(_, thn, els)
                 | CaseRawBool(_, thn, els) ->
                     work.Push(els)
                     cur <- thn
@@ -11020,7 +10874,6 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 FreeStackSlots = []
                 VRegLoc = System.Collections.Generic.Dictionary()
                 VRegBindCounts = computeVRegBindCounts func.Body
-                ScalarBoolVRegs = computeScalarBoolVRegs func.Body
                 RootKinds = System.Collections.Generic.Dictionary()
                 KnownAllocPtrs = System.Collections.Generic.HashSet()
                 KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -11105,7 +10958,6 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts prog.Main
-        ScalarBoolVRegs = computeScalarBoolVRegs prog.Main
         RootKinds = System.Collections.Generic.Dictionary()
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -11206,7 +11058,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                     | JsCall(_, fn, _, _, b) ->
                         if fn = target then sources.Add(sprintf "%s:JsCall" owner)
                         work.Push(b)
-                    | Case(_, thn, els)
+                    | CaseJsBool(_, thn, els)
                     | CaseRawBool(_, thn, els) ->
                         work.Push(thn); work.Push(els)
                     | MultiLabel blocks ->
@@ -11538,34 +11390,27 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
 
 let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test thenBlock elseBlock =
     match test with
-    | BranchTruthy cond ->
-        if isScalarBoolBranchAtom ctx cond then
-            match cond with
-            | Lit 0L ->
-                jitTerm cfg block (CJmp elseBlock)
-            | Lit 1L ->
-                jitTerm cfg block (CJmp thenBlock)
-            | _ ->
-                let mutable cur = block
-                cur <- jitFlattenS cfg cur (loadAtom ctx cond)
-                jitTerm cfg cur (CJcc(Cond.CZero Reg.RAX, elseBlock, thenBlock))
-        else
+    | BranchJsBool cond ->
+        match cond with
+        | Lit n when n = Tag.False ->
+            jitTerm cfg block (CJmp elseBlock)
+        | Lit n when n = Tag.True ->
+            jitTerm cfg block (CJmp thenBlock)
+        | _ ->
             let mutable cur = block
             cur <- jitFlattenS cfg cur (loadAtom ctx cond)
-            jitEmit cfg cur (CRaw (X64.orImmBest Reg.RAX 4))
             jitTerm cfg cur (CJcc(Cond.CEqualImm32(Reg.RAX, 4), elseBlock, thenBlock))
     | BranchRawBool cond ->
         match cond with
         | Lit 0L ->
             jitTerm cfg block (CJmp elseBlock)
-        | Lit _ ->
+        | Lit 1L ->
             jitTerm cfg block (CJmp thenBlock)
         | _ ->
             let mutable cur = block
             cur <- jitFlattenS cfg cur (loadAtom ctx cond)
             jitTerm cfg cur (CJcc(Cond.CZero Reg.RAX, elseBlock, thenBlock))
-    | BranchRaxTruthy ->
-        jitEmit cfg block (CRaw (X64.orImmBest Reg.RAX 4))
+    | BranchRaxJsBool ->
         jitTerm cfg block (CJcc(Cond.CEqualImm32(Reg.RAX, 4), elseBlock, thenBlock))
     | BranchRaxScalarBool ->
         jitTerm cfg block (CJcc(Cond.CZero Reg.RAX, elseBlock, thenBlock))
@@ -11586,8 +11431,7 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
         match tryAsciiPredicateSpec name with
         | None ->
             cur <- jitFlattenS cfg cur (loadAtom ctx value)
-            jitEmit cfg cur (CRaw (X64.orImmBest Reg.RAX 4))
-            jitTerm cfg cur (CJcc(Cond.CEqualImm32(Reg.RAX, 4), elseBlock, thenBlock))
+            jitTerm cfg cur (CJcc(Cond.CZero Reg.RAX, elseBlock, thenBlock))
         | Some(matchMeansTrue, parts) ->
             let successBlock = if matchMeansTrue then thenBlock else elseBlock
             let failureBlock = if matchMeansTrue then elseBlock else thenBlock
@@ -11613,8 +11457,7 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
         | None ->
             let mutable cur = block
             cur <- jitFlattenS cfg cur (loadAtom ctx value)
-            jitEmit cfg cur (CRaw (X64.orImmBest Reg.RAX 4))
-            jitTerm cfg cur (CJcc(Cond.CEqualImm32(Reg.RAX, 4), elseBlock, thenBlock))
+            jitTerm cfg cur (CJcc(Cond.CZero Reg.RAX, elseBlock, thenBlock))
         | Some flavor ->
             let nonZero = jitNewBlock cfg
             let deref = jitNewBlock cfg
@@ -11686,20 +11529,20 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             current <- LetAllocPtr(vr, body)
         | LetPrim(vr, LowBuiltin name, args, body) when isFSharpPackedAggregateConstructor name ->
             current <- LetFSharpPackedAggregate(vr, name, args, body)
-        | LetPrim(vr, primop, args, Case(Vreg condVr, thn, els))
+        | LetPrim(vr, primop, args, CaseJsBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
-            let body = Case(Vreg condVr, thn, els)
+            let body = CaseJsBool(Vreg condVr, thn, els)
             match tryDirectBranchTest primop args with
-            | Some test ->
+            | Some test when not (primReturnsScalarBool primop) ->
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
-            | None when directPrimBranchEnabled() ->
+            | _ when directPrimBranchEnabled() && not (primReturnsScalarBool primop) ->
                 let callerSaved = callerSavedRegsAfterBinding ctx vr body
                 block <- jitFlattenS cfg block (genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 releaseDeadAtomUses ctx body args
-                terminal <- Some(TerminalBranch((if primReturnsScalarBool primop then BranchRaxScalarBool else BranchRaxTruthy), thn, els))
+                terminal <- Some(TerminalBranch(BranchRaxJsBool, thn, els))
                 running <- false
-            | None ->
+            | _ ->
                 let loc = allocate ctx vr
                 ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
                 setKnownFactsFromPrim ctx vr primop args
@@ -12757,8 +12600,8 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                         enqueueBlock 0
                     iterating <- false
 
-                | TerminalExpr(Case(cond, thenBranch, elseBranch)) ->
-                    emitBranchChain (BranchTruthy cond) thenBranch elseBranch
+                | TerminalExpr(CaseJsBool(cond, thenBranch, elseBranch)) ->
+                    emitBranchChain (BranchJsBool cond) thenBranch elseBranch
                 | TerminalExpr(CaseRawBool(cond, thenBranch, elseBranch)) ->
                     emitBranchChain (BranchRawBool cond) thenBranch elseBranch
 
@@ -12942,7 +12785,6 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             FreeStackSlots = []
             VRegLoc = System.Collections.Generic.Dictionary()
             VRegBindCounts = computeVRegBindCounts func.Body
-            ScalarBoolVRegs = computeScalarBoolVRegs func.Body
             RootKinds = System.Collections.Generic.Dictionary()
             KnownAllocPtrs = System.Collections.Generic.HashSet()
             KnownFreshHeapRefs = System.Collections.Generic.HashSet()
@@ -13068,7 +12910,6 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = computeVRegBindCounts prog.Main
-        ScalarBoolVRegs = computeScalarBoolVRegs prog.Main
         RootKinds = System.Collections.Generic.Dictionary()
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()

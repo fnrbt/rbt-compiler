@@ -1387,7 +1387,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let (condImp, _, env') = compileExpr env cond
             let (thenImp, thenType, env'') = compileExpr env' thenExpr
             let (elseImp, _, env''') = compileExpr env'' elseExpr
-            // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
+            // F# bools use the raw-bool branch lane.
             (HL.IfRawBool(condImp, thenImp, elseImp), thenType, env''')
 
     // Boolean && (short-circuit AND) - F# compiles to IfThenElse but we can also match directly
@@ -5490,7 +5490,7 @@ let rec private compileStmtWithCtxTail (tail: bool) (ctx: CompileCtx) (expr: Exp
         let (condImp, _, ctx') = compileExprWithCtx ctx cond
         let (thenStmt, _) = compileStmtWithCtxTail tail ctx' thenBranch
         let (elseStmt, _) = compileStmtWithCtxTail tail ctx' elseBranch
-        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
+        // F# bools use the raw-bool branch lane.
         (HL.IfRawBool(condImp, thenStmt, elseStmt), ctx')
 
     | Sequential(first, second) ->
@@ -5510,7 +5510,7 @@ let rec private compileStmtWithCtxTail (tail: bool) (ctx: CompileCtx) (expr: Exp
         let (condImp, _, ctx') = compileExprWithCtx ctx cond
         let (bodyStmt, _) = compileStmtWithCtxTail false ctx' body
         // while cond do body → loop { if cond then { body; continue } else break }
-        // Case codegen normalizes both tagged (4/5) and C-booleans (0/1) via OR 4
+        // F# bools use the raw-bool branch lane.
         let loop = HL.Loop(HL.IfRawBool(condImp, HL.Seq(bodyStmt, HL.Continue 0), HL.Break(0, [])))
         let stmt =
             if tail then HL.Seq(loop, HL.Return [HL.Lit(HL.LInt 0L)])

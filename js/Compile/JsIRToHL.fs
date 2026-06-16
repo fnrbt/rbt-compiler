@@ -61,7 +61,8 @@ let private freshAsyncCapabilityIdent prefix =
 let private lowerLiteral = function
     | LUndefined -> HL.Lit HL.LUndefined
     | LNull -> HL.Lit HL.LNull
-    | LBool b -> HL.Lit(HL.LBool b)
+    | LBool true -> HL.Lit(HL.LInt Js.Value.Tagged.Tag.True)
+    | LBool false -> HL.Lit(HL.LInt Js.Value.Tagged.Tag.False)
     | LNumber n -> HL.Lit(HL.LFloat n)
     | LString s -> HL.Lit(HL.LString s)
     | LBigInt s -> HL.Builtin("js_bigint_from_string", [HL.Lit(HL.LString s)])
@@ -121,7 +122,7 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
     | EBinary(op, a, b) ->
         lowerBinary ctx op a b
     | EConditional(c, t, e) ->
-        HL.If(lowerExpr ctx c, lowerExpr ctx t, lowerExpr ctx e)
+        HL.IfJsTruthy(lowerExpr ctx c, lowerExpr ctx t, lowerExpr ctx e)
     | EAssign(EVar name, rhs) when isLexical ctx name && Set.contains name ctx.MutableLocals ->
         HL.Set(id name, lowerExpr ctx rhs)
     | EAssign(EVar name, rhs) when isLexical ctx name ->
@@ -443,7 +444,7 @@ and private lowerStmtIntoWithFinalizer (ctx: LowerCtx) (finalizer: HL.Expr) (fin
     | SIf(cond, thn, els) ->
         let thnExpr = lowerStmtListWithFinalizer ctx finalizer finalizeThrows (HL.Lit HL.LUndefined) thn
         let elsExpr = els |> Option.map (lowerStmtListWithFinalizer ctx finalizer finalizeThrows (HL.Lit HL.LUndefined)) |> Option.defaultValue (HL.Lit HL.LUndefined)
-        HL.Seq(HL.If(lowerExpr ctx cond, thnExpr, elsExpr), rest)
+        HL.Seq(HL.IfJsTruthy(lowerExpr ctx cond, thnExpr, elsExpr), rest)
     | STry(body, catchClause, Some nestedFinally) ->
         let nestedFinalizer = lowerStmtListNested ctx nestedFinally
         let combinedFinalizer = HL.Seq(nestedFinalizer, finalizer)
@@ -506,19 +507,21 @@ and private lowerLoopExpr (ctx: LowerCtx) (labelName: string option) kind init c
         | Some name -> bindLabel name { BreakDepth = 0; ContinueDepth = Some 0 } entered
         | None -> entered
     let bodyExpr = lowerStmtListNested loopCtx body
-    let condExpr = cond |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit(HL.LBool true))
     let initExpr = init |> Option.map (fun stmt -> lowerStmtInto ctx stmt (HL.Lit HL.LUndefined)) |> Option.defaultValue (HL.Lit HL.LUndefined)
     let stepExpr = step |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
+    let branchOnLoopCond thn els =
+        match cond with
+        | Some condAst -> HL.IfJsTruthy(lowerExpr ctx condAst, thn, els)
+        | None -> HL.IfRawBool(HL.Lit(HL.LInt 1L), thn, els)
     match kind with
     | IterationKind.While
     | IterationKind.For ->
         HL.seqList [
             initExpr
             HL.Loop(
-                HL.If(
-                    condExpr,
-                    HL.seqList [bodyExpr; stepExpr; HL.Continue 0],
-                    HL.Break(0, [])))
+                branchOnLoopCond
+                    (HL.seqList [bodyExpr; stepExpr; HL.Continue 0])
+                    (HL.Break(0, [])))
         ]
     | IterationKind.DoWhile ->
         HL.seqList [
@@ -526,7 +529,7 @@ and private lowerLoopExpr (ctx: LowerCtx) (labelName: string option) kind init c
             HL.Loop(
                 HL.seqList [
                     bodyExpr
-                    HL.If(condExpr, HL.seqList [stepExpr; HL.Continue 0], HL.Break(0, []))
+                    branchOnLoopCond (HL.seqList [stepExpr; HL.Continue 0]) (HL.Break(0, []))
                 ])
         ]
     | IterationKind.ForIn
@@ -558,7 +561,7 @@ and private lowerLoopExpr (ctx: LowerCtx) (labelName: string option) kind init c
                         [idxTmp],
                         HL.Const((0L <<< 3) ||| 1L),
                         HL.Loop(
-                            HL.If(
+                            HL.IfJsBool(
                                 HL.JsOp(Js.IR.Types.JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
                                 HL.seqList [
                                     HL.Set(id loopVarName, loopValueExpr)
@@ -593,7 +596,7 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
     | SThrow expr ->
         HL.Throw(0, [lowerExpr ctx expr])
     | SIf(cond, thn, els) ->
-        HL.Seq(HL.If(lowerExpr ctx cond, lowerStmtListNested ctx thn, els |> Option.map (lowerStmtListNested ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)), rest)
+        HL.Seq(HL.IfJsTruthy(lowerExpr ctx cond, lowerStmtListNested ctx thn, els |> Option.map (lowerStmtListNested ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)), rest)
     | SBreak None ->
         HL.Seq(HL.Break(0, []), rest)
     | SBreak(Some label) ->
@@ -629,9 +632,9 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
             |> List.mapi (fun i case ->
                 match case.Test with
                 | Some test ->
-                    [ HL.If(
+                    [ HL.IfRawBool(
                         HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq), [HL.Var matchIdx; HL.Const noMatchVal]),
-                        HL.If(
+                        HL.IfJsBool(
                             HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var switchTmp; lowerExpr ctx test]),
                             HL.Set(matchIdx, HL.Const(int64 i <<< 1 ||| 1L)),
                             HL.Lit HL.LUndefined),
@@ -641,7 +644,7 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
         let defaultFallback =
             match defaultIdx with
             | Some di ->
-                [ HL.If(
+                [ HL.IfRawBool(
                     HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq), [HL.Var matchIdx; HL.Const noMatchVal]),
                     HL.Set(matchIdx, HL.Const(int64 di <<< 1 ||| 1L)),
                     HL.Lit HL.LUndefined) ]
@@ -651,7 +654,7 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
             cases
             |> List.mapi (fun i case ->
                 let caseBody = case.Body |> List.map (fun stmt -> lowerStmtInto switchCtx stmt (HL.Lit HL.LUndefined)) |> HL.seqList
-                [ HL.If(
+                [ HL.IfRawBool(
                     HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Le), [HL.Var matchIdx; HL.Const(int64 i <<< 1 ||| 1L)]),
                     caseBody,
                     HL.Lit HL.LUndefined) ])

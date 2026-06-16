@@ -157,7 +157,7 @@ let rec transform (e: HL.Expr) (k: Shape -> Expr) : Expr =
             LetCont(kx, [x], transform body k,
               mkExpr kx))
 
-  | HL.If(cond, thn, els) ->
+  | HL.IfJsBool(cond, thn, els) ->
       transform cond (fun condShape ->
         let condVal = forceValue condShape
         let kJoin = freshCont()

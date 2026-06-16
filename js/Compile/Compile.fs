@@ -1643,7 +1643,7 @@ let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
             | Low.LetFuncAddr(_, fn, b) ->
                 calls.Add(fn) |> ignore
                 cur <- b
-            | Low.Case(_, thn, els)
+            | Low.CaseJsBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -1684,7 +1684,7 @@ let private collectActuallyCalledLowExpr (expr: Low.Expr) : Set<string> =
             | Low.Call(_, fn, _, b) | Low.JsCall(_, fn, _, _, b) ->
                 calls.Add(fn) |> ignore
                 cur <- b
-            | Low.Case(_, thn, els)
+            | Low.CaseJsBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -1724,7 +1724,7 @@ let private lowExprNodeCount (expr: Low.Expr) : int =
             | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
                 cur <- b
-            | Low.Case(_, thn, els)
+            | Low.CaseJsBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -1769,7 +1769,7 @@ let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
                 cur <- b
-            | Low.Case(_, thn, els)
+            | Low.CaseJsBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -1811,7 +1811,7 @@ let private lowExprJsCalliSamples (expr: Low.Expr) : string list =
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
                 cur <- b
-            | Low.Case(_, thn, els)
+            | Low.CaseJsBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -1999,7 +1999,7 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(body)
         | HL.Seq(a, b) ->
             work.Push(b); work.Push(a)
-        | HL.If(c, t, e)
+        | HL.IfJsBool(c, t, e)
         | HL.IfRawBool(c, t, e)
         | HL.IfJsTruthy(c, t, e) ->
             work.Push(e); work.Push(t); work.Push(c)
@@ -2067,7 +2067,7 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(body)
         | HL.Seq(a, b) ->
             work.Push(b); work.Push(a)
-        | HL.If(c, t, e)
+        | HL.IfJsBool(c, t, e)
         | HL.IfRawBool(c, t, e)
         | HL.IfJsTruthy(c, t, e) ->
             work.Push(e); work.Push(t); work.Push(c)
@@ -2127,7 +2127,7 @@ let private hlExprShape (expr: HL.Expr) : string =
             | HL.LetRec(bindings, body) -> sprintf "LetRec(%d,%s)" bindings.Length (go (depth - 1) body)
             | HL.Lambda(ps, rest, body) -> sprintf "Lambda(%d,%b,%s)" ps.Length rest.IsSome (go (depth - 1) body)
             | HL.Seq(_, b) -> sprintf "Seq(%s)" (go (depth - 1) b)
-            | HL.If(_, t, e2) -> sprintf "If(%s,%s)" (go (depth - 1) t) (go (depth - 1) e2)
+            | HL.IfJsBool(_, t, e2) -> sprintf "If(%s,%s)" (go (depth - 1) t) (go (depth - 1) e2)
             | HL.IfRawBool(_, t, e2) -> sprintf "IfRawBool(%s,%s)" (go (depth - 1) t) (go (depth - 1) e2)
             | HL.IfJsTruthy(_, t, e2) -> sprintf "IfJsTruthy(%s,%s)" (go (depth - 1) t) (go (depth - 1) e2)
             | HL.Block b -> sprintf "Block(%s)" (go (depth - 1) b)
@@ -2237,7 +2237,7 @@ let private hlExprNodeCount (expr: HL.Expr) : int =
         | HL.JsArrayGet(a, b) ->
             work.Push(b)
             work.Push(a)
-        | HL.If(a, b, c)
+        | HL.IfJsBool(a, b, c)
         | HL.IfRawBool(a, b, c)
         | HL.IfJsTruthy(a, b, c) ->
             work.Push(c)
@@ -2298,7 +2298,7 @@ let private hlExprSeqDeepPreview (expr: HL.Expr) : string =
         | HL.Set _ -> "Set"
         | HL.Let _ -> "Let"
         | HL.Seq _ -> "Seq"
-        | HL.If _ -> "If"
+        | HL.IfJsBool _ -> "If"
         | HL.IfRawBool _ -> "IfRawBool"
         | HL.IfJsTruthy _ -> "IfJsTruthy"
         | HL.Block _ -> "Block"
@@ -2369,7 +2369,7 @@ let private hlExprSeqDeepPreview (expr: HL.Expr) : string =
             | HL.JsArrayGet(a, b) ->
                 work.Push(b)
                 work.Push(a)
-            | HL.If(a, b, c)
+            | HL.IfJsBool(a, b, c)
             | HL.IfRawBool(a, b, c)
             | HL.IfJsTruthy(a, b, c) ->
                 work.Push(c)
@@ -2548,7 +2548,7 @@ let private hlExprContentSummary (expr: HL.Expr) : string =
         | HL.JsArrayGet(a, b) ->
             work.Push(b)
             work.Push(a)
-        | HL.If(a, b, c)
+        | HL.IfJsBool(a, b, c)
         | HL.IfRawBool(a, b, c)
         | HL.IfJsTruthy(a, b, c) ->
             work.Push(c)
@@ -4091,7 +4091,7 @@ let private containsTargetAwaitResumeContinuation (targetConts: Set<string>) (ex
         | Linearity.LCallIndirect(_, _, _, body)
         | Linearity.LClosureCall(_, _, _, body) ->
             loop body
-        | Linearity.LIf(_, thn, els)
+        | Linearity.LIfJsBool(_, thn, els)
         | Linearity.LIfRawBool(_, thn, els) ->
             loop thn || loop els
         | Linearity.LTry(body, catches, catchAll) ->
@@ -4155,7 +4155,7 @@ let private liftTargetAwaitResumeContinuations (targetConts: Set<string>) (prog:
                     | Linearity.LCallIndirect(_, _, _, body)
                     | Linearity.LClosureCall(_, _, _, body) ->
                         usesAsEnv body
-                    | Linearity.LIf(_, thn, els)
+                    | Linearity.LIfJsBool(_, thn, els)
                     | Linearity.LIfRawBool(_, thn, els) ->
                         usesAsEnv thn || usesAsEnv els
                     | Linearity.LTry(body, catches, catchAll) ->
@@ -4218,7 +4218,7 @@ let private liftTargetAwaitResumeContinuations (targetConts: Set<string>) (prog:
             | Linearity.LCallIndirect(_, _, _, body)
             | Linearity.LClosureCall(_, _, _, body) ->
                 walk body
-            | Linearity.LIf(_, thn, els)
+            | Linearity.LIfJsBool(_, thn, els)
             | Linearity.LIfRawBool(_, thn, els) ->
                 walk thn
                 walk els
@@ -4275,7 +4275,7 @@ let private collectAwaitResumeContinuationLabelsByBase (targetBases: Set<string>
         | Linearity.LCallIndirect(_, _, _, body)
         | Linearity.LClosureCall(_, _, _, body) ->
             walk body
-        | Linearity.LIf(_, thn, els)
+        | Linearity.LIfJsBool(_, thn, els)
         | Linearity.LIfRawBool(_, thn, els) ->
             walk thn
             walk els
@@ -4332,7 +4332,7 @@ let private collectNestedAwaitResumeContinuationLabels (rootConts: Set<string>) 
             | Linearity.LCallIndirect(_, _, _, body)
             | Linearity.LClosureCall(_, _, _, body) ->
                 collectAll body
-            | Linearity.LIf(_, thn, els)
+            | Linearity.LIfJsBool(_, thn, els)
             | Linearity.LIfRawBool(_, thn, els) ->
                 collectAll thn
                 collectAll els
@@ -4381,7 +4381,7 @@ let private collectNestedAwaitResumeContinuationLabels (rootConts: Set<string>) 
             | Linearity.LCallIndirect(_, _, _, body)
             | Linearity.LClosureCall(_, _, _, body) ->
                 walk body
-            | Linearity.LIf(_, thn, els)
+            | Linearity.LIfJsBool(_, thn, els)
             | Linearity.LIfRawBool(_, thn, els) ->
                 walk thn
                 walk els
@@ -4668,7 +4668,7 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                         | Linearity.LCallIndirect(_, _, _, body)
                         | Linearity.LClosureCall(_, _, _, body) ->
                             walk body
-                        | Linearity.LIf(_, thn, els)
+                        | Linearity.LIfJsBool(_, thn, els)
                         | Linearity.LIfRawBool(_, thn, els) ->
                             walk thn
                             walk els
@@ -7852,7 +7852,7 @@ let testLetRecPipeline () =
     let s = Id.src
     // Test 1: Simple recursive factorial
     let factBody =
-        HL.If(
+        HL.IfJsBool(
             HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]),
             HL.Lit(HL.LInt 1L),
             HL.Op(IMul W64, [HL.Var(s "n"); HL.Call(HL.Var(s "fact"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])])])
@@ -7863,9 +7863,9 @@ let testLetRecPipeline () =
                   HL.Return [HL.Const 0L]) }
 
     // Test 2: Two mutually recursive functions (isEven/isOdd)
-    let isEvenBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
+    let isEvenBody = HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
                            HL.Call(HL.Var(s "isOdd"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
-    let isOddBody = HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 0L),
+    let isOddBody = HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 0L),
                           HL.Call(HL.Var(s "isEven"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
     testCase "mutual-rec" {
         Main = HL.LetRec([(s "test2", [s "x"], None,
@@ -7877,7 +7877,7 @@ let testLetRecPipeline () =
     let sumBody =
         HL.Let([s "acc"], HL.Lit(HL.LInt 0L),
             HL.Let([s "i"], HL.Lit(HL.LInt 0L),
-                HL.Seq(HL.Loop(HL.If(
+                HL.Seq(HL.Loop(HL.IfJsBool(
                     HL.Op(ICmp(W64, Lt), [HL.Var(s "i"); HL.Var(s "n")]),
                     HL.Seq(HL.Set(s "acc", HL.Op(IAdd W64, [HL.Var(s "acc"); HL.Var(s "i")])),
                            HL.Seq(HL.Set(s "i", HL.Op(IAdd W64, [HL.Var(s "i"); HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
@@ -7897,12 +7897,12 @@ let testLetRecPipeline () =
 
     // Test 5: Complex mutual recursion with loops + cross-calls (mimics JSON stringify)
     let writeValBody =
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
-            HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 1L)]), HL.Lit(HL.LInt 2L),
+        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
+            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 1L)]), HL.Lit(HL.LInt 2L),
                 HL.Call(HL.Var(s "writeArr"), [HL.Var(s "v")])))
     let writeArrBody =
         HL.Let([s "i"], HL.Lit(HL.LInt 0L),
-            HL.Seq(HL.Loop(HL.If(
+            HL.Seq(HL.Loop(HL.IfJsBool(
                 HL.Op(ICmp(W64, Lt), [HL.Var(s "i"); HL.Var(s "arr")]),
                 HL.Seq(HL.Call(HL.Var(s "writeVal"), [HL.Var(s "i")]),
                        HL.Seq(HL.Set(s "i", HL.Op(IAdd W64, [HL.Var(s "i"); HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
@@ -7915,7 +7915,7 @@ let testLetRecPipeline () =
 
     // Test 6: 4 mutually recursive functions
     let mkBody next retVal =
-        HL.If(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt retVal),
+        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt retVal),
               HL.Call(HL.Var(s next), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
     testCase "4-way-mutual" {
         Main = HL.LetRec([(s "test6", [s "x"], None,

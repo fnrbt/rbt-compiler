@@ -40,7 +40,7 @@ type Expr =
     | AppCont of cont:Ident * args:Value list
 
     // Conditional (condition consumed, branches are continuations)
-    | If of cond:Value * thn:Expr * els:Expr
+    | IfJsBool of cond:Value * thn:Expr * els:Expr
 
     // Function call (args consumed, result bound to var in body)
     | Call of var:Ident * func:Ident * args:Value list * body:Expr
@@ -187,7 +187,7 @@ let rec prettyPrint (expr: Expr) : string =
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%s(%s)" (Ident.toLabel k) argsStr
 
-    | If(c, t, e) ->
+    | IfJsBool(c, t, e) ->
         sprintf "if %s then\n  %s\nelse\n  %s" (prettyValue c) (prettyPrint t) (prettyPrint e)
 
     | Call(x, f, args, b) ->
@@ -338,7 +338,7 @@ let analyzeLiveRanges (expr: Expr) : Map<Ident, int * int> =
                 | Var v -> recordDeath v
                 | Const _ -> ()
 
-        | If(cond, thn, els) ->
+        | IfJsBool(cond, thn, els) ->
             match cond with
             | Var v -> recordDeath v
             | Const _ -> ()

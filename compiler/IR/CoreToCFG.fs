@@ -146,7 +146,7 @@ let rec private definedVarsTerm (t: C.Term) : Set<Ident> =
             | _ -> ()
         Set.union defs (definedVarsTerm term)
     | C.TSeqTerm(t1, t2) -> Set.union (definedVarsTerm t1) (definedVarsTerm t2)
-    | C.TIf(_, thn, els)
+    | C.TIfJsBool(_, thn, els)
     | C.TIfRawBool(_, thn, els) -> Set.union (definedVarsTerm thn) (definedVarsTerm els)
     | C.TBlock body | C.TLoop body -> definedVarsTerm body
     | C.TLetRec(_, body) -> definedVarsTerm body
@@ -173,7 +173,7 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
         let t1Free = freeVarsTerm t1 bound
         let t2Free = freeVarsTerm t2 (Set.union bound t1Defs)
         Set.union t1Free t2Free
-    | C.TIf(cond, thn, els)
+    | C.TIfJsBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) ->
         let condFree = freeVarsExpr cond Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
         Set.union condFree (Set.union (freeVarsTerm thn bound) (freeVarsTerm els bound))
@@ -244,7 +244,7 @@ let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> 
         let acc' = stmts |> List.fold (fun a s -> collectFuncAddrsStmt s a) acc
         collectFuncAddrsTerm term acc'
     | C.TSeqTerm(t1, t2) -> collectFuncAddrsTerm t2 (collectFuncAddrsTerm t1 acc)
-    | C.TIf(c, t, e)
+    | C.TIfJsBool(c, t, e)
     | C.TIfRawBool(c, t, e) -> collectFuncAddrsTerm e (collectFuncAddrsTerm t (collectFuncAddrsExpr c acc))
     | C.TBlock b | C.TLoop b -> collectFuncAddrsTerm b acc
     | C.TLetRec(fs, b) ->
@@ -317,7 +317,7 @@ let rec private collectSLetVarsTerm (t: C.Term) : Set<Ident> =
                 | _ -> a) Set.empty
         Set.union defs (collectSLetVarsTerm term)
     | C.TSeqTerm(t1, t2) -> Set.union (collectSLetVarsTerm t1) (collectSLetVarsTerm t2)
-    | C.TIf(_, thn, els)
+    | C.TIfJsBool(_, thn, els)
     | C.TIfRawBool(_, thn, els) -> Set.union (collectSLetVarsTerm thn) (collectSLetVarsTerm els)
     | C.TBlock body | C.TLoop body -> collectSLetVarsTerm body
     | C.TLetRec(_, body) ->
@@ -378,7 +378,7 @@ let rec private renameTerm (m: Map<Ident, Ident>) (t: C.Term) : C.Term =
     | C.THalt e -> C.THalt(re e)
     | C.TSeq(stmts, term) -> C.TSeq(List.map (renameStmt m) stmts, rt term)
     | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rt t1, rt t2)
-    | C.TIf(cond, thn, els) -> C.TIf(re cond, rt thn, rt els)
+    | C.TIfJsBool(cond, thn, els) -> C.TIfJsBool(re cond, rt thn, rt els)
     | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(re cond, rt thn, rt els)
     | C.TBlock body -> C.TBlock(rt body)
     | C.TLoop body -> C.TLoop(rt body)
@@ -438,7 +438,7 @@ let rec private maxEnvGetTerm (t: C.Term) : int =
         let sMax = stmts |> List.fold (fun a s -> max a (maxEnvGetStmt s)) -1
         max sMax (maxEnvGetTerm term)
     | C.TSeqTerm(t1, t2) -> max (maxEnvGetTerm t1) (maxEnvGetTerm t2)
-    | C.TIf(c, t, e)
+    | C.TIfJsBool(c, t, e)
     | C.TIfRawBool(c, t, e) -> max (maxEnvGetExpr c) (max (maxEnvGetTerm t) (maxEnvGetTerm e))
     | C.TBlock b | C.TLoop b -> maxEnvGetTerm b
     | C.TLetRec(fs, b) ->
@@ -480,7 +480,7 @@ let rec private maxMakeClosureCapsTerm (names: Set<Ident>) (t: C.Term) : int =
         let sMax = stmts |> List.fold (fun a s -> max a (maxMakeClosureCapsStmt names s)) 0
         max sMax (maxMakeClosureCapsTerm names term)
     | C.TSeqTerm(t1, t2) -> max (maxMakeClosureCapsTerm names t1) (maxMakeClosureCapsTerm names t2)
-    | C.TIf(c, t, e)
+    | C.TIfJsBool(c, t, e)
     | C.TIfRawBool(c, t, e) -> max (maxMakeClosureCapsExpr names c) (max (maxMakeClosureCapsTerm names t) (maxMakeClosureCapsTerm names e))
     | C.TLetRec(fs, b) ->
         let fMax = fs |> List.fold (fun a f -> max a (maxMakeClosureCapsTerm names f.Body)) 0
@@ -549,7 +549,7 @@ let private dumpCoreTermEnvGetStmts (prefix: string) (t: C.Term) =
                 | _ -> ()
             loop next
         | C.TSeqTerm(t1, t2) -> loop t1; loop t2
-        | C.TIf(_, thn, els)
+        | C.TIfJsBool(_, thn, els)
         | C.TIfRawBool(_, thn, els) -> loop thn; loop els
         | C.TBlock body | C.TLoop body -> loop body
         | C.TLetRec(funs, body) ->
@@ -595,7 +595,7 @@ let rec private collectClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) : Set<Id
         let acc' = stmts |> List.fold (fun a s -> collectClosureTargetsStmt s a) acc
         collectClosureTargetsTerm term acc'
     | C.TSeqTerm(t1, t2) -> collectClosureTargetsTerm t2 (collectClosureTargetsTerm t1 acc)
-    | C.TIf(c, t, e)
+    | C.TIfJsBool(c, t, e)
     | C.TIfRawBool(c, t, e) -> collectClosureTargetsTerm e (collectClosureTargetsTerm t (collectClosureTargetsExpr c acc))
     | C.TBlock b | C.TLoop b -> collectClosureTargetsTerm b acc
     | C.TLetRec(fs, b) ->
@@ -643,7 +643,7 @@ let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident
         let acc' = stmts |> List.fold (fun a s -> collectDirectCallsStmt s a) acc
         collectDirectCallsTerm term acc'
     | C.TSeqTerm(t1, t2) -> collectDirectCallsTerm t2 (collectDirectCallsTerm t1 acc)
-    | C.TIf(c, t, e)
+    | C.TIfJsBool(c, t, e)
     | C.TIfRawBool(c, t, e) -> collectDirectCallsTerm e (collectDirectCallsTerm t (collectDirectCallsExpr c acc))
     | C.TBlock b | C.TLoop b -> collectDirectCallsTerm b acc
     | C.TLetRec(fs, b) ->
@@ -666,7 +666,7 @@ let rec private collectShallowDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Se
         let acc' = stmts |> List.fold (fun a s -> collectDirectCallsStmt s a) acc
         collectShallowDirectCallsTerm term acc'
     | C.TSeqTerm(t1, t2) -> collectShallowDirectCallsTerm t2 (collectShallowDirectCallsTerm t1 acc)
-    | C.TIf(c, t, e)
+    | C.TIfJsBool(c, t, e)
     | C.TIfRawBool(c, t, e) -> collectShallowDirectCallsTerm e (collectShallowDirectCallsTerm t (collectDirectCallsExpr c acc))
     | C.TBlock b | C.TLoop b -> collectShallowDirectCallsTerm b acc
     | C.TLetRec(_, b) ->
@@ -954,14 +954,14 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     | C.THalt e ->
         exprToAtom ctx e
 
-    | C.TIf(cond, thn, els) ->
+    | C.TIfJsBool(cond, thn, els) ->
         let cv = exprToAtom ctx cond
         let joinBlock = bb.NewBlock()
         let thenBlock = bb.NewBlock()
         let elseBlock = bb.NewBlock()
         let resultVar = bb.FreshVar("if_r")
 
-        bb.FinishAndStartBlock(TIf(cv, thenBlock, elseBlock), thenBlock)
+        bb.FinishAndStartBlock(TIfJsBool(cv, thenBlock, elseBlock), thenBlock)
 
         let thenVal = convertTerm ctx thn
         bb.Emit(SSet(resultVar, thenVal))

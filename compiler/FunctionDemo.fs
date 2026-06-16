@@ -75,7 +75,6 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
         FreeStackSlots = []
         VRegLoc = System.Collections.Generic.Dictionary()
         VRegBindCounts = System.Collections.Generic.Dictionary()
-        ScalarBoolVRegs = Set.empty
         RootKinds = System.Collections.Generic.Dictionary()
         KnownAllocPtrs = System.Collections.Generic.HashSet()
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()

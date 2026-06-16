@@ -97,7 +97,7 @@ let private collectHaltConts (expr: CpsExpr) : Set<Ident> =
             | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
             | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body) ->
                 cur <- body
-            | CpsIf(_, thn, els)
+            | CpsIfJsBool(_, thn, els)
             | CpsIfRawBool(_, thn, els) ->
                 worklist.Push(els)
                 cur <- thn
@@ -186,7 +186,7 @@ let private analyzeGroup (haltConts: Set<Ident>) (funs: CpsFunDef list) (body: C
         | CpsLetCont(_, _, _, contBody, body) ->
             walk enclosing contBody; walk enclosing body
         | CpsAppCont(_, args) -> checkValues args
-        | CpsIf(cond, thn, els)
+        | CpsIfJsBool(cond, thn, els)
         | CpsIfRawBool(cond, thn, els) ->
             checkValue cond; walk enclosing thn; walk enclosing els
         | CpsAppFunIndirect(addr, args, _) ->
@@ -326,8 +326,8 @@ let private renameBody (pars: Ident list) (body: CpsExpr) : Ident list * CpsExpr
             CpsLetCont(name', ps', kind, walk envWithParams contBody, walk envWithName body)
         | CpsAppCont(cont, args) ->
             CpsAppCont(rename env cont, renameVals env args)
-        | CpsIf(cond, thn, els) ->
-            CpsIf(renameVal env cond, walk env thn, walk env els)
+        | CpsIfJsBool(cond, thn, els) ->
+            CpsIfJsBool(renameVal env cond, walk env thn, walk env els)
         | CpsIfRawBool(cond, thn, els) ->
             CpsIfRawBool(renameVal env cond, walk env thn, walk env els)
         | CpsAppFun(f, args, cont) ->
@@ -395,7 +395,7 @@ let private rewriteCalls (haltConts: Set<Ident>) (contifiable: Set<Ident>) (expr
         | CpsLetCont(name, pars, kind, contBody, body) ->
             CpsLetCont(name, pars, kind, walk contBody, walk body)
         | CpsAppCont _ -> e
-        | CpsIf(cond, thn, els) -> CpsIf(cond, walk thn, walk els)
+        | CpsIfJsBool(cond, thn, els) -> CpsIfJsBool(cond, walk thn, walk els)
         | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, walk thn, walk els)
         | CpsAppFunIndirect(addr, args, k) -> CpsAppFunIndirect(addr, args, k)
         | CpsAppClosure(clo, args, k) -> CpsAppClosure(clo, args, k)
@@ -554,8 +554,8 @@ let contify (expr: CpsExpr) : CpsExpr =
                 let contBody' = contifyBranch contBody
                 frames.Add(fun b -> CpsLetCont(name, pars, kind, contBody', b)); cur <- body
             // Branching / terminal nodes — stop iteration
-            | CpsIf(cond, thn, els) ->
-                cur <- CpsIf(cond, contifyBranch thn, contifyBranch els)
+            | CpsIfJsBool(cond, thn, els) ->
+                cur <- CpsIfJsBool(cond, contifyBranch thn, contifyBranch els)
                 keepGoing <- false
             | CpsIfRawBool(cond, thn, els) ->
                 cur <- CpsIfRawBool(cond, contifyBranch thn, contifyBranch els)

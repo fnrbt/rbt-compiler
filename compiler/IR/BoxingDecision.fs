@@ -64,7 +64,7 @@ let blockReads (block: Block) : Set<Var> =
     let termR =
         match block.Term with
         | TGoto _ -> Set.empty
-        | TIf(c, _, _)
+        | TIfJsBool(c, _, _)
         | TIfRawBool(c, _, _) -> atomReads c
         | TReturn a | THalt a -> atomReads a
         | TThrow(_, payload) -> payload |> List.map atomReads |> Set.unionMany

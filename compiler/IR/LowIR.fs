@@ -49,7 +49,7 @@ type Expr =
     | LetPrim of VReg * Primop * Atom list * Expr
 
     // Nested control flow
-    | Case of Atom * Expr * Expr  // legacy bool-value branch: raw 0/1 or tagged false/true
+    | CaseJsBool of Atom * Expr * Expr
     | CaseRawBool of Atom * Expr * Expr
     | Return of Atom
 
@@ -228,8 +228,8 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
             let r = fresh()
             vars.[v] <- r
             CallIndirect(r, atomOf addr, List.map atomOf args, lowerWithCont go contName contParams contBody body)
-        | LinearCps.If(cond, thenBr, elseBr) ->
-            Case(atomOf cond,
+        | LinearCps.IfJsBool(cond, thenBr, elseBr) ->
+            CaseJsBool(atomOf cond,
                  lowerWithCont go contName contParams contBody thenBr,
                  lowerWithCont go contName contParams contBody elseBr)
         | LinearCps.LetCont(k, kParams, kCbody, kBody) ->
@@ -238,7 +238,7 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
             let rec hasLoopBack expr =
                 match expr with
                 | LinearCps.AppCont(kname, _) when kname = k -> true
-                | LinearCps.If(_, thn, els) -> hasLoopBack thn || hasLoopBack els
+                | LinearCps.IfJsBool(_, thn, els) -> hasLoopBack thn || hasLoopBack els
                 | LinearCps.LetVal(_, _, b) -> hasLoopBack b
                 | LinearCps.LetPrim(_, _, _, b) -> hasLoopBack b
                 | LinearCps.LetCont(_, _, cb, b) -> hasLoopBack cb || hasLoopBack b
@@ -485,7 +485,7 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
                     reg
             LetAtom(promiseReg, atomOf promise,
                 LetPrim(stateReg, LowBuiltin "promise_get_state", [Vreg promiseReg],
-                    Case(Vreg stateReg,
+                    CaseJsBool(Vreg stateReg,
                         // state != 0: pending - save continuation and return async promise
                         // TODO: properly save continuation closure here
                         // For now, just return the async function's promise
@@ -494,15 +494,15 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
                         LetPrim(r, LowBuiltin "promise_get_value", [Vreg promiseReg],
                             go body))))
 
-        | LinearCps.If(cond, thenBranch, elseBranch) ->
-            Case(atomOf cond, go thenBranch, go elseBranch)
+        | LinearCps.IfJsBool(cond, thenBranch, elseBranch) ->
+            CaseJsBool(atomOf cond, go thenBranch, go elseBranch)
 
         | LinearCps.LetCont(k, contParams, cbody, body) ->
             // Check if this is a while loop: body is AppCont(k, initArgs) and cbody loops back
             let rec hasLoopBack expr =
                 match expr with
                 | LinearCps.AppCont(kname, _) when kname = k -> true
-                | LinearCps.If(_, thn, els) -> hasLoopBack thn || hasLoopBack els
+                | LinearCps.IfJsBool(_, thn, els) -> hasLoopBack thn || hasLoopBack els
                 | LinearCps.LetVal(_, _, b) -> hasLoopBack b
                 | LinearCps.LetPrim(_, _, _, b) -> hasLoopBack b
                 | LinearCps.LetCont(_, _, cb, b) -> hasLoopBack cb || hasLoopBack b
@@ -542,12 +542,12 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
             | _ ->
                 // Not a loop, handle as before
                 match body with
-                | LinearCps.If(cond, thenBranch, elseBranch) ->
+                | LinearCps.IfJsBool(cond, thenBranch, elseBranch) ->
                     // Check if branches end in AppCont or Halt
                     match (thenBranch, elseBranch) with
                     | (LinearCps.AppCont(k1, thenArgs), LinearCps.AppCont(k2, elseArgs)) when k1 = k && k2 = k ->
                         // Both branches jump to same continuation with different args
-                        Case(atomOf cond,
+                        CaseJsBool(atomOf cond,
                             // Then branch: bind result to params, continue with cbody
                             (match thenArgs, contParams with
                              | [arg], [param] ->
@@ -566,11 +566,11 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
                              | _ -> failwith "Multiple continuation params not yet supported"))
                     | _ when List.isEmpty contParams ->
                         // No modified variables - LetCont is unused, just lower the If
-                        Case(atomOf cond, go thenBranch, go elseBranch)
+                        CaseJsBool(atomOf cond, go thenBranch, go elseBranch)
                     | _ ->
                         // General case: branches have computation before reaching continuation
                         // Use lowerWithCont to inline the continuation body at each AppCont
-                        Case(atomOf cond,
+                        CaseJsBool(atomOf cond,
                             lowerWithCont go k contParams cbody thenBranch,
                             lowerWithCont go k contParams cbody elseBranch)
                 | _ ->
@@ -584,7 +584,7 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
                         | LinearCps.LetDup(_, _, _, b) -> containsThrow b
                         | LinearCps.Drop(_, b) -> containsThrow b
                         | LinearCps.LetCont(_, _, cb, b) -> containsThrow cb || containsThrow b
-                        | LinearCps.If(_, t, e) -> containsThrow t || containsThrow e
+                        | LinearCps.IfJsBool(_, t, e) -> containsThrow t || containsThrow e
                         | LinearCps.Call(_, _, _, b) -> containsThrow b
                         | LinearCps.CallIndirect(_, _, _, b) -> containsThrow b
                         | LinearCps.CallDirect(_, _, _, b) -> containsThrow b

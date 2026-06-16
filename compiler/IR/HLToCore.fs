@@ -92,7 +92,7 @@ let rec isSimple (e: HL.Expr) : bool =
 /// Check if an HL expression contains control flow (can't be flattened to Stmt list)
 let rec hasControlFlow (e: HL.Expr) : bool =
     match e with
-    | HL.If _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.IfJsBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
     | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
     | HL.Await _ | HL.Yield _ | HL.Lambda _ -> true
     | HL.Seq(e1, e2) -> hasControlFlow e1 || hasControlFlow e2
@@ -107,7 +107,7 @@ let rec private hasSuspension (e: HL.Expr) : bool =
     | HL.Seq(e1, e2) -> hasSuspension e1 || hasSuspension e2
     | HL.Let(_, rhs, body) -> hasSuspension rhs || hasSuspension body
     | HL.Set(_, value) -> hasSuspension value
-    | HL.If(cond, thn, els)
+    | HL.IfJsBool(cond, thn, els)
     | HL.IfRawBool(cond, thn, els)
     | HL.IfJsTruthy(cond, thn, els) -> hasSuspension cond || hasSuspension thn || hasSuspension els
     | HL.Block body
@@ -132,7 +132,7 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
     | C.THalt(expr) -> cont expr
     | C.TSeq(stmts, inner) -> C.TSeq(stmts, replaceHalt cont inner)
     | C.TSeqTerm(t1, t2) -> C.TSeqTerm(t1, replaceHalt cont t2)
-    | C.TIf(cond, thn, els) -> C.TIf(cond, replaceHalt cont thn, replaceHalt cont els)
+    | C.TIfJsBool(cond, thn, els) -> C.TIfJsBool(cond, replaceHalt cont thn, replaceHalt cont els)
     | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(cond, replaceHalt cont thn, replaceHalt cont els)
     | C.TLetRec(funs, body) -> C.TLetRec(funs, replaceHalt cont body)
     | C.TTry(body, exn, handler) -> C.TTry(replaceHalt cont body, exn, replaceHalt cont handler)
@@ -158,7 +158,7 @@ let rec private appendSequencedTail (t1: C.Term) (t2: C.Term) : C.Term =
     | C.THalt expr ->
         if coreExprIsDiscardable expr then t2
         else C.TSeq([C.SDo expr], t2)
-    | C.TIf(cond, thn, els) -> C.TIf(cond, appendSequencedTail thn t2, appendSequencedTail els t2)
+    | C.TIfJsBool(cond, thn, els) -> C.TIfJsBool(cond, appendSequencedTail thn t2, appendSequencedTail els t2)
     | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(cond, appendSequencedTail thn t2, appendSequencedTail els t2)
     | C.TLetRec(funs, body) -> C.TLetRec(funs, appendSequencedTail body t2)
     | C.TTry(body, exn, handler) -> C.TTry(appendSequencedTail body t2, exn, appendSequencedTail handler t2)
@@ -273,9 +273,9 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let prefix' = prefix |> List.map (liftCF gen)
         let tail' = liftCF gen tail
         rebuildSeq prefix' tail'
-    | HL.If(cond, thn, els) ->
+    | HL.IfJsBool(cond, thn, els) ->
         let cond', binds = liftArg gen cond
-        wrapBinds binds (HL.If(cond', liftCF gen thn, liftCF gen els))
+        wrapBinds binds (HL.IfJsBool(cond', liftCF gen thn, liftCF gen els))
     | HL.IfRawBool(cond, thn, els) ->
         let cond', binds = liftArg gen cond
         wrapBinds binds (HL.IfRawBool(cond', liftCF gen thn, liftCF gen els))
@@ -438,7 +438,7 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     // Control flow in value position: compile as term with result variable.
     // This arises when control-flow HL expressions are nested in non-tail positions.
     | HL.Let _ | HL.Set _ | HL.Seq _
-    | HL.If _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.IfJsBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
     | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
     | HL.Await _ | HL.Yield _ ->
         failwithf "Control flow in value position: %A (should be handled by convertTerm)" (e.GetType().Name)
@@ -578,9 +578,9 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
                 convertTerm gen cur
         wrapStmts (List.ofSeq stmts) result
 
-    | HL.If(cond, thn, els) ->
+    | HL.IfJsBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
-        wrapStmts ss (C.TIf(condE, convertTerm gen thn, convertTerm gen els))
+        wrapStmts ss (C.TIfJsBool(condE, convertTerm gen thn, convertTerm gen els))
 
     | HL.IfRawBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
@@ -588,7 +588,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.IfJsTruthy(cond, thn, els) ->
         let ss, condE = exprOf gen (jsTruthyAsBoolValue cond)
-        wrapStmts ss (C.TIf(condE, convertTerm gen thn, convertTerm gen els))
+        wrapStmts ss (C.TIfJsBool(condE, convertTerm gen thn, convertTerm gen els))
 
     | HL.Block(body) -> C.TBlock(convertTerm gen body)
 
@@ -745,9 +745,9 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
                 convertTermLoop gen cur
         wrapStmts (List.ofSeq stmts) result
 
-    | HL.If(cond, thn, els) ->
+    | HL.IfJsBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
-        wrapStmts ss (C.TIf(condE, convertTermLoop gen thn, convertTermLoop gen els))
+        wrapStmts ss (C.TIfJsBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
     | HL.IfRawBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
@@ -755,7 +755,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.IfJsTruthy(cond, thn, els) ->
         let ss, condE = exprOf gen (jsTruthyAsBoolValue cond)
-        wrapStmts ss (C.TIf(condE, convertTermLoop gen thn, convertTermLoop gen els))
+        wrapStmts ss (C.TIfJsBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
     | HL.Store(w, ptr, value) ->
         let s1, p = exprOf gen ptr
@@ -827,7 +827,7 @@ and convertCatchChain (gen: FreshGen) (catches: (int * Ident list * HL.Expr) lis
             C.SSet(name, C.EBuiltin("get_exn_payload", [C.ELit(int64 i)])))
         let matchTerm = wrapStmts bindStmts (convertTerm gen handler)
         let nextTerm = convertCatchChain gen rest catchAll tagVar
-        C.TIf(cmpExpr, matchTerm, nextTerm)
+        C.TIfRawBool(cmpExpr, matchTerm, nextTerm)
 
 // ============================================================================
 // Entry points

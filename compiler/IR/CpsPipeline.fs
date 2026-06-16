@@ -227,7 +227,7 @@ let mayThrow (op: HL.Expr) : bool =
     | HL.Load _ | HL.Store _ -> false  // Assume no trapping
     | HL.Lit _ | HL.Var _ -> false
     | HL.Let _ | HL.Set _ | HL.Seq _ -> false
-    | HL.If _ | HL.Block _ | HL.Loop _ -> false
+    | HL.IfJsBool _ | HL.Block _ | HL.Loop _ -> false
     | HL.Break _ | HL.Continue _ | HL.Return _ -> false
 
     | _ -> true  // Conservative default

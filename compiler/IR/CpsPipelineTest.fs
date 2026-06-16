@@ -67,11 +67,11 @@ let test2_letBinding () =
     printfn ""
     printfn "Test 2: PASS"
 
-/// Test 3: If expression (if 1 then 10 else 20)
+/// Test 3: If expression (if true then 10 else 20)
 let test3_ifExpr () =
-    printHeader "Test 3: If Expression (if 1 then 10 else 20)"
+    printHeader "Test 3: If Expression (if true then 10 else 20)"
 
-    let expr = HL.If(HL.lit 1L, HL.lit 10L, HL.lit 20L)
+    let expr = HL.IfJsBool(HL.lit Tag.True, HL.lit 10L, HL.lit 20L)
     let m = { HL.Main = expr }
 
     printSection "HighLang"
@@ -192,7 +192,7 @@ let test9_comparison () =
     printHeader "Test 9: Comparison (if x < 10 then 1 else 0)"
 
     let cond = HL.Op(ICmp(W64, Lt), [HL.Var (Ident.src "x"); HL.lit 10L])
-    let expr = HL.Let([Ident.src "x"], HL.lit 5L, HL.If(cond, HL.lit 1L, HL.lit 0L))
+    let expr = HL.Let([Ident.src "x"], HL.lit 5L, HL.IfRawBool(cond, HL.lit 1L, HL.lit 0L))
     let m = { HL.Main = expr }
 
     printSection "HighLang"
@@ -240,7 +240,7 @@ let test11_loopStructure () =
     let loopBody = HL.Seq(
         HL.Set(Ident.src "x", HL.Op(IAdd W64, [HL.Var (Ident.src "x"); HL.lit 1L])),
         HL.Continue 0)
-    let loop = HL.Loop(HL.If(cond, loopBody, HL.Break(0, [HL.Var (Ident.src "x")])))
+    let loop = HL.Loop(HL.IfRawBool(cond, loopBody, HL.Break(0, [HL.Var (Ident.src "x")])))
     let expr = HL.Let([Ident.src "x"], HL.lit 0L, loop)
     let m = { HL.Main = expr }
 
@@ -320,11 +320,11 @@ let testNP2_letBinding () =
     let m = { HL.Main = expr }
     newPipelineTest "Let Binding (let x = 10 in x + 5)" m
 
-/// Test NP3: If expression (if 1 then 10 else 20)
+/// Test NP3: If expression (if true then 10 else 20)
 let testNP3_ifExpr () =
-    let expr = HL.If(HL.lit 1L, HL.lit 10L, HL.lit 20L)
+    let expr = HL.IfJsBool(HL.lit Tag.True, HL.lit 10L, HL.lit 20L)
     let m = { HL.Main = expr }
-    newPipelineTest "If Expression (if 1 then 10 else 20)" m
+    newPipelineTest "If Expression (if true then 10 else 20)" m
 
 /// Test NP4: Nested arithmetic ((2 + 3) * (4 + 5))
 let testNP4_nestedArith () =
@@ -344,7 +344,7 @@ let testNP5_function () =
 /// Test NP6: If with comparison (let x = 5 in if x < 10 then 1 else 0)
 let testNP6_comparison () =
     let cond = HL.Op(ICmp(W64, Lt), [HL.Var (Ident.src "x"); HL.lit 10L])
-    let expr = HL.Let([Ident.src "x"], HL.lit 5L, HL.If(cond, HL.lit 1L, HL.lit 0L))
+    let expr = HL.Let([Ident.src "x"], HL.lit 5L, HL.IfRawBool(cond, HL.lit 1L, HL.lit 0L))
     let m = { HL.Main = expr }
     newPipelineTest "Comparison (let x=5 in if x<10 then 1 else 0)" m
 
@@ -354,15 +354,15 @@ let testNP7_loop () =
     let loopBody = HL.Seq(
         HL.Set(Ident.src "x", HL.Op(IAdd W64, [HL.Var (Ident.src "x"); HL.lit 1L])),
         HL.Continue 0)
-    let loop = HL.Loop(HL.If(cond, loopBody, HL.Break(0, [HL.Var (Ident.src "x")])))
+    let loop = HL.Loop(HL.IfRawBool(cond, loopBody, HL.Break(0, [HL.Var (Ident.src "x")])))
     let expr = HL.Let([Ident.src "x"], HL.lit 0L, loop)
     let m = { HL.Main = expr }
     newPipelineTest "Loop (x=0; while x<10 x++; x)" m
 
-/// Test NP8: Nested if (if (if x then 1 else 0) then 10 else 20)
+/// Test NP8: Nested if (if (if x then true else false) then 10 else 20)
 let testNP8_nestedIf () =
-    let inner = HL.If(HL.Var (Ident.src "x"), HL.lit 1L, HL.lit 0L)
-    let expr = HL.Let([Ident.src "x"], HL.lit 1L, HL.If(inner, HL.lit 10L, HL.lit 20L))
+    let inner = HL.IfJsBool(HL.Var (Ident.src "x"), HL.lit Tag.True, HL.lit Tag.False)
+    let expr = HL.Let([Ident.src "x"], HL.lit Tag.True, HL.IfJsBool(inner, HL.lit 10L, HL.lit 20L))
     let m = { HL.Main = expr }
     newPipelineTest "Nested If" m
 
@@ -371,7 +371,7 @@ let testNP9_funWithIf () =
     let absBody =
         let cond = HL.Op(ICmp(W64, Lt), [HL.Var (Ident.src "x"); HL.lit 0L])
         let neg = HL.Op(ISub W64, [HL.lit 0L; HL.Var (Ident.src "x")])
-        HL.Return [HL.If(cond, neg, HL.Var (Ident.src "x"))]
+        HL.Return [HL.IfRawBool(cond, neg, HL.Var (Ident.src "x"))]
     let main = HL.Call(HL.Var (Ident.src "abs"), [HL.Op(ISub W64, [HL.lit 0L; HL.lit 5L])])
     let m = { HL.Main = HL.LetRec([(Ident.src "abs", [Ident.src "x"], None, absBody)], main) }
     newPipelineTest "Function with If (abs(-5))" m
@@ -386,7 +386,7 @@ let testNP10_nestedSum () =
         HL.Seq(
             HL.Set(Ident.src "i", HL.Op(IAdd W64, [HL.Var (Ident.src "i"); HL.lit 1L])),
             HL.Continue 0))
-    let loop = HL.Loop(HL.If(cond, body, HL.Break(0, [HL.Var (Ident.src "sum")])))
+    let loop = HL.Loop(HL.IfRawBool(cond, body, HL.Break(0, [HL.Var (Ident.src "sum")])))
     let expr = HL.Let([Ident.src "sum"], HL.lit 0L,
                HL.Let([Ident.src "i"], HL.lit 1L, loop))
     let m = { HL.Main = expr }

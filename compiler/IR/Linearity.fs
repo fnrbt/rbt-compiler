@@ -83,7 +83,7 @@ type LExpr =
     | LAppCont of cont: Ident * args: LValue list
 
     // Conditional
-    | LIf of cond: LValue * thn: LExpr * els: LExpr
+    | LIfJsBool of cond: LValue * thn: LExpr * els: LExpr
     | LIfRawBool of cond: LValue * thn: LExpr * els: LExpr
 
     // Calls
@@ -119,7 +119,7 @@ type LProgram = {
 }
 
 let private rebuildIfLike raw cond thn els =
-    if raw then LIfRawBool(cond, thn, els) else LIf(cond, thn, els)
+    if raw then LIfRawBool(cond, thn, els) else LIfJsBool(cond, thn, els)
 
 type AwaitResumeOsrInput = {
     ContName: Ident
@@ -255,7 +255,7 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
     | LAppCont(_, args) ->
         freeValues args
 
-    | LIf(cond, thn, els)
+    | LIfJsBool(cond, thn, els)
     | LIfRawBool(cond, thn, els) ->
         Set.unionMany [freeValue cond; freeVarsL thn; freeVarsL els]
 
@@ -448,7 +448,7 @@ let rec private exprMentionsAliases aliases expr =
             || exprMentionsAliases aliasesForBody body
         | LAppCont(cont, args) ->
             Set.contains cont aliases || many args
-        | LIf(cond, thn, els)
+        | LIfJsBool(cond, thn, els)
         | LIfRawBool(cond, thn, els) ->
             valueUsesAny aliases cond
             || exprMentionsAliases aliases thn
@@ -621,7 +621,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 let contBody', contStats = optExpr contBody
                 let body', bodyStats = optExpr body
                 LLetCont(name, pars, kind, contBody', body'), addLinearFSharpAggregateStats contStats bodyStats
-            | LIf(cond, thn, els)
+            | LIfJsBool(cond, thn, els)
             | LIfRawBool(cond, thn, els) ->
                 let raw = match expr with LIfRawBool _ -> true | _ -> false
                 let thn', thnStats = optExpr thn
@@ -758,7 +758,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                     if Set.contains var aliases || valueUsesAny aliases closure || valuesUseAny aliases args then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
                 | LLetCont _
-                | LIf _
+                | LIfJsBool _
                 | LIfRawBool _
                 | LTry _
                 | LAppCont _
@@ -990,7 +990,7 @@ let rec private linearInlineNodeCount expr =
         1 + linearInlineNodeCount body
     | LLetCont(_, _, _, contBody, body) ->
         1 + linearInlineNodeCount contBody + linearInlineNodeCount body
-    | LIf(_, thn, els)
+    | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         1 + linearInlineNodeCount thn + linearInlineNodeCount els
     | LTry(body, catches, catchAll) ->
@@ -1034,7 +1034,7 @@ let rec private linearInlineHaltCount expr =
         linearInlineHaltCount body
     | LLetCont(_, _, _, contBody, body) ->
         linearInlineHaltCount contBody + linearInlineHaltCount body
-    | LIf(_, thn, els)
+    | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         linearInlineHaltCount thn + linearInlineHaltCount els
     | LTry(body, catches, catchAll) ->
@@ -1099,7 +1099,7 @@ let rec private linearInlineHasDisallowed allowEffects self expr =
         func = self
         || (not allowEffects)
         || linearInlineHasDisallowed allowEffects self body
-    | LIf(_, thn, els)
+    | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         linearInlineHasDisallowed allowEffects self thn || linearInlineHasDisallowed allowEffects self els
     | LHalt _ ->
@@ -1259,8 +1259,8 @@ let private freshenLinearInlineFunction params body =
         | LClosureCall(v, closure, args, body) ->
             let v' = freshLike v
             LClosureCall(v', substValue env closure, args |> List.map (substValue env), go (addId v v' env) contEnv body)
-        | LIf(cond, thn, els) ->
-            LIf(substValue env cond, go env contEnv thn, go env contEnv els)
+        | LIfJsBool(cond, thn, els) ->
+            LIfJsBool(substValue env cond, go env contEnv thn, go env contEnv els)
         | LIfRawBool(cond, thn, els) ->
             LIfRawBool(substValue env cond, go env contEnv thn, go env contEnv els)
         | LTry(body, catches, catchAll) ->
@@ -1317,7 +1317,7 @@ let private replaceLinearInlineHaltsWithCont cont expr =
         | LLetICGet(v, obj, propHash, icDataAddr, body) -> LLetICGet(v, obj, propHash, icDataAddr, go body)
         | LLetAwait(v, promise, asyncPromise, resumeCont, body) -> LLetAwait(v, promise, asyncPromise, resumeCont, go body)
         | LLetCont(name, pars, kind, contBody, body) -> LLetCont(name, pars, kind, go contBody, go body)
-        | LIf(cond, thn, els) -> LIf(cond, go thn, go els)
+        | LIfJsBool(cond, thn, els) -> LIfJsBool(cond, go thn, go els)
         | LIfRawBool(cond, thn, els) -> LIfRawBool(cond, go thn, go els)
         | LCall(v, func, args, body) -> LCall(v, func, args, go body)
         | LCallIndirect(v, addr, args, body) -> LCallIndirect(v, addr, args, go body)
@@ -1385,8 +1385,8 @@ let private inlineLinearFunctionsOnce (contract: ProgramOptimizationContract) (p
             | LLetAwait(v, promise, asyncPromise, resumeCont, body) -> LLetAwait(v, promise, asyncPromise, resumeCont, rewriteExpr active body)
             | LLetCont(name, pars, kind, contBody, body) ->
                 LLetCont(name, pars, kind, rewriteExpr active contBody, rewriteExpr active body)
-            | LIf(cond, thn, els) ->
-                LIf(cond, rewriteExpr active thn, rewriteExpr active els)
+            | LIfJsBool(cond, thn, els) ->
+                LIfJsBool(cond, rewriteExpr active thn, rewriteExpr active els)
             | LIfRawBool(cond, thn, els) ->
                 LIfRawBool(cond, rewriteExpr active thn, rewriteExpr active els)
             | LCallIndirect(v, addr, args, body) -> LCallIndirect(v, addr, args, rewriteExpr active body)
@@ -1599,14 +1599,14 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
             | LCallIndirect(_, _, _, body)
             | LClosureCall(_, _, _, body) when compactFieldFactKindIsImmutable kind ->
                 willReadCompactFieldBeforeKill state root slot kind body
-            | LIf(_, thn, els)
+            | LIfJsBool(_, thn, els)
             | LIfRawBool(_, thn, els) when compactFieldFactKindIsImmutable kind ->
                 willReadCompactFieldBeforeKill state root slot kind thn
                 || willReadCompactFieldBeforeKill state root slot kind els
             | LCall _
             | LCallIndirect _
             | LClosureCall _
-            | LIf _
+            | LIfJsBool _
             | LIfRawBool _ ->
                 false
             | LLetPrim _
@@ -1754,7 +1754,7 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
                 LLetAwait(var, promise, asyncPromise, resumeCont, rewrite emptyCompactFieldForwardState resumeBody)
             | LLetCont(name, pars, kind, contBody, body) ->
                 LLetCont(name, pars, kind, rewrite emptyCompactFieldForwardState contBody, rewrite (clearCompactFieldFacts state) body)
-            | LIf(cond, thn, els)
+            | LIfJsBool(cond, thn, els)
             | LIfRawBool(cond, thn, els) ->
                 let raw = match expr with LIfRawBool _ -> true | _ -> false
                 let state' = clearVolatileCompactFieldFacts state
@@ -1916,7 +1916,7 @@ let private collectContLiveParamSets (prog: LProgram) =
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body) -> walk body
-        | LIf(_, thn, els)
+        | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> walk thn; walk els
         | LTry(body, catches, catchAll) -> walk body; for (_, _, h) in catches do walk h; catchAll |> Option.iter walk
         | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
@@ -1963,7 +1963,7 @@ let private meaningfulValueUses (liveParams: Map<Ident, Ident list * Set<Ident>>
                     | _ -> Some a)
                 |> valuesVars
             | None -> valuesVars args
-        | LIf(cond, thn, els)
+        | LIfJsBool(cond, thn, els)
         | LIfRawBool(cond, thn, els) -> Set.unionMany [valueVars cond; loop thn; loop els]
         | LCall(var, _, args, body) -> Set.union (valuesVars args) (Set.remove var (loop body))
         | LCallIndirect(var, addr, args, body) -> Set.unionMany [valueVars addr; valuesVars args; Set.remove var (loop body)]
@@ -2029,7 +2029,7 @@ let private tryFindClosureCaptureValuesInExpr (name: Ident) (e: LExpr) : LValue 
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body) -> loop body
-        | LIf(_, thn, els)
+        | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> match loop thn with Some x -> Some x | None -> loop els
         | LTry(body, catches, catchAll) ->
             match loop body with
@@ -2073,7 +2073,7 @@ let tryFindFunctionClosureCaptureValues (funcName: Ident) (prog: LProgram) : LVa
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body) -> loop body
-        | LIf(_, thn, els)
+        | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> match loop thn with Some x -> Some x | None -> loop els
         | LTry(body, catches, catchAll) ->
             match loop body with
@@ -2171,7 +2171,7 @@ let propagateLinearFrameOrigins (prog: LProgram) =
         | LClosureCall(var, _, _, body) ->
             bindJsResult var ResultCall
             walk contParams body
-        | LIf(_, thn, els)
+        | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> walk contParams thn; walk contParams els
         | LTry(body, catches, catchAll) ->
             walk contParams body
@@ -2209,7 +2209,7 @@ let private collectLinearityEnvParams (prog: LProgram) =
         | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body) -> walk acc body
         | LLetCont(_, _, _, contBody, body) -> walk (walk acc body) contBody
-        | LIf(_, thn, els)
+        | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> walk (walk acc thn) els
         | LTry(body, catches, catchAll) ->
             let acc = walk acc body
@@ -2283,7 +2283,7 @@ let private envSlotsReadFrom (envIds: Set<Ident>) (e: LExpr) : int list =
             loop acc body
         | LLetCont(_, _, _, contBody, body) ->
             loop (loop acc contBody) body
-        | LIf(_, thn, els)
+        | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) ->
             loop (loop acc thn) els
         | LTry(body, catches, catchAll) ->
@@ -2325,7 +2325,7 @@ let rec private containsEnvGet (e: LExpr) : bool =
     | LLetCont(_, _, _, _, body) -> containsEnvGet body
     | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> false
     | LLetAwait(_, _, _, _, resumeBody) -> containsEnvGet resumeBody
-    | LIf(_, thn, els)
+    | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) -> containsEnvGet thn || containsEnvGet els
     | LTry(body, catches, catchAll) ->
         containsEnvGet body
@@ -2369,7 +2369,7 @@ let private tryFindEnvId (expr: LExpr) : Ident option =
         | LLetCont(_, _, _, contBody, body) ->
             work.Push(body)
             work.Push(contBody)
-        | LIf(_, thn, els)
+        | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) ->
             work.Push(els)
             work.Push(thn)
@@ -2428,7 +2428,7 @@ let rec private exprUses names = function
     | LCall(_, f, args, body) -> Set.contains f names || List.exists (valueUses names) args || exprUses names body
     | LCallIndirect(_, f, args, body) -> valueUses names f || List.exists (valueUses names) args || exprUses names body
     | LClosureCall(_, f, args, body) -> valueUses names f || List.exists (valueUses names) args || exprUses names body
-    | LIf(c, t, e)
+    | LIfJsBool(c, t, e)
     | LIfRawBool(c, t, e) -> valueUses names c || exprUses names t || exprUses names e
     | LTry(body, catches, catchAll) -> exprUses names body || (catches |> List.exists (fun (_, _, h) -> exprUses names h)) || (catchAll |> Option.exists (exprUses names))
     | LLetCont(_, ps, _, cb, body) -> exprUses (ps |> List.fold (fun acc p -> Set.remove p acc) names) cb || exprUses names body
@@ -2463,7 +2463,7 @@ let private tryPickOsrSearchChild visit = function
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) -> visit body
-    | LIf(_, t, e)
+    | LIfJsBool(_, t, e)
     | LIfRawBool(_, t, e) -> visit t |> Option.orElseWith (fun () -> visit e)
     | LTry(body, catches, catchAll) ->
         visit body
@@ -2498,10 +2498,10 @@ let private tryMapOsrSearchChild visit = function
     | LCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LCall(v, f, args, body'))
     | LCallIndirect(v, f, args, body) -> visit body |> Option.map (fun body' -> LCallIndirect(v, f, args, body'))
     | LClosureCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LClosureCall(v, f, args, body'))
-    | LIf(c, t, e) ->
+    | LIfJsBool(c, t, e) ->
         match visit t with
-        | Some t' -> Some(LIf(c, t', e))
-        | None -> visit e |> Option.map (fun e' -> LIf(c, t, e'))
+        | Some t' -> Some(LIfJsBool(c, t', e))
+        | None -> visit e |> Option.map (fun e' -> LIfJsBool(c, t, e'))
     | LIfRawBool(c, t, e) ->
         match visit t with
         | Some t' -> Some(LIfRawBool(c, t', e))
@@ -2553,7 +2553,7 @@ let private mapOsrChildrenWithDepth visit depth = function
     | LCall(v, f, args, body) -> LCall(v, f, args, visit depth body)
     | LCallIndirect(v, f, args, body) -> LCallIndirect(v, f, args, visit depth body)
     | LClosureCall(v, f, args, body) -> LClosureCall(v, f, args, visit depth body)
-    | LIf(c, t, e) -> LIf(c, visit depth t, visit depth e)
+    | LIfJsBool(c, t, e) -> LIfJsBool(c, visit depth t, visit depth e)
     | LIfRawBool(c, t, e) -> LIfRawBool(c, visit depth t, visit depth e)
     | LTry(body, catches, catchAll) ->
         LTry(visit depth body, catches |> List.map (fun (tag, ps, h) -> tag, ps, visit depth h), catchAll |> Option.map (visit depth))
@@ -2654,8 +2654,8 @@ let private freshenBinders expr =
         | LClosureCall(v, closure, args, body) ->
             let v' = freshLike v
             LClosureCall(v', substValue env closure, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
-        | LIf(cond, thn, els) ->
-            LIf(substValue env cond, go env contEnv thn, go env contEnv els)
+        | LIfJsBool(cond, thn, els) ->
+            LIfJsBool(substValue env cond, go env contEnv thn, go env contEnv els)
         | LIfRawBool(cond, thn, els) ->
             LIfRawBool(substValue env cond, go env contEnv thn, go env contEnv els)
         | LTry(body, catches, catchAll) ->
@@ -2712,7 +2712,7 @@ let private tryFindIdentWithOrigin targetOrigin expr =
         | LJsPropSetDyn(_, _, _, body)
         | LJsArraySet(_, _, _, body) ->
             go body
-        | LIf(_, thn, els)
+        | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) ->
             go thn |> Option.orElseWith (fun () -> go els)
         | LTry(body, catches, catchAll) ->
@@ -2808,7 +2808,7 @@ let private substituteContParams (resumeValueParam: Ident) target expr =
         | LCall(v, f, args, body) -> LCall(v, f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
         | LCallIndirect(v, f, args, body) -> LCallIndirect(v, substValue subst f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
         | LClosureCall(v, f, args, body) -> LClosureCall(v, substValue subst f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
-        | LIf(c, t, e) -> LIf(substValue subst c, substExpr subst t, substExpr subst e)
+        | LIfJsBool(c, t, e) -> LIfJsBool(substValue subst c, substExpr subst t, substExpr subst e)
         | LIfRawBool(c, t, e) -> LIfRawBool(substValue subst c, substExpr subst t, substExpr subst e)
         | LTry(body, catches, catchAll) ->
             LTry(substExpr subst body,
@@ -3105,7 +3105,7 @@ let private collectLinearContinuationRefFacts expr =
         | LAppCont(cont, args) ->
             addDirectApp cont args.Length
             markValues args
-        | LIf(cond, thn, els)
+        | LIfJsBool(cond, thn, els)
         | LIfRawBool(cond, thn, els) ->
             markValue cond
             walk thn
@@ -3217,7 +3217,7 @@ let rec private linearExprHasMeaningfulUse names expr =
             || linearExprHasMeaningfulUse names body
         | LAppCont(cont, args) ->
             Set.contains cont names || valuesUseAny names args
-        | LIf(cond, thn, els)
+        | LIfJsBool(cond, thn, els)
         | LIfRawBool(cond, thn, els) ->
             valueUsesAny names cond
             || linearExprHasMeaningfulUse names thn
@@ -3337,8 +3337,8 @@ let private removeLinearParamDrops removed expr =
                 LLetAwait(var, promise, asyncPromise, resumeCont, go (removeBound var names) resumeBody)
             | LLetCont(name, pars, kind, contBody, body) ->
                 LLetCont(name, pars, kind, go (removeBounds pars names) contBody, go names body)
-            | LIf(cond, thn, els) ->
-                LIf(cond, go names thn, go names els)
+            | LIfJsBool(cond, thn, els) ->
+                LIfJsBool(cond, go names thn, go names els)
             | LIfRawBool(cond, thn, els) ->
                 LIfRawBool(cond, go names thn, go names els)
             | LCall(var, func, args, body) ->
@@ -3454,8 +3454,8 @@ let private retargetLinearContinuationApps name pars target targetArgs expr =
         | LClosureCall(v, closure, args, body) -> LClosureCall(v, closure, args, go body)
         | LLetCont(n, ps, kind, contBody, body) ->
             LLetCont(n, ps, kind, go contBody, go body)
-        | LIf(cond, thn, els) ->
-            LIf(cond, go thn, go els)
+        | LIfJsBool(cond, thn, els) ->
+            LIfJsBool(cond, go thn, go els)
         | LIfRawBool(cond, thn, els) ->
             LIfRawBool(cond, go thn, go els)
         | LTry(body, catches, catchAll) ->
@@ -3597,8 +3597,6 @@ let private trySinkCompareToBranch var prim args body =
         ids |> List.exists (fun id -> Set.contains id argVars || id = var)
     let rec sink expr =
         match expr with
-        | LIf(LVar cond, thn, els) when cond = var && not (exprUses varSet thn) && not (exprUses varSet els) ->
-            Some(LLetPrim(var, prim, args, LIf(LVar var, thn, els)))
         | LIfRawBool(LVar cond, thn, els) when cond = var && not (exprUses varSet thn) && not (exprUses varSet els) ->
             Some(LLetPrim(var, prim, args, LIfRawBool(LVar var, thn, els)))
         | LLetCont(name, pars, kind, contBody, contBodyExpr) when not (exprUses varSet contBody) ->
@@ -3668,8 +3666,8 @@ let optimizeLinearPredicateBranchesWithStats (prog: LProgram) : LProgram * Linea
             | LClosureCall(var, closure, args, body) -> LClosureCall(var, closure, args, go body)
             | LLetCont(name, pars, kind, contBody, body) ->
                 LLetCont(name, pars, kind, go contBody, go body)
-            | LIf(cond, thn, els) ->
-                LIf(cond, go thn, go els)
+            | LIfJsBool(cond, thn, els) ->
+                LIfJsBool(cond, go thn, go els)
             | LIfRawBool(cond, thn, els) ->
                 LIfRawBool(cond, go thn, go els)
             | LTry(body, catches, catchAll) ->
@@ -3784,8 +3782,8 @@ let optimizeLinearLoopInvariantHoistsWithStats (prog: LProgram) : LProgram * Lin
             | LCall(var, func, args, body) -> LCall(var, func, args, go body)
             | LCallIndirect(var, addr, args, body) -> LCallIndirect(var, addr, args, go body)
             | LClosureCall(var, closure, args, body) -> LClosureCall(var, closure, args, go body)
-            | LIf(cond, thn, els) ->
-                LIf(cond, go thn, go els)
+            | LIfJsBool(cond, thn, els) ->
+                LIfJsBool(cond, go thn, go els)
             | LIfRawBool(cond, thn, els) ->
                 LIfRawBool(cond, go thn, go els)
             | LTry(body, catches, catchAll) ->
@@ -3931,8 +3929,8 @@ let private substituteFreeValue target replacement expr =
             LCallIndirect(v, substValue f, args |> List.map substValue, if v = target then body else go body)
         | LClosureCall(v, closure, args, body) ->
             LClosureCall(v, substValue closure, args |> List.map substValue, if v = target then body else go body)
-        | LIf(cond, thn, els) ->
-            LIf(substValue cond, go thn, go els)
+        | LIfJsBool(cond, thn, els) ->
+            LIfJsBool(substValue cond, go thn, go els)
         | LIfRawBool(cond, thn, els) ->
             LIfRawBool(substValue cond, go thn, go els)
         | LTry(body, catches, catchAll) ->
@@ -4009,7 +4007,7 @@ let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LP
                         isRejected,
                         LOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq)),
                         [LVar outcomeTagParam; LConst rejectedOutcomeTagBits],
-                        LIf(LVar isRejected, rejectedReplacement, fulfilledReplacement))
+                        LIfRawBool(LVar isRejected, rejectedReplacement, fulfilledReplacement))
                 | None -> fulfilledReplacement
             dropStaleCatchPops (rewriteAsyncResolve replacement), true
         | expr ->
@@ -4209,14 +4207,14 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
                                 isPending,
                                 LOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq)),
                                 [LVar state; LConst pendingStateBits],
-                                LIf(
+                                LIfRawBool(
                                     LVar isPending,
                                     LHalt(LConst undefinedBits),
                                     LLetPrim(
                                         isRejected,
                                         LOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq)),
                                         [LVar state; LConst rejectedStateBits],
-                                        LIf(LVar isRejected, makeRejectedBody value, makeFulfilledBody awaitResult)))))))
+                                        LIfRawBool(LVar isRejected, makeRejectedBody value, makeFulfilledBody awaitResult)))))))
             let pollPromise =
                 let state = osrFreshName "osrAwaitState"
                 let value = osrFreshName "osrAwaitValue"
@@ -4241,7 +4239,7 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
                     hasReactionOutcome,
                     LOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Ne)),
                     [LVar reactionStateParam; LConst undefinedBits],
-                    LIf(LVar hasReactionOutcome, reactionOutcome, pollPromise))
+                    LIfRawBool(LVar hasReactionOutcome, reactionOutcome, pollPromise))
             replacement |> dropStaleCatchPops |> dropUnusedContinuations, true
         | expr ->
             let tryReplace child =
@@ -4424,8 +4422,8 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
             LJsPropSetDyn(o, k, v, mapExpr visible body)
         | LJsArraySet(a, i, v, body) ->
             LJsArraySet(a, i, v, mapExpr visible body)
-        | LIf(c, thn, els) ->
-            LIf(c, mapExpr visible thn, mapExpr visible els)
+        | LIfJsBool(c, thn, els) ->
+            LIfJsBool(c, mapExpr visible thn, mapExpr visible els)
         | LIfRawBool(c, thn, els) ->
             LIfRawBool(c, mapExpr visible thn, mapExpr visible els)
         | LTry(body, catches, catchAll) ->
@@ -4550,8 +4548,8 @@ let rewriteAwaitResumeBoxCaptures (prog: LProgram) : LProgram =
                     wrapReloads (f :: args) (LCallIndirect(v, f, args, reload body))
                 | LClosureCall(v, closure, args, body) ->
                     wrapReloads (closure :: args) (LClosureCall(v, closure, args, reload body))
-                | LIf(cond, thn, els) ->
-                    wrapReloads [cond] (LIf(cond, reload thn, reload els))
+                | LIfJsBool(cond, thn, els) ->
+                    wrapReloads [cond] (LIfJsBool(cond, reload thn, reload els))
                 | LIfRawBool(cond, thn, els) ->
                     wrapReloads [cond] (LIfRawBool(cond, reload thn, reload els))
                 | LTry(body, catches, catchAll) ->
@@ -4819,7 +4817,7 @@ let collectAwaitResumeInfos (prog: LProgram) : AwaitResumeInfo list =
         | LJsPropSetDyn(_, _, _, body)
         | LJsArraySet(_, _, _, body) ->
             walk enclosing visible body
-        | LIf(_, thn, els)
+        | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> walk enclosing visible thn; walk enclosing visible els
         | LTry(body, catches, catchAll) ->
             walk enclosing visible body
@@ -4924,7 +4922,7 @@ let countUses (e: CpsExpr) : System.Collections.Generic.Dictionary<Ident, int> =
         | CpsLetCont(_, _, _, contBody, body) ->
             work.Push(body)
             work.Push(contBody)
-        | CpsIf(cond, thn, els)
+        | CpsIfJsBool(cond, thn, els)
         | CpsIfRawBool(cond, thn, els) ->
             countValue cond
             work.Push(els)
@@ -5221,11 +5219,11 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
             let largs = linearizeValues curCtx args
             let tmp = curCtx.Fresh.Fresh "clo"
             item.Cont (applyStack (LClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
-        | CpsIf(cond, thn, els) ->
+        | CpsIfJsBool(cond, thn, els) ->
             let lcond = linearizeValue curCtx cond
             push curCtx thn [] (fun lthn ->
                 push curCtx els [] (fun lels ->
-                    item.Cont (applyStack (LIf(lcond, lthn, lels)) curStack)))
+                    item.Cont (applyStack (LIfJsBool(lcond, lthn, lels)) curStack)))
         | CpsIfRawBool(cond, thn, els) ->
             let lcond = linearizeValue curCtx cond
             push curCtx thn [] (fun lthn ->
@@ -5400,7 +5398,7 @@ let private propagateContParamOrigins (prog: CpsProgram) =
         | CpsLetJsNewObject(_, _, body)
         | CpsLetFuncAddr(_, _, body)
         | CpsLetICGet(_, _, _, _, body) -> walk contParams body
-        | CpsIf(_, thn, els)
+        | CpsIfJsBool(_, thn, els)
         | CpsIfRawBool(_, thn, els) -> walk contParams thn; walk contParams els
         | CpsAppFun(_, _, _) | CpsAppFunIndirect(_, _, _) | CpsAppClosure(_, _, _) -> ()
         | CpsTry(body, catches, catchAll) ->
@@ -5542,8 +5540,8 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr (Ident.toLabel name) (pars |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr i contBody) indent (prettyExpr indent body)
     | LAppCont(cont, args) ->
         sprintf "%s%s(%s)" indent (Ident.toLabel cont) (args |> List.map prettyValue |> String.concat ", ")
-    | LIf(c, t, e) ->
-        sprintf "%sif[bool-value] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
+    | LIfJsBool(c, t, e) ->
+        sprintf "%sif[js-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
     | LIfRawBool(c, t, e) ->
         sprintf "%sif[raw-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
     | LHalt v ->

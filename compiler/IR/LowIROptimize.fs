@@ -80,8 +80,14 @@ let private tryRawBoolLiteral =
     | 1L -> Some true
     | _ -> None
 
+let private tryJsBoolLiteral =
+    function
+    | n when n = Tag.False -> Some false
+    | n when n = Tag.True -> Some true
+    | _ -> None
+
 let private rebuildCase raw cond thn els =
-    if raw then CaseRawBool(cond, thn, els) else Case(cond, thn, els)
+    if raw then CaseRawBool(cond, thn, els) else CaseJsBool(cond, thn, els)
 
 let private atomsUse atoms =
     atoms |> List.fold (fun acc atom -> Set.union acc (atomUses atom)) Set.empty
@@ -125,7 +131,7 @@ let rec private exprBindsVReg target expr =
     | JsPropSetDyn(_, _, _, body)
     | JsArraySet(_, _, _, body) ->
         exprBindsVReg target body
-    | Case(_, thn, els)
+    | CaseJsBool(_, thn, els)
     | CaseRawBool(_, thn, els) ->
         exprBindsVReg target thn || exprBindsVReg target els
     | MultiLabel blocks ->
@@ -195,8 +201,8 @@ let private substituteVReg target replacement expr =
             let thisArg' = replaceAtom target replacement thisArg
             let args' = args |> List.map (replaceAtom target replacement)
             if v = target then JsCallIndirect(v, addr', thisArg', args', body) else JsCallIndirect(v, addr', thisArg', args', go body)
-        | Case(cond, thn, els) ->
-            Case(replaceAtom target replacement cond, go thn, go els)
+        | CaseJsBool(cond, thn, els) ->
+            CaseJsBool(replaceAtom target replacement cond, go thn, go els)
         | CaseRawBool(cond, thn, els) ->
             CaseRawBool(replaceAtom target replacement cond, go thn, go els)
         | Return atom ->
@@ -463,7 +469,7 @@ let rec private smiFoldExprUsesVReg target expr =
         atomUsesTarget thisArg || atomsUseTarget args || (v <> target && smiFoldExprUsesVReg target body)
     | JsCallIndirect(v, addr, thisArg, args, body) ->
         atomUsesTarget addr || atomUsesTarget thisArg || atomsUseTarget args || (v <> target && smiFoldExprUsesVReg target body)
-    | Case(cond, thn, els)
+    | CaseJsBool(cond, thn, els)
     | CaseRawBool(cond, thn, els) ->
         atomUsesTarget cond || smiFoldExprUsesVReg target thn || smiFoldExprUsesVReg target els
     | Return atom ->
@@ -567,7 +573,7 @@ let private foldSmiFieldUpdates expr =
         | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
         | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
         | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-        | Case(cond, thn, els) -> Case(cond, go thn, go els)
+        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
         | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
         | Label(name, body) -> Label(name, go body)
         | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
@@ -865,7 +871,7 @@ let private cseExpr expr =
             clearEffectFacts()
             LetJsNewObject(v, props', go aliases cse aggregateFields body)
 
-        | Case(cond, thn, els)
+        | CaseJsBool(cond, thn, els)
         | CaseRawBool(cond, thn, els) ->
             let raw = match e with CaseRawBool _ -> true | _ -> false
             let cond' = subst cond
@@ -994,7 +1000,7 @@ let private collectProtectedLabels expr =
             work.Push body
         | Throw(contLabel, _) ->
             labels.Add contLabel |> ignore
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
@@ -1033,7 +1039,7 @@ let private simplifyJumpLabels expr =
         | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
         | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
         | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-        | Case(cond, thn, els) -> Case(cond, go thn, go els)
+        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
         | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
         | Return _ -> e
         | Label(name, body) -> Label(name, go body)
@@ -1121,7 +1127,7 @@ let private simplifyJumpLabels expr =
                         | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, retargetGotos body)
                         | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, retargetGotos body)
                         | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, retargetGotos body)
-                        | Case(cond, thn, els) -> Case(cond, retargetGotos thn, retargetGotos els)
+                        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, retargetGotos thn, retargetGotos els)
                         | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, retargetGotos thn, retargetGotos els)
                         | Return _ -> e
                         | Label(name, body) -> Label(name, retargetGotos body)
@@ -1223,7 +1229,7 @@ let private computeLabelRefCounts expr =
             add contLabel
         | Goto name ->
             add name
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
@@ -1273,7 +1279,7 @@ let private specializeConstantLabelParams expr =
             | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
             | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
             | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-            | Case(cond, thn, els) -> Case(cond, go thn, go els)
+            | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
             | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
             | Label(name, body) -> Label(name, go body)
             | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
@@ -1354,7 +1360,7 @@ let private specializeConstantLabelParams expr =
                 | LetFSharpPackedAggregate(_, _, _, body)
                 | LetJsNewObject(_, _, body) ->
                     collectSites body
-                | Case(_, thn, els)
+                | CaseJsBool(_, thn, els)
                 | CaseRawBool(_, thn, els) ->
                     collectSites thn
                     collectSites els
@@ -1458,7 +1464,7 @@ let private specializeConstantLabelParams expr =
                     | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, rewriteSites body)
                     | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, rewriteSites body)
                     | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, rewriteSites body)
-                    | Case(cond, thn, els) -> Case(cond, rewriteSites thn, rewriteSites els)
+                    | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, rewriteSites thn, rewriteSites els)
                     | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, rewriteSites thn, rewriteSites els)
                     | Label(name, body) -> Label(name, rewriteSites body)
                     | MultiLabel nested -> MultiLabel(nested |> List.map (fun (name, pars, body) -> name, pars, rewriteSites body))
@@ -1540,7 +1546,7 @@ let private exprUsesVReg target expr =
             atomUsesVReg target thisArg || atomsUseVReg target args || (v <> target && go body)
         | JsCallIndirect(v, addr, thisArg, args, body) ->
             atomUsesVReg target addr || atomUsesVReg target thisArg || atomsUseVReg target args || (v <> target && go body)
-        | Case(cond, thn, els)
+        | CaseJsBool(cond, thn, els)
         | CaseRawBool(cond, thn, els) ->
             atomUsesVReg target cond || go thn || go els
         | Return atom ->
@@ -1625,7 +1631,7 @@ let private specializeBoolLabelParams expr =
             | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
             | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
             | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-            | Case(cond, thn, els) -> Case(cond, go thn, go els)
+            | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
             | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
             | Label(name, body) -> Label(name, go body)
             | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
@@ -1668,7 +1674,7 @@ let private specializeBoolLabelParams expr =
                     blocks
                     |> List.choose (fun (name, pars, body) ->
                         match pars, body, tryFreshPair name with
-                        | [p], Case(Vreg cond, thn, els), Some(trueName, falseName)
+                        | [p], CaseJsBool(Vreg cond, thn, els), Some(trueName, falseName)
                             when cond = p
                                  && name <> entryName
                                  && not (protectedLabels.Contains name)
@@ -1745,7 +1751,7 @@ let private specializeBoolLabelParams expr =
                         | LetFSharpPackedAggregate(_, _, _, body)
                         | LetJsNewObject(_, _, body) ->
                             collectSites body
-                        | Case(_, thn, els)
+                        | CaseJsBool(_, thn, els)
                         | CaseRawBool(_, thn, els) ->
                             collectSites thn
                             collectSites els
@@ -1788,7 +1794,9 @@ let private specializeBoolLabelParams expr =
                         let branchToSpec spec atom =
                             match atom with
                             | Lit lit ->
-                                match tryRawBoolLiteral lit with
+                                let literalBool =
+                                    if spec.Raw then tryRawBoolLiteral lit else tryJsBoolLiteral lit
+                                match literalBool with
                                 | Some true -> Goto spec.TrueLabel
                                 | Some false -> Goto spec.FalseLabel
                                 | None -> rebuildCase spec.Raw atom (Goto spec.TrueLabel) (Goto spec.FalseLabel)
@@ -1833,7 +1841,7 @@ let private specializeBoolLabelParams expr =
                             | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, rewriteSites body)
                             | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, rewriteSites body)
                             | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, rewriteSites body)
-                            | Case(cond, thn, els) -> Case(cond, rewriteSites thn, rewriteSites els)
+                            | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, rewriteSites thn, rewriteSites els)
                             | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, rewriteSites thn, rewriteSites els)
                             | Label(name, body) -> Label(name, rewriteSites body)
                             | MultiLabel nested -> MultiLabel(nested |> List.map (fun (name, pars, body) -> name, pars, rewriteSites body))
@@ -1862,7 +1870,7 @@ let private specializeBoolLabelParams expr =
                                 match Map.tryFind name specs with
                                 | Some spec ->
                                     match body with
-                                    | Case(Vreg _, thn, els)
+                                    | CaseJsBool(Vreg _, thn, els)
                                     | CaseRawBool(Vreg _, thn, els) ->
                                         specialized <- specialized + 1L
                                         [
@@ -1888,9 +1896,17 @@ let private exposeCompareBranches expr =
 
         let rec go e =
             match e with
-            | Case(Lit cond, thn, els)
+            | CaseJsBool(Lit cond, thn, els) ->
+                match tryJsBoolLiteral cond with
+                | Some true ->
+                    folded <- folded + 1L
+                    go thn
+                | Some false ->
+                    folded <- folded + 1L
+                    go els
+                | None ->
+                    CaseJsBool(Lit cond, go thn, go els)
             | CaseRawBool(Lit cond, thn, els) ->
-                let raw = match e with CaseRawBool _ -> true | _ -> false
                 match tryRawBoolLiteral cond with
                 | Some true ->
                     folded <- folded + 1L
@@ -1899,22 +1915,18 @@ let private exposeCompareBranches expr =
                     folded <- folded + 1L
                     go els
                 | None ->
-                    rebuildCase raw (Lit cond) (go thn) (go els)
-            | LetPrim(v, prim, args, Case(Vreg cond, thn, els))
+                    CaseRawBool(Lit cond, go thn, go els)
             | LetPrim(v, prim, args, CaseRawBool(Vreg cond, thn, els))
                 when cond = v && isDirectBranchComparePrim prim ->
-                let raw = match e with LetPrim(_, _, _, CaseRawBool _) -> true | _ -> false
                 exposed <- exposed + 1L
                 LetPrim(
                     v,
                     prim,
                     args,
-                    rebuildCase
-                        raw
-                        (Vreg v)
-                        (substituteVReg v (Lit 1L) thn |> go)
-                        (substituteVReg v (Lit 0L) els |> go))
-            | LetPrim(v, prim, args, MultiLabel((entryName, entryParams, Case(Vreg cond, thn, els)) :: rest))
+                    CaseRawBool(
+                        Vreg v,
+                        substituteVReg v (Lit 1L) thn |> go,
+                        substituteVReg v (Lit 0L) els |> go))
             | LetPrim(v, prim, args, MultiLabel((entryName, entryParams, CaseRawBool(Vreg cond, thn, els)) :: rest))
                 when cond = v
                      && isDirectBranchComparePrim prim
@@ -1923,10 +1935,6 @@ let private exposeCompareBranches expr =
                      && not (exprUsesVReg v thn)
                      && not (exprUsesVReg v els)
                      && not (rest |> List.exists (fun (_, pars, body) -> List.contains v pars || exprUsesVReg v body)) ->
-                let raw =
-                    match e with
-                    | LetPrim(_, _, _, MultiLabel((_, _, CaseRawBool _) :: _)) -> true
-                    | _ -> false
                 exposed <- exposed + 1L
                 MultiLabel(
                     (entryName, entryParams,
@@ -1934,11 +1942,10 @@ let private exposeCompareBranches expr =
                          v,
                          prim,
                          args,
-                         rebuildCase
-                             raw
-                             (Vreg v)
-                             (substituteVReg v (Lit 1L) thn |> go)
-                             (substituteVReg v (Lit 0L) els |> go)))
+                         CaseRawBool(
+                             Vreg v,
+                             substituteVReg v (Lit 1L) thn |> go,
+                             substituteVReg v (Lit 0L) els |> go)))
                     :: (rest |> List.map (fun (name, pars, body) -> name, pars, go body)))
             | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
             | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
@@ -1958,7 +1965,7 @@ let private exposeCompareBranches expr =
             | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
             | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
             | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-            | Case(cond, thn, els) -> Case(cond, go thn, go els)
+            | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
             | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
             | Return _ -> e
             | Label(name, body) -> Label(name, go body)
@@ -2015,7 +2022,7 @@ let rec private exprSize expr =
     | PopCatch body
     | Label(_, body) ->
         1 + exprSize body
-    | Case(_, thn, els)
+    | CaseJsBool(_, thn, els)
     | CaseRawBool(_, thn, els) ->
         1 + exprSize thn + exprSize els
     | MultiLabel blocks ->
@@ -2069,7 +2076,7 @@ let rec private exprMaxVReg expr =
         max v (max (atomMax thisArg) (max (atomsMax args) (exprMaxVReg body)))
     | JsCallIndirect(v, addr, thisArg, args, body) ->
         max v (max (atomMax addr) (max (atomMax thisArg) (max (atomsMax args) (exprMaxVReg body))))
-    | Case(cond, thn, els)
+    | CaseJsBool(cond, thn, els)
     | CaseRawBool(cond, thn, els) ->
         max (atomMax cond) (max (exprMaxVReg thn) (exprMaxVReg els))
     | Return atom ->
@@ -2116,7 +2123,7 @@ let rec private pureInlineableBody expr =
         pureInlineableBody body
     | LetPrim(_, prim, _, body) when purePrimitiveCanDrop prim ->
         pureInlineableBody body
-    | Case(_, thn, els)
+    | CaseJsBool(_, thn, els)
     | CaseRawBool(_, thn, els) ->
         pureInlineableBody thn && pureInlineableBody els
     | Return _ ->
@@ -2143,7 +2150,7 @@ let rec private simpleDirectInlineableBody expr =
         simpleDirectInlineableBody body
     | LetPrim(_, prim, _, body) when simpleDirectInlinePrim prim ->
         simpleDirectInlineableBody body
-    | Case(_, thn, els)
+    | CaseJsBool(_, thn, els)
     | CaseRawBool(_, thn, els) ->
         simpleDirectInlineableBody thn && simpleDirectInlineableBody els
     | Return _ ->
@@ -2210,8 +2217,8 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                 | LetPrim(v, prim, args, body) ->
                     let v' = bind v
                     LetPrim(v', prim, args |> List.map substAtom, clone body)
-                | Case(cond, thn, els) ->
-                    Case(substAtom cond, clone thn, clone els)
+                | CaseJsBool(cond, thn, els) ->
+                    CaseJsBool(substAtom cond, clone thn, clone els)
                 | CaseRawBool(cond, thn, els) ->
                     CaseRawBool(substAtom cond, clone thn, clone els)
                 | Return atom ->
@@ -2246,7 +2253,7 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
             | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, rewriteExpr next body)
             | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, rewriteExpr next body)
             | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, rewriteExpr next body)
-            | Case(cond, thn, els) -> Case(cond, rewriteExpr next thn, rewriteExpr next els)
+            | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, rewriteExpr next thn, rewriteExpr next els)
             | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, rewriteExpr next thn, rewriteExpr next els)
             | Label(name, body) -> Label(name, rewriteExpr next body)
             | MultiLabel blocks ->
@@ -2311,7 +2318,7 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
             | LetFSharpPackedAggregate(_, _, _, body)
             | LetJsNewObject(_, _, body) ->
                 collectRefs body
-            | Case(_, thn, els)
+            | CaseJsBool(_, thn, els)
             | CaseRawBool(_, thn, els) ->
                 collectRefs thn
                 collectRefs els
@@ -2378,7 +2385,7 @@ let private collectProtectedVRegs expr =
         | LetFSharpPackedAggregate(_, _, _, b)
         | LetJsNewObject(_, _, b) ->
             work.Push b
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             work.Push els
             work.Push thn
@@ -2440,9 +2447,19 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 body', bodyFree
             else
                 LetFuncAddr(v, funcName, body'), Set.remove v bodyFree
-        | Case(Lit cond, thn, els)
+        | CaseJsBool(Lit cond, thn, els) when foldBranches ->
+            match tryJsBoolLiteral cond with
+            | Some true ->
+                stats <- { stats with BranchesFolded = stats.BranchesFolded + 1L }
+                go thn
+            | Some false ->
+                stats <- { stats with BranchesFolded = stats.BranchesFolded + 1L }
+                go els
+            | None ->
+                let thn', thnFree = go thn
+                let els', elsFree = go els
+                CaseJsBool(Lit cond, thn', els'), Set.union thnFree elsFree
         | CaseRawBool(Lit cond, thn, els) when foldBranches ->
-            let raw = match e with CaseRawBool _ -> true | _ -> false
             match tryRawBoolLiteral cond with
             | Some true ->
                 stats <- { stats with BranchesFolded = stats.BranchesFolded + 1L }
@@ -2453,8 +2470,8 @@ let private optimizeExpr foldBranches purePrimDce expr =
             | None ->
                 let thn', thnFree = go thn
                 let els', elsFree = go els
-                rebuildCase raw (Lit cond) thn' els', Set.union thnFree elsFree
-        | Case(cond, thn, els)
+                CaseRawBool(Lit cond, thn', els'), Set.union thnFree elsFree
+        | CaseJsBool(cond, thn, els)
         | CaseRawBool(cond, thn, els) ->
             let raw = match e with CaseRawBool _ -> true | _ -> false
             let thn', thnFree = go thn

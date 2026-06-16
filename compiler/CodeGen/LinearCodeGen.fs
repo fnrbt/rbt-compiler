@@ -822,7 +822,7 @@ let rec compile (ctx: Context) (expr: Expr) : S =
             // TODO: implement multi-arg passing
             failwith "Multi-arg continuations not yet implemented in codegen"
 
-    | If(cond, thn, els) ->
+    | IfJsBool(cond, thn, els) ->
         // With 3-bit tagging, false=4, true=5
         // Compare against false (4): if not equal to false, it's truthy
         seqList [
