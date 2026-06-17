@@ -5582,15 +5582,20 @@ let rec private genPrimopWithCallerSaved
             Instr(shrRegCl Reg.RAX)
         ]
     // Comparison operations
-    | LowOp(ICmp(W32, cmpOp)), [a; b] ->
+    | LowOp(ICmp(W32, cmpOp)), [a; b]
+    | LowOp(ICmpU(W32, cmpOp)), [a; b] ->
         let setccBytes =
-            match cmpOp with
-            | Eq -> sete Reg.RAX
-            | Ne -> setne Reg.RAX
-            | Lt -> setl Reg.RAX
-            | Le -> setle Reg.RAX
-            | Gt -> setg Reg.RAX
-            | Ge -> setge Reg.RAX
+            match primop, cmpOp with
+            | _, Eq -> sete Reg.RAX
+            | _, Ne -> setne Reg.RAX
+            | LowOp(ICmpU _), Lt -> setb Reg.RAX
+            | LowOp(ICmpU _), Le -> setbe Reg.RAX
+            | LowOp(ICmpU _), Gt -> seta Reg.RAX
+            | LowOp(ICmpU _), Ge -> setae Reg.RAX
+            | _, Lt -> setl Reg.RAX
+            | _, Le -> setle Reg.RAX
+            | _, Gt -> setg Reg.RAX
+            | _, Ge -> setge Reg.RAX
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
@@ -5598,15 +5603,20 @@ let rec private genPrimopWithCallerSaved
             Instr setccBytes
             Instr(movzxRegByte Reg.RAX Reg.RAX)
         ]
-    | LowOp(ICmp(_, cmpOp)), [a; b] ->
+    | LowOp(ICmp(_, cmpOp)), [a; b]
+    | LowOp(ICmpU(_, cmpOp)), [a; b] ->
         let setccBytes =
-            match cmpOp with
-            | Eq -> sete Reg.RAX
-            | Ne -> setne Reg.RAX
-            | Lt -> setl Reg.RAX
-            | Le -> setle Reg.RAX
-            | Gt -> setg Reg.RAX
-            | Ge -> setge Reg.RAX
+            match primop, cmpOp with
+            | _, Eq -> sete Reg.RAX
+            | _, Ne -> setne Reg.RAX
+            | LowOp(ICmpU _), Lt -> setb Reg.RAX
+            | LowOp(ICmpU _), Le -> setbe Reg.RAX
+            | LowOp(ICmpU _), Gt -> seta Reg.RAX
+            | LowOp(ICmpU _), Ge -> setae Reg.RAX
+            | _, Lt -> setl Reg.RAX
+            | _, Le -> setle Reg.RAX
+            | _, Gt -> setg Reg.RAX
+            | _, Ge -> setge Reg.RAX
         seqList [
             loadAtomTo ctx a Reg.RAX
             loadAtomTo ctx b Reg.RCX
