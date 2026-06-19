@@ -498,7 +498,7 @@ let private tryFreshAggregateProjectionSlot aliases elems prim args =
         tryConstNonNegativeSlot elems 0L
         |> Option.map (fun slot -> aggregate, slot)
     | LBuiltin ("fsharp_compact_field_get" | "fsharp_compact_field_get_smi" | "fsharp_private_field_get_smi" | "fsharp_private_field_get_smi_unchecked" | "fsharp_private_immutable_field_get" | "fsharp_private_immutable_field_get_smi"), [LVar aggregate; LConst index]
-    | LBuiltin "arr_get_index", [LVar aggregate; LConst index] when Set.contains aggregate aliases ->
+    | LBuiltin ("arr_get_index" | "fsharp_array_get_index" | "fsharp_array_get_index_raw" | "fsharp_array_get_index_raw_unchecked"), [LVar aggregate; LConst index] when Set.contains aggregate aliases ->
         tryConstNonNegativeSlot elems index
         |> Option.map (fun slot -> aggregate, slot)
     | _ ->
@@ -507,6 +507,7 @@ let private tryFreshAggregateProjectionSlot aliases elems prim args =
 let private tryFreshAggregateLengthRead aliases prim args =
     match prim, args with
     | LBuiltin "arr_len_smi", [LVar aggregate] when Set.contains aggregate aliases -> Some aggregate
+    | LBuiltin "fsharp_array_len_smi", [LVar aggregate] when Set.contains aggregate aliases -> Some aggregate
     | _ -> None
 
 let private aggregatePlanIsLinearSafe elems plan =
@@ -1050,9 +1051,11 @@ let rec private linearInlineHaltCount expr =
 let private isLinearInlinePureBuiltin =
     function
     | "arr_get_index"
+    | "fsharp_array_get_index"
     | "fsharp_array_get_index_raw"
     | "fsharp_array_get_index_raw_unchecked"
     | "arr_len_smi"
+    | "fsharp_array_len_smi"
     | "fsharp_list_head"
     | "fsharp_list_tail"
     | "fsharp_union_tag"
@@ -1497,9 +1500,11 @@ let private compactFieldForwardPreservesFacts prim =
     | LIntrinsic _ -> true
     | LBuiltin name ->
         name = "arr_get_index"
+        || name = "fsharp_array_get_index"
         || name = "fsharp_array_get_index_raw"
         || name = "fsharp_array_get_index_raw_unchecked"
         || name = "arr_len_smi"
+        || name = "fsharp_array_len_smi"
         || name = "fsharp_list_head"
         || name = "fsharp_list_tail"
         || name = "fsharp_union_tag"

@@ -776,6 +776,11 @@ let private directCompareBranchEnabled () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
+let private directCompareBranchW32Enabled () =
+    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_DIRECT_COMPARE_BRANCH_W32") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
 let private directPrimBranchEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_DIRECT_PRIM_BRANCH") with
     | "0" | "false" | "FALSE" -> false
@@ -2677,7 +2682,7 @@ type private BranchTest =
     | BranchRawBool of Atom
     | BranchRaxJsBool
     | BranchRaxScalarBool
-    | BranchIntCmp64 of unsignedCmp: bool * cmpOp: CmpOp * left: Atom * right: Atom
+    | BranchIntCmp of width: Width * unsignedCmp: bool * cmpOp: CmpOp * left: Atom * right: Atom
     | BranchAsciiPredicate of name: string * value: Atom
     | BranchFSharpStringLitPredicate of name: string * value: Atom * length: int64 * chars: int list
 
@@ -2770,24 +2775,46 @@ let private tryDirectBranchTest primop args =
         tryLiteralStringPredicateArgs length charAtoms
         |> Option.map (fun chars -> BranchFSharpStringLitPredicate(name, value, length, chars))
     | LowOp(ICmp(W64, cmpOp)), [left; right] when directCompareBranchEnabled() ->
-        Some(BranchIntCmp64(false, cmpOp, left, right))
+        Some(BranchIntCmp(W64, false, cmpOp, left, right))
     | LowOp(ICmpU(W64, cmpOp)), [left; right] when directCompareBranchEnabled() ->
-        Some(BranchIntCmp64(true, cmpOp, left, right))
+        Some(BranchIntCmp(W64, true, cmpOp, left, right))
+    | LowOp(ICmp(W32, cmpOp)), [left; right]
+        when directCompareBranchEnabled() && directCompareBranchW32Enabled() ->
+        Some(BranchIntCmp(W32, false, cmpOp, left, right))
+    | LowOp(ICmpU(W32, cmpOp)), [left; right]
+        when directCompareBranchEnabled() && directCompareBranchW32Enabled() ->
+        Some(BranchIntCmp(W32, true, cmpOp, left, right))
     | _ ->
         None
 
-let private cmpBranchCondition unsignedCmp cmpOp thenLabel elseLabel =
+let private cmpBranchCondition width unsignedCmp cmpOp thenLabel elseLabel =
+    let eq, neq, lt, gt, ult, ugt =
+        match width with
+        | W32 ->
+            Cond.CEqual32(Reg.RAX, Reg.RCX),
+            Cond.CNotEqual32(Reg.RAX, Reg.RCX),
+            Cond.CLess32(Reg.RAX, Reg.RCX),
+            Cond.CGreater32(Reg.RAX, Reg.RCX),
+            Cond.CBelow32(Reg.RAX, Reg.RCX),
+            Cond.CAbove32(Reg.RAX, Reg.RCX)
+        | _ ->
+            Cond.CEqual(Reg.RAX, Reg.RCX),
+            Cond.CNotEqual(Reg.RAX, Reg.RCX),
+            Cond.CLess(Reg.RAX, Reg.RCX),
+            Cond.CGreater(Reg.RAX, Reg.RCX),
+            Cond.CBelow(Reg.RAX, Reg.RCX),
+            Cond.CAbove(Reg.RAX, Reg.RCX)
     match unsignedCmp, cmpOp with
-    | _, Eq -> Cond.CEqual(Reg.RAX, Reg.RCX), thenLabel, elseLabel
-    | _, Ne -> Cond.CNotEqual(Reg.RAX, Reg.RCX), thenLabel, elseLabel
-    | false, Lt -> Cond.CLess(Reg.RAX, Reg.RCX), thenLabel, elseLabel
-    | false, Gt -> Cond.CGreater(Reg.RAX, Reg.RCX), thenLabel, elseLabel
-    | false, Le -> Cond.CGreater(Reg.RAX, Reg.RCX), elseLabel, thenLabel
-    | false, Ge -> Cond.CLess(Reg.RAX, Reg.RCX), elseLabel, thenLabel
-    | true, Lt -> Cond.CBelow(Reg.RAX, Reg.RCX), thenLabel, elseLabel
-    | true, Gt -> Cond.CAbove(Reg.RAX, Reg.RCX), thenLabel, elseLabel
-    | true, Le -> Cond.CAbove(Reg.RAX, Reg.RCX), elseLabel, thenLabel
-    | true, Ge -> Cond.CBelow(Reg.RAX, Reg.RCX), elseLabel, thenLabel
+    | _, Eq -> eq, thenLabel, elseLabel
+    | _, Ne -> neq, thenLabel, elseLabel
+    | false, Lt -> lt, thenLabel, elseLabel
+    | false, Gt -> gt, thenLabel, elseLabel
+    | false, Le -> gt, elseLabel, thenLabel
+    | false, Ge -> lt, elseLabel, thenLabel
+    | true, Lt -> ult, thenLabel, elseLabel
+    | true, Gt -> ugt, thenLabel, elseLabel
+    | true, Le -> ugt, elseLabel, thenLabel
+    | true, Ge -> ult, elseLabel, thenLabel
 
 let private tryCmpImm32 (n: int64) =
     if n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue then
@@ -2821,15 +2848,15 @@ let private cmpBranchConditionLeftImm unsignedCmp cmpOp reg imm thenLabel elseLa
     | true, Le -> Cond.CBelowImm32(reg, imm), elseLabel, thenLabel
     | true, Ge -> Cond.CAboveImm32(reg, imm), elseLabel, thenLabel
 
-let private tryCmpBranchImmediate unsignedCmp cmpOp left right thenLabel elseLabel =
-    match left, right with
-    | atom, Lit n ->
+let private tryCmpBranchImmediate width unsignedCmp cmpOp left right thenLabel elseLabel =
+    match width, left, right with
+    | W64, atom, Lit n ->
         tryCmpImm32 n
         |> Option.map (fun imm ->
             let cond, trueLabel, falseLabel =
                 cmpBranchConditionImm unsignedCmp cmpOp Reg.RAX imm thenLabel elseLabel
             atom, cond, trueLabel, falseLabel)
-    | Lit n, atom ->
+    | W64, Lit n, atom ->
         tryCmpImm32 n
         |> Option.map (fun imm ->
             let cond, trueLabel, falseLabel =
@@ -2932,15 +2959,15 @@ let private genBranchTest ctx test thenLabel elseLabel =
         ]
     | BranchRaxScalarBool ->
         Br(Cond.CZero Reg.RAX, elseLabel, thenLabel)
-    | BranchIntCmp64(unsignedCmp, cmpOp, left, right) ->
-        match tryCmpBranchImmediate unsignedCmp cmpOp left right thenLabel elseLabel with
+    | BranchIntCmp(width, unsignedCmp, cmpOp, left, right) ->
+        match tryCmpBranchImmediate width unsignedCmp cmpOp left right thenLabel elseLabel with
         | Some(load, cond, trueLabel, falseLabel) ->
             seqList [
                 loadAtomTo ctx load Reg.RAX
                 Br(cond, trueLabel, falseLabel)
             ]
         | None ->
-            let cond, trueLabel, falseLabel = cmpBranchCondition unsignedCmp cmpOp thenLabel elseLabel
+            let cond, trueLabel, falseLabel = cmpBranchCondition width unsignedCmp cmpOp thenLabel elseLabel
             seqList [
                 loadAtomTo ctx left Reg.RAX
                 loadAtomTo ctx right Reg.RCX
@@ -11470,8 +11497,8 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
         jitTerm cfg block (CJcc(Cond.CEqualImm32(Reg.RAX, 4), elseBlock, thenBlock))
     | BranchRaxScalarBool ->
         jitTerm cfg block (CJcc(Cond.CZero Reg.RAX, elseBlock, thenBlock))
-    | BranchIntCmp64(unsignedCmp, cmpOp, left, right) ->
-        match tryCmpBranchImmediate unsignedCmp cmpOp left right thenBlock elseBlock with
+    | BranchIntCmp(width, unsignedCmp, cmpOp, left, right) ->
+        match tryCmpBranchImmediate width unsignedCmp cmpOp left right thenBlock elseBlock with
         | Some(load, cond, trueBlock, falseBlock) ->
             let mutable cur = block
             cur <- jitFlattenS cfg cur (loadAtomTo ctx load Reg.RAX)
@@ -11480,7 +11507,7 @@ let private jitEmitBranchTest (ctx: AllocCtx) (cfg: JitCfg) (block: int) test th
             let mutable cur = block
             cur <- jitFlattenS cfg cur (loadAtomTo ctx left Reg.RAX)
             cur <- jitFlattenS cfg cur (loadAtomTo ctx right Reg.RCX)
-            let cond, trueBlock, falseBlock = cmpBranchCondition unsignedCmp cmpOp thenBlock elseBlock
+            let cond, trueBlock, falseBlock = cmpBranchCondition width unsignedCmp cmpOp thenBlock elseBlock
             jitTerm cfg cur (CJcc(cond, trueBlock, falseBlock))
     | BranchAsciiPredicate(name, value) ->
         let mutable cur = block

@@ -24,6 +24,14 @@ type X64Backend() =
             | CEqual(a, b) | CNotEqual(a, b) | CLess(a, b) | CGreater(a, b) | CBelow(a, b) | CAbove(a, b) ->
                 // cmp a, b
                 bytes.AddRange(X64.cmpRegReg a b)
+            | CEqual32(a, b)
+            | CNotEqual32(a, b)
+            | CLess32(a, b)
+            | CGreater32(a, b)
+            | CBelow32(a, b)
+            | CAbove32(a, b) ->
+                // cmp r32, r32
+                bytes.AddRange(X64.cmpRegReg32 a b)
             | CEqualImm32(r, imm)
             | CNotEqualImm32(r, imm)
             | CLessImm32(r, imm)
@@ -46,6 +54,12 @@ type X64Backend() =
                 | CGreater _ -> 0x8Fuy   // jg (signed)
                 | CBelow _ -> 0x82uy     // jb (unsigned)
                 | CAbove _ -> 0x87uy     // ja (unsigned)
+                | CEqual32 _ -> 0x84uy
+                | CNotEqual32 _ -> 0x85uy
+                | CLess32 _ -> 0x8Cuy
+                | CGreater32 _ -> 0x8Fuy
+                | CBelow32 _ -> 0x82uy
+                | CAbove32 _ -> 0x87uy
                 | CEqualImm32 _ -> 0x84uy
                 | CNotEqualImm32 _ -> 0x85uy
                 | CLessImm32 _ -> 0x8Cuy
@@ -70,6 +84,12 @@ type X64Backend() =
                 | CGreater _ -> 0x7Fuy
                 | CBelow _ -> 0x72uy
                 | CAbove _ -> 0x77uy
+                | CEqual32 _ -> 0x74uy
+                | CNotEqual32 _ -> 0x75uy
+                | CLess32 _ -> 0x7Cuy
+                | CGreater32 _ -> 0x7Fuy
+                | CBelow32 _ -> 0x72uy
+                | CAbove32 _ -> 0x77uy
                 | CEqualImm32 _ -> 0x74uy
                 | CNotEqualImm32 _ -> 0x75uy
                 | CLessImm32 _ -> 0x7Cuy

@@ -13,6 +13,12 @@ type Cond =
     | CGreater of Reg * Reg
     | CBelow of Reg * Reg   // reg1 < reg2 (unsigned)
     | CAbove of Reg * Reg   // reg1 > reg2 (unsigned)
+    | CEqual32 of Reg * Reg
+    | CNotEqual32 of Reg * Reg
+    | CLess32 of Reg * Reg
+    | CGreater32 of Reg * Reg
+    | CBelow32 of Reg * Reg
+    | CAbove32 of Reg * Reg
     | CEqualImm32 of Reg * int32
     | CNotEqualImm32 of Reg * int32
     | CLessImm32 of Reg * int32

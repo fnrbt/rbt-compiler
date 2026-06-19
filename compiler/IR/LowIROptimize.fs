@@ -303,9 +303,11 @@ let private pureCseBuiltin (name: string) =
     | name when name.StartsWith(fsharpStaticStringStringMapTryFindPrefix, System.StringComparison.Ordinal) -> true
     | name when isFSharpCharPredicateBuiltinName name -> true
     | "arr_get_index"
+    | "fsharp_array_get_index"
     | "fsharp_array_get_index_raw"
     | "fsharp_array_get_index_raw_unchecked"
     | "arr_len_smi"
+    | "fsharp_array_len_smi"
     | "fsharp_list_head"
     | "fsharp_list_tail"
     | "fsharp_union_tag"
@@ -338,6 +340,9 @@ let private pureCseBuiltin (name: string) =
     | _ -> false
 
 let private isFSharpImmutableFieldGetBuiltinName = function
+    | "fsharp_array_get_index"
+    | "fsharp_array_get_index_raw"
+    | "fsharp_array_get_index_raw_unchecked"
     | "fsharp_private_immutable_field_get"
     | "fsharp_private_immutable_field_get_unchecked"
     | "fsharp_private_immutable_field_get_raw"
