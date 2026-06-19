@@ -427,6 +427,71 @@ let private atomsEqual a b =
     | Vreg x, Vreg y -> x = y
     | _ -> false
 
+let private evalCmp op a b =
+    match op with
+    | Eq -> a = b
+    | Ne -> a <> b
+    | Lt -> a < b
+    | Le -> a <= b
+    | Gt -> a > b
+    | Ge -> a >= b
+
+let private tryInt32 value =
+    if value >= int64 System.Int32.MinValue && value <= int64 System.Int32.MaxValue then
+        Some(int32 value)
+    else
+        None
+
+let private tryEvalLiteralLowOp op args =
+    let boolLit value = if value then 1L else 0L
+    let tryW32Binary f a b =
+        match tryInt32 a, tryInt32 b with
+        | Some a', Some b' ->
+            let result = int64 (f a' b')
+            if result >= int64 System.Int32.MinValue && result <= int64 System.Int32.MaxValue then
+                Some result
+            else
+                None
+        | _ ->
+            None
+    match op, args with
+    | IAdd W64, [Lit a; Lit b] -> Some(a + b)
+    | ISub W64, [Lit a; Lit b] -> Some(a - b)
+    | IMul W64, [Lit a; Lit b] -> Some(a * b)
+    | IAnd W64, [Lit a; Lit b] -> Some(a &&& b)
+    | IOr W64, [Lit a; Lit b] -> Some(a ||| b)
+    | IXor W64, [Lit a; Lit b] -> Some(a ^^^ b)
+    | IShl W64, [Lit a; Lit b] when b >= 0L && b < 64L -> Some(a <<< int b)
+    | IShr W64, [Lit a; Lit b] when b >= 0L && b < 64L -> Some(a >>> int b)
+    | IShrU W64, [Lit a; Lit b] when b >= 0L && b < 64L -> Some(int64 (uint64 a >>> int b))
+    | ICmp(W64, cmp), [Lit a; Lit b] -> Some(boolLit (evalCmp cmp a b))
+    | ICmpU(W64, cmp), [Lit a; Lit b] -> Some(boolLit (evalCmp cmp (uint64 a) (uint64 b)))
+
+    | IAdd W32, [Lit a; Lit b] -> tryW32Binary (+) a b
+    | ISub W32, [Lit a; Lit b] -> tryW32Binary (-) a b
+    | IMul W32, [Lit a; Lit b] -> tryW32Binary (*) a b
+    | IAnd W32, [Lit a; Lit b] -> tryW32Binary (&&&) a b
+    | IOr W32, [Lit a; Lit b] -> tryW32Binary (|||) a b
+    | IXor W32, [Lit a; Lit b] -> tryW32Binary (^^^) a b
+    | IShl W32, [Lit a; Lit b] when b >= 0L && b < 32L ->
+        tryInt32 a |> Option.map (fun a' -> int64 (a' <<< int b))
+    | IShr W32, [Lit a; Lit b] when b >= 0L && b < 32L ->
+        tryInt32 a |> Option.map (fun a' -> int64 (a' >>> int b))
+    | IShrU W32, [Lit a; Lit b] when b >= 0L && b < 32L ->
+        match tryInt32 a with
+        | Some a' -> Some(int64 (uint32 a' >>> int b))
+        | None -> None
+    | ICmp(W32, cmp), [Lit a; Lit b] ->
+        match tryInt32 a, tryInt32 b with
+        | Some a', Some b' -> Some(boolLit (evalCmp cmp a' b'))
+        | _ -> None
+    | ICmpU(W32, cmp), [Lit a; Lit b] ->
+        match tryInt32 a, tryInt32 b with
+        | Some a', Some b' -> Some(boolLit (evalCmp cmp (uint32 a') (uint32 b')))
+        | _ -> None
+    | _ ->
+        None
+
 let private tryTaggedSmiDelta op left right =
     match op, left, right with
     | IAdd W64, Vreg raw, Lit delta
@@ -2435,11 +2500,29 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 LetAtom(v, atom, body'), Set.union (atomUses atom) (Set.remove v bodyFree)
         | LetPrim(v, prim, args, body) ->
             let body', bodyFree = go body
-            if purePrimDce && bindingIsDead v bodyFree && purePrimitiveCanDrop prim then
-                stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
-                body', bodyFree
-            else
-                LetPrim(v, prim, args, body'), Set.union (atomsUse args) (Set.remove v bodyFree)
+            match prim with
+            | LowOp op ->
+                match tryEvalLiteralLowOp op args with
+                | Some lit ->
+                    if not (isProtected v) then
+                        substituteVReg v (Lit lit) body' |> go
+                    elif bindingIsDead v bodyFree then
+                        stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
+                        body', bodyFree
+                    else
+                        LetAtom(v, Lit lit, body'), Set.remove v bodyFree
+                | None ->
+                    if purePrimDce && bindingIsDead v bodyFree && purePrimitiveCanDrop prim then
+                        stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
+                        body', bodyFree
+                    else
+                        LetPrim(v, prim, args, body'), Set.union (atomsUse args) (Set.remove v bodyFree)
+            | _ ->
+                if purePrimDce && bindingIsDead v bodyFree && purePrimitiveCanDrop prim then
+                    stats <- { stats with PrimitiveBindingsRemoved = stats.PrimitiveBindingsRemoved + 1L }
+                    body', bodyFree
+                else
+                    LetPrim(v, prim, args, body'), Set.union (atomsUse args) (Set.remove v bodyFree)
         | LetPtrAdd(v, ptr, offset, body) ->
             let body', bodyFree = go body
             if bindingIsDead v bodyFree then
