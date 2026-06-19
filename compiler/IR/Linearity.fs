@@ -1050,6 +1050,8 @@ let rec private linearInlineHaltCount expr =
 let private isLinearInlinePureBuiltin =
     function
     | "arr_get_index"
+    | "fsharp_array_get_index_raw"
+    | "fsharp_array_get_index_raw_unchecked"
     | "arr_len_smi"
     | "fsharp_list_head"
     | "fsharp_list_tail"
@@ -1495,6 +1497,8 @@ let private compactFieldForwardPreservesFacts prim =
     | LIntrinsic _ -> true
     | LBuiltin name ->
         name = "arr_get_index"
+        || name = "fsharp_array_get_index_raw"
+        || name = "fsharp_array_get_index_raw_unchecked"
         || name = "arr_len_smi"
         || name = "fsharp_list_head"
         || name = "fsharp_list_tail"

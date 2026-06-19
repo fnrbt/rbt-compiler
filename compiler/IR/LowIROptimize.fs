@@ -303,6 +303,8 @@ let private pureCseBuiltin (name: string) =
     | name when name.StartsWith(fsharpStaticStringStringMapTryFindPrefix, System.StringComparison.Ordinal) -> true
     | name when isFSharpCharPredicateBuiltinName name -> true
     | "arr_get_index"
+    | "fsharp_array_get_index_raw"
+    | "fsharp_array_get_index_raw_unchecked"
     | "arr_len_smi"
     | "fsharp_list_head"
     | "fsharp_list_tail"
