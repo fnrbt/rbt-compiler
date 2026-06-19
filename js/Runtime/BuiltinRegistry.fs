@@ -4544,7 +4544,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if load8i absA = 0L then fa <- Num.bits absA
             elif a = 5 then
                 fa <- FloatI.fromInt 1L
-            elif a = 4 || a = 2 then
+            elif a = 0 || a = 4 || a = 2 then
                 fa <- FloatI.fromInt 0L
             if tagB = 1 then
                 fb <- FloatI.fromInt (int64 (decodeSmi b))
@@ -4553,7 +4553,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if load8i absB = 0L then fb <- Num.bits absB
             elif b = 5 then
                 fb <- FloatI.fromInt 1L
-            elif b = 4 || b = 2 then
+            elif b = 0 || b = 4 || b = 2 then
                 fb <- FloatI.fromInt 0L
             let resultBits =
                 if op = 0L then FloatI.add fa fb
@@ -4583,7 +4583,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if load8i absA = 0L then fa <- Num.bits absA
             elif a = 5 then
                 fa <- FloatI.fromInt 1L
-            elif a = 4 || a = 2 then
+            elif a = 0 || a = 4 || a = 2 then
                 fa <- FloatI.fromInt 0L
             if tagB = 1 then
                 fb <- FloatI.fromInt (int64 (decodeSmi b))
@@ -4592,14 +4592,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if load8i absB = 0L then fb <- Num.bits absB
             elif b = 5 then
                 fb <- FloatI.fromInt 1L
-            elif b = 4 || b = 2 then
+            elif b = 0 || b = 4 || b = 2 then
                 fb <- FloatI.fromInt 0L
             let expA = (fa >>> 52) &&& 0x7FFL
             let manA = fa &&& 0x000FFFFFFFFFFFFFL
             let expB = (fb >>> 52) &&& 0x7FFL
             let manB = fb &&& 0x000FFFFFFFFFFFFFL
             if (expA = 0x7FFL && manA <> 0L) || (expB = 0x7FFL && manB <> 0L) then
-                0L
+                if op = 5L then 1L else 0L
             else
                 let cmp = FloatI.cmp fa fb
                 if op = 0L then
@@ -4608,6 +4608,12 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     if cmp <= 0L then 1L else 0L
                 elif op = 2L then
                     if cmp > 0L then 1L else 0L
+                elif op = 3L then
+                    if cmp >= 0L then 1L else 0L
+                elif op = 4L then
+                    if cmp = 0L then 1L else 0L
+                elif op = 5L then
+                    if cmp <> 0L then 1L else 0L
                 else
                     if cmp >= 0L then 1L else 0L
         @>
@@ -10288,6 +10294,297 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // the modern browser path free of managed JS value decoding.
         define "unicode_normalize" <@ fun (str: Val) (_form: Val) ->
             str
+        @>
+
+        defineBuiltins <@
+            let fcs_ucd_find_table (tagValue: int64) =
+                let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
+                let tableCount = load8i (ucdBase + 7L)
+                let mutable i = 0L
+                let mutable found = 0L
+                while i < tableCount do
+                    let dirOff = 8L + i * 12L
+                    if int64 (load32i (ucdBase + dirOff)) = tagValue then
+                        found <- int64 (load32i (ucdBase + dirOff + 4L))
+                        i <- tableCount
+                    i <- i + 1L
+                found
+
+            let fcs_ucd_lookup2_table (tagValue: int64) (codePoint: int64) =
+                let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
+                let tableOff = fcs_ucd_find_table tagValue
+                let blockShift = load8i (ucdBase + tableOff)
+                let stage1Len = load16i (ucdBase + tableOff + 1L)
+                let defaultBlk = load16i (ucdBase + tableOff + 8L)
+                let stage1Off = tableOff + 10L
+                let stage2Off = stage1Off + stage1Len * 2L
+                let s1idx = codePoint >>> (int32 blockShift)
+                let blockIdx =
+                    if s1idx < stage1Len then load16i (ucdBase + stage1Off + s1idx * 2L)
+                    else defaultBlk
+                let idx = blockIdx + (codePoint &&& ((1L <<< (int32 blockShift)) - 1L))
+                load16i (ucdBase + stage2Off + idx * 2L)
+
+            let fcs_ucd_lookup4_table (tagValue: int64) (codePoint: int64) =
+                let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
+                let tableOff = fcs_ucd_find_table tagValue
+                let blockShift = load8i (ucdBase + tableOff)
+                let stage1Len = load16i (ucdBase + tableOff + 1L)
+                let defaultBlk = load16i (ucdBase + tableOff + 8L)
+                let stage1Off = tableOff + 10L
+                let stage2Off = stage1Off + stage1Len * 2L
+                let s1idx = codePoint >>> (int32 blockShift)
+                let blockIdx =
+                    if s1idx < stage1Len then load16i (ucdBase + stage1Off + s1idx * 2L)
+                    else defaultBlk
+                let idx = blockIdx + (codePoint &&& ((1L <<< (int32 blockShift)) - 1L))
+                signExtend32 (int64 (load32i (ucdBase + stage2Off + idx * 4L)))
+
+            let fcs_ucd_binary_search (tagValue: int64) (codePoint: int64) =
+                let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
+                let tableOff = fcs_ucd_find_table tagValue
+                let count = int64 (load32i (ucdBase + tableOff))
+                let entriesOff = tableOff + 4L
+                let mutable lo = 0L
+                let mutable hi = count - 1L
+                let mutable result = codePoint
+                while lo <= hi do
+                    let mid = lo + (hi - lo) / 2L
+                    let entryOff = entriesOff + mid * 8L
+                    let midCp = signExtend32 (int64 (load32i (ucdBase + entryOff)))
+                    if midCp = codePoint then
+                        result <- signExtend32 (int64 (load32i (ucdBase + entryOff + 4L)))
+                        lo <- hi + 1L
+                    elif midCp < codePoint then
+                        lo <- mid + 1L
+                    else
+                        hi <- mid - 1L
+                result
+
+            let fcs_ucd_empty_int_array (_dummy: int64) =
+                let a = allocPtr()
+                store32i a (int32 (10L ||| (0x42L <<< 8) ||| (1L <<< 16))) |> ignore
+                store32i (a + 4L) 0 |> ignore
+                allocPtrSet (a + 8L) |> ignore
+                int32 (a - heapBase())
+
+            let fcs_ucd_alloc_decomposition_array (ucdBase: int64) (poolOff: int64) (pOff: int64) (pLen: int64) =
+                let a = allocPtr()
+                let header = int32 (10L ||| (0x42L <<< 8) ||| ((pLen + 1L) <<< 16))
+                store32i a header |> ignore
+                store32i (a + 4L) 0 |> ignore
+                let mutable i = 0L
+                while i < pLen do
+                    store32i (a + 8L + i * 4L) (load32i (ucdBase + poolOff + (pOff + i) * 4L)) |> ignore
+                    i <- i + 1L
+                let total = 8L + pLen * 4L
+                let aligned = (total + 7L) &&& ~~~7L
+                allocPtrSet (a + aligned) |> ignore
+                int32 (a - heapBase())
+
+            let fcs_ucd_lookup_decomposition (tagValue: int64) (codePoint: int64) =
+                let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
+                let tableOff = fcs_ucd_find_table tagValue
+                let count = int64 (load32i (ucdBase + tableOff))
+                let entriesOff = tableOff + 4L
+                let poolOff = entriesOff + count * 8L
+                let mutable lo = 0L
+                let mutable hi = count - 1L
+                let mutable result = 0
+                while lo <= hi do
+                    let mid = lo + (hi - lo) / 2L
+                    let entryOff = entriesOff + mid * 8L
+                    let midCp = signExtend32 (int64 (load32i (ucdBase + entryOff)))
+                    if midCp = codePoint then
+                        let pOff = load16i (ucdBase + entryOff + 4L)
+                        let pLen = load16i (ucdBase + entryOff + 6L)
+                        result <- fcs_ucd_alloc_decomposition_array ucdBase poolOff pOff pLen
+                        lo <- hi + 1L
+                    elif midCp < codePoint then
+                        lo <- mid + 1L
+                    else
+                        hi <- mid - 1L
+                if result = 0 then fcs_ucd_empty_int_array 0L else result
+
+            let fcs_ucd_lookup_composition (tagValue: int64) (starter: int64) (combining: int64) =
+                let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
+                let tableOff = fcs_ucd_find_table tagValue
+                let count = int64 (load32i (ucdBase + tableOff))
+                let entriesOff = tableOff + 4L
+                let key1 =
+                    ((starter >>> 16) &&& 0xFFFFL)
+                    ||| (((combining >>> 16) &&& 0xFFFFL) <<< 16)
+                let key2 =
+                    (starter &&& 0xFFFFL)
+                    ||| ((combining &&& 0xFFFFL) <<< 16)
+                let mutable lo = 0L
+                let mutable hi = count - 1L
+                let mutable result = -1L
+                while lo <= hi do
+                    let mid = lo + (hi - lo) / 2L
+                    let entryOff = entriesOff + mid * 12L
+                    let mk1 = int64 (load32i (ucdBase + entryOff))
+                    let mk2 = int64 (load32i (ucdBase + entryOff + 4L))
+                    if mk1 = key1 && mk2 = key2 then
+                        result <- signExtend32 (int64 (load32i (ucdBase + entryOff + 8L)))
+                        lo <- hi + 1L
+                    elif mk1 < key1 || (mk1 = key1 && mk2 < key2) then
+                        lo <- mid + 1L
+                    else
+                        hi <- mid - 1L
+                result
+
+            let fcs_ucd_lookup2_has_bit (tagValue: int64) (mask: int64) (codePoint: int64) =
+                if (fcs_ucd_lookup2_table tagValue codePoint &&& mask) <> 0L then 1L else 0L
+
+            let fcs_ucd_general_category (codePoint: int64) =
+                fcs_ucd_lookup4_table 1163022147L codePoint &&& 0x1FL
+
+            let fcs_ucd_bidi_class (codePoint: int64) =
+                (fcs_ucd_lookup4_table 1163022147L codePoint >>> 5) &&& 0x1FL
+
+            let fcs_ucd_canonical_combining_class (codePoint: int64) =
+                (fcs_ucd_lookup4_table 1163022147L codePoint >>> 10) &&& 0xFFL
+
+            let fcs_ucd_bidi_paired_bracket_type (codePoint: int64) =
+                (fcs_ucd_lookup4_table 1163022147L codePoint >>> 18) &&& 0x3L
+
+            let fcs_ucd_script (codePoint: int64) =
+                fcs_ucd_lookup2_table 1414546259L codePoint
+
+            let fcs_ucd_joining_type (codePoint: int64) =
+                fcs_ucd_lookup4_table 1346455635L codePoint &&& 0x7L
+
+            let fcs_ucd_joining_group (codePoint: int64) =
+                (fcs_ucd_lookup4_table 1346455635L codePoint >>> 3) &&& 0x3FL
+
+            let fcs_ucd_indic_syllabic_category (codePoint: int64) =
+                (fcs_ucd_lookup4_table 1346455635L codePoint >>> 9) &&& 0x3FL
+
+            let fcs_ucd_indic_positional_category (codePoint: int64) =
+                (fcs_ucd_lookup4_table 1346455635L codePoint >>> 15) &&& 0xFL
+
+            let fcs_ucd_grapheme_cluster_break (codePoint: int64) =
+                fcs_ucd_lookup2_table 1262834242L codePoint &&& 0xFL
+
+            let fcs_ucd_word_break (codePoint: int64) =
+                (fcs_ucd_lookup2_table 1262834242L codePoint >>> 4) &&& 0x1FL
+
+            let fcs_ucd_sentence_break (codePoint: int64) =
+                (fcs_ucd_lookup2_table 1262834242L codePoint >>> 9) &&& 0xFL
+
+            let fcs_ucd_line_break (codePoint: int64) =
+                fcs_ucd_lookup2_table 1162758476L codePoint &&& 0x3FL
+
+            let fcs_ucd_east_asian_width (codePoint: int64) =
+                (fcs_ucd_lookup2_table 1162758476L codePoint >>> 6) &&& 0x7L
+
+            let fcs_ucd_vertical_orientation (codePoint: int64) =
+                (fcs_ucd_lookup2_table 1162758476L codePoint >>> 9) &&& 0x3L
+
+            let fcs_ucd_is_emoji (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1195461702L 0x1L codePoint
+
+            let fcs_ucd_is_emoji_presentation (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1195461702L 0x2L codePoint
+
+            let fcs_ucd_is_emoji_modifier (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1195461702L 0x4L codePoint
+
+            let fcs_ucd_is_emoji_modifier_base (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1195461702L 0x8L codePoint
+
+            let fcs_ucd_is_emoji_component (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1195461702L 0x10L codePoint
+
+            let fcs_ucd_is_extended_pictographic (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1195461702L 0x20L codePoint
+
+            let fcs_ucd_nfc_quick_check (codePoint: int64) =
+                (fcs_ucd_lookup2_table 1195461702L codePoint >>> 6) &&& 0x3L
+
+            let fcs_ucd_nfd_quick_check (codePoint: int64) =
+                (fcs_ucd_lookup2_table 1195461702L codePoint >>> 8) &&& 0x3L
+
+            let fcs_ucd_nfkc_quick_check (codePoint: int64) =
+                (fcs_ucd_lookup2_table 1195461702L codePoint >>> 10) &&& 0x3L
+
+            let fcs_ucd_nfkd_quick_check (codePoint: int64) =
+                (fcs_ucd_lookup2_table 1195461702L codePoint >>> 12) &&& 0x3L
+
+            let fcs_ucd_is_alphabetic (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0001L codePoint
+
+            let fcs_ucd_is_white_space (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0002L codePoint
+
+            let fcs_ucd_is_default_ignorable (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0004L codePoint
+
+            let fcs_ucd_is_grapheme_base (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0008L codePoint
+
+            let fcs_ucd_is_grapheme_extend (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0010L codePoint
+
+            let fcs_ucd_is_bidi_control (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0020L codePoint
+
+            let fcs_ucd_is_join_control (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0040L codePoint
+
+            let fcs_ucd_is_id_start (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0080L codePoint
+
+            let fcs_ucd_is_id_continue (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0100L codePoint
+
+            let fcs_ucd_is_xid_start (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0200L codePoint
+
+            let fcs_ucd_is_xid_continue (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0400L codePoint
+
+            let fcs_ucd_is_math (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x0800L codePoint
+
+            let fcs_ucd_is_uppercase (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x1000L codePoint
+
+            let fcs_ucd_is_lowercase (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x2000L codePoint
+
+            let fcs_ucd_is_noncharacter (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x4000L codePoint
+
+            let fcs_ucd_is_variation_selector (codePoint: int64) =
+                fcs_ucd_lookup2_has_bit 1347571778L 0x8000L codePoint
+
+            let fcs_ucd_bidi_paired_bracket (codePoint: int64) =
+                fcs_ucd_binary_search 1414222402L codePoint
+
+            let fcs_ucd_bidi_mirroring_glyph (codePoint: int64) =
+                fcs_ucd_binary_search 1381124429L codePoint
+
+            let fcs_ucd_canonical_decomposition (codePoint: int64) =
+                fcs_ucd_lookup_decomposition 1347240772L codePoint
+
+            let fcs_ucd_compatibility_decomposition (codePoint: int64) =
+                fcs_ucd_lookup_decomposition 1296254019L codePoint
+
+            let fcs_ucd_canonical_compose (starter: int64) (combining: int64) =
+                fcs_ucd_lookup_composition 1347243843L starter combining
+
+            let fcs_ucd_simple_uppercase (codePoint: int64) =
+                fcs_ucd_binary_search 1380996419L codePoint
+
+            let fcs_ucd_simple_lowercase (codePoint: int64) =
+                fcs_ucd_binary_search 1381452867L codePoint
+
+            let fcs_ucd_simple_titlecase (codePoint: int64) =
+                fcs_ucd_binary_search 1280595011L codePoint
+
+            fcs_ucd_simple_titlecase
         @>
 
         // =========================================================================

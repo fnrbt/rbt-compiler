@@ -228,6 +228,7 @@ let private isFSharpAggregateConstructorName (name: string) =
 let builtinSemanticDomain (name: string) =
     match name with
     | _ when hasPrefix "fsharp_" name -> FSharpSemantics
+    | _ when hasPrefix "fcs_ucd_" name -> FSharpSemantics
     | _ when isFSharpAggregateConstructorName name -> FSharpSemantics
     | "NewArray"
     | "ArrayGet"

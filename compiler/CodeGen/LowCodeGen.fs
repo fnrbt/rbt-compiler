@@ -343,7 +343,12 @@ let mutable private diagLocalRaRegReuses = 0
 let mutable private diagLocalRaStackReuses = 0
 
 let private insertFreeReg (ctx: AllocCtx) (reg: Reg) =
-    if List.contains reg allocatableRegs && not (List.contains reg ctx.FreeRegs) then
+    let reusable =
+        match reg with
+        | Reg.R8 | Reg.R9
+        | Reg.RSI | Reg.RDI | Reg.R13 -> false
+        | _ -> true
+    if reusable && List.contains reg allocatableRegs && not (List.contains reg ctx.FreeRegs) then
         ctx.FreeRegs <-
             reg :: ctx.FreeRegs
             |> List.sortBy (fun r ->
@@ -5436,6 +5441,17 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx b Reg.RCX
             Instr(imulRegReg Reg.RAX Reg.RCX)
         ]
+    | LowOp(IDiv W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            LabelBlock [
+                ("idiv32_chk", Br(Cond.CZero(Reg.RCX), "idiv32_zero", "idiv32_ok"))
+                ("idiv32_zero", seqList [Instr(X64.xorRegReg Reg.RAX Reg.RAX); Goto("idiv32_done")])
+                ("idiv32_ok", seqList [Instr(cdq()); Instr(idivReg32 Reg.RCX)])
+                ("idiv32_done", Nil)
+            ]
+        ]
     | LowOp(IDiv _), [a; b] ->
         seqList [
             loadAtomTo ctx a Reg.RAX
@@ -5445,6 +5461,17 @@ let rec private genPrimopWithCallerSaved
                 ("idiv_zero", seqList [Instr(X64.xorRegReg Reg.RAX Reg.RAX); Goto("idiv_done")])
                 ("idiv_ok", seqList [Instr(cqo()); Instr(idivReg Reg.RCX)])
                 ("idiv_done", Nil)
+            ]
+        ]
+    | LowOp(IRem W32), [a; b] ->
+        seqList [
+            loadAtomTo ctx a Reg.RAX
+            loadAtomTo ctx b Reg.RCX
+            LabelBlock [
+                ("irem32_chk", Br(Cond.CZero(Reg.RCX), "irem32_zero", "irem32_ok"))
+                ("irem32_zero", seqList [Instr(X64.xorRegReg Reg.RAX Reg.RAX); Goto("irem32_done")])
+                ("irem32_ok", seqList [Instr(cdq()); Instr(idivReg32 Reg.RCX); Instr(X64.movRegReg Reg.RAX Reg.RDX)])
+                ("irem32_done", Nil)
             ]
         ]
     | LowOp(IRem _), [a; b] ->
@@ -8710,6 +8737,7 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx arr Reg.RAX
             Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
             Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
+            Instr(X64.movsxd Reg.RAX)
         ]
 
     | LowBuiltin("fsharp_private_immutable_field_get"), [arr; Lit index] ->
@@ -8808,6 +8836,7 @@ let rec private genPrimopWithCallerSaved
             ])
             (loadField, seqList [
                 Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
+                Instr(X64.movsxd Reg.RAX)
                 Goto doneLabel
             ])
             (undef, seqList [
@@ -8911,6 +8940,7 @@ let rec private genPrimopWithCallerSaved
             (loadField, seqList [
                 Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
                 Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
+                Instr(X64.movsxd Reg.RAX)
                 Goto doneLabel
             ])
             (undef, seqList [
