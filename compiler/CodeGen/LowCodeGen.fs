@@ -1703,6 +1703,7 @@ let private classifyPrimResultStatic (primop: Primop) : bool =
     | LowBuiltin "arr_len_smi"
     | LowBuiltin "fsharp_array_len_smi"
     | LowBuiltin "fsharp_array_get_index_raw"
+    | LowBuiltin "fsharp_array_get_index_raw_known_length"
     | LowBuiltin "fsharp_array_get_index_raw_unchecked"
     | LowBuiltin "arr_has_index"
     | LowBuiltin "method_arr_push"
@@ -1864,6 +1865,7 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
         | LowBuiltin "arr_get_index"
         | LowBuiltin "fsharp_array_get_index"
         | LowBuiltin "fsharp_array_get_index_raw"
+        | LowBuiltin "fsharp_array_get_index_raw_known_length"
         | LowBuiltin "fsharp_array_get_index_raw_unchecked"
         | LowBuiltin "debug_arr_raw_len"
         | LowBuiltin "fsharp_list_head"
@@ -3449,6 +3451,7 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "fsharp_array_len_smi", [_]
     | "fsharp_array_get_index", [_; _]
     | "fsharp_array_get_index_raw", [_; _]
+    | "fsharp_array_get_index_raw_known_length", [_; _; _]
     | "fsharp_array_get_index_raw_unchecked", [_; _]
     | "fsharp_array_set", [_; _; _] ->
         true
@@ -4542,6 +4545,31 @@ let private genFSharpArrayGetIndexRawUnchecked (ctx: AllocCtx) (arr: Atom) (inde
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
     emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData))
+    b.ToArray()
+
+let private genFSharpArrayGetIndexRawKnownLength (ctx: AllocCtx) (arr: Atom) (index: Atom) (length: Atom) =
+    let b = RawCodeBuilder()
+    let emit bytes = b.Emit(bytes)
+    let label name = b.Label(name)
+    let jmp name = b.Jmp8(name)
+    let jlNear name = b.Jcc(0x8Cuy, name)
+    let jaeNear name = b.Jcc(0x83uy, name)
+
+    emit (loadAtomToBytes ctx arr Reg.RDX)
+    emit (loadAtomToBytes ctx index Reg.RAX)
+    emit (X64.cmpImmBest Reg.RAX 0)
+    jlNear "undef"
+    emit (loadAtomToBytes ctx length Reg.RCX)
+    emit (X64.cmpRegReg Reg.RAX Reg.RCX)
+    jaeNear "undef"
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+    emit (movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData))
+    jmp "done"
+
+    label "undef"
+    emit (movImmBest Reg.RAX 3L)
+
+    label "done"
     b.ToArray()
 
 let private genFSharpArraySetRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) (value: Atom) (writeResult: bool) =
@@ -9077,6 +9105,9 @@ let rec private genPrimopWithCallerSaved
 
     | LowBuiltin("fsharp_array_get_index_raw"), [arr; index] ->
         Instr(genFSharpArrayGetIndexRaw ctx arr index false)
+
+    | LowBuiltin("fsharp_array_get_index_raw_known_length"), [arr; index; length] ->
+        Instr(genFSharpArrayGetIndexRawKnownLength ctx arr index length)
 
     | LowBuiltin("fsharp_array_get_index_raw_unchecked"), [arr; index] ->
         Instr(genFSharpArrayGetIndexRawUnchecked ctx arr index)

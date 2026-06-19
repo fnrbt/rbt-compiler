@@ -23,6 +23,9 @@ type OptimizeStats = {
     DirectFunctionsRemoved: int64
     SmiFieldUpdatesFolded: int64
     FSharpAggregateFieldsForwarded: int64
+    FSharpAggregateLengthsForwarded: int64
+    FSharpArrayReadsUnchecked: int64
+    FSharpArrayReadsKnownLength: int64
     DeadFSharpAggregatesRemoved: int64
 }
 
@@ -45,6 +48,9 @@ let private emptyStats = {
     DirectFunctionsRemoved = 0L
     SmiFieldUpdatesFolded = 0L
     FSharpAggregateFieldsForwarded = 0L
+    FSharpAggregateLengthsForwarded = 0L
+    FSharpArrayReadsUnchecked = 0L
+    FSharpArrayReadsKnownLength = 0L
     DeadFSharpAggregatesRemoved = 0L
 }
 
@@ -67,6 +73,9 @@ let private addStats a b = {
     DirectFunctionsRemoved = a.DirectFunctionsRemoved + b.DirectFunctionsRemoved
     SmiFieldUpdatesFolded = a.SmiFieldUpdatesFolded + b.SmiFieldUpdatesFolded
     FSharpAggregateFieldsForwarded = a.FSharpAggregateFieldsForwarded + b.FSharpAggregateFieldsForwarded
+    FSharpAggregateLengthsForwarded = a.FSharpAggregateLengthsForwarded + b.FSharpAggregateLengthsForwarded
+    FSharpArrayReadsUnchecked = a.FSharpArrayReadsUnchecked + b.FSharpArrayReadsUnchecked
+    FSharpArrayReadsKnownLength = a.FSharpArrayReadsKnownLength + b.FSharpArrayReadsKnownLength
     DeadFSharpAggregatesRemoved = a.DeadFSharpAggregatesRemoved + b.DeadFSharpAggregatesRemoved
 }
 
@@ -305,6 +314,7 @@ let private pureCseBuiltin (name: string) =
     | "arr_get_index"
     | "fsharp_array_get_index"
     | "fsharp_array_get_index_raw"
+    | "fsharp_array_get_index_raw_known_length"
     | "fsharp_array_get_index_raw_unchecked"
     | "arr_len_smi"
     | "fsharp_array_len_smi"
@@ -342,6 +352,7 @@ let private pureCseBuiltin (name: string) =
 let private isFSharpImmutableFieldGetBuiltinName = function
     | "fsharp_array_get_index"
     | "fsharp_array_get_index_raw"
+    | "fsharp_array_get_index_raw_known_length"
     | "fsharp_array_get_index_raw_unchecked"
     | "fsharp_private_immutable_field_get"
     | "fsharp_private_immutable_field_get_unchecked"
@@ -355,10 +366,160 @@ let private purePrimitiveCanCse = function
     | LowIntrinsic _
     | LowJsOp _ -> false
 
+let private primitivePreservesLocalFacts = function
+    | LowOp _ -> true
+    | _ -> false
+
+let rec private exprPreservesLocalFacts =
+    function
+    | LetAtom(_, _, body) ->
+        exprPreservesLocalFacts body
+    | LetPrim(_, prim, _, body) ->
+        (purePrimitiveCanCse prim || primitivePreservesLocalFacts prim)
+        && exprPreservesLocalFacts body
+    | CaseJsBool(_, thn, els)
+    | CaseRawBool(_, thn, els) ->
+        exprPreservesLocalFacts thn && exprPreservesLocalFacts els
+    | Label(_, body)
+    | PushCatch(_, body)
+    | PopCatch body ->
+        exprPreservesLocalFacts body
+    | MultiLabel blocks ->
+        blocks |> List.forall (fun (_, _, body) -> exprPreservesLocalFacts body)
+    | Return _
+    | Goto _ ->
+        true
+    | LetLoad _
+    | Store _
+    | LetPtrAdd _
+    | LetHeapLoad _
+    | HeapStore _
+    | LetAllocPtr _
+    | SetAllocPtr _
+    | LetFuncAddr _
+    | LetJsArgCount _
+    | LetJsArgsBase _
+    | LetICGet _
+    | Call _
+    | CallIndirect _
+    | CallDirect _
+    | JsCall _
+    | JsCallIndirect _
+    | LetJsPropGet _
+    | LetJsPropGetDyn _
+    | JsPropSet _
+    | JsPropSetDyn _
+    | LetJsArrayGet _
+    | JsArraySet _
+    | LetJsNewArray _
+    | LetFSharpPackedAggregate _
+    | LetJsNewObject _
+    | Loop _
+    | Throw _
+    | PushCatchFrame _
+    | ThrowWithUnwind _ ->
+        false
+
 type private PrimitiveCseKey = {
     Prim: Primop
     Args: Atom list
 }
+
+type private IntRange = {
+    Min: int64
+    Max: int64
+}
+
+let private exactRange n = { Min = n; Max = n }
+
+let private rangeIsWithin lower upper range =
+    range.Min >= lower && range.Max < upper
+
+let private checkedAdd a b =
+    try Some(Checked.(+) a b) with :? System.OverflowException -> None
+
+let private checkedMul a b =
+    try Some(Checked.(*) a b) with :? System.OverflowException -> None
+
+let private copyRanges (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>) =
+    System.Collections.Generic.Dictionary<VReg, IntRange>(ranges)
+
+let private atomRange (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>) =
+    function
+    | Lit n -> Some(exactRange n)
+    | Vreg v ->
+        match ranges.TryGetValue v with
+        | true, range -> Some range
+        | false, _ -> None
+
+let private bindRange
+    (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>)
+    v
+    range
+    =
+    match range with
+    | Some r -> ranges.[v] <- r
+    | None -> ranges.Remove v |> ignore
+
+let private tryInferLowOpRange ranges op args =
+    let argRanges = args |> List.map (atomRange ranges)
+    let exactAtom =
+        function
+        | Some { Min = min; Max = max } when min = max -> Some min
+        | _ -> None
+    let exacts = argRanges |> List.map exactAtom
+    let exactBinary f =
+        match exacts with
+        | [Some a; Some b] -> f a b |> Option.map exactRange
+        | _ -> None
+    match op, argRanges, exacts with
+    | IAdd W64, [Some a; Some b], _ ->
+        match checkedAdd a.Min b.Min, checkedAdd a.Max b.Max with
+        | Some min, Some max -> Some { Min = min; Max = max }
+        | _ -> None
+    | ISub W64, _, _ ->
+        exactBinary (fun a b -> checkedAdd a (-b))
+    | IMul W64, [Some a; Some b], _ ->
+        match checkedMul a.Min b.Min, checkedMul a.Min b.Max, checkedMul a.Max b.Min, checkedMul a.Max b.Max with
+        | Some p1, Some p2, Some p3, Some p4 ->
+            let values = [p1; p2; p3; p4]
+            Some { Min = List.min values; Max = List.max values }
+        | _ -> None
+    | IAnd W64, [Some a; Some b], _ when a.Min >= 0L && b.Min = b.Max && b.Min >= 0L ->
+        Some { Min = 0L; Max = min a.Max b.Max }
+    | IAnd W64, [Some a; Some b], _ when b.Min >= 0L && a.Min = a.Max && a.Min >= 0L ->
+        Some { Min = 0L; Max = min a.Max b.Max }
+    | IShl W64, _, _ ->
+        exactBinary (fun a b ->
+            if b >= 0L && b < 64L then Some(a <<< int b) else None)
+    | IShr W64, _, _ ->
+        exactBinary (fun a b ->
+            if b >= 0L && b < 64L then Some(a >>> int b) else None)
+    | IShrU W64, _, _ ->
+        exactBinary (fun a b ->
+            if b >= 0L && b < 64L then Some(int64 (uint64 a >>> int b)) else None)
+    | IRem W64, [Some dividend; _], [_; Some divisor]
+    | IRemU W64, [Some dividend; _], [_; Some divisor] when divisor > 0L && dividend.Min >= 0L ->
+        Some { Min = 0L; Max = divisor - 1L }
+    | IRem W32, [Some dividend; _], [_; Some divisor] when
+        divisor > 0L
+        && divisor <= int64 System.Int32.MaxValue
+        && dividend.Min >= 0L
+        && dividend.Max <= int64 System.Int32.MaxValue ->
+        Some { Min = 0L; Max = divisor - 1L }
+    | IRemU W32, [Some dividend; _], [_; Some divisor] when
+        divisor > 0L
+        && divisor <= int64 System.Int32.MaxValue
+        && dividend.Min >= 0L
+        && dividend.Max <= int64 System.Int32.MaxValue ->
+        Some { Min = 0L; Max = divisor - 1L }
+    | _ ->
+        None
+
+let private tryInferRange ranges prim args =
+    match prim with
+    | LowOp op -> tryInferLowOpRange ranges op args
+    | _ -> None
 
 let private primitiveCseEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_CSE") <> "0"
@@ -735,12 +896,16 @@ let private cseExpr expr =
         (aliases: System.Collections.Generic.Dictionary<VReg, Atom>)
         (cse: System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>)
         (aggregateFields: System.Collections.Generic.Dictionary<VReg, Atom array>)
+        (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>)
         e
         =
         let subst = substAtom aliases
         let substList = substAtoms aliases
         let bind v =
             invalidateVReg v aliases cse aggregateFields
+            ranges.Remove v |> ignore
+        let bindInferredRange v prim args =
+            bindRange ranges v (tryInferRange ranges prim args)
         let clearEffectFacts () =
             clearCse cse
             clearAggregateFields aggregateFields
@@ -749,12 +914,40 @@ let private cseExpr expr =
         | LetAtom(v, atom, body) ->
             let atom' = subst atom
             bind v
-            LetAtom(v, atom', go aliases cse aggregateFields body)
+            bindRange ranges v (atomRange ranges atom')
+            LetAtom(v, atom', go aliases cse aggregateFields ranges body)
 
         | LetPrim(v, prim, args, body) ->
             let args' = substList args
             bind v
+            let continueWithLetPrim prim' args'' =
+                bindInferredRange v prim' args''
+                if purePrimitiveCanCse prim' then
+                    let key = { Prim = prim'; Args = args'' }
+                    match cse.TryGetValue key with
+                    | true, existing ->
+                        stats <- { stats with PrimitiveCseReuses = stats.PrimitiveCseReuses + 1L }
+                        bindRange ranges v (atomRange ranges (Vreg existing))
+                        LetAtom(v, Vreg existing, go aliases cse aggregateFields ranges body)
+                    | false, _ ->
+                        cse.[key] <- v
+                        LetPrim(v, prim', args'', go aliases cse aggregateFields ranges body)
+                else
+                    if not (primitivePreservesLocalFacts prim') then
+                        clearEffectFacts()
+                    LetPrim(v, prim', args'', go aliases cse aggregateFields ranges body)
             match prim, args' with
+            | LowBuiltin "fsharp_array_len_smi", [Vreg aggregate]
+                when forwardFSharpAggregateFields ->
+                match aggregateFields.TryGetValue aggregate with
+                | true, fields ->
+                    let replacement = Lit((int64 fields.Length <<< 3) ||| Tag.Smi)
+                    stats <- { stats with FSharpAggregateLengthsForwarded = stats.FSharpAggregateLengthsForwarded + 1L }
+                    aliases.[v] <- replacement
+                    bindRange ranges v (atomRange ranges replacement)
+                    LetAtom(v, replacement, go aliases cse aggregateFields ranges body)
+                | _ ->
+                    continueWithLetPrim prim args'
             | LowBuiltin name, [Vreg aggregate; Lit index]
                 when forwardFSharpAggregateFields
                      && isFSharpImmutableFieldGetBuiltinName name
@@ -764,110 +957,105 @@ let private cseExpr expr =
                     let replacement = fields.[int index]
                     stats <- { stats with FSharpAggregateFieldsForwarded = stats.FSharpAggregateFieldsForwarded + 1L }
                     aliases.[v] <- replacement
-                    LetAtom(v, replacement, go aliases cse aggregateFields body)
+                    bindRange ranges v (atomRange ranges replacement)
+                    LetAtom(v, replacement, go aliases cse aggregateFields ranges body)
                 | _ ->
-                    if purePrimitiveCanCse prim then
-                        let key = { Prim = prim; Args = args' }
-                        match cse.TryGetValue key with
-                        | true, existing ->
-                            stats <- { stats with PrimitiveCseReuses = stats.PrimitiveCseReuses + 1L }
-                            LetAtom(v, Vreg existing, go aliases cse aggregateFields body)
-                        | false, _ ->
-                            cse.[key] <- v
-                            LetPrim(v, prim, args', go aliases cse aggregateFields body)
-                    else
-                        clearEffectFacts()
-                        LetPrim(v, prim, args', go aliases cse aggregateFields body)
+                    continueWithLetPrim prim args'
+            | LowBuiltin "fsharp_array_get_index_raw", [Vreg aggregate; index] when forwardFSharpAggregateFields ->
+                match aggregateFields.TryGetValue aggregate with
+                | true, fields ->
+                    let length = int64 fields.Length
+                    match atomRange ranges index with
+                    | Some range when rangeIsWithin 0L length range ->
+                        stats <- { stats with FSharpArrayReadsUnchecked = stats.FSharpArrayReadsUnchecked + 1L }
+                        continueWithLetPrim (LowBuiltin "fsharp_array_get_index_raw_unchecked") [Vreg aggregate; index]
+                    | _ ->
+                        stats <- { stats with FSharpArrayReadsKnownLength = stats.FSharpArrayReadsKnownLength + 1L }
+                        continueWithLetPrim (LowBuiltin "fsharp_array_get_index_raw_known_length") [Vreg aggregate; index; Lit length]
+                | _ ->
+                    continueWithLetPrim prim args'
             | _ when purePrimitiveCanCse prim ->
-                let key = { Prim = prim; Args = args' }
-                match cse.TryGetValue key with
-                | true, existing ->
-                    stats <- { stats with PrimitiveCseReuses = stats.PrimitiveCseReuses + 1L }
-                    LetAtom(v, Vreg existing, go aliases cse aggregateFields body)
-                | false, _ ->
-                    cse.[key] <- v
-                    LetPrim(v, prim, args', go aliases cse aggregateFields body)
+                continueWithLetPrim prim args'
             | _ ->
-                clearEffectFacts()
-                LetPrim(v, prim, args', go aliases cse aggregateFields body)
+                continueWithLetPrim prim args'
 
         | LetPtrAdd(v, ptr, offset, body) ->
             let ptr' = subst ptr
             let offset' = subst offset
             bind v
-            LetPtrAdd(v, ptr', offset', go aliases cse aggregateFields body)
+            LetPtrAdd(v, ptr', offset', go aliases cse aggregateFields ranges body)
 
         | LetLoad(v, width, ptr, body) ->
             let ptr' = subst ptr
             bind v
-            LetLoad(v, width, ptr', go aliases cse aggregateFields body)
+            LetLoad(v, width, ptr', go aliases cse aggregateFields ranges body)
 
         | LetHeapLoad(v, width, ptr, offset, body) ->
             let ptr' = subst ptr
             bind v
-            LetHeapLoad(v, width, ptr', offset, go aliases cse aggregateFields body)
+            LetHeapLoad(v, width, ptr', offset, go aliases cse aggregateFields ranges body)
 
         | LetFuncAddr(v, funcName, body) ->
             bind v
-            LetFuncAddr(v, funcName, go aliases cse aggregateFields body)
+            LetFuncAddr(v, funcName, go aliases cse aggregateFields ranges body)
 
         | LetJsArgCount(v, body) ->
             bind v
             clearEffectFacts()
-            LetJsArgCount(v, go aliases cse aggregateFields body)
+            LetJsArgCount(v, go aliases cse aggregateFields ranges body)
 
         | LetJsArgsBase(v, body) ->
             bind v
             clearEffectFacts()
-            LetJsArgsBase(v, go aliases cse aggregateFields body)
+            LetJsArgsBase(v, go aliases cse aggregateFields ranges body)
 
         | LetAllocPtr(v, body) ->
             bind v
             clearEffectFacts()
-            LetAllocPtr(v, go aliases cse aggregateFields body)
+            LetAllocPtr(v, go aliases cse aggregateFields ranges body)
 
         | SetAllocPtr(atom, body) ->
             let atom' = subst atom
             clearEffectFacts()
-            SetAllocPtr(atom', go aliases cse aggregateFields body)
+            SetAllocPtr(atom', go aliases cse aggregateFields ranges body)
 
         | Store(width, ptr, value, body) ->
             let ptr' = subst ptr
             let value' = subst value
             clearEffectFacts()
-            Store(width, ptr', value', go aliases cse aggregateFields body)
+            Store(width, ptr', value', go aliases cse aggregateFields ranges body)
 
         | HeapStore(width, ptr, offset, value, body) ->
             let ptr' = subst ptr
             let value' = subst value
             clearEffectFacts()
-            HeapStore(width, ptr', offset, value', go aliases cse aggregateFields body)
+            HeapStore(width, ptr', offset, value', go aliases cse aggregateFields ranges body)
 
         | Call(v, func, args, body) ->
             let args' = substList args
             bind v
             clearEffectFacts()
-            Call(v, func, args', go aliases cse aggregateFields body)
+            Call(v, func, args', go aliases cse aggregateFields ranges body)
 
         | CallIndirect(v, addr, args, body) ->
             let addr' = subst addr
             let args' = substList args
             bind v
             clearEffectFacts()
-            CallIndirect(v, addr', args', go aliases cse aggregateFields body)
+            CallIndirect(v, addr', args', go aliases cse aggregateFields ranges body)
 
         | CallDirect(v, addr, args, body) ->
             let args' = substList args
             bind v
             clearEffectFacts()
-            CallDirect(v, addr, args', go aliases cse aggregateFields body)
+            CallDirect(v, addr, args', go aliases cse aggregateFields ranges body)
 
         | JsCall(v, func, thisArg, args, body) ->
             let thisArg' = subst thisArg
             let args' = substList args
             bind v
             clearEffectFacts()
-            JsCall(v, func, thisArg', args', go aliases cse aggregateFields body)
+            JsCall(v, func, thisArg', args', go aliases cse aggregateFields ranges body)
 
         | JsCallIndirect(v, addr, thisArg, args, body) ->
             let addr' = subst addr
@@ -875,59 +1063,59 @@ let private cseExpr expr =
             let args' = substList args
             bind v
             clearEffectFacts()
-            JsCallIndirect(v, addr', thisArg', args', go aliases cse aggregateFields body)
+            JsCallIndirect(v, addr', thisArg', args', go aliases cse aggregateFields ranges body)
 
         | LetICGet(v, obj, propHash, icDataAddr, body) ->
             let obj' = subst obj
             bind v
             clearEffectFacts()
-            LetICGet(v, obj', propHash, icDataAddr, go aliases cse aggregateFields body)
+            LetICGet(v, obj', propHash, icDataAddr, go aliases cse aggregateFields ranges body)
 
         | LetJsPropGet(v, obj, prop, body) ->
             let obj' = subst obj
             bind v
             clearEffectFacts()
-            LetJsPropGet(v, obj', prop, go aliases cse aggregateFields body)
+            LetJsPropGet(v, obj', prop, go aliases cse aggregateFields ranges body)
 
         | LetJsPropGetDyn(v, obj, key, body) ->
             let obj' = subst obj
             let key' = subst key
             bind v
             clearEffectFacts()
-            LetJsPropGetDyn(v, obj', key', go aliases cse aggregateFields body)
+            LetJsPropGetDyn(v, obj', key', go aliases cse aggregateFields ranges body)
 
         | JsPropSet(obj, prop, value, body) ->
             let obj' = subst obj
             let value' = subst value
             clearEffectFacts()
-            JsPropSet(obj', prop, value', go aliases cse aggregateFields body)
+            JsPropSet(obj', prop, value', go aliases cse aggregateFields ranges body)
 
         | JsPropSetDyn(obj, key, value, body) ->
             let obj' = subst obj
             let key' = subst key
             let value' = subst value
             clearEffectFacts()
-            JsPropSetDyn(obj', key', value', go aliases cse aggregateFields body)
+            JsPropSetDyn(obj', key', value', go aliases cse aggregateFields ranges body)
 
         | LetJsArrayGet(v, arr, idx, body) ->
             let arr' = subst arr
             let idx' = subst idx
             bind v
             clearEffectFacts()
-            LetJsArrayGet(v, arr', idx', go aliases cse aggregateFields body)
+            LetJsArrayGet(v, arr', idx', go aliases cse aggregateFields ranges body)
 
         | JsArraySet(arr, idx, value, body) ->
             let arr' = subst arr
             let idx' = subst idx
             let value' = subst value
             clearEffectFacts()
-            JsArraySet(arr', idx', value', go aliases cse aggregateFields body)
+            JsArraySet(arr', idx', value', go aliases cse aggregateFields ranges body)
 
         | LetJsNewArray(v, elems, body) ->
             let elems' = substList elems
             bind v
             clearEffectFacts()
-            LetJsNewArray(v, elems', go aliases cse aggregateFields body)
+            LetJsNewArray(v, elems', go aliases cse aggregateFields ranges body)
 
         | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
             let elems' = substList elems
@@ -935,13 +1123,13 @@ let private cseExpr expr =
             bind v
             if forwardFSharpAggregateFields && isFSharpPackedAggregateConstructorName ctorName then
                 aggregateFields.[v] <- elems' |> List.toArray
-            LetFSharpPackedAggregate(v, ctorName, elems', go aliases cse aggregateFields body)
+            LetFSharpPackedAggregate(v, ctorName, elems', go aliases cse aggregateFields ranges body)
 
         | LetJsNewObject(v, props, body) ->
             let props' = props |> List.map (fun (name, value) -> name, subst value)
             bind v
             clearEffectFacts()
-            LetJsNewObject(v, props', go aliases cse aggregateFields body)
+            LetJsNewObject(v, props', go aliases cse aggregateFields ranges body)
 
         | CaseJsBool(cond, thn, els)
         | CaseRawBool(cond, thn, els) ->
@@ -950,8 +1138,8 @@ let private cseExpr expr =
             rebuildCase
                 raw
                 cond'
-                (go (copyAliases aliases) (copyCse cse) (copyAggregateFields aggregateFields) thn)
-                (go (copyAliases aliases) (copyCse cse) (copyAggregateFields aggregateFields) els)
+                (go (copyAliases aliases) (copyCse cse) (copyAggregateFields aggregateFields) (copyRanges ranges) thn)
+                (go (copyAliases aliases) (copyCse cse) (copyAggregateFields aggregateFields) (copyRanges ranges) els)
 
         | Label(name, body) ->
             Label(
@@ -960,17 +1148,25 @@ let private cseExpr expr =
                     (System.Collections.Generic.Dictionary<VReg, Atom>())
                     (System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>())
                     (System.Collections.Generic.Dictionary<VReg, Atom array>())
+                    (System.Collections.Generic.Dictionary<VReg, IntRange>())
                     body)
 
         | MultiLabel blocks ->
+            let carryAggregateFields =
+                blocks |> List.forall (fun (_, _, body) -> exprPreservesLocalFacts body)
             let blocks' =
                 blocks
                 |> List.map (fun (name, pars, body) ->
                     let aliases' = System.Collections.Generic.Dictionary<VReg, Atom>()
                     let cse' = System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>()
-                    let aggregateFields' = System.Collections.Generic.Dictionary<VReg, Atom array>()
+                    let aggregateFields' =
+                        if carryAggregateFields then
+                            copyAggregateFields aggregateFields
+                        else
+                            System.Collections.Generic.Dictionary<VReg, Atom array>()
+                    let ranges' = System.Collections.Generic.Dictionary<VReg, IntRange>()
                     dropAliasesFor pars aliases' cse' aggregateFields'
-                    name, pars, go aliases' cse' aggregateFields' body)
+                    name, pars, go aliases' cse' aggregateFields' ranges' body)
             MultiLabel blocks'
 
         | Loop(loopVars, initValues, condition, body, after) ->
@@ -979,31 +1175,33 @@ let private cseExpr expr =
             let emptyAliases () = System.Collections.Generic.Dictionary<VReg, Atom>()
             let emptyCse () = System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>()
             let emptyAggregateFields () = System.Collections.Generic.Dictionary<VReg, Atom array>()
+            let emptyRanges () = System.Collections.Generic.Dictionary<VReg, IntRange>()
             Loop(
                 loopVars,
                 initValues',
                 condition',
-                go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) body,
-                go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) after)
+                go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) (emptyRanges()) body,
+                go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) (emptyRanges()) after)
 
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             let ctxAddr' = subst ctxAddr
             let emptyAliases () = System.Collections.Generic.Dictionary<VReg, Atom>()
             let emptyCse () = System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>()
             let emptyAggregateFields () = System.Collections.Generic.Dictionary<VReg, Atom array>()
+            let emptyRanges () = System.Collections.Generic.Dictionary<VReg, IntRange>()
             PushCatchFrame(
                 ctxAddr',
                 handlerLabel,
-                go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) body,
-                go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) afterBody)
+                go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) (emptyRanges()) body,
+                go (emptyAliases()) (emptyCse()) (emptyAggregateFields()) (emptyRanges()) afterBody)
 
         | PushCatch(handlerLabel, body) ->
             clearEffectFacts()
-            PushCatch(handlerLabel, go aliases cse aggregateFields body)
+            PushCatch(handlerLabel, go aliases cse aggregateFields ranges body)
 
         | PopCatch body ->
             clearEffectFacts()
-            PopCatch(go aliases cse aggregateFields body)
+            PopCatch(go aliases cse aggregateFields ranges body)
 
         | Return atom ->
             Return(subst atom)
@@ -1021,6 +1219,7 @@ let private cseExpr expr =
         (System.Collections.Generic.Dictionary<VReg, Atom>())
         (System.Collections.Generic.Dictionary<PrimitiveCseKey, VReg>())
         (System.Collections.Generic.Dictionary<VReg, Atom array>())
+        (System.Collections.Generic.Dictionary<VReg, IntRange>())
         expr,
     stats
 

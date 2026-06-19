@@ -1492,7 +1492,7 @@ let lowerProgramWithOptimizationContract
         let optimized, stats = LowIROptimize.optimizeProgramWithContractAndStats optimizationContract program
         if LowIROptimize.traceEnabled() then
             eprintfn
-                "[lowir-opt] letAtom=%d litAtom=%d alias=%d prim=%d cse=%d ptr=%d funcAddr=%d branch=%d cmpBranch=%d labelParams=%d constLabelParams=%d boolLabelParams=%d jumpLabels=%d retargetGotos=%d inlineCalls=%d removedFuncs=%d smiFieldUpdates=%d fsharpAggFields=%d deadFsharpAggs=%d"
+                "[lowir-opt] letAtom=%d litAtom=%d alias=%d prim=%d cse=%d ptr=%d funcAddr=%d branch=%d cmpBranch=%d labelParams=%d constLabelParams=%d boolLabelParams=%d jumpLabels=%d retargetGotos=%d inlineCalls=%d removedFuncs=%d smiFieldUpdates=%d fsharpAggFields=%d fsharpAggLens=%d fsharpArrayUnchecked=%d fsharpArrayKnownLen=%d deadFsharpAggs=%d"
                 stats.LetAtomsRemoved
                 stats.LiteralBindingsForwarded
                 stats.AliasBindingsForwarded
@@ -1511,6 +1511,9 @@ let lowerProgramWithOptimizationContract
                 stats.DirectFunctionsRemoved
                 stats.SmiFieldUpdatesFolded
                 stats.FSharpAggregateFieldsForwarded
+                stats.FSharpAggregateLengthsForwarded
+                stats.FSharpArrayReadsUnchecked
+                stats.FSharpArrayReadsKnownLength
                 stats.DeadFSharpAggregatesRemoved
         optimized
     else
