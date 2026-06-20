@@ -21,6 +21,7 @@ type OptimizeStats = {
     GotosRetargeted: int64
     DirectCallsInlined: int64
     DirectFunctionsRemoved: int64
+    ByteArrayLaneReadsFolded: int64
     SmiRepacksFolded: int64
     SmiFieldUpdatesFolded: int64
     FSharpAggregateFieldsForwarded: int64
@@ -47,6 +48,7 @@ let private emptyStats = {
     GotosRetargeted = 0L
     DirectCallsInlined = 0L
     DirectFunctionsRemoved = 0L
+    ByteArrayLaneReadsFolded = 0L
     SmiRepacksFolded = 0L
     SmiFieldUpdatesFolded = 0L
     FSharpAggregateFieldsForwarded = 0L
@@ -73,6 +75,7 @@ let private addStats a b = {
     GotosRetargeted = a.GotosRetargeted + b.GotosRetargeted
     DirectCallsInlined = a.DirectCallsInlined + b.DirectCallsInlined
     DirectFunctionsRemoved = a.DirectFunctionsRemoved + b.DirectFunctionsRemoved
+    ByteArrayLaneReadsFolded = a.ByteArrayLaneReadsFolded + b.ByteArrayLaneReadsFolded
     SmiRepacksFolded = a.SmiRepacksFolded + b.SmiRepacksFolded
     SmiFieldUpdatesFolded = a.SmiFieldUpdatesFolded + b.SmiFieldUpdatesFolded
     FSharpAggregateFieldsForwarded = a.FSharpAggregateFieldsForwarded + b.FSharpAggregateFieldsForwarded
@@ -771,6 +774,9 @@ let private smiFieldUpdateFoldEnabled () =
 let private smiRepackFoldEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_SMI_REPACK") <> "0"
 
+let private byteArrayLaneFoldEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_BYTE_ARRAY_LANES") <> "0"
+
 let private fsharpAggregateFieldForwardEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FSHARP_AGG_FIELD_FORWARD") <> "0"
 
@@ -992,6 +998,122 @@ let rec private smiFoldExprUsesVReg target expr =
     | LetJsNewObject(v, props, body) ->
         (props |> List.exists (fun (_, value) -> atomUsesTarget value))
         || (v <> target && smiFoldExprUsesVReg target body)
+
+let private isByteWideningMask =
+    function
+    | 0xFFL
+    | 0xFFFFL -> true
+    | _ -> false
+
+let private tryMaskedByteOperand source body =
+    match body with
+    | LetPrim(masked, LowOp(IAnd W64), [Vreg source'; Lit mask], rest)
+    | LetPrim(masked, LowOp(IAnd W64), [Lit mask; Vreg source'], rest)
+        when source' = source && isByteWideningMask mask ->
+        Some(masked, [masked], rest)
+    | _ ->
+        Some(source, [], body)
+
+let private isAtomPlusOne baseAtom =
+    function
+    | [left; Lit 1L]
+    | [Lit 1L; left] -> atomsEqual left baseAtom
+    | _ -> false
+
+let private isW32OrW64 =
+    function
+    | W32
+    | W64 -> true
+    | W8
+    | W16 -> false
+
+let private isOrOfVRegs left right =
+    function
+    | [Vreg a; Vreg b] ->
+        (a = left && b = right) || (a = right && b = left)
+    | _ ->
+        false
+
+let private tryFoldByteArrayU16BELane arr index highByte body =
+    match tryMaskedByteOperand highByte body with
+    | Some(highOperand, highMaskTemps, LetPrim(highShifted, LowOp(IShl W16), [Vreg highOperand'; Lit 8L], afterShift))
+        when highOperand' = highOperand ->
+        match afterShift with
+        | LetPrim(nextIndex, LowOp(IAdd width), addArgs,
+            LetPrim(lowByte, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [arr'; Vreg nextIndex'], afterLow))
+            when isW32OrW64 width
+                 && nextIndex' = nextIndex
+                 && atomsEqual arr arr'
+                 && isAtomPlusOne index addArgs ->
+            match tryMaskedByteOperand lowByte afterLow with
+            | Some(lowOperand, lowMaskTemps, LetPrim(result, LowOp(IOr W16), orArgs, rest))
+                when isOrOfVRegs highShifted lowOperand orArgs ->
+                let removed =
+                    [ highByte; highShifted; nextIndex; lowByte ]
+                    @ highMaskTemps
+                    @ lowMaskTemps
+                if removed |> List.exists (fun v -> smiFoldExprUsesVReg v rest) then
+                    None
+                else
+                    Some(result, rest)
+            | _ ->
+                None
+        | _ ->
+            None
+    | _ ->
+        None
+
+let private foldByteArrayLaneReads expr =
+    let mutable folded = 0L
+    let rec go e =
+        match e with
+        | LetPrim(highByte, LowBuiltin "fsharp_byte_array_get_u8_unchecked", ([arr; index] as args), body) ->
+            match tryFoldByteArrayU16BELane arr index highByte body with
+            | Some(result, rest) ->
+                folded <- folded + 1L
+                LetPrim(result, LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", args, go rest)
+            | None ->
+                LetPrim(highByte, LowBuiltin "fsharp_byte_array_get_u8_unchecked", args, go body)
+        | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
+        | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
+        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
+        | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
+        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
+        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
+        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
+        | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
+        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
+        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
+        | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
+        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
+        | Call(v, func, args, body) -> Call(v, func, args, go body)
+        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
+        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
+        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
+        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
+        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
+        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
+        | Label(name, body) -> Label(name, go body)
+        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
+        | PopCatch body -> PopCatch(go body)
+        | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
+        | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
+        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
+        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
+        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
+        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
+        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
+        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
+        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
+        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
+        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
+        | Return _
+        | Goto _
+        | Throw _
+        | ThrowWithUnwind _ -> e
+    go expr, { emptyStats with ByteArrayLaneReadsFolded = folded }
 
 let private isSmiProducingBuiltinName =
     function
@@ -3363,7 +3485,12 @@ let private optimizeProgramOnce foldBranches purePrimDce (program: Program) : Pr
                     cseExpr repackedBody
                 else
                     repackedBody, emptyStats
-            let constParamBody, constParamStats = specializeConstantLabelParams cseBody
+            let laneBody, laneStats =
+                if byteArrayLaneFoldEnabled() then
+                    foldByteArrayLaneReads cseBody
+                else
+                    cseBody, emptyStats
+            let constParamBody, constParamStats = specializeConstantLabelParams laneBody
             let boolParamBody, boolParamStats = specializeBoolLabelParams constParamBody
             let body0, bodyStats = optimizeExpr foldBranches purePrimDce boolParamBody
             let body, exposeStats = exposeCompareBranches body0
@@ -3372,7 +3499,7 @@ let private optimizeProgramOnce foldBranches purePrimDce (program: Program) : Pr
                     simplifyJumpLabels body
                 else
                     body, emptyStats
-            ({ f with Body = body' } :: acc, addStats stats (addStats foldStats (addStats repackStats (addStats cseStats (addStats constParamStats (addStats boolParamStats (addStats bodyStats (addStats exposeStats jumpStats)))))))))
+            ({ f with Body = body' } :: acc, addStats stats (addStats foldStats (addStats repackStats (addStats cseStats (addStats laneStats (addStats constParamStats (addStats boolParamStats (addStats bodyStats (addStats exposeStats jumpStats))))))))))
     let foldedMain, mainFoldStats =
         if smiFieldUpdateFoldEnabled() then
             foldSmiFieldUpdates program.Main
@@ -3388,7 +3515,12 @@ let private optimizeProgramOnce foldBranches purePrimDce (program: Program) : Pr
             cseExpr repackedMain
         else
             repackedMain, emptyStats
-    let constParamMain, mainConstParamStats = specializeConstantLabelParams cseMain
+    let laneMain, mainLaneStats =
+        if byteArrayLaneFoldEnabled() then
+            foldByteArrayLaneReads cseMain
+        else
+            cseMain, emptyStats
+    let constParamMain, mainConstParamStats = specializeConstantLabelParams laneMain
     let boolParamMain, mainBoolParamStats = specializeBoolLabelParams constParamMain
     let main0, mainStats = optimizeExpr foldBranches purePrimDce boolParamMain
     let main1, mainExposeStats = exposeCompareBranches main0
@@ -3399,7 +3531,7 @@ let private optimizeProgramOnce foldBranches purePrimDce (program: Program) : Pr
             main1, emptyStats
     { Functions = List.rev functions
       Main = main },
-    addStats funStats (addStats mainFoldStats (addStats mainRepackStats (addStats mainCseStats (addStats mainConstParamStats (addStats mainBoolParamStats (addStats mainStats (addStats mainExposeStats mainJumpStats)))))))
+    addStats funStats (addStats mainFoldStats (addStats mainRepackStats (addStats mainCseStats (addStats mainLaneStats (addStats mainConstParamStats (addStats mainBoolParamStats (addStats mainStats (addStats mainExposeStats mainJumpStats))))))))
 
 let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
     let foldBranches = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FOLD_BRANCHES") <> "0"
