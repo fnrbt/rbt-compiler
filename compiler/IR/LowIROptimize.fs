@@ -302,52 +302,7 @@ let private purePrimitiveCanDrop = function
         false
 
 let private pureCseBuiltin (name: string) =
-    match name with
-    | name when BuiltinMetadata.isFSharpStaticStringLookupName name -> true
-    | name when BuiltinMetadata.isFSharpCharPredicateName name -> true
-    | "arr_get_index"
-    | "fsharp_array_get_index"
-    | "fsharp_array_get_index_raw"
-    | "fsharp_array_get_index_raw_known_length"
-    | "fsharp_array_get_index_raw_unchecked"
-    | "fsharp_byte_array_get_u8_raw"
-    | "fsharp_byte_array_get_u8_known_length"
-    | "fsharp_byte_array_get_u8_unchecked"
-    | "fsharp_byte_array_get_u16_be_unchecked"
-    | "fsharp_byte_array_get_u32_be_unchecked"
-    | "arr_len_smi"
-    | "fsharp_array_len_smi"
-    | "fsharp_byte_array_len_smi"
-    | "fsharp_list_head"
-    | "fsharp_list_tail"
-    | "fsharp_union_tag"
-    | "fsharp_private_union_tag"
-    | "fsharp_compact_field_get"
-    | "fsharp_compact_field_get_smi"
-    | "fsharp_private_field_get_smi_unchecked"
-    | "fsharp_private_field_get_smi"
-    | "fsharp_private_immutable_field_get"
-    | "fsharp_private_immutable_field_get_unchecked"
-    | "fsharp_private_immutable_field_get_raw"
-    | "fsharp_private_immutable_field_get_smi"
-    | "js_string_length_value"
-    | "js_string_char_code_at"
-    | "fsharp_string_length_value"
-    | "fsharp_string_char_code_at"
-    | "fsharp_string_length_unchecked_value"
-    | "fsharp_string_char_code_at_unchecked"
-    | "fsharp_string_index_of_char"
-    | "fsharp_string_eq_lower_lit"
-    | "fsharp_string_eq_lit"
-    | "fsharp_string_eq_lit_value"
-    | "fsharp_string_starts_with"
-    | "fsharp_string_starts_with_lit"
-    | "fsharp_string_starts_with_lower_lit"
-    | "fsharp_string_ends_with"
-    | "fsharp_string_ends_with_lit"
-    | "fsharp_string_ends_with_lower_lit"
-    | "str_eq" -> true
-    | _ -> false
+    BuiltinMetadata.isLowIrCseBuiltinName name
 
 let private isFSharpImmutableFieldGetBuiltinName = function
     | "fsharp_array_get_index"

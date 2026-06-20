@@ -2145,15 +2145,7 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
 
 let private primHasOnlyDummyResult =
     function
-    | LowBuiltin "fsharp_compact_field_set_smi"
-    | LowBuiltin "fsharp_private_field_set_smi_unchecked"
-    | LowBuiltin "fsharp_private_field_set_smi"
-    | LowBuiltin "fsharp_private_field_set_unchecked"
-    | LowBuiltin "fsharp_array_set"
-    | LowBuiltin "fsharp_byte_array_set_u8"
-    | LowBuiltin "arr_set"
-    | LowBuiltin "hidden_slot_set"
-    | LowBuiltin "method_arr_push" -> true
+    | LowBuiltin name -> BuiltinMetadata.hasOnlyDummyResult name
     | _ -> false
 
 let private saveEntryExnChain (ctx: AllocCtx) : S =
