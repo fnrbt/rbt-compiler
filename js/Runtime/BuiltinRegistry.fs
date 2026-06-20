@@ -6667,6 +6667,76 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     toOffset resultArr
         @>
 
+        // __regex_match_all: string offset -> RegExp offset -> array of match arrays.
+        // Each match array contains group 0 followed by capture groups.
+        define "regex_match_all" <@ fun (strOff: int32) (reOff: int32) ->
+            let s = Str.open_ strOff
+            let sLen = Str.length s
+            let re = toAbsolute reOff
+            let flags = load8i (re + 1L)
+            let bcLen = int64 (load32i (re + 8L))
+            let bcBase = re + 16L
+            let numGroups = load8i (re + 2L) + load8i (re + 3L) * 256L
+            let numSlots = (numGroups + 1L) * 2L
+            let entrySize = 8L + numSlots * 4L
+            let maxDepth = regexMaxDepth
+            let scratchBase = load64i (contextBase() + regexScratchBaseOffset)
+            let scratchSize = load64i (contextBase() + regexScratchSizeOffset)
+            let maxMatches = 1024L
+            let capsStoreBase = scratchBase
+            let capsStoreBytes = maxMatches * numSlots * 4L
+            let scratch = capsStoreBase + capsStoreBytes
+            let neededScratch = capsStoreBytes + maxDepth * entrySize + numSlots * 4L
+            let mutable matchCount = 0L
+            let mutable tryPos = 0L
+
+            while tryPos <= sLen && matchCount < maxMatches && neededScratch <= scratchSize do
+                let stackBase = scratch
+                let capsBase = stackBase + maxDepth * entrySize
+                let mutable ci = 0L
+                while ci < numSlots do
+                    store32i (capsBase + ci * 4L) (-1) |> ignore
+                    ci <- ci + 1L
+                store32i capsBase (int32 tryPos) |> ignore
+                let matched = regexVmRun bcBase bcLen strOff flags tryPos numSlots capsBase stackBase
+                if matched = 1L then
+                    let dst = capsStoreBase + matchCount * numSlots * 4L
+                    let mutable si = 0L
+                    while si < numSlots do
+                        store32i (dst + si * 4L) (load32i (capsBase + si * 4L)) |> ignore
+                        si <- si + 1L
+                    let ms = int64 (load32i capsBase)
+                    let me = int64 (load32i (capsBase + 4L))
+                    matchCount <- matchCount + 1L
+                    if me > ms then tryPos <- me
+                    else tryPos <- me + 1L
+                else
+                    tryPos <- tryPos + 1L
+
+            let resultLen =
+                if neededScratch <= scratchSize then matchCount else 0L
+            let resultArr = Arr.create resultLen
+            allocPtrSet (resultArr + ((8L + resultLen * 4L + 7L) &&& (~~~7L))) |> ignore
+            let mutable mi = 0L
+            while mi < resultLen do
+                let matchArr = Arr.create (numGroups + 1L)
+                let arrSlots = numGroups + 1L
+                allocPtrSet (matchArr + ((8L + arrSlots * 4L + 7L) &&& (~~~7L))) |> ignore
+                let src = capsStoreBase + mi * numSlots * 4L
+                let mutable gi = 0L
+                while gi <= numGroups do
+                    let gs = int64 (load32i (src + gi * 2L * 4L))
+                    let ge = int64 (load32i (src + (gi * 2L + 1L) * 4L))
+                    if gs >= 0L && ge >= 0L && ge >= gs then
+                        Arr.set matchArr gi (Str.sub s gs (ge - gs))
+                    else
+                        Arr.set matchArr gi 3
+                    gi <- gi + 1L
+                Arr.set resultArr mi (toOffset matchArr)
+                mi <- mi + 1L
+            toOffset resultArr
+        @>
+
         // __str_replace_re: string offset -> RegExp offset -> replacement string offset -> result string offset
         define "str_replace_re" <@ fun (strOff: int32) (reOff: int32) (replOff: int32) ->
             let s = Str.open_ strOff
