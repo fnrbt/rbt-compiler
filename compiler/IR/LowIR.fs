@@ -248,66 +248,6 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
         nextVReg <- nextVReg + 1
         v
 
-    let collectLabelParams expr =
-        let labels = System.Collections.Generic.Dictionary<string, VReg list>(System.StringComparer.Ordinal)
-        let rec collect e =
-            match e with
-            | MultiLabel blocks ->
-                for (name, pars, body) in blocks do
-                    labels.[name] <- pars
-                    collect body
-            | LetAtom(_, _, body)
-            | LetPrim(_, _, _, body)
-            | LetLoad(_, _, _, body)
-            | Store(_, _, _, body)
-            | LetPtrAdd(_, _, _, body)
-            | LetHeapLoad(_, _, _, _, body)
-            | HeapStore(_, _, _, _, body)
-            | LetAllocPtr(_, body)
-            | SetAllocPtr(_, body)
-            | LetFuncAddr(_, _, body)
-            | LetJsArgCount(_, body)
-            | LetJsArgsBase(_, body)
-            | LetICGet(_, _, _, _, body)
-            | Call(_, _, _, body)
-            | CallIndirect(_, _, _, body)
-            | CallDirect(_, _, _, body)
-            | JsCall(_, _, _, _, body)
-            | JsCallIndirect(_, _, _, _, body)
-            | Label(_, body)
-            | PushCatch(_, body)
-            | PopCatch body
-            | LetJsPropGet(_, _, _, body)
-            | LetJsPropGetDyn(_, _, _, body)
-            | JsPropSet(_, _, _, body)
-            | JsPropSetDyn(_, _, _, body)
-            | LetJsArrayGet(_, _, _, body)
-            | JsArraySet(_, _, _, body)
-            | LetJsNewArray(_, _, body)
-            | LetFSharpPackedAggregate(_, _, _, body)
-            | LetJsNewObject(_, _, body) ->
-                collect body
-            | CaseJsBool(_, thn, els)
-            | CaseRawBool(_, thn, els) ->
-                collect thn
-                collect els
-            | Loop(_, _, _, body, after) ->
-                collect body
-                collect after
-            | PushCatchFrame(_, _, body, afterBody) ->
-                collect body
-                collect afterBody
-            | Return _
-            | Goto _
-            | GotoArgs _
-            | Throw _
-            | ThrowWithUnwind _ ->
-                ()
-        collect expr
-        labels
-        |> Seq.map (fun kvp -> kvp.Key, kvp.Value)
-        |> Map.ofSeq
-
     let buildJump (labelParams: Map<string, VReg list>) label (args: Atom list) =
         match Map.tryFind label labelParams with
         | Some pars when pars.Length <> args.Length ->
@@ -387,7 +327,7 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
         | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go labelParams body)
         | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go labelParams body)
 
-    go (collectLabelParams expr) expr
+    go Map.empty expr
 
 let lowerProgramGotoArgsToAssignments (program: Program) : Program =
     let lowerFunction f =
