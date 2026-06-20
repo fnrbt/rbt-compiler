@@ -63,6 +63,7 @@ type Expr =
     // Loop label and jump (for while loops)
     | Label of name:string * body:Expr   // Define a label
     | Goto of name:string                // Jump to a label (loop back)
+    | GotoArgs of name:string * args:Atom list // Jump to a parameterized join label
     // Multi-block label (for join points with multiple callers)
     // First block is entry, rest are jump targets
     // VReg list = parameter VRegs to pre-allocate (empty for entry block)
@@ -157,6 +158,250 @@ type Program = {
     Functions: FunDef list
     Main: Expr
 }
+
+let private atomMaxVReg = function
+    | Lit _ -> -1
+    | Vreg v -> v
+
+let private atomsMaxVReg atoms =
+    atoms |> List.fold (fun acc atom -> max acc (atomMaxVReg atom)) -1
+
+let rec private exprMaxVReg expr =
+    match expr with
+    | LetAtom(v, atom, body) ->
+        max v (max (atomMaxVReg atom) (exprMaxVReg body))
+    | LetPrim(v, _, args, body) ->
+        max v (max (atomsMaxVReg args) (exprMaxVReg body))
+    | CaseJsBool(cond, thn, els)
+    | CaseRawBool(cond, thn, els) ->
+        max (atomMaxVReg cond) (max (exprMaxVReg thn) (exprMaxVReg els))
+    | Return atom ->
+        atomMaxVReg atom
+    | Label(_, body) ->
+        exprMaxVReg body
+    | Goto _ ->
+        -1
+    | GotoArgs(_, args) ->
+        atomsMaxVReg args
+    | MultiLabel blocks ->
+        blocks
+        |> List.fold (fun acc (_, pars, body) -> max acc (max (List.fold max -1 pars) (exprMaxVReg body))) -1
+    | Loop(loopVars, initValues, condition, body, after) ->
+        max (List.fold max -1 loopVars) (max (atomsMaxVReg initValues) (max (atomMaxVReg condition) (max (exprMaxVReg body) (exprMaxVReg after))))
+    | Call(v, _, args, body)
+    | CallDirect(v, _, args, body) ->
+        max v (max (atomsMaxVReg args) (exprMaxVReg body))
+    | CallIndirect(v, addr, args, body) ->
+        max v (max (atomMaxVReg addr) (max (atomsMaxVReg args) (exprMaxVReg body)))
+    | JsCall(v, _, thisArg, args, body) ->
+        max v (max (atomMaxVReg thisArg) (max (atomsMaxVReg args) (exprMaxVReg body)))
+    | JsCallIndirect(v, addr, thisArg, args, body) ->
+        max v (max (atomMaxVReg addr) (max (atomMaxVReg thisArg) (max (atomsMaxVReg args) (exprMaxVReg body))))
+    | LetAllocPtr(v, body)
+    | LetFuncAddr(v, _, body)
+    | LetJsArgCount(v, body)
+    | LetJsArgsBase(v, body) ->
+        max v (exprMaxVReg body)
+    | SetAllocPtr(atom, body) ->
+        max (atomMaxVReg atom) (exprMaxVReg body)
+    | LetLoad(v, _, ptr, body) ->
+        max v (max (atomMaxVReg ptr) (exprMaxVReg body))
+    | Store(_, ptr, value, body) ->
+        max (atomMaxVReg ptr) (max (atomMaxVReg value) (exprMaxVReg body))
+    | LetPtrAdd(v, ptr, offset, body) ->
+        max v (max (atomMaxVReg ptr) (max (atomMaxVReg offset) (exprMaxVReg body)))
+    | LetHeapLoad(v, _, ptr, _, body) ->
+        max v (max (atomMaxVReg ptr) (exprMaxVReg body))
+    | HeapStore(_, ptr, _, value, body) ->
+        max (atomMaxVReg ptr) (max (atomMaxVReg value) (exprMaxVReg body))
+    | LetICGet(v, obj, _, _, body) ->
+        max v (max (atomMaxVReg obj) (exprMaxVReg body))
+    | Throw(_, value) ->
+        atomMaxVReg value
+    | PushCatchFrame(ctxAddr, _, body, afterBody) ->
+        max (atomMaxVReg ctxAddr) (max (exprMaxVReg body) (exprMaxVReg afterBody))
+    | PushCatch(_, body)
+    | PopCatch body ->
+        exprMaxVReg body
+    | ThrowWithUnwind(ctxAddr, value) ->
+        max (atomMaxVReg ctxAddr) (atomMaxVReg value)
+    | LetJsPropGet(v, obj, _, body) ->
+        max v (max (atomMaxVReg obj) (exprMaxVReg body))
+    | LetJsPropGetDyn(v, obj, key, body)
+    | LetJsArrayGet(v, obj, key, body) ->
+        max v (max (atomMaxVReg obj) (max (atomMaxVReg key) (exprMaxVReg body)))
+    | JsPropSet(obj, _, value, body) ->
+        max (atomMaxVReg obj) (max (atomMaxVReg value) (exprMaxVReg body))
+    | JsPropSetDyn(obj, key, value, body)
+    | JsArraySet(obj, key, value, body) ->
+        max (atomMaxVReg obj) (max (atomMaxVReg key) (max (atomMaxVReg value) (exprMaxVReg body)))
+    | LetJsNewArray(v, elems, body)
+    | LetFSharpPackedAggregate(v, _, elems, body) ->
+        max v (max (atomsMaxVReg elems) (exprMaxVReg body))
+    | LetJsNewObject(v, props, body) ->
+        max v (max (props |> List.map snd |> atomsMaxVReg) (exprMaxVReg body))
+
+let lowerGotoArgsToAssignments (expr: Expr) : Expr =
+    let mutable nextVReg = exprMaxVReg expr + 1
+    let fresh () =
+        let v = nextVReg
+        nextVReg <- nextVReg + 1
+        v
+
+    let collectLabelParams expr =
+        let labels = System.Collections.Generic.Dictionary<string, VReg list>(System.StringComparer.Ordinal)
+        let rec collect e =
+            match e with
+            | MultiLabel blocks ->
+                for (name, pars, body) in blocks do
+                    labels.[name] <- pars
+                    collect body
+            | LetAtom(_, _, body)
+            | LetPrim(_, _, _, body)
+            | LetLoad(_, _, _, body)
+            | Store(_, _, _, body)
+            | LetPtrAdd(_, _, _, body)
+            | LetHeapLoad(_, _, _, _, body)
+            | HeapStore(_, _, _, _, body)
+            | LetAllocPtr(_, body)
+            | SetAllocPtr(_, body)
+            | LetFuncAddr(_, _, body)
+            | LetJsArgCount(_, body)
+            | LetJsArgsBase(_, body)
+            | LetICGet(_, _, _, _, body)
+            | Call(_, _, _, body)
+            | CallIndirect(_, _, _, body)
+            | CallDirect(_, _, _, body)
+            | JsCall(_, _, _, _, body)
+            | JsCallIndirect(_, _, _, _, body)
+            | Label(_, body)
+            | PushCatch(_, body)
+            | PopCatch body
+            | LetJsPropGet(_, _, _, body)
+            | LetJsPropGetDyn(_, _, _, body)
+            | JsPropSet(_, _, _, body)
+            | JsPropSetDyn(_, _, _, body)
+            | LetJsArrayGet(_, _, _, body)
+            | JsArraySet(_, _, _, body)
+            | LetJsNewArray(_, _, body)
+            | LetFSharpPackedAggregate(_, _, _, body)
+            | LetJsNewObject(_, _, body) ->
+                collect body
+            | CaseJsBool(_, thn, els)
+            | CaseRawBool(_, thn, els) ->
+                collect thn
+                collect els
+            | Loop(_, _, _, body, after) ->
+                collect body
+                collect after
+            | PushCatchFrame(_, _, body, afterBody) ->
+                collect body
+                collect afterBody
+            | Return _
+            | Goto _
+            | GotoArgs _
+            | Throw _
+            | ThrowWithUnwind _ ->
+                ()
+        collect expr
+        labels
+        |> Seq.map (fun kvp -> kvp.Key, kvp.Value)
+        |> Map.ofSeq
+
+    let buildJump (labelParams: Map<string, VReg list>) label (args: Atom list) =
+        match Map.tryFind label labelParams with
+        | Some pars when pars.Length <> args.Length ->
+            failwithf "GotoArgs target '%s' arity mismatch: %d args, %d params" label args.Length pars.Length
+        | None when not (List.isEmpty args) ->
+            failwithf "GotoArgs target '%s' has no parameterized label in scope" label
+        | _ when List.isEmpty args ->
+            Goto label
+        | Some pars ->
+            let destinationSet = pars |> Set.ofList
+            let staged =
+                args
+                |> List.map (function
+                    | Vreg src when destinationSet.Contains src ->
+                        let temp = fresh()
+                        Some(temp, Vreg src), Vreg temp
+                    | atom ->
+                        None, atom)
+            let mutable res = Goto label
+            for i = pars.Length - 1 downto 0 do
+                let (_, atom) = staged.[i]
+                res <- LetAtom(pars.[i], atom, res)
+            for i = staged.Length - 1 downto 0 do
+                match fst staged.[i] with
+                | Some(temp, atom) -> res <- LetAtom(temp, atom, res)
+                | None -> ()
+            res
+        | None ->
+            failwithf "GotoArgs target '%s' has no parameterized label in scope" label
+
+    let rec go labelParams expr =
+        match expr with
+        | LetAtom(v, atom, body) -> LetAtom(v, atom, go labelParams body)
+        | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go labelParams body)
+        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go labelParams thn, go labelParams els)
+        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go labelParams thn, go labelParams els)
+        | Return _ -> expr
+        | Label(name, body) -> Label(name, go labelParams body)
+        | Goto _ -> expr
+        | GotoArgs(label, args) -> buildJump labelParams label args
+        | MultiLabel blocks ->
+            let labelParams' =
+                blocks
+                |> List.fold (fun acc (name, pars, _) -> Map.add name pars acc) labelParams
+            MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go labelParams' body))
+        | Loop(loopVars, initValues, condition, body, after) ->
+            Loop(loopVars, initValues, condition, go labelParams body, go labelParams after)
+        | Call(v, func, args, body) -> Call(v, func, args, go labelParams body)
+        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go labelParams body)
+        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go labelParams body)
+        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go labelParams body)
+        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go labelParams body)
+        | LetAllocPtr(v, body) -> LetAllocPtr(v, go labelParams body)
+        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go labelParams body)
+        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go labelParams body)
+        | Store(width, ptr, value, body) -> Store(width, ptr, value, go labelParams body)
+        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go labelParams body)
+        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go labelParams body)
+        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go labelParams body)
+        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go labelParams body)
+        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go labelParams body)
+        | LetJsArgCount(v, body) -> LetJsArgCount(v, go labelParams body)
+        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go labelParams body)
+        | Throw _ -> expr
+        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
+            PushCatchFrame(ctxAddr, handlerLabel, go labelParams body, go labelParams afterBody)
+        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go labelParams body)
+        | PopCatch body -> PopCatch(go labelParams body)
+        | ThrowWithUnwind _ -> expr
+        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go labelParams body)
+        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go labelParams body)
+        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go labelParams body)
+        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go labelParams body)
+        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go labelParams body)
+        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go labelParams body)
+        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go labelParams body)
+        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go labelParams body)
+        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go labelParams body)
+
+    go (collectLabelParams expr) expr
+
+let lowerProgramGotoArgsToAssignments (program: Program) : Program =
+    let lowerFunction f =
+        try
+            { f with Body = lowerGotoArgsToAssignments f.Body }
+        with ex ->
+            failwithf "while lowering GotoArgs in function '%s': %s" f.Name ex.Message
+    let main =
+        try
+            lowerGotoArgsToAssignments program.Main
+        with ex ->
+            failwithf "while lowering GotoArgs in <main>: %s" ex.Message
+    { Functions = program.Functions |> List.map lowerFunction
+      Main = main }
 
 /// Lower Linear CPS to Low IR with initial variable mapping
 /// Eliminates: LetDup (becomes copy), string-based variables (becomes VRegs)

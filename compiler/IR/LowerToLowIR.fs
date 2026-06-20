@@ -704,25 +704,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
     let assignParamsIter (ctx: LowerCtx) (labelName: string) (paramVregs: Low.VReg list) (args: LValue list) : Low.Expr =
         let pairs = List.zip paramVregs args
         let argAtoms = pairs |> List.map (fun (_, a) -> lowerValue ctx a)
-        let destinationSet = paramVregs |> Set.ofList
-        let stagedAtoms =
-            argAtoms
-            |> List.map (function
-                | Low.Vreg src when destinationSet.Contains src ->
-                    let temp = fresh ctx
-                    Some(temp, Low.Vreg src), Low.Vreg temp
-                | atom ->
-                    None, atom)
-        let mutable res = Low.Goto labelName
-        for i = pairs.Length - 1 downto 0 do
-            let (v, _) = pairs.[i]
-            let (_, atom) = stagedAtoms.[i]
-            res <- Low.LetAtom(v, atom, res)
-        for i = stagedAtoms.Length - 1 downto 0 do
-            match fst stagedAtoms.[i] with
-            | Some(temp, atom) -> res <- Low.LetAtom(temp, atom, res)
-            | None -> ()
-        res
+        if List.isEmpty pairs then
+            Low.Goto labelName
+        else
+            Low.GotoArgs(labelName, argAtoms)
 
     push ctx e (fun low -> result <- Some low)
 

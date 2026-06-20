@@ -1806,6 +1806,7 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
             blocks |> List.fold (fun acc (_, _, body) -> collectAssigned acc body) assigned
         | LowIR.Return _
         | LowIR.Goto _
+        | LowIR.GotoArgs _
         | LowIR.Throw _
         | LowIR.ThrowWithUnwind _ ->
             assigned
@@ -2102,6 +2103,7 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
                 returnsRoot <- returnsRoot || isRoot
                 changed
             | LowIR.Goto _
+            | LowIR.GotoArgs _
             | LowIR.Throw _
             | LowIR.ThrowWithUnwind _ ->
                 false
@@ -2297,6 +2299,7 @@ let rec private mutatesExceptionChain expr =
         blocks |> List.exists (fun (_, _, body) -> mutatesExceptionChain body)
     | LowIR.Return _
     | LowIR.Goto _
+    | LowIR.GotoArgs _
     | Throw _
     | ThrowWithUnwind _ ->
         false
@@ -2342,7 +2345,7 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
     | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
     | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) ->
         collectLabelsInExpr b
-    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Throw _ | ThrowWithUnwind _ ->
+    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
         Set.empty
 
 let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
@@ -2397,6 +2400,8 @@ let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
             add contLabel
         | Js.IR.LowIR.Goto name ->
             add name
+        | Js.IR.LowIR.GotoArgs(name, _) ->
+            add name
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             work.Push els
@@ -2445,6 +2450,8 @@ let rec private freeVRegsWithLabels (labelLiveIns: Map<string, Set<VReg>>) (expr
         freeVRegsWithLabels labelLiveIns body
     | Js.IR.LowIR.Goto name ->
         Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
+    | Js.IR.LowIR.GotoArgs(name, args) ->
+        Set.union (atomsUse args) (Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty)
     | MultiLabel blocks ->
         blocks
         |> List.fold (fun acc (_, pars, body) ->
@@ -2544,7 +2551,7 @@ let rec private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list
     | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
     | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) ->
         fromBody b
-    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Throw _ | ThrowWithUnwind _ ->
+    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
         []
 
 let private computeLabelLiveIns (expr: Expr) : Map<string, Set<VReg>> =
@@ -3137,6 +3144,7 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
                 cur <- body
             | LowIR.Return _
             | LowIR.Goto _
+            | LowIR.GotoArgs _
             | Throw _
             | ThrowWithUnwind _ ->
                 linear <- false
@@ -3210,6 +3218,7 @@ let private computeSafepointRoots
                 work.Push(VisitSafepoint body)
             | Js.IR.LowIR.Return _
             | Js.IR.LowIR.Goto _
+            | Js.IR.LowIR.GotoArgs _
             | Throw _
             | ThrowWithUnwind _ -> ()
         | ReduceSafepoint node ->
@@ -3240,6 +3249,9 @@ let private computeSafepointRoots
             | Js.IR.LowIR.Goto name ->
                 let live = Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
                 results.Push(live, [])
+            | Js.IR.LowIR.GotoArgs(name, args) ->
+                let live = Map.tryFind name labelLiveIns |> Option.defaultValue Set.empty
+                results.Push(Set.union (atomsUse args) live, [])
             | MultiLabel blocks ->
                 let mutable free = Set.empty
                 let mutable safepoints = []
@@ -3598,6 +3610,7 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
             blocks |> List.exists (fun (_, _, body) -> exprMaySafepoint known body)
         | LowIR.Return _
         | LowIR.Goto _
+        | LowIR.GotoArgs _
         | LowIR.Throw _
         | LowIR.ThrowWithUnwind _ ->
             false
@@ -3636,6 +3649,8 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
     | Js.IR.LowIR.Return _ ->
         PopCatch(expr)
     | Js.IR.LowIR.Goto name when not (Set.contains name localLabels) ->
+        PopCatch(expr)
+    | Js.IR.LowIR.GotoArgs(name, _) when not (Set.contains name localLabels) ->
         PopCatch(expr)
     | LetAtom(v, a, b) -> LetAtom(v, a, ensurePopCatchOnNormalExit localLabels b)
     | LetPrim(v, p, args, b) -> LetPrim(v, p, args, ensurePopCatchOnNormalExit localLabels b)
@@ -3685,7 +3700,7 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
         expr
     | PushCatch(handler, body) ->
         PushCatch(handler, ensurePopCatchOnNormalExit localLabels body)
-    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Throw _ | ThrowWithUnwind _ | LetFuncAddr(_, _, _) ->
+    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ | LetFuncAddr(_, _, _) ->
         expr
 
 // ============================================================================
@@ -10900,6 +10915,7 @@ let genFrameInit (_ctx: AllocCtx) (_initialStackOffset: int) (_frameSize: int) :
 /// Generated function signature: nativeint (contextPtr) -> int64
 /// contextPtr points to RuntimeContext (immediately before heap base)
 let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] =
+    let expr = LowIR.lowerGotoArgsToAssignments expr
     currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
     currentCompileFuncName <- "<main>"
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
@@ -10966,6 +10982,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
 /// Compile to executable bytes with patches for direct calls
 /// Generated function signature: nativeint (contextPtr) -> int64
 let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] * AddrPatch list =
+    let expr = LowIR.lowerGotoArgsToAssignments expr
     currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
     currentCompileFuncName <- "<main>"
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
@@ -11227,6 +11244,7 @@ let private directRegCallAbiFunctionsForProgram (prog: Program) =
 
 /// Compile a program with function definitions
 let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] =
+    let prog = LowIR.lowerProgramGotoArgsToAssignments prog
     let functionRootInfo = inferFunctionRootInfo prog jsCallConvention
     let functionMaySafepoints = inferFunctionMaySafepoints builtins prog
     // Collect internal function labels referenced by calls/func-addr so we can
@@ -11275,7 +11293,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 | PushCatchFrame(_, _, body, afterBody) ->
                     work.Push(afterBody)
                     cur <- body
-                | LowIR.Return _ | LowIR.Goto _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ ->
+                | LowIR.Return _ | LowIR.Goto _ | LowIR.GotoArgs _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ ->
                     linear <- false
         refs |> Seq.toList |> Set.ofList
 
@@ -11488,7 +11506,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                         work.Push(body); work.Push(after)
                     | PushCatchFrame(_, _, body, afterBody) ->
                         work.Push(body); work.Push(afterBody)
-                    | LowIR.Return _ | LowIR.Goto _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ -> ()
+                    | LowIR.Return _ | LowIR.Goto _ | LowIR.GotoArgs _ | LowIR.Throw _ | LowIR.ThrowWithUnwind _ -> ()
             scan "<main>" prog.Main
             for f in prog.Functions do scan f.Name f.Body
             sources |> Seq.distinct |> Seq.truncate 10 |> Seq.toList
@@ -13191,6 +13209,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
 
 let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * AddrPatch list * Map<string, int> =
     let swTotal = System.Diagnostics.Stopwatch.StartNew()
+    let prog = LowIR.lowerProgramGotoArgsToAssignments prog
     let functionRootInfo = inferFunctionRootInfo prog jsCallConvention
     let functionMaySafepoints = inferFunctionMaySafepoints builtins prog
     let directRegCallAbiFunctions = directRegCallAbiFunctionsForProgram prog

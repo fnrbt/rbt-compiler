@@ -1656,7 +1656,7 @@ let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
             | Low.PushCatchFrame(_, _, body, afterBody) ->
                 work.Push(afterBody)
                 cur <- body
-            | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
+            | Low.Return _ | Low.Goto _ | Low.GotoArgs _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
                 linear <- false
     calls |> Seq.toList |> Set.ofList
 
@@ -1697,7 +1697,7 @@ let private collectActuallyCalledLowExpr (expr: Low.Expr) : Set<string> =
             | Low.PushCatchFrame(_, _, body, afterBody) ->
                 work.Push(afterBody)
                 cur <- body
-            | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
+            | Low.Return _ | Low.Goto _ | Low.GotoArgs _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
                 linear <- false
     calls |> Seq.toList |> Set.ofList
 
@@ -1737,7 +1737,7 @@ let private lowExprNodeCount (expr: Low.Expr) : int =
             | Low.PushCatchFrame(_, _, body, afterBody) ->
                 work.Push(afterBody)
                 cur <- body
-            | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
+            | Low.Return _ | Low.Goto _ | Low.GotoArgs _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
                 linear <- false
     count
 
@@ -1782,7 +1782,7 @@ let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
             | Low.PushCatchFrame(_, _, body, afterBody) ->
                 work.Push(afterBody)
                 cur <- body
-            | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
+            | Low.Return _ | Low.Goto _ | Low.GotoArgs _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
                 linear <- false
     (calli, jscalli)
 
@@ -1824,7 +1824,7 @@ let private lowExprJsCalliSamples (expr: Low.Expr) : string list =
             | Low.PushCatchFrame(_, _, body, afterBody) ->
                 work.Push(afterBody)
                 cur <- body
-            | Low.Return _ | Low.Goto _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
+            | Low.Return _ | Low.Goto _ | Low.GotoArgs _ | Low.Throw _ | Low.ThrowWithUnwind _ ->
                 linear <- false
     samples |> Seq.toList
 
