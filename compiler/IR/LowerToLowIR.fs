@@ -125,7 +125,7 @@ type LowerCtx = {
     /// Loop continuations (use Label/Goto instead of inlining)
     /// Maps cont name -> (label name, param vregs)
     LoopConts: System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>
-    /// Reverse lookup: Ident.toLabel string -> (label name, param vregs) for push_catch
+    /// Reverse lookup: Ident.toLabel string -> (label name, param vregs) for catch pushes
     LoopContsByLabel: System.Collections.Generic.Dictionary<string, string * Low.VReg list>
     /// Lifted continuations (AwaitResume/Escaping) that become functions
     /// These will be added to the program's function list
@@ -269,6 +269,8 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     | LLetJsNewObject(_, _, body) -> containsAppCont contName body
     | LLetFuncAddr(_, _, body) -> containsAppCont contName body
     | LLetICGet(_, _, _, _, body) -> containsAppCont contName body
+    | LPushCatch(_, body) -> containsAppCont contName body
+    | LPopCatch body -> containsAppCont contName body
     | LLetAwait(_, _, _, _, resumeBody) -> containsAppCont contName resumeBody
     | LLetCont(_, _, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
     | LIfJsBool(_, thn, els)
@@ -295,6 +297,7 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
     | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
     | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body) | LPopCatch body
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countAppCont contName body
@@ -322,6 +325,7 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
     | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
     | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body) | LPopCatch body
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countAppContInCurrentContinuation contName body
@@ -337,13 +341,13 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
         (catchAll |> Option.map (countAppContInCurrentContinuation contName) |> Option.defaultValue 0)
     | LThrow _ | LRethrow _ | LHalt _ -> 0
 
-/// Pre-scan LExpr to find handler continuation names from push_catch builtins
+/// Pre-scan LExpr to find handler continuation names from structured catch pushes.
 let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
     let handlers = System.Collections.Generic.HashSet<string>()
     let rec scan (e: LExpr) =
         match e with
-        | LLetPrim(_, LBuiltin name, _, body) when name.StartsWith("push_catch:") ->
-            handlers.Add(name.Substring(11)) |> ignore
+        | LPushCatch(handler, body) ->
+            handlers.Add(Ident.toLabel handler) |> ignore
             scan body
         | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
         | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
@@ -354,8 +358,10 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
         | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
         | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+        | LPushCatch(_, body) | LPopCatch body
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) -> scan body
+        | LClosureCall(_, _, _, body)
+        | LPopCatch body -> scan body
         | LLetAwait(_, _, _, _, resumeBody) -> scan resumeBody
         | LLetCont(_, _, _, contBody, body) -> scan contBody; scan body
         | LIfJsBool(_, thn, els)
@@ -369,8 +375,8 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
     handlers
 
 /// Pre-register handler continuation labels in LoopConts.
-/// Called before lower() to ensure push_catch can find the handler labels.
-/// Handler LetConts appear after push_catch in the CPS tree (stmts wrap children),
+/// Called before lower() to ensure structured catch pushes can find handler labels.
+/// Handler LetConts appear after catch pushes in the CPS tree (stmts wrap children),
 /// so we must pre-allocate their VRegs and labels before lowering starts.
 let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
     if ctx.CatchHandlerConts.Count = 0 then ()
@@ -399,7 +405,9 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) -> scan body
+        | LClosureCall(_, _, _, body)
+        | LPushCatch(_, body)
+        | LPopCatch body -> scan body
         | LLetAwait(_, _, _, _, resumeBody) -> scan resumeBody
         | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> scan thn; scan els
@@ -516,6 +524,7 @@ let private containsEnvGetL (expr: LExpr) : bool =
         | LJsArraySet(_, _, _, body) | LLetJsNewArray(_, _, body)
         | LLetJsNewObject(_, _, body) | LLetFuncAddr(_, _, body)
         | LLetICGet(_, _, _, _, body) | LCall(_, _, _, body)
+        | LPushCatch(_, body) | LPopCatch body
         | LCallIndirect(_, _, _, body) | LClosureCall(_, _, _, body) ->
             work.Push(body)
         | LLetAwait(_, _, _, _, resumeBody) ->
@@ -554,6 +563,7 @@ let private collectAddressTakenFunctions (prog: LProgram) =
         | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
         | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
         | LLetICGet(_, _, _, _, body)
+        | LPushCatch(_, body) | LPopCatch body
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body)
         | LLetAwait(_, _, _, _, body) ->
@@ -597,6 +607,7 @@ let private collectDirectCallArgCounts (prog: LProgram) =
         | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
         | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+        | LPushCatch(_, body) | LPopCatch body
         | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body)
         | LLetAwait(_, _, _, _, body) ->
@@ -634,6 +645,7 @@ let private containsJsArgumentsBuiltin (expr: LExpr) =
             | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
             | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
             | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+            | LPushCatch(_, body) | LPopCatch body
             | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
             | LClosureCall(_, _, _, body)
             | LLetAwait(_, _, _, _, body) ->
@@ -752,17 +764,15 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     else
                         frames.Add(fun b -> Low.LetJsArgsBase(vreg, b))
                     cur <- body
-                | LLetPrim(var, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
+                | LPushCatch(handler, body) ->
                     clearLinearPrimCse cse
-                    let contLabel = name.Substring(11)
-                    let _ = bindVar ctx var
+                    let contLabel = Ident.toLabel handler
                     match ctx.LoopContsByLabel.TryGetValue(contLabel) with
                     | true, (handlerLabel, _) -> frames.Add(fun b -> Low.PushCatch(handlerLabel, b))
                     | false, _ -> failwithf "push_catch references unknown handler continuation: %s" contLabel
                     cur <- body
-                | LLetPrim(var, LBuiltin "pop_catch", [], body) ->
+                | LPopCatch body ->
                     clearLinearPrimCse cse
-                    let _ = bindVar ctx var
                     frames.Add(fun b -> Low.PopCatch(b))
                     cur <- body
                 | LLetPrim(var, LBuiltin "AllocPtr", [], body) ->

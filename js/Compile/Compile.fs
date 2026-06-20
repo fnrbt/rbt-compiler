@@ -4086,6 +4086,8 @@ let private containsTargetAwaitResumeContinuation (targetConts: Set<string>) (ex
         | Linearity.LLetJsNewObject(_, _, body)
         | Linearity.LLetFuncAddr(_, _, body)
         | Linearity.LLetICGet(_, _, _, _, body)
+        | Linearity.LPushCatch(_, body)
+        | Linearity.LPopCatch body
         | Linearity.LLetAwait(_, _, _, _, body)
         | Linearity.LCall(_, _, _, body)
         | Linearity.LCallIndirect(_, _, _, body)
@@ -4150,6 +4152,8 @@ let private liftTargetAwaitResumeContinuations (targetConts: Set<string>) (prog:
                     | Linearity.LLetJsNewObject(_, _, body)
                     | Linearity.LLetFuncAddr(_, _, body)
                     | Linearity.LLetICGet(_, _, _, _, body)
+                    | Linearity.LPushCatch(_, body)
+                    | Linearity.LPopCatch body
                     | Linearity.LLetAwait(_, _, _, _, body)
                     | Linearity.LCall(_, _, _, body)
                     | Linearity.LCallIndirect(_, _, _, body)
@@ -4213,6 +4217,8 @@ let private liftTargetAwaitResumeContinuations (targetConts: Set<string>) (prog:
             | Linearity.LLetJsNewObject(_, _, body)
             | Linearity.LLetFuncAddr(_, _, body)
             | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LPushCatch(_, body)
+            | Linearity.LPopCatch body
             | Linearity.LLetAwait(_, _, _, _, body)
             | Linearity.LCall(_, _, _, body)
             | Linearity.LCallIndirect(_, _, _, body)
@@ -4270,6 +4276,8 @@ let private collectAwaitResumeContinuationLabelsByBase (targetBases: Set<string>
         | Linearity.LLetJsNewObject(_, _, body)
         | Linearity.LLetFuncAddr(_, _, body)
         | Linearity.LLetICGet(_, _, _, _, body)
+        | Linearity.LPushCatch(_, body)
+        | Linearity.LPopCatch body
         | Linearity.LLetAwait(_, _, _, _, body)
         | Linearity.LCall(_, _, _, body)
         | Linearity.LCallIndirect(_, _, _, body)
@@ -4327,6 +4335,8 @@ let private collectNestedAwaitResumeContinuationLabels (rootConts: Set<string>) 
             | Linearity.LLetJsNewObject(_, _, body)
             | Linearity.LLetFuncAddr(_, _, body)
             | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LPushCatch(_, body)
+            | Linearity.LPopCatch body
             | Linearity.LLetAwait(_, _, _, _, body)
             | Linearity.LCall(_, _, _, body)
             | Linearity.LCallIndirect(_, _, _, body)
@@ -4376,6 +4386,8 @@ let private collectNestedAwaitResumeContinuationLabels (rootConts: Set<string>) 
             | Linearity.LLetJsNewObject(_, _, body)
             | Linearity.LLetFuncAddr(_, _, body)
             | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LPushCatch(_, body)
+            | Linearity.LPopCatch body
             | Linearity.LLetAwait(_, _, _, _, body)
             | Linearity.LCall(_, _, _, body)
             | Linearity.LCallIndirect(_, _, _, body)
@@ -4663,6 +4675,8 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                         | Linearity.LLetJsNewObject(_, _, body)
                         | Linearity.LLetFuncAddr(_, _, body)
                         | Linearity.LLetICGet(_, _, _, _, body)
+                        | Linearity.LPushCatch(_, body)
+                        | Linearity.LPopCatch body
                         | Linearity.LLetAwait(_, _, _, _, body)
                         | Linearity.LCall(_, _, _, body)
                         | Linearity.LCallIndirect(_, _, _, body)

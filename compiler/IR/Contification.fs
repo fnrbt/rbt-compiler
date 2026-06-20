@@ -95,7 +95,8 @@ let private collectHaltConts (expr: CpsExpr) : Set<Ident> =
             | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
             | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
             | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body) ->
+            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
+            | CpsPushCatch(_, body) | CpsPopCatch body ->
                 cur <- body
             | CpsIfJsBool(_, thn, els)
             | CpsIfRawBool(_, thn, els) ->
@@ -183,6 +184,8 @@ let private analyzeGroup (haltConts: Set<Ident>) (funs: CpsFunDef list) (body: C
             if names.Contains(funcName) then escaped.Add(funcName) |> ignore
             walk enclosing body
         | CpsLetICGet(_, obj, _, _, body) -> checkValue obj; walk enclosing body
+        | CpsPushCatch(_, body) -> walk enclosing body
+        | CpsPopCatch body -> walk enclosing body
         | CpsLetCont(_, _, _, contBody, body) ->
             walk enclosing contBody; walk enclosing body
         | CpsAppCont(_, args) -> checkValues args
@@ -320,6 +323,10 @@ let private renameBody (pars: Ident list) (body: CpsExpr) : Ident list * CpsExpr
             let obj' = renameVal env obj
             let v', env' = bind env v
             CpsLetICGet(v', obj', ph, ic, walk env' body)
+        | CpsPushCatch(handler, body) ->
+            CpsPushCatch(rename env handler, walk env body)
+        | CpsPopCatch body ->
+            CpsPopCatch(walk env body)
         | CpsLetCont(name, ps, kind, contBody, body) ->
             let name', envWithName = bind env name
             let ps', envWithParams = bindMany envWithName ps
@@ -392,6 +399,8 @@ let private rewriteCalls (haltConts: Set<Ident>) (contifiable: Set<Ident>) (expr
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, walk body)
         | CpsLetFuncAddr(v, fn, body) -> CpsLetFuncAddr(v, fn, walk body)
         | CpsLetICGet(v, obj, ph, ic, body) -> CpsLetICGet(v, obj, ph, ic, walk body)
+        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, walk body)
+        | CpsPopCatch body -> CpsPopCatch(walk body)
         | CpsLetCont(name, pars, kind, contBody, body) ->
             CpsLetCont(name, pars, kind, walk contBody, walk body)
         | CpsAppCont _ -> e
@@ -545,6 +554,10 @@ let contify (expr: CpsExpr) : CpsExpr =
                 frames.Add(fun b -> CpsLetFuncAddr(v, fn, b)); cur <- body
             | CpsLetICGet(v, obj, ph, ic, body) ->
                 frames.Add(fun b -> CpsLetICGet(v, obj, ph, ic, b)); cur <- body
+            | CpsPushCatch(handler, body) ->
+                frames.Add(fun b -> CpsPushCatch(handler, b)); cur <- body
+            | CpsPopCatch body ->
+                frames.Add(fun b -> CpsPopCatch b); cur <- body
             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
                 keepGoing <- false
             | CpsLetRec(funs, body) ->

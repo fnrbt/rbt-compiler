@@ -170,6 +170,10 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
             funcName = name || (v <> name && go body)
         | CpsLetICGet(v, obj, _, _, body) ->
             valueUses name obj || (v <> name && go body)
+        | CpsPushCatch(handler, body) ->
+            handler = name || go body
+        | CpsPopCatch body ->
+            go body
         | CpsLetCont(k, pars, _, contBody, body) ->
             (k <> name && go body)
             || (k <> name && not (List.contains name pars) && go contBody)
@@ -234,7 +238,9 @@ let measureExpr (expr: CpsExpr) : ProgramMetrics =
         | CpsLetJsNewArray(_, _, body)
         | CpsLetJsNewObject(_, _, body)
         | CpsLetFuncAddr(_, _, body)
-        | CpsLetICGet(_, _, _, _, body) ->
+        | CpsLetICGet(_, _, _, _, body)
+        | CpsPushCatch(_, body)
+        | CpsPopCatch body ->
             work.Push body
         | CpsIfJsBool(_, thn, els)
         | CpsIfRawBool(_, thn, els) ->
@@ -357,6 +363,8 @@ let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
+        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
+        | CpsPopCatch body -> CpsPopCatch(go body)
         | CpsLetCont(name, pars, kind, contBody, body) ->
             let contBody' = go contBody
             let body' = go body
@@ -392,12 +400,6 @@ let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
 let private labelOf name =
     Ident.toLabel name
 
-let private tryPushCatchTarget (name: string) =
-    if name.StartsWith("push_catch:") then
-        Some(name.Substring("push_catch:".Length))
-    else
-        None
-
 type private ContinuationDef = {
     Kind: LambdaKind
     Params: Ident list
@@ -413,12 +415,10 @@ type private ContinuationFacts = {
 let private collectContinuationFacts (program: CpsProgram) =
     let defs = System.Collections.Generic.Dictionary<Ident, ContinuationDef>()
     let unsafe = System.Collections.Generic.HashSet<Ident>()
-    let labels = System.Collections.Generic.Dictionary<string, Ident>()
     let directCalls = System.Collections.Generic.Dictionary<Ident, int>()
 
     let addDef name kind pars contBody =
         defs.[name] <- { Kind = kind; Params = pars; Body = contBody }
-        labels.[labelOf name] <- name
         match kind with
         | OneShot -> ()
         | AwaitResume
@@ -453,7 +453,9 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsLetJsNewArray(_, _, body)
         | CpsLetJsNewObject(_, _, body)
         | CpsLetFuncAddr(_, _, body)
-        | CpsLetICGet(_, _, _, _, body) ->
+        | CpsLetICGet(_, _, _, _, body)
+        | CpsPushCatch(_, body)
+        | CpsPopCatch body ->
             collectDefs body
         | CpsIfJsBool(_, thn, els)
         | CpsIfRawBool(_, thn, els) ->
@@ -489,22 +491,13 @@ let private collectContinuationFacts (program: CpsProgram) =
     let markFuncName name =
         if defs.ContainsKey name then unsafe.Add name |> ignore
 
-    let markPushCatch name =
-        match tryPushCatchTarget name with
-        | Some label ->
-            match labels.TryGetValue label with
-            | true, cont -> unsafe.Add cont |> ignore
-            | false, _ -> ()
-        | None -> ()
+    let markPushCatch handler =
+        if defs.ContainsKey handler then unsafe.Add handler |> ignore
 
     let rec collectUnsafe e =
         match e with
         | CpsLetVal(_, value, body) ->
             markValue value
-            collectUnsafe body
-        | CpsLetPrim(_, CpsBuiltin name, args, body) ->
-            markPushCatch name
-            markValues args
             collectUnsafe body
         | CpsLetPrim(_, _, args, body) ->
             markValues args
@@ -569,6 +562,11 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsLetICGet(_, obj, _, _, body) ->
             markValue obj
             collectUnsafe body
+        | CpsPushCatch(handler, body) ->
+            markPushCatch handler
+            collectUnsafe body
+        | CpsPopCatch body ->
+            collectUnsafe body
         | CpsLetCont(_, _, _, contBody, body) ->
             collectUnsafe contBody
             collectUnsafe body
@@ -628,7 +626,9 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsLetJsNewArray(_, _, body)
         | CpsLetJsNewObject(_, _, body)
         | CpsLetFuncAddr(_, _, body)
-        | CpsLetICGet(_, _, _, _, body) ->
+        | CpsLetICGet(_, _, _, _, body)
+        | CpsPushCatch(_, body)
+        | CpsPopCatch body ->
             collectDirectCalls body
         | CpsAppCont(name, _) ->
             addDirectCall name
@@ -720,6 +720,8 @@ let private pruneContinuationParams (program: CpsProgram) =
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
+        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
+        | CpsPopCatch body -> CpsPopCatch(go body)
         | CpsLetCont(name, pars, kind, contBody, body) ->
             let pars' =
                 match info.TryGetValue name with
@@ -821,6 +823,10 @@ let private substituteExpr subst expr =
                 CpsLetFuncAddr(v, funcName, go (removeSubst v subst) body)
             | CpsLetICGet(v, obj, propHash, icDataAddr, body) ->
                 CpsLetICGet(v, substituteValue subst obj, propHash, icDataAddr, go (removeSubst v subst) body)
+            | CpsPushCatch(handler, body) ->
+                CpsPushCatch(handler, go subst body)
+            | CpsPopCatch body ->
+                CpsPopCatch(go subst body)
             | CpsLetCont(name, pars, kind, contBody, body) ->
                 CpsLetCont(name, pars, kind, go (removeManySubst pars subst) contBody, go subst body)
             | CpsAppCont(name, args) ->
@@ -931,6 +937,9 @@ let private collectValueUseCounts (program: CpsProgram) =
         | CpsLetICGet(_, obj, _, _, body) ->
             addValue obj
             go body
+        | CpsPushCatch(_, body)
+        | CpsPopCatch body ->
+            go body
         | CpsLetCont(_, _, _, contBody, body) ->
             go contBody
             go body
@@ -1014,6 +1023,8 @@ let private forwardJumpContinuations (program: CpsProgram) =
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, retarget name pars target targetArgs body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, retarget name pars target targetArgs body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, retarget name pars target targetArgs body)
+        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, retarget name pars target targetArgs body)
+        | CpsPopCatch body -> CpsPopCatch(retarget name pars target targetArgs body)
         | CpsLetCont(k, ps, kind, contBody, body) when k <> name ->
             CpsLetCont(k, ps, kind, retarget name pars target targetArgs contBody, retarget name pars target targetArgs body)
         | CpsIfJsBool(cond, thn, els) ->
@@ -1077,6 +1088,8 @@ let private forwardJumpContinuations (program: CpsProgram) =
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
+        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
+        | CpsPopCatch body -> CpsPopCatch(go body)
         | CpsIfJsBool(cond, thn, els) -> CpsIfJsBool(cond, go thn, go els)
         | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
@@ -1132,6 +1145,10 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
         | CpsLetJsNewObject(v, props, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetJsNewObject(v, props, body'))
         | CpsLetFuncAddr(v, funcName, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetFuncAddr(v, funcName, body'))
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetICGet(v, obj, propHash, icDataAddr, body'))
+        | CpsPushCatch(handler, body) ->
+            replaceCall name pars contBody body |> Option.map (fun body' -> CpsPushCatch(handler, body'))
+        | CpsPopCatch body ->
+            replaceCall name pars contBody body |> Option.map CpsPopCatch
         | CpsLetCont(k, ps, kind, nestedContBody, body) when k <> name ->
             match replaceCall name pars contBody nestedContBody with
             | Some nestedContBody' -> Some(CpsLetCont(k, ps, kind, nestedContBody', body))
@@ -1221,6 +1238,8 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
+        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
+        | CpsPopCatch body -> CpsPopCatch(go body)
         | CpsIfJsBool(cond, thn, els) -> CpsIfJsBool(cond, go thn, go els)
         | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
@@ -1276,6 +1295,8 @@ let private continuationBodyCanDuplicate expr =
         | CpsLetJsNewObject _
         | CpsLetFuncAddr _
         | CpsLetICGet _
+        | CpsPushCatch _
+        | CpsPopCatch _
         | CpsLetCont _
         | CpsTry _
         | CpsLetRec _ ->
@@ -1353,6 +1374,12 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) ->
             let count, body' = replaceCalls name pars contBody body
             count, CpsLetICGet(v, obj, propHash, icDataAddr, body')
+        | CpsPushCatch(handler, body) ->
+            let count, body' = replaceCalls name pars contBody body
+            count, CpsPushCatch(handler, body')
+        | CpsPopCatch body ->
+            let count, body' = replaceCalls name pars contBody body
+            count, CpsPopCatch body'
         | CpsLetCont(k, ps, kind, nestedContBody, body) when k <> name ->
             let contCount, nestedContBody' = replaceCalls name pars contBody nestedContBody
             let bodyCount, body' = replaceCalls name pars contBody body
@@ -1445,6 +1472,8 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
+        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
+        | CpsPopCatch body -> CpsPopCatch(go body)
         | CpsIfJsBool(cond, thn, els) -> CpsIfJsBool(cond, go thn, go els)
         | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
@@ -1499,6 +1528,8 @@ let private removeUnusedContinuations (program: CpsProgram) =
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
+        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
+        | CpsPopCatch body -> CpsPopCatch(go body)
         | CpsIfJsBool(cond, thn, els) -> CpsIfJsBool(cond, go thn, go els)
         | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, go thn, go els)
         | CpsTry(body, catches, catchAll) ->
@@ -1582,6 +1613,8 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
         | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
+        | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
+        | CpsPopCatch body -> CpsPopCatch(go body)
         | CpsLetCont(name, pars, kind, contBody, body) ->
             CpsLetCont(name, pars, kind, go contBody, go body)
         | CpsIfJsBool(CpsConst cond, thn, els) when foldBranches ->

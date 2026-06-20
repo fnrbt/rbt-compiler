@@ -92,6 +92,8 @@ type LExpr =
     | LClosureCall of var: Ident * closure: LValue * args: LValue list * body: LExpr
 
     // Exception handling
+    | LPushCatch of handler: Ident * body: LExpr
+    | LPopCatch of body: LExpr
     | LTry of body: LExpr
            * catches: (int * Ident list * LExpr) list
            * catchAll: LExpr option
@@ -246,6 +248,10 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
             Set.ofList [asyncPromise; resumeCont]
             Set.remove var (freeVarsL resumeBody)
         ]
+
+    | LPushCatch(_, body)
+    | LPopCatch body ->
+        freeVarsL body
 
     | LLetCont(name, pars, _, contBody, body) ->
         // Free vars of cont body minus params, union with free vars of body
@@ -433,6 +439,11 @@ let rec private exprMentionsAliases aliases expr =
         | LLetICGet(var, obj, _, _, body) ->
             valueUsesAny aliases obj
             || exprMentionsAliases (Set.remove var aliases) body
+        | LPushCatch(handler, body) ->
+            Set.contains handler aliases
+            || exprMentionsAliases aliases body
+        | LPopCatch body ->
+            exprMentionsAliases aliases body
         | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
             valueUsesAny aliases promise
             || Set.contains asyncPromise aliases
@@ -615,6 +626,12 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             | LLetICGet(var, obj, propHash, icDataAddr, body) ->
                 let body', stats = optExpr body
                 LLetICGet(var, obj, propHash, icDataAddr, body'), stats
+            | LPushCatch(handler, body) ->
+                let body', stats = optExpr body
+                LPushCatch(handler, body'), stats
+            | LPopCatch body ->
+                let body', stats = optExpr body
+                LPopCatch body', stats
             | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
                 let resumeBody', stats = optExpr resumeBody
                 LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody'), stats
@@ -746,6 +763,9 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 | LLetICGet(var, obj, _, _, body) ->
                     if Set.contains var aliases || valueUsesAny aliases obj then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
+                | LPushCatch _
+                | LPopCatch _ ->
+                    None
                 | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
                     if Set.contains var aliases || valueUsesAny aliases promise || Set.contains asyncPromise aliases || Set.contains resumeCont aliases || exprMentionsAliases aliases resumeBody then None
                     else Some plan
@@ -984,6 +1004,8 @@ let rec private linearInlineNodeCount expr =
     | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body)
     | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
@@ -1028,6 +1050,8 @@ let rec private linearInlineHaltCount expr =
     | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body)
     | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
@@ -1130,6 +1154,9 @@ let rec private linearInlineHasDisallowed allowEffects self expr =
     | LLetJsNewObject(_, _, body)
     | LLetICGet(_, _, _, _, body) ->
         not allowEffects || linearInlineHasDisallowed allowEffects self body
+    | LPushCatch _
+    | LPopCatch _ ->
+        true
     | LLetCont(_, _, _, contBody, body) ->
         not allowEffects
         || linearInlineHasDisallowed allowEffects self contBody
@@ -1261,6 +1288,10 @@ let private freshenLinearInlineFunction params body =
         | LLetAwait(v, promise, asyncPromise, resumeCont, body) ->
             let v' = freshLike v
             LLetAwait(v', substValue env promise, substId env asyncPromise, substId env resumeCont, go (addId v v' env) contEnv body)
+        | LPushCatch(handler, body) ->
+            LPushCatch(substCont contEnv handler, go env contEnv body)
+        | LPopCatch body ->
+            LPopCatch(go env contEnv body)
         | LCall(v, func, args, body) ->
             let v' = freshLike v
             LCall(v', substCont contEnv func, args |> List.map (substValue env), go (addId v v' env) contEnv body)
@@ -1327,6 +1358,8 @@ let private replaceLinearInlineHaltsWithCont cont expr =
         | LLetFuncAddr(v, funcName, body) -> LLetFuncAddr(v, funcName, go body)
         | LLetICGet(v, obj, propHash, icDataAddr, body) -> LLetICGet(v, obj, propHash, icDataAddr, go body)
         | LLetAwait(v, promise, asyncPromise, resumeCont, body) -> LLetAwait(v, promise, asyncPromise, resumeCont, go body)
+        | LPushCatch(handler, body) -> LPushCatch(handler, go body)
+        | LPopCatch body -> LPopCatch(go body)
         | LLetCont(name, pars, kind, contBody, body) -> LLetCont(name, pars, kind, go contBody, go body)
         | LIfJsBool(cond, thn, els) -> LIfJsBool(cond, go thn, go els)
         | LIfRawBool(cond, thn, els) -> LIfRawBool(cond, go thn, go els)
@@ -1393,6 +1426,8 @@ let private inlineLinearFunctionsOnce (contract: ProgramOptimizationContract) (p
             | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, rewriteExpr active body)
             | LLetFuncAddr(v, funcName, body) -> LLetFuncAddr(v, funcName, rewriteExpr active body)
             | LLetICGet(v, obj, propHash, icDataAddr, body) -> LLetICGet(v, obj, propHash, icDataAddr, rewriteExpr active body)
+            | LPushCatch(handler, body) -> LPushCatch(handler, rewriteExpr active body)
+            | LPopCatch body -> LPopCatch(rewriteExpr active body)
             | LLetAwait(v, promise, asyncPromise, resumeCont, body) -> LLetAwait(v, promise, asyncPromise, resumeCont, rewriteExpr active body)
             | LLetCont(name, pars, kind, contBody, body) ->
                 LLetCont(name, pars, kind, rewriteExpr active contBody, rewriteExpr active body)
@@ -1648,6 +1683,8 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
             | LLetJsNewObject _
             | LLetFuncAddr _
             | LLetICGet _
+            | LPushCatch _
+            | LPopCatch _
             | LLetAwait _
             | LLetCont _
             | LTry _
@@ -1771,6 +1808,10 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
                 LLetFuncAddr(var, funcName, rewrite (clearCompactFieldFacts state) body)
             | LLetICGet(var, obj, propHash, icDataAddr, body) ->
                 LLetICGet(var, obj, propHash, icDataAddr, rewrite (clearCompactFieldFacts state) body)
+            | LPushCatch(handler, body) ->
+                LPushCatch(handler, rewrite (clearCompactFieldFacts state) body)
+            | LPopCatch body ->
+                LPopCatch(rewrite (clearCompactFieldFacts state) body)
             | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
                 LLetAwait(var, promise, asyncPromise, resumeCont, rewrite emptyCompactFieldForwardState resumeBody)
             | LLetCont(name, pars, kind, contBody, body) ->
@@ -1933,6 +1974,8 @@ let private collectContLiveParamSets (prog: LProgram) =
         | LLetJsNewObject(_, _, body)
         | LLetFuncAddr(_, _, body)
         | LLetICGet(_, _, _, _, body)
+        | LPushCatch(_, body)
+        | LPopCatch body
         | LLetAwait(_, _, _, _, body)
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
@@ -1970,6 +2013,8 @@ let private meaningfulValueUses (liveParams: Map<Ident, Ident list * Set<Ident>>
         | LLetFuncAddr(var, _, body) -> Set.remove var (loop body)
         | LLetICGet(var, obj, _, _, body) -> Set.union (valueVars obj) (Set.remove var (loop body))
         | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) -> Set.unionMany [valueVars promise; Set.ofList [asyncPromise; resumeCont]; Set.remove var (loop resumeBody)]
+        | LPushCatch(handler, body) -> Set.add handler (loop body)
+        | LPopCatch body -> loop body
         | LLetCont(name, pars, _, contBody, body) ->
             let contUses = pars |> List.fold (fun s p -> Set.remove p s) (loop contBody) |> Set.remove name
             Set.union contUses (loop body)
@@ -2046,6 +2091,8 @@ let private tryFindClosureCaptureValuesInExpr (name: Ident) (e: LExpr) : LValue 
         | LLetJsNewObject(_, _, body)
         | LLetFuncAddr(_, _, body)
         | LLetICGet(_, _, _, _, body)
+        | LPushCatch(_, body)
+        | LPopCatch body
         | LLetAwait(_, _, _, _, body)
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
@@ -2090,6 +2137,8 @@ let tryFindFunctionClosureCaptureValues (funcName: Ident) (prog: LProgram) : LVa
         | LLetJsNewObject(_, _, body)
         | LLetFuncAddr(_, _, body)
         | LLetICGet(_, _, _, _, body)
+        | LPushCatch(_, body)
+        | LPopCatch body
         | LLetAwait(_, _, _, _, body)
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
@@ -2186,6 +2235,8 @@ let propagateLinearFrameOrigins (prog: LProgram) =
         | LJsPropSetDyn(_, _, _, body)
         | LJsArraySet(_, _, _, body)
         | LLetICGet(_, _, _, _, body)
+        | LPushCatch(_, body)
+        | LPopCatch body
         | LLetAwait(_, _, _, _, body) -> walk contParams body
         | LCall(var, _, _, body)
         | LCallIndirect(var, _, _, body)
@@ -2229,6 +2280,8 @@ let private collectLinearityEnvParams (prog: LProgram) =
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body) -> walk acc body
+        | LPushCatch(_, body)
+        | LPopCatch body -> walk acc body
         | LLetCont(_, _, _, contBody, body) -> walk (walk acc body) contBody
         | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> walk (walk acc thn) els
@@ -2297,6 +2350,9 @@ let private envSlotsReadFrom (envIds: Set<Ident>) (e: LExpr) : int list =
         | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body) ->
             loop acc body
+        | LPushCatch(_, body)
+        | LPopCatch body ->
+            loop acc body
         | LLetEnvGet(_, env, slot, body) ->
             let acc = if Set.contains env envIds then Set.add slot acc else acc
             loop acc body
@@ -2343,6 +2399,8 @@ let rec private containsEnvGet (e: LExpr) : bool =
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body
     | LLetCont(_, _, _, _, body) -> containsEnvGet body
     | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> false
     | LLetAwait(_, _, _, _, resumeBody) -> containsEnvGet resumeBody
@@ -2386,6 +2444,9 @@ let private tryFindEnvId (expr: LExpr) : Ident option =
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
         | LClosureCall(_, _, _, body) ->
+            work.Push(body)
+        | LPushCatch(_, body)
+        | LPopCatch body ->
             work.Push(body)
         | LLetCont(_, _, _, contBody, body) ->
             work.Push(body)
@@ -2446,6 +2507,8 @@ let rec private exprUses names = function
     | LLetFuncAddr(_, _, body) -> exprUses names body
     | LLetICGet(_, o, _, _, body) -> valueUses names o || exprUses names body
     | LLetAwait(_, p, ap, k, body) -> valueUses names p || Set.contains ap names || Set.contains k names || exprUses names body
+    | LPushCatch(handler, body) -> Set.contains handler names || exprUses names body
+    | LPopCatch body -> exprUses names body
     | LCall(_, f, args, body) -> Set.contains f names || List.exists (valueUses names) args || exprUses names body
     | LCallIndirect(_, f, args, body) -> valueUses names f || List.exists (valueUses names) args || exprUses names body
     | LClosureCall(_, f, args, body) -> valueUses names f || List.exists (valueUses names) args || exprUses names body
@@ -2480,6 +2543,8 @@ let private tryPickOsrSearchChild visit = function
     | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body)
     | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
@@ -2515,6 +2580,8 @@ let private tryMapOsrSearchChild visit = function
     | LLetJsNewObject(v, props, body) -> visit body |> Option.map (fun body' -> LLetJsNewObject(v, props, body'))
     | LLetFuncAddr(v, f, body) -> visit body |> Option.map (fun body' -> LLetFuncAddr(v, f, body'))
     | LLetICGet(v, o, h, ic, body) -> visit body |> Option.map (fun body' -> LLetICGet(v, o, h, ic, body'))
+    | LPushCatch(handler, body) -> visit body |> Option.map (fun body' -> LPushCatch(handler, body'))
+    | LPopCatch body -> visit body |> Option.map LPopCatch
     | LLetAwait(v, p, ap, k, body) -> visit body |> Option.map (fun body' -> LLetAwait(v, p, ap, k, body'))
     | LCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LCall(v, f, args, body'))
     | LCallIndirect(v, f, args, body) -> visit body |> Option.map (fun body' -> LCallIndirect(v, f, args, body'))
@@ -2570,6 +2637,8 @@ let private mapOsrChildrenWithDepth visit depth = function
     | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, visit depth body)
     | LLetFuncAddr(v, f, body) -> LLetFuncAddr(v, f, visit depth body)
     | LLetICGet(v, o, h, ic, body) -> LLetICGet(v, o, h, ic, visit depth body)
+    | LPushCatch(handler, body) -> LPushCatch(handler, visit depth body)
+    | LPopCatch body -> LPopCatch(visit depth body)
     | LLetAwait(v, p, ap, k, body) -> LLetAwait(v, p, ap, k, visit depth body)
     | LCall(v, f, args, body) -> LCall(v, f, args, visit depth body)
     | LCallIndirect(v, f, args, body) -> LCallIndirect(v, f, args, visit depth body)
@@ -2666,6 +2735,10 @@ let private freshenBinders expr =
         | LLetAwait(v, promise, asyncPromise, resumeCont, body) ->
             let v' = freshLike v
             LLetAwait(v', substValue env promise, substId env asyncPromise, substId env resumeCont, go (Map.add v v' env) contEnv body)
+        | LPushCatch(handler, body) ->
+            LPushCatch(substCont contEnv handler, go env contEnv body)
+        | LPopCatch body ->
+            LPopCatch(go env contEnv body)
         | LCall(v, func, args, body) ->
             let v' = freshLike v
             LCall(v', substCont contEnv func, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
@@ -2731,7 +2804,9 @@ let private tryFindIdentWithOrigin targetOrigin expr =
         | LLetEnvGet(_, _, _, body)
         | LJsPropSet(_, _, _, body)
         | LJsPropSetDyn(_, _, _, body)
-        | LJsArraySet(_, _, _, body) ->
+        | LJsArraySet(_, _, _, body)
+        | LPushCatch(_, body)
+        | LPopCatch body ->
             go body
         | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) ->
@@ -2825,6 +2900,8 @@ let private substituteContParams (resumeValueParam: Ident) target expr =
         | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props |> List.map (fun (k, v) -> k, substValue subst v), substExpr (Map.remove v subst) body)
         | LLetFuncAddr(v, f, body) -> LLetFuncAddr(v, f, substExpr (Map.remove v subst) body)
         | LLetICGet(v, o, h, ic, body) -> LLetICGet(v, substValue subst o, h, ic, substExpr (Map.remove v subst) body)
+        | LPushCatch(handler, body) -> LPushCatch(handler, substExpr subst body)
+        | LPopCatch body -> LPopCatch(substExpr subst body)
         | LLetAwait(v, p, ap, k, body) -> LLetAwait(v, substValue subst p, ap, k, substExpr (Map.remove v subst) body)
         | LCall(v, f, args, body) -> LCall(v, f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
         | LCallIndirect(v, f, args, body) -> LCallIndirect(v, substValue subst f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
@@ -2888,14 +2965,12 @@ let private enterRejectedContinuation resumeValueParam rejectedContName resumeBo
 
 let private dropStaleCatchPops expr =
     let rec go catchDepth = function
-        | LLetPrim(v, LBuiltin name, [], body) when name.StartsWith("push_catch:") ->
-            LLetPrim(v, LBuiltin name, [], go (catchDepth + 1) body)
-        | LLetPrim(v, LBuiltin "pop_catch", [], LDrop(dropVar, body)) when catchDepth = 0 && v = dropVar ->
+        | LPushCatch(handler, body) ->
+            LPushCatch(handler, go (catchDepth + 1) body)
+        | LPopCatch body when catchDepth = 0 ->
             go catchDepth body
-        | LLetPrim(_, LBuiltin "pop_catch", [], body) when catchDepth = 0 ->
-            go catchDepth body
-        | LLetPrim(v, LBuiltin "pop_catch", [], body) ->
-            LLetPrim(v, LBuiltin "pop_catch", [], go (catchDepth - 1) body)
+        | LPopCatch body ->
+            LPopCatch(go (catchDepth - 1) body)
         | expr -> mapOsrChildrenWithDepth go catchDepth expr
     go 0 expr
 
@@ -2909,6 +2984,7 @@ let private continuationRefs expr =
         | LCall(_, f, _, _) -> refs.Add f |> ignore
         | LClosureCall(_, LVar f, _, _) -> refs.Add f |> ignore
         | LAppCont(cont, _) -> refs.Add cont |> ignore
+        | LPushCatch(handler, _) -> refs.Add handler |> ignore
         | _ -> ()
         mapOsrChildren (fun child -> walk child; child) expr |> ignore
     walk expr
@@ -2997,8 +3073,8 @@ let private collectLinearPushCatchHandlers expr =
     let handlers = System.Collections.Generic.HashSet<string>()
     let rec walk expr =
         match expr with
-        | LLetPrim(_, LBuiltin name, _, _) when name.StartsWith("push_catch:", System.StringComparison.Ordinal) ->
-            handlers.Add(name.Substring("push_catch:".Length)) |> ignore
+        | LPushCatch(handler, _) ->
+            handlers.Add(Ident.toLabel handler) |> ignore
         | _ ->
             ()
         mapOsrChildren (fun child -> walk child; child) expr |> ignore
@@ -3115,6 +3191,11 @@ let private collectLinearContinuationRefFacts expr =
         | LLetICGet(_, obj, _, _, body) ->
             markValue obj
             walk body
+        | LPushCatch(handler, body) ->
+            markIdent handler
+            walk body
+        | LPopCatch body ->
+            walk body
         | LLetAwait(_, promise, asyncPromise, resumeCont, resumeBody) ->
             markValue promise
             markIdent asyncPromise
@@ -3225,6 +3306,11 @@ let rec private linearExprHasMeaningfulUse names expr =
         | LLetICGet(var, obj, _, _, body) ->
             valueUsesAny names obj
             || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LPushCatch(handler, body) ->
+            Set.contains handler names
+            || linearExprHasMeaningfulUse names body
+        | LPopCatch body ->
+            linearExprHasMeaningfulUse names body
         | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
             valueUsesAny names promise
             || Set.contains asyncPromise names
@@ -3354,6 +3440,10 @@ let private removeLinearParamDrops removed expr =
                 LLetFuncAddr(var, funcName, go (removeBound var names) body)
             | LLetICGet(var, obj, propHash, icDataAddr, body) ->
                 LLetICGet(var, obj, propHash, icDataAddr, go (removeBound var names) body)
+            | LPushCatch(handler, body) ->
+                LPushCatch(handler, go names body)
+            | LPopCatch body ->
+                LPopCatch(go names body)
             | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
                 LLetAwait(var, promise, asyncPromise, resumeCont, go (removeBound var names) resumeBody)
             | LLetCont(name, pars, kind, contBody, body) ->
@@ -3469,6 +3559,8 @@ let private retargetLinearContinuationApps name pars target targetArgs expr =
         | LLetJsNewObject(v, props, body) -> LLetJsNewObject(v, props, go body)
         | LLetFuncAddr(v, funcName, body) -> LLetFuncAddr(v, funcName, go body)
         | LLetICGet(v, obj, propHash, icDataAddr, body) -> LLetICGet(v, obj, propHash, icDataAddr, go body)
+        | LPushCatch(handler, body) -> LPushCatch(handler, go body)
+        | LPopCatch body -> LPopCatch(go body)
         | LLetAwait(v, promise, asyncPromise, resumeCont, body) -> LLetAwait(v, promise, asyncPromise, resumeCont, go body)
         | LCall(v, func, args, body) -> LCall(v, func, args, go body)
         | LCallIndirect(v, addr, args, body) -> LCallIndirect(v, addr, args, go body)
@@ -3681,6 +3773,8 @@ let optimizeLinearPredicateBranchesWithStats (prog: LProgram) : LProgram * Linea
             | LLetJsNewObject(var, props, body) -> LLetJsNewObject(var, props, go body)
             | LLetFuncAddr(var, funcName, body) -> LLetFuncAddr(var, funcName, go body)
             | LLetICGet(var, obj, propHash, icDataAddr, body) -> LLetICGet(var, obj, propHash, icDataAddr, go body)
+            | LPushCatch(handler, body) -> LPushCatch(handler, go body)
+            | LPopCatch body -> LPopCatch(go body)
             | LLetAwait(var, promise, asyncPromise, resumeCont, body) -> LLetAwait(var, promise, asyncPromise, resumeCont, go body)
             | LCall(var, func, args, body) -> LCall(var, func, args, go body)
             | LCallIndirect(var, addr, args, body) -> LCallIndirect(var, addr, args, go body)
@@ -3799,6 +3893,8 @@ let optimizeLinearLoopInvariantHoistsWithStats (prog: LProgram) : LProgram * Lin
             | LLetJsNewObject(var, props, body) -> LLetJsNewObject(var, props, go body)
             | LLetFuncAddr(var, funcName, body) -> LLetFuncAddr(var, funcName, go body)
             | LLetICGet(var, obj, propHash, icDataAddr, body) -> LLetICGet(var, obj, propHash, icDataAddr, go body)
+            | LPushCatch(handler, body) -> LPushCatch(handler, go body)
+            | LPopCatch body -> LPopCatch(go body)
             | LLetAwait(var, promise, asyncPromise, resumeCont, body) -> LLetAwait(var, promise, asyncPromise, resumeCont, go body)
             | LCall(var, func, args, body) -> LCall(var, func, args, go body)
             | LCallIndirect(var, addr, args, body) -> LCallIndirect(var, addr, args, go body)
@@ -3942,6 +4038,10 @@ let private substituteFreeValue target replacement expr =
             LLetFuncAddr(v, f, if v = target then body else go body)
         | LLetICGet(v, obj, propHash, icDataAddr, body) ->
             LLetICGet(v, substValue obj, propHash, icDataAddr, if v = target then body else go body)
+        | LPushCatch(handler, body) ->
+            LPushCatch(handler, go body)
+        | LPopCatch body ->
+            LPopCatch(go body)
         | LLetAwait(v, promise, asyncPromise, resumeCont, body) ->
             LLetAwait(v, substValue promise, asyncPromise, resumeCont, if v = target then body else go body)
         | LCall(v, f, args, body) ->
@@ -4427,6 +4527,10 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
             LLetFuncAddr(v, f, mapExpr (addVisibleFrameOrigin visible v) body)
         | LLetICGet(v, obj, propHash, icDataAddr, body) ->
             LLetICGet(v, obj, propHash, icDataAddr, mapExpr (addVisibleFrameOrigin visible v) body)
+        | LPushCatch(handler, body) ->
+            LPushCatch(handler, mapExpr visible body)
+        | LPopCatch body ->
+            LPopCatch(mapExpr visible body)
         | LLetAwait(v, promise, asyncPromise, resumeCont, body) ->
             LLetAwait(v, promise, asyncPromise, resumeCont, mapExpr (addVisibleFrameOrigin visible v) body)
         | LCall(v, f, args, body) ->
@@ -4561,6 +4665,10 @@ let rewriteAwaitResumeBoxCaptures (prog: LProgram) : LProgram =
                     LLetFuncAddr(v, f, reload body)
                 | LLetICGet(v, obj, propHash, icDataAddr, body) ->
                     wrapReloads [obj] (LLetICGet(v, obj, propHash, icDataAddr, reload body))
+                | LPushCatch(handler, body) ->
+                    LPushCatch(handler, reload body)
+                | LPopCatch body ->
+                    LPopCatch(reload body)
                 | LLetAwait(v, promise, asyncPromise, resumeCont, body) ->
                     wrapReloads [promise] (LLetAwait(v, promise, asyncPromise, resumeCont, reload body))
                 | LCall(v, f, args, body) ->
@@ -4829,6 +4937,9 @@ let collectAwaitResumeInfos (prog: LProgram) : AwaitResumeInfo list =
         | LCallIndirect(v, _, _, body)
         | LClosureCall(v, _, _, body) ->
             walk enclosing (addVisibleFrameOrigin visible v) body
+        | LPushCatch(_, body)
+        | LPopCatch body ->
+            walk enclosing visible body
         | LLetDup(a, b, _, body) ->
             walk enclosing (addVisibleFrameOrigin (addVisibleFrameOrigin visible a) b) body
         | LDrop(_, body)
@@ -4931,6 +5042,9 @@ let countUses (e: CpsExpr) : System.Collections.Generic.Dictionary<Ident, int> =
             work.Push(body)
         | CpsLetICGet(_, obj, _, _, body) ->
             countValue obj
+            work.Push(body)
+        | CpsPushCatch(_, body)
+        | CpsPopCatch body ->
             work.Push(body)
         | CpsAppFun(_, args, _) ->
             countValues args
@@ -5222,6 +5336,12 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 curCtx.Copies.[var] <- copies
                 curStack <- (fun result -> LLetICGet(var, lobj, propHash, icDataAddr, wrapper result)) :: curStack
                 curExpr <- body
+            | CpsPushCatch(handler, body) ->
+                curStack <- (fun result -> LPushCatch(handler, result)) :: curStack
+                curExpr <- body
+            | CpsPopCatch body ->
+                curStack <- (fun result -> LPopCatch result) :: curStack
+                curExpr <- body
             | _ ->
                 continuePeeling <- false
 
@@ -5418,7 +5538,9 @@ let private propagateContParamOrigins (prog: CpsProgram) =
         | CpsLetJsNewArray(_, _, body)
         | CpsLetJsNewObject(_, _, body)
         | CpsLetFuncAddr(_, _, body)
-        | CpsLetICGet(_, _, _, _, body) -> walk contParams body
+        | CpsLetICGet(_, _, _, _, body)
+        | CpsPushCatch(_, body)
+        | CpsPopCatch body -> walk contParams body
         | CpsIfJsBool(_, thn, els)
         | CpsIfRawBool(_, thn, els) -> walk contParams thn; walk contParams els
         | CpsAppFun(_, _, _) | CpsAppFunIndirect(_, _, _) | CpsAppClosure(_, _, _) -> ()
@@ -5426,6 +5548,9 @@ let private propagateContParamOrigins (prog: CpsProgram) =
             walk contParams body
             catches |> List.iter (fun (_, _, h) -> walk contParams h)
             catchAll |> Option.iter (walk contParams)
+        | CpsLetRec(funs, body) ->
+            funs |> List.iter (fun f -> walk contParams f.Body)
+            walk contParams body
         | CpsThrow _ | CpsRethrow _ | CpsHalt _ -> ()
     for f in prog.Functions do walk Map.empty f.Body
     walk Map.empty prog.Main

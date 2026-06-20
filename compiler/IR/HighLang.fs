@@ -271,10 +271,8 @@ let builtinSemanticDomain (name: string) =
     | "await"
     | "gen_check_throw"
     | "gen_save_cont"
-    | "pop_catch"
     | "microtask_checkpoint"
     | "microtask_enqueue" -> RuntimeSemantics
-    | _ when hasPrefix "push_catch:" name -> RuntimeSemantics
 
     | _ when hasPrefix "arr_" name -> JavaScriptSemantics
     | _ when hasPrefix "method_arr_" name -> JavaScriptSemantics

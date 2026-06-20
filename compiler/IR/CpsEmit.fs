@@ -372,10 +372,10 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
                 CpsHalt(atomToValue v)))
     | SPushCatch(handlerBlock) ->
         let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsLetPrim(Ident.gen "_pc", CpsBuiltin ("push_catch:" + Ident.toLabel (contName handlerBlock)), [], CpsAppCont(k, [])))
+        CpsLetCont(k, [], OneShot, body, CpsPushCatch(contName handlerBlock, CpsAppCont(k, [])))
     | SPopCatch ->
         let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsLetPrim(Ident.gen "_popc", CpsBuiltin "pop_catch", [], CpsAppCont(k, [])))
+        CpsLetCont(k, [], OneShot, body, CpsPopCatch(CpsAppCont(k, [])))
 
 // ============================================================================
 // Emit statements as a chain, followed by the terminator CPS
@@ -447,7 +447,8 @@ let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ide
             | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
             | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
             | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body) ->
+            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
+            | CpsPushCatch(_, body) | CpsPopCatch body ->
                 cur <- body
             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
                 linear <- false
@@ -484,7 +485,8 @@ let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
             | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
             | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
             | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
-            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body) ->
+            | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
+            | CpsPushCatch(_, body) | CpsPopCatch body ->
                 cur <- body
             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
                 linear <- false
@@ -530,7 +532,8 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
                             | CpsLetJsPropGetDyn(_, _, _, b) | CpsJsPropSetDyn(_, _, _, b)
                             | CpsLetJsArrayGet(_, _, _, b) | CpsJsArraySet(_, _, _, b)
                             | CpsLetJsNewArray(_, _, b) | CpsLetJsNewObject(_, _, b)
-                            | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b) ->
+                            | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
+                            | CpsPushCatch(_, b) | CpsPopCatch b ->
                                 cur <- b
                             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
                                 lin <- false
@@ -585,6 +588,8 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
         | CpsLetJsNewObject(v, props, body) -> frames.Add(fun b -> CpsLetJsNewObject(v, props, b)); cur <- body
         | CpsLetFuncAddr(v, f, body) -> frames.Add(fun b -> CpsLetFuncAddr(v, f, b)); cur <- body
         | CpsLetICGet(v, obj, h, ic, body) -> frames.Add(fun b -> CpsLetICGet(v, obj, h, ic, b)); cur <- body
+        | CpsPushCatch(handler, body) -> frames.Add(fun b -> CpsPushCatch(handler, b)); cur <- body
+        | CpsPopCatch body -> frames.Add(fun b -> CpsPopCatch b); cur <- body
         | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
             iterating <- false
         | _ -> iterating <- false
@@ -603,6 +608,10 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
             CpsTry(rewriteEscaping mustEscape body,
                    catches |> List.map (fun (tag, pars, h) -> (tag, pars, rewriteEscaping mustEscape h)),
                    catchAll |> Option.map (rewriteEscaping mustEscape))
+        | CpsPushCatch(handler, body) ->
+            CpsPushCatch(handler, rewriteEscaping mustEscape body)
+        | CpsPopCatch body ->
+            CpsPopCatch(rewriteEscaping mustEscape body)
         | CpsLetRec(funs, body) ->
             CpsLetRec(
                 funs |> List.map (fun f -> { f with Body = rewriteEscaping mustEscape f.Body }),

@@ -83,6 +83,8 @@ type CpsExpr =
     | CpsAppClosure of closure: CpsValue * args: CpsValue list * cont: Ident
 
     // Exception handling (regions, not edges)
+    | CpsPushCatch of handler: Ident * body: CpsExpr
+    | CpsPopCatch of body: CpsExpr
     | CpsTry of body: CpsExpr
              * catches: (int * Ident list * CpsExpr) list
              * catchAll: CpsExpr option
@@ -179,6 +181,10 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%slet %s = [%s]\n%s" indent (Ident.toLabel x) elemsStr (prettyExpr indent body)
     | CpsLetJsPropGet(x, obj, prop, body) ->
         sprintf "%slet %s = %s.%s\n%s" indent (Ident.toLabel x) (prettyValue obj) prop (prettyExpr indent body)
+    | CpsPushCatch(handler, body) ->
+        sprintf "%spush_catch %s\n%s" indent (Ident.toLabel handler) (prettyExpr indent body)
+    | CpsPopCatch body ->
+        sprintf "%spop_catch\n%s" indent (prettyExpr indent body)
     | CpsLetJsPropGetDyn(x, obj, key, body) ->
         sprintf "%slet %s = %s[%s]\n%s" indent (Ident.toLabel x) (prettyValue obj) (prettyValue key) (prettyExpr indent body)
     | CpsJsPropSet(obj, prop, v, body) ->
