@@ -38,6 +38,7 @@ type Expr =
     | Jump of target: Ident * args: Value list
     | IfJsBool of cond: Value * thn: Expr * els: Expr
     | IfRawBool of cond: Value * thn: Expr * els: Expr
+    | IfRawPrim of prim: Prim * args: Value list * thn: Expr * els: Expr
     | Call of var: Ident * func: Ident * args: Value list * body: Expr
     | CallIndirect of var: Ident * addr: Value * args: Value list * body: Expr
     | ClosureCall of var: Ident * closure: Value * args: Value list * body: Expr
@@ -75,6 +76,83 @@ let rec private resolveValue (aliases: Map<Ident, Value>) value =
 let private resolveValues aliases values =
     values |> List.map (resolveValue aliases)
 
+let rec private linearExprUsesValue target expr =
+    let valueUses value =
+        match value with
+        | LVar ident -> ident = target
+        | LConst _ -> false
+    let valueListUses values =
+        values |> List.exists valueUses
+
+    match expr with
+    | LLetVal(_, value, body) ->
+        valueUses value || linearExprUsesValue target body
+    | LLetPrim(_, _, args, body) ->
+        valueListUses args || linearExprUsesValue target body
+    | LLetDup(_, _, source, body) ->
+        valueUses source || linearExprUsesValue target body
+    | LDrop(_, body) ->
+        linearExprUsesValue target body
+    | LLetLoad(_, _, ptr, body) ->
+        valueUses ptr || linearExprUsesValue target body
+    | LStore(_, ptr, value, body) ->
+        valueUses ptr || valueUses value || linearExprUsesValue target body
+    | LLetAllocBox(_, initial, body)
+    | LLetLoadBox(_, initial, body) ->
+        valueUses initial || linearExprUsesValue target body
+    | LStoreBox(box, value, body) ->
+        valueUses box || valueUses value || linearExprUsesValue target body
+    | LLetMakeClosure(_, _, captures, body) ->
+        valueListUses captures || linearExprUsesValue target body
+    | LLetEnvGet(_, _, _, body)
+    | LLetFuncAddr(_, _, body) ->
+        linearExprUsesValue target body
+    | LLetJsPropGet(_, obj, _, body)
+    | LLetICGet(_, obj, _, _, body) ->
+        valueUses obj || linearExprUsesValue target body
+    | LJsPropSet(obj, _, value, body) ->
+        valueUses obj || valueUses value || linearExprUsesValue target body
+    | LLetJsPropGetDyn(_, obj, key, body)
+    | LLetJsArrayGet(_, obj, key, body) ->
+        valueUses obj || valueUses key || linearExprUsesValue target body
+    | LJsPropSetDyn(obj, key, value, body)
+    | LJsArraySet(obj, key, value, body) ->
+        valueUses obj || valueUses key || valueUses value || linearExprUsesValue target body
+    | LLetJsNewArray(_, elems, body) ->
+        valueListUses elems || linearExprUsesValue target body
+    | LLetJsNewObject(_, props, body) ->
+        valueListUses (props |> List.map snd) || linearExprUsesValue target body
+    | LLetAwait(_, promise, _, _, resumeBody) ->
+        valueUses promise || linearExprUsesValue target resumeBody
+    | LLetCont(_, parameters, _, contBody, body) ->
+        (not (List.contains target parameters) && linearExprUsesValue target contBody)
+        || linearExprUsesValue target body
+    | LAppCont(_, args) ->
+        valueListUses args
+    | LIfJsBool(cond, thn, els)
+    | LIfRawBool(cond, thn, els) ->
+        valueUses cond || linearExprUsesValue target thn || linearExprUsesValue target els
+    | LCall(_, _, args, body) ->
+        valueListUses args || linearExprUsesValue target body
+    | LCallIndirect(_, addr, args, body) ->
+        valueUses addr || valueListUses args || linearExprUsesValue target body
+    | LClosureCall(_, closure, args, body) ->
+        valueUses closure || valueListUses args || linearExprUsesValue target body
+    | LPushCatch(_, body)
+    | LPopCatch body ->
+        linearExprUsesValue target body
+    | LTry(body, catches, catchAll) ->
+        linearExprUsesValue target body
+        || (catches |> List.exists (fun (_, parameters, handler) ->
+            not (List.contains target parameters) && linearExprUsesValue target handler))
+        || (catchAll |> Option.exists (linearExprUsesValue target))
+    | LThrow(_, payload) ->
+        valueListUses payload
+    | LRethrow _ ->
+        false
+    | LHalt value ->
+        valueUses value
+
 let rec private convertExpr aliases expr =
     let cv = resolveValue aliases
     let cvs = resolveValues aliases
@@ -82,6 +160,11 @@ let rec private convertExpr aliases expr =
         convertExpr (removeAliases bound aliases) body
 
     match expr with
+    | LLetPrim(var, prim, args, LIfRawBool(LVar cond, thn, els))
+        when cond = var
+             && not (linearExprUsesValue var thn)
+             && not (linearExprUsesValue var els) ->
+        IfRawPrim(prim, cvs args, convertExpr aliases thn, convertExpr aliases els)
     | LLetVal(var, value, body) ->
         LetVal(var, cv value, convertBody [var] body)
     | LLetPrim(var, prim, args, body) ->
@@ -238,6 +321,9 @@ let valueUseCounts expr =
         | IfRawBool(cond, thn, els) ->
             let counts = addValueUse counts cond
             go (go counts thn) els
+        | IfRawPrim(_, args, thn, els) ->
+            let counts = addValueUses counts args
+            go (go counts thn) els
         | Call(_, _, args, body) ->
             go (addValueUses counts args) body
         | CallIndirect(_, addr, args, body) ->
@@ -294,7 +380,8 @@ let countJoins target expr =
         | PopCatch body ->
             go body
         | IfJsBool(_, thn, els)
-        | IfRawBool(_, thn, els) ->
+        | IfRawBool(_, thn, els)
+        | IfRawPrim(_, _, thn, els) ->
             go thn + go els
         | Try(body, catches, catchAll) ->
             go body
@@ -342,7 +429,8 @@ let countJumps target expr =
         | PopCatch body ->
             go body
         | IfJsBool(_, thn, els)
-        | IfRawBool(_, thn, els) ->
+        | IfRawBool(_, thn, els)
+        | IfRawPrim(_, _, thn, els) ->
             go thn + go els
         | Try(body, catches, catchAll) ->
             go body
