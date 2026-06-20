@@ -34,6 +34,7 @@
     <Compile Include="IR\Linearity.fs" />
     <Compile Include="IR\BlockCps.fs" />
     <Compile Include="IR\LowIR.fs" />
+    <Compile Include="IR\BlockCpsToLowIR.fs" />
     <Compile Include="IR\LowIROptimize.fs" />
     <Compile Include="IR\RuntimeContextLayout.fs" />
     <Compile Include="IR\LowerToLowIR.fs" />
