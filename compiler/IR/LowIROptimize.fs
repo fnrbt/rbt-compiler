@@ -21,6 +21,7 @@ type OptimizeStats = {
     GotosRetargeted: int64
     DirectCallsInlined: int64
     DirectFunctionsRemoved: int64
+    SmiRepacksFolded: int64
     SmiFieldUpdatesFolded: int64
     FSharpAggregateFieldsForwarded: int64
     FSharpAggregateLengthsForwarded: int64
@@ -46,6 +47,7 @@ let private emptyStats = {
     GotosRetargeted = 0L
     DirectCallsInlined = 0L
     DirectFunctionsRemoved = 0L
+    SmiRepacksFolded = 0L
     SmiFieldUpdatesFolded = 0L
     FSharpAggregateFieldsForwarded = 0L
     FSharpAggregateLengthsForwarded = 0L
@@ -71,6 +73,7 @@ let private addStats a b = {
     GotosRetargeted = a.GotosRetargeted + b.GotosRetargeted
     DirectCallsInlined = a.DirectCallsInlined + b.DirectCallsInlined
     DirectFunctionsRemoved = a.DirectFunctionsRemoved + b.DirectFunctionsRemoved
+    SmiRepacksFolded = a.SmiRepacksFolded + b.SmiRepacksFolded
     SmiFieldUpdatesFolded = a.SmiFieldUpdatesFolded + b.SmiFieldUpdatesFolded
     FSharpAggregateFieldsForwarded = a.FSharpAggregateFieldsForwarded + b.FSharpAggregateFieldsForwarded
     FSharpAggregateLengthsForwarded = a.FSharpAggregateLengthsForwarded + b.FSharpAggregateLengthsForwarded
@@ -316,8 +319,14 @@ let private pureCseBuiltin (name: string) =
     | "fsharp_array_get_index_raw"
     | "fsharp_array_get_index_raw_known_length"
     | "fsharp_array_get_index_raw_unchecked"
+    | "fsharp_byte_array_get_u8_raw"
+    | "fsharp_byte_array_get_u8_known_length"
+    | "fsharp_byte_array_get_u8_unchecked"
+    | "fsharp_byte_array_get_u16_be_unchecked"
+    | "fsharp_byte_array_get_u32_be_unchecked"
     | "arr_len_smi"
     | "fsharp_array_len_smi"
+    | "fsharp_byte_array_len_smi"
     | "fsharp_list_head"
     | "fsharp_list_tail"
     | "fsharp_union_tag"
@@ -359,6 +368,30 @@ let private isFSharpImmutableFieldGetBuiltinName = function
     | "fsharp_private_immutable_field_get_raw"
     | "fsharp_private_immutable_field_get_smi" -> true
     | _ -> false
+
+let private tryFSharpByteArrayLiteralByte (fields: Atom array) index =
+    if index >= 0L && index < int64 fields.Length then
+        match fields.[int index] with
+        | Lit value -> Some(value &&& 0xFFL)
+        | _ -> None
+    else
+        None
+
+let private tryFSharpByteArrayLiteralU16BE fields index =
+    match tryFSharpByteArrayLiteralByte fields index, tryFSharpByteArrayLiteralByte fields (index + 1L) with
+    | Some b0, Some b1 -> Some((b0 <<< 8) ||| b1)
+    | _ -> None
+
+let private tryFSharpByteArrayLiteralU32BE fields index =
+    match
+        tryFSharpByteArrayLiteralByte fields index,
+        tryFSharpByteArrayLiteralByte fields (index + 1L),
+        tryFSharpByteArrayLiteralByte fields (index + 2L),
+        tryFSharpByteArrayLiteralByte fields (index + 3L) with
+    | Some b0, Some b1, Some b2, Some b3 ->
+        Some((b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3)
+    | _ ->
+        None
 
 let private purePrimitiveCanCse = function
     | LowOp _ as prim -> purePrimitiveCanDrop prim
@@ -441,6 +474,17 @@ let private checkedAdd a b =
 let private checkedMul a b =
     try Some(Checked.(*) a b) with :? System.OverflowException -> None
 
+let private int32Range =
+    { Min = int64 System.Int32.MinValue
+      Max = int64 System.Int32.MaxValue }
+
+let private nonNegativeInt32Range =
+    { Min = 0L
+      Max = int64 System.Int32.MaxValue }
+
+let private rangeWithin bounds range =
+    range.Min >= bounds.Min && range.Max <= bounds.Max
+
 let private copyRanges (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>) =
     System.Collections.Generic.Dictionary<VReg, IntRange>(ranges)
 
@@ -472,11 +516,21 @@ let private tryInferLowOpRange ranges op args =
         match exacts with
         | [Some a; Some b] -> f a b |> Option.map exactRange
         | _ -> None
+    let w32BinaryFromBounds f a b =
+        match f a.Min b.Min, f a.Min b.Max, f a.Max b.Min, f a.Max b.Max with
+        | Some p1, Some p2, Some p3, Some p4 ->
+            let values = [p1; p2; p3; p4]
+            let range = { Min = List.min values; Max = List.max values }
+            if rangeWithin int32Range range then Some range else None
+        | _ ->
+            None
     match op, argRanges, exacts with
     | IAdd W64, [Some a; Some b], _ ->
         match checkedAdd a.Min b.Min, checkedAdd a.Max b.Max with
         | Some min, Some max -> Some { Min = min; Max = max }
         | _ -> None
+    | IAdd W32, [Some a; Some b], _ ->
+        w32BinaryFromBounds checkedAdd a b
     | ISub W64, _, _ ->
         exactBinary (fun a b -> checkedAdd a (-b))
     | IMul W64, [Some a; Some b], _ ->
@@ -485,10 +539,16 @@ let private tryInferLowOpRange ranges op args =
             let values = [p1; p2; p3; p4]
             Some { Min = List.min values; Max = List.max values }
         | _ -> None
+    | IMul W32, [Some a; Some b], _ ->
+        w32BinaryFromBounds checkedMul a b
     | IAnd W64, [Some a; Some b], _ when a.Min >= 0L && b.Min = b.Max && b.Min >= 0L ->
         Some { Min = 0L; Max = min a.Max b.Max }
     | IAnd W64, [Some a; Some b], _ when b.Min >= 0L && a.Min = a.Max && a.Min >= 0L ->
         Some { Min = 0L; Max = min a.Max b.Max }
+    | IAnd W32, [_; Some b], _ when b.Min = b.Max && b.Min >= 0L && b.Min <= int64 System.Int32.MaxValue ->
+        Some { Min = 0L; Max = b.Min }
+    | IAnd W32, [Some a; _], _ when a.Min = a.Max && a.Min >= 0L && a.Min <= int64 System.Int32.MaxValue ->
+        Some { Min = 0L; Max = a.Min }
     | IShl W64, _, _ ->
         exactBinary (fun a b ->
             if b >= 0L && b < 64L then Some(a <<< int b) else None)
@@ -521,11 +581,195 @@ let private tryInferRange ranges prim args =
     | LowOp op -> tryInferLowOpRange ranges op args
     | _ -> None
 
+let private isPositivePowerOfTwo n =
+    n > 0L && (n &&& (n - 1L)) = 0L
+
+let private canMaskPowerOfTwoRemainder width divisor =
+    isPositivePowerOfTwo divisor
+    && match width with
+       | W32 -> divisor <= int64 System.Int32.MaxValue
+       | W64 -> true
+       | W8
+       | W16 -> false
+
+let private signedRemainderMaskIsSafe
+    (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>)
+    width
+    dividend
+    =
+    match atomRange ranges dividend with
+    | Some range when range.Min >= 0L ->
+        match width with
+        | W32 -> range.Max <= int64 System.Int32.MaxValue
+        | W64 -> true
+        | W8
+        | W16 -> false
+    | _ ->
+        false
+
+let private tryRewriteLowOpWithRanges ranges op args =
+    match op, args with
+    | IRem width, [dividend; Lit divisor]
+        when canMaskPowerOfTwoRemainder width divisor
+             && signedRemainderMaskIsSafe ranges width dividend ->
+        Some(LowOp(IAnd width), [dividend; Lit(divisor - 1L)])
+    | IRemU width, [dividend; Lit divisor]
+        when canMaskPowerOfTwoRemainder width divisor ->
+        Some(LowOp(IAnd width), [dividend; Lit(divisor - 1L)])
+    | _ ->
+        None
+
+type private SimpleDef =
+    | SimpleAlias of Atom
+    | SimplePrim of Primop * Atom list
+
+let private copySimpleDefs (defs: System.Collections.Generic.Dictionary<VReg, SimpleDef>) =
+    System.Collections.Generic.Dictionary<VReg, SimpleDef>(defs)
+
+let private inferMultiLabelParamRanges blocks =
+    let labelParams: Map<string, VReg list> =
+        blocks
+        |> List.map (fun (name, pars, _) -> name, pars)
+        |> Map.ofList
+    let targetLabels =
+        labelParams |> Map.toSeq |> Seq.map fst |> Set.ofSeq
+
+    let protectedLabels = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
+    let incoming =
+        System.Collections.Generic.Dictionary<string, ResizeArray<System.Collections.Generic.Dictionary<VReg, SimpleDef> * Set<VReg>>>(System.StringComparer.Ordinal)
+
+    let addIncoming label defs guards =
+        if Set.contains label targetLabels then
+            match incoming.TryGetValue label with
+            | true, entries -> entries.Add(copySimpleDefs defs, guards)
+            | false, _ ->
+                let entries = ResizeArray()
+                entries.Add(copySimpleDefs defs, guards)
+                incoming.[label] <- entries
+
+    let rec collectSites (defs: System.Collections.Generic.Dictionary<VReg, SimpleDef>) guards e =
+        let bindAlias v atom =
+            let defs' = copySimpleDefs defs
+            defs'.[v] <- SimpleAlias atom
+            defs'
+        let bindPrim v prim args =
+            let defs' = copySimpleDefs defs
+            defs'.[v] <- SimplePrim(prim, args)
+            defs'
+        match e with
+        | LetAtom(v, atom, body) ->
+            collectSites (bindAlias v atom) guards body
+        | LetPrim(cond, (LowOp(ICmp(W32, Lt)) as prim), ([Vreg param; _] as args), CaseRawBool(Vreg cond', thn, els))
+            when cond = cond' ->
+            let defs' = bindPrim cond prim args
+            collectSites defs' (Set.add param guards) thn
+            collectSites defs' guards els
+        | LetPrim(v, prim, args, body)
+            when purePrimitiveCanCse prim || primitivePreservesLocalFacts prim ->
+            collectSites (bindPrim v prim args) guards body
+        | CaseJsBool(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
+            collectSites (copySimpleDefs defs) guards thn
+            collectSites (copySimpleDefs defs) guards els
+        | Label(_, body)
+        | PopCatch body ->
+            collectSites defs guards body
+        | PushCatch(handlerLabel, body) ->
+            protectedLabels.Add handlerLabel |> ignore
+            collectSites defs guards body
+        | PushCatchFrame(_, handlerLabel, _, _) ->
+            protectedLabels.Add handlerLabel |> ignore
+        | Throw(contLabel, _) ->
+            protectedLabels.Add contLabel |> ignore
+        | Goto label ->
+            addIncoming label defs guards
+        | MultiLabel _
+        | LetPrim _
+        | LetLoad _
+        | Store _
+        | LetPtrAdd _
+        | LetHeapLoad _
+        | HeapStore _
+        | LetAllocPtr _
+        | SetAllocPtr _
+        | LetFuncAddr _
+        | LetJsArgCount _
+        | LetJsArgsBase _
+        | LetICGet _
+        | Call _
+        | CallIndirect _
+        | CallDirect _
+        | JsCall _
+        | JsCallIndirect _
+        | LetJsPropGet _
+        | LetJsPropGetDyn _
+        | JsPropSet _
+        | JsPropSetDyn _
+        | LetJsArrayGet _
+        | JsArraySet _
+        | LetJsNewArray _
+        | LetFSharpPackedAggregate _
+        | LetJsNewObject _
+        | Loop _
+        | Return _
+        | ThrowWithUnwind _ ->
+            ()
+
+    blocks
+    |> List.iter (fun (_, _, body) ->
+        collectSites (System.Collections.Generic.Dictionary<VReg, SimpleDef>()) Set.empty body)
+
+    let rec isNonNegativeAssignment param (defs: System.Collections.Generic.Dictionary<VReg, SimpleDef>) guards atom =
+        let rec go seen current =
+            match current with
+            | Lit n ->
+                n >= 0L && n <= int64 System.Int32.MaxValue
+            | Vreg v when Set.contains v seen ->
+                false
+            | Vreg v ->
+                match defs.TryGetValue v with
+                | true, SimpleAlias atom' ->
+                    go (Set.add v seen) atom'
+                | true, SimplePrim(LowOp(IAdd W32), [Vreg p; Lit 1L])
+                | true, SimplePrim(LowOp(IAdd W32), [Lit 1L; Vreg p]) ->
+                    p = param && Set.contains param guards
+                | _ ->
+                    false
+        go Set.empty atom
+
+    labelParams
+    |> Map.toList
+    |> List.choose (fun (label, pars) ->
+        if List.isEmpty pars || protectedLabels.Contains label then
+            None
+        else
+            match incoming.TryGetValue label with
+            | false, _ -> None
+            | true, entries when entries.Count = 0 -> None
+            | true, entries ->
+                let ranges =
+                    pars
+                    |> List.choose (fun p ->
+                        let ok =
+                            entries
+                            |> Seq.forall (fun (defs, guards) ->
+                                match defs.TryGetValue p with
+                                | true, SimpleAlias atom -> isNonNegativeAssignment p defs guards atom
+                                | _ -> false)
+                        if ok then Some(p, nonNegativeInt32Range) else None)
+                match ranges with
+                | [] -> None
+                | _ -> Some(label, Map.ofList ranges))
+    |> Map.ofList
+
 let private primitiveCseEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_CSE") <> "0"
 
 let private smiFieldUpdateFoldEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_SMI_FIELD_UPDATE") <> "0"
+
+let private smiRepackFoldEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_SMI_REPACK") <> "0"
 
 let private fsharpAggregateFieldForwardEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FSHARP_AGG_FIELD_FORWARD") <> "0"
@@ -553,9 +797,12 @@ let private fsharpAggregateRootMask (ctorName: string) =
             None
 
 let private canRemoveDeadFSharpAggregate (ctorName: string) =
-    match fsharpAggregateRootMask ctorName with
-    | Some 0L -> true
-    | _ -> false
+    if isFSharpByteArrayConstructorName ctorName then
+        true
+    else
+        match fsharpAggregateRootMask ctorName with
+        | Some 0L -> true
+        | _ -> false
 
 let private atomMentionsVReg target = function
     | Lit _ -> false
@@ -746,6 +993,95 @@ let rec private smiFoldExprUsesVReg target expr =
         (props |> List.exists (fun (_, value) -> atomUsesTarget value))
         || (v <> target && smiFoldExprUsesVReg target body)
 
+let private isSmiProducingBuiltinName =
+    function
+    | "arr_len_smi"
+    | "fsharp_array_len_smi"
+    | "fsharp_byte_array_len_smi"
+    | "fsharp_compact_field_get_smi"
+    | "fsharp_private_field_get_smi_unchecked"
+    | "fsharp_private_field_get_smi"
+    | "fsharp_private_immutable_field_get_smi" -> true
+    | _ -> false
+
+let private trySmiRetagOperand shifted =
+    function
+    | [Vreg shifted'; Lit 1L]
+    | [Lit 1L; Vreg shifted'] when shifted' = shifted -> true
+    | _ -> false
+
+let private tryFoldSmiRepack tagged body =
+    match body with
+    | LetPrim(raw, LowOp(IShr W64), [Vreg tagged'; Lit 3L],
+        LetPrim(signShifted, LowOp(IShl W64), [Vreg raw'; Lit 32L],
+            LetPrim(signExtended, LowOp(IShr W64), [Vreg signShifted'; Lit 32L],
+                LetPrim(retagShifted, LowOp(IShl W64), [Vreg signExtended'; Lit 3L],
+                    LetPrim(retagged, LowOp(IOr W64), retagArgs, rest)))))
+        when tagged' = tagged
+             && raw' = raw
+             && signShifted' = signShifted
+             && signExtended' = signExtended
+             && trySmiRetagOperand retagShifted retagArgs
+             && not (smiFoldExprUsesVReg raw rest)
+             && not (smiFoldExprUsesVReg signShifted rest)
+             && not (smiFoldExprUsesVReg signExtended rest)
+             && not (smiFoldExprUsesVReg retagShifted rest) ->
+        Some(retagged, rest)
+    | _ ->
+        None
+
+let private foldSmiRepacks expr =
+    let mutable folded = 0L
+    let rec go e =
+        match e with
+        | LetPrim(tagged, LowBuiltin name, args, body) when isSmiProducingBuiltinName name ->
+            match tryFoldSmiRepack tagged body with
+            | Some(retagged, rest) ->
+                folded <- folded + 1L
+                LetPrim(tagged, LowBuiltin name, args, LetAtom(retagged, Vreg tagged, go rest))
+            | None ->
+                LetPrim(tagged, LowBuiltin name, args, go body)
+        | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
+        | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
+        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
+        | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
+        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
+        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
+        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
+        | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
+        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
+        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
+        | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
+        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
+        | Call(v, func, args, body) -> Call(v, func, args, go body)
+        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
+        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
+        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
+        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
+        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
+        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
+        | Label(name, body) -> Label(name, go body)
+        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
+        | PopCatch body -> PopCatch(go body)
+        | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
+        | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
+        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
+        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
+        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
+        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
+        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
+        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
+        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
+        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
+        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
+        | Return _
+        | Goto _
+        | Throw _
+        | ThrowWithUnwind _ -> e
+    go expr, { emptyStats with SmiRepacksFolded = folded }
+
 let private tryFoldSmiFieldUpdateDelta getTagged body =
     match body with
     | LetPrim(raw, LowOp(IShr W64), [Vreg tagged; Lit 3L],
@@ -920,6 +1256,14 @@ let private cseExpr expr =
         | LetPrim(v, prim, args, body) ->
             let args' = substList args
             bind v
+            let prim, args' =
+                match prim with
+                | LowOp op ->
+                    match tryRewriteLowOpWithRanges ranges op args' with
+                    | Some(prim', args'') -> prim', args''
+                    | None -> prim, args'
+                | _ ->
+                    prim, args'
             let continueWithLetPrim prim' args'' =
                 bindInferredRange v prim' args''
                 if purePrimitiveCanCse prim' then
@@ -948,6 +1292,17 @@ let private cseExpr expr =
                     LetAtom(v, replacement, go aliases cse aggregateFields ranges body)
                 | _ ->
                     continueWithLetPrim prim args'
+            | LowBuiltin "fsharp_byte_array_len_smi", [Vreg aggregate]
+                when forwardFSharpAggregateFields ->
+                match aggregateFields.TryGetValue aggregate with
+                | true, fields ->
+                    let replacement = Lit((int64 fields.Length <<< 3) ||| Tag.Smi)
+                    stats <- { stats with FSharpAggregateLengthsForwarded = stats.FSharpAggregateLengthsForwarded + 1L }
+                    aliases.[v] <- replacement
+                    bindRange ranges v (atomRange ranges replacement)
+                    LetAtom(v, replacement, go aliases cse aggregateFields ranges body)
+                | _ ->
+                    continueWithLetPrim prim args'
             | LowBuiltin name, [Vreg aggregate; Lit index]
                 when forwardFSharpAggregateFields
                      && isFSharpImmutableFieldGetBuiltinName name
@@ -961,6 +1316,51 @@ let private cseExpr expr =
                     LetAtom(v, replacement, go aliases cse aggregateFields ranges body)
                 | _ ->
                     continueWithLetPrim prim args'
+            | LowBuiltin name, [Vreg aggregate; Lit index]
+                when forwardFSharpAggregateFields
+                     && (name = "fsharp_byte_array_get_u8_raw"
+                         || name = "fsharp_byte_array_get_u8_known_length"
+                         || name = "fsharp_byte_array_get_u8_unchecked")
+                     && index >= 0L ->
+                match aggregateFields.TryGetValue aggregate with
+                | true, fields when index < int64 fields.Length ->
+                    let replacement = fields.[int index]
+                    stats <- { stats with FSharpAggregateFieldsForwarded = stats.FSharpAggregateFieldsForwarded + 1L }
+                    aliases.[v] <- replacement
+                    bindRange ranges v (atomRange ranges replacement)
+                    LetAtom(v, replacement, go aliases cse aggregateFields ranges body)
+                | _ ->
+                    continueWithLetPrim prim args'
+            | LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", [Vreg aggregate; Lit index]
+                when forwardFSharpAggregateFields ->
+                match aggregateFields.TryGetValue aggregate with
+                | true, fields ->
+                    match tryFSharpByteArrayLiteralU16BE fields index with
+                    | Some replacement ->
+                        stats <- { stats with FSharpAggregateFieldsForwarded = stats.FSharpAggregateFieldsForwarded + 1L }
+                        let atom = Lit replacement
+                        aliases.[v] <- atom
+                        bindRange ranges v (atomRange ranges atom)
+                        LetAtom(v, atom, go aliases cse aggregateFields ranges body)
+                    | None ->
+                        continueWithLetPrim prim args'
+                | _ ->
+                    continueWithLetPrim prim args'
+            | LowBuiltin "fsharp_byte_array_get_u32_be_unchecked", [Vreg aggregate; Lit index]
+                when forwardFSharpAggregateFields ->
+                match aggregateFields.TryGetValue aggregate with
+                | true, fields ->
+                    match tryFSharpByteArrayLiteralU32BE fields index with
+                    | Some replacement ->
+                        stats <- { stats with FSharpAggregateFieldsForwarded = stats.FSharpAggregateFieldsForwarded + 1L }
+                        let atom = Lit replacement
+                        aliases.[v] <- atom
+                        bindRange ranges v (atomRange ranges atom)
+                        LetAtom(v, atom, go aliases cse aggregateFields ranges body)
+                    | None ->
+                        continueWithLetPrim prim args'
+                | _ ->
+                    continueWithLetPrim prim args'
             | LowBuiltin "fsharp_array_get_index_raw", [Vreg aggregate; index] when forwardFSharpAggregateFields ->
                 match aggregateFields.TryGetValue aggregate with
                 | true, fields ->
@@ -972,6 +1372,39 @@ let private cseExpr expr =
                     | _ ->
                         stats <- { stats with FSharpArrayReadsKnownLength = stats.FSharpArrayReadsKnownLength + 1L }
                         continueWithLetPrim (LowBuiltin "fsharp_array_get_index_raw_known_length") [Vreg aggregate; index; Lit length]
+                | _ ->
+                    continueWithLetPrim prim args'
+            | LowBuiltin "fsharp_array_get_index_raw_known_length", [Vreg aggregate; index; Lit length]
+                when forwardFSharpAggregateFields && length >= 0L ->
+                match aggregateFields.TryGetValue aggregate, atomRange ranges index with
+                | (true, fields), Some range
+                    when int64 fields.Length = length
+                         && rangeIsWithin 0L length range ->
+                    stats <- { stats with FSharpArrayReadsUnchecked = stats.FSharpArrayReadsUnchecked + 1L }
+                    continueWithLetPrim (LowBuiltin "fsharp_array_get_index_raw_unchecked") [Vreg aggregate; index]
+                | _ ->
+                    continueWithLetPrim prim args'
+            | LowBuiltin "fsharp_byte_array_get_u8_raw", [Vreg aggregate; index] when forwardFSharpAggregateFields ->
+                match aggregateFields.TryGetValue aggregate with
+                | true, fields ->
+                    let length = int64 fields.Length
+                    match atomRange ranges index with
+                    | Some range when rangeIsWithin 0L length range ->
+                        stats <- { stats with FSharpArrayReadsUnchecked = stats.FSharpArrayReadsUnchecked + 1L }
+                        continueWithLetPrim (LowBuiltin "fsharp_byte_array_get_u8_unchecked") [Vreg aggregate; index]
+                    | _ ->
+                        stats <- { stats with FSharpArrayReadsKnownLength = stats.FSharpArrayReadsKnownLength + 1L }
+                        continueWithLetPrim (LowBuiltin "fsharp_byte_array_get_u8_known_length") [Vreg aggregate; index; Lit length]
+                | _ ->
+                    continueWithLetPrim prim args'
+            | LowBuiltin "fsharp_byte_array_get_u8_known_length", [Vreg aggregate; index; Lit length]
+                when forwardFSharpAggregateFields && length >= 0L ->
+                match aggregateFields.TryGetValue aggregate, atomRange ranges index with
+                | (true, fields), Some range
+                    when int64 fields.Length = length
+                         && rangeIsWithin 0L length range ->
+                    stats <- { stats with FSharpArrayReadsUnchecked = stats.FSharpArrayReadsUnchecked + 1L }
+                    continueWithLetPrim (LowBuiltin "fsharp_byte_array_get_u8_unchecked") [Vreg aggregate; index]
                 | _ ->
                     continueWithLetPrim prim args'
             | _ when purePrimitiveCanCse prim ->
@@ -1121,7 +1554,9 @@ let private cseExpr expr =
             let elems' = substList elems
             clearEffectFacts()
             bind v
-            if forwardFSharpAggregateFields && isFSharpPackedAggregateConstructorName ctorName then
+            if forwardFSharpAggregateFields
+               && (isFSharpPackedAggregateConstructorName ctorName
+                   || isFSharpByteArrayConstructorName ctorName) then
                 aggregateFields.[v] <- elems' |> List.toArray
             LetFSharpPackedAggregate(v, ctorName, elems', go aliases cse aggregateFields ranges body)
 
@@ -1154,6 +1589,11 @@ let private cseExpr expr =
         | MultiLabel blocks ->
             let carryAggregateFields =
                 blocks |> List.forall (fun (_, _, body) -> exprPreservesLocalFacts body)
+            let labelParamRanges =
+                if carryAggregateFields then
+                    inferMultiLabelParamRanges blocks
+                else
+                    Map.empty
             let blocks' =
                 blocks
                 |> List.map (fun (name, pars, body) ->
@@ -1165,6 +1605,14 @@ let private cseExpr expr =
                         else
                             System.Collections.Generic.Dictionary<VReg, Atom array>()
                     let ranges' = System.Collections.Generic.Dictionary<VReg, IntRange>()
+                    match Map.tryFind name labelParamRanges with
+                    | Some paramRanges ->
+                        paramRanges
+                        |> Map.iter (fun p range ->
+                            if List.contains p pars then
+                                ranges'.[p] <- range)
+                    | None ->
+                        ()
                     dropAliasesFor pars aliases' cse' aggregateFields'
                     name, pars, go aliases' cse' aggregateFields' ranges' body)
             MultiLabel blocks'
@@ -2905,11 +3353,16 @@ let private optimizeProgramOnce foldBranches purePrimDce (program: Program) : Pr
                     foldSmiFieldUpdates f.Body
                 else
                     f.Body, emptyStats
-            let cseBody, cseStats =
-                if primitiveCseEnabled() then
-                    cseExpr foldedBody
+            let repackedBody, repackStats =
+                if smiRepackFoldEnabled() then
+                    foldSmiRepacks foldedBody
                 else
                     foldedBody, emptyStats
+            let cseBody, cseStats =
+                if primitiveCseEnabled() then
+                    cseExpr repackedBody
+                else
+                    repackedBody, emptyStats
             let constParamBody, constParamStats = specializeConstantLabelParams cseBody
             let boolParamBody, boolParamStats = specializeBoolLabelParams constParamBody
             let body0, bodyStats = optimizeExpr foldBranches purePrimDce boolParamBody
@@ -2919,17 +3372,22 @@ let private optimizeProgramOnce foldBranches purePrimDce (program: Program) : Pr
                     simplifyJumpLabels body
                 else
                     body, emptyStats
-            ({ f with Body = body' } :: acc, addStats stats (addStats foldStats (addStats cseStats (addStats constParamStats (addStats boolParamStats (addStats bodyStats (addStats exposeStats jumpStats))))))))
+            ({ f with Body = body' } :: acc, addStats stats (addStats foldStats (addStats repackStats (addStats cseStats (addStats constParamStats (addStats boolParamStats (addStats bodyStats (addStats exposeStats jumpStats)))))))))
     let foldedMain, mainFoldStats =
         if smiFieldUpdateFoldEnabled() then
             foldSmiFieldUpdates program.Main
         else
             program.Main, emptyStats
-    let cseMain, mainCseStats =
-        if primitiveCseEnabled() then
-            cseExpr foldedMain
+    let repackedMain, mainRepackStats =
+        if smiRepackFoldEnabled() then
+            foldSmiRepacks foldedMain
         else
             foldedMain, emptyStats
+    let cseMain, mainCseStats =
+        if primitiveCseEnabled() then
+            cseExpr repackedMain
+        else
+            repackedMain, emptyStats
     let constParamMain, mainConstParamStats = specializeConstantLabelParams cseMain
     let boolParamMain, mainBoolParamStats = specializeBoolLabelParams constParamMain
     let main0, mainStats = optimizeExpr foldBranches purePrimDce boolParamMain
@@ -2941,7 +3399,7 @@ let private optimizeProgramOnce foldBranches purePrimDce (program: Program) : Pr
             main1, emptyStats
     { Functions = List.rev functions
       Main = main },
-    addStats funStats (addStats mainFoldStats (addStats mainCseStats (addStats mainConstParamStats (addStats mainBoolParamStats (addStats mainStats (addStats mainExposeStats mainJumpStats))))))
+    addStats funStats (addStats mainFoldStats (addStats mainRepackStats (addStats mainCseStats (addStats mainConstParamStats (addStats mainBoolParamStats (addStats mainStats (addStats mainExposeStats mainJumpStats)))))))
 
 let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
     let foldBranches = System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FOLD_BRANCHES") <> "0"
