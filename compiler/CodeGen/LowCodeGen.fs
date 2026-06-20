@@ -11365,6 +11365,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
 type JitCfg = {
     Blocks: ResizeArray<CBlock>
     Labels: System.Collections.Generic.Dictionary<string, int>  // name → block index
+    RootLabels: System.Collections.Generic.HashSet<string>
     mutable GcTrampolineHelper: int option
 }
 
@@ -11436,6 +11437,11 @@ let private jitLabel (cfg: JitCfg) (name: string) : int =
         let idx = jitNewBlock cfg
         cfg.Labels.[name] <- idx
         idx
+
+let private jitRootLabel (cfg: JitCfg) (name: string) : int =
+    let idx = jitLabel cfg name
+    cfg.RootLabels.Add(name) |> ignore
+    idx
 
 let private jitGcTrampolineHelperLabel = "__cps_gc_trampoline_call"
 
@@ -12951,7 +12957,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     pushProtected bodyBlock body (fun bodyCont ->
                         jitEmit cfg stubBlock (CRaw (X64.addImmBest Reg.RSP 24))
                         for reg in List.rev allocatableRegs do jitEmit cfg stubBlock (CRaw (X64.pop reg))
-                        let handlerBlockIdx = jitLabel cfg handlerLabel
+                        let handlerBlockIdx = jitLabel cfg (jitScopedLabelKey handlerLabel)
                         jitTerm cfg stubBlock (CJmp handlerBlockIdx)
                         deliver itemCont bodyCont)
                     iterating <- false
@@ -13047,10 +13053,11 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let cfg =
         { Blocks = ResizeArray<CBlock>()
           Labels = System.Collections.Generic.Dictionary<string, int>()
+          RootLabels = System.Collections.Generic.HashSet<string>()
           GcTrampolineHelper = None }
 
     // Pre-allocate entry blocks for main + all functions
-    let _ = jitLabel cfg "<main>"
+    let _ = jitRootLabel cfg "<main>"
 
     // Deduplicate functions (keep last definition)
     let dedupedFuncs =
@@ -13062,7 +13069,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         uniqueIndices |> Array.map (fun i -> funcs.[i]) |> Array.toList
 
     for func in dedupedFuncs do
-        jitLabel cfg func.Name |> ignore
+        jitRootLabel cfg func.Name |> ignore
 
     // Compile each function
     let swFuncs = System.Diagnostics.Stopwatch.StartNew()
@@ -13276,7 +13283,10 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         jitTerm cfg afterMainPrologue (CJmp mainBodyStartBlock)
 
     // Build CFunc and emit
-    let labelMap = cfg.Labels |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+    let labelMap =
+        cfg.RootLabels
+        |> Seq.map (fun name -> name, cfg.Labels.[name])
+        |> Map.ofSeq
     let cfunc = { Blocks = cfg.Blocks.ToArray(); Entry = mainEntryBlock; LabelMap = labelMap }
     let tBuild = swTotal.ElapsedMilliseconds
     let (code, addrPatches, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfunc
