@@ -22,6 +22,7 @@ type OptimizeStats = {
     DirectCallsInlined: int64
     DirectFunctionsRemoved: int64
     ByteArrayLaneReadsFolded: int64
+    SignCleansFolded: int64
     SmiRepacksFolded: int64
     SmiFieldUpdatesFolded: int64
     FSharpAggregateFieldsForwarded: int64
@@ -49,6 +50,7 @@ let private emptyStats = {
     DirectCallsInlined = 0L
     DirectFunctionsRemoved = 0L
     ByteArrayLaneReadsFolded = 0L
+    SignCleansFolded = 0L
     SmiRepacksFolded = 0L
     SmiFieldUpdatesFolded = 0L
     FSharpAggregateFieldsForwarded = 0L
@@ -76,6 +78,7 @@ let private addStats a b = {
     DirectCallsInlined = a.DirectCallsInlined + b.DirectCallsInlined
     DirectFunctionsRemoved = a.DirectFunctionsRemoved + b.DirectFunctionsRemoved
     ByteArrayLaneReadsFolded = a.ByteArrayLaneReadsFolded + b.ByteArrayLaneReadsFolded
+    SignCleansFolded = a.SignCleansFolded + b.SignCleansFolded
     SmiRepacksFolded = a.SmiRepacksFolded + b.SmiRepacksFolded
     SmiFieldUpdatesFolded = a.SmiFieldUpdatesFolded + b.SmiFieldUpdatesFolded
     FSharpAggregateFieldsForwarded = a.FSharpAggregateFieldsForwarded + b.FSharpAggregateFieldsForwarded
@@ -582,7 +585,28 @@ let private tryInferLowOpRange ranges op args =
 let private tryInferRange ranges prim args =
     match prim with
     | LowOp op -> tryInferLowOpRange ranges op args
+    | LowBuiltin name ->
+        match name with
+        | "fsharp_byte_array_get_u8_raw"
+        | "fsharp_byte_array_get_u8_known_length"
+        | "fsharp_byte_array_get_u8_unchecked" ->
+            Some { Min = 0L; Max = 0xFFL }
+        | "fsharp_byte_array_get_u16_be_unchecked"
+        | "fsharp_string_char_code_at"
+        | "fsharp_string_char_code_at_unchecked" ->
+            Some { Min = 0L; Max = 0xFFFFL }
+        | _ ->
+            None
     | _ -> None
+
+let private signClean32IdentitySafe ranges atom =
+    match atom with
+    | Lit n ->
+        n >= int64 System.Int32.MinValue && n <= int64 System.Int32.MaxValue
+    | _ ->
+        match atomRange ranges atom with
+        | Some range when range.Min >= 0L && range.Max <= int64 System.Int32.MaxValue -> true
+        | _ -> false
 
 let private isPositivePowerOfTwo n =
     n > 0L && (n &&& (n - 1L)) = 0L
@@ -776,6 +800,9 @@ let private smiRepackFoldEnabled () =
 
 let private byteArrayLaneFoldEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_BYTE_ARRAY_LANES") <> "0"
+
+let private signCleanFoldEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_SIGN_CLEAN") <> "0"
 
 let private fsharpAggregateFieldForwardEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FSHARP_AGG_FIELD_FORWARD") <> "0"
@@ -1349,6 +1376,7 @@ let private dropAliasesFor
 let private cseExpr expr =
     let mutable stats = emptyStats
     let forwardFSharpAggregateFields = fsharpAggregateFieldForwardEnabled()
+    let foldSignClean = signCleanFoldEnabled()
 
     let rec go
         (aliases: System.Collections.Generic.Dictionary<VReg, Atom>)
@@ -1374,6 +1402,20 @@ let private cseExpr expr =
             bind v
             bindRange ranges v (atomRange ranges atom')
             LetAtom(v, atom', go aliases cse aggregateFields ranges body)
+
+        | LetPrim(shifted, LowOp(IShl W64), [source; Lit 32L],
+            LetPrim(cleaned, LowOp(IShr W64), [Vreg shifted'; Lit 32L], rest))
+            when foldSignClean
+                 && shifted' = shifted
+                 && signClean32IdentitySafe ranges (subst source)
+                 && not (smiFoldExprUsesVReg shifted rest) ->
+            let source' = subst source
+            bind shifted
+            bind cleaned
+            stats <- { stats with SignCleansFolded = stats.SignCleansFolded + 1L }
+            aliases.[cleaned] <- source'
+            bindRange ranges cleaned (atomRange ranges source')
+            LetAtom(cleaned, source', go aliases cse aggregateFields ranges rest)
 
         | LetPrim(v, prim, args, body) ->
             let args' = substList args
