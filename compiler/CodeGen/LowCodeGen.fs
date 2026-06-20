@@ -1753,94 +1753,12 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
         |> Option.defaultWith (fun () -> initialParamRoots func)
 
     let primitiveRootArgMask (prim: Primop) (argCount: int) =
-        let only indexes =
-            let indexSet = Set.ofList indexes
-            Array.init argCount (fun i -> Set.contains i indexSet)
-        let all () = Array.create argCount true
         let none () = Array.create argCount false
         match prim with
-        | LowBuiltin "heap_abs_from_ref" ->
-            only [0]
-        | LowBuiltin "str_concat" ->
-            all()
-        | LowBuiltin name when name.StartsWith("method_str_", System.StringComparison.Ordinal) ->
-            match name with
-            | "method_str_substring"
-            | "method_str_trim"
-            | "method_str_trimStart"
-            | "method_str_trimEnd"
-            | "method_str_toLower"
-            | "method_str_toLowerInvariant" ->
-                only [0]
-            | "method_str_split"
-            | "method_str_startsWith"
-            | "method_str_endsWith"
-            | "method_str_includes"
-            | "method_str_replace" ->
-                all()
-            | _ ->
-                only [0]
-        | LowBuiltin name when name.StartsWith("fsharp_string_", System.StringComparison.Ordinal) ->
-            if name.Contains("_lit", System.StringComparison.Ordinal) then
-                only [0]
-            else
-                match name with
-                | "fsharp_string_length_value"
-                | "fsharp_string_char_code_at"
-                | "fsharp_string_length_unchecked_value"
-                | "fsharp_string_char_code_at_unchecked"
-                | "fsharp_string_index_of_char" ->
-                    only [0]
-                | "fsharp_string_starts_with"
-                | "fsharp_string_ends_with" ->
-                    all()
-                | _ ->
-                    only [0]
-        | LowBuiltin name when name.StartsWith("js_string_", System.StringComparison.Ordinal) ->
-            only [0]
-        | LowBuiltin "arr_len"
-        | LowBuiltin "arr_len_smi"
-        | LowBuiltin "fsharp_array_len_smi"
-        | LowBuiltin "fsharp_byte_array_len_smi"
-        | LowBuiltin "arr_shape"
-        | LowBuiltin "arr_has_index"
-        | LowBuiltin "arr_get_index"
-        | LowBuiltin "fsharp_array_get_index"
-        | LowBuiltin "fsharp_array_get_index_raw"
-        | LowBuiltin "fsharp_array_get_index_raw_known_length"
-        | LowBuiltin "fsharp_array_get_index_raw_unchecked"
-        | LowBuiltin "fsharp_byte_array_get_u8_raw"
-        | LowBuiltin "fsharp_byte_array_get_u8_known_length"
-        | LowBuiltin "fsharp_byte_array_get_u8_unchecked"
-        | LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
-        | LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
-        | LowBuiltin "debug_arr_raw_len"
-        | LowBuiltin "fsharp_list_head"
-        | LowBuiltin "fsharp_list_tail"
-        | LowBuiltin "fsharp_union_tag"
-        | LowBuiltin "fsharp_private_union_tag"
-        | LowBuiltin "fsharp_compact_field_get"
-        | LowBuiltin "fsharp_compact_field_get_smi"
-        | LowBuiltin "fsharp_private_field_get_smi_unchecked"
-        | LowBuiltin "fsharp_private_field_get_smi"
-        | LowBuiltin "fsharp_private_immutable_field_get"
-        | LowBuiltin "fsharp_private_immutable_field_get_unchecked"
-        | LowBuiltin "fsharp_private_immutable_field_get_raw"
-        | LowBuiltin "fsharp_private_immutable_field_get_smi"
-        | LowBuiltin "fsharp_private_field_set_smi_unchecked"
-        | LowBuiltin "fsharp_private_field_set_smi"
-        | LowBuiltin "fsharp_compact_field_set_smi"
-        | LowBuiltin "fsharp_private_field_add_smi_unchecked" ->
-            only [0]
-        | LowBuiltin "method_arr_push" ->
-            only [0; 1]
-        | LowBuiltin "arr_set"
-        | LowBuiltin "fsharp_array_set"
-        | LowBuiltin "fsharp_byte_array_set_u8"
-        | LowBuiltin "fsharp_private_field_set_unchecked" ->
-            only [0; 2]
+        | LowBuiltin name ->
+            BuiltinMetadata.builtinRootArgMask name argCount
         | LowJsOp _ ->
-            all()
+            Array.create argCount true
         | _ ->
             none()
 

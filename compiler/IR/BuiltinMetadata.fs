@@ -136,6 +136,97 @@ let hasOnlyDummyResult (name: string) =
     | "method_arr_push" -> true
     | _ -> false
 
+let builtinRootArgMask (name: string) (argCount: int) =
+    let only indexes =
+        let indexSet = Set.ofList indexes
+        Array.init argCount (fun i -> Set.contains i indexSet)
+    let all () = Array.create argCount true
+    let none () = Array.create argCount false
+
+    match name with
+    | "heap_abs_from_ref" ->
+        only [0]
+    | "str_concat" ->
+        all()
+    | _ when hasPrefix "method_str_" name ->
+        match name with
+        | "method_str_substring"
+        | "method_str_trim"
+        | "method_str_trimStart"
+        | "method_str_trimEnd"
+        | "method_str_toLower"
+        | "method_str_toLowerInvariant" ->
+            only [0]
+        | "method_str_split"
+        | "method_str_startsWith"
+        | "method_str_endsWith"
+        | "method_str_includes"
+        | "method_str_replace" ->
+            all()
+        | _ ->
+            only [0]
+    | _ when hasPrefix "fsharp_string_" name ->
+        if name.Contains("_lit", StringComparison.Ordinal) then
+            only [0]
+        else
+            match name with
+            | "fsharp_string_length_value"
+            | "fsharp_string_char_code_at"
+            | "fsharp_string_length_unchecked_value"
+            | "fsharp_string_char_code_at_unchecked"
+            | "fsharp_string_index_of_char" ->
+                only [0]
+            | "fsharp_string_starts_with"
+            | "fsharp_string_ends_with" ->
+                all()
+            | _ ->
+                only [0]
+    | _ when hasPrefix "js_string_" name ->
+        only [0]
+    | "arr_len"
+    | "arr_len_smi"
+    | "fsharp_array_len_smi"
+    | "fsharp_byte_array_len_smi"
+    | "arr_shape"
+    | "arr_has_index"
+    | "arr_get_index"
+    | "fsharp_array_get_index"
+    | "fsharp_array_get_index_raw"
+    | "fsharp_array_get_index_raw_known_length"
+    | "fsharp_array_get_index_raw_unchecked"
+    | "fsharp_byte_array_get_u8_raw"
+    | "fsharp_byte_array_get_u8_known_length"
+    | "fsharp_byte_array_get_u8_unchecked"
+    | "fsharp_byte_array_get_u16_be_unchecked"
+    | "fsharp_byte_array_get_u32_be_unchecked"
+    | "debug_arr_raw_len"
+    | "fsharp_list_head"
+    | "fsharp_list_tail"
+    | "fsharp_union_tag"
+    | "fsharp_private_union_tag"
+    | "fsharp_compact_field_get"
+    | "fsharp_compact_field_get_smi"
+    | "fsharp_private_field_get_smi_unchecked"
+    | "fsharp_private_field_get_smi"
+    | "fsharp_private_immutable_field_get"
+    | "fsharp_private_immutable_field_get_unchecked"
+    | "fsharp_private_immutable_field_get_raw"
+    | "fsharp_private_immutable_field_get_smi"
+    | "fsharp_private_field_set_smi_unchecked"
+    | "fsharp_private_field_set_smi"
+    | "fsharp_compact_field_set_smi"
+    | "fsharp_private_field_add_smi_unchecked" ->
+        only [0]
+    | "method_arr_push" ->
+        only [0; 1]
+    | "arr_set"
+    | "fsharp_array_set"
+    | "fsharp_byte_array_set_u8"
+    | "fsharp_private_field_set_unchecked" ->
+        only [0; 2]
+    | _ ->
+        none()
+
 let resultRootKind (name: string) =
     match name with
     | "heap_ref_from_abs_ptr" -> ResultIsRoot
