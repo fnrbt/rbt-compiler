@@ -13,6 +13,11 @@ type BuiltinSemanticDomain =
     | RuntimeBuiltinSemantics
     | UnknownBuiltinSemantics
 
+type BuiltinResultRootKind =
+    | ResultIsRoot
+    | ResultIsNonRoot
+    | ResultRootUnknown
+
 let private hasPrefix (prefix: string) (value: string) =
     value.StartsWith(prefix, StringComparison.Ordinal)
 
@@ -37,10 +42,19 @@ let private fsharpStaticStringRgbaMapTryFindPrefix = "fsharp_static_string_rgba_
 let private fsharpStaticStringPairSetContainsPrefix = "fsharp_static_string_pair_set_contains:"
 let private fsharpStaticStringStringMapTryFindPrefix = "fsharp_static_string_string_map_tryfind:"
 
-let isFSharpStaticStringLookupName (name: string) =
+let isFSharpStaticStringRgbaMapTryFindName (name: string) =
     hasPrefix fsharpStaticStringRgbaMapTryFindPrefix name
-    || hasPrefix fsharpStaticStringPairSetContainsPrefix name
-    || hasPrefix fsharpStaticStringStringMapTryFindPrefix name
+
+let isFSharpStaticStringPairSetContainsName (name: string) =
+    hasPrefix fsharpStaticStringPairSetContainsPrefix name
+
+let isFSharpStaticStringStringMapTryFindName (name: string) =
+    hasPrefix fsharpStaticStringStringMapTryFindPrefix name
+
+let isFSharpStaticStringLookupName (name: string) =
+    isFSharpStaticStringRgbaMapTryFindName name
+    || isFSharpStaticStringPairSetContainsName name
+    || isFSharpStaticStringStringMapTryFindName name
 
 let isFSharpCharPredicateName (name: string) =
     name = "fsharp_char_is_whitespace_ascii"
@@ -53,6 +67,76 @@ let isFSharpCharPredicateName (name: string) =
     || name = "fsharp_char_is_html_ident_start_ascii"
     || name = "fsharp_char_is_html_ident_char_ascii"
     || name = "fsharp_char_is_html_attr_name_ascii"
+
+let resultRootKind (name: string) =
+    match name with
+    | "heap_ref_from_abs_ptr" -> ResultIsRoot
+    | "dom_weak_get" -> ResultIsRoot
+
+    // Builtins in this group return raw integers, Smis, tags, lengths,
+    // predicate bits, or dummy write results. Treating them as roots can poison
+    // precise GC root frames because raw scalar values may look like compressed
+    // heap references.
+    | "AllocPtr"
+    | "HeapBase"
+    | "CtxPtr"
+    | "MemCopy"
+    | "heap_abs_from_ref" -> ResultIsNonRoot
+    | _ when hasPrefix "dom_" name -> ResultIsNonRoot
+    | _ when isFSharpStaticStringRgbaMapTryFindName name -> ResultIsNonRoot
+    | _ when isFSharpStaticStringPairSetContainsName name -> ResultIsNonRoot
+    | _ when isFSharpCharPredicateName name -> ResultIsNonRoot
+    | "js_value_kind"
+    | "js_string_length_value"
+    | "js_string_char_code_at"
+    | "fsharp_string_length_value"
+    | "fsharp_string_char_code_at"
+    | "fsharp_string_length_unchecked_value"
+    | "fsharp_string_char_code_at_unchecked"
+    | "fsharp_string_index_of_char"
+    | "fsharp_string_eq_lower_lit"
+    | "fsharp_string_eq_lit"
+    | "fsharp_string_eq_lit_value"
+    | "fsharp_string_starts_with"
+    | "fsharp_string_starts_with_lit"
+    | "fsharp_string_starts_with_lower_lit"
+    | "fsharp_string_ends_with"
+    | "fsharp_string_ends_with_lit"
+    | "fsharp_string_ends_with_lower_lit"
+    | "arr_shape"
+    | "arr_len"
+    | "arr_len_smi"
+    | "fsharp_array_len_smi"
+    | "fsharp_array_get_index_raw"
+    | "fsharp_array_get_index_raw_known_length"
+    | "fsharp_array_get_index_raw_unchecked"
+    | "fsharp_byte_array_len_smi"
+    | "fsharp_byte_array_get_u8_raw"
+    | "fsharp_byte_array_get_u8_known_length"
+    | "fsharp_byte_array_get_u8_unchecked"
+    | "fsharp_byte_array_get_u16_be_unchecked"
+    | "fsharp_byte_array_get_u32_be_unchecked"
+    | "arr_has_index"
+    | "method_arr_push"
+    | "debug_arr_raw_len"
+    | "number_to_int_raw"
+    | "fsharp_float_compare_raw"
+    | "js_array_length_value"
+    | "fsharp_union_tag"
+    | "fsharp_private_union_tag"
+    | "fsharp_private_field_get_smi_unchecked"
+    | "fsharp_private_field_get_smi"
+    | "fsharp_compact_field_get_smi"
+    | "fsharp_private_immutable_field_get_smi"
+    | "fsharp_private_field_set_smi_unchecked"
+    | "fsharp_private_field_set_smi"
+    | "fsharp_compact_field_set_smi"
+    | "fsharp_private_field_set_unchecked"
+    | "fsharp_private_field_add_smi_unchecked"
+    | "fsharp_array_set"
+    | "fsharp_byte_array_set_u8" -> ResultIsNonRoot
+
+    | _ -> ResultRootUnknown
 
 let semanticDomain (name: string) =
     match name with

@@ -80,18 +80,6 @@ let fsharpStaticStringRgbaMapTryFindPrefix = "fsharp_static_string_rgba_map_tryf
 let fsharpStaticStringPairSetContainsPrefix = "fsharp_static_string_pair_set_contains:"
 let fsharpStaticStringStringMapTryFindPrefix = "fsharp_static_string_string_map_tryfind:"
 
-let private isFSharpCharPredicateBuiltinName (name: string) =
-    name = "fsharp_char_is_whitespace_ascii"
-    || name = "fsharp_char_is_digit_ascii"
-    || name = "fsharp_char_is_hex_digit_ascii"
-    || name = "fsharp_char_is_letter_ascii"
-    || name = "fsharp_char_is_letter_or_digit_ascii"
-    || name = "fsharp_char_is_css_ident_start_ascii"
-    || name = "fsharp_char_is_css_ident_char_ascii"
-    || name = "fsharp_char_is_html_ident_start_ascii"
-    || name = "fsharp_char_is_html_ident_char_ascii"
-    || name = "fsharp_char_is_html_attr_name_ascii"
-
 let private isFSharpStringPredicateBuiltinName (name: string) =
     // These LowIR helpers are F#-specific predicates whose codegen contract is
     // a raw 0/1 integer result. Do not treat this as a general JS truthiness or
@@ -1671,80 +1659,13 @@ let private setKnownFactsFromPrim (ctx: AllocCtx) (dst: VReg) (primop: Primop) (
 
 let private classifyPrimResultStatic (primop: Primop) : bool =
     match primop with
-    | LowBuiltin "AllocPtr"
-    | LowBuiltin "HeapBase"
-    | LowBuiltin "CtxPtr"
-    | LowBuiltin "MemCopy"
-    | LowBuiltin "heap_abs_from_ref" -> false
-    | LowBuiltin "heap_ref_from_abs_ptr" -> true
-    // Builtins that return RAW int64 (node ids, string chains, packed
-    // kind|id words, kinds, lengths, char codes) — never heap refs.
-    // Root-marking them poisons the GC root frame: any raw int ≡ 0 mod 8
-    // whose value lands inside the young from-space offset window (e.g. a
-    // JS-minted node id JsIdBit+n, a string length of 16, char code 0x40,
-    // kind 8) is numerically indistinguishable from a tag-0 compressed
-    // heap ref, so the collector would "evacuate" it — rewriting the raw
-    // int in place AND stomping a forward marker into the interior of
-    // whatever live object sits at that offset, corrupting the heap.
-    // dom_weak_get is the one exception in the dom_ namespace: it returns
-    // a JS value (the cached wrapper) and must stay rooted.
-    | LowBuiltin "dom_weak_get" -> true
-    | LowBuiltin name when name.StartsWith "dom_" -> false
-    | LowBuiltin name when name.StartsWith(fsharpStaticStringRgbaMapTryFindPrefix, System.StringComparison.Ordinal) -> false
-    | LowBuiltin name when name.StartsWith(fsharpStaticStringPairSetContainsPrefix, System.StringComparison.Ordinal) -> false
-    | LowBuiltin name when isFSharpCharPredicateBuiltinName name -> false
-    | LowBuiltin "js_value_kind"
-    | LowBuiltin "js_string_length_value"
-    | LowBuiltin "js_string_char_code_at"
-    | LowBuiltin "fsharp_string_length_value"
-    | LowBuiltin "fsharp_string_char_code_at"
-    | LowBuiltin "fsharp_string_length_unchecked_value"
-    | LowBuiltin "fsharp_string_char_code_at_unchecked"
-    | LowBuiltin "fsharp_string_index_of_char"
-    | LowBuiltin "fsharp_string_eq_lower_lit"
-    | LowBuiltin "fsharp_string_eq_lit"
-    | LowBuiltin "fsharp_string_eq_lit_value"
-    | LowBuiltin "fsharp_string_starts_with"
-    | LowBuiltin "fsharp_string_starts_with_lit"
-    | LowBuiltin "fsharp_string_starts_with_lower_lit"
-    | LowBuiltin "fsharp_string_ends_with"
-    | LowBuiltin "fsharp_string_ends_with_lit"
-    | LowBuiltin "fsharp_string_ends_with_lower_lit"
-    | LowBuiltin "arr_shape"
-    | LowBuiltin "arr_len"
-    | LowBuiltin "arr_len_smi"
-    | LowBuiltin "fsharp_array_len_smi"
-    | LowBuiltin "fsharp_array_get_index_raw"
-    | LowBuiltin "fsharp_array_get_index_raw_known_length"
-    | LowBuiltin "fsharp_array_get_index_raw_unchecked"
-    | LowBuiltin "fsharp_byte_array_len_smi"
-    | LowBuiltin "fsharp_byte_array_get_u8_raw"
-    | LowBuiltin "fsharp_byte_array_get_u8_known_length"
-    | LowBuiltin "fsharp_byte_array_get_u8_unchecked"
-    | LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
-    | LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
-    | LowBuiltin "arr_has_index"
-    | LowBuiltin "method_arr_push"
-    | LowBuiltin "debug_arr_raw_len"
-    | LowBuiltin "number_to_int_raw"
-    | LowBuiltin "fsharp_float_compare_raw"
-    | LowBuiltin "js_array_length_value"
-    | LowBuiltin "fsharp_union_tag"
-    | LowBuiltin "fsharp_private_union_tag"
-    | LowBuiltin "fsharp_private_field_get_smi_unchecked"
-    | LowBuiltin "fsharp_private_field_get_smi"
-    | LowBuiltin "fsharp_compact_field_get_smi"
-    | LowBuiltin "fsharp_private_immutable_field_get_smi"
-    | LowBuiltin "fsharp_private_field_set_smi_unchecked"
-    | LowBuiltin "fsharp_private_field_set_smi"
-    | LowBuiltin "fsharp_compact_field_set_smi"
-    | LowBuiltin "fsharp_private_field_set_unchecked"
-    | LowBuiltin "fsharp_private_field_add_smi_unchecked"
-    | LowBuiltin "fsharp_array_set"
-    | LowBuiltin "fsharp_byte_array_set_u8" -> false
+    | LowBuiltin name ->
+        match BuiltinMetadata.resultRootKind name with
+        | BuiltinMetadata.ResultIsRoot -> true
+        | BuiltinMetadata.ResultIsNonRoot -> false
+        | BuiltinMetadata.ResultRootUnknown -> true
     | LowIntrinsic _ -> false
     | LowOp _ -> false
-    | LowBuiltin _ -> true
     | LowJsOp _ -> true
 
 let private classifyPrimResult (_ctx: AllocCtx) (primop: Primop) : bool =
@@ -2791,7 +2712,7 @@ let private primReturnsScalarBool = function
     | LowOp(ICmp _)
     | LowOp(ICmpU _) ->
         true
-    | LowBuiltin name when isFSharpCharPredicateBuiltinName name ->
+    | LowBuiltin name when BuiltinMetadata.isFSharpCharPredicateName name ->
         true
     | LowBuiltin name when isFSharpStringPredicateBuiltinName name ->
         true
