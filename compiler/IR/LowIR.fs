@@ -28,21 +28,13 @@ let primopSemanticDomain = function
     | LowBuiltin name -> HighLang.builtinSemanticDomain name
 
 let isFSharpPackedAggregateConstructorName (name: string) =
-    name = "fsharp_array_new"
-    || name.StartsWith("fsharp_array_new:", System.StringComparison.Ordinal)
-    || name = "fsharp_tuple_new"
-    || name.StartsWith("fsharp_tuple_new:", System.StringComparison.Ordinal)
-    || name = "fsharp_list_cons"
-    || name.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal)
-    || name.StartsWith("fsharp_record_new:", System.StringComparison.Ordinal)
-    || name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
+    BuiltinMetadata.isFSharpPackedAggregateConstructorName name
 
 let isFSharpByteArrayConstructorName (name: string) =
-    name = "fsharp_byte_array_new"
+    BuiltinMetadata.isFSharpByteArrayConstructorName name
 
 let isFSharpAggregateAllocationConstructorName (name: string) =
-    isFSharpPackedAggregateConstructorName name
-    || isFSharpByteArrayConstructorName name
+    BuiltinMetadata.isFSharpAggregateAllocationConstructorName name
 
 let private smi (n: int64) =
     (n <<< 3) ||| 1L

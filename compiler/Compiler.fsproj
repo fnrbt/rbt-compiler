@@ -12,6 +12,7 @@
     <Compile Include="IR\FrameState.fs" />
     <Compile Include="IR\StructLayout.fs" />
     <Compile Include="IR\LinearCps.fs" />
+    <Compile Include="IR\BuiltinMetadata.fs" />
     <Compile Include="IR\HighLang.fs" />
     <Compile Include="IR\HighLangOptimize.fs" />
     <Compile Include="IR\HLUniquify.fs" />

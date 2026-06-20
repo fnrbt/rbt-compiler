@@ -185,28 +185,10 @@ let private copyLinearPrimCse (cse: LinearPrimCse) : LinearPrimCse =
 let private clearLinearPrimCse (cse: LinearPrimCse) =
     if cse.Count <> 0 then cse.Clear()
 
-let private fsharpStaticStringRgbaMapTryFindPrefix = "fsharp_static_string_rgba_map_tryfind:"
-let private fsharpStaticStringPairSetContainsPrefix = "fsharp_static_string_pair_set_contains:"
-let private fsharpStaticStringStringMapTryFindPrefix = "fsharp_static_string_string_map_tryfind:"
-
-let private isFSharpCharPredicateBuiltinName (name: string) =
-    name = "fsharp_char_is_whitespace_ascii"
-    || name = "fsharp_char_is_digit_ascii"
-    || name = "fsharp_char_is_hex_digit_ascii"
-    || name = "fsharp_char_is_letter_ascii"
-    || name = "fsharp_char_is_letter_or_digit_ascii"
-    || name = "fsharp_char_is_css_ident_start_ascii"
-    || name = "fsharp_char_is_css_ident_char_ascii"
-    || name = "fsharp_char_is_html_ident_start_ascii"
-    || name = "fsharp_char_is_html_ident_char_ascii"
-    || name = "fsharp_char_is_html_attr_name_ascii"
-
 let private pureLinearCseBuiltin (name: string) =
     match name with
-    | name when name.StartsWith(fsharpStaticStringRgbaMapTryFindPrefix, System.StringComparison.Ordinal) -> true
-    | name when name.StartsWith(fsharpStaticStringPairSetContainsPrefix, System.StringComparison.Ordinal) -> true
-    | name when name.StartsWith(fsharpStaticStringStringMapTryFindPrefix, System.StringComparison.Ordinal) -> true
-    | name when isFSharpCharPredicateBuiltinName name -> true
+    | name when BuiltinMetadata.isFSharpStaticStringLookupName name -> true
+    | name when BuiltinMetadata.isFSharpCharPredicateName name -> true
     | "fsharp_list_head"
     | "fsharp_list_tail"
     | "fsharp_union_tag"

@@ -212,88 +212,13 @@ let semanticDomainName = function
     | MachineSemantics -> "machine"
     | UnknownSemantics -> "unknown"
 
-let private hasPrefix (prefix: string) (value: string) =
-    value.StartsWith(prefix, StringComparison.Ordinal)
-
-let private isFSharpAggregateConstructorName (name: string) =
-    name = "fsharp_array_new"
-    || name = "fsharp_tuple_new"
-    || name = "fsharp_list_cons"
-    || hasPrefix "fsharp_array_new:" name
-    || hasPrefix "fsharp_tuple_new:" name
-    || hasPrefix "fsharp_list_cons:" name
-    || hasPrefix "fsharp_record_new:" name
-    || hasPrefix "fsharp_union_new:" name
-
 let builtinSemanticDomain (name: string) =
-    match name with
-    | _ when hasPrefix "fsharp_" name -> FSharpSemantics
-    | _ when hasPrefix "fcs_ucd_" name -> FSharpSemantics
-    | _ when isFSharpAggregateConstructorName name -> FSharpSemantics
-    | "NewArray"
-    | "ArrayGet"
-    | "ArraySet"
-    | "NewRecord"
-    | "FieldGet"
-    | "FieldSet" -> FSharpSemantics
-
-    | _ when hasPrefix "hidden_slot_" name -> SharedAbiSemantics
-    | _ when hasPrefix "dom_ring_" name -> SharedAbiSemantics
-    | _ when hasPrefix "dom_thin_" name -> SharedAbiSemantics
-    | _ when hasPrefix "browser_dom_" name -> SharedAbiSemantics
-    | _ when hasPrefix "browser_canvas_" name -> SharedAbiSemantics
-    | _ when hasPrefix "browser_media_" name -> SharedAbiSemantics
-    | _ when hasPrefix "browser_host_" name -> SharedAbiSemantics
-    | _ when hasPrefix "browser_test_" name -> SharedAbiSemantics
-    | _ when hasPrefix "program_result_" name -> SharedAbiSemantics
-    | _ when hasPrefix "runtime_host_" name -> SharedAbiSemantics
-    | "str_eq"
-    | "str_concat"
-    | "str_fromCharCode" -> SharedAbiSemantics
-
-    | "AllocPtr"
-    | "AllocPtrSet"
-    | "HeapBase"
-    | "CtxPtr"
-    | "MemCopy"
-    | "heap_ref_from_abs_ptr"
-    | "heap_abs_from_ref"
-    | "AllocEhFrame"
-    | "FreeEhFrame"
-    | "GetFramePtr"
-    | "AbortUncaughtException"
-    | "StoreExnPayload"
-    | "UnwindAndJump"
-    | "get_exn_tag"
-    | "get_exn_payload"
-    | "store_exn_value"
-    | "load_exn_value"
-    | "await"
-    | "gen_check_throw"
-    | "gen_save_cont"
-    | "microtask_checkpoint"
-    | "microtask_enqueue" -> RuntimeSemantics
-
-    | _ when hasPrefix "arr_" name -> JavaScriptSemantics
-    | _ when hasPrefix "method_arr_" name -> JavaScriptSemantics
-    | _ when hasPrefix "method_str_" name -> JavaScriptSemantics
-    | _ when hasPrefix "obj_" name -> JavaScriptSemantics
-    | _ when hasPrefix "js_" name -> JavaScriptSemantics
-    | _ when hasPrefix "fn_" name -> JavaScriptSemantics
-    | _ when hasPrefix "promise_" name -> JavaScriptSemantics
-    | _ when hasPrefix "number_" name -> JavaScriptSemantics
-    | "load_global_this"
-    | "load_array_prototype"
-    | "load_string_prototype"
-    | "parseInt"
-    | "parseInt_radix"
-    | "parseFloat"
-    | "to_number"
-    | "to_string"
-    | "runtime_length"
-    | "num_from_f64_bits" -> JavaScriptSemantics
-
-    | _ -> UnknownSemantics
+    match BuiltinMetadata.semanticDomain name with
+    | BuiltinMetadata.FSharpBuiltinSemantics -> FSharpSemantics
+    | BuiltinMetadata.JavaScriptBuiltinSemantics -> JavaScriptSemantics
+    | BuiltinMetadata.SharedAbiBuiltinSemantics -> SharedAbiSemantics
+    | BuiltinMetadata.RuntimeBuiltinSemantics -> RuntimeSemantics
+    | BuiltinMetadata.UnknownBuiltinSemantics -> UnknownSemantics
 
 let conditionSemantics = function
     | IfJsBool _ -> Some JsBoolValueCondition
