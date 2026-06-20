@@ -1346,6 +1346,25 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 int32 (a - heapBase())
         @>
 
+        define "fsharp_byte_array_alloc" <@ fun (len: int32) ->
+            let rawLen = int64 (decodeSmi len)
+            if rawLen < 0L || rawLen >= 0xFFFFL then
+                0
+            else
+                let a = allocPtr()
+                let header = int32 (11L ||| (0x42L <<< 8) ||| (rawLen <<< 16))
+                store32i a header |> ignore
+                store32i (a + 4L) 0 |> ignore
+                let total = 8L + rawLen
+                let aligned = (total + 7L) &&& ~~~7L
+                let mutable i = 0L
+                while i < aligned - 8L do
+                    store8i (a + 8L + i) 0L |> ignore
+                    i <- i + 1L
+                allocPtrSet (a + aligned) |> ignore
+                int32 (a - heapBase())
+        @>
+
         define "fsharp_array_set" <@ fun (arr: Val) (idx: int32) (value: Val) ->
             if arr <> 0 then
                 let mutable a = toAbsolute arr

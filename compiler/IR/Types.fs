@@ -118,6 +118,8 @@ module HeapTag =
     let Forwarded = 7L
     [<Literal>]
     let FSharpAggregate = 10L
+    [<Literal>]
+    let FSharpByteArray = 11L
 
 /// Builtin = string (open set, just function calls)
 /// For runtime helpers that don't need compiler reasoning

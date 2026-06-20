@@ -419,19 +419,28 @@ let getVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
     match ctx.Vars.TryGetValue(name) with
     | true, v -> v
     | false, _ ->
-        // Variable not found - this indicates a bug in linearization
-        // (variable used before being defined)
-        eprintfn "WARNING: Variable '%s' used but not defined in func '%s' (ident=(%s,%d))" (Ident.toLabel name) ctx.FuncName (fst name) (snd name)
-        // Dump all known vars for debugging (first occurrence per function)
-        if not (ctx.Vars.ContainsKey(("__warned_" + ctx.FuncName, 0))) then
-            ctx.Vars.[("__warned_" + ctx.FuncName, 0)] <- fresh ctx
-            let nearVars = ctx.Vars.Keys |> Seq.map Ident.toLabel |> Seq.filter (fun v -> v.StartsWith(fst name)) |> Seq.sort |> Seq.toList
-            if nearVars.Length > 0 then
-                eprintfn "  Similar vars in scope: %A" (nearVars |> List.truncate 10)
-        let v = fresh ctx
-        ctx.Vars.[name] <- v
-        ctx.UninitVRegs.Add(v)
-        v
+        let nearVars =
+            ctx.Vars.Keys
+            |> Seq.map Ident.toLabel
+            |> Seq.filter (fun v -> v.StartsWith(fst name))
+            |> Seq.sort
+            |> Seq.truncate 10
+            |> Seq.toList
+        if nearVars.IsEmpty then
+            failwithf
+                "Variable '%s' used but not defined in func '%s' (ident=(%s,%d))"
+                (Ident.toLabel name)
+                ctx.FuncName
+                (fst name)
+                (snd name)
+        else
+            failwithf
+                "Variable '%s' used but not defined in func '%s' (ident=(%s,%d)); similar vars in scope: %A"
+                (Ident.toLabel name)
+                ctx.FuncName
+                (fst name)
+                (snd name)
+                nearVars
 
 let bindVar (ctx: LowerCtx) (name: Ident) : Low.VReg =
     let v = fresh ctx
@@ -766,7 +775,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var
                     frames.Add(fun b -> Low.LetPrim(vreg, Low.LowBuiltin "arr_alloc_empty_capacity", [Low.Lit (smi 4L)], b))
                     cur <- body
-                | LLetPrim(var, LBuiltin name, args, body) when Low.isFSharpPackedAggregateConstructorName name ->
+                | LLetPrim(var, LBuiltin name, args, body) when Low.isFSharpAggregateAllocationConstructorName name ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let elemAtoms = lowerValues ctx args

@@ -1029,7 +1029,8 @@ let rec private smiFoldExprUsesVReg target expr =
 let private isByteWideningMask =
     function
     | 0xFFL
-    | 0xFFFFL -> true
+    | 0xFFFFL
+    | 0xFFFFFFFFL -> true
     | _ -> false
 
 let private tryMaskedByteOperand source body =
@@ -1041,11 +1042,14 @@ let private tryMaskedByteOperand source body =
     | _ ->
         Some(source, [], body)
 
-let private isAtomPlusOne baseAtom =
+let private isAtomPlusOffset baseAtom offset =
     function
-    | [left; Lit 1L]
-    | [Lit 1L; left] -> atomsEqual left baseAtom
+    | [left; Lit offset']
+    | [Lit offset'; left] -> offset' = offset && atomsEqual left baseAtom
     | _ -> false
+
+let private isAtomPlusOne baseAtom =
+    isAtomPlusOffset baseAtom 1L
 
 let private isW32OrW64 =
     function
@@ -1060,6 +1064,80 @@ let private isOrOfVRegs left right =
         (a = left && b = right) || (a = right && b = left)
     | _ ->
         false
+
+let private tryShiftedMaskedByteOperand shiftBits source body =
+    match tryMaskedByteOperand source body with
+    | Some(operand, maskTemps, LetPrim(shifted, LowOp(IShl width), [Vreg operand'; Lit shiftBits'], rest))
+        when operand' = operand
+             && shiftBits' = shiftBits
+             && isW32OrW64 width ->
+        Some(shifted, shifted :: maskTemps, rest)
+    | _ ->
+        None
+
+let private tryUnshiftedMaskedByteOperand source body =
+    match tryMaskedByteOperand source body with
+    | Some(operand, maskTemps, rest) ->
+        Some(operand, maskTemps, rest)
+    | _ ->
+        None
+
+let private tryFoldByteArrayU32BELane arr index firstByte body =
+    match tryShiftedMaskedByteOperand 24L firstByte body with
+    | Some(firstShifted, firstTemps, LetPrim(index1, LowOp(IAdd width1), addArgs1,
+        LetPrim(secondByte, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [arr1; Vreg index1'], afterSecond)))
+        when isW32OrW64 width1
+             && index1' = index1
+             && atomsEqual arr arr1
+             && isAtomPlusOffset index 1L addArgs1 ->
+        match tryShiftedMaskedByteOperand 16L secondByte afterSecond with
+        | Some(secondShifted, secondTemps, LetPrim(highPair, LowOp(IOr orWidth1), orArgs1, afterHighPair))
+            when isW32OrW64 orWidth1
+                 && isOrOfVRegs firstShifted secondShifted orArgs1 ->
+            match afterHighPair with
+            | LetPrim(index2, LowOp(IAdd width2), addArgs2,
+                LetPrim(thirdByte, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [arr2; Vreg index2'], afterThird))
+                when isW32OrW64 width2
+                     && index2' = index2
+                     && atomsEqual arr arr2
+                     && isAtomPlusOffset index 2L addArgs2 ->
+                match tryShiftedMaskedByteOperand 8L thirdByte afterThird with
+                | Some(thirdShifted, thirdTemps, LetPrim(highThree, LowOp(IOr orWidth2), orArgs2, afterHighThree))
+                    when isW32OrW64 orWidth2
+                         && isOrOfVRegs highPair thirdShifted orArgs2 ->
+                    match afterHighThree with
+                    | LetPrim(index3, LowOp(IAdd width3), addArgs3,
+                        LetPrim(fourthByte, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [arr3; Vreg index3'], afterFourth))
+                        when isW32OrW64 width3
+                             && index3' = index3
+                             && atomsEqual arr arr3
+                             && isAtomPlusOffset index 3L addArgs3 ->
+                        match tryUnshiftedMaskedByteOperand fourthByte afterFourth with
+                        | Some(fourthOperand, fourthTemps, LetPrim(result, LowOp(IOr orWidth3), orArgs3, rest))
+                            when isW32OrW64 orWidth3
+                                 && isOrOfVRegs highThree fourthOperand orArgs3 ->
+                            let removed =
+                                [ firstByte; index1; secondByte; highPair; index2; thirdByte; highThree; index3; fourthByte ]
+                                @ firstTemps
+                                @ secondTemps
+                                @ thirdTemps
+                                @ fourthTemps
+                            if removed |> List.exists (fun v -> smiFoldExprUsesVReg v rest) then
+                                None
+                            else
+                                Some(result, rest)
+                        | _ ->
+                            None
+                    | _ ->
+                        None
+                | _ ->
+                    None
+            | _ ->
+                None
+        | _ ->
+            None
+    | _ ->
+        None
 
 let private tryFoldByteArrayU16BELane arr index highByte body =
     match tryMaskedByteOperand highByte body with
@@ -1095,12 +1173,17 @@ let private foldByteArrayLaneReads expr =
     let rec go e =
         match e with
         | LetPrim(highByte, LowBuiltin "fsharp_byte_array_get_u8_unchecked", ([arr; index] as args), body) ->
-            match tryFoldByteArrayU16BELane arr index highByte body with
+            match tryFoldByteArrayU32BELane arr index highByte body with
             | Some(result, rest) ->
                 folded <- folded + 1L
-                LetPrim(result, LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", args, go rest)
+                LetPrim(result, LowBuiltin "fsharp_byte_array_get_u32_be_unchecked", args, go rest)
             | None ->
-                LetPrim(highByte, LowBuiltin "fsharp_byte_array_get_u8_unchecked", args, go body)
+                match tryFoldByteArrayU16BELane arr index highByte body with
+                | Some(result, rest) ->
+                    folded <- folded + 1L
+                    LetPrim(result, LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", args, go rest)
+                | None ->
+                    LetPrim(highByte, LowBuiltin "fsharp_byte_array_get_u8_unchecked", args, go body)
         | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
         | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
         | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
@@ -2045,10 +2128,23 @@ let private simplifyJumpLabels expr =
                                 None
                             else
                                 Some(name, pars, retargetGotos body))
-                    let removed = blocks.Length - blocks'.Length
+                    let blocks'' =
+                        match retargets.TryGetValue entryName with
+                        | true, entryTarget
+                            when entryTarget <> entryName
+                                 && not (protectedLabels.Contains entryName)
+                                 && not (protectedLabels.Contains entryTarget) ->
+                            match blocks' |> List.tryFind (fun (name, _, _) -> name = entryTarget) with
+                            | Some targetBlock ->
+                                targetBlock :: (blocks' |> List.filter (fun (name, _, _) -> name <> entryName && name <> entryTarget))
+                            | None ->
+                                blocks'
+                        | _ ->
+                            blocks'
+                    let removed = blocks.Length - blocks''.Length
                     if removed > 0 then
                         stats <- { stats with JumpLabelsRemoved = stats.JumpLabelsRemoved + int64 removed }
-                    MultiLabel blocks'
+                    MultiLabel blocks''
 
     go expr, stats
 

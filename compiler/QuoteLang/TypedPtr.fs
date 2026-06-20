@@ -485,6 +485,7 @@ module Offsets =
     // F# aggregate layout: [packed][meta][fields...].
     // Keep in sync with Js.Value.Tagged.HeapTag.FSharpAggregate and Js.IR.Types.HeapTag.FSharpAggregate.
     let FSharpAggregateTag = 10L
+    let FSharpByteArrayTag = 11L
     let FSharpAggregateMagic = 0x42L
     let FSharpAggregateMeta = int64 (Marshal.OffsetOf<FSharpAggregateHeader>("Meta"))
     let FSharpAggregateData = int64 (Marshal.SizeOf<FSharpAggregateHeader>())

@@ -3222,6 +3222,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let largeArrayDataOff = int64 (Marshal.SizeOf<Js.QuoteLang.TypedPtr.JsLargeArrayHeader>())
     let smallArrayCompanionOff = int64 (Marshal.OffsetOf<Js.QuoteLang.TypedPtr.JsArrayHeader>("Companion"))
     let fsharpAggregateTag = Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateTag
+    let fsharpByteArrayTag = Js.QuoteLang.TypedPtr.Offsets.FSharpByteArrayTag
     let fsharpAggregateMetaOff = Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateMeta
     let fsharpAggregateDataOff = Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData
     let dynMapTag = Js.QuoteLang.TypedPtr.Offsets.DynMapTag
@@ -3286,6 +3287,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     (dataOff + capacity * 4L + 7L) &&& ~~~7L
                 elif tag = 5L then 8L
                 elif tag = fsharpAggregateTag then (4L + slotCount * 4L + 7L) &&& ~~~7L
+                elif tag = fsharpByteArrayTag then (fsharpAggregateDataOff + slotCount + 7L) &&& ~~~7L
                 elif tag = dynMapTag then dynMapSize
                 else (4L + slotCount * 4L + 7L) &&& ~~~7L
 
@@ -3389,6 +3391,11 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + fsharpAggregateDataOff + fieldIndex * 4L)
                             fieldIndex <- fieldIndex + 1L
                             bit <- bit <<< 1
+                    elif tag = fsharpByteArrayTag then
+                        // F# byte[]: meta@+4 is reserved and the payload is raw
+                        // bytes, so there are no compressed heap refs to scan.
+                        startOff <- fsharpAggregateDataOff
+                        scanCount <- 0L
                     elif tag = 8L then
                         // Out-of-line props array: [packed:cap@16-31][slot0][slot1]...
                         // Scan all `capacity` value slots (prop values may be heap refs).

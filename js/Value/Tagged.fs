@@ -168,6 +168,8 @@ module HeapTag =
     let RegExp = 6uy
     [<Literal>]
     let FSharpAggregate = 10uy
+    [<Literal>]
+    let FSharpByteArray = 11uy
 
 // ============================================================================
 // Heap Object Header (64-bit, read in one load)

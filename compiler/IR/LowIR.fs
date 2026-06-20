@@ -37,6 +37,13 @@ let isFSharpPackedAggregateConstructorName (name: string) =
     || name.StartsWith("fsharp_record_new:", System.StringComparison.Ordinal)
     || name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
 
+let isFSharpByteArrayConstructorName (name: string) =
+    name = "fsharp_byte_array_new"
+
+let isFSharpAggregateAllocationConstructorName (name: string) =
+    isFSharpPackedAggregateConstructorName name
+    || isFSharpByteArrayConstructorName name
+
 let private smi (n: int64) =
     (n <<< 3) ||| 1L
 
@@ -216,7 +223,7 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
             | LinearCps.PIntrinsic intr -> LetPrim(r, LowIntrinsic intr, List.map atomOf args, lowerWithCont go contName contParams contBody body)
             | LinearCps.PBuiltin "fsharp_resize_array_new" ->
                 LetPrim(r, LowBuiltin "arr_alloc_empty_capacity", [Lit (smi 4L)], lowerWithCont go contName contParams contBody body)
-            | LinearCps.PBuiltin b when isFSharpPackedAggregateConstructorName b ->
+            | LinearCps.PBuiltin b when isFSharpAggregateAllocationConstructorName b ->
                 LetFSharpPackedAggregate(r, b, List.map atomOf args, lowerWithCont go contName contParams contBody body)
             | LinearCps.PBuiltin b -> LetPrim(r, LowBuiltin b, List.map atomOf args, lowerWithCont go contName contParams contBody body)
             | LinearCps.PJsOp jsOp -> LetPrim(r, LowJsOp jsOp, List.map atomOf args, lowerWithCont go contName contParams contBody body)
@@ -329,7 +336,7 @@ let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
             | LinearCps.PBuiltin "fsharp_resize_array_new" ->
                 LetPrim(r, LowBuiltin "arr_alloc_empty_capacity", [Lit (smi 4L)], go body)
 
-            | LinearCps.PBuiltin builtin when isFSharpPackedAggregateConstructorName builtin ->
+            | LinearCps.PBuiltin builtin when isFSharpAggregateAllocationConstructorName builtin ->
                 LetFSharpPackedAggregate(r, builtin, List.map atomOf args, go body)
 
             | LinearCps.PBuiltin builtin ->

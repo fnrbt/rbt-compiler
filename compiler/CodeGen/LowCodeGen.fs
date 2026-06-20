@@ -735,16 +735,25 @@ let private smallArrayHeader (length: int) =
     int64 (0x4204L ||| (int64 length <<< 16))
 
 let private fsharpAggregateTag = int Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateTag
+let private fsharpByteArrayTag = int Js.QuoteLang.TypedPtr.Offsets.FSharpByteArrayTag
 let private fsharpAggregateDataOffset = int Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData
 
 let private fsharpAggregateAllocSize (fieldCount: int) =
     align8 (fsharpAggregateDataOffset + fieldCount * 4)
+
+let private fsharpByteArrayAllocSize (byteCount: int) =
+    align8 (fsharpAggregateDataOffset + byteCount)
 
 let private fsharpAggregateHeader (fieldCount: int) =
     let gcSlotCount = fieldCount + 1
     if gcSlotCount >= smallArrayLengthSentinel then
         failwithf "F# aggregate has too many fields for compact header: %d" fieldCount
     int64 (fsharpAggregateTag ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16))
+
+let private fsharpByteArrayHeader (byteCount: int) =
+    if byteCount >= smallArrayLengthSentinel then
+        failwithf "F# byte array has too many elements for compact header: %d" byteCount
+    int64 (fsharpByteArrayTag ||| (0x42 <<< 8) ||| (byteCount <<< 16))
 
 let private fsharpAggregateAllRootMask = 0xFFFFFFFFL
 
@@ -808,6 +817,9 @@ let private directCallRegisterArgsEnabled () =
 
 let private isFSharpPackedAggregateConstructor name =
     isFSharpPackedAggregateConstructorName name
+
+let private isFSharpAggregateAllocationConstructor name =
+    isFSharpAggregateAllocationConstructorName name
 
 let resetTypeErrorDiagnostics () =
     clearTypeErrorDiagRecord ()
@@ -1705,6 +1717,12 @@ let private classifyPrimResultStatic (primop: Primop) : bool =
     | LowBuiltin "fsharp_array_get_index_raw"
     | LowBuiltin "fsharp_array_get_index_raw_known_length"
     | LowBuiltin "fsharp_array_get_index_raw_unchecked"
+    | LowBuiltin "fsharp_byte_array_len_smi"
+    | LowBuiltin "fsharp_byte_array_get_u8_raw"
+    | LowBuiltin "fsharp_byte_array_get_u8_known_length"
+    | LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+    | LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
+    | LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
     | LowBuiltin "arr_has_index"
     | LowBuiltin "method_arr_push"
     | LowBuiltin "debug_arr_raw_len"
@@ -1722,7 +1740,8 @@ let private classifyPrimResultStatic (primop: Primop) : bool =
     | LowBuiltin "fsharp_compact_field_set_smi"
     | LowBuiltin "fsharp_private_field_set_unchecked"
     | LowBuiltin "fsharp_private_field_add_smi_unchecked"
-    | LowBuiltin "fsharp_array_set" -> false
+    | LowBuiltin "fsharp_array_set"
+    | LowBuiltin "fsharp_byte_array_set_u8" -> false
     | LowIntrinsic _ -> false
     | LowOp _ -> false
     | LowBuiltin _ -> true
@@ -1860,6 +1879,7 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
         | LowBuiltin "arr_len"
         | LowBuiltin "arr_len_smi"
         | LowBuiltin "fsharp_array_len_smi"
+        | LowBuiltin "fsharp_byte_array_len_smi"
         | LowBuiltin "arr_shape"
         | LowBuiltin "arr_has_index"
         | LowBuiltin "arr_get_index"
@@ -1867,6 +1887,11 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
         | LowBuiltin "fsharp_array_get_index_raw"
         | LowBuiltin "fsharp_array_get_index_raw_known_length"
         | LowBuiltin "fsharp_array_get_index_raw_unchecked"
+        | LowBuiltin "fsharp_byte_array_get_u8_raw"
+        | LowBuiltin "fsharp_byte_array_get_u8_known_length"
+        | LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+        | LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
+        | LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
         | LowBuiltin "debug_arr_raw_len"
         | LowBuiltin "fsharp_list_head"
         | LowBuiltin "fsharp_list_tail"
@@ -1889,6 +1914,7 @@ let private inferFunctionRootInfo (prog: Program) (jsCallConvention: bool) : Fun
             only [0; 1]
         | LowBuiltin "arr_set"
         | LowBuiltin "fsharp_array_set"
+        | LowBuiltin "fsharp_byte_array_set_u8"
         | LowBuiltin "fsharp_private_field_set_unchecked" ->
             only [0; 2]
         | LowJsOp _ ->
@@ -2201,6 +2227,7 @@ let private primHasOnlyDummyResult =
     | LowBuiltin "fsharp_private_field_set_smi"
     | LowBuiltin "fsharp_private_field_set_unchecked"
     | LowBuiltin "fsharp_array_set"
+    | LowBuiltin "fsharp_byte_array_set_u8"
     | LowBuiltin "arr_set"
     | LowBuiltin "hidden_slot_set"
     | LowBuiltin "method_arr_push" -> true
@@ -3355,7 +3382,7 @@ let computeAllocSafepointRoots (expr: Expr) : VReg array array =
                 Some (Set.remove v bodyFree |> Set.toArray)
             | LetAllocPtr(v, _) -> Some (Set.remove v bodyFree |> Set.toArray)
             | LetPrim(v, LowBuiltin name, args, _)
-                when isFSharpPackedAggregateConstructor name ->
+                when isFSharpAggregateAllocationConstructor name ->
                 Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetJsNewArray(v, elems, _)
                 when inlineSmallArraysEnabled() && elems.Length < smallArrayLengthSentinel ->
@@ -3380,6 +3407,7 @@ let computeJsCallSafepointRoots (expr: Expr) : VReg array array =
 let private registeredBuiltinMaySafepoint (builtins: BuiltinRegistry) name =
     BuiltinRegistry.isRegistered builtins name
     && name <> "fsharp_array_set"
+    && name <> "fsharp_byte_array_set_u8"
     && BuiltinRegistry.maySafepoint builtins name
 
 let private lowBuiltinIsInlineOnlyCodegen name args =
@@ -3453,7 +3481,14 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "fsharp_array_get_index_raw", [_; _]
     | "fsharp_array_get_index_raw_known_length", [_; _; _]
     | "fsharp_array_get_index_raw_unchecked", [_; _]
-    | "fsharp_array_set", [_; _; _] ->
+    | "fsharp_byte_array_len_smi", [_]
+    | "fsharp_byte_array_get_u8_raw", [_; _]
+    | "fsharp_byte_array_get_u8_known_length", [_; _; _]
+    | "fsharp_byte_array_get_u8_unchecked", [_; _]
+    | "fsharp_byte_array_get_u16_be_unchecked", [_; _]
+    | "fsharp_byte_array_get_u32_be_unchecked", [_; _]
+    | "fsharp_array_set", [_; _; _]
+    | "fsharp_byte_array_set_u8", [_; _; _] ->
         true
     | builtinName, [_] when builtinName.StartsWith(fsharpStaticStringRgbaMapTryFindPrefix, System.StringComparison.Ordinal) ->
         true
@@ -3531,10 +3566,11 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
         | LetPrim(_, LowBuiltin name, args, body) ->
             name = "AllocPtr"
             || lowBuiltinEmitsCallSafepoint builtins name args
-            || isFSharpPackedAggregateConstructor name
+            || isFSharpAggregateAllocationConstructor name
             || name = "fsharp_array_alloc"
             || name = "fsharp_array_alloc_root"
             || name = "fsharp_array_alloc_raw"
+            || name = "fsharp_byte_array_alloc"
             || exprMaySafepoint known body
         | LetPrim(_, _, _, body) ->
             exprMaySafepoint known body
@@ -4570,6 +4606,229 @@ let private genFSharpArrayGetIndexRawKnownLength (ctx: AllocCtx) (arr: Atom) (in
     emit (movImmBest Reg.RAX 3L)
 
     label "done"
+    b.ToArray()
+
+let private genFSharpByteArrayLenSmiRaw (ctx: AllocCtx) (arr: Atom) =
+    let b = RawCodeBuilder()
+    let emit bytes = b.Emit(bytes)
+    let label name = b.Label(name)
+    let jmpNear name = b.Jmp(name)
+    let je name = b.Jcc8(0x74uy, name)
+    let jne name = b.Jcc8(0x75uy, name)
+
+    emit (loadAtomToBytes ctx arr Reg.RDX)
+    emit (X64.testRegReg Reg.RDX Reg.RDX)
+    je "zero"
+    emit (X64.movRegReg Reg.RCX Reg.RDX)
+    emit (andImmBest Reg.RCX 7)
+    jne "zero"
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+
+    label "forward_check"
+    emit (movzxRegMemByte Reg.RCX Reg.RDX)
+    emit (X64.cmpImmBest Reg.RCX 7)
+    je "forwarded"
+    emit (X64.cmpImmBest Reg.RCX fsharpByteArrayTag)
+    jne "zero"
+
+    emit (movReg32Mem Reg.RAX Reg.RDX)
+    emit (X64.shrImm Reg.RAX 16)
+    emit (andImmBest Reg.RAX 0xFFFF)
+    emit (X64.shlImm Reg.RAX 3)
+    emit (X64.orImm32 Reg.RAX 1)
+    jmpNear "done"
+
+    label "forwarded"
+    emit (movReg32MemDisp8 Reg.RDX Reg.RDX 4y)
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+    jmpNear "forward_check"
+
+    label "zero"
+    emit (movImmBest Reg.RAX (smiBits 0))
+
+    label "done"
+    b.ToArray()
+
+let private genFSharpByteArrayGetU8Raw (ctx: AllocCtx) (arr: Atom) (index: Atom) =
+    let b = RawCodeBuilder()
+    let emit bytes = b.Emit(bytes)
+    let label name = b.Label(name)
+    let jmpNear name = b.Jmp(name)
+    let jeNear name = b.Jcc(0x84uy, name)
+    let jneNear name = b.Jcc(0x85uy, name)
+    let jlNear name = b.Jcc(0x8Cuy, name)
+    let jaeNear name = b.Jcc(0x83uy, name)
+
+    emit (loadAtomToBytes ctx arr Reg.RDX)
+    emit (X64.testRegReg Reg.RDX Reg.RDX)
+    jeNear "undef"
+    emit (X64.movRegReg Reg.RCX Reg.RDX)
+    emit (andImmBest Reg.RCX 7)
+    jneNear "undef"
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+
+    label "forward_check"
+    emit (movzxRegMemByte Reg.RCX Reg.RDX)
+    emit (X64.cmpImmBest Reg.RCX 7)
+    jeNear "forwarded"
+    emit (X64.cmpImmBest Reg.RCX fsharpByteArrayTag)
+    jneNear "undef"
+
+    emit (loadAtomToBytes ctx index Reg.RAX)
+    emit (X64.cmpImmBest Reg.RAX 0)
+    jlNear "undef"
+
+    emit (movReg32Mem Reg.RCX Reg.RDX)
+    emit (X64.shrImm Reg.RCX 16)
+    emit (andImmBest Reg.RCX 0xFFFF)
+    emit (X64.cmpRegReg Reg.RAX Reg.RCX)
+    jaeNear "undef"
+
+    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
+    emit (movzxRegMemByte Reg.RAX Reg.RDX)
+    jmpNear "done"
+
+    label "forwarded"
+    emit (movReg32MemDisp8 Reg.RDX Reg.RDX 4y)
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+    jmpNear "forward_check"
+
+    label "undef"
+    emit (movImmBest Reg.RAX 3L)
+
+    label "done"
+    b.ToArray()
+
+let private genFSharpByteArrayGetU8KnownLength (ctx: AllocCtx) (arr: Atom) (index: Atom) (length: Atom) =
+    let b = RawCodeBuilder()
+    let emit bytes = b.Emit(bytes)
+    let label name = b.Label(name)
+    let jmp name = b.Jmp8(name)
+    let jlNear name = b.Jcc(0x8Cuy, name)
+    let jaeNear name = b.Jcc(0x83uy, name)
+
+    emit (loadAtomToBytes ctx arr Reg.RDX)
+    emit (loadAtomToBytes ctx index Reg.RAX)
+    emit (X64.cmpImmBest Reg.RAX 0)
+    jlNear "undef"
+    emit (loadAtomToBytes ctx length Reg.RCX)
+    emit (X64.cmpRegReg Reg.RAX Reg.RCX)
+    jaeNear "undef"
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
+    emit (movzxRegMemByte Reg.RAX Reg.RDX)
+    jmp "done"
+
+    label "undef"
+    emit (movImmBest Reg.RAX 3L)
+
+    label "done"
+    b.ToArray()
+
+let private genFSharpByteArrayGetU8Unchecked (ctx: AllocCtx) (arr: Atom) (index: Atom) =
+    let b = RawCodeBuilder()
+    let emit bytes = b.Emit(bytes)
+
+    emit (loadAtomToBytes ctx arr Reg.RDX)
+    emit (loadAtomToBytes ctx index Reg.RAX)
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
+    emit (movzxRegMemByte Reg.RAX Reg.RDX)
+    b.ToArray()
+
+let private genFSharpByteArrayGetU16BEUnchecked (ctx: AllocCtx) (arr: Atom) (index: Atom) =
+    let b = RawCodeBuilder()
+    let emit bytes = b.Emit(bytes)
+
+    emit (loadAtomToBytes ctx arr Reg.RDX)
+    emit (loadAtomToBytes ctx index Reg.RAX)
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
+    emit (movzxRegMemByte Reg.RAX Reg.RDX)
+    emit (X64.shlImm Reg.RAX 8)
+    emit (X64.addImmBest Reg.RDX 1)
+    emit (movzxRegMemByte Reg.RCX Reg.RDX)
+    emit (orRegReg Reg.RAX Reg.RCX)
+    b.ToArray()
+
+let private genFSharpByteArrayGetU32BEUnchecked (ctx: AllocCtx) (arr: Atom) (index: Atom) =
+    let b = RawCodeBuilder()
+    let emit bytes = b.Emit(bytes)
+
+    emit (loadAtomToBytes ctx arr Reg.RDX)
+    emit (loadAtomToBytes ctx index Reg.RAX)
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
+    emit (movzxRegMemByte Reg.RAX Reg.RDX)
+    emit (X64.shlImm Reg.RAX 24)
+    emit (X64.addImmBest Reg.RDX 1)
+    emit (movzxRegMemByte Reg.RCX Reg.RDX)
+    emit (X64.shlImm Reg.RCX 16)
+    emit (orRegReg Reg.RAX Reg.RCX)
+    emit (X64.addImmBest Reg.RDX 1)
+    emit (movzxRegMemByte Reg.RCX Reg.RDX)
+    emit (X64.shlImm Reg.RCX 8)
+    emit (orRegReg Reg.RAX Reg.RCX)
+    emit (X64.addImmBest Reg.RDX 1)
+    emit (movzxRegMemByte Reg.RCX Reg.RDX)
+    emit (orRegReg Reg.RAX Reg.RCX)
+    b.ToArray()
+
+let private genFSharpByteArraySetU8 (ctx: AllocCtx) (arr: Atom) (index: Atom) (value: Atom) (writeResult: bool) =
+    let b = RawCodeBuilder()
+    let emit bytes = b.Emit(bytes)
+    let label name = b.Label(name)
+    let jmpNear name = b.Jmp(name)
+    let jeNear name = b.Jcc(0x84uy, name)
+    let jneNear name = b.Jcc(0x85uy, name)
+    let jlNear name = b.Jcc(0x8Cuy, name)
+    let jaeNear name = b.Jcc(0x83uy, name)
+
+    emit (loadAtomToBytes ctx arr Reg.RDX)
+    emit (X64.testRegReg Reg.RDX Reg.RDX)
+    jeNear "done"
+    emit (X64.movRegReg Reg.RCX Reg.RDX)
+    emit (andImmBest Reg.RCX 7)
+    jneNear "done"
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+
+    label "forward_check"
+    emit (movzxRegMemByte Reg.RCX Reg.RDX)
+    emit (X64.cmpImmBest Reg.RCX 7)
+    jeNear "forwarded"
+    emit (X64.cmpImmBest Reg.RCX fsharpByteArrayTag)
+    jneNear "done"
+
+    emit (loadAtomToBytes ctx index Reg.RAX)
+    emit (X64.cmpImmBest Reg.RAX 0)
+    jlNear "done"
+
+    emit (movReg32Mem Reg.RCX Reg.RDX)
+    emit (X64.shrImm Reg.RCX 16)
+    emit (andImmBest Reg.RCX 0xFFFF)
+    emit (X64.cmpRegReg Reg.RAX Reg.RCX)
+    jaeNear "done"
+
+    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
+    emit (loadAtomToBytes ctx value Reg.RCX)
+    emit (andImmBest Reg.RCX 0xFF)
+    emit (movMemReg8 Reg.RDX Reg.RCX)
+    jmpNear "done"
+
+    label "forwarded"
+    emit (movReg32MemDisp8 Reg.RDX Reg.RDX 4y)
+    emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
+    jmpNear "forward_check"
+
+    label "done"
+    if writeResult then
+        emit (movImmBest Reg.RAX 3L)
     b.ToArray()
 
 let private genFSharpArraySetRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) (value: Atom) (writeResult: bool) =
@@ -9115,6 +9374,27 @@ let rec private genPrimopWithCallerSaved
     | LowBuiltin("fsharp_array_set"), [arr; index; value] ->
         Instr(genFSharpArraySetRaw ctx arr index value true)
 
+    | LowBuiltin("fsharp_byte_array_len_smi"), [arr] ->
+        Instr(genFSharpByteArrayLenSmiRaw ctx arr)
+
+    | LowBuiltin("fsharp_byte_array_get_u8_raw"), [arr; index] ->
+        Instr(genFSharpByteArrayGetU8Raw ctx arr index)
+
+    | LowBuiltin("fsharp_byte_array_get_u8_known_length"), [arr; index; length] ->
+        Instr(genFSharpByteArrayGetU8KnownLength ctx arr index length)
+
+    | LowBuiltin("fsharp_byte_array_get_u8_unchecked"), [arr; index] ->
+        Instr(genFSharpByteArrayGetU8Unchecked ctx arr index)
+
+    | LowBuiltin("fsharp_byte_array_get_u16_be_unchecked"), [arr; index] ->
+        Instr(genFSharpByteArrayGetU16BEUnchecked ctx arr index)
+
+    | LowBuiltin("fsharp_byte_array_get_u32_be_unchecked"), [arr; index] ->
+        Instr(genFSharpByteArrayGetU32BEUnchecked ctx arr index)
+
+    | LowBuiltin("fsharp_byte_array_set_u8"), [arr; index; value] ->
+        Instr(genFSharpByteArraySetU8 ctx arr index value true)
+
     | LowBuiltin("method_arr_push"), [arr; value] when arrPushFastPathEnabled() && BuiltinRegistry.isRegistered builtins "method_arr_push" ->
         genArrPushFastPath ctx builtins callerSavedRegs arr value
 
@@ -9151,6 +9431,8 @@ let private genPrimopEffectOnlyWithCallerSaved
         genFSharpFieldSetSmi ctx "fsharp_private_set_smi" false false arr index value
     | LowBuiltin("fsharp_array_set"), [arr; index; value] ->
         Instr(genFSharpArraySetRaw ctx arr index value false)
+    | LowBuiltin("fsharp_byte_array_set_u8"), [arr; index; value] ->
+        Instr(genFSharpByteArraySetU8 ctx arr index value false)
     | _ ->
         genPrimopWithCallerSaved ctx builtins callerSavedRegs primop args
 
@@ -9178,7 +9460,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             advance body [atom]
         | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
             current <- LetAllocPtr(vr, body)
-        | LetPrim(vr, LowBuiltin name, args, body) when isFSharpPackedAggregateConstructor name ->
+        | LetPrim(vr, LowBuiltin name, args, body) when isFSharpAggregateAllocationConstructor name ->
             current <- LetFSharpPackedAggregate(vr, name, args, body)
         | LetPrim(vr, primop, args, CaseJsBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
@@ -9563,27 +9845,52 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         | LetFSharpPackedAggregate(vr, ctorName, elems, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
-            let allocationBytes = fsharpAggregateAllocSize elems.Length
-            let rootMask = fsharpAggregateRootMask ctorName elems.Length
-            let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-            acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
-            acc.Add(seqList [
-                Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpAggregateHeader elems.Length))
-                storeImm32ToMemOffsetBest Reg.RDX 4 (int32 rootMask)
-            ])
-            for i = 0 to elems.Length - 1 do
+            if isFSharpByteArrayConstructorName ctorName then
+                let allocationBytes = fsharpByteArrayAllocSize elems.Length
+                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
+                acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
                 acc.Add(seqList [
-                    loadAtomTo ctx elems.[i] Reg.RCX
-                    Instr(movMemDisp32Reg32 Reg.RDX (fsharpAggregateDataOffset + i * 4) Reg.RCX)
+                    Instr(X64.movRegReg Reg.RDX allocPtrReg)
+                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpByteArrayHeader elems.Length))
+                    storeImm32ToMemOffsetBest Reg.RDX 4 0
                 ])
-            acc.Add(seqList [
-                Instr(X64.addImmBest allocPtrReg allocationBytes)
-                storeContextField 0 allocPtrReg
-                Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                Instr(subRegReg Reg.RAX heapBaseReg)
-                storeTo ctx loc
-            ])
+                for i = 0 to elems.Length - 1 do
+                    acc.Add(seqList [
+                        loadAtomTo ctx elems.[i] Reg.RCX
+                        Instr(andImmBest Reg.RCX 0xFF)
+                        Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                        Instr(X64.addImmBest Reg.RAX (fsharpAggregateDataOffset + i))
+                        Instr(movMemReg8 Reg.RAX Reg.RCX)
+                    ])
+                acc.Add(seqList [
+                    Instr(X64.addImmBest allocPtrReg allocationBytes)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                    Instr(subRegReg Reg.RAX heapBaseReg)
+                    storeTo ctx loc
+                ])
+            else
+                let allocationBytes = fsharpAggregateAllocSize elems.Length
+                let rootMask = fsharpAggregateRootMask ctorName elems.Length
+                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
+                acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
+                acc.Add(seqList [
+                    Instr(X64.movRegReg Reg.RDX allocPtrReg)
+                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpAggregateHeader elems.Length))
+                    storeImm32ToMemOffsetBest Reg.RDX 4 (int32 rootMask)
+                ])
+                for i = 0 to elems.Length - 1 do
+                    acc.Add(seqList [
+                        loadAtomTo ctx elems.[i] Reg.RCX
+                        Instr(movMemDisp32Reg32 Reg.RDX (fsharpAggregateDataOffset + i * 4) Reg.RCX)
+                    ])
+                acc.Add(seqList [
+                    Instr(X64.addImmBest allocPtrReg allocationBytes)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                    Instr(subRegReg Reg.RAX heapBaseReg)
+                    storeTo ctx loc
+                ])
             ctx.RootKinds.[vr] <- true
             setKnownAllocPtr ctx vr false
             setKnownFreshHeapRef ctx vr true
@@ -11641,7 +11948,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             advance body [atom]
         | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
             current <- LetAllocPtr(vr, body)
-        | LetPrim(vr, LowBuiltin name, args, body) when isFSharpPackedAggregateConstructor name ->
+        | LetPrim(vr, LowBuiltin name, args, body) when isFSharpAggregateAllocationConstructor name ->
             current <- LetFSharpPackedAggregate(vr, name, args, body)
         | LetPrim(vr, primop, args, CaseJsBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
@@ -11987,27 +12294,52 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         | LetFSharpPackedAggregate(vr, ctorName, elems, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
-            let allocationBytes = fsharpAggregateAllocSize elems.Length
-            let rootMask = fsharpAggregateRootMask ctorName elems.Length
-            let callerSaved = callerSavedRegsForAllocation ctx vr elems body
-            block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
-            block <- jitFlattenS cfg block (seqList [
-                Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpAggregateHeader elems.Length))
-                storeImm32ToMemOffsetBest Reg.RDX 4 (int32 rootMask)
-            ])
-            for i = 0 to elems.Length - 1 do
+            if isFSharpByteArrayConstructorName ctorName then
+                let allocationBytes = fsharpByteArrayAllocSize elems.Length
+                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
+                block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
                 block <- jitFlattenS cfg block (seqList [
-                    loadAtomTo ctx elems.[i] Reg.RCX
-                    Instr(movMemDisp32Reg32 Reg.RDX (fsharpAggregateDataOffset + i * 4) Reg.RCX)
+                    Instr(X64.movRegReg Reg.RDX allocPtrReg)
+                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpByteArrayHeader elems.Length))
+                    storeImm32ToMemOffsetBest Reg.RDX 4 0
                 ])
-            block <- jitFlattenS cfg block (seqList [
-                Instr(X64.addImmBest allocPtrReg allocationBytes)
-                storeContextField 0 allocPtrReg
-                Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                Instr(subRegReg Reg.RAX heapBaseReg)
-                storeTo ctx loc
-            ])
+                for i = 0 to elems.Length - 1 do
+                    block <- jitFlattenS cfg block (seqList [
+                        loadAtomTo ctx elems.[i] Reg.RCX
+                        Instr(andImmBest Reg.RCX 0xFF)
+                        Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                        Instr(X64.addImmBest Reg.RAX (fsharpAggregateDataOffset + i))
+                        Instr(movMemReg8 Reg.RAX Reg.RCX)
+                    ])
+                block <- jitFlattenS cfg block (seqList [
+                    Instr(X64.addImmBest allocPtrReg allocationBytes)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                    Instr(subRegReg Reg.RAX heapBaseReg)
+                    storeTo ctx loc
+                ])
+            else
+                let allocationBytes = fsharpAggregateAllocSize elems.Length
+                let rootMask = fsharpAggregateRootMask ctorName elems.Length
+                let callerSaved = callerSavedRegsForAllocation ctx vr elems body
+                block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
+                block <- jitFlattenS cfg block (seqList [
+                    Instr(X64.movRegReg Reg.RDX allocPtrReg)
+                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpAggregateHeader elems.Length))
+                    storeImm32ToMemOffsetBest Reg.RDX 4 (int32 rootMask)
+                ])
+                for i = 0 to elems.Length - 1 do
+                    block <- jitFlattenS cfg block (seqList [
+                        loadAtomTo ctx elems.[i] Reg.RCX
+                        Instr(movMemDisp32Reg32 Reg.RDX (fsharpAggregateDataOffset + i * 4) Reg.RCX)
+                    ])
+                block <- jitFlattenS cfg block (seqList [
+                    Instr(X64.addImmBest allocPtrReg allocationBytes)
+                    storeContextField 0 allocPtrReg
+                    Instr(X64.movRegReg Reg.RAX Reg.RDX)
+                    Instr(subRegReg Reg.RAX heapBaseReg)
+                    storeTo ctx loc
+                ])
             ctx.RootKinds.[vr] <- true
             setKnownAllocPtr ctx vr false
             setKnownFreshHeapRef ctx vr true
