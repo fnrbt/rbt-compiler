@@ -81,6 +81,7 @@ let compileWithParams (backend: IBackend) (paramCount: int) (expr: Js.IR.LowIR.E
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = Map.empty
+        FreeVRegsCache = System.Collections.Generic.Dictionary()
         VRegRootFacts = Set.empty
         LabelRefCounts = Map.empty
         FunctionReturnRoots = Map.empty

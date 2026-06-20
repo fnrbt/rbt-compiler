@@ -228,6 +228,17 @@ type private GcStackMap = {
     RootSlotCount: int
 }
 
+type private ExprReferenceComparer() =
+    interface System.Collections.Generic.IEqualityComparer<Expr> with
+        member _.Equals(left, right) =
+            obj.ReferenceEquals(box left, box right)
+
+        member _.GetHashCode(value) =
+            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(box value)
+
+let private emptyFreeVRegsCache () =
+    System.Collections.Generic.Dictionary<Expr, Set<VReg>>(ExprReferenceComparer())
+
 /// Allocation context
 type AllocCtx = {
     mutable FreeRegs: Reg list
@@ -240,6 +251,7 @@ type AllocCtx = {
     GcHomes: System.Collections.Generic.Dictionary<VReg, int>
     ReleaseProtected: System.Collections.Generic.HashSet<VReg>
     LabelLiveIns: Map<string, Set<VReg>>
+    FreeVRegsCache: System.Collections.Generic.Dictionary<Expr, Set<VReg>>
     VRegRootFacts: Set<VReg>
     LabelRefCounts: Map<string, int>
     FunctionReturnRoots: Map<string, bool>
@@ -2352,6 +2364,96 @@ let rec private freeVRegsWithLabels (labelLiveIns: Map<string, Set<VReg>>) (expr
         let propFree = props |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
         Set.union propFree (Set.remove v (freeVRegsWithLabels labelLiveIns b))
 
+let rec private freeVRegsCached (ctx: AllocCtx) (expr: Expr) : Set<VReg> =
+    match ctx.FreeVRegsCache.TryGetValue expr with
+    | true, live -> live
+    | false, _ ->
+        let live =
+            match expr with
+            | LetAtom(v, a, b) ->
+                Set.union (atomUses a) (Set.remove v (freeVRegsCached ctx b))
+            | LetPrim(v, _, args, b) ->
+                Set.union (atomsUse args) (Set.remove v (freeVRegsCached ctx b))
+            | CaseJsBool(cond, thn, els)
+            | CaseRawBool(cond, thn, els) ->
+                Set.union (atomUses cond) (Set.union (freeVRegsCached ctx thn) (freeVRegsCached ctx els))
+            | Js.IR.LowIR.Return a ->
+                atomUses a
+            | Label(_, body) ->
+                freeVRegsCached ctx body
+            | Js.IR.LowIR.Goto name ->
+                Map.tryFind name ctx.LabelLiveIns |> Option.defaultValue Set.empty
+            | Js.IR.LowIR.GotoArgs(name, args) ->
+                Set.union (atomsUse args) (Map.tryFind name ctx.LabelLiveIns |> Option.defaultValue Set.empty)
+            | MultiLabel blocks ->
+                blocks
+                |> List.fold (fun acc (_, pars, body) ->
+                    Set.union acc (Set.difference (freeVRegsCached ctx body) (Set.ofList pars))) Set.empty
+            | Loop(loopVars, initValues, condition, body, after) ->
+                let loopBound = Set.ofList loopVars
+                Set.unionMany [
+                    atomsUse initValues
+                    atomUses condition
+                    Set.difference (freeVRegsCached ctx body) loopBound
+                    freeVRegsCached ctx after
+                ]
+            | CallDirect(v, _, args, b)
+            | Call(v, _, args, b) ->
+                Set.union (atomsUse args) (Set.remove v (freeVRegsCached ctx b))
+            | CallIndirect(v, addr, args, b) ->
+                Set.unionMany [atomUses addr; atomsUse args; Set.remove v (freeVRegsCached ctx b)]
+            | JsCall(v, _, thisArg, args, b) ->
+                Set.unionMany [atomUses thisArg; atomsUse args; Set.remove v (freeVRegsCached ctx b)]
+            | JsCallIndirect(v, addr, thisArg, args, b) ->
+                Set.unionMany [atomUses addr; atomUses thisArg; atomsUse args; Set.remove v (freeVRegsCached ctx b)]
+            | LetAllocPtr(v, b) ->
+                Set.remove v (freeVRegsCached ctx b)
+            | SetAllocPtr(a, b) ->
+                Set.union (atomUses a) (freeVRegsCached ctx b)
+            | LetLoad(v, _, ptr, b) ->
+                Set.union (atomUses ptr) (Set.remove v (freeVRegsCached ctx b))
+            | Store(_, ptr, value, b) ->
+                Set.unionMany [atomUses ptr; atomUses value; freeVRegsCached ctx b]
+            | LetPtrAdd(v, ptr, offset, b) ->
+                Set.unionMany [atomUses ptr; atomUses offset; Set.remove v (freeVRegsCached ctx b)]
+            | LetHeapLoad(v, _, ptr, _, b) ->
+                Set.union (atomUses ptr) (Set.remove v (freeVRegsCached ctx b))
+            | HeapStore(_, ptr, _, value, b) ->
+                Set.unionMany [atomUses ptr; atomUses value; freeVRegsCached ctx b]
+            | LetICGet(v, obj, _, _, b) ->
+                Set.union (atomUses obj) (Set.remove v (freeVRegsCached ctx b))
+            | LetFuncAddr(v, _, b)
+            | LetJsArgCount(v, b)
+            | LetJsArgsBase(v, b) ->
+                Set.remove v (freeVRegsCached ctx b)
+            | Throw(_, value) ->
+                atomUses value
+            | PushCatchFrame(ctxAddr, _, body, afterBody) ->
+                Set.unionMany [atomUses ctxAddr; freeVRegsCached ctx body; freeVRegsCached ctx afterBody]
+            | PushCatch(_, b)
+            | PopCatch(b) ->
+                freeVRegsCached ctx b
+            | ThrowWithUnwind(ctxAddr, value) ->
+                Set.union (atomUses ctxAddr) (atomUses value)
+            | LetJsPropGet(v, obj, _, b) ->
+                Set.union (atomUses obj) (Set.remove v (freeVRegsCached ctx b))
+            | LetJsPropGetDyn(v, obj, key, b)
+            | LetJsArrayGet(v, obj, key, b) ->
+                Set.unionMany [atomUses obj; atomUses key; Set.remove v (freeVRegsCached ctx b)]
+            | JsPropSet(obj, _, value, b) ->
+                Set.unionMany [atomUses obj; atomUses value; freeVRegsCached ctx b]
+            | JsPropSetDyn(obj, key, value, b)
+            | JsArraySet(obj, key, value, b) ->
+                Set.unionMany [atomUses obj; atomUses key; atomUses value; freeVRegsCached ctx b]
+            | LetJsNewArray(v, elems, b)
+            | LetFSharpPackedAggregate(v, _, elems, b) ->
+                Set.union (atomsUse elems) (Set.remove v (freeVRegsCached ctx b))
+            | LetJsNewObject(v, props, b) ->
+                let propFree = props |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
+                Set.union propFree (Set.remove v (freeVRegsCached ctx b))
+        ctx.FreeVRegsCache.[expr] <- live
+        live
+
 let rec private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
     let fromBody body = collectLabelDefs body
     match expr with
@@ -2417,7 +2519,7 @@ let private releaseDeadAtomUsesWithLive (ctx: AllocCtx) (liveAfter: Set<VReg>) (
 
 let private releaseDeadAtomUses (ctx: AllocCtx) (body: Expr) (atoms: Atom list) =
     if localRaEnabled() && atoms.Length > 0 then
-        let liveAfter = freeVRegsWithLabels ctx.LabelLiveIns body
+        let liveAfter = freeVRegsCached ctx body
         releaseDeadAtomUsesWithLive ctx liveAfter atoms
 
 let private callerSavedRegsForLiveVRegs (ctx: AllocCtx) (live: Set<VReg>) : Reg list =
@@ -2444,10 +2546,10 @@ let private callerSavedNonRootRegsForLiveVRegs (ctx: AllocCtx) (live: Set<VReg>)
     allocatableRegs |> List.filter (fun reg -> liveRegs.Contains reg)
 
 let private callerSavedRegsForBody (ctx: AllocCtx) (body: Expr) : Reg list =
-    callerSavedRegsForLiveVRegs ctx (freeVRegsWithLabels ctx.LabelLiveIns body)
+    callerSavedRegsForLiveVRegs ctx (freeVRegsCached ctx body)
 
 let private callerSavedRegsAfterBinding (ctx: AllocCtx) (bound: VReg) (body: Expr) : Reg list =
-    callerSavedRegsForLiveVRegs ctx (Set.remove bound (freeVRegsWithLabels ctx.LabelLiveIns body))
+    callerSavedRegsForLiveVRegs ctx (Set.remove bound (freeVRegsCached ctx body))
 
 let private liveCallerSavesEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_LIVE_CALLER_SAVES") with
@@ -2470,14 +2572,14 @@ let private callerSavedRegsForAllocation (ctx: AllocCtx) (bound: VReg) (elems: A
         let live =
             Set.union
                 (atomsUse elems)
-                (Set.remove bound (freeVRegsWithLabels ctx.LabelLiveIns body))
+                (Set.remove bound (freeVRegsCached ctx body))
         callerSavedNonRootRegsForLiveVRegs ctx live
     else
         allocatableRegs
 
 let private callerSavedRegsForAllocSlowPath (ctx: AllocCtx) (bound: VReg) (body: Expr) =
     if liveCallerSavesEnabled() then
-        callerSavedNonRootRegsForLiveVRegs ctx (Set.remove bound (freeVRegsWithLabels ctx.LabelLiveIns body))
+        callerSavedNonRootRegsForLiveVRegs ctx (Set.remove bound (freeVRegsCached ctx body))
     else
         allocatableRegs
 
@@ -2506,7 +2608,7 @@ let private tryBuildCallRootFrame (ctx: AllocCtx) (maySafepoint: bool) (kind: st
                 | _ -> None)
             |> Set.ofList
         let liveRoots =
-            Set.remove bound (freeVRegsWithLabels ctx.LabelLiveIns body)
+            Set.remove bound (freeVRegsCached ctx body)
             |> Set.union extraRoots
             |> Set.toArray
         let map = buildGcStackMap ctx liveRoots
@@ -2542,7 +2644,7 @@ let private canSkipDeadPrimResultStore (ctx: AllocCtx) (vr: VReg) (primop: Primo
             match ctx.VRegBindCounts.TryGetValue(vr) with
             | true, count -> count
             | false, _ -> 0
-        bindCount = 1 && not (Set.contains vr (freeVRegsWithLabels ctx.LabelLiveIns body))
+        bindCount = 1 && not (Set.contains vr (freeVRegsCached ctx body))
 
 type private BranchTest =
     | BranchJsBool of Atom
@@ -2777,8 +2879,8 @@ let private genAsciiPredicateBranch ctx name value thenLabel elseLabel =
 let private canBranchOnFreshPrimResult ctx vr thn els =
     let live =
         Set.union
-            (freeVRegsWithLabels ctx.LabelLiveIns thn)
-            (freeVRegsWithLabels ctx.LabelLiveIns els)
+            (freeVRegsCached ctx thn)
+            (freeVRegsCached ctx els)
     not (Set.contains vr live)
 
 let private tryBranchFromExpr ctx expr =
@@ -10762,6 +10864,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = computeLabelLiveIns expr
+        FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = Set.empty
         LabelRefCounts = computeLabelRefCounts expr
         FunctionReturnRoots = Map.empty
@@ -10829,6 +10932,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = computeLabelLiveIns expr
+        FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = Set.empty
         LabelRefCounts = computeLabelRefCounts expr
         FunctionReturnRoots = Map.empty
@@ -10895,6 +10999,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = computeLabelLiveIns func.Body
+        FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = Set.empty
         LabelRefCounts = computeLabelRefCounts func.Body
         FunctionReturnRoots = Map.empty
@@ -11150,6 +11255,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 GcHomes = System.Collections.Generic.Dictionary()
                 ReleaseProtected = System.Collections.Generic.HashSet()
                 LabelLiveIns = computeLabelLiveIns func.Body
+                FreeVRegsCache = emptyFreeVRegsCache()
                 VRegRootFacts =
                     Map.tryFind func.Name functionRootInfo.FunctionVRegRoots
                     |> Option.defaultValue Set.empty
@@ -11234,6 +11340,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = computeLabelLiveIns prog.Main
+        FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = functionRootInfo.MainVRegRoots
         LabelRefCounts = computeLabelRefCounts prog.Main
         FunctionReturnRoots = functionRootInfo.FunctionReturnRoots
@@ -13094,6 +13201,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             GcHomes = System.Collections.Generic.Dictionary()
             ReleaseProtected = System.Collections.Generic.HashSet()
             LabelLiveIns = computeLabelLiveIns func.Body
+            FreeVRegsCache = emptyFreeVRegsCache()
             VRegRootFacts =
                 Map.tryFind func.Name functionRootInfo.FunctionVRegRoots
                 |> Option.defaultValue Set.empty
@@ -13219,6 +13327,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
         LabelLiveIns = computeLabelLiveIns prog.Main
+        FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = functionRootInfo.MainVRegRoots
         LabelRefCounts = computeLabelRefCounts prog.Main
         FunctionReturnRoots = functionRootInfo.FunctionReturnRoots
