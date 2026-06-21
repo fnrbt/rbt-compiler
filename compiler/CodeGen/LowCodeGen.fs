@@ -13391,12 +13391,23 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     if cfg.Blocks.[afterMainPrologue].Term.IsNone then
         jitTerm cfg afterMainPrologue (CJmp mainBodyStartBlock)
 
-    // Build CFunc and emit
+    // Build CFunc and emit. Placement roots stay limited to <main> and real
+    // function entries; LabelMap is diagnostic and may include scoped local
+    // labels/helper blocks so tests can inspect generated code shape without
+    // making those labels executable roots.
     let labelMap =
-        cfg.RootLabels
-        |> Seq.map (fun name -> name, cfg.Labels.[name])
+        cfg.Labels
+        |> Seq.map (fun kv -> kv.Key, kv.Value)
         |> Map.ofSeq
-    let cfunc = { Blocks = cfg.Blocks.ToArray(); Entry = mainEntryBlock; LabelMap = labelMap }
+    let placementRoots =
+        cfg.RootLabels
+        |> Seq.map (fun name -> cfg.Labels.[name])
+        |> Set.ofSeq
+    let cfunc =
+        { Blocks = cfg.Blocks.ToArray()
+          Entry = mainEntryBlock
+          LabelMap = labelMap
+          PlacementRoots = placementRoots }
     let tBuild = swTotal.ElapsedMilliseconds
     let (code, addrPatches, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfunc
     let tTotal = swTotal.ElapsedMilliseconds

@@ -66,6 +66,7 @@ type CFunc = {
     Blocks: CBlock[]
     Entry: int
     LabelMap: Map<string, int>  // Top-level label name -> block index
+    PlacementRoots: Set<int>    // Additional blocks to force into placement
 }
 
 // ============================================================================
@@ -302,7 +303,11 @@ let lowerToCfg (funcName: string) (moduleFuncs: Map<string, CFunc>) (body: S) : 
         let missing = ctx.PendingForwardJoinLabels |> Seq.head
         failwithf "Undefined label '%s' in %s" missing ctx.FuncName
 
-    { Blocks = ctx.Blocks.ToArray(); Entry = entry; LabelMap = ctx.TopLevelLabels |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq }
+    let labelMap = ctx.TopLevelLabels |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+    { Blocks = ctx.Blocks.ToArray()
+      Entry = entry
+      LabelMap = labelMap
+      PlacementRoots = labelMap |> Map.toSeq |> Seq.map snd |> Set.ofSeq }
 
 // ============================================================================
 // Passes - Optimization and placement
@@ -405,8 +410,9 @@ let private blockPlacement (func: CFunc) : BlockOrder =
     stack.Push(func.Entry)
     processBlock()
 
-    // Also visit all top-level labels (functions) that might only be called, not jumped to
-    for (KeyValue(_label, blockIdx)) in func.LabelMap do
+    // Also visit placement roots such as top-level functions that might only be
+    // called, not jumped to. Diagnostic labels are intentionally not roots.
+    for blockIdx in func.PlacementRoots do
         if not (visited.Contains(blockIdx)) then
             stack.Push(blockIdx)
             processBlock()
