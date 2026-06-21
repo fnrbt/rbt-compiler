@@ -71,6 +71,11 @@ let private lowPrim =
     | LBuiltin name -> Low.LowBuiltin name
     | LIntrinsic intrinsic -> Low.LowIntrinsic intrinsic
 
+let private lowJoinTarget state ident =
+    match state.Joins.TryGetValue ident with
+    | true, (label, _) -> label
+    | false, _ -> Ident.toLabel ident
+
 let rec private lowerCoreExpr state expr =
     let unsupported name =
         failwithf "BlockCps core lowering does not support %s yet" name
@@ -87,6 +92,33 @@ let rec private lowerCoreExpr state expr =
         Low.LetLoad(vreg, width, lowValue state ptr, lowerCoreExpr state body)
     | B.Store(width, ptr, value, body) ->
         Low.Store(width, lowValue state ptr, lowValue state value, lowerCoreExpr state body)
+    | B.LetJsPropGet(var, obj, prop, body) ->
+        let vreg = bindVReg state var
+        Low.LetJsPropGet(vreg, lowValue state obj, prop, lowerCoreExpr state body)
+    | B.JsPropSet(obj, prop, value, body) ->
+        Low.JsPropSet(lowValue state obj, prop, lowValue state value, lowerCoreExpr state body)
+    | B.LetJsPropGetDyn(var, obj, key, body) ->
+        let vreg = bindVReg state var
+        Low.LetJsPropGetDyn(vreg, lowValue state obj, lowValue state key, lowerCoreExpr state body)
+    | B.JsPropSetDyn(obj, key, value, body) ->
+        Low.JsPropSetDyn(lowValue state obj, lowValue state key, lowValue state value, lowerCoreExpr state body)
+    | B.LetJsArrayGet(var, arr, idx, body) ->
+        let vreg = bindVReg state var
+        Low.LetJsArrayGet(vreg, lowValue state arr, lowValue state idx, lowerCoreExpr state body)
+    | B.JsArraySet(arr, idx, value, body) ->
+        Low.JsArraySet(lowValue state arr, lowValue state idx, lowValue state value, lowerCoreExpr state body)
+    | B.LetJsNewArray(var, elems, body) ->
+        let vreg = bindVReg state var
+        Low.LetJsNewArray(vreg, lowValues state elems, lowerCoreExpr state body)
+    | B.LetJsNewObject(var, props, body) ->
+        let vreg = bindVReg state var
+        Low.LetJsNewObject(vreg, props |> List.map (fun (name, value) -> name, lowValue state value), lowerCoreExpr state body)
+    | B.LetFuncAddr(var, funcName, body) ->
+        let vreg = bindVReg state var
+        Low.LetFuncAddr(vreg, Ident.toLabel funcName, lowerCoreExpr state body)
+    | B.LetICGet(var, obj, propHash, icDataAddr, body) ->
+        let vreg = bindVReg state var
+        Low.LetICGet(vreg, lowValue state obj, propHash, icDataAddr, lowerCoreExpr state body)
     | B.LetJoin(name, parameters, _kind, joinBody, body) ->
         let joinLabel = "join_" + Ident.toLabel name
         let entryLabel = "__body_" + Ident.toLabel name
@@ -136,10 +168,20 @@ let rec private lowerCoreExpr state expr =
             condVReg,
             lowPrim prim,
             lowValues state args,
-            Low.CaseRawBool(
-                Low.Vreg condVReg,
-                withLexicalScope state (fun () -> lowerCoreExpr state thn),
-                withLexicalScope state (fun () -> lowerCoreExpr state els)))
+                Low.CaseRawBool(
+                    Low.Vreg condVReg,
+                    withLexicalScope state (fun () -> lowerCoreExpr state thn),
+                    withLexicalScope state (fun () -> lowerCoreExpr state els)))
+    | B.Call(var, func, args, body) ->
+        let vreg = bindVReg state var
+        Low.Call(vreg, Ident.toLabel func, lowValues state args, lowerCoreExpr state body)
+    | B.CallIndirect(var, addr, args, body) ->
+        let vreg = bindVReg state var
+        Low.CallIndirect(vreg, lowValue state addr, lowValues state args, lowerCoreExpr state body)
+    | B.PushCatch(handler, body) ->
+        Low.PushCatch(lowJoinTarget state handler, lowerCoreExpr state body)
+    | B.PopCatch body ->
+        Low.PopCatch(lowerCoreExpr state body)
     | B.Halt value ->
         Low.Return(lowValue state value)
     | B.LetAllocBox _ -> unsupported "LetAllocBox"
@@ -147,22 +189,8 @@ let rec private lowerCoreExpr state expr =
     | B.StoreBox _ -> unsupported "StoreBox"
     | B.LetMakeClosure _ -> unsupported "LetMakeClosure"
     | B.LetEnvGet _ -> unsupported "LetEnvGet"
-    | B.LetJsPropGet _ -> unsupported "LetJsPropGet"
-    | B.JsPropSet _ -> unsupported "JsPropSet"
-    | B.LetJsPropGetDyn _ -> unsupported "LetJsPropGetDyn"
-    | B.JsPropSetDyn _ -> unsupported "JsPropSetDyn"
-    | B.LetJsArrayGet _ -> unsupported "LetJsArrayGet"
-    | B.JsArraySet _ -> unsupported "JsArraySet"
-    | B.LetJsNewArray _ -> unsupported "LetJsNewArray"
-    | B.LetJsNewObject _ -> unsupported "LetJsNewObject"
-    | B.LetFuncAddr _ -> unsupported "LetFuncAddr"
-    | B.LetICGet _ -> unsupported "LetICGet"
     | B.LetAwait _ -> unsupported "LetAwait"
-    | B.Call _ -> unsupported "Call"
-    | B.CallIndirect _ -> unsupported "CallIndirect"
     | B.ClosureCall _ -> unsupported "ClosureCall"
-    | B.PushCatch _ -> unsupported "PushCatch"
-    | B.PopCatch _ -> unsupported "PopCatch"
     | B.Try _ -> unsupported "Try"
     | B.Throw _ -> unsupported "Throw"
     | B.Rethrow _ -> unsupported "Rethrow"
