@@ -831,7 +831,19 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         | true, "" -> 3L
                         | true, jsName -> allocPermanentString jsName
                         | false, _ -> 3L
-                    let captureAtoms = captures |> List.mapi (fun idx cap -> (idx, lowerValue ctx cap))
+                    let captureAtoms =
+                        captures
+                        |> List.mapi (fun idx cap ->
+                            try
+                                idx, lowerValue ctx cap
+                            with ex ->
+                                failwithf
+                                    "Closure '%s' capture #%d '%s' could not be lowered in func '%s': %s"
+                                    funcLabel
+                                    idx
+                                    (prettyValue cap)
+                                    ctx.FuncName
+                                    ex.Message)
                     frames.Add(fun b ->
                         let mutable cont = b
                         for i = captureAtoms.Length - 1 downto 0 do
