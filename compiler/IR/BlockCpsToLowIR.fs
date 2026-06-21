@@ -34,6 +34,25 @@ let private bindVReg state ident =
 let private bindParamVReg state ident value =
     state.Vars.[ident] <- value
 
+let private snapshotDictionary (dict: Dictionary<'K, 'V>) =
+    dict
+    |> Seq.map (fun kvp -> kvp.Key, kvp.Value)
+    |> Seq.toList
+
+let private restoreDictionary (dict: Dictionary<'K, 'V>) saved =
+    dict.Clear()
+    for key, value in saved do
+        dict.[key] <- value
+
+let private withLexicalScope state work =
+    let vars = snapshotDictionary state.Vars
+    let joins = snapshotDictionary state.Joins
+    try
+        work()
+    finally
+        restoreDictionary state.Vars vars
+        restoreDictionary state.Joins joins
+
 let private lowValue state =
     function
     | LConst value -> Low.Lit value
@@ -72,12 +91,19 @@ let rec private lowerCoreExpr state expr =
         let joinLabel = "join_" + Ident.toLabel name
         let entryLabel = "__body_" + Ident.toLabel name
         let parameterVRegs = parameters |> List.map (fun _ -> freshVReg state)
-        state.Joins.[name] <- (joinLabel, parameterVRegs)
 
-        let bodyLow = lowerCoreExpr state body
-        (parameters, parameterVRegs)
-        ||> List.iter2 (bindParamVReg state)
-        let joinLow = lowerCoreExpr state joinBody
+        let lowerWithJoin work =
+            withLexicalScope state (fun () ->
+                state.Joins.[name] <- (joinLabel, parameterVRegs)
+                work())
+
+        let bodyLow =
+            lowerWithJoin (fun () -> lowerCoreExpr state body)
+        let joinLow =
+            lowerWithJoin (fun () ->
+                (parameters, parameterVRegs)
+                ||> List.iter2 (bindParamVReg state)
+                lowerCoreExpr state joinBody)
         Low.MultiLabel [
             entryLabel, [], bodyLow
             joinLabel, parameterVRegs, joinLow
@@ -95,16 +121,25 @@ let rec private lowerCoreExpr state expr =
         | false, _ ->
             failwithf "BlockCps jump references unknown join '%s'" (Ident.toLabel target)
     | B.IfJsBool(cond, thn, els) ->
-        Low.CaseJsBool(lowValue state cond, lowerCoreExpr state thn, lowerCoreExpr state els)
+        Low.CaseJsBool(
+            lowValue state cond,
+            withLexicalScope state (fun () -> lowerCoreExpr state thn),
+            withLexicalScope state (fun () -> lowerCoreExpr state els))
     | B.IfRawBool(cond, thn, els) ->
-        Low.CaseRawBool(lowValue state cond, lowerCoreExpr state thn, lowerCoreExpr state els)
+        Low.CaseRawBool(
+            lowValue state cond,
+            withLexicalScope state (fun () -> lowerCoreExpr state thn),
+            withLexicalScope state (fun () -> lowerCoreExpr state els))
     | B.IfRawPrim(prim, args, thn, els) ->
         let condVReg = freshVReg state
         Low.LetPrim(
             condVReg,
             lowPrim prim,
             lowValues state args,
-            Low.CaseRawBool(Low.Vreg condVReg, lowerCoreExpr state thn, lowerCoreExpr state els))
+            Low.CaseRawBool(
+                Low.Vreg condVReg,
+                withLexicalScope state (fun () -> lowerCoreExpr state thn),
+                withLexicalScope state (fun () -> lowerCoreExpr state els)))
     | B.Halt value ->
         Low.Return(lowValue state value)
     | B.LetAllocBox _ -> unsupported "LetAllocBox"
