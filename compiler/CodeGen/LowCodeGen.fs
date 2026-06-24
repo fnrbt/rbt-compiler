@@ -3988,6 +3988,89 @@ let private genFSharpPrivateFieldAddSmiUnchecked (ctx: AllocCtx) writeResult arr
         if writeResult then Instr(X64.movImm64 Reg.RAX 3UL) else Nil
     ]
 
+let private genFSharpListFieldGet (ctx: AllocCtx) labelPrefix invalidValue arr index =
+    let disp = compactArrayFieldDisp index
+    let p = freshGuardLabel labelPrefix
+    let entry = p + "_entry"
+    let nonZero = p + "_non_zero"
+    let deref = p + "_deref"
+    let checkParent = p + "_check_parent"
+    let parentForwarded = p + "_parent_forwarded"
+    let loadField = p + "_load"
+    let valueNonZero = p + "_value_non_zero"
+    let valueTagCheck = p + "_value_tag_check"
+    let valueForwardCheck = p + "_value_forward_check"
+    let valueForwardLoop = p + "_value_forward_loop"
+    let valueForwarded = p + "_value_forwarded"
+    let invalid = p + "_invalid"
+    let doneLabel = p + "_done"
+    let invalidBody =
+        if invalidValue = 0UL then
+            seqList [
+                Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                Goto doneLabel
+            ]
+        else
+            seqList [
+                Instr(X64.movImm64 Reg.RAX invalidValue)
+                Goto doneLabel
+            ]
+    LabelBlock [
+        (entry, seqList [
+            loadAtomTo ctx arr Reg.RAX
+            Br(Cond.CZero Reg.RAX, invalid, nonZero)
+        ])
+        (nonZero, seqList [
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            Instr(andImmBest Reg.RDX 7)
+            Br(Cond.CNotZero Reg.RDX, invalid, deref)
+        ])
+        (deref, seqList [
+            Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+            Goto checkParent
+        ])
+        (checkParent, seqList [
+            Instr(movzxRegMemByte Reg.RDX Reg.RAX)
+            Instr(X64.subImmBest Reg.RDX 7)
+            Br(Cond.CZero Reg.RDX, parentForwarded, loadField)
+        ])
+        (parentForwarded, seqList [
+            Instr(movReg32MemDisp8 Reg.RAX Reg.RAX 4y)
+            Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+            Goto checkParent
+        ])
+        (loadField, seqList [
+            Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            Instr(X64.subImmBest Reg.RDX 7)
+            Br(Cond.CZero Reg.RDX, invalid, valueNonZero)
+        ])
+        (valueNonZero, seqList [
+            Br(Cond.CZero Reg.RAX, doneLabel, valueTagCheck)
+        ])
+        (valueTagCheck, seqList [
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            Instr(andImmBest Reg.RDX 7)
+            Br(Cond.CNotZero Reg.RDX, doneLabel, valueForwardCheck)
+        ])
+        (valueForwardCheck, seqList [
+            Instr(leaRegSib Reg.RDX heapBaseReg Reg.RAX 1)
+            Goto valueForwardLoop
+        ])
+        (valueForwardLoop, seqList [
+            Instr(movzxRegMemByte Reg.RCX Reg.RDX)
+            Instr(X64.subImmBest Reg.RCX 7)
+            Br(Cond.CZero Reg.RCX, valueForwarded, doneLabel)
+        ])
+        (valueForwarded, seqList [
+            Instr(movReg32MemDisp8 Reg.RAX Reg.RDX 4y)
+            Instr(leaRegSib Reg.RDX heapBaseReg Reg.RAX 1)
+            Goto valueForwardLoop
+        ])
+        (invalid, invalidBody)
+        (doneLabel, Nil)
+    ]
+
 let private literalStringChars builtin length charAtoms =
     let chars =
         charAtoms
@@ -9241,62 +9324,10 @@ let rec private genPrimopWithCallerSaved
         genFSharpFieldSetSmi ctx "fsharp_private_set_smi" false true arr index value
 
     | LowBuiltin("fsharp_list_head"), [list] ->
-        let p = freshGuardLabel "fsharp_list_head"
-        let entry = p + "_entry"
-        let nonZero = p + "_non_zero"
-        let loadField = p + "_load"
-        let undef = p + "_undef"
-        let doneLabel = p + "_done"
-        LabelBlock [
-            (entry, seqList [
-                loadAtomTo ctx list Reg.RAX
-                Br(Cond.CZero Reg.RAX, undef, nonZero)
-            ])
-            (nonZero, seqList [
-                Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                Instr(andImmBest Reg.RDX 7)
-                Br(Cond.CNotZero Reg.RDX, undef, loadField)
-            ])
-            (loadField, seqList [
-                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
-                Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX (compactArrayFieldDisp 0L))
-                Goto doneLabel
-            ])
-            (undef, seqList [
-                Instr(X64.movImm64 Reg.RAX 3UL)
-                Goto doneLabel
-            ])
-            (doneLabel, Nil)
-        ]
+        genFSharpListFieldGet ctx "fsharp_list_head" 3UL list 0L
 
     | LowBuiltin("fsharp_list_tail"), [list] ->
-        let p = freshGuardLabel "fsharp_list_tail"
-        let entry = p + "_entry"
-        let nonZero = p + "_non_zero"
-        let loadField = p + "_load"
-        let nil = p + "_nil"
-        let doneLabel = p + "_done"
-        LabelBlock [
-            (entry, seqList [
-                loadAtomTo ctx list Reg.RAX
-                Br(Cond.CZero Reg.RAX, nil, nonZero)
-            ])
-            (nonZero, seqList [
-                Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                Instr(andImmBest Reg.RDX 7)
-                Br(Cond.CNotZero Reg.RDX, nil, loadField)
-            ])
-            (loadField, seqList [
-                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
-                Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX (compactArrayFieldDisp 1L))
-                Goto doneLabel
-            ])
-            (nil, seqList [
-                Instr(X64.xorRegReg Reg.RAX Reg.RAX)
-                Goto doneLabel
-            ])
-            (doneLabel, Nil)
-        ]
+        genFSharpListFieldGet ctx "fsharp_list_tail" 0UL list 1L
 
     | LowBuiltin("arr_len_smi"), [arr] ->
         Instr(genArrLenSmiRaw ctx arr)
