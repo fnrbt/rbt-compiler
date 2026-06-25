@@ -12408,7 +12408,9 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let contLbl = jitNewBlock cfg
             jitEmitExecIntervalGuard cfg block Reg.RAX okCallLbl badLbl
             jitEmitIndirectCallBadTarget cfg badLbl Reg.RAX Reg.RCX contLbl
-            jitFlattenS cfg okCallLbl (loadCallTargetTo ctx addr Reg.RAX) |> ignore
+            // The interval guard clobbers scratch registers that may also hold
+            // the vreg backing `addr`.  Keep using the already validated target
+            // in RAX instead of reloading it from a possibly clobbered home.
             jitEmit cfg okCallLbl (CRaw (callReg Reg.RAX))
             jitTerm cfg okCallLbl (CJmp contLbl)
             block <- contLbl
@@ -12504,7 +12506,9 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let contLbl = jitNewBlock cfg
             jitEmitExecIntervalGuard cfg block Reg.RCX okCallLbl badLbl
             jitEmitIndirectCallBadTarget cfg badLbl Reg.RCX Reg.RAX contLbl
-            jitFlattenS cfg okCallLbl (loadCallTargetTo ctx addr Reg.RCX) |> ignore
+            // The interval guard clobbers scratch registers that may also hold
+            // the vreg backing `addr`.  Keep using the already validated target
+            // in RCX instead of reloading it from a possibly clobbered home.
             jitEmit cfg okCallLbl (CRaw (callReg Reg.RCX))
             jitTerm cfg okCallLbl (CJmp contLbl)
             block <- contLbl
