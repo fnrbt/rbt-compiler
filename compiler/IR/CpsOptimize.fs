@@ -277,70 +277,226 @@ let measureProgram (program: CpsProgram) : ProgramMetrics =
 let private isAdminSafe name contBody =
     not (recExprUsesContOrValue name contBody)
 
-let private tryRewriteAdminCont name pars kind contBody body =
+let private collectContinuationSelfUses (expr: CpsExpr) =
+    let active = System.Collections.Generic.HashSet<Ident>()
+    let selfUses = System.Collections.Generic.HashSet<Ident>()
+
+    let markIdent name =
+        if active.Contains name then
+            selfUses.Add name |> ignore
+
+    let markValue = function
+        | CpsConst _ -> ()
+        | CpsVar v -> markIdent v
+
+    let markValues values =
+        values |> List.iter markValue
+
+    let withInactive name f =
+        let wasActive = active.Remove name
+        try
+            f()
+        finally
+            if wasActive then
+                active.Add name |> ignore
+
+    let withInactiveMany names f =
+        let removed =
+            names
+            |> List.choose (fun name ->
+                if active.Remove name then Some name else None)
+        try
+            f()
+        finally
+            removed |> List.iter (fun name -> active.Add name |> ignore)
+
+    let withActive name f =
+        let added = active.Add name
+        try
+            f()
+        finally
+            if added then
+                active.Remove name |> ignore
+
+    let rec go e =
+        match e with
+        | CpsLetVal(v, value, body) ->
+            markValue value
+            withInactive v (fun () -> go body)
+        | CpsLetPrim(v, _, args, body) ->
+            markValues args
+            withInactive v (fun () -> go body)
+        | CpsLetLoad(v, _, ptr, body) ->
+            markValue ptr
+            withInactive v (fun () -> go body)
+        | CpsStore(_, ptr, value, body) ->
+            markValue ptr
+            markValue value
+            go body
+        | CpsLetAllocBox(v, initial, body) ->
+            markValue initial
+            withInactive v (fun () -> go body)
+        | CpsLetLoadBox(v, box, body) ->
+            markValue box
+            withInactive v (fun () -> go body)
+        | CpsStoreBox(box, value, body) ->
+            markValue box
+            markValue value
+            go body
+        | CpsLetMakeClosure(v, funcName, captures, body) ->
+            markIdent funcName
+            markValues captures
+            withInactive v (fun () -> go body)
+        | CpsLetEnvGet(v, _, body) ->
+            withInactive v (fun () -> go body)
+        | CpsLetJsPropGet(v, obj, _, body) ->
+            markValue obj
+            withInactive v (fun () -> go body)
+        | CpsJsPropSet(obj, _, value, body) ->
+            markValue obj
+            markValue value
+            go body
+        | CpsLetJsPropGetDyn(v, obj, key, body) ->
+            markValue obj
+            markValue key
+            withInactive v (fun () -> go body)
+        | CpsJsPropSetDyn(obj, key, value, body) ->
+            markValue obj
+            markValue key
+            markValue value
+            go body
+        | CpsLetJsArrayGet(v, arr, idx, body) ->
+            markValue arr
+            markValue idx
+            withInactive v (fun () -> go body)
+        | CpsJsArraySet(arr, idx, value, body) ->
+            markValue arr
+            markValue idx
+            markValue value
+            go body
+        | CpsLetJsNewArray(v, elems, body) ->
+            markValues elems
+            withInactive v (fun () -> go body)
+        | CpsLetJsNewObject(v, props, body) ->
+            props |> List.iter (snd >> markValue)
+            withInactive v (fun () -> go body)
+        | CpsLetFuncAddr(v, funcName, body) ->
+            markIdent funcName
+            withInactive v (fun () -> go body)
+        | CpsLetICGet(v, obj, _, _, body) ->
+            markValue obj
+            withInactive v (fun () -> go body)
+        | CpsPushCatch(handler, body) ->
+            markIdent handler
+            go body
+        | CpsPopCatch body ->
+            go body
+        | CpsLetCont(name, pars, _, contBody, body) ->
+            withActive name (fun () -> withInactiveMany pars (fun () -> go contBody))
+            go body
+        | CpsAppCont(k, args) ->
+            markIdent k
+            markValues args
+        | CpsIfJsBool(cond, thn, els)
+        | CpsIfRawBool(cond, thn, els) ->
+            markValue cond
+            go thn
+            go els
+        | CpsAppFun(func, args, cont) ->
+            markIdent func
+            markIdent cont
+            markValues args
+        | CpsAppFunIndirect(addr, args, cont) ->
+            markValue addr
+            markIdent cont
+            markValues args
+        | CpsAppClosure(closure, args, cont) ->
+            markValue closure
+            markIdent cont
+            markValues args
+        | CpsTry(body, catches, catchAll) ->
+            go body
+            catches |> List.iter (fun (_, pars, h) -> withInactiveMany pars (fun () -> go h))
+            catchAll |> Option.iter go
+        | CpsThrow(_, payload) ->
+            markValues payload
+        | CpsRethrow _ ->
+            ()
+        | CpsLetRec(funs, body) ->
+            let funNames = funs |> List.map _.Name
+            withInactiveMany funNames (fun () -> go body)
+            funs |> List.iter (fun f -> withInactiveMany (f.Name :: f.Params) (fun () -> go f.Body))
+        | CpsHalt v ->
+            markValue v
+
+    go expr
+    selfUses
+
+let private tryRewriteAdminCont name pars kind contBody body adminSafe =
     match kind, pars, body with
     | OneShot, [p], CpsLetVal(v, value, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetVal(v, value, contBody))
     | OneShot, [p], CpsLetPrim(v, prim, args, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetPrim(v, prim, args, contBody))
     | OneShot, [p], CpsLetLoad(v, width, ptr, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetLoad(v, width, ptr, contBody))
     | OneShot, [p], CpsLetAllocBox(v, initial, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetAllocBox(v, initial, contBody))
     | OneShot, [p], CpsLetLoadBox(v, box, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetLoadBox(v, box, contBody))
     | OneShot, [p], CpsLetMakeClosure(v, funcName, captures, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetMakeClosure(v, funcName, captures, contBody))
     | OneShot, [p], CpsLetEnvGet(v, slot, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetEnvGet(v, slot, contBody))
     | OneShot, [p], CpsLetJsPropGet(v, obj, prop, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetJsPropGet(v, obj, prop, contBody))
     | OneShot, [p], CpsLetJsPropGetDyn(v, obj, key, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetJsPropGetDyn(v, obj, key, contBody))
     | OneShot, [p], CpsLetJsArrayGet(v, arr, idx, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetJsArrayGet(v, arr, idx, contBody))
     | OneShot, [p], CpsLetJsNewArray(v, elems, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetJsNewArray(v, elems, contBody))
     | OneShot, [p], CpsLetJsNewObject(v, props, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetJsNewObject(v, props, contBody))
     | OneShot, [p], CpsLetFuncAddr(v, funcName, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetFuncAddr(v, funcName, contBody))
     | OneShot, [p], CpsLetICGet(v, obj, propHash, icDataAddr, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && isAdminSafe name contBody ->
+        when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetICGet(v, obj, propHash, icDataAddr, contBody))
     | OneShot, [], CpsStore(width, ptr, value, CpsAppCont(k, []))
-        when k = name && isAdminSafe name contBody ->
+        when k = name && adminSafe ->
         Some(CpsStore(width, ptr, value, contBody))
     | OneShot, [], CpsStoreBox(box, value, CpsAppCont(k, []))
-        when k = name && isAdminSafe name contBody ->
+        when k = name && adminSafe ->
         Some(CpsStoreBox(box, value, contBody))
     | OneShot, [], CpsJsPropSet(obj, prop, value, CpsAppCont(k, []))
-        when k = name && isAdminSafe name contBody ->
+        when k = name && adminSafe ->
         Some(CpsJsPropSet(obj, prop, value, contBody))
     | OneShot, [], CpsJsPropSetDyn(obj, key, value, CpsAppCont(k, []))
-        when k = name && isAdminSafe name contBody ->
+        when k = name && adminSafe ->
         Some(CpsJsPropSetDyn(obj, key, value, contBody))
     | OneShot, [], CpsJsArraySet(arr, idx, value, CpsAppCont(k, []))
-        when k = name && isAdminSafe name contBody ->
+        when k = name && adminSafe ->
         Some(CpsJsArraySet(arr, idx, value, contBody))
     | _ ->
         None
 
 let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
     let mutable removed = 0L
+    let selfReferentialContinuations = collectContinuationSelfUses expr
 
     let rec go e =
         match e with
@@ -368,7 +524,8 @@ let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
         | CpsLetCont(name, pars, kind, contBody, body) ->
             let contBody' = go contBody
             let body' = go body
-            match tryRewriteAdminCont name pars kind contBody' body' with
+            let adminSafe = not (selfReferentialContinuations.Contains name)
+            match tryRewriteAdminCont name pars kind contBody' body' adminSafe with
             | Some rewritten ->
                 removed <- removed + 1L
                 rewritten
