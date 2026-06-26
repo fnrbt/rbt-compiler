@@ -848,11 +848,11 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
             match Map.tryFind func ctx.LambdaLifted with
             | Some info ->
                 let captureAtoms = info.Captures |> List.map (fun c -> AVar c)
-                let padTo expected (supplied: Atom list) =
+                let padTo expected filler (supplied: Atom list) =
                     if supplied.Length >= expected then
                         supplied
                     else
-                        supplied @ List.replicate (expected - supplied.Length) AUndefined
+                        supplied @ List.replicate (expected - supplied.Length) filler
                 let paddedArgs =
                     if info.HasThisParam then
                         let thisAtom, userArgs =
@@ -860,9 +860,9 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
                             | thisAtom :: userArgs -> thisAtom, userArgs
                             | [] -> AUndefined, []
                         let userParamCount = max 0 (info.OriginalParamCount - 1)
-                        thisAtom :: (padTo userParamCount userArgs @ captureAtoms)
+                        thisAtom :: (padTo userParamCount AUndefined userArgs @ captureAtoms)
                     else
-                        padTo info.OriginalParamCount argAtoms @ captureAtoms
+                        padTo info.OriginalParamCount (AInt 0L) argAtoms @ captureAtoms
                 bb.Emit(SCall(r, resolvedFunc, paddedArgs))
             | None ->
                 bb.Emit(SCall(r, resolvedFunc, argAtoms))
