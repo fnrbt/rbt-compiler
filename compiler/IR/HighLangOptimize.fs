@@ -2,6 +2,7 @@
 module Js.IR.HighLangOptimize
 
 open System
+open System.Runtime.CompilerServices
 open Js.IR
 open Js.IR.Types
 
@@ -94,7 +95,25 @@ let private evalOp op args =
         Some(if res then 1L else 0L)
     | _ -> None
 
+type private FreeVarsCacheEntry = {
+    Vars: Set<Ident.Ident>
+}
+
+let private freeVarsCache = ConditionalWeakTable<obj, FreeVarsCacheEntry>()
+
 let rec private freeVars expr =
+    match freeVarsCache.TryGetValue(expr :> obj) with
+    | true, cached -> cached.Vars
+    | false, _ ->
+        let vars = computeFreeVars expr
+        lock freeVarsCache (fun () ->
+            match freeVarsCache.TryGetValue(expr :> obj) with
+            | true, cached -> cached.Vars
+            | false, _ ->
+                freeVarsCache.Add(expr :> obj, { Vars = vars })
+                vars)
+
+and private computeFreeVars expr =
     let many xs =
         xs |> List.fold (fun acc e -> Set.union acc (freeVars e)) Set.empty
 

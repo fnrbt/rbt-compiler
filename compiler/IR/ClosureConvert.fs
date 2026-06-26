@@ -884,7 +884,26 @@ let rec private preSibTerm (m: Map<Ident, C.Var>) (t: C.Term) : C.Term =
     match t with
     | C.THalt e -> C.THalt(re e)
     | C.TSeq(stmts, term) -> C.TSeq(List.map (preSibStmt m) stmts, rt term)
-    | C.TSeqTerm(t1, t2) -> C.TSeqTerm(rt t1, rt t2)
+    | C.TSeqTerm _ ->
+        let parts = ResizeArray<C.Term>()
+        let work = System.Collections.Generic.Stack<C.Term>()
+        work.Push(t)
+        while work.Count > 0 do
+            match work.Pop() with
+            | C.TSeqTerm(t1, t2) ->
+                work.Push(t2)
+                work.Push(t1)
+            | part ->
+                parts.Add(part)
+
+        let rewritten = ResizeArray<C.Term>(parts.Count)
+        for part in parts do
+            rewritten.Add(rt part)
+
+        let mutable result = rewritten.[rewritten.Count - 1]
+        for i = rewritten.Count - 2 downto 0 do
+            result <- C.TSeqTerm(rewritten.[i], result)
+        result
     | C.TIfJsBool(c, th, el) -> C.TIfJsBool(re c, rt th, rt el)
     | C.TIfRawBool(c, th, el) -> C.TIfRawBool(re c, rt th, rt el)
     | C.TBlock b -> C.TBlock(rt b)
@@ -1242,6 +1261,23 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
 /// Non-escaping functions are left untouched for CoreToCFG inline dispatch.
 and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term) : C.Term =
     let ccSw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+    let sampleNames =
+        funs
+        |> List.truncate 8
+        |> List.map (fun f -> Ident.toLabel f.Name)
+        |> String.concat ", "
+    let markCc phase detail =
+        match ccSw with
+        | Some sw ->
+            eprintfn
+                "[cc-progress] phase=%s elapsed=%dms funs=%d forced=%d sample=[%s]%s"
+                phase
+                sw.ElapsedMilliseconds
+                funs.Length
+                forcedEscaping.Count
+                sampleNames
+                (if System.String.IsNullOrWhiteSpace detail then "" else " " + detail)
+        | None -> ()
     let mutable timeFree = 0L
     let mutable timeEscape = 0L
     let mutable timeCross = 0L
@@ -1254,16 +1290,31 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     let mutable timeValidate = 0L
     let gen = ctx.Gen
     let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
+    markCc "start" ""
     let freeVarsMap =
         let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
         let res = computeFunFreeVars funs
         match sw with | Some s -> timeFree <- timeFree + s.ElapsedMilliseconds | None -> ()
         res
+    markCc "free-vars" (sprintf "ms=%d" timeFree)
     let funMutationsMap =
-        funs
-        |> List.map (fun f -> (f.Name, mutatedVarsTerm f.Body))
-        |> Map.ofList
-    let bodyMutations = mutatedVarsTerm body
+        let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+        let res =
+            funs
+            |> List.map (fun f -> (f.Name, mutatedVarsTerm f.Body))
+            |> Map.ofList
+        match sw with
+        | Some s -> markCc "fun-mutations" (sprintf "ms=%d" s.ElapsedMilliseconds)
+        | None -> ()
+        res
+    let bodyMutations =
+        lazy
+            let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+            let res = mutatedVarsTerm body
+            match sw with
+            | Some s -> markCc "body-mutations" (sprintf "ms=%d" s.ElapsedMilliseconds)
+            | None -> ()
+            res
     // Determine which functions escape (used as first-class values)
     let initialEscaping =
         let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
@@ -1279,6 +1330,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                 eprintfn "[CC-ESC] from body: %s" (fromBody |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
         match sw with | Some s -> timeEscape <- timeEscape + s.ElapsedMilliseconds | None -> ()
         Set.union result forcedEscaping
+    markCc "initial-escaping" (sprintf "escaping=%d ms=%d" initialEscaping.Count timeEscape)
 
     // Nested letrecs inside an escaping function can reference outer captures via EnvVars.
     // Those functions must be closure-converted as well; otherwise EEnvGet can appear in
@@ -1338,16 +1390,16 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     // Iterate to fixed point: promoting a non-escaping function to escaping may introduce
     // new boxed variables, which may require promoting more functions.
     let allMutated =
-        let funMuts = funs |> List.fold (fun acc f ->
-            let paramBound = Set.ofList f.Params
-            let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
-            let localBound = Set.union paramBound restBound
-            Set.union acc (Set.difference (Map.find f.Name funMutationsMap) localBound)) Set.empty
-        let localMuts = Set.union funMuts bodyMutations
-        // Include mutations from the enclosing scope so that sibling TLetRec groups
-        // that capture the same variable both see it as mutated (shared mutable closure).
-        let result = Set.union localMuts ctx.ScopeMutations
-        result
+        lazy
+            let funMuts = funs |> List.fold (fun acc f ->
+                let paramBound = Set.ofList f.Params
+                let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
+                let localBound = Set.union paramBound restBound
+                Set.union acc (Set.difference (Map.find f.Name funMutationsMap) localBound)) Set.empty
+            let localMuts = Set.union funMuts bodyMutations.Value
+            // Include mutations from the enclosing scope so that sibling TLetRec groups
+            // that capture the same variable both see it as mutated (shared mutable closure).
+            Set.union localMuts ctx.ScopeMutations
 
     let parentBoxedNames = ctx.BoxedVars |> Map.toList |> List.map fst |> Set.ofList
 
@@ -1356,8 +1408,11 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             escaping |> Set.fold (fun acc name ->
                 Set.union acc (Map.find name freeVarsMap)) Set.empty
         let needsBoxing =
-            Set.intersect escFreeVars allMutated
-            |> Set.filter (fun v -> not (Map.containsKey v ctx.BoxedVars))
+            if Set.isEmpty escFreeVars then
+                Set.empty
+            else
+                Set.intersect escFreeVars allMutated.Value
+                |> Set.filter (fun v -> not (Map.containsKey v ctx.BoxedVars))
         let allBoxedNames = Set.union needsBoxing parentBoxedNames
         if Set.isEmpty allBoxedNames then escaping
         else
@@ -1378,6 +1433,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         let res = fixpoint initialEscaping
         match sw with | Some s -> timeFixpoint <- timeFixpoint + s.ElapsedMilliseconds | None -> ()
         res
+    markCc "fixpoint" (sprintf "escaping=%d ms=%d" allEscaping.Count timeFixpoint)
 
     // Promote non-escaping functions that have NON-TAIL recursive calls AND free vars.
     // CoreToCFG's inline dispatch for capturable functions uses a shared return-address
@@ -1479,6 +1535,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             ) Set.empty
         match sw with | Some s -> timeResidualProbe <- timeResidualProbe + s.ElapsedMilliseconds | None -> ()
         res
+    markCc "residual-probe" (sprintf "promoted=%d ms=%d" residualEnvPromoted.Count timeResidualProbe)
     let allEscaping =
         if Set.isEmpty residualEnvPromoted then allEscaping
         else
@@ -1495,8 +1552,10 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
 
     // If no functions need closure conversion, just recurse into bodies for nested TLetRec
     if Set.isEmpty needsClosureConversion then
+        markCc "rewrite-nonclosure-start" ""
         let funs' = funs |> List.map (fun f ->
             { f with Body = rewriteTerm { ctx with BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap } f.Body })
+        markCc "rewrite-nonclosure-done" ""
         let residualEnvPromoted =
             funs'
             |> List.choose (fun f -> if containsEnvGetTerm f.Body then Some f.Name else None)
@@ -1516,6 +1575,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         // 3. nonEscapingFuns: not escaping → leave as-is in TLetRec
         let closureFuns = funs |> List.filter (fun f -> Set.contains f.Name needsClosureConversion)
         let otherFuns = funs |> List.filter (fun f -> not (Set.contains f.Name needsClosureConversion))
+        markCc "closure-classified" (sprintf "escaping=%d closure=%d other=%d" needsClosureConversion.Count closureFuns.Length otherFuns.Length)
         let traceLetRecB949 =
             funs |> List.exists (fun f -> Ident.toLabel f.Name = "b$949")
         if traceLetRecB949 then
@@ -1585,7 +1645,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         let bodyDefinedCaptured = Set.intersect closureFreeVars bodyDefinedVars
         let needsBoxing =
             Set.union
-                (Set.intersect closureFreeVars allMutated)
+                (Set.intersect closureFreeVars allMutated.Value)
                 bodyDefinedCaptured
             |> Set.filter (fun v -> not (Map.containsKey v ctx.BoxedVars))
         if traceCC && not (Set.isEmpty needsBoxing) then

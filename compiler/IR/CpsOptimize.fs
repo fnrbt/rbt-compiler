@@ -1876,6 +1876,10 @@ let private anyPassEnabled options =
     || options.Cleanup
     || options.RemoveUnusedContinuations
 
+let private optTraceEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_TRACE") = "1"
+    || System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1"
+
 let private eliminateAdminContinuations (program: CpsProgram) =
     let functions, removedFunctions =
         (([], 0L), program.Functions)
@@ -1887,43 +1891,77 @@ let private eliminateAdminContinuations (program: CpsProgram) =
       Main = main },
     removedFunctions + removedMain
 
-let private optimizeOneIteration options program =
+let private optimizeOneIteration trace iteration options program =
     let mutable current = program
     let mutable stats = emptyPassStats
+    let runPass name apply describe =
+        let sw =
+            if trace then Some(System.Diagnostics.Stopwatch.StartNew())
+            else None
+        let result = apply()
+        match sw with
+        | Some timer ->
+            eprintfn "[cps-opt-pass] iter=%d pass=%s ms=%d %s" iteration name timer.ElapsedMilliseconds (describe result)
+        | None -> ()
+        result
 
     if options.AdminContinuations then
-        let optimized, removed = eliminateAdminContinuations current
+        let optimized, removed =
+            runPass
+                "admin"
+                (fun () -> eliminateAdminContinuations current)
+                (fun (_, removed) -> sprintf "removed=%d" removed)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with AdminContinuationsRemoved = removed }
 
     if options.ForwardContinuations then
-        let optimized, forwarded, retargeted = forwardJumpContinuations current
+        let optimized, forwarded, retargeted =
+            runPass
+                "forward"
+                (fun () -> forwardJumpContinuations current)
+                (fun (_, forwarded, retargeted) -> sprintf "forwarded=%d retargeted=%d" forwarded retargeted)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsForwarded = forwarded; ContinuationAppsRetargeted = retargeted }
 
     if options.InlineSingleUseContinuations then
-        let optimized, inlined, substitutions = inlineSingleUseContinuations options.MaxInlineNodes current
+        let optimized, inlined, substitutions =
+            runPass
+                "inline"
+                (fun () -> inlineSingleUseContinuations options.MaxInlineNodes current)
+                (fun (_, inlined, substitutions) -> sprintf "inlined=%d substitutions=%d" inlined substitutions)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsInlined = inlined; ContinuationBetaSubstitutions = substitutions }
 
     if options.InlineSmallMultiUseContinuations then
         let optimized, inlined, substitutions =
-            inlineSmallMultiUseContinuations
-                options.MaxMultiInlineNodes
-                options.MaxMultiInlineTotalNodes
-                options.MaxMultiInlineUses
-                current
+            runPass
+                "multi-inline"
+                (fun () ->
+                    inlineSmallMultiUseContinuations
+                        options.MaxMultiInlineNodes
+                        options.MaxMultiInlineTotalNodes
+                        options.MaxMultiInlineUses
+                        current)
+                (fun (_, inlined, substitutions) -> sprintf "inlined=%d substitutions=%d" inlined substitutions)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsMultiInlined = inlined; ContinuationMultiBetaSubstitutions = substitutions }
 
     if options.PruneContinuationParams then
-        let optimized, prunedParams, prunedArgs = pruneContinuationParams current
+        let optimized, prunedParams, prunedArgs =
+            runPass
+                "prune"
+                (fun () -> pruneContinuationParams current)
+                (fun (_, prunedParams, prunedArgs) -> sprintf "params=%d args=%d" prunedParams prunedArgs)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationParamsRemoved = prunedParams; ContinuationArgsRemoved = prunedArgs }
 
     if options.Cleanup then
         let optimized, letsRemoved, primsRemoved, branchesFolded =
-            cleanupExprs options.FoldConstantBranches options.PurePrimitiveDce current
+            runPass
+                "cleanup"
+                (fun () -> cleanupExprs options.FoldConstantBranches options.PurePrimitiveDce current)
+                (fun (_, letsRemoved, primsRemoved, branchesFolded) ->
+                    sprintf "lets=%d prims=%d branches=%d" letsRemoved primsRemoved branchesFolded)
         current <- optimized
         stats <- addPassStats stats {
             emptyPassStats with
@@ -1933,7 +1971,11 @@ let private optimizeOneIteration options program =
         }
 
     if options.RemoveUnusedContinuations then
-        let optimized, removed = removeUnusedContinuations current
+        let optimized, removed =
+            runPass
+                "unused"
+                (fun () -> removeUnusedContinuations current)
+                (fun (_, removed) -> sprintf "removed=%d" removed)
         current <- optimized
         stats <- addPassStats stats { emptyPassStats with ContinuationsRemoved = removed }
 
@@ -1944,13 +1986,14 @@ let optimizeProgramWithOptions (options: OptimizeOptions) (program: CpsProgram) 
     let mutable current = program
     let mutable totalStats = emptyPassStats
     let mutable iterations = 0
+    let trace = optTraceEnabled()
 
     if anyPassEnabled options then
         let maxIterations = max 1 options.MaxIterations
         let mutable keepGoing = true
         while keepGoing && iterations < maxIterations do
-            let optimized, iterationStats = optimizeOneIteration options current
             iterations <- iterations + 1
+            let optimized, iterationStats = optimizeOneIteration trace iterations options current
             current <- optimized
             totalStats <- addPassStats totalStats iterationStats
             keepGoing <- passStatsChanged iterationStats

@@ -2454,38 +2454,50 @@ let rec private freeVRegsCached (ctx: AllocCtx) (expr: Expr) : Set<VReg> =
         ctx.FreeVRegsCache.[expr] <- live
         live
 
-let rec private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
-    let fromBody body = collectLabelDefs body
-    match expr with
-    | Label(name, body) ->
-        (name, [], body) :: fromBody body
-    | MultiLabel blocks ->
-        let here = blocks |> List.map (fun (name, pars, body) -> (name, pars, body))
-        let nested = blocks |> List.collect (fun (_, _, body) -> collectLabelDefs body)
-        here @ nested
-    | CaseJsBool(_, thn, els)
-    | CaseRawBool(_, thn, els) ->
-        collectLabelDefs thn @ collectLabelDefs els
-    | Loop(_, _, _, body, after) ->
-        collectLabelDefs body @ collectLabelDefs after
-    | PushCatchFrame(_, _, body, afterBody) ->
-        collectLabelDefs body @ collectLabelDefs afterBody
-    | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
-    | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
-    | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-    | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-    | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
-    | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
-    | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
-    | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
-    | LetJsNewObject(_, _, b)
-    | LetICGet(_, _, _, _, b)
-    | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
-    | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
-    | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) ->
-        fromBody b
-    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
-        []
+let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
+    let defs = ResizeArray<string * VReg list * Expr>()
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    while work.Count > 0 do
+        let mutable cur = work.Pop()
+        let mutable linear = true
+        while linear do
+            match cur with
+            | Label(name, body) ->
+                defs.Add(name, [], body)
+                cur <- body
+            | MultiLabel blocks ->
+                for (name, pars, body) in blocks do
+                    defs.Add(name, pars, body)
+                    work.Push body
+                linear <- false
+            | CaseJsBool(_, thn, els)
+            | CaseRawBool(_, thn, els) ->
+                work.Push els
+                cur <- thn
+            | Loop(_, _, _, body, after) ->
+                work.Push after
+                cur <- body
+            | PushCatchFrame(_, _, body, afterBody) ->
+                work.Push afterBody
+                cur <- body
+            | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+            | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+            | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+            | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+            | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
+            | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
+            | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
+            | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
+            | LetJsNewObject(_, _, b)
+            | LetICGet(_, _, _, _, b)
+            | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
+            | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
+            | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) ->
+                cur <- b
+            | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
+                linear <- false
+    defs |> Seq.toList
 
 let private computeLabelLiveIns (expr: Expr) : Map<string, Set<VReg>> =
     let defs = collectLabelDefs expr
@@ -3089,11 +3101,11 @@ type private SafepointWorkItem =
 
 let private computeSafepointRoots
     (recordSafepoint: Expr -> Set<VReg> -> VReg array option)
+    (labelLiveIns: Map<string, Set<VReg>>)
     (expr: Expr)
     : VReg array array =
     let work = System.Collections.Generic.Stack<SafepointWorkItem>()
     let results = System.Collections.Generic.Stack<Set<VReg> * (VReg array list)>()
-    let labelLiveIns = computeLabelLiveIns expr
 
     let popResult () = results.Pop()
     let mergeLists left right = left @ right
@@ -3319,7 +3331,7 @@ let private computeSafepointRoots
     let (_, safepoints) = results.Pop()
     safepoints |> List.toArray
 
-let computeAllocSafepointRoots (expr: Expr) : VReg array array =
+let private computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr) : VReg array array =
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
@@ -3335,19 +3347,27 @@ let computeAllocSafepointRoots (expr: Expr) : VReg array array =
             | LetFSharpPackedAggregate(v, _, elems, _) ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
             | _ -> None)
+        labelLiveIns
         expr
+
+let computeAllocSafepointRoots (expr: Expr) : VReg array array =
+    computeAllocSafepointRootsWithLabelLiveIns (computeLabelLiveIns expr) expr
 
 let computeAllocSafepointRootsForTesting (expr: Expr) : VReg array array =
     computeAllocSafepointRoots expr
 
-let computeJsCallSafepointRoots (expr: Expr) : VReg array array =
+let private computeJsCallSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr) : VReg array array =
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
             | JsCall(v, _, _, _, _)
             | JsCallIndirect(v, _, _, _, _) -> Some (Set.remove v bodyFree |> Set.toArray)
             | _ -> None)
+        labelLiveIns
         expr
+
+let computeJsCallSafepointRoots (expr: Expr) : VReg array array =
+    computeJsCallSafepointRootsWithLabelLiveIns (computeLabelLiveIns expr) expr
 
 let private registeredBuiltinMaySafepoint (builtins: BuiltinRegistry) name =
     BuiltinRegistry.isRegistered builtins name
@@ -3456,7 +3476,7 @@ let private lowBuiltinEmitsCallSafepoint (builtins: BuiltinRegistry) name args =
     | _ ->
         registeredBuiltinMaySafepoint builtins name
 
-let computeCallSafepointRoots (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
+let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry) labelLiveIns (expr: Expr) : VReg array array =
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
@@ -3468,7 +3488,11 @@ let computeCallSafepointRoots (builtins: BuiltinRegistry) (expr: Expr) : VReg ar
                      && registeredBuiltinMaySafepoint builtins "arr_alloc" ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
             | _ -> None)
+        labelLiveIns
         expr
+
+let computeCallSafepointRoots (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
+    computeCallSafepointRootsWithLabelLiveIns builtins (computeLabelLiveIns expr) expr
 
 let computeCallSafepointRootsForTesting (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
     computeCallSafepointRoots builtins expr
@@ -10884,6 +10908,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
     currentCompileFuncName <- "<main>"
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let exnChainSlot = exnChainSlotFor initialStackOffset expr
+    let labelLiveIns = computeLabelLiveIns expr
     let ctx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -10894,7 +10919,7 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
-        LabelLiveIns = computeLabelLiveIns expr
+        LabelLiveIns = labelLiveIns
         FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = Set.empty
         LabelRefCounts = computeLabelRefCounts expr
@@ -10902,9 +10927,9 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
         FunctionParamRoots = Map.empty
         FunctionMaySafepoints = Map.empty
         DirectRegCallAbiFunctions = Set.empty
-        AllocSafepointRoots = computeAllocSafepointRoots expr
+        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns expr
         NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRoots builtins expr
+        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns expr
         NextJsCallSafepoint = 0
         StackOffset = stackOffsetAfterReservedSlots initialStackOffset exnChainSlot
         InitialStackOffset = initialStackOffset
@@ -10952,6 +10977,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
     currentCompileFuncName <- "<main>"
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let exnChainSlot = exnChainSlotFor initialStackOffset expr
+    let labelLiveIns = computeLabelLiveIns expr
     let ctx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -10962,7 +10988,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
-        LabelLiveIns = computeLabelLiveIns expr
+        LabelLiveIns = labelLiveIns
         FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = Set.empty
         LabelRefCounts = computeLabelRefCounts expr
@@ -10970,9 +10996,9 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
         FunctionParamRoots = Map.empty
         FunctionMaySafepoints = Map.empty
         DirectRegCallAbiFunctions = Set.empty
-        AllocSafepointRoots = computeAllocSafepointRoots expr
+        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns expr
         NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRoots builtins expr
+        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns expr
         NextJsCallSafepoint = 0
         StackOffset = stackOffsetAfterReservedSlots initialStackOffset exnChainSlot
         InitialStackOffset = initialStackOffset
@@ -11019,6 +11045,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
     currentCompileFuncName <- func.Name
     let initialStackOffset = -8
     let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
+    let labelLiveIns = computeLabelLiveIns func.Body
     let ctx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -11029,7 +11056,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
-        LabelLiveIns = computeLabelLiveIns func.Body
+        LabelLiveIns = labelLiveIns
         FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = Set.empty
         LabelRefCounts = computeLabelRefCounts func.Body
@@ -11037,9 +11064,9 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         FunctionParamRoots = Map.empty
         FunctionMaySafepoints = Map.empty
         DirectRegCallAbiFunctions = Set.empty
-        AllocSafepointRoots = computeAllocSafepointRoots func.Body
+        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns func.Body
         NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRoots builtins func.Body
+        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns func.Body
         NextJsCallSafepoint = 0
         StackOffset = stackOffsetAfterReservedSlots initialStackOffset exnChainSlot
         InitialStackOffset = initialStackOffset
@@ -11275,6 +11302,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let func = prog.Functions.[i]
             let initialStackOffset = -8
             let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
+            let labelLiveIns = computeLabelLiveIns func.Body
             let ctx = {
                 FreeRegs = allocatableRegs
                 FreeStackSlots = []
@@ -11285,7 +11313,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 KnownFreshHeapRefs = System.Collections.Generic.HashSet()
                 GcHomes = System.Collections.Generic.Dictionary()
                 ReleaseProtected = System.Collections.Generic.HashSet()
-                LabelLiveIns = computeLabelLiveIns func.Body
+                LabelLiveIns = labelLiveIns
                 FreeVRegsCache = emptyFreeVRegsCache()
                 VRegRootFacts =
                     Map.tryFind func.Name functionRootInfo.FunctionVRegRoots
@@ -11295,9 +11323,9 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 FunctionParamRoots = functionRootInfo.FunctionParamRoots
                 FunctionMaySafepoints = functionMaySafepoints
                 DirectRegCallAbiFunctions = Set.empty
-                AllocSafepointRoots = computeAllocSafepointRoots func.Body
+                AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns func.Body
                 NextAllocSafepoint = 0
-                JsCallSafepointRoots = computeCallSafepointRoots builtins func.Body
+                JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns func.Body
                 NextJsCallSafepoint = 0
                 StackOffset = stackOffsetAfterReservedSlots initialStackOffset exnChainSlot
                 InitialStackOffset = initialStackOffset
@@ -11360,6 +11388,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     // Compile main (with context setup)
     let mainInitialStackOffset2 = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
     let mainExnChainSlot2 = exnChainSlotFor mainInitialStackOffset2 prog.Main
+    let mainLabelLiveIns2 = computeLabelLiveIns prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -11370,7 +11399,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
-        LabelLiveIns = computeLabelLiveIns prog.Main
+        LabelLiveIns = mainLabelLiveIns2
         FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = functionRootInfo.MainVRegRoots
         LabelRefCounts = computeLabelRefCounts prog.Main
@@ -11378,9 +11407,9 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         FunctionParamRoots = functionRootInfo.FunctionParamRoots
         FunctionMaySafepoints = functionMaySafepoints
         DirectRegCallAbiFunctions = Set.empty
-        AllocSafepointRoots = computeAllocSafepointRoots prog.Main
+        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns mainLabelLiveIns2 prog.Main
         NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRoots builtins prog.Main
+        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins mainLabelLiveIns2 prog.Main
         NextJsCallSafepoint = 0
         StackOffset = stackOffsetAfterReservedSlots mainInitialStackOffset2 mainExnChainSlot2
         InitialStackOffset = mainInitialStackOffset2
@@ -13191,6 +13220,10 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let prog = LowIR.lowerProgramGotoArgsToAssignments prog
     let functionRootInfo = inferFunctionRootInfo prog jsCallConvention
     let functionMaySafepoints = inferFunctionMaySafepoints builtins prog
+    let traceCodegenFuncs =
+        match System.Environment.GetEnvironmentVariable("JS_CODEGEN_FUNC_TRACE") with
+        | "1" | "true" | "TRUE" | "True" -> true
+        | _ -> false
     let directRegCallAbiFunctions = directRegCallAbiFunctionsForProgram prog
     let cfg =
         { Blocks = ResizeArray<CBlock>()
@@ -13220,11 +13253,14 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         if fi > 0 && fi % 100 = 0 then
             eprintfn "[jit-codegen-funcs] %d/%d (%dms)" fi totalFuncs swFuncs.ElapsedMilliseconds
         let func = dedupedFuncs.[fi]
+        if traceCodegenFuncs then
+            eprintfn "[jit-codegen-func-start] %d/%d '%s'" (fi + 1) totalFuncs func.Name
         currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
         currentCompileFuncName <- func.Name
         let twuBefore = twuSiteCounter
         let initialStackOffset = -8
         let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
+        let labelLiveIns = computeLabelLiveIns func.Body
         let ctx = {
             FreeRegs = allocatableRegs
             FreeStackSlots = []
@@ -13235,7 +13271,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             KnownFreshHeapRefs = System.Collections.Generic.HashSet()
             GcHomes = System.Collections.Generic.Dictionary()
             ReleaseProtected = System.Collections.Generic.HashSet()
-            LabelLiveIns = computeLabelLiveIns func.Body
+            LabelLiveIns = labelLiveIns
             FreeVRegsCache = emptyFreeVRegsCache()
             VRegRootFacts =
                 Map.tryFind func.Name functionRootInfo.FunctionVRegRoots
@@ -13245,9 +13281,9 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             FunctionParamRoots = functionRootInfo.FunctionParamRoots
             FunctionMaySafepoints = functionMaySafepoints
             DirectRegCallAbiFunctions = directRegCallAbiFunctions
-            AllocSafepointRoots = computeAllocSafepointRoots func.Body
+            AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns func.Body
             NextAllocSafepoint = 0
-            JsCallSafepointRoots = computeCallSafepointRoots builtins func.Body
+            JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns func.Body
             NextJsCallSafepoint = 0
             StackOffset = stackOffsetAfterReservedSlots initialStackOffset exnChainSlot
             InitialStackOffset = initialStackOffset
@@ -13351,6 +13387,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     // Compile main
     let mainInitialStackOffset = -40
     let mainExnChainSlot = exnChainSlotFor mainInitialStackOffset prog.Main
+    let mainLabelLiveIns = computeLabelLiveIns prog.Main
     let mainCtx = {
         FreeRegs = allocatableRegs
         FreeStackSlots = []
@@ -13361,7 +13398,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         KnownFreshHeapRefs = System.Collections.Generic.HashSet()
         GcHomes = System.Collections.Generic.Dictionary()
         ReleaseProtected = System.Collections.Generic.HashSet()
-        LabelLiveIns = computeLabelLiveIns prog.Main
+        LabelLiveIns = mainLabelLiveIns
         FreeVRegsCache = emptyFreeVRegsCache()
         VRegRootFacts = functionRootInfo.MainVRegRoots
         LabelRefCounts = computeLabelRefCounts prog.Main
@@ -13369,9 +13406,9 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         FunctionParamRoots = functionRootInfo.FunctionParamRoots
         FunctionMaySafepoints = functionMaySafepoints
         DirectRegCallAbiFunctions = directRegCallAbiFunctions
-        AllocSafepointRoots = computeAllocSafepointRoots prog.Main
+        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns mainLabelLiveIns prog.Main
         NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRoots builtins prog.Main
+        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins mainLabelLiveIns prog.Main
         NextJsCallSafepoint = 0
         StackOffset = stackOffsetAfterReservedSlots mainInitialStackOffset mainExnChainSlot
         InitialStackOffset = mainInitialStackOffset
