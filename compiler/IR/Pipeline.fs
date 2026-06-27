@@ -25,6 +25,14 @@ let private contificationEnabled () =
 let private contificationTraceEnabled () =
     traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_CONTIFY_TRACE") = "1"
 
+let private cpsPhaseTraceEnabled () =
+    traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_PHASE_TRACE") = "1"
+
+let private cpsPhaseTraceThresholdMs () =
+    match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_PHASE_TRACE_MS")) with
+    | true, value when value >= 0L -> value
+    | _ -> 100L
+
 // ============================================================================
 // Exception edge helpers
 // ============================================================================
@@ -57,38 +65,82 @@ let private addCatchExnEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
 /// Compile a single function's Core blocks through CFG → SSA → CPS
 let private compileFunctionBlocks (name: Ident) (params: Var list) (entry: BlockId)
                                   (blocks: CoreBlock list) : CpsFunDef =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let mark () = sw.ElapsedMilliseconds
+
     // Build CFG
     let cfg = CFG.buildCFG name params entry blocks
               |> addCatchExnEdges
               |> CFG.pruneUnreachable
               |> CFG.computePreds
+    let tCfg = mark ()
 
     // Boxing decision + rewrite
     let cfg = BoxingDecision.analyzeAndRewrite cfg
               |> CFG.computePreds
+    let tBox = mark ()
 
     // Dominator analysis (after boxing, which may rewrite statements)
     let dom = Dominators.computeDominators cfg
-              |> Dominators.computeDomFrontiers cfg
+    let tDom = mark ()
+    let dom = Dominators.computeDomFrontiers cfg dom
+    let tDf = mark ()
 
     // SSA construction
     let ssa = SSA.constructSSA cfg dom
+    let tSsa = mark ()
 
     // CPS readoff
-    CpsEmit.emitFunction ssa dom
+    let result = CpsEmit.emitFunction ssa dom
+    let tEmit = mark ()
+    let threshold = cpsPhaseTraceThresholdMs ()
+    if cpsPhaseTraceEnabled () || tEmit >= threshold then
+        eprintfn
+            "[cps-phase] '%s' blocks=%d cfg=%dms box=%dms dom=%dms df=%dms ssa=%dms emit=%dms total=%dms"
+            (Ident.toLabel name)
+            (List.length blocks)
+            tCfg
+            (tBox - tCfg)
+            (tDom - tBox)
+            (tDf - tDom)
+            (tSsa - tDf)
+            (tEmit - tSsa)
+            tEmit
+    result
 
 /// Compile main blocks (not wrapped in a function)
 let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExpr =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let mark () = sw.ElapsedMilliseconds
     let cfg = CFG.buildCFG (Ident.gen "main") [] entry blocks
               |> addCatchExnEdges
               |> CFG.pruneUnreachable
               |> CFG.computePreds
+    let tCfg = mark ()
     let cfg = BoxingDecision.analyzeAndRewrite cfg
               |> CFG.computePreds
+    let tBox = mark ()
     let dom = Dominators.computeDominators cfg
-              |> Dominators.computeDomFrontiers cfg
+    let tDom = mark ()
+    let dom = Dominators.computeDomFrontiers cfg dom
+    let tDf = mark ()
     let ssa = SSA.constructSSA cfg dom
-    CpsEmit.emitMain ssa dom
+    let tSsa = mark ()
+    let result = CpsEmit.emitMain ssa dom
+    let tEmit = mark ()
+    let threshold = cpsPhaseTraceThresholdMs ()
+    if cpsPhaseTraceEnabled () || tEmit >= threshold then
+        eprintfn
+            "[cps-phase] '<main>' blocks=%d cfg=%dms box=%dms dom=%dms df=%dms ssa=%dms emit=%dms total=%dms"
+            (List.length blocks)
+            tCfg
+            (tBox - tCfg)
+            (tDom - tBox)
+            (tDf - tDom)
+            (tSsa - tDf)
+            (tEmit - tSsa)
+            tEmit
+    result
 
 // ============================================================================
 // Full pipeline

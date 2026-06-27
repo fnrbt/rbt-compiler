@@ -92,9 +92,75 @@ let private termVars = function
     | THalt atom -> atomVars atom
     | TThrow(_, payload) -> atomsVars payload
 
+let private stmtDefVars = function
+    | SLet(vars, _) -> Set.ofList vars
+    | SSet(v, _) -> Set.singleton v
+    | SCall(r, _, _)
+    | SCallIndirect(r, _, _)
+    | SClosureCall(r, _, _)
+    | SBuiltin(r, _, _)
+    | SIntrinsic(r, _, _)
+    | SAwait(r, _, _, _)
+    | SYield(r, _, _) -> Set.singleton r
+    | SStore _
+    | SStoreBox _
+    | SJsArraySet _
+    | SJsPropSet _
+    | SJsPropSetDyn _
+    | SPushCatch _
+    | SPopCatch -> Set.empty
+
 let private phiArgVars (phi: Phi) =
     phi.Args
     |> Seq.fold (fun acc kv -> Set.union acc (atomVars kv.Value)) Set.empty
+
+let private computeLiveIn (cfg: FunCFG) : Map<BlockId, Set<Var>> =
+    let blockUseDef (block: Block) =
+        let mutable defs = Set.empty
+        let mutable uses = Set.empty
+
+        let addUses vars =
+            for v in vars do
+                if not (Set.contains v defs) then
+                    uses <- Set.add v uses
+
+        for stmt in block.Stmts do
+            addUses (stmtUseVars stmt)
+            defs <- Set.union defs (stmtDefVars stmt)
+
+        addUses (termVars block.Term)
+        uses, defs
+
+    let useDef =
+        cfg.Blocks
+        |> Map.map (fun _ block -> blockUseDef block)
+
+    let mutable liveIn =
+        cfg.Blocks
+        |> Map.map (fun _ _ -> Set.empty)
+
+    let successors (block: Block) =
+        match block.ExnSucc with
+        | Some exnSucc when not (List.contains exnSucc block.Succs) -> exnSucc :: block.Succs
+        | _ -> block.Succs
+
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for KeyValue(bid, block) in cfg.Blocks do
+            let uses, defs = Map.find bid useDef
+            let liveOut =
+                successors block
+                |> List.fold (fun acc succ ->
+                    match Map.tryFind succ liveIn with
+                    | Some succLive -> Set.union acc succLive
+                    | None -> acc) Set.empty
+            let nextLiveIn = Set.union uses (Set.difference liveOut defs)
+            if nextLiveIn <> Map.find bid liveIn then
+                liveIn <- Map.add bid nextLiveIn liveIn
+                changed <- true
+
+    liveIn
 
 // ============================================================================
 // Phi placement (Cytron et al.)
@@ -106,6 +172,7 @@ let private phiArgVars (phi: Phi) =
 /// insert phi for v at D if not already there, add D to worklist.
 let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let mutable phis: Map<BlockId, Map<Var, Phi>> = Map.empty
+    let liveIn = computeLiveIn cfg
     for KeyValue(id, _) in cfg.Blocks do
         phis <- Map.add id Map.empty phis
 
@@ -151,7 +218,11 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
 
             let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
             for d in df do
-                if not (Set.contains d hasPhiAt) then
+                let isLiveIn =
+                    match Map.tryFind d liveIn with
+                    | Some vars -> Set.contains v vars
+                    | None -> false
+                if isLiveIn && not (Set.contains d hasPhiAt) then
                     hasPhiAt <- Set.add d hasPhiAt
                     let phiName = freshSSA v
                     let phi = { Var = v; Result = phiName; Args = Map.empty }
