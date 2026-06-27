@@ -114,7 +114,12 @@ let private phiArgVars (phi: Phi) =
     phi.Args
     |> Seq.fold (fun acc kv -> Set.union acc (atomVars kv.Value)) Set.empty
 
-let private computeLiveIn (cfg: FunCFG) : Map<BlockId, Set<Var>> =
+let private livenessPrunedPhiMinBlocks () =
+    match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_SSA_LIVE_PHI_MIN_BLOCKS")) with
+    | true, value when value >= 0 -> value
+    | _ -> 20000
+
+let private computeIsLiveIn (cfg: FunCFG) : Var -> BlockId -> bool =
     let blockUseDef (block: Block) =
         let mutable defs = Set.empty
         let mutable uses = Set.empty
@@ -135,32 +140,37 @@ let private computeLiveIn (cfg: FunCFG) : Map<BlockId, Set<Var>> =
         cfg.Blocks
         |> Map.map (fun _ block -> blockUseDef block)
 
-    let mutable liveIn =
-        cfg.Blocks
-        |> Map.map (fun _ _ -> Set.empty)
-
     let successors (block: Block) =
         match block.ExnSucc with
         | Some exnSucc when not (List.contains exnSucc block.Succs) -> exnSucc :: block.Succs
         | _ -> block.Succs
 
-    let mutable changed = true
-    while changed do
-        changed <- false
-        for KeyValue(bid, block) in cfg.Blocks do
-            let uses, defs = Map.find bid useDef
-            let liveOut =
-                successors block
-                |> List.fold (fun acc succ ->
-                    match Map.tryFind succ liveIn with
-                    | Some succLive -> Set.union acc succLive
-                    | None -> acc) Set.empty
-            let nextLiveIn = Set.union uses (Set.difference liveOut defs)
-            if nextLiveIn <> Map.find bid liveIn then
-                liveIn <- Map.add bid nextLiveIn liveIn
-                changed <- true
+    let memo = System.Collections.Generic.Dictionary<Var * BlockId, bool>()
 
-    liveIn
+    let rec search (v: Var) (visited: System.Collections.Generic.HashSet<BlockId>) (bid: BlockId) =
+        match memo.TryGetValue((v, bid)) with
+        | true, result -> result
+        | false, _ ->
+            if visited.Contains bid then
+                false
+            else
+                visited.Add bid |> ignore
+                let result =
+                    match Map.tryFind bid useDef, Map.tryFind bid cfg.Blocks with
+                    | Some (uses, defs), Some block ->
+                        if Set.contains v uses then
+                            true
+                        elif Set.contains v defs then
+                            false
+                        else
+                            successors block
+                            |> List.exists (search v visited)
+                    | _ -> false
+                memo.[(v, bid)] <- result
+                result
+
+    fun v bid ->
+        search v (System.Collections.Generic.HashSet<BlockId>()) bid
 
 // ============================================================================
 // Phi placement (Cytron et al.)
@@ -172,7 +182,12 @@ let private computeLiveIn (cfg: FunCFG) : Map<BlockId, Set<Var>> =
 /// insert phi for v at D if not already there, add D to worklist.
 let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let mutable phis: Map<BlockId, Map<Var, Phi>> = Map.empty
-    let liveIn = computeLiveIn cfg
+    let useLivenessPruning = cfg.Blocks.Count >= livenessPrunedPhiMinBlocks ()
+    let isLiveIn =
+        if useLivenessPruning then
+            computeIsLiveIn cfg
+        else
+            fun _ _ -> true
     for KeyValue(id, _) in cfg.Blocks do
         phis <- Map.add id Map.empty phis
 
@@ -218,11 +233,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
 
             let df = Map.tryFind b dom.DomFrontier |> Option.defaultValue Set.empty
             for d in df do
-                let isLiveIn =
-                    match Map.tryFind d liveIn with
-                    | Some vars -> Set.contains v vars
-                    | None -> false
-                if isLiveIn && not (Set.contains d hasPhiAt) then
+                if isLiveIn v d && not (Set.contains d hasPhiAt) then
                     hasPhiAt <- Set.add d hasPhiAt
                     let phiName = freshSSA v
                     let phi = { Var = v; Result = phiName; Args = Map.empty }

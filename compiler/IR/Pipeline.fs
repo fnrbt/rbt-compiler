@@ -94,7 +94,7 @@ let private compileFunctionBlocks (name: Ident) (params: Var list) (entry: Block
     let result = CpsEmit.emitFunction ssa dom
     let tEmit = mark ()
     let threshold = cpsPhaseTraceThresholdMs ()
-    if cpsPhaseTraceEnabled () || tEmit >= threshold then
+    if cpsPhaseTraceEnabled () && tEmit >= threshold then
         eprintfn
             "[cps-phase] '%s' blocks=%d cfg=%dms box=%dms dom=%dms df=%dms ssa=%dms emit=%dms total=%dms"
             (Ident.toLabel name)
@@ -129,7 +129,7 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
     let result = CpsEmit.emitMain ssa dom
     let tEmit = mark ()
     let threshold = cpsPhaseTraceThresholdMs ()
-    if cpsPhaseTraceEnabled () || tEmit >= threshold then
+    if cpsPhaseTraceEnabled () && tEmit >= threshold then
         eprintfn
             "[cps-phase] '<main>' blocks=%d cfg=%dms box=%dms dom=%dms df=%dms ssa=%dms emit=%dms total=%dms"
             (List.length blocks)
