@@ -505,10 +505,10 @@ let private tryFreshAggregateProjectionSlot aliases elems prim args =
     | LBuiltin "fsharp_list_tail", [LVar aggregate] when Set.contains aggregate aliases ->
         tryConstNonNegativeSlot elems 1L
         |> Option.map (fun slot -> aggregate, slot)
-    | LBuiltin "fsharp_union_tag", [LVar aggregate] when Set.contains aggregate aliases ->
+    | LBuiltin ("fsharp_union_tag" | "fsharp_private_union_tag"), [LVar aggregate] when Set.contains aggregate aliases ->
         tryConstNonNegativeSlot elems 0L
         |> Option.map (fun slot -> aggregate, slot)
-    | LBuiltin ("fsharp_compact_field_get" | "fsharp_compact_field_get_smi" | "fsharp_private_field_get_smi" | "fsharp_private_field_get_smi_unchecked" | "fsharp_private_immutable_field_get" | "fsharp_private_immutable_field_get_smi"), [LVar aggregate; LConst index]
+    | LBuiltin ("fsharp_compact_field_get" | "fsharp_compact_field_get_smi" | "fsharp_private_field_get_smi" | "fsharp_private_field_get_smi_unchecked" | "fsharp_private_immutable_field_get" | "fsharp_private_immutable_field_get_unchecked" | "fsharp_private_immutable_field_get_raw" | "fsharp_private_immutable_field_get_smi"), [LVar aggregate; LConst index]
     | LBuiltin ("arr_get_index" | "fsharp_array_get_index" | "fsharp_array_get_index_raw" | "fsharp_array_get_index_raw_unchecked"), [LVar aggregate; LConst index] when Set.contains aggregate aliases ->
         tryConstNonNegativeSlot elems index
         |> Option.map (fun slot -> aggregate, slot)
