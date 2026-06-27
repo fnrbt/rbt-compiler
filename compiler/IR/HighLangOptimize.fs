@@ -987,6 +987,16 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
     | HL.Await(promise, asyncPromise) -> HL.Await(go promise, asyncPromise)
     | HL.Yield(value, generatorState) -> HL.Yield(go value, generatorState)
 
+let private traceTiming () =
+    match Environment.GetEnvironmentVariable("JS_HL_OPT_TIMING") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private maxOptimizePasses () =
+    match Int32.TryParse(Environment.GetEnvironmentVariable("JS_HL_OPT_MAX_PASSES")) with
+    | true, n when n > 0 -> n
+    | _ -> 4
+
 let rec optimizeExpr expr =
     let go = optimizeExpr
     match expr with
@@ -1027,30 +1037,53 @@ let rec optimizeExpr expr =
             expr'
     | HL.Set(name, value) -> HL.Set(name, go value)
     | HL.LetRec(bindings, body) ->
-        let bindings' =
-            bindings
-            |> List.map (fun (name, ps, rest, body) -> name, ps, rest, go body)
-        let body' = go body
+        let timing = traceTiming() && bindings.Length >= 100
+        let timed label f =
+            if timing then
+                let sw = Diagnostics.Stopwatch.StartNew()
+                let result = f()
+                sw.Stop()
+                eprintfn "[hl-opt-letrec-timing] bindings=%d phase=%s ms=%d" bindings.Length label sw.ElapsedMilliseconds
+                result
+            else
+                f()
+        let bindings', body' =
+            timed "children" (fun () ->
+                let bindings' =
+                    bindings
+                    |> List.map (fun (name, ps, rest, body) -> name, ps, rest, go body)
+                let body' = go body
+                bindings', body')
         if hlInlineEnabled() then
             let maxNodes = hlInlineMaxNodes()
             let candidates =
-                bindings'
-                |> List.choose (fun (name, ps, rest, body) ->
-                    if inlineCandidate maxNodes name ps rest body then Some(name, (ps, body))
-                    else None)
-                |> Map.ofList
+                timed "inline-candidates" (fun () ->
+                    bindings'
+                    |> List.choose (fun (name, ps, rest, body) ->
+                        if inlineCandidate maxNodes name ps rest body then Some(name, (ps, body))
+                        else None)
+                    |> Map.ofList)
             let bindings'' =
-                bindings'
-                |> List.map (fun (name, ps, rest, body) -> name, ps, rest, inlineCalls candidates body)
-            let body'' = inlineCalls candidates body'
-            let listWrapperSummaries = collectListWrapperSummaries bindings''
+                timed "inline-bindings" (fun () ->
+                    bindings'
+                    |> List.map (fun (name, ps, rest, body) -> name, ps, rest, inlineCalls candidates body))
+            let body'' =
+                timed "inline-body" (fun () -> inlineCalls candidates body')
+            let listWrapperSummaries =
+                timed "list-wrapper-summaries" (fun () -> collectListWrapperSummaries bindings'')
             let bindings''' =
-                bindings''
-                |> List.map (fun (name, ps, rest, body) -> name, ps, rest, rewriteListWrapperLengthCalls listWrapperSummaries body)
-            let body''' = rewriteListWrapperLengthCalls listWrapperSummaries body''
-            HL.LetRec(pruneUnreferencedLetRec bindings''' body''', body''')
+                timed "rewrite-list-wrapper-bindings" (fun () ->
+                    bindings''
+                    |> List.map (fun (name, ps, rest, body) -> name, ps, rest, rewriteListWrapperLengthCalls listWrapperSummaries body))
+            let body''' =
+                timed "rewrite-list-wrapper-body" (fun () -> rewriteListWrapperLengthCalls listWrapperSummaries body'')
+            let pruned =
+                timed "prune" (fun () -> pruneUnreferencedLetRec bindings''' body''')
+            HL.LetRec(pruned, body''')
         else
-            HL.LetRec(pruneUnreferencedLetRec bindings' body', body')
+            let pruned =
+                timed "prune" (fun () -> pruneUnreferencedLetRec bindings' body')
+            HL.LetRec(pruned, body')
     | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) ->
         let a' = go a
@@ -1138,10 +1171,25 @@ let rec optimizeExpr expr =
     | HL.Yield(value, generatorState) -> HL.Yield(go value, generatorState)
 
 let optimizeModule (m: HL.Module) : HL.Module =
+    let timing = traceTiming()
+    let maxPasses = maxOptimizePasses()
     let rec fixedPoint remaining current =
         if remaining <= 0 then
             current
         else
+            let pass = maxPasses - remaining + 1
+            let swOptimize = Diagnostics.Stopwatch.StartNew()
             let next = optimizeExpr current
-            if next = current then next else fixedPoint (remaining - 1) next
-    { Main = fixedPoint 4 m.Main }
+            swOptimize.Stop()
+            let swCompare = Diagnostics.Stopwatch.StartNew()
+            let unchanged = next = current
+            swCompare.Stop()
+            if timing then
+                eprintfn
+                    "[hl-opt-timing] pass=%d optimizeMs=%d compareMs=%d changed=%b"
+                    pass
+                    swOptimize.ElapsedMilliseconds
+                    swCompare.ElapsedMilliseconds
+                    (not unchanged)
+            if unchanged then next else fixedPoint (remaining - 1) next
+    { Main = fixedPoint maxPasses m.Main }
