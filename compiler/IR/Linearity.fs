@@ -512,6 +512,11 @@ let private tryFreshAggregateProjectionSlot aliases elems prim args =
     | LBuiltin ("arr_get_index" | "fsharp_array_get_index" | "fsharp_array_get_index_raw" | "fsharp_array_get_index_raw_unchecked"), [LVar aggregate; LConst index] when Set.contains aggregate aliases ->
         tryConstNonNegativeSlot elems index
         |> Option.map (fun slot -> aggregate, slot)
+    | LBuiltin "fsharp_array_get_index_raw_known_length", [LVar aggregate; LConst index; LConst length]
+        when Set.contains aggregate aliases
+             && length = int64 (List.length elems) ->
+        tryConstNonNegativeSlot elems index
+        |> Option.map (fun slot -> aggregate, slot)
     | _ ->
         None
 
