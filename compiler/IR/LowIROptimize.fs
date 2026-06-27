@@ -444,6 +444,18 @@ let private atomRange (ranges: System.Collections.Generic.Dictionary<VReg, IntRa
         | true, range -> Some range
         | false, _ -> None
 
+let private tryFSharpByteArrayForwardedU8 ranges (fields: Atom array) index =
+    if index >= 0L && index < int64 fields.Length then
+        match fields.[int index] with
+        | Lit value ->
+            Some(Lit(value &&& 0xFFL))
+        | Vreg _ as atom ->
+            match atomRange ranges atom with
+            | Some range when rangeIsWithin 0L 0x100L range -> Some atom
+            | _ -> None
+    else
+        None
+
 let private bindRange
     (ranges: System.Collections.Generic.Dictionary<VReg, IntRange>)
     v
@@ -1522,16 +1534,35 @@ let private cseExpr expr =
             | LowBuiltin name, [Vreg aggregate; Lit index]
                 when forwardFSharpAggregateFields
                      && (name = "fsharp_byte_array_get_u8_raw"
-                         || name = "fsharp_byte_array_get_u8_known_length"
                          || name = "fsharp_byte_array_get_u8_unchecked")
                      && index >= 0L ->
                 match aggregateFields.TryGetValue aggregate with
-                | true, fields when index < int64 fields.Length ->
-                    let replacement = fields.[int index]
-                    stats <- { stats with FSharpAggregateFieldsForwarded = stats.FSharpAggregateFieldsForwarded + 1L }
-                    aliases.[v] <- replacement
-                    bindRange ranges v (atomRange ranges replacement)
-                    LetAtom(v, replacement, go aliases cse aggregateFields ranges body)
+                | true, fields ->
+                    match tryFSharpByteArrayForwardedU8 ranges fields index with
+                    | Some replacement ->
+                        stats <- { stats with FSharpAggregateFieldsForwarded = stats.FSharpAggregateFieldsForwarded + 1L }
+                        aliases.[v] <- replacement
+                        bindRange ranges v (atomRange ranges replacement)
+                        LetAtom(v, replacement, go aliases cse aggregateFields ranges body)
+                    | None ->
+                        continueWithLetPrim prim args'
+                | _ ->
+                    continueWithLetPrim prim args'
+            | LowBuiltin name, [Vreg aggregate; Lit index; Lit length]
+                when forwardFSharpAggregateFields
+                     && name = "fsharp_byte_array_get_u8_known_length"
+                     && index >= 0L
+                     && length >= 0L ->
+                match aggregateFields.TryGetValue aggregate with
+                | true, fields when length = int64 fields.Length ->
+                    match tryFSharpByteArrayForwardedU8 ranges fields index with
+                    | Some replacement ->
+                        stats <- { stats with FSharpAggregateFieldsForwarded = stats.FSharpAggregateFieldsForwarded + 1L }
+                        aliases.[v] <- replacement
+                        bindRange ranges v (atomRange ranges replacement)
+                        LetAtom(v, replacement, go aliases cse aggregateFields ranges body)
+                    | None ->
+                        continueWithLetPrim prim args'
                 | _ ->
                     continueWithLetPrim prim args'
             | LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", [Vreg aggregate; Lit index]
