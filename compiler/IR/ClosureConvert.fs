@@ -958,11 +958,34 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 parts.Add(cur)
                 looping <- false
 
-        let rewriteChain (baseCtx: RewriteCtx) =
+        let hasPendingBoxesAtEntry =
+            ctx.BoxAccum
+            |> Seq.exists (fun kv -> not (Map.containsKey kv.Key ctx.BoxedVars))
+
+        let rewriteChain (baseCtx: RewriteCtx) : struct (ResizeArray<C.Term> * int) =
             let rewritten = ResizeArray<C.Term>(parts.Count)
             let mutable curCtx = baseCtx
+            let mutable lastNewBoxPart = -1
             for part in parts do
+                let partIndex = rewritten.Count
                 rewritten.Add(rewriteTerm curCtx part)
+                if curCtx.BoxAccum.Count > 0 then
+                    let mutable newBoxed = curCtx.BoxedVars
+                    let mutable anyNew = false
+                    for kv in curCtx.BoxAccum do
+                        if not (Map.containsKey kv.Key newBoxed) then
+                            newBoxed <- Map.add kv.Key kv.Value newBoxed
+                            anyNew <- true
+                            if not (Map.containsKey kv.Key baseCtx.BoxedVars) then
+                                lastNewBoxPart <- partIndex
+                    if anyNew then curCtx <- { curCtx with BoxedVars = newBoxed }
+            struct (rewritten, lastNewBoxPart)
+
+        let rewritePrefix (baseCtx: RewriteCtx) (count: int) : ResizeArray<C.Term> =
+            let rewritten = ResizeArray<C.Term>(count)
+            let mutable curCtx = baseCtx
+            for i = 0 to count - 1 do
+                rewritten.Add(rewriteTerm curCtx parts.[i])
                 if curCtx.BoxAccum.Count > 0 then
                     let mutable newBoxed = curCtx.BoxedVars
                     let mutable anyNew = false
@@ -973,7 +996,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     if anyNew then curCtx <- { curCtx with BoxedVars = newBoxed }
             rewritten
 
-        let firstPass = rewriteChain ctx
+        let struct (firstPass, lastNewBoxPart) = rewriteChain ctx
         let newBoxEntries =
             [ for kv in ctx.BoxAccum do
                 if not (Map.containsKey kv.Key ctx.BoxedVars) then
@@ -985,7 +1008,21 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 let updatedBoxed =
                     newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
                 let updatedCtx = { ctx with BoxedVars = updatedBoxed }
-                rewriteChain updatedCtx
+                let rewritePrefixCount =
+                    if hasPendingBoxesAtEntry then parts.Count
+                    // A box introduced by a later sibling can affect any earlier sibling.
+                    // Siblings after the last new box already saw the final boxed context.
+                    elif lastNewBoxPart <= 0 then 0
+                    else lastNewBoxPart
+                if rewritePrefixCount = 0 then
+                    firstPass
+                else
+                    let prefix = rewritePrefix updatedCtx rewritePrefixCount
+                    let finalParts = ResizeArray<C.Term>(parts.Count)
+                    for i = 0 to parts.Count - 1 do
+                        if i < rewritePrefixCount then finalParts.Add(prefix.[i])
+                        else finalParts.Add(firstPass.[i])
+                    finalParts
 
         let mutable result = finalParts.[finalParts.Count - 1]
         for i = finalParts.Count - 2 downto 0 do
@@ -1306,6 +1343,11 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     let mutable timeResidualProbe = 0L
     let mutable timeRwOther = 0L
     let mutable timeRwClosure = 0L
+    let mutable timeRwClosureFirst = 0L
+    let mutable timeRwClosureScan = 0L
+    let mutable timeRwClosureSecond = 0L
+    let mutable rwClosureSecondPasses = 0
+    let mutable rwClosureEmergentCaptures = 0
     let mutable timeBody = 0L
     let mutable timeValidate = 0L
     let gen = ctx.Gen
@@ -1819,6 +1861,22 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     && Map.isEmpty ctx.SiblingClosureBoxSlots
                     && Map.isEmpty ctx.SiblingClosureBoxVars
                 closureFuns |> List.map (fun f ->
+                    let funRewriteSw =
+                        if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+                    let finishRewrite mode (bodyBefore: C.Term) (result: C.FunDef) =
+                        match funRewriteSw with
+                        | Some sw when sw.ElapsedMilliseconds >= int64 ccTimingThresholdMs ->
+                            eprintfn
+                                "[cc-rewrite-fun] name=%s mode=%s ms=%d bodyNodes=%d env=%d caps=%d boxed=%d"
+                                (Ident.toLabel f.Name)
+                                mode
+                                sw.ElapsedMilliseconds
+                                (termNodeCount bodyBefore)
+                                sharedEnvVars.Count
+                                captureList.Length
+                                allBoxedVars.Count
+                        | _ -> ()
+                        result
                     let newParams =
                         match f.Params with
                         | first :: rest -> first :: envIdent :: rest
@@ -1920,9 +1978,9 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                             let rewrittenBody = rewriteFastTerm f.Body
                             let cached = { f with Params = newParams; Body = rewrittenBody }
                             simpleEscapingSingletonCache.[cacheKey] <- cached
-                            cached
+                            finishRewrite "simple-cacheable" f.Body cached
                     elif simpleSelfOnly then
-                        { f with Params = newParams; Body = rewriteFastTerm f.Body }
+                        finishRewrite "simple-self" f.Body { f with Params = newParams; Body = rewriteFastTerm f.Body }
                     else
                         // Keep all boxed vars visible in closure bodies because nested rewrites can
                         // reference sibling-box symbols even when not directly in this function's FV set.
@@ -1951,27 +2009,37 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                         if Ident.toLabel f.Name = "b$949" then
                             eprintfn "[cc-b949] rwClosure freeVars=%A paramsBefore=%A paramsAfter=%A"
                                 (freeVarsTerm bodyWithExtracts |> Set.toList |> List.map Ident.toLabel) (f.Params |> List.map Ident.toLabel) (newParams |> List.map Ident.toLabel)
-                        { f with
-                            Params = newParams
-                            Body = bodyWithExtracts })
+                        finishRewrite "full" f.Body
+                            { f with
+                                Params = newParams
+                                Body = bodyWithExtracts })
 
             // First rewrite pass
             let rwClosure0 =
                 let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
                 let res = rewriteClosureWithCaptures sharedCaptureList0
-                match sw with | Some s -> timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds | None -> ()
+                match sw with
+                | Some s ->
+                    timeRwClosureFirst <- timeRwClosureFirst + s.ElapsedMilliseconds
+                    timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds
+                | None -> ()
                 res
             // Nested conversion can introduce direct references to generated box symbols.
             // If so, expand the shared capture list and rewrite once more with the final env.
-            let boxSymbolSet = allBoxedVars |> Map.toList |> List.map snd |> Set.ofList
             let emergentBoxCaptures =
-                rwClosure0
-                |> List.fold (fun acc f ->
-                    let paramBound = Set.ofList f.Params
-                    let fv = Set.difference (freeVarsTerm f.Body) paramBound
-                    Set.union acc (Set.intersect fv boxSymbolSet)
-                ) Set.empty
-                |> Set.filter (fun v -> not (List.contains v sharedCaptureList0))
+                let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
+                let boxSymbolSet = allBoxedVars |> Map.toList |> List.map snd |> Set.ofList
+                let res =
+                    rwClosure0
+                    |> List.fold (fun acc f ->
+                        let paramBound = Set.ofList f.Params
+                        let fv = Set.difference (freeVarsTerm f.Body) paramBound
+                        Set.union acc (Set.intersect fv boxSymbolSet)
+                    ) Set.empty
+                    |> Set.filter (fun v -> not (List.contains v sharedCaptureList0))
+                match sw with | Some s -> timeRwClosureScan <- timeRwClosureScan + s.ElapsedMilliseconds | None -> ()
+                rwClosureEmergentCaptures <- rwClosureEmergentCaptures + Set.count res
+                res
             let sharedCaptureList =
                 if Set.isEmpty emergentBoxCaptures then sharedCaptureList0
                 else
@@ -1980,9 +2048,14 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             let rwClosure =
                 if sharedCaptureList = sharedCaptureList0 then rwClosure0
                 else
+                    rwClosureSecondPasses <- rwClosureSecondPasses + 1
                     let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
                     let res = rewriteClosureWithCaptures sharedCaptureList
-                    match sw with | Some s -> timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds | None -> ()
+                    match sw with
+                    | Some s ->
+                        timeRwClosureSecond <- timeRwClosureSecond + s.ElapsedMilliseconds
+                        timeRwClosure <- timeRwClosure + s.ElapsedMilliseconds
+                    | None -> ()
                     res
 
             let body' =
@@ -2051,10 +2124,10 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     |> List.truncate 8
                     |> List.map (fun f -> Ident.toLabel f.Name)
                     |> String.concat ", "
-                eprintfn "[cc-timing] total=%dms funs=%d escaping=%d closure=%d other=%d caps=%d boxed=%d env=%d clos=%d sib=%d sample=[%s] free=%dms escape=%dms cross=%dms fix=%dms nested=%dms residual=%dms rwOther=%dms rwClosure=%dms body=%dms validate=%dms"
+                eprintfn "[cc-timing] total=%dms funs=%d escaping=%d closure=%d other=%d caps=%d boxed=%d env=%d clos=%d sib=%d sample=[%s] free=%dms escape=%dms cross=%dms fix=%dms nested=%dms residual=%dms rwOther=%dms rwClosure=%dms rwClosureFirst=%dms rwClosureScan=%dms rwClosureSecond=%dms rwClosureSecondPasses=%d rwClosureEmergentCaps=%d body=%dms validate=%dms"
                     sw.ElapsedMilliseconds funs.Length allEscaping.Count closureFuns.Length otherFuns.Length
                     sharedCaptureList.Length newBoxedVars.Count ctx.EnvVars.Count ctx.ClosureVars.Count ctx.EscapingSiblingCaptures.Count sampleNames
-                    timeFree timeEscape timeCross timeFixpoint timeNested timeResidualProbe timeRwOther timeRwClosure timeBody timeValidate
+                    timeFree timeEscape timeCross timeFixpoint timeNested timeResidualProbe timeRwOther timeRwClosure timeRwClosureFirst timeRwClosureScan timeRwClosureSecond rwClosureSecondPasses rwClosureEmergentCaptures timeBody timeValidate
             | _ -> ()
             finalResult
 
