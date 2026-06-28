@@ -170,6 +170,16 @@ let compileToCfg (m: HL.Module) : CfgIR.CoreModule =
     if trace then eprintfn "[cps] closureConvert done in %dms, coreToCfg start..." (t2-t1b)
     let cfg = CoreToCFG.convert core
     let t3 = sw.ElapsedMilliseconds
+    if t3 > 500L || System.Environment.GetEnvironmentVariable("JS_CPS_PRECFG_TIMING") = "1" then
+        eprintfn
+            "[cps-precfg] hlToCore=%dms coreUniquify=%dms closureConvert=%dms coreToCfg=%dms total=%dms functions=%d mainBlocks=%d"
+            (t1 - t0)
+            (t1b - t1)
+            (t2 - t1b)
+            (t3 - t2)
+            t3
+            cfg.Functions.Length
+            cfg.MainBlocks.Length
     if trace then eprintfn "[cps] coreToCfg done in %dms, %d functions to compile..." (t3-t2) cfg.Functions.Length
     cfg
 

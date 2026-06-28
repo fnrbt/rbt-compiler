@@ -19,6 +19,11 @@ open Js.IR.Ident
 module C = Js.IR.Core
 module FrameState = Js.IR.FrameState
 
+type private RefComparer<'T when 'T : not struct>() =
+    interface System.Collections.Generic.IEqualityComparer<'T> with
+        member _.Equals(x, y) = obj.ReferenceEquals(x, y)
+        member _.GetHashCode x = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode x
+
 let private traceCC = System.Environment.GetEnvironmentVariable("TRACE_CC") <> null
 let private traceCCTiming = System.Environment.GetEnvironmentVariable("TRACE_CC_TIMING") <> null
 let private ccTimingThresholdMs =
@@ -26,6 +31,17 @@ let private ccTimingThresholdMs =
     | true, ms when ms >= 0 -> ms
     | _ -> 50
 let private simpleEscapingSingletonCache = System.Collections.Generic.Dictionary<struct(Ident * C.Var list), C.FunDef>()
+let private termComparer = RefComparer<C.Term>()
+let private definedVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+let private freeVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+
+let private memoTermSet (cache: System.Collections.Generic.Dictionary<C.Term, Set<'T>>) (term: C.Term) compute =
+    match cache.TryGetValue term with
+    | true, result -> result
+    | false, _ ->
+        let result = compute()
+        cache.[term] <- result
+        result
 
 // ============================================================================
 // Fresh name generator
@@ -183,75 +199,77 @@ let private freeVarsStmt (s: C.Stmt) : Set<C.Var> * Set<C.Var> =
 
 /// Variables defined (via SLet) in a term — used for scope tracking in TSeqTerm.
 let rec private definedVarsTerm (t: C.Term) : Set<C.Var> =
-    match t with
-    | C.TSeq(stmts, term) ->
-        let stmtDefs = stmts |> List.fold (fun acc s ->
-            match s with C.SLet(v, _) -> Set.add v acc | _ -> acc) Set.empty
-        Set.union stmtDefs (definedVarsTerm term)
-    | C.TSeqTerm(t1, t2) -> Set.union (definedVarsTerm t1) (definedVarsTerm t2)
-    | C.TIfJsBool(_, t, e)
-    | C.TIfRawBool(_, t, e) -> Set.union (definedVarsTerm t) (definedVarsTerm e)
-    | C.TBlock body | C.TLoop body -> definedVarsTerm body
-    | C.TLetRec(funs, body) ->
-        let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
-        Set.union funcNames (definedVarsTerm body)
-    | C.TTry(body, exn, handler) ->
-        Set.add exn (Set.union (definedVarsTerm body) (definedVarsTerm handler))
-    | _ -> Set.empty
+    memoTermSet definedVarsTermCache t (fun () ->
+        match t with
+        | C.TSeq(stmts, term) ->
+            let stmtDefs = stmts |> List.fold (fun acc s ->
+                match s with C.SLet(v, _) -> Set.add v acc | _ -> acc) Set.empty
+            Set.union stmtDefs (definedVarsTerm term)
+        | C.TSeqTerm(t1, t2) -> Set.union (definedVarsTerm t1) (definedVarsTerm t2)
+        | C.TIfJsBool(_, t, e)
+        | C.TIfRawBool(_, t, e) -> Set.union (definedVarsTerm t) (definedVarsTerm e)
+        | C.TBlock body | C.TLoop body -> definedVarsTerm body
+        | C.TLetRec(funs, body) ->
+            let funcNames = funs |> List.map (fun f -> f.Name) |> Set.ofList
+            Set.union funcNames (definedVarsTerm body)
+        | C.TTry(body, exn, handler) ->
+            Set.add exn (Set.union (definedVarsTerm body) (definedVarsTerm handler))
+        | _ -> Set.empty)
 
 let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
-    match t with
-    | C.THalt e -> freeVarsExpr e
-    | C.TSeq(stmts, term) ->
-        let mutable free = Set.empty
-        let mutable bound = Set.empty
-        for s in stmts do
-            let (sfree, sdefined) = freeVarsStmt s
-            free <- Set.union free (Set.difference sfree bound)
-            bound <- Set.union bound sdefined
-        Set.union free (Set.difference (freeVarsTerm term) bound)
-    | C.TSeqTerm _ ->
-        // Iterative processing avoids quadratic recomputation of definedVarsTerm on
-        // long cons-shaped sequence chains.
-        let parts = ResizeArray<C.Term>()
-        let mutable cur = t
-        let mutable looping = true
-        while looping do
-            match cur with
-            | C.TSeqTerm(t1, t2) ->
-                parts.Add(t1)
-                cur <- t2
-            | _ ->
-                parts.Add(cur)
-                looping <- false
-        let mutable free = Set.empty
-        let mutable defined = Set.empty
-        for part in parts do
-            free <- Set.union free (Set.difference (freeVarsTerm part) defined)
-            defined <- Set.union defined (definedVarsTerm part)
-        free
-    | C.TIfJsBool(cond, thn, els)
-    | C.TIfRawBool(cond, thn, els) ->
-        Set.unionMany [freeVarsExpr cond; freeVarsTerm thn; freeVarsTerm els]
-    | C.TBlock body | C.TLoop body -> freeVarsTerm body
-    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-        vs |> List.fold (fun acc e -> Set.union acc (freeVarsExpr e)) Set.empty
-    | C.TLetRec(funs, body) ->
-        let funcNameIdents = funs |> List.map (fun f -> f.Name) |> Set.ofList
-        let bodyFree = freeVarsTerm body
-        let bodyDefined = definedVarsTerm body
-        let funsFree =
-            funs |> List.fold (fun acc (f: C.FunDef) ->
-                let paramBound = Set.ofList f.Params
-                let restBound = match f.Rest with Some r -> Set.singleton (r) | None -> Set.empty
-                let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
-                let fv = Set.difference (freeVarsTerm f.Body) localBound
-                Set.union acc fv) Set.empty
-        Set.union (Set.difference bodyFree funcNameIdents) (Set.difference funsFree bodyDefined)
-    | C.TTry(body, exnVar, handler) ->
-        Set.union (freeVarsTerm body) (Set.remove exnVar (freeVarsTerm handler))
-    | C.TAwait(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (freeVarsTerm k))
-    | C.TYield(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (freeVarsTerm k))
+    memoTermSet freeVarsTermCache t (fun () ->
+        match t with
+        | C.THalt e -> freeVarsExpr e
+        | C.TSeq(stmts, term) ->
+            let mutable free = Set.empty
+            let mutable bound = Set.empty
+            for s in stmts do
+                let (sfree, sdefined) = freeVarsStmt s
+                free <- Set.union free (Set.difference sfree bound)
+                bound <- Set.union bound sdefined
+            Set.union free (Set.difference (freeVarsTerm term) bound)
+        | C.TSeqTerm _ ->
+            // Iterative processing avoids quadratic recomputation of definedVarsTerm on
+            // long cons-shaped sequence chains.
+            let parts = ResizeArray<C.Term>()
+            let mutable cur = t
+            let mutable looping = true
+            while looping do
+                match cur with
+                | C.TSeqTerm(t1, t2) ->
+                    parts.Add(t1)
+                    cur <- t2
+                | _ ->
+                    parts.Add(cur)
+                    looping <- false
+            let mutable free = Set.empty
+            let mutable defined = Set.empty
+            for part in parts do
+                free <- Set.union free (Set.difference (freeVarsTerm part) defined)
+                defined <- Set.union defined (definedVarsTerm part)
+            free
+        | C.TIfJsBool(cond, thn, els)
+        | C.TIfRawBool(cond, thn, els) ->
+            Set.unionMany [freeVarsExpr cond; freeVarsTerm thn; freeVarsTerm els]
+        | C.TBlock body | C.TLoop body -> freeVarsTerm body
+        | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+            vs |> List.fold (fun acc e -> Set.union acc (freeVarsExpr e)) Set.empty
+        | C.TLetRec(funs, body) ->
+            let funcNameIdents = funs |> List.map (fun f -> f.Name) |> Set.ofList
+            let bodyFree = freeVarsTerm body
+            let bodyDefined = definedVarsTerm body
+            let funsFree =
+                funs |> List.fold (fun acc (f: C.FunDef) ->
+                    let paramBound = Set.ofList f.Params
+                    let restBound = match f.Rest with Some r -> Set.singleton (r) | None -> Set.empty
+                    let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
+                    let fv = Set.difference (freeVarsTerm f.Body) localBound
+                    Set.union acc fv) Set.empty
+            Set.union (Set.difference bodyFree funcNameIdents) (Set.difference funsFree bodyDefined)
+        | C.TTry(body, exnVar, handler) ->
+            Set.union (freeVarsTerm body) (Set.remove exnVar (freeVarsTerm handler))
+        | C.TAwait(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (freeVarsTerm k))
+        | C.TYield(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (freeVarsTerm k)))
 
 /// Compute free variables for each function in a TLetRec group.
 /// Do not filter out compiler-generated names here: closure conversion can
@@ -2047,6 +2065,8 @@ and private convertLetRec (ctx: RewriteCtx) (funs: C.FunDef list) (body: C.Term)
 
 let convert (m: C.Module) : C.Module =
     simpleEscapingSingletonCache.Clear()
+    definedVarsTermCache.Clear()
+    freeVarsTermCache.Clear()
     let gen = FreshGen()
     let ctx = {
         BoxedVars = Map.empty
