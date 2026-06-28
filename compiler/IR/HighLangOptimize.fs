@@ -995,7 +995,10 @@ let private traceTiming () =
 let private maxOptimizePasses () =
     match Int32.TryParse(Environment.GetEnvironmentVariable("JS_HL_OPT_MAX_PASSES")) with
     | true, n when n > 0 -> n
-    | _ -> 4
+    | _ ->
+        match Environment.GetEnvironmentVariable("JS_FCS_FAST_ITERATION") with
+        | "1" | "true" | "TRUE" -> 2
+        | _ -> 4
 
 let rec optimizeExpr expr =
     let go = optimizeExpr
