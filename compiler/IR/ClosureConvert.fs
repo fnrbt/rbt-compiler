@@ -26,6 +26,7 @@ type private RefComparer<'T when 'T : not struct>() =
 
 let private traceCC = System.Environment.GetEnvironmentVariable("TRACE_CC") <> null
 let private traceCCTiming = System.Environment.GetEnvironmentVariable("TRACE_CC_TIMING") <> null
+let private traceCCProgress = System.Environment.GetEnvironmentVariable("TRACE_CC_PROGRESS") <> null
 let private ccTimingThresholdMs =
     match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("TRACE_CC_TIMING_MS")) with
     | true, ms when ms >= 0 -> ms
@@ -1286,6 +1287,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         |> String.concat ", "
     let markCc phase detail =
         match ccSw with
+        | Some _ when not traceCCProgress -> ()
         | Some sw ->
             eprintfn
                 "[cc-progress] phase=%s elapsed=%dms funs=%d forced=%d sample=[%s]%s"
