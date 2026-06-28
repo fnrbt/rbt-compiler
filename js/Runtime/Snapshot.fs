@@ -180,6 +180,17 @@ let private computeSourceHash (repoRoot: string) : byte[] =
 let computeCurrentSourceHash (repoRoot: string) : byte[] =
     computeSourceHash repoRoot
 
+let private allowStaleSnapshotForFastIteration () =
+    match Environment.GetEnvironmentVariable("JS_SNAPSHOT_ALLOW_STALE") with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE"
+    | "on"
+    | "On"
+    | "ON" -> true
+    | _ -> false
+
 let private writeU32 (w: BinaryWriter) (v: uint32) = w.Write(v)
 let private writeU64 (w: BinaryWriter) (v: uint64) = w.Write(v)
 let private writeI64 (w: BinaryWriter) (v: int64) = w.Write(v)
@@ -685,7 +696,10 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
     let savedHash = readBytes r 32
     let currentHash = computeSourceHash repoRoot
     if not (System.Linq.Enumerable.SequenceEqual(savedHash, currentHash)) then
-        failwith "Snapshot stale: source files changed since save (sha256 mismatch)"
+        if allowStaleSnapshotForFastIteration () then
+            eprintfn "[snapshot] WARNING: loading stale snapshot because JS_SNAPSHOT_ALLOW_STALE=1"
+        else
+            failwith "Snapshot stale: source files changed since save (sha256 mismatch)"
     // JIT segments — map each saved segment at a fresh executable base, then
     // relocate embedded absolute JIT addresses through the saved relocation
     // table. The saved exec base remains only the coordinate system for
