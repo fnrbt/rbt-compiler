@@ -1388,7 +1388,6 @@ let withEnvVars (vars: (string * string option) list) (f: unit -> 'T) : 'T =
 
 let private baselineV4RegressionEnv =
     [ "JS_BASELINE_V4", Some "1"
-      "JS_BASELINE_USE_JSIR", Some "1"
       "JS_BASELINE_V4_FAIL_UNSUPPORTED", Some "1"
       "JS_RUNTEST_RESET_WORLD", Some "1" ]
 
@@ -5032,6 +5031,15 @@ let private mainInner (args: string[]) =
         let ast = Js.Lang.Parser.parse code
         let ir = Js.Compile.JsToHL.compileProgramToIR ast
         printfn "%s" (Js.IR.HighLang.prettyPrint ir.Main)
+        0
+    elif args.Length > 1 && args.[0] = "--print-hl-jsir" then
+        // Same as --print-hl but through the JsIR front-end (AST → JsIR → HL),
+        // for A2 differential front-end debugging.
+        let filePath = args.[1]
+        let code = System.IO.File.ReadAllText(filePath)
+        let ast = Js.Lang.Parser.parse code
+        let m = ast |> Js.Compile.JsAstToJsIR.compileProgram |> Js.Compile.JsIRToHL.compileProgram
+        printfn "%s" (Js.IR.HighLang.prettyPrint m.Main)
         0
     elif args.Length > 1 && args.[0] = "--compile" then
         // Compile-only mode: initialize JIT + compile file but don't run it

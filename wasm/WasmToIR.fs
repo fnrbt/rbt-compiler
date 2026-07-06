@@ -7,6 +7,9 @@ module Wasm = WasmEngine.Ast
 module HL = Js.IR.HighLang
 module Ident = Js.IR.Ident
 
+let private requireWasmHighLangModule context (module': HL.Module) =
+    { module' with Main = HL.requireWasmSemantics context module'.Main }
+
 // ============================================================================
 // Compile-Time Partial Evaluation
 // ============================================================================
@@ -560,7 +563,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             let arity = funcType.Params.Length
 
             let args, ctx1 = popN arity ctx
-            let callExpr = HL.Call(HL.Var funcName, ctx.MemBase :: args)
+            let callExpr = HL.WasmCall(HL.Var funcName, ctx.MemBase :: args)
 
             if funcType.Results.Length > 0 then
                 id, push ctx1 callExpr
@@ -576,7 +579,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
             let arity = funcType.Params.Length
 
             let args, ctx1 = popN arity ctx
-            let callExpr = HL.Call(HL.Var funcName, ctx.MemBase :: args)  // Include mem_base as first arg
+            let callExpr = HL.WasmCall(HL.Var funcName, ctx.MemBase :: args)  // Include mem_base as first arg
 
             if funcType.Results.Length > 0 then
                 id, push ctx1 callExpr
@@ -599,7 +602,7 @@ let rec translateInstr (ctx: Context) (instr: Wasm.Instr) : (HL.Expr -> HL.Expr)
         let addr = HL.Load(W64, HL.PtrAdd(ctx.FuncTable, offset))
 
         // Indirect call with mem_base as first arg
-        let callExpr = HL.Call(addr, ctx.MemBase :: args)
+        let callExpr = HL.WasmCall(addr, ctx.MemBase :: args)
 
         if funcType.Results.Length > 0 then
             id, push ctx2 callExpr
@@ -1089,7 +1092,7 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int
         match m.Start with
         | Some startIdx ->
             let args = memBase :: (testArgs |> List.map HL.Const)
-            HL.Return [HL.Call(HL.Var(Ident.gen (sprintf "__wasm_func_%d" startIdx)), args)]
+            HL.Return [HL.WasmCall(HL.Var(Ident.gen (sprintf "__wasm_func_%d" startIdx)), args)]
         | None ->
             // Find first exported function
             match m.Exports |> List.tryPick (fun e ->
@@ -1104,14 +1107,16 @@ let translateModuleWithArgs (m: Wasm.Module) (testArgs: int64 list) (memPtr: int
                         Ident.gen (sprintf "__wasm_func_%d" actualIdx)
                 // mem_base + test arguments
                 let args = memBase :: (testArgs |> List.map HL.Const)
-                HL.Return [HL.Call(HL.Var funcName, args)]
+                HL.Return [HL.WasmCall(HL.Var funcName, args)]
             | None -> HL.Return [HL.Const 0L]
 
     let allFuncs = importStubs @ funcs
-    if List.isEmpty allFuncs then
-        { Main = mainBody }
-    else
-        { Main = HL.LetRec(allFuncs, mainBody) }
+    let module' =
+        if List.isEmpty allFuncs then
+            { HL.Module.Main = mainBody }
+        else
+            { HL.Module.Main = HL.LetRec(allFuncs, mainBody) }
+    requireWasmHighLangModule "WASM frontend" module'
 
 /// Translate entire WASM module to HighLang module (no test args, memPtr = 0)
 let translateModule (m: Wasm.Module) : HL.Module =
@@ -1157,11 +1162,13 @@ let translateModuleCallable (m: Wasm.Module) (memPtr: int64) (argsPtr: int64) : 
                 [for i in 0..funcType.Params.Length-1 ->
                      HL.Load(W64, HL.Const(argsPtr + int64((i+1)*8)))]
             let args = memBase :: paramArgs
-            let call = HL.Return [HL.Call(HL.Var funcName, args)]
+            let call = HL.Return [HL.WasmCall(HL.Var funcName, args)]
             HL.IfRawBool(HL.Op(ICmp(W64, Eq), [funcIdxExpr; HL.Const (int64 exportedIdx)]),
                   call, elseExpr)
         ) (HL.Return [HL.Const 0L])
 
     let allFuncs = importStubs @ funcs
-    if List.isEmpty allFuncs then { Main = dispatch }
-    else { Main = HL.LetRec(allFuncs, dispatch) }
+    let module' =
+        if List.isEmpty allFuncs then { HL.Module.Main = dispatch }
+        else { HL.Module.Main = HL.LetRec(allFuncs, dispatch) }
+    requireWasmHighLangModule "WASM callable frontend" module'

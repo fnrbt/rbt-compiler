@@ -27,6 +27,9 @@ module HL = Js.IR.HighLang
 module QLang = Js.QuoteLang.Compile
 module FloatI = Js.QuoteLang.Float
 
+let private jsBuiltin name args =
+    HL.javaScriptBuiltin name args
+
 /// Markers module
 module QMarkers = Js.QuoteLang.QuoteLang
 
@@ -3254,6 +3257,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let dirtyCardMax = load64i (ctxAddr + dirtyCardMaxOffset)
             let freePtrAddr = ctxAddr + allocPtrOffset
             store64i freePtrAddr (youngToBase + 8L) |> ignore
+            store64i (ctxAddr + youngFromBaseOffset) youngToBase |> ignore
+            store64i (ctxAddr + youngToBaseOffset) youngFromBase |> ignore
+            store64i (ctxAddr + allocEndOffset) youngToEnd |> ignore
 
             let rec objectSizeAt (absPtr: int64) : int64 =
                 let header = int64 (load32i absPtr)
@@ -3291,6 +3297,21 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 elif tag = dynMapTag then dynMapSize
                 else (4L + slotCount * 4L + 7L) &&& ~~~7L
 
+            let rec isValidForwardableHeader (header: int64) : bool =
+                let tag = header &&& 0xFFL
+                let magic = (header >>> 8) &&& 0xFFL
+                let slotCount = (header >>> 16) &&& 0xFFFFL
+                header <> 0L
+                && (
+                    (tag = 0L && magic = 0x42L)
+                    || tag = 1L
+                    || ((tag = 2L || tag = 3L || tag = 4L || tag = 5L || tag = 8L) && (magic = 0x42L || magic = 0x43L))
+                    || tag = 6L
+                    || tag = fsharpAggregateTag
+                    || tag = fsharpByteArrayTag
+                    || tag = dynMapTag
+                    || (tag = forwardMarker && slotCount <> 0L))
+
             let rec forwardVal (heapBase: int64) (youngFromBase: int64) (youngFromEnd: int64) (freePtrAddr: int64) (youngToEnd: int64) (oldAllocPtrAddr: int64) (oldGenEnd: int64) (oldVal: int64) : int64 =
                 if oldVal = 0L || (oldVal &&& 7L) <> 0L then oldVal
                 else
@@ -3306,6 +3327,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 forwardVal heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd forwarded
                             else
                                 forwarded
+                        elif not (isValidForwardableHeader header) then
+                            oldVal
                         else
                             let objSize = objectSizeAt absPtr
                             let oldDest = load64i oldAllocPtrAddr
@@ -3694,9 +3717,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
 
             let freePtr = load64i freePtrAddr
             store64i freePtrAddr freePtr |> ignore
-            store64i (ctxAddr + youngFromBaseOffset) youngToBase |> ignore
-            store64i (ctxAddr + youngToBaseOffset) youngFromBase |> ignore
-            store64i (ctxAddr + allocEndOffset) (youngToBase + youngSize) |> ignore
+            store64i (ctxAddr + allocPtrOffset) freePtr |> ignore
             freePtr - youngToBase
     @>
     defineBuiltin "gc_collect_minor" quot.Raw
@@ -18633,7 +18654,7 @@ let createReflectHasBuiltin () : Builtin =
     {
         Name = "reflect_has"
         Parameters = [ "target"; "prop" ]
-        Body = HL.Builtin("js_in", [ HL.Var prop; HL.Var target ])
+        Body = jsBuiltin "js_in" [ HL.Var prop; HL.Var target ]
         Mode = None
     }
 
@@ -18646,7 +18667,7 @@ let createReflectSetBuiltin () : Builtin =
         Parameters = [ "target"; "prop"; "value" ]
         Body =
             HL.Seq(
-                HL.Builtin("obj_set_by_val", [ HL.Var target; HL.Var prop; HL.Var value ]),
+                jsBuiltin "obj_set_by_val" [ HL.Var target; HL.Var prop; HL.Var value ],
                 HL.Lit(HL.LInt(int64 jsTrue)))
         Mode = None
     }
@@ -18660,9 +18681,9 @@ let createReflectDefinePropertyBuiltin () : Builtin =
         Parameters = [ "target"; "prop"; "desc" ]
         Body =
             HL.Seq(
-                HL.Builtin(
-                    "js_object_define_property",
-                    [ HL.Lit(HL.LInt(int64 jsUndefined)); HL.Var target; HL.Var prop; HL.Var desc ]),
+                jsBuiltin
+                    "js_object_define_property"
+                    [ HL.Lit(HL.LInt(int64 jsUndefined)); HL.Var target; HL.Var prop; HL.Var desc ],
                 HL.Lit(HL.LInt(int64 jsTrue)))
         Mode = None
     }
@@ -18675,9 +18696,9 @@ let createReflectDeletePropertyBuiltin () : Builtin =
         Parameters = [ "target"; "prop" ]
         Body =
             HL.Seq(
-                HL.Builtin(
-                    "obj_set_by_val",
-                    [ HL.Var target; HL.Var prop; HL.Lit(HL.LInt Js.Value.Tagged.Tag.Reserved2) ]),
+                jsBuiltin
+                    "obj_set_by_val"
+                    [ HL.Var target; HL.Var prop; HL.Lit(HL.LInt Js.Value.Tagged.Tag.Reserved2) ],
                 HL.Lit(HL.LInt(int64 jsTrue)))
         Mode = None
     }
@@ -18690,7 +18711,7 @@ let createReflectSetPrototypeOfBuiltin () : Builtin =
         Parameters = [ "target"; "proto" ]
         Body =
             HL.Seq(
-                HL.Builtin("js_object_set_prototype_static", [ HL.Var target; HL.Var proto ]),
+                jsBuiltin "js_object_set_prototype_static" [ HL.Var target; HL.Var proto ],
                 HL.Lit(HL.LInt(int64 jsTrue)))
         Mode = None
     }
@@ -18701,9 +18722,9 @@ let createReflectIsExtensibleBuiltin () : Builtin =
         Name = "reflect_is_extensible"
         Parameters = [ "target" ]
         Body =
-            HL.Builtin(
-                "js_object_is_extensible",
-                [ HL.Lit(HL.LInt(int64 jsUndefined)); HL.Var target ])
+            jsBuiltin
+                "js_object_is_extensible"
+                [ HL.Lit(HL.LInt(int64 jsUndefined)); HL.Var target ]
         Mode = None
     }
 
@@ -18714,9 +18735,9 @@ let createReflectPreventExtensionsBuiltin () : Builtin =
         Parameters = [ "target" ]
         Body =
             HL.Seq(
-                HL.Builtin(
-                    "js_object_prevent_extensions",
-                    [ HL.Lit(HL.LInt(int64 jsUndefined)); HL.Var target ]),
+                jsBuiltin
+                    "js_object_prevent_extensions"
+                    [ HL.Lit(HL.LInt(int64 jsUndefined)); HL.Var target ],
                 HL.Lit(HL.LInt(int64 jsTrue)))
         Mode = None
     }
@@ -18862,7 +18883,7 @@ let createReflectConstructBuiltin () : Builtin =
     {
         Name = "reflect_construct"
         Parameters = [ "target"; "argsArray"; "newTarget" ]
-        Body = HL.Builtin("js_construct_apply", [ HL.Var target; HL.Var argsArray; HL.Var newTarget ])
+        Body = jsBuiltin "js_construct_apply" [ HL.Var target; HL.Var argsArray; HL.Var newTarget ]
         Mode = None
     }
 

@@ -1,7 +1,7 @@
 /// QuoteLang markers for the DOM command-ring native enqueue builtins.
 ///
 /// The GC-mode DOM shell calls these like it calls HostDom.*, but the compiler
-/// resolves them to native `HL.Builtin("dom_ring_*", …)` calls (see
+/// resolves them to native host-boundary builtin calls (see
 /// compiler/QuoteLang/Compile.fs) rather than managed delegates — so the enqueue
 /// stays in JIT code with no crossing. The builtins live in Js.Runtime.Builtins
 /// (createDomRing*Builtin) and operate on Js.QuoteLang.DomRingLayout.

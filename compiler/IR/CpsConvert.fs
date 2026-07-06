@@ -28,13 +28,35 @@ type CpsPrim =
     | CpsOp of Op
     | CpsJsOp of JsOp
     | CpsBuiltin of string
+    | CpsSemanticBuiltin of HighLang.SemanticBuiltinRef
     | CpsIntrinsic of Intrinsic
 
 let cpsPrimSemanticDomain = function
     | CpsOp _
     | CpsIntrinsic _ -> HighLang.MachineSemantics
     | CpsJsOp _ -> HighLang.JavaScriptSemantics
-    | CpsBuiltin name -> HighLang.builtinSemanticDomain name
+    | CpsBuiltin _ -> HighLang.UnknownSemantics
+    | CpsSemanticBuiltin builtin -> builtin.Domain
+
+let cpsPrimBuiltinName = function
+    | CpsBuiltin name -> Some name
+    | CpsSemanticBuiltin builtin -> Some builtin.Name
+    | _ -> None
+
+let primSemanticDomainMismatches context prim =
+    SemanticDomains.semanticDomainMismatchErrors
+        HighLang.builtinSemanticDomain
+        context
+        (Some "CPS")
+        (function CpsBuiltin name -> Some name | _ -> None)
+        (function CpsSemanticBuiltin builtin -> Some builtin | _ -> None)
+        prim
+
+let requirePrimSemanticDomain context prim =
+    match primSemanticDomainMismatches context prim with
+    | [] -> prim
+    | errors ->
+        failwithf "CPS semantic builtin validation failed for %s:\n%s" context (String.concat "\n" errors)
 
 /// CPS expressions (all tail position)
 type CpsExpr =
@@ -80,7 +102,11 @@ type CpsExpr =
     // Calls (no return; continuation is explicit)
     | CpsAppFun of func: Ident * args: CpsValue list * cont: Ident
     | CpsAppFunIndirect of addr: CpsValue * args: CpsValue list * cont: Ident
-    | CpsAppClosure of closure: CpsValue * args: CpsValue list * cont: Ident
+    | CpsAppJsFun of func: Ident * args: CpsValue list * cont: Ident
+    | CpsAppJsFunIndirect of addr: CpsValue * args: CpsValue list * cont: Ident
+    | CpsAppJsClosure of closure: CpsValue * args: CpsValue list * cont: Ident
+    | CpsAppInternalClosure of closure: CpsValue * args: CpsValue list * cont: Ident
+    | CpsAppFSharpClosure of closure: CpsValue * args: CpsValue list * cont: Ident
 
     // Exception handling (regions, not edges)
     | CpsPushCatch of handler: Ident * body: CpsExpr
@@ -132,6 +158,7 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
                       | CpsOp op -> sprintf "%A" op
                       | CpsJsOp op -> sprintf "%A" op
                       | CpsBuiltin n -> n
+                      | CpsSemanticBuiltin builtin -> sprintf "%s:%s" (HighLang.semanticDomainName builtin.Domain) builtin.Name
                       | CpsIntrinsic i -> sprintf "%A" i
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%slet %s = %s(%s)\n%s" indent (Ident.toLabel x) primStr argsStr (prettyExpr indent body)
@@ -207,8 +234,16 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%slet %s = env[%d]\n%s" indent (Ident.toLabel x) slot (prettyExpr indent body)
     | CpsAppFunIndirect(addr, args, k) ->
         sprintf "%scall_indirect %s(%s) -> %s" indent (prettyValue addr) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
-    | CpsAppClosure(clo, args, k) ->
-        sprintf "%sclosure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
+    | CpsAppJsFun(f, args, k) ->
+        sprintf "%sjs_call %s(%s) -> %s" indent (Ident.toLabel f) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
+    | CpsAppJsFunIndirect(addr, args, k) ->
+        sprintf "%sjs_call_indirect %s(%s) -> %s" indent (prettyValue addr) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
+    | CpsAppJsClosure(clo, args, k) ->
+        sprintf "%sjs_closure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
+    | CpsAppInternalClosure(clo, args, k) ->
+        sprintf "%sinternal_closure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
+    | CpsAppFSharpClosure(clo, args, k) ->
+        sprintf "%sfsharp_closure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
     | _ -> sprintf "%s<unhandled>" indent
 
 let prettyProgram (p: CpsProgram) : string =

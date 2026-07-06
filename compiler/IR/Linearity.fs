@@ -32,13 +32,50 @@ type LPrim =
     | LOp of Js.IR.Types.Op
     | LJsOp of Js.IR.Types.JsOp
     | LBuiltin of string
+    | LSemanticBuiltin of HighLang.SemanticBuiltinRef
     | LIntrinsic of Js.IR.Types.Intrinsic
 
 let lprimSemanticDomain = function
     | LOp _
     | LIntrinsic _ -> HighLang.MachineSemantics
     | LJsOp _ -> HighLang.JavaScriptSemantics
-    | LBuiltin name -> HighLang.builtinSemanticDomain name
+    | LBuiltin _ -> HighLang.UnknownSemantics
+    | LSemanticBuiltin builtin -> builtin.Domain
+
+let lprimBuiltinName = function
+    | LBuiltin name -> Some name
+    | LSemanticBuiltin builtin -> Some builtin.Name
+    | _ -> None
+
+let private semanticBuiltin domain name =
+    LSemanticBuiltin(HighLang.semanticBuiltinRef domain name)
+
+let private fsharpBuiltin name =
+    semanticBuiltin HighLang.FSharpSemantics name
+
+let private javaScriptBuiltin name =
+    semanticBuiltin HighLang.JavaScriptSemantics name
+
+let private runtimeBuiltin name =
+    semanticBuiltin HighLang.RuntimeSemantics name
+
+let (|BuiltinName|_|) prim =
+    lprimBuiltinName prim
+
+let lprimSemanticDomainMismatches context prim =
+    SemanticDomains.semanticDomainMismatchErrors
+        HighLang.builtinSemanticDomain
+        context
+        (Some "Linear")
+        (function LBuiltin name -> Some name | _ -> None)
+        (function LSemanticBuiltin builtin -> Some builtin | _ -> None)
+        prim
+
+let requireLPrimSemanticDomain context prim =
+    match lprimSemanticDomainMismatches context prim with
+    | [] -> prim
+    | errors ->
+        failwithf "Linear semantic builtin validation failed for %s:\n%s" context (String.concat "\n" errors)
 
 /// Linear CPS expressions
 type LExpr =
@@ -89,7 +126,11 @@ type LExpr =
     // Calls
     | LCall of var: Ident * func: Ident * args: LValue list * body: LExpr
     | LCallIndirect of var: Ident * addr: LValue * args: LValue list * body: LExpr
-    | LClosureCall of var: Ident * closure: LValue * args: LValue list * body: LExpr
+    | LJsCall of var: Ident * func: Ident * args: LValue list * body: LExpr
+    | LJsCallIndirect of var: Ident * addr: LValue * args: LValue list * body: LExpr
+    | LJsClosureCall of var: Ident * closure: LValue * args: LValue list * body: LExpr
+    | LInternalClosureCall of var: Ident * closure: LValue * args: LValue list * body: LExpr
+    | LFSharpClosureCall of var: Ident * closure: LValue * args: LValue list * body: LExpr
 
     // Exception handling
     | LPushCatch of handler: Ident * body: LExpr
@@ -271,7 +312,17 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
     | LCallIndirect(var, addr, args, body) ->
         Set.unionMany [freeValue addr; freeValues args; Set.remove var (freeVarsL body)]
 
-    | LClosureCall(var, closure, args, body) ->
+    | LJsCall(var, _, args, body) ->
+        Set.union (freeValues args) (Set.remove var (freeVarsL body))
+
+    | LJsCallIndirect(var, addr, args, body) ->
+        Set.unionMany [freeValue addr; freeValues args; Set.remove var (freeVarsL body)]
+
+    | LJsClosureCall(var, closure, args, body) ->
+        Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
+    | LInternalClosureCall(var, closure, args, body) ->
+        Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
+    | LFSharpClosureCall(var, closure, args, body) ->
         Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
 
     | LTry(body, catches, catchAll) ->
@@ -322,15 +373,12 @@ let private shouldTraceLinearFSharpAggregateOptimize () =
     | _ -> false
 
 let private isFSharpAggregateConstructorName name =
-    name = "fsharp_array_new"
-    || name.StartsWith("fsharp_array_new:", System.StringComparison.Ordinal)
-    || name = "fsharp_tuple_new"
-    || name.StartsWith("fsharp_tuple_new:", System.StringComparison.Ordinal)
-    || name = "fsharp_list_cons"
-    || name.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal)
-    || name = "fsharp_resize_array_new"
-    || name.StartsWith("fsharp_record_new:", System.StringComparison.Ordinal)
-    || name.StartsWith("fsharp_union_new:", System.StringComparison.Ordinal)
+    BuiltinMetadata.isFSharpLinearAggregateConstructorName name
+
+let private isFSharpAggregateConstructorPrim prim =
+    match lprimBuiltinName prim with
+    | Some name -> isFSharpAggregateConstructorName name
+    | None -> false
 
 type private FreshAggregateUsePlan = {
     SlotUses: Map<int64, int>
@@ -468,11 +516,27 @@ let rec private exprMentionsAliases aliases expr =
             Set.contains func aliases
             || many args
             || exprMentionsAliases (Set.remove var aliases) body
+        | LJsCall(var, func, args, body) ->
+            Set.contains func aliases
+            || many args
+            || exprMentionsAliases (Set.remove var aliases) body
         | LCallIndirect(var, addr, args, body) ->
             valueUsesAny aliases addr
             || many args
             || exprMentionsAliases (Set.remove var aliases) body
-        | LClosureCall(var, closure, args, body) ->
+        | LJsCallIndirect(var, addr, args, body) ->
+            valueUsesAny aliases addr
+            || many args
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LJsClosureCall(var, closure, args, body) ->
+            valueUsesAny aliases closure
+            || many args
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LInternalClosureCall(var, closure, args, body) ->
+            valueUsesAny aliases closure
+            || many args
+            || exprMentionsAliases (Set.remove var aliases) body
+        | LFSharpClosureCall(var, closure, args, body) ->
             valueUsesAny aliases closure
             || many args
             || exprMentionsAliases (Set.remove var aliases) body
@@ -499,31 +563,35 @@ let private tryConstNonNegativeSlot elems index =
 
 let private tryFreshAggregateProjectionSlot aliases elems prim args =
     match prim, args with
-    | LBuiltin "fsharp_list_head", [LVar aggregate] when Set.contains aggregate aliases ->
-        tryConstNonNegativeSlot elems 0L
-        |> Option.map (fun slot -> aggregate, slot)
-    | LBuiltin "fsharp_list_tail", [LVar aggregate] when Set.contains aggregate aliases ->
-        tryConstNonNegativeSlot elems 1L
-        |> Option.map (fun slot -> aggregate, slot)
-    | LBuiltin ("fsharp_union_tag" | "fsharp_private_union_tag"), [LVar aggregate] when Set.contains aggregate aliases ->
-        tryConstNonNegativeSlot elems 0L
-        |> Option.map (fun slot -> aggregate, slot)
-    | LBuiltin ("fsharp_compact_field_get" | "fsharp_compact_field_get_smi" | "fsharp_private_field_get_smi" | "fsharp_private_field_get_smi_unchecked" | "fsharp_private_immutable_field_get" | "fsharp_private_immutable_field_get_unchecked" | "fsharp_private_immutable_field_get_raw" | "fsharp_private_immutable_field_get_smi"), [LVar aggregate; LConst index]
-    | LBuiltin ("arr_get_index" | "fsharp_array_get_index" | "fsharp_array_get_index_raw" | "fsharp_array_get_index_raw_unchecked"), [LVar aggregate; LConst index] when Set.contains aggregate aliases ->
-        tryConstNonNegativeSlot elems index
-        |> Option.map (fun slot -> aggregate, slot)
-    | LBuiltin "fsharp_array_get_index_raw_known_length", [LVar aggregate; LConst index; LConst length]
-        when Set.contains aggregate aliases
-             && length = int64 (List.length elems) ->
-        tryConstNonNegativeSlot elems index
-        |> Option.map (fun slot -> aggregate, slot)
+    | BuiltinName name, [LVar aggregate] when Set.contains aggregate aliases ->
+        match BuiltinMetadata.tryFreshAggregateProjectionShape name with
+        | Some (BuiltinMetadata.FixedSlotProjection index) ->
+            tryConstNonNegativeSlot elems index
+            |> Option.map (fun slot -> aggregate, slot)
+        | _ ->
+            None
+    | BuiltinName name, [LVar aggregate; LConst index] when Set.contains aggregate aliases ->
+        match BuiltinMetadata.tryFreshAggregateProjectionShape name with
+        | Some BuiltinMetadata.IndexedSlotProjection ->
+            tryConstNonNegativeSlot elems index
+            |> Option.map (fun slot -> aggregate, slot)
+        | _ ->
+            None
+    | BuiltinName name, [LVar aggregate; LConst index; LConst length]
+        when Set.contains aggregate aliases ->
+        match BuiltinMetadata.tryFreshAggregateProjectionShape name with
+        | Some BuiltinMetadata.IndexedSlotWithKnownLengthProjection when length = int64 (List.length elems) ->
+            tryConstNonNegativeSlot elems index
+            |> Option.map (fun slot -> aggregate, slot)
+        | _ ->
+            None
     | _ ->
         None
 
 let private tryFreshAggregateLengthRead aliases prim args =
     match prim, args with
-    | LBuiltin "arr_len_smi", [LVar aggregate] when Set.contains aggregate aliases -> Some aggregate
-    | LBuiltin "fsharp_array_len_smi", [LVar aggregate] when Set.contains aggregate aliases -> Some aggregate
+    | BuiltinName name, [LVar aggregate] when Set.contains aggregate aliases && BuiltinMetadata.isFreshAggregateLengthReadBuiltinName name ->
+        Some aggregate
     | _ -> None
 
 let private aggregatePlanIsLinearSafe elems plan =
@@ -561,13 +629,13 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
     else
         let rec optExpr expr : LExpr * LinearFSharpAggregateStats =
             match expr with
-            | LLetPrim(var, LBuiltin ctorName, elems, body) when isFSharpAggregateConstructorName ctorName ->
+            | LLetPrim(var, prim, elems, body) when isFSharpAggregateConstructorPrim prim ->
                 match tryEliminateFreshAggregate var elems body with
                 | Some(body', stats) ->
                     body', { stats with ConstructorsRemoved = stats.ConstructorsRemoved + 1L }
                 | None ->
                     let body', stats = optExpr body
-                    LLetPrim(var, LBuiltin ctorName, elems, body'), stats
+                    LLetPrim(var, prim, elems, body'), stats
             | LLetVal(var, value, body) ->
                 let body', stats = optExpr body
                 LLetVal(var, value, body'), stats
@@ -653,12 +721,24 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             | LCall(var, func, args, body) ->
                 let body', stats = optExpr body
                 LCall(var, func, args, body'), stats
+            | LJsCall(var, func, args, body) ->
+                let body', stats = optExpr body
+                LJsCall(var, func, args, body'), stats
             | LCallIndirect(var, addr, args, body) ->
                 let body', stats = optExpr body
                 LCallIndirect(var, addr, args, body'), stats
-            | LClosureCall(var, closure, args, body) ->
+            | LJsCallIndirect(var, addr, args, body) ->
                 let body', stats = optExpr body
-                LClosureCall(var, closure, args, body'), stats
+                LJsCallIndirect(var, addr, args, body'), stats
+            | LJsClosureCall(var, closure, args, body) ->
+                let body', stats = optExpr body
+                LJsClosureCall(var, closure, args, body'), stats
+            | LInternalClosureCall(var, closure, args, body) ->
+                let body', stats = optExpr body
+                LInternalClosureCall(var, closure, args, body'), stats
+            | LFSharpClosureCall(var, closure, args, body) ->
+                let body', stats = optExpr body
+                LFSharpClosureCall(var, closure, args, body'), stats
             | LTry(body, catches, catchAll) ->
                 let body', bodyStats = optExpr body
                 let catches', catchStats =
@@ -777,10 +857,22 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 | LCall(var, func, args, body) ->
                     if Set.contains var aliases || Set.contains func aliases || valuesUseAny aliases args then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
+                | LJsCall(var, func, args, body) ->
+                    if Set.contains var aliases || Set.contains func aliases || valuesUseAny aliases args then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
                 | LCallIndirect(var, addr, args, body) ->
                     if Set.contains var aliases || valueUsesAny aliases addr || valuesUseAny aliases args then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
-                | LClosureCall(var, closure, args, body) ->
+                | LJsCallIndirect(var, addr, args, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases addr || valuesUseAny aliases args then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LJsClosureCall(var, closure, args, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases closure || valuesUseAny aliases args then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LInternalClosureCall(var, closure, args, body) ->
+                    if Set.contains var aliases || valueUsesAny aliases closure || valuesUseAny aliases args then None
+                    else tryAnalyzeFreshAggregate aliases elems plan body
+                | LFSharpClosureCall(var, closure, args, body) ->
                     if Set.contains var aliases || valueUsesAny aliases closure || valuesUseAny aliases args then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
                 | LLetCont _
@@ -892,9 +984,15 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 | LCallIndirect(var, addr, args, body) ->
                     let body', stats = rewriteFreshAggregateUses aliases elems body
                     LCallIndirect(var, addr, args, body'), stats
-                | LClosureCall(var, closure, args, body) ->
+                | LJsClosureCall(var, closure, args, body) ->
                     let body', stats = rewriteFreshAggregateUses aliases elems body
-                    LClosureCall(var, closure, args, body'), stats
+                    LJsClosureCall(var, closure, args, body'), stats
+                | LInternalClosureCall(var, closure, args, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LInternalClosureCall(var, closure, args, body'), stats
+                | LFSharpClosureCall(var, closure, args, body) ->
+                    let body', stats = rewriteFreshAggregateUses aliases elems body
+                    LFSharpClosureCall(var, closure, args, body'), stats
                 | _ ->
                     if exprMentionsAliases aliases expr then
                         failwith "unexpected escaping use while rewriting fresh F# aggregate"
@@ -1014,7 +1112,11 @@ let rec private linearInlineNodeCount expr =
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) ->
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) ->
         1 + linearInlineNodeCount body
     | LLetCont(_, _, _, contBody, body) ->
         1 + linearInlineNodeCount contBody + linearInlineNodeCount body
@@ -1060,7 +1162,11 @@ let rec private linearInlineHaltCount expr =
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) ->
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) ->
         linearInlineHaltCount body
     | LLetCont(_, _, _, contBody, body) ->
         linearInlineHaltCount contBody + linearInlineHaltCount body
@@ -1077,54 +1183,16 @@ let rec private linearInlineHaltCount expr =
     | LRethrow _ ->
         0
 
-let private isLinearInlinePureBuiltin =
-    function
-    | "arr_get_index"
-    | "fsharp_array_get_index"
-    | "fsharp_array_get_index_raw"
-    | "fsharp_array_get_index_raw_unchecked"
-    | "fsharp_byte_array_get_u8_raw"
-    | "fsharp_byte_array_get_u8_known_length"
-    | "fsharp_byte_array_get_u8_unchecked"
-    | "fsharp_byte_array_get_u16_be_unchecked"
-    | "fsharp_byte_array_get_u32_be_unchecked"
-    | "arr_len_smi"
-    | "fsharp_array_len_smi"
-    | "fsharp_byte_array_len_smi"
-    | "fsharp_list_head"
-    | "fsharp_list_tail"
-    | "fsharp_union_tag"
-    | "fsharp_private_union_tag"
-    | "fsharp_compact_field_get"
-    | "fsharp_compact_field_get_smi"
-    | "fsharp_private_immutable_field_get"
-    | "fsharp_private_immutable_field_get_smi"
-    | "fsharp_private_field_get_smi_unchecked"
-    | "fsharp_private_field_get_smi"
-    | "js_string_char_code_at"
-    | "js_string_length_value"
-    | "fsharp_string_char_code_at"
-    | "fsharp_string_char_code_at_unchecked"
-    | "fsharp_string_index_of_char"
-    | "fsharp_string_eq_lower_lit"
-    | "fsharp_string_eq_lit"
-    | "fsharp_string_eq_lit_value"
-    | "fsharp_string_starts_with"
-    | "fsharp_string_starts_with_lower_lit"
-    | "fsharp_string_ends_with"
-    | "fsharp_string_ends_with_lower_lit"
-    | "fsharp_string_length_value"
-    | "fsharp_string_length_unchecked_value"
-    | "str_eq" -> true
-    | name when name.StartsWith("fsharp_static_string_string_map_tryfind:", System.StringComparison.Ordinal) -> true
-    | _ -> false
+let private isLinearInlinePureBuiltin name =
+    BuiltinMetadata.isLinearInlinePureBuiltinName name
 
 let private isLinearInlinePurePrim =
     function
     | LOp _
     | LJsOp _
     | LIntrinsic _ -> true
-    | LBuiltin name -> isLinearInlinePureBuiltin name
+    | BuiltinName name -> isLinearInlinePureBuiltin name
+    | _ -> false
 
 let rec private linearInlineHasDisallowed allowEffects self expr =
     match expr with
@@ -1173,7 +1241,11 @@ let rec private linearInlineHasDisallowed allowEffects self expr =
     | LLetFuncAddr _
     | LLetAwait _
     | LCallIndirect _
-    | LClosureCall _
+    | LJsCall _
+    | LJsCallIndirect _
+    | LJsClosureCall _
+    | LInternalClosureCall _
+    | LFSharpClosureCall _
     | LTry _
     | LThrow _
     | LRethrow _ ->
@@ -1300,12 +1372,24 @@ let private freshenLinearInlineFunction params body =
         | LCall(v, func, args, body) ->
             let v' = freshLike v
             LCall(v', substCont contEnv func, args |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LJsCall(v, func, args, body) ->
+            let v' = freshLike v
+            LJsCall(v', substCont contEnv func, args |> List.map (substValue env), go (addId v v' env) contEnv body)
         | LCallIndirect(v, addr, args, body) ->
             let v' = freshLike v
             LCallIndirect(v', substValue env addr, args |> List.map (substValue env), go (addId v v' env) contEnv body)
-        | LClosureCall(v, closure, args, body) ->
+        | LJsCallIndirect(v, addr, args, body) ->
             let v' = freshLike v
-            LClosureCall(v', substValue env closure, args |> List.map (substValue env), go (addId v v' env) contEnv body)
+            LJsCallIndirect(v', substValue env addr, args |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LJsClosureCall(v, closure, args, body) ->
+            let v' = freshLike v
+            LJsClosureCall(v', substValue env closure, args |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LInternalClosureCall(v, closure, args, body) ->
+            let v' = freshLike v
+            LInternalClosureCall(v', substValue env closure, args |> List.map (substValue env), go (addId v v' env) contEnv body)
+        | LFSharpClosureCall(v, closure, args, body) ->
+            let v' = freshLike v
+            LFSharpClosureCall(v', substValue env closure, args |> List.map (substValue env), go (addId v v' env) contEnv body)
         | LIfJsBool(cond, thn, els) ->
             LIfJsBool(substValue env cond, go env contEnv thn, go env contEnv els)
         | LIfRawBool(cond, thn, els) ->
@@ -1369,8 +1453,12 @@ let private replaceLinearInlineHaltsWithCont cont expr =
         | LIfJsBool(cond, thn, els) -> LIfJsBool(cond, go thn, go els)
         | LIfRawBool(cond, thn, els) -> LIfRawBool(cond, go thn, go els)
         | LCall(v, func, args, body) -> LCall(v, func, args, go body)
+        | LJsCall(v, func, args, body) -> LJsCall(v, func, args, go body)
         | LCallIndirect(v, addr, args, body) -> LCallIndirect(v, addr, args, go body)
-        | LClosureCall(v, closure, args, body) -> LClosureCall(v, closure, args, go body)
+        | LJsCallIndirect(v, addr, args, body) -> LJsCallIndirect(v, addr, args, go body)
+        | LJsClosureCall(v, closure, args, body) -> LJsClosureCall(v, closure, args, go body)
+        | LInternalClosureCall(v, closure, args, body) -> LInternalClosureCall(v, closure, args, go body)
+        | LFSharpClosureCall(v, closure, args, body) -> LFSharpClosureCall(v, closure, args, go body)
         | LTry(body, catches, catchAll) ->
             LTry(
                 go body,
@@ -1441,7 +1529,11 @@ let private inlineLinearFunctionsOnce (contract: ProgramOptimizationContract) (p
             | LIfRawBool(cond, thn, els) ->
                 LIfRawBool(cond, rewriteExpr active thn, rewriteExpr active els)
             | LCallIndirect(v, addr, args, body) -> LCallIndirect(v, addr, args, rewriteExpr active body)
-            | LClosureCall(v, closure, args, body) -> LClosureCall(v, closure, args, rewriteExpr active body)
+            | LJsCall(v, func, args, body) -> LJsCall(v, func, args, rewriteExpr active body)
+            | LJsCallIndirect(v, addr, args, body) -> LJsCallIndirect(v, addr, args, rewriteExpr active body)
+            | LJsClosureCall(v, closure, args, body) -> LJsClosureCall(v, closure, args, rewriteExpr active body)
+            | LInternalClosureCall(v, closure, args, body) -> LInternalClosureCall(v, closure, args, rewriteExpr active body)
+            | LFSharpClosureCall(v, closure, args, body) -> LFSharpClosureCall(v, closure, args, rewriteExpr active body)
             | LTry(body, catches, catchAll) ->
                 LTry(
                     rewriteExpr active body,
@@ -1533,89 +1625,38 @@ let private bindCompactAliases source aliases state =
 let private clearCompactFieldFacts state =
     { state with Fields = Map.empty }
 
+let private isImmutableCompactFieldFactLabel label =
+    let immutableRef = BuiltinMetadata.fSharpCompactFieldFactKindLabel BuiltinMetadata.CompactImmutableFieldRef
+    let immutableSmi = BuiltinMetadata.fSharpCompactFieldFactKindLabel BuiltinMetadata.CompactImmutableFieldSmi
+    label = immutableRef || label = immutableSmi
+
 let private clearVolatileCompactFieldFacts state =
     { state with
         Fields =
             state.Fields
-            |> Map.filter (fun (_, _, kind) _ -> kind = "immut-ref" || kind = "immut-smi") }
+            |> Map.filter (fun (_, _, kind) _ -> isImmutableCompactFieldFactLabel kind) }
 
 let private compactFieldForwardPreservesFacts prim =
     match prim with
     | LOp _
     | LJsOp _
     | LIntrinsic _ -> true
-    | LBuiltin name ->
-        name = "arr_get_index"
-        || name = "fsharp_array_get_index"
-        || name = "fsharp_array_get_index_raw"
-        || name = "fsharp_array_get_index_raw_unchecked"
-        || name = "fsharp_byte_array_get_u8_raw"
-        || name = "fsharp_byte_array_get_u8_known_length"
-        || name = "fsharp_byte_array_get_u8_unchecked"
-        || name = "fsharp_byte_array_get_u16_be_unchecked"
-        || name = "fsharp_byte_array_get_u32_be_unchecked"
-        || name = "arr_len_smi"
-        || name = "fsharp_array_len_smi"
-        || name = "fsharp_byte_array_len_smi"
-        || name = "fsharp_list_head"
-        || name = "fsharp_list_tail"
-        || name = "fsharp_union_tag"
-        || name = "fsharp_private_union_tag"
-        || name = "fsharp_compact_field_get"
-        || name = "fsharp_compact_field_get_smi"
-        || name = "fsharp_private_field_get_smi_unchecked"
-        || name = "fsharp_private_field_get_smi"
-        || name = "fsharp_private_immutable_field_get"
-        || name = "fsharp_private_immutable_field_get_unchecked"
-        || name = "fsharp_private_immutable_field_get_raw"
-        || name = "fsharp_private_immutable_field_get_smi"
-        || name = "js_string_char_code_at"
-        || name = "js_string_length_value"
-        || name = "fsharp_string_char_code_at"
-        || name = "fsharp_string_char_code_at_unchecked"
-        || name = "fsharp_string_index_of_char"
-        || name = "fsharp_string_eq_lower_lit"
-        || name = "fsharp_string_eq_lit"
-        || name = "fsharp_string_eq_lit_value"
-        || name = "fsharp_string_starts_with"
-        || name = "fsharp_string_starts_with_lower_lit"
-        || name = "fsharp_string_ends_with"
-        || name = "fsharp_string_ends_with_lower_lit"
-        || name = "fsharp_string_length_value"
-        || name = "fsharp_string_length_unchecked_value"
-        || name.StartsWith("fsharp_static_string_string_map_tryfind:", System.StringComparison.Ordinal)
-        || name = "str_eq"
-
-let private compactFieldFactKind =
-    function
-    | "fsharp_compact_field_get_smi"
-    | "fsharp_private_field_get_smi_unchecked"
-    | "fsharp_private_field_get_smi"
-    | "fsharp_compact_field_set_smi"
-    | "fsharp_private_field_set_smi_unchecked"
-    | "fsharp_private_field_set_smi" -> Some "smi"
-    | "fsharp_private_field_set_unchecked" -> Some "ref"
-    | "fsharp_private_immutable_field_get_smi" -> Some "immut-smi"
-    | "fsharp_private_immutable_field_get"
-    | "fsharp_private_immutable_field_get_unchecked"
-    | "fsharp_private_immutable_field_get_raw" -> Some "immut-ref"
-    | "fsharp_compact_field_get" -> Some "ref"
-    | _ -> None
-
-let private compactFieldGetBuiltin =
-    function
-    | "fsharp_compact_field_get"
-    | "fsharp_compact_field_get_smi"
-    | "fsharp_private_field_get_smi_unchecked"
-    | "fsharp_private_field_get_smi"
-    | "fsharp_private_immutable_field_get"
-    | "fsharp_private_immutable_field_get_unchecked"
-    | "fsharp_private_immutable_field_get_raw"
-    | "fsharp_private_immutable_field_get_smi" -> true
+    | BuiltinName name ->
+        BuiltinMetadata.preservesCompactFieldFactsBuiltinName name
     | _ -> false
 
+let private compactFieldFactKind =
+    BuiltinMetadata.tryFSharpCompactFieldFactKind
+    >> Option.map BuiltinMetadata.fSharpCompactFieldFactKindLabel
+
+let private compactFieldGetBuiltin =
+    BuiltinMetadata.isFSharpCompactFieldGetBuiltinName
+
+let private compactFieldSetBuiltin =
+    BuiltinMetadata.isFSharpCompactFieldSetBuiltinName
+
 let private compactFieldFactKindIsImmutable kind =
-    kind = "immut-ref" || kind = "immut-smi"
+    isImmutableCompactFieldFactLabel kind
 
 let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
     if not (linearCompactFieldForwardEnabled()) then
@@ -1645,11 +1686,11 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
             | LLetDup(_, _, _, body)
             | LDrop(_, body) ->
                 willReadCompactFieldBeforeKill state root slot kind body
-            | LLetPrim(_, LBuiltin name, [LVar obj; LConst slot'], _) when compactFieldGetBuiltin name ->
+            | LLetPrim(_, BuiltinName name, [LVar obj; LConst slot'], _) when compactFieldGetBuiltin name ->
                 slot' = slot
                 && compactFieldRoot state obj = root
                 && (compactFieldFactKind name |> Option.defaultValue "ref") = kind
-            | LLetPrim(_, LBuiltin ("fsharp_compact_field_set_smi" | "fsharp_private_field_set_smi_unchecked" | "fsharp_private_field_set_smi" | "fsharp_private_field_set_unchecked"), [LVar obj; LConst slot'; _], body) ->
+            | LLetPrim(_, BuiltinName setBuiltin, [LVar obj; LConst slot'; _], body) when compactFieldSetBuiltin setBuiltin ->
                 if slot' = slot && compactFieldRoot state obj = root then
                     false
                 else
@@ -1658,7 +1699,11 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
                 willReadCompactFieldBeforeKill state root slot kind body
             | LCall(_, _, _, body)
             | LCallIndirect(_, _, _, body)
-            | LClosureCall(_, _, _, body) when compactFieldFactKindIsImmutable kind ->
+            | LJsCall(_, _, _, body)
+            | LJsCallIndirect(_, _, _, body)
+            | LJsClosureCall(_, _, _, body)
+            | LInternalClosureCall(_, _, _, body)
+            | LFSharpClosureCall(_, _, _, body) when compactFieldFactKindIsImmutable kind ->
                 willReadCompactFieldBeforeKill state root slot kind body
             | LIfJsBool(_, thn, els)
             | LIfRawBool(_, thn, els) when compactFieldFactKindIsImmutable kind ->
@@ -1666,7 +1711,11 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
                 || willReadCompactFieldBeforeKill state root slot kind els
             | LCall _
             | LCallIndirect _
-            | LClosureCall _
+            | LJsCall _
+            | LJsCallIndirect _
+            | LJsClosureCall _
+            | LInternalClosureCall _
+            | LFSharpClosureCall _
             | LIfJsBool _
             | LIfRawBool _ ->
                 false
@@ -1710,14 +1759,14 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
                 LLetDup(alias1, alias2, LVar source, rewrite state' body)
             | LLetDup(var1, var2, source, body) ->
                 LLetDup(var1, var2, source, rewrite state body)
-            | LLetPrim(var, LBuiltin (("fsharp_compact_field_set_smi" | "fsharp_private_field_set_smi_unchecked" | "fsharp_private_field_set_smi" | "fsharp_private_field_set_unchecked") as setBuiltin), [LVar obj; LConst slot; value], body) ->
+            | LLetPrim(var, (BuiltinName setBuiltin as prim), [LVar obj; LConst slot; value], body) when compactFieldSetBuiltin setBuiltin ->
                 let root = compactFieldRoot state obj
                 let kind = compactFieldFactKind setBuiltin |> Option.defaultValue "smi"
                 let key = (root, slot, kind)
                 match value with
                 | LConst _ ->
                     let fields = Map.add key value state.Fields
-                    LLetPrim(var, LBuiltin setBuiltin, [LVar obj; LConst slot; value], rewrite { state with Fields = fields } body)
+                    LLetPrim(var, prim, [LVar obj; LConst slot; value], rewrite { state with Fields = fields } body)
                 | LVar valueId when willReadCompactFieldBeforeKill state root slot kind body ->
                     let storeId = freshCopy "fieldStore_" valueId
                     let forwardId = freshCopy "fieldForward_" valueId
@@ -1729,13 +1778,13 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
                         LVar valueId,
                         LLetPrim(
                             var,
-                            LBuiltin setBuiltin,
+                            prim,
                             [LVar obj; LConst slot; LVar storeId],
                             rewrite { state with Fields = fields } body))
                 | LVar _ ->
                     let fields = Map.remove key state.Fields
-                    LLetPrim(var, LBuiltin setBuiltin, [LVar obj; LConst slot; value], rewrite { state with Fields = fields } body)
-            | LLetPrim(var, LBuiltin getBuiltin, [LVar obj; LConst slot], body) when compactFieldGetBuiltin getBuiltin ->
+                    LLetPrim(var, prim, [LVar obj; LConst slot; value], rewrite { state with Fields = fields } body)
+            | LLetPrim(var, BuiltinName getBuiltin, [LVar obj; LConst slot], body) when compactFieldGetBuiltin getBuiltin ->
                 let root = compactFieldRoot state obj
                 let kind = compactFieldFactKind getBuiltin |> Option.defaultValue "ref"
                 let key = (root, slot, kind)
@@ -1767,11 +1816,11 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
                         bumpDup()
                         LLetPrim(
                             loadId,
-                            LBuiltin getBuiltin,
+                            fsharpBuiltin getBuiltin,
                             [LVar obj; LConst slot],
                             LLetDup(var, cacheId, LVar loadId, rewrite { state with Fields = fields } body))
                     else
-                        LLetPrim(var, LBuiltin getBuiltin, [LVar obj; LConst slot], rewrite state body)
+                        LLetPrim(var, fsharpBuiltin getBuiltin, [LVar obj; LConst slot], rewrite state body)
             | LLetPrim(var, prim, args, body) ->
                 let state' =
                     if compactFieldForwardPreservesFacts prim then state
@@ -1819,6 +1868,12 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
                 LPopCatch(rewrite (clearCompactFieldFacts state) body)
             | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
                 LLetAwait(var, promise, asyncPromise, resumeCont, rewrite emptyCompactFieldForwardState resumeBody)
+            | LJsCall(var, func, args, body) ->
+                LJsCall(var, func, args, rewrite (clearCompactFieldFacts state) body)
+            | LJsCallIndirect(var, addr, args, body) ->
+                LJsCallIndirect(var, addr, args, rewrite (clearCompactFieldFacts state) body)
+            | LJsClosureCall(var, closure, args, body) ->
+                LJsClosureCall(var, closure, args, rewrite (clearVolatileCompactFieldFacts state) body)
             | LLetCont(name, pars, kind, contBody, body) ->
                 LLetCont(name, pars, kind, rewrite emptyCompactFieldForwardState contBody, rewrite (clearCompactFieldFacts state) body)
             | LIfJsBool(cond, thn, els)
@@ -1872,8 +1927,12 @@ let private optimizeLinearCompactFieldForwarding (prog: LProgram) =
                 LCall(var, func, args, rewrite (clearVolatileCompactFieldFacts state) body)
             | LCallIndirect(var, addr, args, body) ->
                 LCallIndirect(var, addr, args, rewrite (clearVolatileCompactFieldFacts state) body)
-            | LClosureCall(var, closure, args, body) ->
-                LClosureCall(var, closure, args, rewrite (clearVolatileCompactFieldFacts state) body)
+            | LJsClosureCall(var, closure, args, body) ->
+                LJsClosureCall(var, closure, args, rewrite (clearVolatileCompactFieldFacts state) body)
+            | LInternalClosureCall(var, closure, args, body) ->
+                LInternalClosureCall(var, closure, args, rewrite (clearVolatileCompactFieldFacts state) body)
+            | LFSharpClosureCall(var, closure, args, body) ->
+                LFSharpClosureCall(var, closure, args, rewrite (clearVolatileCompactFieldFacts state) body)
             | LTry(body, catches, catchAll) ->
                 LTry(
                     rewrite emptyCompactFieldForwardState body,
@@ -1984,7 +2043,11 @@ let private collectContLiveParamSets (prog: LProgram) =
         | LLetAwait(_, _, _, _, body)
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) -> walk body
+        | LJsCall(_, _, _, body)
+        | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body) -> walk body
         | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> walk thn; walk els
         | LTry(body, catches, catchAll) -> walk body; for (_, _, h) in catches do walk h; catchAll |> Option.iter walk
@@ -2037,17 +2100,20 @@ let private meaningfulValueUses (liveParams: Map<Ident, Ident list * Set<Ident>>
         | LIfJsBool(cond, thn, els)
         | LIfRawBool(cond, thn, els) -> Set.unionMany [valueVars cond; loop thn; loop els]
         | LCall(var, _, args, body) -> Set.union (valuesVars args) (Set.remove var (loop body))
+        | LJsCall(var, _, args, body) -> Set.union (valuesVars args) (Set.remove var (loop body))
         | LCallIndirect(var, addr, args, body) -> Set.unionMany [valueVars addr; valuesVars args; Set.remove var (loop body)]
-        | LClosureCall(var, closure, args, body) ->
+        | LJsCallIndirect(var, addr, args, body) -> Set.unionMany [valueVars addr; valuesVars args; Set.remove var (loop body)]
+        | LJsClosureCall(var, closure, args, body) ->
+            Set.unionMany [valueVars closure; valuesVars args; Set.remove var (loop body)]
+        | LInternalClosureCall(var, closure, args, body) ->
             let argUses =
                 match closure with
                 | LVar cont ->
                     match Map.tryFind cont liveParams with
                     | Some (pars, live) ->
-                        // Closure calls to lifted continuations carry an explicit thisArg
-                        // in args[0]. Escaping/lifted continuations also have an implicit
-                        // env param which is supplied by the closure object, not by args.
-                        // Therefore args[1] maps to params[1] when params[0] is env.
+                        // Internal closure calls carry user args only. Escaping/lifted
+                        // continuations may have an implicit env param supplied by the
+                        // closure object, so args[0] maps to params[1] when params[0] is env.
                         let callPars =
                             match pars with
                             | p :: rest when isEnvParam p -> rest
@@ -2055,15 +2121,15 @@ let private meaningfulValueUses (liveParams: Map<Ident, Ident list * Set<Ident>>
                         args
                         |> List.mapi (fun i a -> i, a)
                         |> List.choose (fun (i, a) ->
-                            if i = 0 then Some a
-                            else
-                                match List.tryItem (i - 1) callPars with
-                                | Some p when not (Set.contains p live) -> None
-                                | _ -> Some a)
+                            match List.tryItem i callPars with
+                            | Some p when not (Set.contains p live) -> None
+                            | _ -> Some a)
                         |> valuesVars
                     | None -> valuesVars args
                 | _ -> valuesVars args
             Set.unionMany [valueVars closure; argUses; Set.remove var (loop body)]
+        | LFSharpClosureCall(var, closure, args, body) ->
+            Set.unionMany [valueVars closure; valuesVars args; Set.remove var (loop body)]
         | LTry(body, catches, catchAll) ->
             Set.unionMany ([loop body] @ (catches |> List.map (fun (_, _, h) -> loop h)) @ [catchAll |> Option.map loop |> Option.defaultValue Set.empty])
         | LThrow(_, payload) -> valuesVars payload
@@ -2101,7 +2167,11 @@ let private tryFindClosureCaptureValuesInExpr (name: Ident) (e: LExpr) : LValue 
         | LLetAwait(_, _, _, _, body)
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) -> loop body
+        | LJsCall(_, _, _, body)
+        | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body) -> loop body
         | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> match loop thn with Some x -> Some x | None -> loop els
         | LTry(body, catches, catchAll) ->
@@ -2147,7 +2217,11 @@ let tryFindFunctionClosureCaptureValues (funcName: Ident) (prog: LProgram) : LVa
         | LLetAwait(_, _, _, _, body)
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) -> loop body
+        | LJsCall(_, _, _, body)
+        | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body) -> loop body
         | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> match loop thn with Some x -> Some x | None -> loop els
         | LTry(body, catches, catchAll) ->
@@ -2245,7 +2319,11 @@ let propagateLinearFrameOrigins (prog: LProgram) =
         | LLetAwait(_, _, _, _, body) -> walk contParams body
         | LCall(var, _, _, body)
         | LCallIndirect(var, _, _, body)
-        | LClosureCall(var, _, _, body) ->
+        | LJsCall(var, _, _, body)
+        | LJsCallIndirect(var, _, _, body)
+        | LJsClosureCall(var, _, _, body)
+        | LInternalClosureCall(var, _, _, body)
+        | LFSharpClosureCall(var, _, _, body) ->
             bindJsResult var ResultCall
             walk contParams body
         | LIfJsBool(_, thn, els)
@@ -2284,7 +2362,11 @@ let private collectLinearityEnvParams (prog: LProgram) =
         | LLetAwait(_, _, _, _, body)
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) -> walk acc body
+        | LJsCall(_, _, _, body)
+        | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body) -> walk acc body
         | LPushCatch(_, body)
         | LPopCatch body -> walk acc body
         | LLetCont(_, _, _, contBody, body) -> walk (walk acc body) contBody
@@ -2353,7 +2435,11 @@ let private envSlotsReadFrom (envIds: Set<Ident>) (e: LExpr) : int list =
         | LLetICGet(_, _, _, _, body)
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) ->
+        | LJsCall(_, _, _, body)
+        | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body) ->
             loop acc body
         | LPushCatch(_, body)
         | LPopCatch body ->
@@ -2403,7 +2489,11 @@ let rec private containsEnvGet (e: LExpr) : bool =
     | LLetICGet(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body)
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body)
     | LPushCatch(_, body)
     | LPopCatch body
     | LLetCont(_, _, _, _, body) -> containsEnvGet body
@@ -2448,7 +2538,11 @@ let private tryFindEnvId (expr: LExpr) : Ident option =
         | LLetAwait(_, _, _, _, body)
         | LCall(_, _, _, body)
         | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body) ->
+        | LJsCall(_, _, _, body)
+        | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body) ->
             work.Push(body)
         | LPushCatch(_, body)
         | LPopCatch body ->
@@ -2515,8 +2609,12 @@ let rec private exprUses names = function
     | LPushCatch(handler, body) -> Set.contains handler names || exprUses names body
     | LPopCatch body -> exprUses names body
     | LCall(_, f, args, body) -> Set.contains f names || List.exists (valueUses names) args || exprUses names body
+    | LJsCall(_, f, args, body) -> Set.contains f names || List.exists (valueUses names) args || exprUses names body
     | LCallIndirect(_, f, args, body) -> valueUses names f || List.exists (valueUses names) args || exprUses names body
-    | LClosureCall(_, f, args, body) -> valueUses names f || List.exists (valueUses names) args || exprUses names body
+    | LJsCallIndirect(_, f, args, body) -> valueUses names f || List.exists (valueUses names) args || exprUses names body
+    | LJsClosureCall(_, f, args, body)
+    | LInternalClosureCall(_, f, args, body)
+    | LFSharpClosureCall(_, f, args, body) -> valueUses names f || List.exists (valueUses names) args || exprUses names body
     | LIfJsBool(c, t, e)
     | LIfRawBool(c, t, e) -> valueUses names c || exprUses names t || exprUses names e
     | LTry(body, catches, catchAll) -> exprUses names body || (catches |> List.exists (fun (_, _, h) -> exprUses names h)) || (catchAll |> Option.exists (exprUses names))
@@ -2553,7 +2651,11 @@ let private tryPickOsrSearchChild visit = function
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) -> visit body
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) -> visit body
     | LIfJsBool(_, t, e)
     | LIfRawBool(_, t, e) -> visit t |> Option.orElseWith (fun () -> visit e)
     | LTry(body, catches, catchAll) ->
@@ -2590,7 +2692,11 @@ let private tryMapOsrSearchChild visit = function
     | LLetAwait(v, p, ap, k, body) -> visit body |> Option.map (fun body' -> LLetAwait(v, p, ap, k, body'))
     | LCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LCall(v, f, args, body'))
     | LCallIndirect(v, f, args, body) -> visit body |> Option.map (fun body' -> LCallIndirect(v, f, args, body'))
-    | LClosureCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LClosureCall(v, f, args, body'))
+    | LJsCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LJsCall(v, f, args, body'))
+    | LJsCallIndirect(v, f, args, body) -> visit body |> Option.map (fun body' -> LJsCallIndirect(v, f, args, body'))
+    | LJsClosureCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LJsClosureCall(v, f, args, body'))
+    | LInternalClosureCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LInternalClosureCall(v, f, args, body'))
+    | LFSharpClosureCall(v, f, args, body) -> visit body |> Option.map (fun body' -> LFSharpClosureCall(v, f, args, body'))
     | LIfJsBool(c, t, e) ->
         match visit t with
         | Some t' -> Some(LIfJsBool(c, t', e))
@@ -2647,7 +2753,11 @@ let private mapOsrChildrenWithDepth visit depth = function
     | LLetAwait(v, p, ap, k, body) -> LLetAwait(v, p, ap, k, visit depth body)
     | LCall(v, f, args, body) -> LCall(v, f, args, visit depth body)
     | LCallIndirect(v, f, args, body) -> LCallIndirect(v, f, args, visit depth body)
-    | LClosureCall(v, f, args, body) -> LClosureCall(v, f, args, visit depth body)
+    | LJsCall(v, f, args, body) -> LJsCall(v, f, args, visit depth body)
+    | LJsCallIndirect(v, f, args, body) -> LJsCallIndirect(v, f, args, visit depth body)
+    | LJsClosureCall(v, f, args, body) -> LJsClosureCall(v, f, args, visit depth body)
+    | LInternalClosureCall(v, f, args, body) -> LInternalClosureCall(v, f, args, visit depth body)
+    | LFSharpClosureCall(v, f, args, body) -> LFSharpClosureCall(v, f, args, visit depth body)
     | LIfJsBool(c, t, e) -> LIfJsBool(c, visit depth t, visit depth e)
     | LIfRawBool(c, t, e) -> LIfRawBool(c, visit depth t, visit depth e)
     | LTry(body, catches, catchAll) ->
@@ -2747,12 +2857,24 @@ let private freshenBinders expr =
         | LCall(v, func, args, body) ->
             let v' = freshLike v
             LCall(v', substCont contEnv func, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
+        | LJsCall(v, func, args, body) ->
+            let v' = freshLike v
+            LJsCall(v', substCont contEnv func, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
         | LCallIndirect(v, addr, args, body) ->
             let v' = freshLike v
             LCallIndirect(v', substValue env addr, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
-        | LClosureCall(v, closure, args, body) ->
+        | LJsCallIndirect(v, addr, args, body) ->
             let v' = freshLike v
-            LClosureCall(v', substValue env closure, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
+            LJsCallIndirect(v', substValue env addr, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
+        | LJsClosureCall(v, closure, args, body) ->
+            let v' = freshLike v
+            LJsClosureCall(v', substValue env closure, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
+        | LInternalClosureCall(v, closure, args, body) ->
+            let v' = freshLike v
+            LInternalClosureCall(v', substValue env closure, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
+        | LFSharpClosureCall(v, closure, args, body) ->
+            let v' = freshLike v
+            LFSharpClosureCall(v', substValue env closure, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
         | LIfJsBool(cond, thn, els) ->
             LIfJsBool(substValue env cond, go env contEnv thn, go env contEnv els)
         | LIfRawBool(cond, thn, els) ->
@@ -2798,7 +2920,11 @@ let private tryFindIdentWithOrigin targetOrigin expr =
         | LLetAwait(v, _, _, _, body)
         | LCall(v, _, _, body)
         | LCallIndirect(v, _, _, body)
-        | LClosureCall(v, _, _, body) ->
+        | LJsCall(v, _, _, body)
+        | LJsCallIndirect(v, _, _, body)
+        | LJsClosureCall(v, _, _, body)
+        | LInternalClosureCall(v, _, _, body)
+        | LFSharpClosureCall(v, _, _, body) ->
             matches v |> Option.orElseWith (fun () -> go body)
         | LLetDup(a, b, _, body) ->
             matches a |> Option.orElseWith (fun () -> matches b) |> Option.orElseWith (fun () -> go body)
@@ -2910,7 +3036,11 @@ let private substituteContParams (resumeValueParam: Ident) target expr =
         | LLetAwait(v, p, ap, k, body) -> LLetAwait(v, substValue subst p, ap, k, substExpr (Map.remove v subst) body)
         | LCall(v, f, args, body) -> LCall(v, f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
         | LCallIndirect(v, f, args, body) -> LCallIndirect(v, substValue subst f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
-        | LClosureCall(v, f, args, body) -> LClosureCall(v, substValue subst f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
+        | LJsCall(v, f, args, body) -> LJsCall(v, f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
+        | LJsCallIndirect(v, f, args, body) -> LJsCallIndirect(v, substValue subst f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
+        | LJsClosureCall(v, f, args, body) -> LJsClosureCall(v, substValue subst f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
+        | LInternalClosureCall(v, f, args, body) -> LInternalClosureCall(v, substValue subst f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
+        | LFSharpClosureCall(v, f, args, body) -> LFSharpClosureCall(v, substValue subst f, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
         | LIfJsBool(c, t, e) -> LIfJsBool(substValue subst c, substExpr subst t, substExpr subst e)
         | LIfRawBool(c, t, e) -> LIfRawBool(substValue subst c, substExpr subst t, substExpr subst e)
         | LTry(body, catches, catchAll) ->
@@ -2944,7 +3074,7 @@ let private findRejectedContinuationBody resumeValueParam rejectedContName prog 
 
 let private rewriteRejectedExceptionLoads resumeValueParam expr =
     let rec go = function
-        | LLetPrim(v, LBuiltin "load_exn_value", [], body) ->
+        | LLetPrim(v, BuiltinName "load_exn_value", [], body) ->
             LLetVal(v, LVar resumeValueParam, go body)
         | expr -> mapOsrChildren go expr
     go expr
@@ -2960,7 +3090,7 @@ let private enterRejectedContinuation resumeValueParam rejectedContName resumeBo
     let storeExnThenJump argCount =
         let storeTmp = osrFreshName "osrStoreExn"
         let args = List.init argCount (fun _ -> LConst 3L)
-        LLetPrim(storeTmp, LBuiltin "store_exn_value", [LVar resumeValueParam], LAppCont(rejectedContName, args))
+        LLetPrim(storeTmp, runtimeBuiltin "store_exn_value", [LVar resumeValueParam], LAppCont(rejectedContName, args))
 
     let rec go = function
         | LLetCont(name, pars, kind, contBody, body) when name = rejectedContName && not (exprUses (Set.ofList pars) contBody) ->
@@ -2987,7 +3117,9 @@ let private continuationRefs expr =
         | LLetFuncAddr(_, f, _) -> refs.Add f |> ignore
         | LLetAwait(_, _, _, resumeCont, _) -> refs.Add resumeCont |> ignore
         | LCall(_, f, _, _) -> refs.Add f |> ignore
-        | LClosureCall(_, LVar f, _, _) -> refs.Add f |> ignore
+        | LJsClosureCall(_, LVar f, _, _)
+        | LInternalClosureCall(_, LVar f, _, _)
+        | LFSharpClosureCall(_, LVar f, _, _) -> refs.Add f |> ignore
         | LAppCont(cont, _) -> refs.Add cont |> ignore
         | LPushCatch(handler, _) -> refs.Add handler |> ignore
         | _ -> ()
@@ -3221,11 +3353,27 @@ let private collectLinearContinuationRefFacts expr =
             markIdent func
             markValues args
             walk body
+        | LJsCall(_, func, args, body) ->
+            markIdent func
+            markValues args
+            walk body
         | LCallIndirect(_, addr, args, body) ->
             markValue addr
             markValues args
             walk body
-        | LClosureCall(_, closure, args, body) ->
+        | LJsCallIndirect(_, addr, args, body) ->
+            markValue addr
+            markValues args
+            walk body
+        | LJsClosureCall(_, closure, args, body) ->
+            markValue closure
+            markValues args
+            walk body
+        | LInternalClosureCall(_, closure, args, body) ->
+            markValue closure
+            markValues args
+            walk body
+        | LFSharpClosureCall(_, closure, args, body) ->
             markValue closure
             markValues args
             walk body
@@ -3338,11 +3486,27 @@ let rec private linearExprHasMeaningfulUse names expr =
             Set.contains func names
             || valuesUseAny names args
             || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LJsCall(var, func, args, body) ->
+            Set.contains func names
+            || valuesUseAny names args
+            || linearExprHasMeaningfulUse (Set.remove var names) body
         | LCallIndirect(var, addr, args, body) ->
             valueUsesAny names addr
             || valuesUseAny names args
             || linearExprHasMeaningfulUse (Set.remove var names) body
-        | LClosureCall(var, closure, args, body) ->
+        | LJsCallIndirect(var, addr, args, body) ->
+            valueUsesAny names addr
+            || valuesUseAny names args
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LJsClosureCall(var, closure, args, body) ->
+            valueUsesAny names closure
+            || valuesUseAny names args
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LInternalClosureCall(var, closure, args, body) ->
+            valueUsesAny names closure
+            || valuesUseAny names args
+            || linearExprHasMeaningfulUse (Set.remove var names) body
+        | LFSharpClosureCall(var, closure, args, body) ->
             valueUsesAny names closure
             || valuesUseAny names args
             || linearExprHasMeaningfulUse (Set.remove var names) body
@@ -3461,8 +3625,16 @@ let private removeLinearParamDrops removed expr =
                 LCall(var, func, args, go (removeBound var names) body)
             | LCallIndirect(var, addr, args, body) ->
                 LCallIndirect(var, addr, args, go (removeBound var names) body)
-            | LClosureCall(var, closure, args, body) ->
-                LClosureCall(var, closure, args, go (removeBound var names) body)
+            | LJsCall(var, func, args, body) ->
+                LJsCall(var, func, args, go (removeBound var names) body)
+            | LJsCallIndirect(var, addr, args, body) ->
+                LJsCallIndirect(var, addr, args, go (removeBound var names) body)
+            | LJsClosureCall(var, closure, args, body) ->
+                LJsClosureCall(var, closure, args, go (removeBound var names) body)
+            | LInternalClosureCall(var, closure, args, body) ->
+                LInternalClosureCall(var, closure, args, go (removeBound var names) body)
+            | LFSharpClosureCall(var, closure, args, body) ->
+                LFSharpClosureCall(var, closure, args, go (removeBound var names) body)
             | LTry(body, catches, catchAll) ->
                 LTry(
                     go names body,
@@ -3569,7 +3741,11 @@ let private retargetLinearContinuationApps name pars target targetArgs expr =
         | LLetAwait(v, promise, asyncPromise, resumeCont, body) -> LLetAwait(v, promise, asyncPromise, resumeCont, go body)
         | LCall(v, func, args, body) -> LCall(v, func, args, go body)
         | LCallIndirect(v, addr, args, body) -> LCallIndirect(v, addr, args, go body)
-        | LClosureCall(v, closure, args, body) -> LClosureCall(v, closure, args, go body)
+        | LJsCall(v, func, args, body) -> LJsCall(v, func, args, go body)
+        | LJsCallIndirect(v, addr, args, body) -> LJsCallIndirect(v, addr, args, go body)
+        | LJsClosureCall(v, closure, args, body) -> LJsClosureCall(v, closure, args, go body)
+        | LInternalClosureCall(v, closure, args, body) -> LInternalClosureCall(v, closure, args, go body)
+        | LFSharpClosureCall(v, closure, args, body) -> LFSharpClosureCall(v, closure, args, go body)
         | LLetCont(n, ps, kind, contBody, body) ->
             LLetCont(n, ps, kind, go contBody, go body)
         | LIfJsBool(cond, thn, els) ->
@@ -3783,7 +3959,11 @@ let optimizeLinearPredicateBranchesWithStats (prog: LProgram) : LProgram * Linea
             | LLetAwait(var, promise, asyncPromise, resumeCont, body) -> LLetAwait(var, promise, asyncPromise, resumeCont, go body)
             | LCall(var, func, args, body) -> LCall(var, func, args, go body)
             | LCallIndirect(var, addr, args, body) -> LCallIndirect(var, addr, args, go body)
-            | LClosureCall(var, closure, args, body) -> LClosureCall(var, closure, args, go body)
+            | LJsCall(var, func, args, body) -> LJsCall(var, func, args, go body)
+            | LJsCallIndirect(var, addr, args, body) -> LJsCallIndirect(var, addr, args, go body)
+            | LJsClosureCall(var, closure, args, body) -> LJsClosureCall(var, closure, args, go body)
+            | LInternalClosureCall(var, closure, args, body) -> LInternalClosureCall(var, closure, args, go body)
+            | LFSharpClosureCall(var, closure, args, body) -> LFSharpClosureCall(var, closure, args, go body)
             | LLetCont(name, pars, kind, contBody, body) ->
                 LLetCont(name, pars, kind, go contBody, go body)
             | LIfJsBool(cond, thn, els) ->
@@ -3828,7 +4008,12 @@ let private shouldTraceLinearLoopInvariantHoist () =
 
 let private isHoistableLoopInvariantPrim =
     function
-    | LBuiltin ("fsharp_string_length_unchecked_value" | "fsharp_string_length_value" | "js_string_length_value") -> true
+    | BuiltinName name ->
+        match BuiltinMetadata.tryFSharpStringScalarAccessBuiltinName name,
+              BuiltinMetadata.tryJavaScriptStringScalarAccessBuiltinName name with
+        | Some(BuiltinMetadata.StringLengthValue _), _
+        | _, Some BuiltinMetadata.JsStringLengthValue -> true
+        | _ -> false
     | _ -> false
 
 let private lvalueMentionsAny (blocked: Set<Ident>) =
@@ -3903,7 +4088,11 @@ let optimizeLinearLoopInvariantHoistsWithStats (prog: LProgram) : LProgram * Lin
             | LLetAwait(var, promise, asyncPromise, resumeCont, body) -> LLetAwait(var, promise, asyncPromise, resumeCont, go body)
             | LCall(var, func, args, body) -> LCall(var, func, args, go body)
             | LCallIndirect(var, addr, args, body) -> LCallIndirect(var, addr, args, go body)
-            | LClosureCall(var, closure, args, body) -> LClosureCall(var, closure, args, go body)
+            | LJsCall(var, func, args, body) -> LJsCall(var, func, args, go body)
+            | LJsCallIndirect(var, addr, args, body) -> LJsCallIndirect(var, addr, args, go body)
+            | LJsClosureCall(var, closure, args, body) -> LJsClosureCall(var, closure, args, go body)
+            | LInternalClosureCall(var, closure, args, body) -> LInternalClosureCall(var, closure, args, go body)
+            | LFSharpClosureCall(var, closure, args, body) -> LFSharpClosureCall(var, closure, args, go body)
             | LIfJsBool(cond, thn, els) ->
                 LIfJsBool(cond, go thn, go els)
             | LIfRawBool(cond, thn, els) ->
@@ -3979,7 +4168,7 @@ let private inlineExternalOneShotContinuationApps (oneShotDefs: Map<Ident, Ident
 
 let private rewriteClosureCallsThroughFnApply expr =
     let rec go = function
-        | LClosureCall(var, closure, args, body) ->
+        | LJsClosureCall(var, closure, args, body) ->
             let thisArg, callArgs =
                 match args with
                 | thisArg :: callArgs -> thisArg, callArgs
@@ -3988,7 +4177,7 @@ let private rewriteClosureCallsThroughFnApply expr =
             LLetJsNewArray(
                 argsArray,
                 callArgs,
-                LLetPrim(var, LBuiltin "fn_apply", [closure; thisArg; LVar argsArray], go body))
+                LLetPrim(var, javaScriptBuiltin "fn_apply", [closure; thisArg; LVar argsArray], go body))
         | expr -> mapOsrChildren go expr
     go expr
 
@@ -4053,8 +4242,16 @@ let private substituteFreeValue target replacement expr =
             LCall(v, f, args |> List.map substValue, if v = target then body else go body)
         | LCallIndirect(v, f, args, body) ->
             LCallIndirect(v, substValue f, args |> List.map substValue, if v = target then body else go body)
-        | LClosureCall(v, closure, args, body) ->
-            LClosureCall(v, substValue closure, args |> List.map substValue, if v = target then body else go body)
+        | LJsCall(v, f, args, body) ->
+            LJsCall(v, f, args |> List.map substValue, if v = target then body else go body)
+        | LJsCallIndirect(v, f, args, body) ->
+            LJsCallIndirect(v, substValue f, args |> List.map substValue, if v = target then body else go body)
+        | LJsClosureCall(v, closure, args, body) ->
+            LJsClosureCall(v, substValue closure, args |> List.map substValue, if v = target then body else go body)
+        | LInternalClosureCall(v, closure, args, body) ->
+            LInternalClosureCall(v, substValue closure, args |> List.map substValue, if v = target then body else go body)
+        | LFSharpClosureCall(v, closure, args, body) ->
+            LFSharpClosureCall(v, substValue closure, args |> List.map substValue, if v = target then body else go body)
         | LIfJsBool(cond, thn, els) ->
             LIfJsBool(substValue cond, go thn, go els)
         | LIfRawBool(cond, thn, els) ->
@@ -4145,8 +4342,8 @@ let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LP
             | None -> expr, false
 
     and rewriteAsyncResolve = function
-        | LLetPrim(_, LBuiltin "promise_resolve_any", [_asyncPromise; value], LHalt _) -> LHalt value
-        | LLetPrim(tmp, LBuiltin "promise_resolve_any", [_asyncPromise; value], LDrop(dropVar, LHalt _)) when tmp = dropVar -> LHalt value
+        | LLetPrim(_, BuiltinName "promise_resolve_any", [_asyncPromise; value], LHalt _) -> LHalt value
+        | LLetPrim(tmp, BuiltinName "promise_resolve_any", [_asyncPromise; value], LDrop(dropVar, LHalt _)) when tmp = dropVar -> LHalt value
         | LThrow(_, value :: _) ->
             let arr = osrFreshName "osrThrow"
             LLetJsNewArray(arr, [LConst throwMarkerBits; value], LHalt(LVar arr))
@@ -4227,7 +4424,7 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
             let globalObj = osrFreshName "osrAwaitDebugGlobal"
             LLetPrim(
                 globalObj,
-                LBuiltin "load_global_this",
+                javaScriptBuiltin "load_global_this",
                 [],
                 LJsPropSet(
                     LVar globalObj,
@@ -4249,28 +4446,28 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
                 [LVar value],
                 LLetPrim(
                     rejectTmp,
-                    LBuiltin "fn_apply",
+                    javaScriptBuiltin "fn_apply",
                         [LVar rejectFn; LConst Js.IR.Types.Tag.Undefined; LVar argsArray],
                         LHalt(LVar asyncPromise)))
         | None ->
             LThrow(0, [LVar value])
 
     let resolveOuterAsync result asyncPromise value body =
-        LLetPrim(result, LBuiltin "promise_resolve_any", [LVar asyncPromise; value], body)
+        LLetPrim(result, javaScriptBuiltin "promise_resolve_any", [LVar asyncPromise; value], body)
 
     let rewriteFulfilledAsyncResolveCalls asyncResolve asyncPromise expr =
         match asyncResolve with
         | None -> expr
         | Some resolveFn ->
             let rec go = function
-                | LClosureCall(v, LVar fn, args, body) when fn = resolveFn ->
+                | LInternalClosureCall(v, LVar fn, args, body) when fn = resolveFn ->
                     match args with
                     | [_; value] ->
                         resolveOuterAsync v asyncPromise value (go body)
                     | [value] ->
                         resolveOuterAsync v asyncPromise value (go body)
                     | _ ->
-                        LClosureCall(v, LVar fn, args, go body)
+                        LInternalClosureCall(v, LVar fn, args, go body)
                 | expr -> mapOsrChildren go expr
             go expr
 
@@ -4346,11 +4543,11 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
                 let value = osrFreshName "osrAwaitValue"
                 LLetPrim(
                     state,
-                    LBuiltin "promise_get_state_any",
+                    javaScriptBuiltin "promise_get_state_any",
                     [promise],
                     LLetPrim(
                         value,
-                        LBuiltin "promise_get_value_any",
+                        javaScriptBuiltin "promise_get_value_any",
                         [promise],
                         bindValueAndResume (LVar state) (LVar value)))
             let reactionOutcome =
@@ -4542,8 +4739,16 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
             LCall(v, f, args, mapExpr (addVisibleFrameOrigin visible v) body)
         | LCallIndirect(v, addr, args, body) ->
             LCallIndirect(v, addr, args, mapExpr (addVisibleFrameOrigin visible v) body)
-        | LClosureCall(v, closure, args, body) ->
-            LClosureCall(v, closure, args, mapExpr (addVisibleFrameOrigin visible v) body)
+        | LJsCall(v, f, args, body) ->
+            LJsCall(v, f, args, mapExpr (addVisibleFrameOrigin visible v) body)
+        | LJsCallIndirect(v, addr, args, body) ->
+            LJsCallIndirect(v, addr, args, mapExpr (addVisibleFrameOrigin visible v) body)
+        | LJsClosureCall(v, closure, args, body) ->
+            LJsClosureCall(v, closure, args, mapExpr (addVisibleFrameOrigin visible v) body)
+        | LInternalClosureCall(v, closure, args, body) ->
+            LInternalClosureCall(v, closure, args, mapExpr (addVisibleFrameOrigin visible v) body)
+        | LFSharpClosureCall(v, closure, args, body) ->
+            LFSharpClosureCall(v, closure, args, mapExpr (addVisibleFrameOrigin visible v) body)
         | LLetCont(n, ps, k, cb, body) ->
             LLetCont(n, ps, k, mapExpr (addVisibleFrameOrigins ps visible) cb, mapExpr visible body)
         | LJsPropSet(o, p, v, body) ->
@@ -4680,8 +4885,16 @@ let rewriteAwaitResumeBoxCaptures (prog: LProgram) : LProgram =
                     wrapReloads args (LCall(v, f, args, reload body))
                 | LCallIndirect(v, f, args, body) ->
                     wrapReloads (f :: args) (LCallIndirect(v, f, args, reload body))
-                | LClosureCall(v, closure, args, body) ->
-                    wrapReloads (closure :: args) (LClosureCall(v, closure, args, reload body))
+                | LJsCall(v, f, args, body) ->
+                    wrapReloads args (LJsCall(v, f, args, reload body))
+                | LJsCallIndirect(v, f, args, body) ->
+                    wrapReloads (f :: args) (LJsCallIndirect(v, f, args, reload body))
+                | LJsClosureCall(v, closure, args, body) ->
+                    wrapReloads (closure :: args) (LJsClosureCall(v, closure, args, reload body))
+                | LInternalClosureCall(v, closure, args, body) ->
+                    wrapReloads (closure :: args) (LInternalClosureCall(v, closure, args, reload body))
+                | LFSharpClosureCall(v, closure, args, body) ->
+                    wrapReloads (closure :: args) (LFSharpClosureCall(v, closure, args, reload body))
                 | LIfJsBool(cond, thn, els) ->
                     wrapReloads [cond] (LIfJsBool(cond, reload thn, reload els))
                 | LIfRawBool(cond, thn, els) ->
@@ -4940,7 +5153,11 @@ let collectAwaitResumeInfos (prog: LProgram) : AwaitResumeInfo list =
         | LLetAwait(v, _, _, _, body)
         | LCall(v, _, _, body)
         | LCallIndirect(v, _, _, body)
-        | LClosureCall(v, _, _, body) ->
+        | LJsCall(v, _, _, body)
+        | LJsCallIndirect(v, _, _, body)
+        | LJsClosureCall(v, _, _, body)
+        | LInternalClosureCall(v, _, _, body)
+        | LFSharpClosureCall(v, _, _, body) ->
             walk enclosing (addVisibleFrameOrigin visible v) body
         | LPushCatch(_, body)
         | LPopCatch body ->
@@ -5056,7 +5273,18 @@ let countUses (e: CpsExpr) : System.Collections.Generic.Dictionary<Ident, int> =
         | CpsAppFunIndirect(addr, args, _) ->
             countValue addr
             countValues args
-        | CpsAppClosure(closure, args, _) ->
+        | CpsAppJsFun(_, args, _) ->
+            countValues args
+        | CpsAppJsFunIndirect(addr, args, _) ->
+            countValue addr
+            countValues args
+        | CpsAppJsClosure(closure, args, _) ->
+            countValue closure
+            countValues args
+        | CpsAppInternalClosure(closure, args, _) ->
+            countValue closure
+            countValues args
+        | CpsAppFSharpClosure(closure, args, _) ->
             countValue closure
             countValues args
         | CpsLetCont(_, _, _, contBody, body) ->
@@ -5115,6 +5343,13 @@ type private LinearizeWorkItem = {
 
 /// Get a copy of a variable (consumes one copy, mutates ctx.Copies)
 let getCopy (ctx: LinearCtx) (var: Ident) : Ident =
+    match System.Environment.GetEnvironmentVariable("JS_LINEARITY_TRACE_CONSUME") with
+    | null | "" -> ()
+    | prefix when (Ident.toLabel var).StartsWith(prefix) ->
+        eprintfn "[consume] %s remaining=%d\n%s" (Ident.toLabel var)
+            (match ctx.Copies.TryGetValue(var) with true, l -> l.Length | _ -> -1)
+            (System.Diagnostics.StackTrace(1, true).ToString().Split('\n') |> Array.truncate 6 |> String.concat "\n")
+    | _ -> ()
     match ctx.Copies.TryGetValue(var) with
     | true, (copy :: rest) ->
         ctx.Copies.[var] <- rest
@@ -5137,10 +5372,13 @@ let linearizeValues (ctx: LinearCtx) (vs: CpsValue list) : LValue list =
 
 /// Convert CpsPrim to LPrim
 let linearizePrim (p: CpsPrim) : LPrim =
+    let p = CpsConvert.requirePrimSemanticDomain "linearizePrim" p
     match p with
     | CpsOp op -> LOp op
     | CpsJsOp op -> LJsOp op
-    | CpsBuiltin name -> LBuiltin name
+    | CpsBuiltin name ->
+        failwithf "Linearization requires explicit CpsSemanticBuiltin nodes; found legacy builtin '%s'" name
+    | CpsSemanticBuiltin builtin -> LSemanticBuiltin builtin
     | CpsIntrinsic intr -> LIntrinsic intr
 
 /// Linearize an expression (iterative for sequential cases, stack-safe)
@@ -5360,11 +5598,30 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
             let largs = linearizeValues curCtx args
             let tmp = curCtx.Fresh.Fresh "calli"
             item.Cont (applyStack (LCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))) curStack)
-        | CpsAppClosure(closure, args, cont) ->
+        | CpsAppJsFun(func, args, cont) ->
+            let largs = linearizeValues curCtx args
+            let tmp = curCtx.Fresh.Fresh "js_call"
+            item.Cont (applyStack (LJsCall(tmp, func, largs, LAppCont(cont, [LVar tmp]))) curStack)
+        | CpsAppJsFunIndirect(addr, args, cont) ->
+            let laddr = linearizeValue curCtx addr
+            let largs = linearizeValues curCtx args
+            let tmp = curCtx.Fresh.Fresh "js_calli"
+            item.Cont (applyStack (LJsCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))) curStack)
+        | CpsAppJsClosure(closure, args, cont) ->
+            let lclosure = linearizeValue curCtx closure
+            let largs = linearizeValues curCtx args
+            let tmp = curCtx.Fresh.Fresh "js_clo"
+            item.Cont (applyStack (LJsClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
+        | CpsAppInternalClosure(closure, args, cont) ->
             let lclosure = linearizeValue curCtx closure
             let largs = linearizeValues curCtx args
             let tmp = curCtx.Fresh.Fresh "clo"
-            item.Cont (applyStack (LClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
+            item.Cont (applyStack (LInternalClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
+        | CpsAppFSharpClosure(closure, args, cont) ->
+            let lclosure = linearizeValue curCtx closure
+            let largs = linearizeValues curCtx args
+            let tmp = curCtx.Fresh.Fresh "fsharp_clo"
+            item.Cont (applyStack (LFSharpClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsIfJsBool(cond, thn, els) ->
             let lcond = linearizeValue curCtx cond
             push curCtx thn [] (fun lthn ->
@@ -5410,8 +5667,8 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 | AwaitResume
                 | Escaping ->
                     match lkind, pars, body with
-                    | AwaitResume, [resumeParam], CpsLetPrim(v, CpsBuiltin "await", [promise; CpsVar asyncPromise], CpsAppCont(kname, [CpsVar arg]))
-                        when kname = name && v = arg ->
+                    | AwaitResume, [resumeParam], CpsLetPrim(v, prim, [promise; CpsVar asyncPromise], CpsAppCont(kname, [CpsVar arg]))
+                        when kname = name && v = arg && CpsConvert.cpsPrimBuiltinName prim = Some "await" ->
                         let promiseValue = linearizeValue curCtx promise
                         let awaitBody = LLetAwait(resumeParam, promiseValue, asyncPromise, name, lcontBody)
                         let freeVars = freeVarsL awaitBody |> Set.toList
@@ -5429,7 +5686,19 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                             let awaitBodyFinal =
                                 if isSelfRef then LLetVal(name, LVar envParam, awaitBodyWithEnv)
                                 else awaitBodyWithEnv
-                            let captureVals = captureVars |> List.map (fun fv -> linearizeValue curCtx (CpsVar fv))
+                            // The awaited operand appears in captureVars because it is
+                            // free in awaitBody (embedded as promiseValue). Its copy was
+                            // already consumed at the LLetAwait above and countUses only
+                            // saw that single syntactic use — consuming again throws
+                            // "already consumed" (single-use operands) or silently steals
+                            // a later consumer's copy NAME (multi-use operands; the
+                            // await-OSR frame machinery matches locals by name). Reuse
+                            // the consumed copy for that capture slot instead.
+                            let captureVals =
+                                captureVars |> List.map (fun fv ->
+                                    match promiseValue with
+                                    | LVar consumedCopy when fv = consumedCopy -> promiseValue
+                                    | _ -> linearizeValue curCtx (CpsVar fv))
                             item.Cont (applyStack (LLetCont(name, envParams, AwaitResume, awaitBodyFinal,
                                 LLetMakeClosure(name, name, captureVals, awaitBody))) curStack)
                     | _ ->
@@ -5548,7 +5817,13 @@ let private propagateContParamOrigins (prog: CpsProgram) =
         | CpsPopCatch body -> walk contParams body
         | CpsIfJsBool(_, thn, els)
         | CpsIfRawBool(_, thn, els) -> walk contParams thn; walk contParams els
-        | CpsAppFun(_, _, _) | CpsAppFunIndirect(_, _, _) | CpsAppClosure(_, _, _) -> ()
+        | CpsAppFun(_, _, _)
+        | CpsAppFunIndirect(_, _, _)
+        | CpsAppJsFun(_, _, _)
+        | CpsAppJsFunIndirect(_, _, _)
+        | CpsAppJsClosure(_, _, _)
+        | CpsAppInternalClosure(_, _, _)
+        | CpsAppFSharpClosure(_, _, _) -> ()
         | CpsTry(body, catches, catchAll) ->
             walk contParams body
             catches |> List.iter (fun (_, _, h) -> walk contParams h)
@@ -5679,9 +5954,16 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
     match e with
     | LLetVal(x, v, body) ->
         sprintf "%slet %s = %s\n%s" indent (Ident.toLabel x) (prettyValue v) (prettyExpr indent body)
-    | LLetPrim(x, _, args, body) ->
+    | LLetPrim(x, prim, args, body) ->
+        let primStr =
+            match prim with
+            | LOp op -> sprintf "%A" op
+            | LJsOp op -> sprintf "%A" op
+            | LBuiltin name -> name
+            | LSemanticBuiltin builtin -> sprintf "%s:%s" (HighLang.semanticDomainName builtin.Domain) builtin.Name
+            | LIntrinsic intr -> sprintf "%A" intr
         let argsStr = args |> List.map prettyValue |> String.concat ", "
-        sprintf "%slet %s = prim(%s)\n%s" indent (Ident.toLabel x) argsStr (prettyExpr indent body)
+        sprintf "%slet %s = %s(%s)\n%s" indent (Ident.toLabel x) primStr argsStr (prettyExpr indent body)
     | LLetDup(x1, x2, src, body) ->
         sprintf "%slet (%s, %s) = dup(%s)\n%s" indent (Ident.toLabel x1) (Ident.toLabel x2) (prettyValue src) (prettyExpr indent body)
     | LDrop(x, body) ->
@@ -5713,6 +5995,15 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
     | LCallIndirect(x, addr, args, body) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%slet %s = call_indirect %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue addr) argsStr (prettyExpr indent body)
+    | LJsCall(x, func, args, body) ->
+        let argsStr = args |> List.map prettyValue |> String.concat ", "
+        sprintf "%slet %s = js_call %s(%s)\n%s" indent (Ident.toLabel x) (Ident.toLabel func) argsStr (prettyExpr indent body)
+    | LJsCallIndirect(x, addr, args, body) ->
+        let argsStr = args |> List.map prettyValue |> String.concat ", "
+        sprintf "%slet %s = js_call_indirect %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue addr) argsStr (prettyExpr indent body)
+    | LJsClosureCall(x, closure, args, body) ->
+        let argsStr = args |> List.map prettyValue |> String.concat ", "
+        sprintf "%slet %s = js_closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue closure) argsStr (prettyExpr indent body)
     | LLetAwait(x, promise, asyncPromise, resumeCont, resumeBody) ->
         sprintf "%slet %s = await %s (asyncPromise=%s, resume=%s) in\n%s"
             indent
@@ -5755,8 +6046,10 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
             | Some h -> sprintf "\n%scatch_all =\n%s" indent (prettyExpr i h)
             | None -> ""
         sprintf "%stry =\n%s\n%s%s" indent (prettyExpr i body) catchesStr catchAllStr
-    | LClosureCall(x, clo, args, body) ->
-        sprintf "%slet %s = closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+    | LInternalClosureCall(x, clo, args, body) ->
+        sprintf "%slet %s = internal_closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
+    | LFSharpClosureCall(x, clo, args, body) ->
+        sprintf "%slet %s = fsharp_closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
     | LLetEnvGet(x, env, slot, body) ->
         sprintf "%slet %s = %s[%d]\n%s" indent (Ident.toLabel x) (Ident.toLabel env) slot (prettyExpr indent body)
     | _ -> sprintf "%s<unhandled>" indent

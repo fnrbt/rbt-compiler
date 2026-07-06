@@ -6,6 +6,9 @@ open Js.IR.Types
 open Js.IR.Ident
 open Js.IR.CfgIR
 
+let private legacyBuiltinError pass name =
+    failwithf "%s requires explicit SSemanticBuiltin nodes; found legacy builtin '%s'" pass name
+
 // ============================================================================
 // CFG Block — extends Core.Block with graph edges
 // ============================================================================
@@ -40,7 +43,9 @@ type FunCFG = {
 let rec stmtMayThrow (s: Stmt) : bool =
     match s with
     | SCall _ | SCallIndirect _
-    | SClosureCall _ | SBuiltin _ -> true
+    | SJsCall _ | SJsCallIndirect _
+    | SJsClosureCall _
+    | SInternalClosureCall _ | SFSharpClosureCall _ | SBuiltin _ | SSemanticBuiltin _ -> true
     | SLet(_, expr) -> exprMayThrow expr
     | SAwait _ | SYield _ -> true
     // Pure statements don't throw
@@ -84,8 +89,12 @@ let blockDefs (b: CoreBlock) : Var list =
         | SLet(vars, _) -> vars
         | SSet(v, _) -> [v]
         | SCall(r, _, _) | SCallIndirect(r, _, _)
-        | SClosureCall(r, _, _) | SBuiltin(r, _, _)
+        | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
+        | SJsClosureCall(r, _, _)
+        | SInternalClosureCall(r, _, _) | SFSharpClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
         | SIntrinsic(r, _, _) | SAwait(r, _, _, _) | SYield(r, _, _) -> [r]
+        | SBuiltin(_, name, _) ->
+            legacyBuiltinError "CFG.blockDefs" name
         | SStore _ | SJsPropSet _ | SJsPropSetDyn _
         | SJsArraySet _ | SStoreBox _
         | SPushCatch _ | SPopCatch -> [])

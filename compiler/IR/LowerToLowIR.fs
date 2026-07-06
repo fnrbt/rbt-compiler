@@ -131,10 +131,10 @@ type LowerCtx = {
     /// These will be added to the program's function list
     LiftedConts: ResizeArray<Low.FunDef>
     /// Closure-converted continuations: these have a closure value bound
-    /// and should be called via LClosureCall, not inlined
+    /// and should be called via LInternalClosureCall, not inlined
     /// Maps continuation name -> number of parameters (excluding env)
     ClosureConts: System.Collections.Generic.Dictionary<Ident, int>
-    /// When true, internal closure/continuation calls use JsCallIndirect convention
+    /// When true, explicit JS call nodes use JsCall/JsCallIndirect convention.
     JsCallConvention: bool
     /// Direct-call target this-param metadata. In JsCall convention, helpers
     /// without an explicit this parameter still need a dummy this slot so their
@@ -143,6 +143,8 @@ type LowerCtx = {
     /// Direct-call target env-param metadata. Runtime closure values encode this
     /// bit so generic fn_apply can decide whether the closure itself is an env arg.
     FuncEnvParams: System.Collections.Generic.Dictionary<Ident, bool>
+    /// Closure values materialized in the current lowered scope.
+    ClosureFuncVars: System.Collections.Generic.Dictionary<Ident, Ident>
     /// Functions that can use the cheaper internal direct-call ABI even when the
     /// enclosing module uses JS-call convention at public/closure boundaries.
     DirectCallFuncs: System.Collections.Generic.HashSet<Ident>
@@ -190,10 +192,13 @@ let private pureLinearCseBuiltin (name: string) =
 
 let private pureLinearCsePrim =
     function
-    | Low.LowBuiltin name -> pureLinearCseBuiltin name
     | Low.LowOp _
     | Low.LowIntrinsic _
     | Low.LowJsOp _ -> false
+    | prim ->
+        match Low.primopBuiltinName prim with
+        | Some name -> pureLinearCseBuiltin name
+        | None -> false
 
 /// Check if an expression contains AppCont to a specific continuation
 let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
@@ -228,7 +233,11 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     | LIfRawBool(_, thn, els) -> containsAppCont contName thn || containsAppCont contName els
     | LCall(_, _, _, body) -> containsAppCont contName body
     | LCallIndirect(_, _, _, body) -> containsAppCont contName body
-    | LClosureCall(_, _, _, body) -> containsAppCont contName body
+    | LJsCall(_, _, _, body) -> containsAppCont contName body
+    | LJsCallIndirect(_, _, _, body) -> containsAppCont contName body
+    | LJsClosureCall(_, _, _, body) -> containsAppCont contName body
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) -> containsAppCont contName body
     | LTry(body, catches, catchAll) ->
         containsAppCont contName body ||
         catches |> List.exists (fun (_, _, h) -> containsAppCont contName h) ||
@@ -250,7 +259,10 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
     | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
     | LPushCatch(_, body) | LPopCatch body
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) ->
+    | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) ->
         countAppCont contName body
     | LLetAwait(_, _, _, _, resumeBody) -> countAppCont contName resumeBody
     | LLetCont(_, _, _, contBody, body) ->
@@ -278,7 +290,10 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
     | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
     | LPushCatch(_, body) | LPopCatch body
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) ->
+    | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) ->
         countAppContInCurrentContinuation contName body
     | LLetAwait(_, _, _, _, resumeBody) -> countAppContInCurrentContinuation contName resumeBody
     | LLetCont(_, _, _, _nestedContBody, body) ->
@@ -311,7 +326,10 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
         | LPushCatch(_, body) | LPopCatch body
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body)
+        | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body)
         | LPopCatch body -> scan body
         | LLetAwait(_, _, _, _, resumeBody) -> scan resumeBody
         | LLetCont(_, _, _, contBody, body) -> scan contBody; scan body
@@ -356,7 +374,10 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body)
+        | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body)
         | LPushCatch(_, body)
         | LPopCatch body -> scan body
         | LLetAwait(_, _, _, _, resumeBody) -> scan resumeBody
@@ -429,11 +450,17 @@ let private bindContArgsAsLets (pars: Ident list) (args: LValue list) (body: LEx
 // ============================================================================
 
 let lowerPrim (p: LPrim) : Low.Primop =
+    let p = Linearity.requireLPrimSemanticDomain "lowerPrim" p
     match p with
     | LOp op -> Low.LowOp op
     | LJsOp op -> Low.LowJsOp op
-    | LBuiltin name -> Low.LowBuiltin name
+    | LBuiltin name ->
+        failwithf "LowerToLowIR requires explicit LSemanticBuiltin nodes; found legacy builtin '%s'" name
+    | LSemanticBuiltin builtin -> Low.LowSemanticBuiltin builtin
     | LIntrinsic intr -> Low.LowIntrinsic intr
+
+let private (|LinearBuiltinName|_|) prim =
+    Linearity.lprimBuiltinName prim
 
 let private tryBindLinearPrimCse (ctx: LowerCtx) (cse: LinearPrimCse) (var: Ident) (prim: Low.Primop) (args: Low.Atom list) =
     if not (linearPrimCseEnabled()) || not (pureLinearCsePrim prim) then
@@ -476,7 +503,12 @@ let private containsEnvGetL (expr: LExpr) : bool =
         | LLetJsNewObject(_, _, body) | LLetFuncAddr(_, _, body)
         | LLetICGet(_, _, _, _, body) | LCall(_, _, _, body)
         | LPushCatch(_, body) | LPopCatch body
-        | LCallIndirect(_, _, _, body) | LClosureCall(_, _, _, body) ->
+        | LCallIndirect(_, _, _, body)
+        | LJsCall(_, _, _, body)
+        | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body) ->
             work.Push(body)
         | LLetAwait(_, _, _, _, resumeBody) ->
             work.Push(resumeBody)
@@ -516,7 +548,10 @@ let private collectAddressTakenFunctions (prog: LProgram) =
         | LLetICGet(_, _, _, _, body)
         | LPushCatch(_, body) | LPopCatch body
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body)
+        | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body)
         | LLetAwait(_, _, _, _, body) ->
             walk body
         | LLetCont(_, _, _, contBody, body) ->
@@ -560,7 +595,11 @@ let private collectDirectCallArgCounts (prog: LProgram) =
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
         | LPushCatch(_, body) | LPopCatch body
         | LCallIndirect(_, _, _, body)
-        | LClosureCall(_, _, _, body)
+        | LJsCall(_, _, _, body)
+        | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LFSharpClosureCall(_, _, _, body)
         | LLetAwait(_, _, _, _, body) ->
             walk body
         | LLetCont(_, _, _, contBody, body) ->
@@ -584,8 +623,8 @@ let private containsJsArgumentsBuiltin (expr: LExpr) =
     let rec walk e =
         if not found then
             match e with
-            | LLetPrim(_, LBuiltin "js_arg_count", [], _)
-            | LLetPrim(_, LBuiltin "js_args_base", [], _) ->
+            | LLetPrim(_, LinearBuiltinName "js_arg_count", [], _)
+            | LLetPrim(_, LinearBuiltinName "js_args_base", [], _) ->
                 found <- true
             | LLetVal(_, _, body) | LLetPrim(_, _, _, body) | LLetDup(_, _, _, body)
             | LDrop(_, body) | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
@@ -598,7 +637,10 @@ let private containsJsArgumentsBuiltin (expr: LExpr) =
             | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
             | LPushCatch(_, body) | LPopCatch body
             | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-            | LClosureCall(_, _, _, body)
+            | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
+            | LJsClosureCall(_, _, _, body)
+            | LInternalClosureCall(_, _, _, body)
+            | LFSharpClosureCall(_, _, _, body)
             | LLetAwait(_, _, _, _, body) ->
                 walk body
             | LLetCont(_, _, _, contBody, body) ->
@@ -679,7 +721,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var
                     let atom = lowerValue ctx value
                     frames.Add(fun b -> Low.LetAtom(vreg, atom, b)); cur <- body
-                | LLetPrim(var, LBuiltin "js_arg_count", [], body) ->
+                | LLetPrim(var, LinearBuiltinName "js_arg_count", [], body) ->
                     let vreg = bindVar ctx var
                     let envAdj = if ctx.HasEnvParam then 1 else 0
                     let totalAdj = envAdj + ctx.CaptureParamCount
@@ -689,7 +731,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     else
                         frames.Add(fun b -> Low.LetJsArgCount(vreg, b))
                     cur <- body
-                | LLetPrim(var, LBuiltin "js_args_base", [], body) ->
+                | LLetPrim(var, LinearBuiltinName "js_args_base", [], body) ->
                     let vreg = bindVar ctx var
                     let envAdj = if ctx.HasEnvParam then 8 else 0
                     let captureAdj = ctx.CaptureParamCount * 8
@@ -711,17 +753,17 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     clearLinearPrimCse cse
                     frames.Add(fun b -> Low.PopCatch(b))
                     cur <- body
-                | LLetPrim(var, LBuiltin "AllocPtr", [], body) ->
+                | LLetPrim(var, LinearBuiltinName "AllocPtr", [], body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     frames.Add(fun b -> Low.LetAllocPtr(vreg, b))
                     cur <- body
-                | LLetPrim(var, LBuiltin "fsharp_resize_array_new", [], body) ->
+                | LLetPrim(var, LinearBuiltinName "fsharp_resize_array_new", [], body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
-                    frames.Add(fun b -> Low.LetPrim(vreg, Low.LowBuiltin "arr_alloc_empty_capacity", [Low.Lit (smi 4L)], b))
+                    frames.Add(fun b -> Low.LetPrim(vreg, Low.javaScriptLowBuiltin "arr_alloc_empty_capacity", [Low.Lit (smi 4L)], b))
                     cur <- body
-                | LLetPrim(var, LBuiltin name, args, body) when Low.isFSharpAggregateAllocationConstructorName name ->
+                | LLetPrim(var, LinearBuiltinName name, args, body) when Low.isFSharpAggregateAllocationConstructorName name ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let elemAtoms = lowerValues ctx args
@@ -774,7 +816,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let newAllocPtrReg = fresh ctx
                     frames.Add(fun b ->
                         Low.LetAllocPtr(allocPtrReg,
-                            Low.LetPrim(vreg, Low.LowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
+                            Low.LetPrim(vreg, Low.runtimeLowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
                                 Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit BoxLayout.Size,
                                     Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
                                         Low.HeapStore(W32, Low.Vreg vreg, BoxLayout.HeaderOffset, Low.Lit BoxLayout.Header,
@@ -794,6 +836,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 | LLetMakeClosure(var, funcName, captures, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
+                    ctx.ClosureFuncVars.[var] <- funcName
                     let funcLabel = Ident.toLabel funcName
                     let closureSize = ClosureLayout.size (List.length captures)
                     let allocPtrReg = fresh ctx
@@ -850,7 +893,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             let (idx, capAtom) = captureAtoms.[i]
                             cont <- Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.captureOffset idx, capAtom, cont)
                         Low.LetAllocPtr(allocPtrReg,
-                            Low.LetPrim(vreg, Low.LowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
+                            Low.LetPrim(vreg, Low.runtimeLowBuiltin "heap_ref_from_abs_ptr", [Low.Vreg allocPtrReg],
                                 Low.LetPtrAdd(newAllocPtrReg, Low.Vreg allocPtrReg, Low.Lit closureSize,
                                     Low.SetAllocPtr(Low.Vreg newAllocPtrReg,
                                         Low.HeapStore(W32, Low.Vreg vreg, ClosureLayout.HeaderOffset, Low.Lit headerVal,
@@ -869,25 +912,25 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
-                    frames.Add(fun b -> Low.LetPrim(vreg, Low.LowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
+                    frames.Add(fun b -> Low.LetPrim(vreg, Low.javaScriptLowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
                 | LJsPropSet(obj, prop, value, body) ->
                     clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
                     let valAtom = lowerValue ctx value
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.LowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
+                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.javaScriptLowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsPropGetDyn(var, obj, key, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
-                    frames.Add(fun b -> Low.LetPrim(vreg, Low.LowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
+                    frames.Add(fun b -> Low.LetPrim(vreg, Low.javaScriptLowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
                 | LJsPropSetDyn(obj, key, value, body) ->
                     clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
                     let valAtom = lowerValue ctx value
-                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.LowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
+                    frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.javaScriptLowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
                 | LLetJsArrayGet(var, arr, idx, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
@@ -926,13 +969,20 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var
                     let argAtoms = lowerValues ctx args
                     let funcLabel = Ident.toLabel func
-                    if ctx.DirectCallFuncs.Contains(func) then
+                    let calleeHasThis =
+                        match ctx.FuncThisParams.TryGetValue(func) with
+                        | true, value -> value
+                        | false, _ -> false
+                    let calleeHasEnv =
+                        match ctx.FuncEnvParams.TryGetValue(func) with
+                        | true, value -> value
+                        | false, _ -> false
+                    let directCallAbi =
+                        ctx.DirectCallFuncs.Contains(func)
+                        || (calleeHasEnv && not calleeHasThis)
+                    if directCallAbi then
                         frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b))
                     elif ctx.JsCallConvention then
-                        let calleeHasThis =
-                            match ctx.FuncThisParams.TryGetValue(func) with
-                            | true, value -> value
-                            | false, _ -> false
                         if calleeHasThis then
                             match argAtoms with
                             | thisAtom :: restArgAtoms -> frames.Add(fun b -> Low.JsCall(vreg, funcLabel, thisAtom, restArgAtoms, b))
@@ -956,7 +1006,31 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         frames.Add(fun b -> Low.CallIndirect(vreg, addrAtom, argAtoms, b))
                     clearLinearPrimCse cse
                     cur <- body
-                | LClosureCall(var, closure, args, body) ->
+                | LJsCall(var, func, args, body) ->
+                    clearLinearPrimCse cse
+                    let vreg = bindVar ctx var
+                    let argAtoms = lowerValues ctx args
+                    let funcLabel = Ident.toLabel func
+                    let thisArg, restArgAtoms =
+                        match argAtoms with
+                        | thisAtom :: restArgAtoms -> thisAtom, restArgAtoms
+                        | [] -> Low.Lit 3L, []
+                    frames.Add(fun b -> Low.JsCall(vreg, funcLabel, thisArg, restArgAtoms, b))
+                    clearLinearPrimCse cse
+                    cur <- body
+                | LJsCallIndirect(var, addr, args, body) ->
+                    clearLinearPrimCse cse
+                    let vreg = bindVar ctx var
+                    let addrAtom = lowerValue ctx addr
+                    let argAtoms = lowerValues ctx args
+                    let thisArg, restArgAtoms =
+                        match argAtoms with
+                        | thisAtom :: restArgAtoms -> thisAtom, restArgAtoms
+                        | [] -> Low.Lit 3L, []
+                    frames.Add(fun b -> Low.JsCallIndirect(vreg, addrAtom, thisArg, restArgAtoms, b))
+                    clearLinearPrimCse cse
+                    cur <- body
+                | LJsClosureCall(var, closure, args, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let closureAtom = lowerValue ctx closure
@@ -975,10 +1049,82 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
                                 Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
                                     Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
-                                        (if ctx.JsCallConvention then
-                                            Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b)
-                                         else
-                                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, thisArg :: closureAtom :: restArgs, b)))))))
+                                        Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b))))))
+                    clearLinearPrimCse cse
+                    cur <- body
+                | LInternalClosureCall(var, closure, args, body) ->
+                    clearLinearPrimCse cse
+                    let vreg = bindVar ctx var
+                    let closureAtom = lowerValue ctx closure
+                    let argAtoms = lowerValues ctx args
+                    let fIdxReg = fresh ctx
+                    let idxReg = fresh ctx
+                    let entryAddrReg = fresh ctx
+                    let funcPtrReg = fresh ctx
+                    let funcTableBase = funcTableBaseAddr
+                    frames.Add(fun b ->
+                        Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
+                            Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                    Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                        Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b))))))
+                    clearLinearPrimCse cse
+                    cur <- body
+                | LFSharpClosureCall(var, closure, args, body) ->
+                    clearLinearPrimCse cse
+                    let vreg = bindVar ctx var
+                    let closureAtom = lowerValue ctx closure
+                    let argAtoms = lowerValues ctx args
+                    let fIdxReg = fresh ctx
+                    let idxReg = fresh ctx
+                    let entryAddrReg = fresh ctx
+                    let funcPtrReg = fresh ctx
+                    let funcTableBase = funcTableBaseAddr
+                    let targetFunc =
+                        match closure with
+                        | LVar closureId ->
+                            match ctx.ClosureFuncVars.TryGetValue closureId with
+                            | true, funcName -> Some funcName
+                            | false, _ -> None
+                        | LConst _ -> None
+                    let targetHasThis, targetHasEnv =
+                        match targetFunc with
+                        | Some funcName ->
+                            let hasThis =
+                                match ctx.FuncThisParams.TryGetValue funcName with
+                                | true, value -> value
+                                | false, _ -> false
+                            let hasEnv =
+                                match ctx.FuncEnvParams.TryGetValue funcName with
+                                | true, value -> value
+                                | false, _ -> false
+                            hasThis, hasEnv
+                        | None ->
+                            false, true
+                    let fsharpCallBody b =
+                        match targetFunc, targetHasThis, targetHasEnv with
+                        | _, true, true ->
+                            match argAtoms with
+                            | thisArg :: restArgs ->
+                                Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, closureAtom :: restArgs, b)
+                            | [] ->
+                                Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, Low.Lit Tag.Undefined, [closureAtom], b)
+                        | _, true, false ->
+                            match argAtoms with
+                            | thisArg :: restArgs ->
+                                Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, restArgs, b)
+                            | [] ->
+                                Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, Low.Lit Tag.Undefined, [], b)
+                        | _, false, true ->
+                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)
+                        | _, false, false ->
+                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, argAtoms, b)
+                    frames.Add(fun b ->
+                        Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
+                            Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
+                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
+                                    Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
+                                        fsharpCallBody b)))))
                     clearLinearPrimCse cse
                     cur <- body
                 | LIfJsBool _ | LIfRawBool _ | LHalt _ ->
@@ -1054,6 +1200,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         JsCallConvention = ctx.JsCallConvention
                         FuncThisParams = ctx.FuncThisParams
                         FuncEnvParams = ctx.FuncEnvParams
+                        ClosureFuncVars = System.Collections.Generic.Dictionary<Ident, Ident>()
                         DirectCallFuncs = ctx.DirectCallFuncs
                         HasEnvParam = contHasEnvParam
                         CaptureParamCount = 0
@@ -1069,7 +1216,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             Params = List.length pars
                             ThisParam = false
                             EnvParam = contHasEnvParam
-                            DirectCallAbi = false
+                            DirectCallAbi = true
                             Body = prependUninitInits contCtx lowContBody
                         }
                         ctx.LiftedConts.Add(contFun)
@@ -1108,23 +1255,23 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 [Low.Vreg stateTaggedReg; Low.Vreg valueReg],
                                 Low.LetPrim(
                                     callResultReg,
-                                    Low.LowBuiltin "fn_apply",
+                                    Low.javaScriptLowBuiltin "fn_apply",
                                     [resumeClosureAtom; Low.Lit Js.IR.Types.Tag.Undefined; Low.Vreg argsReg],
                                     Low.Return(Low.Vreg asyncPromiseReg)))))
                 let continueAfterAttachMiss =
                     Low.LetPrim(
                         attachMissStateReg,
-                        Low.LowBuiltin "promise_get_state_any",
+                        Low.javaScriptLowBuiltin "promise_get_state_any",
                         [Low.Vreg promiseReg],
                         Low.LetPrim(
                             attachMissValueReg,
-                            Low.LowBuiltin "promise_get_value_any",
+                            Low.javaScriptLowBuiltin "promise_get_value_any",
                             [Low.Vreg promiseReg],
                             continueWith attachMissStateReg attachMissValueReg attachMissStateShiftedReg attachMissStateTaggedReg attachMissArgsReg attachMissCallResultReg))
                 let suspendAwait =
                     Low.LetPrim(
                         attachResultReg,
-                        Low.LowBuiltin "promise_set_continuation_any",
+                        Low.javaScriptLowBuiltin "promise_set_continuation_any",
                         [Low.Vreg promiseReg; resumeClosureAtom],
                         Low.CaseRawBool(
                             Low.Vreg attachResultReg,
@@ -1154,10 +1301,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
                                     Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
                                         Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
-                                            (if ctx.JsCallConvention then
-                                                Low.JsCallIndirect(resultReg, Low.Vreg funcPtrReg, Low.Lit 3L, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg))
-                                             else
-                                                Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg)))))))
+                                            Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg))))))
                         deliver itemCont (applyFrames low frames)
                     | false, _ ->
                         match ctx.PendingConts.TryGetValue(cont) with
@@ -1313,6 +1457,7 @@ let lowerProgramWithOptimizationContract
             JsCallConvention = jsCallConvention
             FuncThisParams = funcThisParams
             FuncEnvParams = funcEnvParams
+            ClosureFuncVars = System.Collections.Generic.Dictionary<Ident, Ident>()
             DirectCallFuncs = directCallFuncs
             HasEnvParam = false
             CaptureParamCount = 0
@@ -1339,11 +1484,14 @@ let lowerProgramWithOptimizationContract
             ctx.NextVReg <- List.length f.Params
         preRegisterHandlerConts ctx f.Body
         let body = lower ctx f.Body
+        let directCallAbi =
+            directCallFuncs.Contains(f.Name)
+            || (hasEnvParam && not hasThisParam)
         { Low.Name = fNameLabel
           Low.Params = List.length f.Params
           Low.ThisParam = hasThisParam
           Low.EnvParam = hasEnvParam
-          Low.DirectCallAbi = directCallFuncs.Contains(f.Name)
+          Low.DirectCallAbi = directCallAbi
           Low.Body = prependUninitInits ctx body }
 
     let mainCtx = {
@@ -1358,6 +1506,7 @@ let lowerProgramWithOptimizationContract
         JsCallConvention = jsCallConvention
         FuncThisParams = funcThisParams
         FuncEnvParams = funcEnvParams
+        ClosureFuncVars = System.Collections.Generic.Dictionary<Ident, Ident>()
         DirectCallFuncs = directCallFuncs
         HasEnvParam = false
         CaptureParamCount = 0
@@ -1400,7 +1549,10 @@ let lowerProgramWithOptimizationContract
             | Linearity.LLetJsNewArray(_, _, body) | Linearity.LLetJsNewObject(_, _, body)
             | Linearity.LLetFuncAddr(_, _, body) | Linearity.LLetICGet(_, _, _, _, body)
             | Linearity.LCall(_, _, _, body) | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LClosureCall(_, _, _, body) -> countStack.Push(body)
+            | Linearity.LJsCall(_, _, _, body) | Linearity.LJsCallIndirect(_, _, _, body)
+            | Linearity.LJsClosureCall(_, _, _, body)
+            | Linearity.LInternalClosureCall(_, _, _, body)
+            | Linearity.LFSharpClosureCall(_, _, _, body) -> countStack.Push(body)
             | Linearity.LLetCont(_, _, _, contBody, body) -> countStack.Push(body); countStack.Push(contBody)
             | Linearity.LIfJsBool(_, thn, els)
             | Linearity.LIfRawBool(_, thn, els) -> countStack.Push(thn); countStack.Push(els)

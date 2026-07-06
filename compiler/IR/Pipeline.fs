@@ -75,8 +75,7 @@ let private compileFunctionBlocks (name: Ident) (params: Var list) (entry: Block
               |> CFG.computePreds
     let tCfg = mark ()
 
-    // Boxing decision + rewrite
-    let cfg = BoxingDecision.analyzeAndRewrite cfg
+    let cfg = cfg
               |> CFG.computePreds
     let tBox = mark ()
 
@@ -117,7 +116,7 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
               |> CFG.pruneUnreachable
               |> CFG.computePreds
     let tCfg = mark ()
-    let cfg = BoxingDecision.analyzeAndRewrite cfg
+    let cfg = cfg
               |> CFG.computePreds
     let tBox = mark ()
     let dom = Dominators.computeDominators cfg
@@ -146,6 +145,9 @@ let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExp
 // Full pipeline
 // ============================================================================
 
+let private requireCoreBoundarySemantics context (m: HL.Module) : HL.Module =
+    { m with Main = HL.requireCoreBoundarySemantics context m.Main }
+
 /// Compile a HighLang module through the new pipeline to CpsProgram
 let compileToCfg (m: HL.Module) : CfgIR.CoreModule =
     // Lower HighLang → Core (tree) → CFG (flat)
@@ -155,7 +157,7 @@ let compileToCfg (m: HL.Module) : CfgIR.CoreModule =
     // HLUniquify still overflows on very large real-world modules (e.g. YouTube's
     // player bundles). Keep CoreUniquify as the active safety net in the runtime
     // pipeline until HLUniquify is rewritten to be fully iterative.
-    let hl = m
+    let hl = requireCoreBoundarySemantics "cps-core-boundary" m
     let t0 = sw.ElapsedMilliseconds
     if trace then eprintfn "[cps] hlToCore start..."
     let core = HLToCore.convert hl
@@ -270,7 +272,7 @@ let dumpPipeline (m: HL.Module) : unit =
     printfn ""
 
     let core =
-        HLToCore.convert hl
+        HLToCore.convert (requireCoreBoundarySemantics "dump-core-boundary" hl)
         // Temporary safety net: remove this once HL lowering/uniquify guarantees
         // all source binders are uniquely identified before Core.
         |> CoreUniquify.convert
@@ -289,7 +291,7 @@ let dumpPipeline (m: HL.Module) : unit =
                   |> addCatchExnEdges
                   |> CFG.pruneUnreachable
                   |> CFG.computePreds
-        let cfgF = BoxingDecision.analyzeAndRewrite cfgF
+        let cfgF = cfgF
                   |> CFG.computePreds
         printfn "=== CFG: %s ===" (Ident.toLabel f.Name)
         printfn "%s" (CFG.prettyCFG cfgF)
@@ -307,7 +309,7 @@ let dumpPipeline (m: HL.Module) : unit =
                   |> addCatchExnEdges
                   |> CFG.pruneUnreachable
                   |> CFG.computePreds
-    let mainCfg = BoxingDecision.analyzeAndRewrite mainCfg
+    let mainCfg = mainCfg
                   |> CFG.computePreds
     printfn "=== CFG: main ==="
     printfn "%s" (CFG.prettyCFG mainCfg)

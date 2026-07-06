@@ -311,13 +311,34 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         bindCallResult r
         let k = callGen.Fresh("K_calli")
         CpsLetCont(k, [r], OneShot, body, CpsAppFunIndirect(atomToValue addr, atomsToValues args, k))
-    | SClosureCall(r, clo, args) ->
+    | SJsCall(r, f, args) ->
+        bindCallResult r
+        let k = callGen.Fresh("K_js_call")
+        CpsLetCont(k, [r], OneShot, body, CpsAppJsFun(f, atomsToValues args, k))
+    | SJsCallIndirect(r, addr, args) ->
+        bindCallResult r
+        let k = callGen.Fresh("K_js_calli")
+        CpsLetCont(k, [r], OneShot, body, CpsAppJsFunIndirect(atomToValue addr, atomsToValues args, k))
+    | SJsClosureCall(r, clo, args) ->
+        bindCallResult r
+        let k = callGen.Fresh("K_js_clo")
+        CpsLetCont(k, [r], OneShot, body, CpsAppJsClosure(atomToValue clo, atomsToValues args, k))
+    | SInternalClosureCall(r, clo, args) ->
         bindCallResult r
         let k = callGen.Fresh("K_clo")
-        CpsLetCont(k, [r], OneShot, body, CpsAppClosure(atomToValue clo, atomsToValues args, k))
-    | SBuiltin(r, name, args) ->
-        if name = "load_global_this" then FrameState.set r FrameGlobalThis else bindUnknown r
-        CpsLetPrim(r, CpsBuiltin name, atomsToValues args, body)
+        CpsLetCont(k, [r], OneShot, body, CpsAppInternalClosure(atomToValue clo, atomsToValues args, k))
+    | SFSharpClosureCall(r, clo, args) ->
+        bindCallResult r
+        let k = callGen.Fresh("K_fsharp_clo")
+        CpsLetCont(k, [r], OneShot, body, CpsAppFSharpClosure(atomToValue clo, atomsToValues args, k))
+    | SBuiltin(_, name, _) ->
+        failwithf
+            "CpsEmit requires explicit SSemanticBuiltin nodes before lowering; found legacy builtin '%s'"
+            name
+    | SSemanticBuiltin(r, builtin, args) ->
+        CfgIR.requireStmtSemanticDomain "CpsEmit.emitStmt" s |> ignore
+        if builtin.Name = "load_global_this" then FrameState.set r FrameGlobalThis else bindUnknown r
+        CpsLetPrim(r, CpsSemanticBuiltin builtin, atomsToValues args, body)
     | SIntrinsic(r, intr, args) -> bindUnknown r; CpsLetPrim(r, CpsIntrinsic intr, atomsToValues args, body)
     | SSet _ ->
         // Should not exist after SSA — SSet is converted to SLet during rename
@@ -349,7 +370,7 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
             FrameState.setAwaitRejectedContinuation r (contName handlerBlock)
         | None, _ -> ()
         let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [r], AwaitResume, body, CpsLetPrim(r, CpsBuiltin "await", [atomToValue p; CpsVar ap], CpsAppCont(k, [CpsVar r])))
+        CpsLetCont(k, [r], AwaitResume, body, CpsLetPrim(r, CpsSemanticBuiltin(HighLang.semanticBuiltinRef HighLang.RuntimeSemantics "await"), [atomToValue p; CpsVar ap], CpsAppCont(k, [CpsVar r])))
     | SYield(r, v, genState) ->
         // Yield: save continuation to generator state, halt with yielded value
         // The rest of the code (body) becomes the resume continuation
@@ -360,14 +381,14 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         let throwVal = yieldGen.Fresh("_throwVal")
         let isThrow = yieldGen.Fresh("_isThrow")
         let throwCheckBody =
-            CpsLetPrim(throwVal, CpsBuiltin "gen_check_throw", [CpsVar genState],
+            CpsLetPrim(throwVal, CpsSemanticBuiltin(HighLang.semanticBuiltinRef HighLang.RuntimeSemantics "gen_check_throw"), [CpsVar genState],
                 CpsLetPrim(isThrow, CpsOp (ICmp(W64, Ne)), [CpsVar throwVal; CpsConst 3L],
                     CpsIfRawBool(CpsVar isThrow,
                         CpsHalt(CpsVar throwVal),
                         body)))
         CpsLetCont(kResume, [r], AwaitResume,
             throwCheckBody,
-            CpsLetPrim(Ident.gen "_ysc", CpsBuiltin "gen_save_cont",
+            CpsLetPrim(Ident.gen "_ysc", CpsSemanticBuiltin(HighLang.semanticBuiltinRef HighLang.RuntimeSemantics "gen_save_cont"),
                 [CpsVar genState; CpsVar kResume],
                 CpsHalt(atomToValue v)))
     | SPushCatch(handlerBlock) ->
@@ -450,7 +471,7 @@ let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ide
             | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
             | CpsPushCatch(_, body) | CpsPopCatch body ->
                 cur <- body
-            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _ ->
                 linear <- false
             | CpsIfJsBool(_, thn, els)
             | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
@@ -488,7 +509,7 @@ let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
             | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
             | CpsPushCatch(_, body) | CpsPopCatch body ->
                 cur <- body
-            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _ ->
                 linear <- false
             | CpsIfJsBool(_, thn, els)
             | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
@@ -535,7 +556,7 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
                             | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
                             | CpsPushCatch(_, b) | CpsPopCatch b ->
                                 cur <- b
-                            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+                            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _ ->
                                 lin <- false
                             | CpsIfJsBool(_, t, e)
                             | CpsIfRawBool(_, t, e) -> wl.Push(e); cur <- t
@@ -590,7 +611,7 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
         | CpsLetICGet(v, obj, h, ic, body) -> frames.Add(fun b -> CpsLetICGet(v, obj, h, ic, b)); cur <- body
         | CpsPushCatch(handler, body) -> frames.Add(fun b -> CpsPushCatch(handler, b)); cur <- body
         | CpsPopCatch body -> frames.Add(fun b -> CpsPopCatch b); cur <- body
-        | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+        | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _ ->
             iterating <- false
         | _ -> iterating <- false
     // Handle the tail (non-linear) node
@@ -599,9 +620,9 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
         | CpsAppCont(cont, args) when Set.contains cont mustEscape ->
             let retVar = Ident.gen ("_esc_" + Ident.toLabel cont)
             let k = callGen.Fresh("K_app")
-            // Prepend undefined thisArg: LClosureCall consumes the first arg as thisArg,
-            // but continuation args don't include one (unlike regular JS closure calls).
-            CpsLetCont(k, [retVar], OneShot, CpsHalt(CpsVar retVar), CpsAppClosure(CpsVar cont, CpsConst Tag.Undefined :: args, k))
+            // Internal closure calls carry user arguments only; lowering supplies
+            // the closure object as the env argument.
+            CpsLetCont(k, [retVar], OneShot, CpsHalt(CpsVar retVar), CpsAppInternalClosure(CpsVar cont, args, k))
         | CpsIfJsBool(c, thn, els) -> CpsIfJsBool(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
         | CpsIfRawBool(c, thn, els) -> CpsIfRawBool(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
         | CpsTry(body, catches, catchAll) ->

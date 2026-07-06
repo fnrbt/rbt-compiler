@@ -76,7 +76,6 @@ let tryResolveSnapshotExternalCallTarget (key: string) : int64 option =
     else
         None
 
-let fsharpStaticStringRgbaMapTryFindPrefix = "fsharp_static_string_rgba_map_tryfind:"
 let fsharpStaticStringPairSetContainsPrefix = "fsharp_static_string_pair_set_contains:"
 let fsharpStaticStringStringMapTryFindPrefix = "fsharp_static_string_string_map_tryfind:"
 
@@ -94,11 +93,6 @@ let private isFSharpStringPredicateBuiltinName (name: string) =
     || name = "fsharp_string_ends_with_lit"
     || name = "fsharp_string_ends_with_lower_lit"
 
-let private fsharpStaticStringRgbaTables =
-    System.Collections.Generic.Dictionary<string, nativeint>(System.StringComparer.Ordinal)
-
-let private fsharpStaticStringRgbaTableLock = obj()
-
 let private fsharpStaticStringPairSetTables =
     System.Collections.Generic.Dictionary<string, nativeint>(System.StringComparer.Ordinal)
 
@@ -111,38 +105,6 @@ let private fsharpStaticStringStringMapTables =
     System.Collections.Generic.Dictionary<string, nativeint>(System.StringComparer.Ordinal)
 
 let private fsharpStaticStringStringMapTableLock = obj()
-
-/// Register a process-local unmanaged table for literal F# maps of shape
-/// string -> byte * byte * byte * byte. The generated lookup returns the
-/// packed RGBA payload as a raw uint32 in RAX, or -1L for miss.
-let registerFSharpStaticStringRgbaMapTable (name: string) (entries: (string * int64) list) =
-    lock fsharpStaticStringRgbaTableLock (fun () ->
-        if not (fsharpStaticStringRgbaTables.ContainsKey name) then
-            let entrySize = 16
-            let entriesBytes = entries.Length * entrySize
-            let charsBytes = entries |> List.sumBy (fun (key, _) -> key.Length * 2)
-            let bytes = 8 + entriesBytes + charsBytes
-            let table = Js.Asm.Memory.StableAlloc.alloc bytes
-            Marshal.WriteInt32(table, entries.Length)
-            Marshal.WriteInt32(table + 4n, 0)
-            let mutable charCursor = table + nativeint (8 + entriesBytes)
-            entries
-            |> List.iteri (fun i (key, packed) ->
-                if packed < 0L || packed > 0xFFFFFFFFL then
-                    failwithf "static RGBA map payload out of range for '%s': 0x%X" key packed
-                let entry = table + nativeint (8 + i * entrySize)
-                Marshal.WriteInt32(entry, key.Length)
-                Marshal.WriteInt32(entry + 4n, int32 (uint32 packed))
-                Marshal.WriteInt64(entry + 8n, int64 charCursor)
-                for j = 0 to key.Length - 1 do
-                    Marshal.WriteInt16(charCursor + nativeint (j * 2), int16 (int key.[j]))
-                charCursor <- charCursor + nativeint (key.Length * 2))
-            fsharpStaticStringRgbaTables.[name] <- table)
-
-let private tryGetFSharpStaticStringRgbaMapTable name =
-    match fsharpStaticStringRgbaTables.TryGetValue name with
-    | true, ptr -> Some ptr
-    | false, _ -> None
 
 /// Register source-proven literal F# string maps of shape string -> string.
 /// The generated lookup returns a normal heap string atom on hit, or 0L on miss.
@@ -443,6 +405,67 @@ let mutable private diagGcStackMapMaxRootSlots = 0
 let mutable private diagGcStackMapMaxBitmapWords = 0
 let mutable private currentCompileFuncName = ""
 let mutable private currentRootTraceFilter : string option = None
+
+[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
+extern nativeint private mmapTracePage(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
+
+let private cpsEntryTraceSlots = 65536
+let private cpsEntryTraceEntryBytes = 16
+let private cpsEntryTraceHeaderBytes = 64
+let private cpsEntryTraceBytes = cpsEntryTraceHeaderBytes + cpsEntryTraceSlots * cpsEntryTraceEntryBytes
+let mutable private cpsEntryTraceFile : System.IO.FileStream option = None
+let mutable private cpsEntryTraceBase = 0L
+
+let private cpsEntryTraceEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_CPS_ENTRY_TRACE") = "1"
+
+let private ensureCpsEntryTracePage () =
+    if cpsEntryTraceBase = 0L && cpsEntryTraceEnabled() then
+        try
+            let fs = new System.IO.FileStream("/tmp/cps-entry-trace.bin", System.IO.FileMode.Create, System.IO.FileAccess.ReadWrite)
+            fs.SetLength(int64 cpsEntryTraceBytes)
+            fs.Flush()
+            cpsEntryTraceFile <- Some fs
+            let fd = int (fs.SafeFileHandle.DangerousGetHandle())
+            let MAP_SHARED = 0x01
+            let PROT_RW = 1 ||| 2
+            let p = mmapTracePage(0n, unativeint cpsEntryTraceBytes, PROT_RW, MAP_SHARED, fd, 0L)
+            if p <> nativeint -1 then
+                cpsEntryTraceBase <- int64 p
+                eprintfn "[cps-entry-trace] recording to /tmp/cps-entry-trace.bin (page @ 0x%X)" cpsEntryTraceBase
+        with e ->
+            eprintfn "[cps-entry-trace] setup failed: %s" e.Message
+    cpsEntryTraceBase
+
+let private writeCpsEntryTraceMap (functions: FunDef list) =
+    if cpsEntryTraceEnabled() then
+        let lines =
+            seq {
+                yield "-1\t<main>"
+                for i = 0 to functions.Length - 1 do
+                    yield sprintf "%d\t%s" i functions.[i].Name
+            }
+        System.IO.File.WriteAllLines("/tmp/cps-entry-trace.map", lines)
+
+let private genCpsEntryTrace (funcId: int) : S =
+    let baseAddr = ensureCpsEntryTracePage()
+    if baseAddr = 0L then Nil
+    else
+        seqList [
+            Instr(X64.movImm64 Reg.R10 (uint64 baseAddr))
+            Instr(movRegMem Reg.R11 Reg.R10)
+            Instr(X64.movRegReg Reg.RAX Reg.R11)
+            Instr(andImm32 Reg.RAX (cpsEntryTraceSlots - 1))
+            Instr(X64.shlImm Reg.RAX 4)
+            Instr(X64.addRegReg Reg.RAX Reg.R10)
+            Instr(X64.addImm32 Reg.RAX cpsEntryTraceHeaderBytes)
+            Instr(X64.movImm64 Reg.RDX (uint64 (int64 funcId)))
+            Instr(movMemReg Reg.RAX Reg.RDX)
+            Instr(movMemDisp8Reg Reg.RAX 8y Reg.RSP)
+            Instr(X64.addImm32 Reg.R11 1)
+            Instr(movMemReg Reg.R10 Reg.R11)
+        ]
+
 let private gcSiteDiagBuf = Js.Asm.Memory.StableAlloc.alloc 8
 let private gcSiteLock = obj()
 let mutable private gcSiteCounter = 0L
@@ -847,6 +870,11 @@ let getToPrimNum () = toPrimNumAddr
 /// DISABLED for debugging Math.min crash
 let mutable usePolymorphicIC = false
 let mutable disableICGetForDebug = false
+/// Conservative slow-path emission for all JIT-direct ICGet sites (default ON —
+/// the fast-path emitter has an unresolved crash with HlIcSeed-minted function-body
+/// ICs). JS_JIT_IC_CONSERVATIVE=0 restores the fast path for bisection/perf work.
+let private useConservativeJitICGet =
+    System.Environment.GetEnvironmentVariable("JS_JIT_IC_CONSERVATIVE") <> "0"
 
 // IC instruction helpers
 /// Mask 3 low tag bits: and rax, 0xFFFFFFF8
@@ -1664,21 +1692,26 @@ let private setKnownFactsFromAtom (ctx: AllocCtx) (dst: VReg) (atom: Atom) =
 let private setKnownFactsFromPrim (ctx: AllocCtx) (dst: VReg) (primop: Primop) (args: Atom list) =
     setKnownAllocPtr ctx dst false
     setKnownFreshHeapRef ctx dst false
-    match primop, args with
-    | LowBuiltin "heap_ref_from_abs_ptr", [ptr] when atomIsKnownAllocPtr ctx ptr ->
+    match LowIR.primopBuiltinName primop, args with
+    | Some "heap_ref_from_abs_ptr", [ptr] when atomIsKnownAllocPtr ctx ptr ->
         setKnownFreshHeapRef ctx dst true
     | _ -> ()
 
 let private classifyPrimResultStatic (primop: Primop) : bool =
-    match primop with
-    | LowBuiltin name ->
+    match LowIR.primopBuiltinName primop with
+    | Some name ->
         match BuiltinMetadata.resultRootKind name with
         | BuiltinMetadata.ResultIsRoot -> true
         | BuiltinMetadata.ResultIsNonRoot -> false
         | BuiltinMetadata.ResultRootUnknown -> true
-    | LowIntrinsic _ -> false
-    | LowOp _ -> false
-    | LowJsOp _ -> true
+    | None ->
+        match primop with
+        | LowIntrinsic _ -> false
+        | LowOp _ -> false
+        | LowJsOp _ -> true
+        | LowBuiltin _ -> true
+        | LowSemanticBuiltin _ ->
+            failwith "semantic builtin without builtin name"
 
 let private classifyPrimResult (_ctx: AllocCtx) (primop: Primop) : bool =
     classifyPrimResultStatic primop
@@ -2606,6 +2639,11 @@ let private callerSavedRegsForAllocation (ctx: AllocCtx) (bound: VReg) (elems: A
     else
         allocatableRegs
 
+let private callerSavedRegsForPrimop (ctx: AllocCtx) (bound: VReg) (primop: Primop) (args: Atom list) (body: Expr) =
+    match primop with
+    | LowBuiltin "AllocBytes" -> callerSavedRegsForAllocation ctx bound args body
+    | _ -> callerSavedRegsAfterBinding ctx bound body
+
 let private callerSavedRegsForAllocSlowPath (ctx: AllocCtx) (bound: VReg) (body: Expr) =
     if liveCallerSavesEnabled() then
         callerSavedNonRootRegsForLiveVRegs ctx (Set.remove bound (freeVRegsCached ctx body))
@@ -2622,8 +2660,8 @@ let private directCallMaySafepoint (ctx: AllocCtx) (funcName: string) =
 let private isKnownGeneratedFunction (ctx: AllocCtx) (funcName: string) =
     Map.containsKey funcName ctx.FunctionMaySafepoints
 
-let private directCallExtraRootAtoms (ctx: AllocCtx) (funcName: string) (args: Atom list) =
-    if isKnownGeneratedFunction ctx funcName then [] else args
+let private directCallExtraRootAtoms (_ctx: AllocCtx) (_funcName: string) (_args: Atom list) =
+    []
 
 let private jsCallExtraRootAtoms (ctx: AllocCtx) (funcName: string) (thisArg: Atom) (args: Atom list) =
     if isKnownGeneratedFunction ctx funcName then [] else thisArg :: args
@@ -3354,6 +3392,8 @@ let private computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr)
             match node with
             | LetPrim(v, LowBuiltin "AllocPtr", [], _) ->
                 Some (Set.remove v bodyFree |> Set.toArray)
+            | LetPrim(v, LowBuiltin "AllocBytes", args, _) ->
+                Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetAllocPtr(v, _) -> Some (Set.remove v bodyFree |> Set.toArray)
             | LetPrim(v, LowBuiltin name, args, _)
                 when isFSharpAggregateAllocationConstructor name ->
@@ -3407,6 +3447,7 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "ArrayGet", [_; _]
     | "ArraySet", [_; _; _]
     | "AllocPtrSet", [_]
+    | "AllocBytes", [_]
     | "HeapBase", []
     | "CtxPtr", []
     | "MemCopy", [_; _; _]
@@ -3471,8 +3512,6 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "fsharp_byte_array_get_u32_be_unchecked", [_; _]
     | "fsharp_array_set", [_; _; _]
     | "fsharp_byte_array_set_u8", [_; _; _] ->
-        true
-    | builtinName, [_] when builtinName.StartsWith(fsharpStaticStringRgbaMapTryFindPrefix, System.StringComparison.Ordinal) ->
         true
     | builtinName, [_] when builtinName.StartsWith(fsharpStaticStringStringMapTryFindPrefix, System.StringComparison.Ordinal) ->
         true
@@ -6524,6 +6563,56 @@ let rec private genPrimopWithCallerSaved
         ]
 
     // Allocation pointer operations (R12 is alloc ptr)
+    | LowBuiltin("AllocBytes"), [byteLen] ->
+        let allocatedCallerSaved = defaultArg callerSavedRegs allocatableRegs
+        let allocateFromCurrent =
+            seqList [
+                loadAtomTo ctx byteLen Reg.RDX
+                Instr(X64.movRegReg Reg.RAX allocPtrReg)
+                Instr(X64.addRegReg allocPtrReg Reg.RDX)
+                storeContextField 0 allocPtrReg
+            ]
+        if gcTrampolineAddr <> 0L then
+            gcCheckCount <- gcCheckCount + 1
+            let lblGcCheck = freshGuardLabel "gc_alloc_bytes_c"
+            let lblGcTrig = freshGuardLabel "gc_alloc_bytes_trig"
+            let lblGcOk = freshGuardLabel "gc_alloc_bytes_ok"
+            let stackMap = consumeAllocSafepointStackMap ctx "alloc-bytes"
+            let saves =
+                [ Instr(X64.push Reg.RBX) ] @
+                (allocatedCallerSaved |> List.map (fun r -> Instr(X64.push r)))
+            seqList [
+                loadAtomTo ctx byteLen Reg.RDX
+                Instr(X64.movRegReg Reg.RCX allocPtrReg)
+                Instr(X64.addRegReg Reg.RCX Reg.RDX)
+                loadContextField Reg.RAX 8
+                LabelBlock [
+                    (lblGcCheck, Br(Cond.CLess(Reg.RCX, Reg.RAX), lblGcOk, lblGcTrig))
+                    (lblGcTrig, seqList [
+                        yield storeContextField 0 allocPtrReg
+                        yield! saves
+                        yield storeGcSiteDiagnostic ctx "alloc-bytes" 0 stackMap
+                        yield storeRootHomes stackMap
+                        yield pushGcBitmapRootFrame stackMap
+                        yield Instr(X64.movRegReg Reg.RBX Reg.RSP)
+                        yield Instr(X64.movRegReg Reg.RDI Reg.RBP)
+                        yield Instr(X64.movRegReg Reg.RSI Reg.RBX)
+                        yield Instr(andImmBest Reg.RSP -16)
+                        yield CallAddr gcTrampolineAddr
+                        yield Instr(X64.movRegReg Reg.RSP Reg.RBX)
+                        yield popGcBitmapRootFrame stackMap
+                        yield! (allocatedCallerSaved |> List.rev |> List.map (fun r -> Instr(X64.pop r)))
+                        yield Instr(X64.pop Reg.RBX)
+                        yield reloadRootHomes stackMap
+                        yield loadContextField allocPtrReg 0
+                        yield Goto lblGcOk
+                    ])
+                    (lblGcOk, allocateFromCurrent)
+                ]
+            ]
+        else
+            allocateFromCurrent
+
     | LowBuiltin("AllocPtr"), [] ->
         // GC pre-check: if R12 >= AllocEnd, collect before allocating
         if gcTrampolineAddr <> 0L then
@@ -6823,6 +6912,7 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.movRegReg Reg.RAX Reg.R12)
                     Instr(subRegReg Reg.RAX Reg.R14)
                     Instr(X64.addImmBest Reg.R12 16)
+                    storeContextField 0 allocPtrReg
                     Goto "done"
                 ])
                 ("pos_inf", seqList [
@@ -6837,6 +6927,7 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.movRegReg Reg.RAX Reg.R12)
                     Instr(subRegReg Reg.RAX Reg.R14)
                     Instr(X64.addImmBest Reg.R12 16)
+                    storeContextField 0 allocPtrReg
                     Goto "done"
                 ])
                 ("pos_inf_alloc", seqList [
@@ -6847,6 +6938,7 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.movRegReg Reg.RAX Reg.R12)
                     Instr(subRegReg Reg.RAX Reg.R14)
                     Instr(X64.addImmBest Reg.R12 16)
+                    storeContextField 0 allocPtrReg
                     Goto "done"
                 ])
                 ("do_div", seqList [
@@ -6877,6 +6969,7 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.movRegReg Reg.RAX Reg.R12)
                     Instr(subRegReg Reg.RAX Reg.R14)
                     Instr(X64.addImmBest Reg.R12 16)
+                    storeContextField 0 allocPtrReg
                     Goto "done"
                 ])
                 yield! genArithSlowWithConversion slowAddr "done"
@@ -6918,6 +7011,7 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.movRegReg Reg.RAX Reg.R12)
                     Instr(subRegReg Reg.RAX Reg.R14)
                     Instr(X64.addImmBest Reg.R12 16)
+                    storeContextField 0 allocPtrReg
                     Goto "done"
                 ])
                 ("ok", seqList [
@@ -8023,6 +8117,7 @@ let rec private genPrimopWithCallerSaved
                             Instr(X64.movRegReg Reg.RAX Reg.R12)
                             Instr(subRegReg Reg.RAX Reg.R14)
                             Instr(X64.addImmBest Reg.R12 16)
+                            storeContextField 0 allocPtrReg
                             Goto "done_inner"
                         ])
                         ("done_inner", Goto "done")
@@ -8043,6 +8138,7 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.movRegReg Reg.RAX Reg.R12)
                     Instr(subRegReg Reg.RAX Reg.R14)
                     Instr(X64.addImmBest Reg.R12 16)
+                    storeContextField 0 allocPtrReg
                     Goto "done"
                 ])
                 ("done", Nil)
@@ -8454,99 +8550,6 @@ let rec private genPrimopWithCallerSaved
 
     | LowBuiltin("fsharp_string_eq_lower_lit"), _ ->
         failwith "fsharp_string_eq_lower_lit expects a string, literal length, and literal UTF-16 char codes"
-
-    | LowBuiltin(name), [key] when name.StartsWith(fsharpStaticStringRgbaMapTryFindPrefix, System.StringComparison.Ordinal) ->
-        let tableName = name.Substring(fsharpStaticStringRgbaMapTryFindPrefix.Length)
-        let tablePtr =
-            tryGetFSharpStaticStringRgbaMapTable tableName
-            |> Option.defaultWith (fun () -> failwithf "unregistered static RGBA string map table: %s" tableName)
-        let p = freshGuardLabel "fsharp_static_rgba_map"
-        let entry = p + "_entry"
-        let nonZero = p + "_non_zero"
-        let deref = p + "_deref"
-        let entryLoop = p + "_entry_loop"
-        let maybeMatch = p + "_maybe_match"
-        let charTest = p + "_char_test"
-        let charBody = p + "_char_body"
-        let charNext = p + "_char_next"
-        let found = p + "_found"
-        let nextEntry = p + "_next_entry"
-        let notFound = p + "_not_found"
-        let doneLabel = p + "_done"
-        LabelBlock [
-            (entry, seqList [
-                Instr(X64.push Reg.R8)
-                Instr(X64.push Reg.R9)
-                Instr(X64.push Reg.R10)
-                Instr(X64.push Reg.R11)
-                Instr(X64.push Reg.R13)
-                loadAtomTo ctx key Reg.RAX
-                Br(Cond.CZero Reg.RAX, notFound, nonZero)
-            ])
-            (nonZero, seqList [
-                Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                Instr(andImmBest Reg.RDX 7)
-                Br(Cond.CNotZero Reg.RDX, notFound, deref)
-            ])
-            (deref, seqList [
-                Instr(leaRegSib Reg.R8 heapBaseReg Reg.RAX 1)
-                Instr(movReg32Mem Reg.R13 Reg.R8)
-                Instr(shrRegImm8 Reg.R13 8uy)
-                Instr(X64.movImm64 Reg.R9 (uint64 (int64 tablePtr)))
-                Instr(movReg32Mem Reg.R10 Reg.R9)
-                Instr(X64.addImmBest Reg.R9 8)
-                Goto entryLoop
-            ])
-            (entryLoop, seqList [
-                Br(Cond.CZero Reg.R10, notFound, maybeMatch)
-            ])
-            (maybeMatch, seqList [
-                Instr(movReg32Mem Reg.RCX Reg.R9)
-                Br(Cond.CEqual(Reg.RCX, Reg.R13), charTest, nextEntry)
-            ])
-            (charTest, seqList [
-                Instr(movRegMemDisp8 Reg.R11 Reg.R9 8y)
-                Instr(X64.xorRegReg Reg.RAX Reg.RAX)
-                Goto charBody
-            ])
-            (charBody, seqList [
-                Br(Cond.CEqual(Reg.RAX, Reg.R13), found, charNext)
-            ])
-            (charNext, seqList [
-                Instr(X64.movRegReg Reg.RCX Reg.R8)
-                Instr(leaRegSib Reg.RCX Reg.RCX Reg.RAX 2)
-                Instr(X64.addImmBest Reg.RCX 4)
-                Instr(movzxRegMemWord Reg.RCX Reg.RCX)
-                Instr(X64.movRegReg Reg.RDX Reg.R11)
-                Instr(leaRegSib Reg.RDX Reg.RDX Reg.RAX 2)
-                Instr(movzxRegMemWord Reg.RDX Reg.RDX)
-                Br(Cond.CNotEqual(Reg.RCX, Reg.RDX), nextEntry, p + "_char_advance")
-            ])
-            (p + "_char_advance", seqList [
-                Instr(X64.addImmBest Reg.RAX 1)
-                Goto charBody
-            ])
-            (found, seqList [
-                Instr(movReg32MemDisp8 Reg.RAX Reg.R9 4y)
-                Goto doneLabel
-            ])
-            (nextEntry, seqList [
-                Instr(X64.addImmBest Reg.R9 16)
-                Instr(X64.subImmBest Reg.R10 1)
-                Goto entryLoop
-            ])
-            (notFound, seqList [
-                Instr(X64.movImm64 Reg.RAX 0xFFFFFFFFFFFFFFFFUL)
-                Goto doneLabel
-            ])
-            (doneLabel, seqList [
-                Instr(X64.pop Reg.R13)
-                Instr(X64.pop Reg.R11)
-                Instr(X64.pop Reg.R10)
-                Instr(X64.pop Reg.R9)
-                Instr(X64.pop Reg.R8)
-            ])
-        ]
 
     | LowBuiltin(name), [key] when name.StartsWith(fsharpStaticStringStringMapTryFindPrefix, System.StringComparison.Ordinal) ->
         let tableName = name.Substring(fsharpStaticStringStringMapTryFindPrefix.Length)
@@ -9095,6 +9098,9 @@ let rec private genPrimopWithCallerSaved
         let p = freshGuardLabel "fsharp_private_immut_get_raw"
         let entry = p + "_entry"
         let nonZero = p + "_non_zero"
+        let deref = p + "_deref"
+        let checkParent = p + "_check_parent"
+        let parentForwarded = p + "_parent_forwarded"
         let loadField = p + "_load"
         let undef = p + "_undef"
         let doneLabel = p + "_done"
@@ -9106,10 +9112,23 @@ let rec private genPrimopWithCallerSaved
             (nonZero, seqList [
                 Instr(X64.movRegReg Reg.RDX Reg.RAX)
                 Instr(andImmBest Reg.RDX 7)
-                Br(Cond.CNotZero Reg.RDX, undef, loadField)
+                Br(Cond.CNotZero Reg.RDX, undef, deref)
+            ])
+            (deref, seqList [
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
+            ])
+            (checkParent, seqList [
+                Instr(movzxRegMemByte Reg.RDX Reg.RAX)
+                Instr(X64.subImmBest Reg.RDX 7)
+                Br(Cond.CZero Reg.RDX, parentForwarded, loadField)
+            ])
+            (parentForwarded, seqList [
+                Instr(movReg32MemDisp8 Reg.RAX Reg.RAX 4y)
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
             ])
             (loadField, seqList [
-                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
                 Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
                 Instr(X64.movRegReg Reg.RDX Reg.RAX)
                 Instr(X64.subImmBest Reg.RDX 7)
@@ -9124,19 +9143,55 @@ let rec private genPrimopWithCallerSaved
 
     | LowBuiltin("fsharp_private_immutable_field_get_unchecked"), [arr; Lit index] ->
         let disp = compactArrayFieldDisp index
-        seqList [
-            loadAtomTo ctx arr Reg.RAX
-            Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
-            Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
+        let p = freshGuardLabel "fsharp_private_immut_get_unchecked"
+        let checkParent = p + "_check_parent"
+        let parentForwarded = p + "_parent_forwarded"
+        let loadField = p + "_load"
+        LabelBlock [
+            (p + "_entry", seqList [
+                loadAtomTo ctx arr Reg.RAX
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
+            ])
+            (checkParent, seqList [
+                Instr(movzxRegMemByte Reg.RDX Reg.RAX)
+                Instr(X64.subImmBest Reg.RDX 7)
+                Br(Cond.CZero Reg.RDX, parentForwarded, loadField)
+            ])
+            (parentForwarded, seqList [
+                Instr(movReg32MemDisp8 Reg.RAX Reg.RAX 4y)
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
+            ])
+            (loadField, Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp))
         ]
 
     | LowBuiltin("fsharp_private_field_get_smi_unchecked"), [arr; Lit index] ->
         let disp = compactArrayFieldDisp index
-        seqList [
-            loadAtomTo ctx arr Reg.RAX
-            Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
-            Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
-            Instr(X64.movsxd Reg.RAX)
+        let p = freshGuardLabel "fsharp_private_get_smi_unchecked"
+        let checkParent = p + "_check_parent"
+        let parentForwarded = p + "_parent_forwarded"
+        let loadField = p + "_load"
+        LabelBlock [
+            (p + "_entry", seqList [
+                loadAtomTo ctx arr Reg.RAX
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
+            ])
+            (checkParent, seqList [
+                Instr(movzxRegMemByte Reg.RDX Reg.RAX)
+                Instr(X64.subImmBest Reg.RDX 7)
+                Br(Cond.CZero Reg.RDX, parentForwarded, loadField)
+            ])
+            (parentForwarded, seqList [
+                Instr(movReg32MemDisp8 Reg.RAX Reg.RAX 4y)
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
+            ])
+            (loadField, seqList [
+                Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
+                Instr(X64.movsxd Reg.RAX)
+            ])
         ]
 
     | LowBuiltin("fsharp_private_immutable_field_get"), [arr; Lit index] ->
@@ -9144,6 +9199,9 @@ let rec private genPrimopWithCallerSaved
         let p = freshGuardLabel "fsharp_private_immut_get"
         let entry = p + "_entry"
         let nonZero = p + "_non_zero"
+        let deref = p + "_deref"
+        let checkParent = p + "_check_parent"
+        let parentForwarded = p + "_parent_forwarded"
         let loadField = p + "_load"
         let valueNonZero = p + "_value_non_zero"
         let valueTagCheck = p + "_value_tag_check"
@@ -9160,10 +9218,23 @@ let rec private genPrimopWithCallerSaved
             (nonZero, seqList [
                 Instr(X64.movRegReg Reg.RDX Reg.RAX)
                 Instr(andImmBest Reg.RDX 7)
-                Br(Cond.CNotZero Reg.RDX, undef, loadField)
+                Br(Cond.CNotZero Reg.RDX, undef, deref)
+            ])
+            (deref, seqList [
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
+            ])
+            (checkParent, seqList [
+                Instr(movzxRegMemByte Reg.RDX Reg.RAX)
+                Instr(X64.subImmBest Reg.RDX 7)
+                Br(Cond.CZero Reg.RDX, parentForwarded, loadField)
+            ])
+            (parentForwarded, seqList [
+                Instr(movReg32MemDisp8 Reg.RAX Reg.RAX 4y)
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
             ])
             (loadField, seqList [
-                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
                 Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
                 Instr(X64.movRegReg Reg.RDX Reg.RAX)
                 Instr(X64.subImmBest Reg.RDX 7)
@@ -9245,32 +9316,53 @@ let rec private genPrimopWithCallerSaved
             (doneLabel, Nil)
         ]
 
+    | LowBuiltin("fsharp_private_union_tag"), [value] when rawPrivateUnionTagEnabled() ->
+        Instr(genPrivateUnionTagRaw ctx value)
+
     | LowBuiltin("fsharp_private_union_tag"), [value] ->
-        if rawPrivateUnionTagEnabled() then
-            Instr(genPrivateUnionTagRaw ctx value)
-        else
-            let p = freshGuardLabel "fsharp_private_union_tag"
-            let entry = p + "_entry"
-            let heapOrZero = p + "_heap_or_zero"
-            let loadTag = p + "_load"
-            let doneLabel = p + "_done"
-            LabelBlock [
-                (entry, seqList [
-                    loadAtomTo ctx value Reg.RAX
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero Reg.RDX, doneLabel, heapOrZero)
-                ])
-                (heapOrZero, seqList [
-                    Br(Cond.CZero Reg.RAX, doneLabel, loadTag)
-                ])
-                (loadTag, seqList [
-                    Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
-                    Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX (compactArrayFieldDisp 0L))
-                    Goto doneLabel
-                ])
-                (doneLabel, Nil)
-            ]
+        let p = freshGuardLabel "fsharp_private_union_tag"
+        let entry = p + "_entry"
+        let nonZero = p + "_non_zero"
+        let deref = p + "_deref"
+        let checkParent = p + "_check_parent"
+        let parentForwarded = p + "_parent_forwarded"
+        let loadTag = p + "_load"
+        let zero = p + "_zero"
+        let doneLabel = p + "_done"
+        LabelBlock [
+            (entry, seqList [
+                loadAtomTo ctx value Reg.RAX
+                Br(Cond.CZero Reg.RAX, zero, nonZero)
+            ])
+            (nonZero, seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(andImmBest Reg.RDX 7)
+                Br(Cond.CNotZero Reg.RDX, doneLabel, deref)
+            ])
+            (deref, seqList [
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
+            ])
+            (checkParent, seqList [
+                Instr(movzxRegMemByte Reg.RDX Reg.RAX)
+                Instr(X64.subImmBest Reg.RDX 7)
+                Br(Cond.CZero Reg.RDX, parentForwarded, loadTag)
+            ])
+            (parentForwarded, seqList [
+                Instr(movReg32MemDisp8 Reg.RAX Reg.RAX 4y)
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
+            ])
+            (loadTag, seqList [
+                Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX (compactArrayFieldDisp 0L))
+                Goto doneLabel
+            ])
+            (zero, seqList [
+                Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                Goto doneLabel
+            ])
+            (doneLabel, Nil)
+        ]
 
     | LowBuiltin("fsharp_union_tag"), [value] ->
         let p = freshGuardLabel "fsharp_union_tag"
@@ -9323,6 +9415,9 @@ let rec private genPrimopWithCallerSaved
         let p = freshGuardLabel "fsharp_private_get_smi"
         let entry = p + "_entry"
         let nonZero = p + "_non_zero"
+        let deref = p + "_deref"
+        let checkParent = p + "_check_parent"
+        let parentForwarded = p + "_parent_forwarded"
         let loadField = p + "_load"
         let undef = p + "_undef"
         let doneLabel = p + "_done"
@@ -9334,10 +9429,23 @@ let rec private genPrimopWithCallerSaved
             (nonZero, seqList [
                 Instr(X64.movRegReg Reg.RDX Reg.RAX)
                 Instr(andImmBest Reg.RDX 7)
-                Br(Cond.CNotZero Reg.RDX, undef, loadField)
+                Br(Cond.CNotZero Reg.RDX, undef, deref)
+            ])
+            (deref, seqList [
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
+            ])
+            (checkParent, seqList [
+                Instr(movzxRegMemByte Reg.RDX Reg.RAX)
+                Instr(X64.subImmBest Reg.RDX 7)
+                Br(Cond.CZero Reg.RDX, parentForwarded, loadField)
+            ])
+            (parentForwarded, seqList [
+                Instr(movReg32MemDisp8 Reg.RAX Reg.RAX 4y)
+                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
+                Goto checkParent
             ])
             (loadField, seqList [
-                Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
                 Instr(mov32RegMemDisp32 Reg.RAX Reg.RAX disp)
                 Instr(X64.movsxd Reg.RAX)
                 Goto doneLabel
@@ -9490,7 +9598,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
             | _ when directPrimBranchEnabled() && not (primReturnsScalarBool primop) ->
-                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 acc.Add(genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 releaseDeadAtomUses ctx body args
                 terminal <- Some(TerminalBranch(BranchRaxJsBool, thn, els))
@@ -9499,7 +9607,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 let loc = allocate ctx vr
                 ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
                 setKnownFactsFromPrim ctx vr primop args
-                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 acc.Add(genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 acc.Add(storeTo ctx loc)
                 advance body args
@@ -9511,7 +9619,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
             | None when directPrimBranchEnabled() ->
-                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 acc.Add(genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 releaseDeadAtomUses ctx body args
                 terminal <- Some(TerminalBranch(BranchRaxScalarBool, thn, els))
@@ -9520,7 +9628,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                 let loc = allocate ctx vr
                 ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
                 setKnownFactsFromPrim ctx vr primop args
-                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 acc.Add(genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 acc.Add(storeTo ctx loc)
                 advance body args
@@ -9532,7 +9640,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
             setKnownFactsFromPrim ctx vr primop args
-            let callerSaved = callerSavedRegsAfterBinding ctx vr body
+            let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
             acc.Add(genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
             acc.Add(storeTo ctx loc)
             advance body args
@@ -9952,7 +10060,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             callRootFrame |> Option.iter (fun map ->
                 acc.Add(popGcBitmapRootFrame map)
                 acc.Add(reloadRootHomes map))
-            // Reload R12 from context — callee may have bumped allocPtr
+            // Reload R12 from context — callee may have bumped allocPtr.
             acc.Add(loadContextField allocPtrReg 0)
             acc.Add(storeTo ctx loc)
             advance body args
@@ -9961,17 +10069,20 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             ctx.RootKinds.[vr] <- true
             let callRootFrame = tryBuildCallRootFrame ctx true "call_indirect" vr body (addr :: args)
             let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
-            let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + args.Length
+            let targetSlotBytes = 8
+            let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + args.Length + 1
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
             callRootFrame |> Option.iter (fun map ->
                 acc.Add(storeRootHomes map)
                 acc.Add(pushGcBitmapRootFrame map))
             for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
             if alignPad > 0 then acc.Add(pushStackAlignPad)
+            acc.Add(loadCallTargetTo ctx addr Reg.RAX)
+            acc.Add(Instr(X64.push Reg.RAX))
             for arg in List.rev args do
                 acc.Add(loadAtomTo ctx arg Reg.RCX)
                 acc.Add(Instr(X64.push Reg.RCX))
-            acc.Add(loadCallTargetTo ctx addr Reg.RAX)
+            acc.Add(Instr(movRegMemDisp32 Reg.RAX Reg.RSP (args.Length * 8)))
             if indirectCallGuardStart < indirectCallGuardEnd then
                 let chkHi = freshGuardLabel "join_K_calli_chk_hi"
                 let okLbl = freshGuardLabel "join_K_calli_ok"
@@ -10007,7 +10118,6 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     // Range guard passed — target is in JIT region, skip redundant validator
                     (okLbl, Goto okCallLbl)
                     (okCallLbl, seqList [
-                        loadCallTargetTo ctx addr Reg.RAX
                         Instr(callReg Reg.RAX)
                         Goto contLbl
                     ])
@@ -10040,13 +10150,12 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         Goto contLbl
                     ])
                     (okLbl, seqList [
-                        loadCallTargetTo ctx addr Reg.RAX
                         Instr(callReg Reg.RAX)
                         Goto contLbl
                     ])
                     (contLbl, Nil)
                 ])
-            let cleanup = args.Length * 8 + alignPad
+            let cleanup = args.Length * 8 + targetSlotBytes + alignPad
             if cleanup > 0 then acc.Add(Instr(X64.addImmBest Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             callRootFrame |> Option.iter (fun map ->
@@ -10117,13 +10226,16 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             let callRootFrame = tryBuildCallRootFrame ctx true "jscall_indirect" vr body (addr :: thisArg :: args)
             let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
             let argCount = List.length args
-            let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + argCount + 2
+            let targetSlotBytes = 8
+            let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + argCount + 3
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
             callRootFrame |> Option.iter (fun map ->
                 acc.Add(storeRootHomes map)
                 acc.Add(pushGcBitmapRootFrame map))
             for reg in allocatedCallerSaved do acc.Add(Instr(X64.push reg))
             if alignPad > 0 then acc.Add(pushStackAlignPad)
+            acc.Add(loadCallTargetTo ctx addr Reg.RCX)
+            acc.Add(Instr(X64.push Reg.RCX))
             for arg in List.rev args do
                 acc.Add(loadCallValueTo ctx arg Reg.RAX)
                 acc.Add(Instr(X64.push Reg.RAX))
@@ -10131,7 +10243,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(Instr(X64.push Reg.RAX))
             acc.Add(loadCallValueTo ctx thisArg Reg.RAX)
             acc.Add(Instr(X64.push Reg.RAX))
-            acc.Add(loadCallTargetTo ctx addr Reg.RCX)
+            acc.Add(Instr(movRegMemDisp32 Reg.RCX Reg.RSP ((argCount + 2) * 8)))
             if indirectCallGuardStart < indirectCallGuardEnd then
                 let chkHi = freshGuardLabel "join_K_jscalli_chk_hi"
                 let okLbl = freshGuardLabel "join_K_jscalli_ok"
@@ -10167,7 +10279,6 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     // Range guard passed — target is in JIT region, skip redundant validator
                     (okLbl, Goto okCallLbl)
                     (okCallLbl, seqList [
-                        loadCallTargetTo ctx addr Reg.RCX
                         Instr(callReg Reg.RCX)
                         Goto contLbl
                     ])
@@ -10200,13 +10311,12 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         Goto contLbl
                     ])
                     (okLbl, seqList [
-                        loadCallTargetTo ctx addr Reg.RCX
                         Instr(callReg Reg.RCX)
                         Goto contLbl
                     ])
                     (contLbl, Nil)
                 ])
-            let stackUsed = (argCount + 2) * 8 + alignPad
+            let stackUsed = (argCount + 2) * 8 + targetSlotBytes + alignPad
             if stackUsed > 0 then acc.Add(Instr(X64.addImmBest Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do acc.Add(Instr(X64.pop reg))
             callRootFrame |> Option.iter (fun map ->
@@ -10920,7 +11030,10 @@ let genFrameInit (_ctx: AllocCtx) (_initialStackOffset: int) (_frameSize: int) :
 /// Generated function signature: nativeint (contextPtr) -> int64
 /// contextPtr points to RuntimeContext (immediately before heap base)
 let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] =
-    let expr = LowIR.lowerGotoArgsToAssignments expr
+    let expr =
+        expr
+        |> LowIR.lowerGotoArgsToAssignments
+        |> LowIR.normalizeSemanticBuiltins
     currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
     currentCompileFuncName <- "<main>"
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
@@ -10989,7 +11102,10 @@ let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) 
 /// Compile to executable bytes with patches for direct calls
 /// Generated function signature: nativeint (contextPtr) -> int64
 let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] * AddrPatch list =
-    let expr = LowIR.lowerGotoArgsToAssignments expr
+    let expr =
+        expr
+        |> LowIR.lowerGotoArgsToAssignments
+        |> LowIR.normalizeSemanticBuiltins
     currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
     currentCompileFuncName <- "<main>"
     let initialStackOffset = -40  // 4 callee-saved pushes: R12[-8], R13[-16], R14[-24], R15[-32]
@@ -11058,6 +11174,7 @@ let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (e
 /// Used for builtins - no main wrapper, just the function itself
 /// Args passed on stack at [rbp+16], [rbp+24], ...
 let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func: FunDef) : byte[] =
+    let func = { func with Body = LowIR.normalizeSemanticBuiltins func.Body }
     currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
     currentCompileFuncName <- func.Name
     let initialStackOffset = -8
@@ -11247,7 +11364,7 @@ let private directRegCallAbiFunctionsForProgram (prog: Program) =
     if directCallRegisterArgsEnabled() then
         prog.Functions
         |> List.choose (fun f ->
-            if f.DirectCallAbi && f.Params <= directCallArgRegs.Length then Some f.Name
+            if f.DirectCallAbi && not f.ThisParam && not f.EnvParam && f.Params <= directCallArgRegs.Length then Some f.Name
             else None)
         |> Set.ofList
     else
@@ -11255,7 +11372,10 @@ let private directRegCallAbiFunctionsForProgram (prog: Program) =
 
 /// Compile a program with function definitions
 let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] =
-    let prog = LowIR.lowerProgramGotoArgsToAssignments prog
+    let prog =
+        prog
+        |> LowIR.lowerProgramGotoArgsToAssignments
+        |> LowIR.normalizeSemanticBuiltinProgram
     let functionRootInfo = inferFunctionRootInfo prog jsCallConvention
     let functionMaySafepoints = inferFunctionMaySafepoints builtins prog
     // Collect internal function labels referenced by calls/func-addr so we can
@@ -11310,6 +11430,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
 
     // Compile each function as a labeled block
     let swFuncs = System.Diagnostics.Stopwatch.StartNew()
+    writeCpsEntryTraceMap prog.Functions
     let funcBlocks =
         let out = ResizeArray<_>()
         let totalFuncs = prog.Functions.Length
@@ -11396,6 +11517,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 Instr(X64.push Reg.RBP)
                 Instr(X64.movRegReg Reg.RBP Reg.RSP)
                 genStackAlloc func.Name frameSize
+                genCpsEntryTrace i
                 genFrameInit ctx initialStackOffset frameSize
                 saveEntryExnChain ctx
             ]
@@ -11457,6 +11579,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         conditionalSetEntryRBP
+        genCpsEntryTrace -1
         genFrameInit mainCtx mainInitialStackOffset2 mainFrameSize2
         saveEntryExnChain mainCtx
     ]
@@ -11671,20 +11794,37 @@ let private jitResolveLabelScoped (cfg: JitCfg) (scopes: ResizeArray<System.Coll
         | false, _ -> jitLabel cfg name  // fallback to global function labels only
 
 let rec private jitFlattenS (cfg: JitCfg) (block: int) (s: S) : int =
-    diagFlattenSCalls <- diagFlattenSCalls + 1
-    match s with
-    | Nil -> block
-    | Instr bytes -> jitEmit cfg block (CRaw bytes); block
-    | CallAddr addr -> jitEmit cfg block (CCallAddr addr); block
-    | MovAddrSlot(reg, addr) -> jitEmit cfg block (CMovAddrSlot(reg, addr)); block
-    | CallLabel label -> jitEmit cfg block (CCallLabel (jitLabel cfg label)); block
-    | LeaLabel(reg, label) -> jitEmit cfg block (CLeaLabel(reg, jitLabel cfg label)); block
-    | Seq(a, b) ->
-        let block' = jitFlattenS cfg block a
-        jitFlattenS cfg block' b
-    | other ->
-        diagFlattenSFallback <- diagFlattenSFallback + 1
-        jitLowerS cfg block other
+    let mutable cur = block
+    let mutable stmt = s
+    let mutable running = true
+    while running do
+        diagFlattenSCalls <- diagFlattenSCalls + 1
+        match stmt with
+        | Nil ->
+            running <- false
+        | Instr bytes ->
+            jitEmit cfg cur (CRaw bytes)
+            running <- false
+        | CallAddr addr ->
+            jitEmit cfg cur (CCallAddr addr)
+            running <- false
+        | MovAddrSlot(reg, addr) ->
+            jitEmit cfg cur (CMovAddrSlot(reg, addr))
+            running <- false
+        | CallLabel label ->
+            jitEmit cfg cur (CCallLabel (jitLabel cfg label))
+            running <- false
+        | LeaLabel(reg, label) ->
+            jitEmit cfg cur (CLeaLabel(reg, jitLabel cfg label))
+            running <- false
+        | Seq(a, b) ->
+            cur <- jitFlattenS cfg cur a
+            stmt <- b
+        | other ->
+            diagFlattenSFallback <- diagFlattenSFallback + 1
+            cur <- jitLowerS cfg cur other
+            running <- false
+    cur
 
 /// Lower any S tree into CBlocks (handles LabelBlock/Br/Goto/Ret).
 /// Returns continuation block index.
@@ -11997,7 +12137,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
             | _ when directPrimBranchEnabled() && not (primReturnsScalarBool primop) ->
-                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 releaseDeadAtomUses ctx body args
                 terminal <- Some(TerminalBranch(BranchRaxJsBool, thn, els))
@@ -12006,7 +12146,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 let loc = allocate ctx vr
                 ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
                 setKnownFactsFromPrim ctx vr primop args
-                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 block <- jitFlattenS cfg block (storeTo ctx loc)
                 advance body args
@@ -12018,7 +12158,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 terminal <- Some(TerminalBranch(test, thn, els))
                 running <- false
             | None when directPrimBranchEnabled() ->
-                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 releaseDeadAtomUses ctx body args
                 terminal <- Some(TerminalBranch(BranchRaxScalarBool, thn, els))
@@ -12027,7 +12167,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 let loc = allocate ctx vr
                 ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
                 setKnownFactsFromPrim ctx vr primop args
-                let callerSaved = callerSavedRegsAfterBinding ctx vr body
+                let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
                 block <- jitFlattenS cfg block (genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
                 block <- jitFlattenS cfg block (storeTo ctx loc)
                 advance body args
@@ -12039,7 +12179,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- classifyPrimResult ctx primop
             setKnownFactsFromPrim ctx vr primop args
-            let callerSaved = callerSavedRegsAfterBinding ctx vr body
+            let callerSaved = callerSavedRegsForPrimop ctx vr primop args body
             block <- jitFlattenS cfg block (genPrimopWithCallerSaved ctx builtins (Some callerSaved) primop args)
             block <- jitFlattenS cfg block (storeTo ctx loc)
             advance body args
@@ -12428,7 +12568,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (popGcBitmapRootFrame map)
                 block <- jitFlattenS cfg block (reloadRootHomes map))
-            // Reload R12 from context — callee may have bumped allocPtr
+            // Reload R12 from context — callee may have bumped allocPtr.
             block <- jitFlattenS cfg block (loadContextField allocPtrReg 0)
             block <- jitFlattenS cfg block (storeTo ctx loc)
             advance body args
@@ -12438,17 +12578,20 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             ctx.RootKinds.[vr] <- true
             let callRootFrame = tryBuildCallRootFrame ctx true "call_indirect" vr body (addr :: args)
             let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
-            let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + args.Length
+            let targetSlotBytes = 8
+            let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + args.Length + 1
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (storeRootHomes map)
                 block <- jitFlattenS cfg block (pushGcBitmapRootFrame map))
             for reg in allocatedCallerSaved do jitEmit cfg block (CRaw (X64.push reg))
             if alignPad > 0 then jitEmit cfg block (CRaw pushStackAlignPadBytes)
+            block <- jitFlattenS cfg block (loadCallTargetTo ctx addr Reg.RAX)
+            jitEmit cfg block (CRaw (X64.push Reg.RAX))
             for arg in List.rev args do
                 block <- jitFlattenS cfg block (loadAtomTo ctx arg Reg.RCX)
                 jitEmit cfg block (CRaw (X64.push Reg.RCX))
-            block <- jitFlattenS cfg block (loadCallTargetTo ctx addr Reg.RAX)
+            jitEmit cfg block (CRaw (movRegMemDisp32 Reg.RAX Reg.RSP (args.Length * 8)))
             let okCallLbl = jitNewBlock cfg
             let badLbl = jitNewBlock cfg
             let contLbl = jitNewBlock cfg
@@ -12460,7 +12603,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg okCallLbl (CRaw (callReg Reg.RAX))
             jitTerm cfg okCallLbl (CJmp contLbl)
             block <- contLbl
-            let cleanup = args.Length * 8 + alignPad
+            let cleanup = args.Length * 8 + targetSlotBytes + alignPad
             if cleanup > 0 then jitEmit cfg block (CRaw (X64.addImmBest Reg.RSP cleanup))
             for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
             callRootFrame |> Option.iter (fun map ->
@@ -12532,13 +12675,16 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             let callRootFrame = tryBuildCallRootFrame ctx true "jscall_indirect" vr body (addr :: thisArg :: args)
             let allocatedCallerSaved = callerSavedRegsForCall ctx vr body
             let argCount = List.length args
-            let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + argCount + 2
+            let targetSlotBytes = 8
+            let totalPushes = callRootFrameSlots callRootFrame + allocatedCallerSaved.Length + argCount + 3
             let alignPad = if totalPushes % 2 = 1 then 8 else 0
             callRootFrame |> Option.iter (fun map ->
                 block <- jitFlattenS cfg block (storeRootHomes map)
                 block <- jitFlattenS cfg block (pushGcBitmapRootFrame map))
             for reg in allocatedCallerSaved do jitEmit cfg block (CRaw (X64.push reg))
             if alignPad > 0 then jitEmit cfg block (CRaw pushStackAlignPadBytes)
+            block <- jitFlattenS cfg block (loadCallTargetTo ctx addr Reg.RCX)
+            jitEmit cfg block (CRaw (X64.push Reg.RCX))
             for arg in List.rev args do
                 block <- jitFlattenS cfg block (loadCallValueTo ctx arg Reg.RAX)
                 jitEmit cfg block (CRaw (X64.push Reg.RAX))
@@ -12546,7 +12692,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw (X64.push Reg.RAX))
             block <- jitFlattenS cfg block (loadCallValueTo ctx thisArg Reg.RAX)
             jitEmit cfg block (CRaw (X64.push Reg.RAX))
-            block <- jitFlattenS cfg block (loadCallTargetTo ctx addr Reg.RCX)
+            jitEmit cfg block (CRaw (movRegMemDisp32 Reg.RCX Reg.RSP ((argCount + 2) * 8)))
             let okCallLbl = jitNewBlock cfg
             let badLbl = jitNewBlock cfg
             let contLbl = jitNewBlock cfg
@@ -12558,7 +12704,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg okCallLbl (CRaw (callReg Reg.RCX))
             jitTerm cfg okCallLbl (CJmp contLbl)
             block <- contLbl
-            let stackUsed = (argCount + 2) * 8 + alignPad
+            let stackUsed = (argCount + 2) * 8 + targetSlotBytes + alignPad
             if stackUsed > 0 then jitEmit cfg block (CRaw (X64.addImmBest Reg.RSP stackUsed))
             for reg in List.rev allocatedCallerSaved do jitEmit cfg block (CRaw (X64.pop reg))
             callRootFrame |> Option.iter (fun map ->
@@ -12583,7 +12729,37 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
 
 /// JIT compile LetICGet — builds IC S tree and lowers it, returns the done block index.
 and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (curBlock: int) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) : int =
-    if disableICGetForDebug then
+    if useConservativeJitICGet then
+        let regsToSave = allocatableRegs
+        let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
+        let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+        let safeICGet =
+            seqList (
+                saveInstrs @
+                [ loadAtom ctx obj
+                  Instr(X64.push Reg.RAX)
+                  loadContextField Reg.RCX 0
+                  Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+                  Instr(X64.jleRel32 3)
+                  Instr(X64.movRegReg allocPtrReg Reg.RCX)
+                  storeContextField 0 allocPtrReg
+                  Instr(X64.pop Reg.RCX)
+                  Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
+                  Instr(X64.push Reg.RAX)
+                  Instr(X64.movImm64 Reg.RAX (uint64 propHash))
+                  Instr(X64.push Reg.RAX)
+                  Instr(X64.push Reg.RCX)
+                  if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+                  else Instr(X64.movImm64 Reg.RAX 3UL)
+                  Instr(X64.addImmBest Reg.RSP 24)
+                  loadContextField allocPtrReg 0
+                  Instr(X64.movRegReg Reg.RCX Reg.RAX) ] @
+                restoreInstrs @
+                [ Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                  storeTo ctx loc ])
+        jitFlattenS cfg curBlock safeICGet |> ignore
+        curBlock
+    elif disableICGetForDebug then
         jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RAX 3UL))
         jitFlattenS cfg curBlock (storeTo ctx loc) |> ignore
         curBlock
@@ -12770,10 +12946,10 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
                     storeTo ctx loc
                     Goto (il "ic_done")
                 ]))
-            (il "ic_done", Nil)
+            (il "ic_done", Instr([| 0x90uy |]))
         ]
         let _ = jitLowerS cfg curBlock icS
-        cfg.Labels.[il "ic_done"]
+        cfg.Labels.[jitScopedLabelKey (il "ic_done")]
     else
         // Polymorphic IC — build S tree with unique labels, convert via jitLowerS
         let picId = guardLabelCounter
@@ -12923,10 +13099,10 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
                     loadContextField allocPtrReg 0
                     Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
                     Goto (pl "pic_done") ]))
-            (pl "pic_done", Nil)
+            (pl "pic_done", Instr([| 0x90uy |]))
         ]
         let _ = jitLowerS cfg curBlock picS
-        cfg.Labels.[pl "pic_done"]
+        cfg.Labels.[jitScopedLabelKey (pl "pic_done")]
 
 /// JIT compile LowIR to JitCfg blocks — mirrors compile but emits directly.
 /// LetICGet is extracted to jitCompileICGet to reduce stack frame size.
@@ -13234,7 +13410,10 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
 
 let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * AddrPatch list * Map<string, int> =
     let swTotal = System.Diagnostics.Stopwatch.StartNew()
-    let prog = LowIR.lowerProgramGotoArgsToAssignments prog
+    let prog =
+        prog
+        |> LowIR.lowerProgramGotoArgsToAssignments
+        |> LowIR.normalizeSemanticBuiltinProgram
     let functionRootInfo = inferFunctionRootInfo prog jsCallConvention
     let functionMaySafepoints = inferFunctionMaySafepoints builtins prog
     let traceCodegenFuncs =
@@ -13273,6 +13452,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
 
     // Compile each function
     let swFuncs = System.Diagnostics.Stopwatch.StartNew()
+    writeCpsEntryTraceMap dedupedFuncs
     let totalFuncs = dedupedFuncs.Length
     for fi = 0 to totalFuncs - 1 do
         if fi > 0 && fi % 100 = 0 then
@@ -13284,6 +13464,19 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         let markFunc () = swFuncTotal.ElapsedMilliseconds
         currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
         currentCompileFuncName <- func.Name
+        match System.Environment.GetEnvironmentVariable("JS_DEBUG_LOWIR_FUNC") with
+        | null | "" -> ()
+        | target when func.Name.Contains target ->
+            match System.Environment.GetEnvironmentVariable("JS_DEBUG_LOWIR_FILE") with
+            | null | "" ->
+                eprintfn "[lowir-dump] func=%s params=%d this=%b env=%b directAbi=%b body=%A"
+                    func.Name func.Params func.ThisParam func.EnvParam func.DirectCallAbi func.Body
+            | path ->
+                System.IO.File.WriteAllText(
+                    path,
+                    sprintf "[lowir-dump] func=%s params=%d this=%b env=%b directAbi=%b\n%A\n"
+                        func.Name func.Params func.ThisParam func.EnvParam func.DirectCallAbi func.Body)
+        | _ -> ()
         let twuBefore = twuSiteCounter
         let initialStackOffset = -8
         let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
@@ -13409,6 +13602,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             Instr(X64.push Reg.RBP)
             Instr(X64.movRegReg Reg.RBP Reg.RSP)
             genStackAlloc func.Name frameSize
+            genCpsEntryTrace fi
             genFrameInit ctx initialStackOffset frameSize
             saveEntryExnChain ctx
         ]
@@ -13512,6 +13706,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         Instr(movRegMemDisp8 Reg.R14 argReg 48y)
         Instr(movRegMemDisp8 Reg.R12 argReg 0y)
         conditionalSetEntryRBP
+        genCpsEntryTrace -1
         genFrameInit mainCtx mainInitialStackOffset mainFrameSize
         saveEntryExnChain mainCtx
     ]

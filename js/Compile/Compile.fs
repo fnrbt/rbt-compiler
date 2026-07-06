@@ -1012,10 +1012,11 @@ let private validateFuncTableState (phase: string) (entries: (string * int) list
 
 /// Compile HL.Expr through full pipeline to machine code using the supplied
 /// optimization contract. Default callers should use the open-world wrapper.
-let compileIRToMachineCodeWithOptimizationContract
+let compileIRToMachineCodeWithOptimizationContractAndConvention
     (optimizationContract: ProgramOptimizationContract)
     (backend: IBackend)
     (jit: JitCompiler)
+    (jsCallConvention: bool)
     (ir: HL.Expr)
     : nativeint =
     runWithLargeStack (fun () ->
@@ -1056,7 +1057,7 @@ let compileIRToMachineCodeWithOptimizationContract
             with ex ->
                 eprintfn "[dump-ir-linearity-pretty] failed: %s" ex.Message
         eprintfn "[compile-ir] stage=lower"
-        let lowProg = LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linearProg true false
+        let lowProg = LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linearProg jsCallConvention false
         let t3 = sw.ElapsedMilliseconds
         match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_LOWIR") with
         | null | "" -> ()
@@ -1066,7 +1067,7 @@ let compileIRToMachineCodeWithOptimizationContract
             with ex ->
                 eprintfn "[dump-ir-lowir] failed: %s" ex.Message
         eprintfn "[compile-ir] stage=codegen"
-        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg true
+        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg jsCallConvention
         match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_CODE_PREFIX") with
         | null | "" -> ()
         | prefix ->
@@ -1108,6 +1109,14 @@ let compileIRToMachineCodeWithOptimizationContract
                 eprintfn "WARNING: Linearity funcTable entry '%s' (idx=%d) not found in compileIRToMachineCode labels" funcName ftIdx
         codeBase
     )
+
+let compileIRToMachineCodeWithOptimizationContract
+    (optimizationContract: ProgramOptimizationContract)
+    (backend: IBackend)
+    (jit: JitCompiler)
+    (ir: HL.Expr)
+    : nativeint =
+    compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true ir
 
 /// Compile HL.Expr through full pipeline to machine code
 let compileIRToMachineCode (backend: IBackend) (jit: JitCompiler) (ir: HL.Expr) : nativeint =
@@ -1898,7 +1907,9 @@ let private collectActuallyCalledCfgBlocks (blocks: Cfg.CoreBlock list) : Set<st
                 | _ -> aliases.Remove(dst) |> ignore
             | Cfg.SCall(_, callee, _) ->
                 calls.Add(Id.toLabel callee) |> ignore
-            | Cfg.SClosureCall(_, Cfg.AVar fnVar, _)
+            | Cfg.SJsClosureCall(_, Cfg.AVar fnVar, _)
+            | Cfg.SInternalClosureCall(_, Cfg.AVar fnVar, _)
+            | Cfg.SFSharpClosureCall(_, Cfg.AVar fnVar, _)
             | Cfg.SCallIndirect(_, Cfg.AVar fnVar, _) ->
                 match aliases.TryGetValue(fnVar) with
                 | true, fn -> calls.Add(fn) |> ignore
@@ -1981,10 +1992,16 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
     work.Push(expr)
     while work.Count > 0 do
         match work.Pop() with
-        | HL.Call(HL.Var fn, args) ->
+        | HL.RuntimeCall(HL.Var fn, args)
+        | HL.JsCall(HL.Var fn, args)
+        | HL.FSharpCall(HL.Var fn, args)
+        | HL.WasmCall(HL.Var fn, args) ->
             calls.Add(Id.toLabel fn) |> ignore
             for a in args do work.Push(a)
-        | HL.Call(fnExpr, args) ->
+        | HL.RuntimeCall(fnExpr, args)
+        | HL.JsCall(fnExpr, args)
+        | HL.FSharpCall(fnExpr, args)
+        | HL.WasmCall(fnExpr, args) ->
             work.Push(fnExpr)
             for a in args do work.Push(a)
         | HL.Let(_, v, b) ->
@@ -2000,6 +2017,7 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
         | HL.Seq(a, b) ->
             work.Push(b); work.Push(a)
         | HL.IfJsBool(c, t, e)
+        | HL.IfFSharpBool(c, t, e)
         | HL.IfRawBool(c, t, e)
         | HL.IfJsTruthy(c, t, e) ->
             work.Push(e); work.Push(t); work.Push(c)
@@ -2007,8 +2025,12 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(b)
         | HL.Break(_, vs) | HL.Return vs ->
             for v in vs do work.Push(v)
-        | HL.Op(_, args) | HL.JsOp(_, args) | HL.Builtin(_, args) | HL.Intrinsic(_, args) ->
+        | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
+        | HL.FSharpFieldGet(_, receiver, slot) ->
+            work.Push(slot); work.Push(receiver)
+        | HL.FSharpFieldSet(_, receiver, slot, value) ->
+            work.Push(value); work.Push(slot); work.Push(receiver)
         | HL.Load(_, p) ->
             work.Push(p)
         | HL.Store(_, p, v) ->
@@ -2053,7 +2075,10 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
         match work.Pop() with
         | HL.Var v ->
             refs.Add(Id.toLabel v) |> ignore
-        | HL.Call(fnExpr, args) ->
+        | HL.RuntimeCall(fnExpr, args)
+        | HL.JsCall(fnExpr, args)
+        | HL.FSharpCall(fnExpr, args)
+        | HL.WasmCall(fnExpr, args) ->
             work.Push(fnExpr)
             for a in args do work.Push(a)
         | HL.Let(_, v, b) ->
@@ -2068,6 +2093,7 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
         | HL.Seq(a, b) ->
             work.Push(b); work.Push(a)
         | HL.IfJsBool(c, t, e)
+        | HL.IfFSharpBool(c, t, e)
         | HL.IfRawBool(c, t, e)
         | HL.IfJsTruthy(c, t, e) ->
             work.Push(e); work.Push(t); work.Push(c)
@@ -2075,8 +2101,12 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(b)
         | HL.Break(_, vs) | HL.Return vs ->
             for v in vs do work.Push(v)
-        | HL.Op(_, args) | HL.JsOp(_, args) | HL.Builtin(_, args) | HL.Intrinsic(_, args) ->
+        | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
+        | HL.FSharpFieldGet(_, receiver, slot) ->
+            work.Push(slot); work.Push(receiver)
+        | HL.FSharpFieldSet(_, receiver, slot, value) ->
+            work.Push(value); work.Push(slot); work.Push(receiver)
         | HL.Load(_, p) ->
             work.Push(p)
         | HL.Store(_, p, v) ->
@@ -2120,14 +2150,21 @@ let private hlExprShape (expr: HL.Expr) : string =
             match e with
             | HL.Var v -> sprintf "Var(%s)" (Id.toLabel v)
             | HL.Lit _ -> "Lit"
-            | HL.Call(HL.Var fn, args) -> sprintf "Call(%s,%d)" (Id.toLabel fn) args.Length
-            | HL.Call(_, args) -> sprintf "Call(<expr>,%d)" args.Length
+            | HL.RuntimeCall(HL.Var fn, args) -> sprintf "RuntimeCall(%s,%d)" (Id.toLabel fn) args.Length
+            | HL.RuntimeCall(_, args) -> sprintf "RuntimeCall(<expr>,%d)" args.Length
+            | HL.JsCall(HL.Var fn, args) -> sprintf "JsCall(%s,%d)" (Id.toLabel fn) args.Length
+            | HL.JsCall(_, args) -> sprintf "JsCall(<expr>,%d)" args.Length
+            | HL.FSharpCall(HL.Var fn, args) -> sprintf "FSharpCall(%s,%d)" (Id.toLabel fn) args.Length
+            | HL.FSharpCall(_, args) -> sprintf "FSharpCall(<expr>,%d)" args.Length
+            | HL.WasmCall(HL.Var fn, args) -> sprintf "WasmCall(%s,%d)" (Id.toLabel fn) args.Length
+            | HL.WasmCall(_, args) -> sprintf "WasmCall(<expr>,%d)" args.Length
             | HL.Let(vs, _, body) -> sprintf "Let(%d,%s)" vs.Length (go (depth - 1) body)
             | HL.Set(v, _) -> sprintf "Set(%s)" (Id.toLabel v)
             | HL.LetRec(bindings, body) -> sprintf "LetRec(%d,%s)" bindings.Length (go (depth - 1) body)
             | HL.Lambda(ps, rest, body) -> sprintf "Lambda(%d,%b,%s)" ps.Length rest.IsSome (go (depth - 1) body)
             | HL.Seq(_, b) -> sprintf "Seq(%s)" (go (depth - 1) b)
             | HL.IfJsBool(_, t, e2) -> sprintf "If(%s,%s)" (go (depth - 1) t) (go (depth - 1) e2)
+            | HL.IfFSharpBool(_, t, e2) -> sprintf "If(%s,%s)" (go (depth - 1) t) (go (depth - 1) e2)
             | HL.IfRawBool(_, t, e2) -> sprintf "IfRawBool(%s,%s)" (go (depth - 1) t) (go (depth - 1) e2)
             | HL.IfJsTruthy(_, t, e2) -> sprintf "IfJsTruthy(%s,%s)" (go (depth - 1) t) (go (depth - 1) e2)
             | HL.Block b -> sprintf "Block(%s)" (go (depth - 1) b)
@@ -2136,8 +2173,11 @@ let private hlExprShape (expr: HL.Expr) : string =
             | HL.Continue depth -> sprintf "Continue(%d)" depth
             | HL.Return vs -> sprintf "Return(%d)" vs.Length
             | HL.Op(_, args) -> sprintf "Op(%d)" args.Length
+            | HL.FSharpOp(_, args) -> sprintf "FSharpOp(%d)" args.Length
+            | HL.FSharpFieldGet(op, _, _) -> sprintf "FSharpFieldGet(%s)" (HL.fsharpFieldGetBuiltinName op)
+            | HL.FSharpFieldSet(op, _, _, _) -> sprintf "FSharpFieldSet(%s)" (HL.fsharpFieldSetBuiltinName op)
             | HL.JsOp(_, args) -> sprintf "JsOp(%d)" args.Length
-            | HL.Builtin(name, args) -> sprintf "Builtin(%s,%d)" name args.Length
+            | HL.SemanticBuiltin(builtin, args) -> sprintf "SemanticBuiltin(%s,%s,%d)" (HL.semanticDomainName builtin.Domain) builtin.Name args.Length
             | HL.Intrinsic(_, args) -> sprintf "Intrinsic(%d)" args.Length
             | HL.Load(_, _) -> "Load"
             | HL.Store(_, _, _) -> "Store"
@@ -2237,7 +2277,11 @@ let private hlExprNodeCount (expr: HL.Expr) : int =
         | HL.JsArrayGet(a, b) ->
             work.Push(b)
             work.Push(a)
+        | HL.FSharpFieldGet(_, a, b) ->
+            work.Push(b)
+            work.Push(a)
         | HL.IfJsBool(a, b, c)
+        | HL.IfFSharpBool(a, b, c)
         | HL.IfRawBool(a, b, c)
         | HL.IfJsTruthy(a, b, c) ->
             work.Push(c)
@@ -2246,19 +2290,26 @@ let private hlExprNodeCount (expr: HL.Expr) : int =
         | HL.Break(_, values)
         | HL.Return values
         | HL.Op(_, values)
+        | HL.FSharpOp(_, values)
         | HL.JsOp(_, values)
-        | HL.Call(_, values)
-        | HL.Builtin(_, values)
+        | HL.RuntimeCall(_, values)
+        | HL.JsCall(_, values)
+        | HL.FSharpCall(_, values)
+        | HL.WasmCall(_, values)
+                | HL.SemanticBuiltin(_, values)
         | HL.Intrinsic(_, values)
         | HL.Throw(_, values) ->
             for v in values do work.Push(v)
+        | HL.FSharpFieldSet(_, a, b, c) ->
+            work.Push(c)
+            work.Push(b)
+            work.Push(a)
         | HL.Try(body, catches, catchAll) ->
             work.Push(body)
             for (_, _, handler) in catches do work.Push(handler)
             Option.iter work.Push catchAll
         | HL.JsPropSetDyn(a, b, c)
         | HL.JsArraySet(a, b, c) ->
-            work.Push(c)
             work.Push(c)
             work.Push(b)
             work.Push(a)
@@ -2299,12 +2350,14 @@ let private hlExprSeqDeepPreview (expr: HL.Expr) : string =
         | HL.Let _ -> "Let"
         | HL.Seq _ -> "Seq"
         | HL.IfJsBool _ -> "If"
+        | HL.IfFSharpBool _ -> "IfFSharpBool"
         | HL.IfRawBool _ -> "IfRawBool"
         | HL.IfJsTruthy _ -> "IfJsTruthy"
         | HL.Block _ -> "Block"
         | HL.Loop _ -> "Loop"
         | HL.Return _ -> "Return"
         | HL.Op _ -> "Op"
+        | HL.FSharpOp _ -> "FSharpOp"
         | HL.JsOp _ -> "JsOp"
         | HL.Load _ -> "Load"
         | HL.Store _ -> "Store"
@@ -2316,8 +2369,13 @@ let private hlExprSeqDeepPreview (expr: HL.Expr) : string =
         | HL.JsArraySet _ -> "JsArraySet"
         | HL.JsNewArray _ -> "JsNewArray"
         | HL.JsNewObject _ -> "JsNewObject"
-        | HL.Call _ -> "Call"
-        | HL.Builtin _ -> "Builtin"
+        | HL.RuntimeCall _ -> "RuntimeCall"
+        | HL.JsCall _ -> "JsCall"
+        | HL.FSharpCall _ -> "FSharpCall"
+        | HL.WasmCall _ -> "WasmCall"
+        | HL.SemanticBuiltin _ -> "SemanticBuiltin"
+        | HL.FSharpFieldGet _ -> "FSharpFieldGet"
+        | HL.FSharpFieldSet _ -> "FSharpFieldSet"
         | HL.Intrinsic _ -> "Intrinsic"
         | HL.Throw _ -> "Throw"
         | HL.Try _ -> "Try"
@@ -2369,7 +2427,11 @@ let private hlExprSeqDeepPreview (expr: HL.Expr) : string =
             | HL.JsArrayGet(a, b) ->
                 work.Push(b)
                 work.Push(a)
+            | HL.FSharpFieldGet(_, a, b) ->
+                work.Push(b)
+                work.Push(a)
             | HL.IfJsBool(a, b, c)
+            | HL.IfFSharpBool(a, b, c)
             | HL.IfRawBool(a, b, c)
             | HL.IfJsTruthy(a, b, c) ->
                 work.Push(c)
@@ -2378,12 +2440,20 @@ let private hlExprSeqDeepPreview (expr: HL.Expr) : string =
             | HL.Break(_, values)
             | HL.Return values
             | HL.Op(_, values)
+            | HL.FSharpOp(_, values)
             | HL.JsOp(_, values)
-            | HL.Call(_, values)
-            | HL.Builtin(_, values)
+            | HL.RuntimeCall(_, values)
+            | HL.JsCall(_, values)
+            | HL.FSharpCall(_, values)
+            | HL.WasmCall(_, values)
+                    | HL.SemanticBuiltin(_, values)
             | HL.Intrinsic(_, values)
             | HL.Throw(_, values) ->
                 for v in values do work.Push(v)
+            | HL.FSharpFieldSet(_, a, b, c) ->
+                work.Push(c)
+                work.Push(b)
+                work.Push(a)
             | HL.Try(body, catches, catchAll) ->
                 work.Push(body)
                 for (_, _, handler) in catches do work.Push(handler)
@@ -2500,8 +2570,11 @@ let private hlExprFocusedTryTailPreview (expr: HL.Expr) : string option =
     | _ -> None
 
 let private hlExprContentSummary (expr: HL.Expr) : string =
-    let builtins = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
-    let directCalls = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+    let semanticBuiltins = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+    let directRuntimeCalls = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+    let directJsCalls = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+    let directFSharpCalls = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
+    let directWasmCalls = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
     let inline bump (dict: System.Collections.Generic.Dictionary<string, int>) key =
         match dict.TryGetValue(key) with
         | true, n -> dict.[key] <- n + 1
@@ -2511,13 +2584,31 @@ let private hlExprContentSummary (expr: HL.Expr) : string =
     while work.Count > 0 do
         let e = work.Pop()
         match e with
-        | HL.Builtin(name, values) ->
-            bump builtins name
+        | HL.SemanticBuiltin(builtin, values) ->
+            bump semanticBuiltins (sprintf "%s:%s" (HL.semanticDomainName builtin.Domain) builtin.Name)
             for v in values do work.Push(v)
-        | HL.Call(HL.Var fn, values) ->
-            bump directCalls (Id.toLabel fn)
+        | HL.RuntimeCall(HL.Var fn, values) ->
+            bump directRuntimeCalls (Id.toLabel fn)
             for v in values do work.Push(v)
-        | HL.Call(fn, values) ->
+        | HL.RuntimeCall(fn, values) ->
+            work.Push(fn)
+            for v in values do work.Push(v)
+        | HL.JsCall(HL.Var fn, values) ->
+            bump directJsCalls (Id.toLabel fn)
+            for v in values do work.Push(v)
+        | HL.JsCall(fn, values) ->
+            work.Push(fn)
+            for v in values do work.Push(v)
+        | HL.FSharpCall(HL.Var fn, values) ->
+            bump directFSharpCalls (Id.toLabel fn)
+            for v in values do work.Push(v)
+        | HL.FSharpCall(fn, values) ->
+            work.Push(fn)
+            for v in values do work.Push(v)
+        | HL.WasmCall(HL.Var fn, values) ->
+            bump directWasmCalls (Id.toLabel fn)
+            for v in values do work.Push(v)
+        | HL.WasmCall(fn, values) ->
             work.Push(fn)
             for v in values do work.Push(v)
         | HL.Var _
@@ -2541,6 +2632,9 @@ let private hlExprContentSummary (expr: HL.Expr) : string =
         | HL.JsPropGet(body, _)
         | HL.ICGet(body, _, _) ->
             work.Push(body)
+        | HL.FSharpFieldGet(_, receiver, slot) ->
+            work.Push(slot)
+            work.Push(receiver)
         | HL.Seq(a, b)
         | HL.Store(_, a, b)
         | HL.JsPropSet(a, _, b)
@@ -2549,6 +2643,7 @@ let private hlExprContentSummary (expr: HL.Expr) : string =
             work.Push(b)
             work.Push(a)
         | HL.IfJsBool(a, b, c)
+        | HL.IfFSharpBool(a, b, c)
         | HL.IfRawBool(a, b, c)
         | HL.IfJsTruthy(a, b, c) ->
             work.Push(c)
@@ -2557,10 +2652,15 @@ let private hlExprContentSummary (expr: HL.Expr) : string =
         | HL.Break(_, values)
         | HL.Return values
         | HL.Op(_, values)
+        | HL.FSharpOp(_, values)
         | HL.JsOp(_, values)
         | HL.Intrinsic(_, values)
         | HL.Throw(_, values) ->
             for v in values do work.Push(v)
+        | HL.FSharpFieldSet(_, a, b, c) ->
+            work.Push(c)
+            work.Push(b)
+            work.Push(a)
         | HL.Try(body, catches, catchAll) ->
             work.Push(body)
             for (_, _, handler) in catches do work.Push(handler)
@@ -2580,7 +2680,13 @@ let private hlExprContentSummary (expr: HL.Expr) : string =
         |> Seq.truncate 8
         |> Seq.map (fun kv -> sprintf "%s=%d" kv.Key kv.Value)
         |> String.concat ","
-    sprintf "builtins=[%s] directCalls=[%s]" (top builtins) (top directCalls)
+    sprintf
+        "semanticBuiltins=[%s] directRuntimeCalls=[%s] directJsCalls=[%s] directFSharpCalls=[%s] directWasmCalls=[%s]"
+        (top semanticBuiltins)
+        (top directRuntimeCalls)
+        (top directJsCalls)
+        (top directFSharpCalls)
+        (top directWasmCalls)
 
 let private collectHLReachableFromMain (mainExpr: HL.Expr) (bindingDeps: Map<string, Set<string>>) (allBindingNames: Set<string>) : Set<string> =
     let visited = System.Collections.Generic.HashSet<string>()
@@ -3587,13 +3693,29 @@ let private createCompileShapeRegistry () =
     shapeRegistry.SyncCounter(jitShapeCount)
     shapeRegistry
 
-let private baselineUseJsIr () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_USE_JSIR") with
-    | "1" -> true
-    | _ -> false
+let private seedFrontendInlineCaches (shapeRegistry: Js.Object.Shape.ShapeRegistry) (prog: HL.Module) : HL.Module =
+    match System.Environment.GetEnvironmentVariable("JS_HL_IC_SEED") with
+    | "0" -> prog
+    | _ -> Js.Compile.HlIcSeed.seedModule shapeRegistry prog
+
+let private jsIrHlFrontendEnabled () =
+    match System.Environment.GetEnvironmentVariable("JS_FORCE_JSTOHL") with
+    | "1" -> false
+    | _ ->
+        // Compatibility: JS_BASELINE_USE_JSIR used to opt into this path. The
+        // HL/CPS tier now defaults to JsIR, so the old variable is accepted as
+        // a no-op and JS_FORCE_JSTOHL is the explicit escape hatch.
+        match System.Environment.GetEnvironmentVariable("JS_BASELINE_USE_JSIR") with
+        | _ -> true
+
+/// Test-only override: lets the JsIR→HL front-end engage on the HL/CPS tier
+/// without the baseline JIT being active (used by the A2 differential harness
+/// via plain `--run`). Default off; the app never sets it.
+let private jsIrHlFrontendOverride () =
+    System.Environment.GetEnvironmentVariable("JS_JSIR_HL_FRONTEND") = "1"
 
 let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source: string) (ast: Js.Lang.Ast.Program) =
-    if baselineUseJsIr () && useBaselineJIT then
+    if jsIrHlFrontendEnabled () then
         try
             let jsIr = ast |> Js.Compile.JsAstToJsIR.compileProgram
             eprintfn "[jsir] using JsIR baseline path (stmts=%d strict=%b)" jsIr.Body.Length jsIr.IsStrict
@@ -3722,6 +3844,8 @@ let private descriptorJsIrForAwaitSite (_siteId: int) (program: JIR.Program) : J
                     walkExpr inner
                 | JIR.EYield inner ->
                     inner |> Option.iter walkExpr
+                | JIR.EYieldStar inner ->
+                    walkExpr inner
                 | JIR.EBinary(_, a, b)
                 | JIR.EAssign(a, b)
                 | JIR.EInstanceOf(a, b)
@@ -3980,6 +4104,7 @@ let private descriptorJsIrForAwaitSite (_siteId: int) (program: JIR.Program) : J
                 JIR.EBuiltinCall(name, args |> List.map (fun arg -> if exprContainsTarget arg then mapExpr arg else arg))
             | JIR.EAwait inner -> JIR.EAwait(mapExpr inner)
             | JIR.EYield inner -> JIR.EYield(inner |> Option.map mapExpr)
+            | JIR.EYieldStar inner -> JIR.EYieldStar(mapExpr inner)
             | JIR.EUnary(op, inner) -> JIR.EUnary(op, mapExpr inner)
             | JIR.ETypeOf inner -> JIR.ETypeOf(mapExpr inner)
             | JIR.EBinary(op, a, b) ->
@@ -4091,7 +4216,11 @@ let private containsTargetAwaitResumeContinuation (targetConts: Set<string>) (ex
         | Linearity.LLetAwait(_, _, _, _, body)
         | Linearity.LCall(_, _, _, body)
         | Linearity.LCallIndirect(_, _, _, body)
-        | Linearity.LClosureCall(_, _, _, body) ->
+        | Linearity.LJsCall(_, _, _, body)
+        | Linearity.LJsCallIndirect(_, _, _, body)
+        | Linearity.LJsClosureCall(_, _, _, body)
+        | Linearity.LInternalClosureCall(_, _, _, body)
+        | Linearity.LFSharpClosureCall(_, _, _, body) ->
             loop body
         | Linearity.LIfJsBool(_, thn, els)
         | Linearity.LIfRawBool(_, thn, els) ->
@@ -4157,7 +4286,11 @@ let private liftTargetAwaitResumeContinuations (targetConts: Set<string>) (prog:
                     | Linearity.LLetAwait(_, _, _, _, body)
                     | Linearity.LCall(_, _, _, body)
                     | Linearity.LCallIndirect(_, _, _, body)
-                    | Linearity.LClosureCall(_, _, _, body) ->
+                    | Linearity.LJsCall(_, _, _, body)
+                    | Linearity.LJsCallIndirect(_, _, _, body)
+                    | Linearity.LJsClosureCall(_, _, _, body)
+                    | Linearity.LInternalClosureCall(_, _, _, body)
+                    | Linearity.LFSharpClosureCall(_, _, _, body) ->
                         usesAsEnv body
                     | Linearity.LIfJsBool(_, thn, els)
                     | Linearity.LIfRawBool(_, thn, els) ->
@@ -4222,7 +4355,11 @@ let private liftTargetAwaitResumeContinuations (targetConts: Set<string>) (prog:
             | Linearity.LLetAwait(_, _, _, _, body)
             | Linearity.LCall(_, _, _, body)
             | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LClosureCall(_, _, _, body) ->
+            | Linearity.LJsCall(_, _, _, body)
+            | Linearity.LJsCallIndirect(_, _, _, body)
+            | Linearity.LJsClosureCall(_, _, _, body)
+            | Linearity.LInternalClosureCall(_, _, _, body)
+            | Linearity.LFSharpClosureCall(_, _, _, body) ->
                 walk body
             | Linearity.LIfJsBool(_, thn, els)
             | Linearity.LIfRawBool(_, thn, els) ->
@@ -4281,7 +4418,11 @@ let private collectAwaitResumeContinuationLabelsByBase (targetBases: Set<string>
         | Linearity.LLetAwait(_, _, _, _, body)
         | Linearity.LCall(_, _, _, body)
         | Linearity.LCallIndirect(_, _, _, body)
-        | Linearity.LClosureCall(_, _, _, body) ->
+        | Linearity.LJsCall(_, _, _, body)
+        | Linearity.LJsCallIndirect(_, _, _, body)
+        | Linearity.LJsClosureCall(_, _, _, body)
+        | Linearity.LInternalClosureCall(_, _, _, body)
+        | Linearity.LFSharpClosureCall(_, _, _, body) ->
             walk body
         | Linearity.LIfJsBool(_, thn, els)
         | Linearity.LIfRawBool(_, thn, els) ->
@@ -4340,7 +4481,11 @@ let private collectNestedAwaitResumeContinuationLabels (rootConts: Set<string>) 
             | Linearity.LLetAwait(_, _, _, _, body)
             | Linearity.LCall(_, _, _, body)
             | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LClosureCall(_, _, _, body) ->
+            | Linearity.LJsCall(_, _, _, body)
+            | Linearity.LJsCallIndirect(_, _, _, body)
+            | Linearity.LJsClosureCall(_, _, _, body)
+            | Linearity.LInternalClosureCall(_, _, _, body)
+            | Linearity.LFSharpClosureCall(_, _, _, body) ->
                 collectAll body
             | Linearity.LIfJsBool(_, thn, els)
             | Linearity.LIfRawBool(_, thn, els) ->
@@ -4391,7 +4536,11 @@ let private collectNestedAwaitResumeContinuationLabels (rootConts: Set<string>) 
             | Linearity.LLetAwait(_, _, _, _, body)
             | Linearity.LCall(_, _, _, body)
             | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LClosureCall(_, _, _, body) ->
+            | Linearity.LJsCall(_, _, _, body)
+            | Linearity.LJsCallIndirect(_, _, _, body)
+            | Linearity.LJsClosureCall(_, _, _, body)
+            | Linearity.LInternalClosureCall(_, _, _, body)
+            | Linearity.LFSharpClosureCall(_, _, _, body) ->
                 walk body
             | Linearity.LIfJsBool(_, thn, els)
             | Linearity.LIfRawBool(_, thn, els) ->
@@ -4491,7 +4640,15 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
             let backend = X64Backend() :> IBackend
             let sw = System.Diagnostics.Stopwatch.StartNew()
             let stageSw = System.Diagnostics.Stopwatch.StartNew()
-            let hlProg = Js.Compile.JsIRToHL.compileProgram descriptorJsir
+            let descriptorShapes = createCompileShapeRegistry ()
+            let descriptorOptions =
+                { Js.Compile.JsIRToHL.defaultCompileOptions with
+                    AllowGlobalConstFold = true
+                    PreferBuiltinNamedGet = false }
+            let hlProg =
+                Js.Compile.JsIRToHL.compileProgramWithOptions descriptorOptions descriptorJsir
+                |> seedFrontendInlineCaches descriptorShapes
+            syncShapeTable descriptorShapes
             stageSw.Stop()
             lastAwaitResumeDescriptorHlMs <- stageSw.ElapsedMilliseconds
             let stageSw = System.Diagnostics.Stopwatch.StartNew()
@@ -4506,8 +4663,23 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
             lastAwaitResumeDescriptorCpsFunctionCount <- cpsProg.Functions.Length
             let stageSw = System.Diagnostics.Stopwatch.StartNew()
             let linearProg =
-                Linearity.linearizeProgram cpsProg
-                |> Linearity.rewriteAwaitResumeBoxCaptures
+                try
+                    Linearity.linearizeProgram cpsProg
+                    |> Linearity.rewriteAwaitResumeBoxCaptures
+                with ex ->
+                    match System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_DUMP_CPS_ON_FAIL") with
+                    | null | "" -> ()
+                    | path ->
+                        let text =
+                            [ yield sprintf "=== linearize failed: %s" ex.Message
+                              for f in cpsProg.Functions do
+                                  yield sprintf "fun %s(%s) =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ")
+                                  yield Js.IR.CpsConvert.prettyExpr "  " f.Body
+                              yield "=== Main ==="
+                              yield Js.IR.CpsConvert.prettyExpr "" cpsProg.Main ]
+                            |> String.concat "\n"
+                        try System.IO.File.WriteAllText(path, text) with _ -> ()
+                    reraise ()
             stageSw.Stop()
             lastAwaitResumeDescriptorLinearityMs <- stageSw.ElapsedMilliseconds
             match System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_DUMP_LINEARITY_PRETTY") with
@@ -4680,7 +4852,11 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                         | Linearity.LLetAwait(_, _, _, _, body)
                         | Linearity.LCall(_, _, _, body)
                         | Linearity.LCallIndirect(_, _, _, body)
-                        | Linearity.LClosureCall(_, _, _, body) ->
+                        | Linearity.LJsCall(_, _, _, body)
+                        | Linearity.LJsCallIndirect(_, _, _, body)
+                        | Linearity.LJsClosureCall(_, _, _, body)
+                        | Linearity.LInternalClosureCall(_, _, _, body)
+                        | Linearity.LFSharpClosureCall(_, _, _, body) ->
                             walk body
                         | Linearity.LIfJsBool(_, thn, els)
                         | Linearity.LIfRawBool(_, thn, els) ->
@@ -5103,6 +5279,7 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
         | JIR.EConditional(cond, thn, els) ->
             exprHasAwait cond || exprHasAwait thn || exprHasAwait els
         | JIR.EYield value -> value |> Option.exists exprHasAwait
+        | JIR.EYieldStar value -> exprHasAwait value
         | JIR.ELiteral _
         | JIR.EVar _
         | JIR.EThis
@@ -5157,6 +5334,7 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
         | JIR.EBuiltinCall(name, args) -> JIR.EBuiltinCall(name, args |> List.map mapExpr)
         | JIR.EAwait inner -> JIR.EAwait(mapExpr inner)
         | JIR.EYield value -> JIR.EYield(value |> Option.map mapExpr)
+        | JIR.EYieldStar value -> JIR.EYieldStar(mapExpr value)
         | JIR.EUnary(op, inner) -> JIR.EUnary(op, mapExpr inner)
         | JIR.EBinary(op, left, right) -> JIR.EBinary(op, mapExpr left, mapExpr right)
         | JIR.EConditional(cond, thn, els) -> JIR.EConditional(mapExpr cond, mapExpr thn, mapExpr els)
@@ -5389,7 +5567,8 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
             | JIR.EThis
             | JIR.EGlobalThis
             | JIR.EFunction _
-            | JIR.EYield _ ->
+            | JIR.EYield _
+            | JIR.EYieldStar _ ->
                 k (mapExpr expr)
 
     and runFinalizerThen
@@ -6588,6 +6767,7 @@ let private compileAstViaHlPath
             directOptimizing
             compileShapes
             ast
+        |> seedFrontendInlineCaches compileShapes
     syncShapeTable compileShapes
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
@@ -6614,16 +6794,33 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
             if source.Length <= 220 then source
             else source.Substring(0, 220) + "..."
         eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
+    let compileViaAst () =
+        Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
+            allowGlobalConstFold
+            preferBuiltinNamedGet
+            compileShapes
+            ast
+        |> seedFrontendInlineCaches compileShapes
+    let compileViaAstFallback reason =
+        eprintfn "[jsir] fallback to JsToHL at HL lowering: %s" reason
+        compileViaAst ()
     let prog = lazy (
-        match jsIrProgOpt with
-        | Some jsIr ->
-            jsIr |> Js.Compile.JsIRToHL.compileProgram
-        | None ->
-            Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
-                allowGlobalConstFold
-                preferBuiltinNamedGet
-                compileShapes
-                ast)
+        try
+            match jsIrProgOpt with
+            | Some jsIr ->
+                let options =
+                    { Js.Compile.JsIRToHL.defaultCompileOptions with
+                        AllowGlobalConstFold = allowGlobalConstFold
+                        PreferBuiltinNamedGet = preferBuiltinNamedGet }
+                Js.Compile.JsIRToHL.compileProgramWithOptions options jsIr
+                |> seedFrontendInlineCaches compileShapes
+            | None ->
+                compileViaAst ()
+        with
+        | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
+            compileViaAstFallback ex.Message
+        | :? Js.Compile.JsIRToHL.UnsupportedJsIrToHl as ex ->
+            compileViaAstFallback ex.Message)
     syncShapeTable compileShapes
 
     funcNameToFtIdx.Clear()
@@ -7192,7 +7389,9 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
             if profileEnabled then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
         let compileShapes = createCompileShapeRegistry ()
         let ast, parseTicks = parseWithPreparseCache profileEnabled source
-        if useBaselineJIT && baselineCompilerEnabled() then
+        // JS_JSIR_HL_FRONTEND=1 (test-only, A2 differential harness) forces the
+        // hl-cps branch so the JsIR→HL front-end probe can engage under --baseline.
+        if useBaselineJIT && baselineCompilerEnabled() && not (jsIrHlFrontendOverride ()) then
             let result, baselineTicks =
                 measureCompileTicks profileEnabled (fun () ->
                     compileBaselineAstOrHl
@@ -7478,6 +7677,7 @@ let compileSharedRuntimeWithFunctions (jit: JitCompiler) (source: string) : Comp
             true
             compileShapes
             ast
+        |> seedFrontendInlineCaches compileShapes
     syncShapeTable compileShapes
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
@@ -7515,6 +7715,7 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
                         directOptimizing
                         compileShapes
                         ast
+                    |> seedFrontendInlineCaches compileShapes
                 let tIR = sw0.ElapsedMilliseconds
                 eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
                 let backend = X64Backend() :> IBackend
@@ -7843,7 +8044,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     match labels |> Map.tryFind (Id.toLabel (Id.gen "obj_set_prop")) with
     | Some offset ->
         let funcAddr = int64 baseAddr + int64 offset
-        // Register as a builtin so HL.Builtin("obj_set_prop", ...) can call it
+        // Register as a builtin so semantic builtin calls can target it.
         Js.Runtime.BuiltinRegistry.registerByAddress "obj_set_prop" funcAddr 3
         printfn "obj_set_prop compiled at 0x%X" funcAddr
         funcAddr
@@ -7869,22 +8070,22 @@ let testLetRecPipeline () =
         HL.IfJsBool(
             HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]),
             HL.Lit(HL.LInt 1L),
-            HL.Op(IMul W64, [HL.Var(s "n"); HL.Call(HL.Var(s "fact"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])])])
+            HL.Op(IMul W64, [HL.Var(s "n"); HL.FSharpCall(HL.Var(s "fact"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])])])
         )
     testCase "simple-fact" {
         Main = HL.LetRec([(s "test1", [s "x"], None,
-                    HL.LetRec([(s "fact", [s "n"], None, factBody)], HL.Call(HL.Var(s "fact"), [HL.Var(s "x")])))],
+                    HL.LetRec([(s "fact", [s "n"], None, factBody)], HL.FSharpCall(HL.Var(s "fact"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 2: Two mutually recursive functions (isEven/isOdd)
     let isEvenBody = HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
-                           HL.Call(HL.Var(s "isOdd"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
+                           HL.FSharpCall(HL.Var(s "isOdd"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
     let isOddBody = HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 0L),
-                          HL.Call(HL.Var(s "isEven"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
+                          HL.FSharpCall(HL.Var(s "isEven"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
     testCase "mutual-rec" {
         Main = HL.LetRec([(s "test2", [s "x"], None,
                     HL.LetRec([(s "isEven", [s "n"], None, isEvenBody); (s "isOdd", [s "n"], None, isOddBody)],
-                              HL.Call(HL.Var(s "isEven"), [HL.Var(s "x")])))],
+                              HL.FSharpCall(HL.Var(s "isEven"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 3: Recursive function with while loop in body
@@ -7898,44 +8099,44 @@ let testLetRecPipeline () =
                     HL.Break(0, []))), HL.Var(s "acc"))))
     testCase "rec-with-loop" {
         Main = HL.LetRec([(s "test3", [s "x"], None,
-                    HL.LetRec([(s "sum", [s "n"], None, sumBody)], HL.Call(HL.Var(s "sum"), [HL.Var(s "x")])))],
+                    HL.LetRec([(s "sum", [s "n"], None, sumBody)], HL.FSharpCall(HL.Var(s "sum"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 4: Multiple calls to same letrec function (multiple call sites)
     testCase "multi-callsite" {
         Main = HL.LetRec([(s "test4", [s "x"], None,
                     HL.LetRec([(s "fact", [s "n"], None, factBody)],
-                              HL.Op(IAdd W64, [HL.Call(HL.Var(s "fact"), [HL.Var(s "x")]);
-                                               HL.Call(HL.Var(s "fact"), [HL.Op(IAdd W64, [HL.Var(s "x"); HL.Lit(HL.LInt 1L)])])])))],
+                              HL.Op(IAdd W64, [HL.FSharpCall(HL.Var(s "fact"), [HL.Var(s "x")]);
+                                               HL.FSharpCall(HL.Var(s "fact"), [HL.Op(IAdd W64, [HL.Var(s "x"); HL.Lit(HL.LInt 1L)])])])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 5: Complex mutual recursion with loops + cross-calls (mimics JSON stringify)
     let writeValBody =
         HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
             HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 1L)]), HL.Lit(HL.LInt 2L),
-                HL.Call(HL.Var(s "writeArr"), [HL.Var(s "v")])))
+                HL.FSharpCall(HL.Var(s "writeArr"), [HL.Var(s "v")])))
     let writeArrBody =
         HL.Let([s "i"], HL.Lit(HL.LInt 0L),
-            HL.Seq(HL.Loop(HL.IfJsBool(
-                HL.Op(ICmp(W64, Lt), [HL.Var(s "i"); HL.Var(s "arr")]),
-                HL.Seq(HL.Call(HL.Var(s "writeVal"), [HL.Var(s "i")]),
+                HL.Seq(HL.Loop(HL.IfJsBool(
+                    HL.Op(ICmp(W64, Lt), [HL.Var(s "i"); HL.Var(s "arr")]),
+                HL.Seq(HL.FSharpCall(HL.Var(s "writeVal"), [HL.Var(s "i")]),
                        HL.Seq(HL.Set(s "i", HL.Op(IAdd W64, [HL.Var(s "i"); HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
                 HL.Break(0, []))), HL.Var(s "arr")))
     testCase "complex-mutual" {
         Main = HL.LetRec([(s "test5", [s "x"], None,
                     HL.LetRec([(s "writeVal", [s "v"], None, writeValBody); (s "writeArr", [s "arr"], None, writeArrBody)],
-                              HL.Call(HL.Var(s "writeVal"), [HL.Var(s "x")])))],
+                              HL.FSharpCall(HL.Var(s "writeVal"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     // Test 6: 4 mutually recursive functions
     let mkBody next retVal =
         HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt retVal),
-              HL.Call(HL.Var(s next), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
+              HL.FSharpCall(HL.Var(s next), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
     testCase "4-way-mutual" {
         Main = HL.LetRec([(s "test6", [s "x"], None,
                     HL.LetRec([(s "fA", [s "n"], None, mkBody "fB" 0L); (s "fB", [s "n"], None, mkBody "fC" 1L);
                                (s "fC", [s "n"], None, mkBody "fD" 2L); (s "fD", [s "n"], None, mkBody "fA" 3L)],
-                              HL.Call(HL.Var(s "fA"), [HL.Var(s "x")])))],
+                              HL.FSharpCall(HL.Var(s "fA"), [HL.Var(s "x")])))],
                   HL.Return [HL.Const 0L]) }
 
     printfn "  [letrec-test] %d/%d passed" passed (passed + failed)
@@ -8039,16 +8240,16 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     | None ->
         failwithf "%s function not found in compiled program" builtin.Name
 
-/// Helper: compile multiple builtins as a single module (enables cross-calling via HL.Call)
-/// Builtins can call each other by emitting HL.Builtin("name", args) which gets
-/// rewritten to HL.Call(HL.Var "name", args) for builtins in the same batch.
+/// Helper: compile multiple builtins as a single module (enables cross-calling via HL.RuntimeCall)
+/// Builtins can call each other by emitting semantic builtin calls, which get
+/// rewritten to HL.RuntimeCall(HL.Var "name", args) for builtins in the same batch.
 let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Builtins.Builtin * int) list) =
     let profile = builtinCompileProfileEnabled()
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let backend = X64Backend() :> IBackend
     let nameSet = builtins |> List.map (fun (b, _) -> b.Name) |> Set.ofList
     let letrecBindings = builtins |> List.map (fun (b, _) ->
-        (Id.gen b.Name, b.Parameters |> List.map Id.gen, None, Js.Runtime.BuiltinRegistry.rewriteBuiltinCallsPublic nameSet b.Body))
+        (Id.gen b.Name, b.Parameters |> List.map Id.gen, None, Js.Runtime.BuiltinRegistry.rewriteBatchBuiltinReferencesPublic nameSet b.Body))
     let prog : HL.Module = {
         Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])
     }

@@ -1,6 +1,7 @@
-/// HighLang - Expression-oriented high-level IR
-/// Unified IR for F# quotations, JavaScript, and WASM
-/// Supports multi-value returns, WASM-style exceptions, multi-level break/continue
+/// HighLang - expression-oriented high-level IR.
+/// This is a shared carrier for F#, JavaScript, and WASM-shaped control flow,
+/// but source-specific semantics must stay visible in explicit node forms.
+/// Supports multi-value returns, WASM-style exceptions, multi-level break/continue.
 module Js.IR.HighLang
 
 open System
@@ -18,6 +19,119 @@ type Literal =
     | LString of string
     | LNull
     | LUndefined
+
+type FSharpIntBinaryOp =
+    | IntAdd
+    | IntSub
+    | IntMul
+    | IntDiv
+    | IntRem
+    | IntAnd
+    | IntOr
+    | IntXor
+    | IntShl
+    | IntShr
+
+type FSharpIntUnaryOp =
+    | IntNeg
+    | IntAbs
+
+type FSharpIntMinMaxOp =
+    | IntMin
+    | IntMax
+
+type FSharpBoolUnaryOp =
+    | BoolNot
+
+type FSharpFloatBinaryOp =
+    | FloatAdd
+    | FloatSub
+    | FloatMul
+    | FloatDiv
+
+type FSharpFloatUnaryOp =
+    | FloatNeg
+
+type FSharpFloatUnaryMathOp =
+    | FloatMathAbs
+    | FloatMathSqrt
+    | FloatMathSin
+    | FloatMathCos
+    | FloatMathTan
+    | FloatMathAsin
+    | FloatMathAcos
+    | FloatMathAtan
+    | FloatMathLog
+    | FloatMathLog2
+    | FloatMathLog10
+    | FloatMathExp
+    | FloatMathCbrt
+    | FloatMathFloor
+    | FloatMathCeil
+    | FloatMathRound
+    | FloatMathTrunc
+
+type FSharpFloatBinaryMathOp =
+    | FloatMathPow
+    | FloatMathAtan2
+
+type FSharpFloatPredicateOp =
+    | FloatIsNaN
+    | FloatIsInfinity
+
+type FSharpOp =
+    | FSharpIntCompare of Width * isUnsigned:bool * CmpOp
+    | FSharpIntBinary of Width * isUnsigned:bool * FSharpIntBinaryOp
+    | FSharpIntUnary of Width * isUnsigned:bool * FSharpIntUnaryOp
+    | FSharpIntMinMax of Width * isUnsigned:bool * FSharpIntMinMaxOp
+    | FSharpBoolUnary of FSharpBoolUnaryOp
+    | FSharpIntToFloat64 of Width * isUnsigned:bool
+    | FSharpFloatUnary of FSharpFloatUnaryOp
+    | FSharpFloatBinary of FSharpFloatBinaryOp
+    | FSharpFloatCompare of CmpOp
+    | FSharpFloatToInt64
+    | FSharpFloatUnaryMath of FSharpFloatUnaryMathOp
+    | FSharpFloatBinaryMath of FSharpFloatBinaryMathOp
+    | FSharpFloatPredicate of FSharpFloatPredicateOp
+
+type FSharpFieldGetOp =
+    | FSharpPrivateImmutableFieldGet
+    | FSharpPrivateImmutableFieldGetUnchecked
+    | FSharpPrivateImmutableFieldGetRaw
+    | FSharpPrivateImmutableFieldGetSmi
+    | FSharpPrivateFieldGetSmi
+    | FSharpPrivateFieldGetSmiUnchecked
+    | FSharpCompactFieldGet
+    | FSharpCompactFieldGetSmi
+
+type FSharpFieldSetOp =
+    | FSharpPrivateFieldSetUnchecked
+    | FSharpPrivateFieldSetSmi
+    | FSharpPrivateFieldSetSmiUnchecked
+    | FSharpCompactFieldSetSmi
+    | FSharpPrivateFieldAddSmiUnchecked
+
+type FSharpStringLiteralTestOp =
+    | FSharpStringEqLit
+    | FSharpStringEqLitValue
+    | FSharpStringStartsWithLit
+    | FSharpStringEndsWithLit
+
+type FSharpStringCaseConversionOp =
+    | FSharpStringToLower
+    | FSharpStringToUpper
+
+type SemanticDomain = SemanticDomains.SemanticDomain
+type SemanticBuiltinRef = SemanticDomains.SemanticBuiltinRef
+
+let SourceNeutralSemantics = SemanticDomains.SourceNeutralSemantics
+let FSharpSemantics = SemanticDomains.FSharpSemantics
+let JavaScriptSemantics = SemanticDomains.JavaScriptSemantics
+let WasmSemantics = SemanticDomains.WasmSemantics
+let SharedAbiSemantics = SemanticDomains.SharedAbiSemantics
+let RuntimeSemantics = SemanticDomains.RuntimeSemantics
+let MachineSemantics = SemanticDomains.MachineSemantics
+let UnknownSemantics = SemanticDomains.UnknownSemantics
 
 // ============================================================================
 // Expressions
@@ -39,9 +153,11 @@ type Expr =
 
     // Control flow
     // IfJsBool branches on a value already normalized to the JS boolean value
-    // representation. F#/helper scalar booleans must use IfRawBool; raw JS
-    // conditions must use IfJsTruthy so lowering inserts the normalization.
+    // representation. F# source booleans use IfFSharpBool. Helper/machine
+    // scalar booleans use IfRawBool. Raw JS conditions use IfJsTruthy so
+    // lowering inserts the normalization.
     | IfJsBool of cond:Expr * thn:Expr * els:Expr
+    | IfFSharpBool of cond:Expr * thn:Expr * els:Expr
     | IfRawBool of cond:Expr * thn:Expr * els:Expr
     | IfJsTruthy of cond:Expr * thn:Expr * els:Expr
     | Block of body:Expr                       // labeled scope - Break exits (for WASM block)
@@ -58,6 +174,13 @@ type Expr =
     // JS ops (compiler can reason about semantics)
     | JsOp of JsOp * Expr list
 
+    // F# semantic ops. These are source-language operations after type/shape
+    // resolution, not guesses from final identifier names. Later stages may
+    // lower them to machine ops, but passes can see that the contract is F#.
+    | FSharpOp of FSharpOp * Expr list
+    | FSharpFieldGet of FSharpFieldGetOp * receiver:Expr * slot:Expr
+    | FSharpFieldSet of FSharpFieldSetOp * receiver:Expr * slot:Expr * value:Expr
+
     // JS structural
     | JsPropGet of obj:Expr * prop:string
     | JsPropSet of obj:Expr * prop:string * value:Expr
@@ -68,9 +191,12 @@ type Expr =
     | JsNewArray of elems:Expr list
     | JsNewObject of props:(string * Expr) list
 
-    // Calls
-    | Call of func:Expr * args:Expr list
-    | Builtin of name:string * args:Expr list           // extensible runtime
+    // Calls. HighLang calls must carry their source/ABI semantics explicitly.
+    | RuntimeCall of func:Expr * args:Expr list
+    | JsCall of func:Expr * args:Expr list
+    | FSharpCall of func:Expr * args:Expr list
+    | WasmCall of func:Expr * args:Expr list
+    | SemanticBuiltin of builtin:SemanticBuiltinRef * args:Expr list
     | Intrinsic of Intrinsic * args:Expr list           // CPU-level (MemBarrier)
 
     // Exceptions (WASM-style)
@@ -121,9 +247,22 @@ let seqList = function
         let rev = List.rev items
         List.fold (fun acc e -> Seq(e, acc)) (List.head rev) (List.tail rev)
 
-/// Create a while loop (sugar for Loop + If + Break/Continue)
-let whileLoop cond body =
+/// Create a raw scalar-bool while loop (sugar for Loop + If + Break/Continue).
+let rawBoolWhileLoop cond body =
     Loop(IfRawBool(cond, Seq(body, Continue 0), Break(0, [])))
+
+/// Create a JS bool-value while loop. The condition must already be the tagged
+/// JS boolean representation.
+let jsBoolValueWhileLoop cond body =
+    Loop(IfJsBool(cond, Seq(body, Continue 0), Break(0, [])))
+
+/// Create a JS truthiness while loop. The condition may be any JS value.
+let jsTruthyWhileLoop cond body =
+    Loop(IfJsTruthy(cond, Seq(body, Continue 0), Break(0, [])))
+
+/// Create an F# bool while loop.
+let fsharpBoolWhileLoop cond body =
+    Loop(IfFSharpBool(cond, Seq(body, Continue 0), Break(0, [])))
 
 // ============================================================================
 // Imperative-style helpers (for compatibility with old-style IR code)
@@ -135,23 +274,137 @@ let Const n = Lit(LInt n)
 /// Assign as Set (for imperative code where variables are mutable)
 let Assign(name, value) = Set(name, value)
 
-/// While loop (alias for whileLoop)
-let While(cond, body) = whileLoop cond body
-
 /// Pointer addition (alias for IAdd W64)
 let PtrAdd(a, b) = Op(IAdd W64, [a; b])
 
+let semanticBuiltinRef domain name =
+    SemanticDomains.semanticBuiltinRef domain name
+
+let semanticBuiltin domain name args =
+    SemanticBuiltin(semanticBuiltinRef domain name, args)
+
+let semanticBuiltinName (builtin: SemanticBuiltinRef) =
+    builtin.Name
+
+let semanticBuiltinDomain (builtin: SemanticBuiltinRef) =
+    builtin.Domain
+
+let private semanticDomainLabel = SemanticDomains.semanticDomainName
+
+let private classifiedSemanticBuiltin expectedDomain context name args =
+    match BuiltinMetadata.semanticDomain name with
+    | domain when domain = expectedDomain ->
+        semanticBuiltin expectedDomain name args
+    | domain when domain = UnknownSemantics ->
+        failwithf "%s builtin '%s' has no semantic-domain classification" context name
+    | domain ->
+        failwithf
+            "%s builtin '%s' has %s semantics, expected %s"
+            context
+            name
+            (semanticDomainLabel domain)
+            (semanticDomainLabel expectedDomain)
+
+let sourceNeutralBuiltin name args =
+    classifiedSemanticBuiltin SourceNeutralSemantics "source-neutral" name args
+
+let fsharpBuiltin name args =
+    classifiedSemanticBuiltin FSharpSemantics "F#" name args
+
+let fsharpStringCaseConversionBuiltinName = function
+    | FSharpStringToLower -> "fsharp_string_to_lower"
+    | FSharpStringToUpper -> "fsharp_string_to_upper"
+
+let tryFSharpStringCaseConversionBuiltin (builtin: SemanticBuiltinRef) =
+    if builtin.Domain <> FSharpSemantics then
+        None
+    else
+        match builtin.Name with
+        | "fsharp_string_to_lower" -> Some FSharpStringToLower
+        | "fsharp_string_to_upper" -> Some FSharpStringToUpper
+        | _ -> None
+
+let fsharpStringCaseConversionBuiltinRef op =
+    semanticBuiltinRef FSharpSemantics (fsharpStringCaseConversionBuiltinName op)
+
+let fsharpStringCaseConversion op value =
+    SemanticBuiltin(fsharpStringCaseConversionBuiltinRef op, [value])
+
+let fsharpStringLiteralTestBuiltinName = function
+    | FSharpStringEqLit -> "fsharp_string_eq_lit"
+    | FSharpStringEqLitValue -> "fsharp_string_eq_lit_value"
+    | FSharpStringStartsWithLit -> "fsharp_string_starts_with_lit"
+    | FSharpStringEndsWithLit -> "fsharp_string_ends_with_lit"
+
+let tryFSharpStringLiteralTestBuiltin (builtin: SemanticBuiltinRef) =
+    if builtin.Domain <> FSharpSemantics then
+        None
+    else
+        match builtin.Name with
+        | "fsharp_string_eq_lit" -> Some FSharpStringEqLit
+        | "fsharp_string_eq_lit_value" -> Some FSharpStringEqLitValue
+        | "fsharp_string_starts_with_lit" -> Some FSharpStringStartsWithLit
+        | "fsharp_string_ends_with_lit" -> Some FSharpStringEndsWithLit
+        | _ -> None
+
+let fsharpStringLiteralTestBuiltinRef op =
+    semanticBuiltinRef FSharpSemantics (fsharpStringLiteralTestBuiltinName op)
+
+let fsharpLowercaseStringLiteralTestBuiltinRef = function
+    | FSharpStringEqLit
+    | FSharpStringEqLitValue ->
+        Some(semanticBuiltinRef FSharpSemantics "fsharp_string_eq_lower_lit")
+    | FSharpStringStartsWithLit ->
+        Some(semanticBuiltinRef FSharpSemantics "fsharp_string_starts_with_lower_lit")
+    | FSharpStringEndsWithLit ->
+        Some(semanticBuiltinRef FSharpSemantics "fsharp_string_ends_with_lower_lit")
+
+let fsharpFieldGetBuiltinName = function
+    | FSharpPrivateImmutableFieldGet -> "fsharp_private_immutable_field_get"
+    | FSharpPrivateImmutableFieldGetUnchecked -> "fsharp_private_immutable_field_get_unchecked"
+    | FSharpPrivateImmutableFieldGetRaw -> "fsharp_private_immutable_field_get_raw"
+    | FSharpPrivateImmutableFieldGetSmi -> "fsharp_private_immutable_field_get_smi"
+    | FSharpPrivateFieldGetSmi -> "fsharp_private_field_get_smi"
+    | FSharpPrivateFieldGetSmiUnchecked -> "fsharp_private_field_get_smi_unchecked"
+    | FSharpCompactFieldGet -> "fsharp_compact_field_get"
+    | FSharpCompactFieldGetSmi -> "fsharp_compact_field_get_smi"
+
+let fsharpFieldSetBuiltinName = function
+    | FSharpPrivateFieldSetUnchecked -> "fsharp_private_field_set_unchecked"
+    | FSharpPrivateFieldSetSmi -> "fsharp_private_field_set_smi"
+    | FSharpPrivateFieldSetSmiUnchecked -> "fsharp_private_field_set_smi_unchecked"
+    | FSharpCompactFieldSetSmi -> "fsharp_compact_field_set_smi"
+    | FSharpPrivateFieldAddSmiUnchecked -> "fsharp_private_field_add_smi_unchecked"
+
+let fsharpFieldGet op receiver slot =
+    FSharpFieldGet(op, receiver, slot)
+
+let fsharpFieldSet op receiver slot value =
+    FSharpFieldSet(op, receiver, slot, value)
+
+let javaScriptBuiltin name args =
+    classifiedSemanticBuiltin JavaScriptSemantics "JavaScript" name args
+
+let sharedAbiBuiltin name args =
+    classifiedSemanticBuiltin SharedAbiSemantics "shared ABI" name args
+
+let runtimeBuiltin name args =
+    classifiedSemanticBuiltin RuntimeSemantics "runtime" name args
+
+let machineBuiltin name args =
+    semanticBuiltin MachineSemantics name args
+
 /// Allocation pointer read (maps to R12 at codegen)
-let AllocPtr = Builtin("AllocPtr", [])
+let AllocPtr = runtimeBuiltin "AllocPtr" []
 
 /// Allocation pointer write with new value (maps to R12 at codegen)
-let AllocPtrSet value = Builtin("AllocPtrSet", [value])
+let AllocPtrSet value = runtimeBuiltin "AllocPtrSet" [value]
 
 /// Heap base address (for pointer compression)
-let HeapBase = Builtin("HeapBase", [])
+let HeapBase = runtimeBuiltin "HeapBase" []
 
 /// Context pointer read (first parameter passed to JIT functions, contains heap state)
-let CtxPtr = Builtin("CtxPtr", [])
+let CtxPtr = runtimeBuiltin "CtxPtr" []
 
 /// Load with integer width (8, 16, 32, 64)
 let loadN width ptr =
@@ -167,32 +420,23 @@ let storeN width ptr value =
 // Semantic domains
 // ============================================================================
 
-/// Coarse source/runtime semantics attached to HighLang operations.
-/// This is intentionally separate from physical representation: an F# aggregate
-/// may still use the same compact allocation machinery as JS objects/arrays, but
-/// its optimizer-visible semantics must remain F#.
-type SemanticDomain =
-    | SourceNeutralSemantics
-    | FSharpSemantics
-    | JavaScriptSemantics
-    | SharedAbiSemantics
-    | RuntimeSemantics
-    | MachineSemantics
-    | UnknownSemantics
-
 type ConditionSemantics =
     | JsBoolValueCondition
+    | FSharpBoolCondition
     | RawBoolCondition
     | JsTruthyCondition
 
 type SemanticWarningKind =
     | DisallowedSemanticDomain
     | UnknownBuiltinSemanticDomain
+    | BuiltinSemanticDomainMismatch
     | JsBoolValueConditionWarning
+    | RuntimeCallSemanticWarning
 
 type SemanticWarning = {
     Kind: SemanticWarningKind
     Path: string
+    Node: string
     Domain: SemanticDomain option
     Message: string
 }
@@ -200,28 +444,55 @@ type SemanticWarning = {
 type SemanticValidationOptions = {
     AllowedDomains: Set<SemanticDomain>
     WarnOnUnknownBuiltin: bool
+    WarnOnBuiltinDomainMismatch: bool
     WarnOnJsBoolValueIf: bool
+    WarnOnRuntimeCall: bool
 }
 
-let semanticDomainName = function
-    | SourceNeutralSemantics -> "source-neutral"
-    | FSharpSemantics -> "fsharp"
-    | JavaScriptSemantics -> "javascript"
-    | SharedAbiSemantics -> "shared-abi"
-    | RuntimeSemantics -> "runtime"
-    | MachineSemantics -> "machine"
-    | UnknownSemantics -> "unknown"
+let semanticDomainName = semanticDomainLabel
 
 let builtinSemanticDomain (name: string) =
-    match BuiltinMetadata.semanticDomain name with
-    | BuiltinMetadata.FSharpBuiltinSemantics -> FSharpSemantics
-    | BuiltinMetadata.JavaScriptBuiltinSemantics -> JavaScriptSemantics
-    | BuiltinMetadata.SharedAbiBuiltinSemantics -> SharedAbiSemantics
-    | BuiltinMetadata.RuntimeBuiltinSemantics -> RuntimeSemantics
-    | BuiltinMetadata.UnknownBuiltinSemantics -> UnknownSemantics
+    BuiltinMetadata.semanticDomain name
+
+let private frontendBuiltin context allowedDomains name args =
+    let domain = builtinSemanticDomain name
+    if domain = UnknownSemantics then
+        failwithf "%s builtin '%s' has no semantic-domain classification" context name
+    if not (Set.contains domain allowedDomains) then
+        failwithf
+            "%s builtin '%s' has %s semantics, outside the allowed frontend domains"
+            context
+            name
+            (semanticDomainName domain)
+    semanticBuiltin domain name args
+
+let javaScriptFrontendBuiltin name args =
+    frontendBuiltin
+        "JavaScript frontend"
+        (Set.ofList [
+            JavaScriptSemantics
+            SharedAbiSemantics
+            RuntimeSemantics
+            MachineSemantics
+        ])
+        name
+        args
+
+let fsharpFrontendBuiltin name args =
+    frontendBuiltin
+        "F# frontend"
+        (Set.ofList [
+            FSharpSemantics
+            SharedAbiSemantics
+            RuntimeSemantics
+            MachineSemantics
+        ])
+        name
+        args
 
 let conditionSemantics = function
     | IfJsBool _ -> Some JsBoolValueCondition
+    | IfFSharpBool _ -> Some FSharpBoolCondition
     | IfRawBool _ -> Some RawBoolCondition
     | IfJsTruthy _ -> Some JsTruthyCondition
     | _ -> None
@@ -239,10 +510,17 @@ let exprNodeSemanticDomain = function
     | Break _
     | Continue _
     | Return _
-    | Call _
     | Throw _
     | Try _
     | Rethrow _ -> SourceNeutralSemantics
+    | RuntimeCall _ -> RuntimeSemantics
+    | JsCall _ -> JavaScriptSemantics
+    | WasmCall _ -> WasmSemantics
+    | FSharpCall _
+    | IfFSharpBool _
+    | FSharpOp _
+    | FSharpFieldGet _
+    | FSharpFieldSet _ -> FSharpSemantics
 
     | IfJsBool _ -> JavaScriptSemantics
     | IfRawBool _ -> SourceNeutralSemantics
@@ -266,7 +544,7 @@ let exprNodeSemanticDomain = function
     | Await _
     | Yield _ -> JavaScriptSemantics
 
-    | Builtin(name, _) -> builtinSemanticDomain name
+    | SemanticBuiltin(builtin, _) -> builtin.Domain
 
 let fsharpSemanticValidationOptions = {
     AllowedDomains =
@@ -278,8 +556,12 @@ let fsharpSemanticValidationOptions = {
             MachineSemantics
     ]
     WarnOnUnknownBuiltin = true
+    WarnOnBuiltinDomainMismatch = true
     WarnOnJsBoolValueIf = true
+    WarnOnRuntimeCall = true
 }
+
+let strictFSharpSemanticValidationOptions = fsharpSemanticValidationOptions
 
 let javaScriptSemanticValidationOptions = {
     AllowedDomains =
@@ -291,7 +573,39 @@ let javaScriptSemanticValidationOptions = {
             MachineSemantics
     ]
     WarnOnUnknownBuiltin = true
+    WarnOnBuiltinDomainMismatch = true
     WarnOnJsBoolValueIf = false
+    WarnOnRuntimeCall = true
+}
+
+let wasmSemanticValidationOptions = {
+    AllowedDomains =
+        Set.ofList [
+            SourceNeutralSemantics
+            WasmSemantics
+            MachineSemantics
+    ]
+    WarnOnUnknownBuiltin = true
+    WarnOnBuiltinDomainMismatch = true
+    WarnOnJsBoolValueIf = true
+    WarnOnRuntimeCall = true
+}
+
+let coreBoundarySemanticValidationOptions = {
+    AllowedDomains =
+        Set.ofList [
+            SourceNeutralSemantics
+            FSharpSemantics
+            JavaScriptSemantics
+            WasmSemantics
+            SharedAbiSemantics
+            RuntimeSemantics
+            MachineSemantics
+    ]
+    WarnOnUnknownBuiltin = true
+    WarnOnBuiltinDomainMismatch = true
+    WarnOnJsBoolValueIf = false
+    WarnOnRuntimeCall = false
 }
 
 let rec private semanticChildren (expr: Expr) : (string * Expr) list =
@@ -301,22 +615,28 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
     | Set(_, value) -> ["value", value]
     | LetRec(bindings, body) ->
         ("body", body)
-        :: (bindings |> List.mapi (fun i (_, _, _, bindingBody) -> sprintf "binding%d" i, bindingBody))
+        :: (bindings
+            |> List.mapi (fun i (name, _, _, bindingBody) ->
+                sprintf "binding%d:%s" i (Ident.toLabel name), bindingBody))
     | Lambda(_, _, body) -> ["body", body]
     | Seq(a, b) -> ["first", a; "second", b]
     | IfJsBool(c, t, e)
+    | IfFSharpBool(c, t, e)
     | IfRawBool(c, t, e)
     | IfJsTruthy(c, t, e) -> ["cond", c; "then", t; "else", e]
     | Block body | Loop body -> ["body", body]
     | Break(_, values) | Return values ->
         values |> List.mapi (fun i value -> sprintf "value%d" i, value)
     | Op(_, args)
+    | FSharpOp(_, args)
     | JsOp(_, args)
-    | Builtin(_, args)
+    | SemanticBuiltin(_, args)
     | Intrinsic(_, args) ->
         args |> List.mapi (fun i arg -> sprintf "arg%d" i, arg)
     | Load(_, ptr) -> ["ptr", ptr]
     | Store(_, ptr, value) -> ["ptr", ptr; "value", value]
+    | FSharpFieldGet(_, receiver, slot) -> ["receiver", receiver; "slot", slot]
+    | FSharpFieldSet(_, receiver, slot, value) -> ["receiver", receiver; "slot", slot; "value", value]
     | JsPropGet(obj, _) | ICGet(obj, _, _) -> ["obj", obj]
     | JsPropSet(obj, _, value) -> ["obj", obj; "value", value]
     | JsPropGetDyn(obj, key)
@@ -327,7 +647,10 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
         elems |> List.mapi (fun i elem -> sprintf "elem%d" i, elem)
     | JsNewObject props ->
         props |> List.mapi (fun i (_, value) -> sprintf "prop%d" i, value)
-    | Call(func, args) ->
+    | RuntimeCall(func, args)
+    | JsCall(func, args)
+    | FSharpCall(func, args)
+    | WasmCall(func, args) ->
         ("func", func) :: (args |> List.mapi (fun i arg -> sprintf "arg%d" i, arg))
     | Throw(_, payload) ->
         payload |> List.mapi (fun i value -> sprintf "payload%d" i, value)
@@ -347,36 +670,110 @@ let collectSemanticDomains (expr: Expr) =
         |> List.fold (fun state (_, child) -> loop state child) acc'
     loop Set.empty expr
 
+let semanticNodeName = function
+    | Lit _ -> "Lit"
+    | Var _ -> "Var"
+    | Let _ -> "Let"
+    | Set _ -> "Set"
+    | LetRec _ -> "LetRec"
+    | Lambda _ -> "Lambda"
+    | Seq _ -> "Seq"
+    | IfJsBool _ -> "IfJsBool"
+    | IfFSharpBool _ -> "IfFSharpBool"
+    | IfRawBool _ -> "IfRawBool"
+    | IfJsTruthy _ -> "IfJsTruthy"
+    | Block _ -> "Block"
+    | Loop _ -> "Loop"
+    | Break _ -> "Break"
+    | Continue _ -> "Continue"
+    | Return _ -> "Return"
+    | Op(op, _) -> sprintf "Op(%A)" op
+    | FSharpOp(op, _) -> sprintf "FSharpOp(%A)" op
+    | FSharpFieldGet(op, _, _) -> sprintf "FSharpFieldGet(%s)" (fsharpFieldGetBuiltinName op)
+    | FSharpFieldSet(op, _, _, _) -> sprintf "FSharpFieldSet(%s)" (fsharpFieldSetBuiltinName op)
+    | Load(width, _) -> sprintf "Load(%A)" width
+    | Store(width, _, _) -> sprintf "Store(%A)" width
+    | JsOp(op, _) -> sprintf "JsOp(%A)" op
+    | JsPropGet(_, prop) -> sprintf "JsPropGet(%s)" prop
+    | JsPropSet(_, prop, _) -> sprintf "JsPropSet(%s)" prop
+    | JsPropGetDyn _ -> "JsPropGetDyn"
+    | JsPropSetDyn _ -> "JsPropSetDyn"
+    | JsArrayGet _ -> "JsArrayGet"
+    | JsArraySet _ -> "JsArraySet"
+    | JsNewArray _ -> "JsNewArray"
+    | JsNewObject _ -> "JsNewObject"
+    | RuntimeCall _ -> "RuntimeCall"
+    | JsCall _ -> "JsCall"
+    | FSharpCall _ -> "FSharpCall"
+    | WasmCall _ -> "WasmCall"
+    | SemanticBuiltin(builtin, _) -> sprintf "SemanticBuiltin(%s,%s)" (semanticDomainName builtin.Domain) builtin.Name
+    | Intrinsic(intrinsic, _) -> sprintf "Intrinsic(%A)" intrinsic
+    | Throw(tag, _) -> sprintf "Throw(%d)" tag
+    | Try _ -> "Try"
+    | Rethrow _ -> "Rethrow"
+    | ICGet(_, prop, _) -> sprintf "ICGet(%A)" prop
+    | Await _ -> "Await"
+    | Yield _ -> "Yield"
+
 let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
     let appendPath parent child =
         if String.IsNullOrEmpty parent then child else parent + "." + child
 
     let rec loop path expr =
         let domain = exprNodeSemanticDomain expr
+        let node = semanticNodeName expr
         let domainWarnings =
             [ if not (Set.contains domain options.AllowedDomains) then
                   yield {
                       Kind = DisallowedSemanticDomain
                       Path = path
+                      Node = node
                       Domain = Some domain
                       Message = sprintf "node has %s semantics outside the allowed semantic set" (semanticDomainName domain)
                   }
               match expr with
-              | Builtin(name, _) when options.WarnOnUnknownBuiltin && domain = UnknownSemantics ->
+              | SemanticBuiltin(builtin, _) when options.WarnOnUnknownBuiltin && domain = UnknownSemantics ->
                   yield {
                       Kind = UnknownBuiltinSemanticDomain
                       Path = path
+                      Node = node
                       Domain = Some domain
-                      Message = sprintf "builtin '%s' has no semantic-domain classification" name
+                      Message = sprintf "builtin '%s' has explicit unknown semantic domain" builtin.Name
                   }
+              | _ -> ()
+              match expr with
+              | SemanticBuiltin(builtin, _) when options.WarnOnBuiltinDomainMismatch ->
+                  let classifiedDomain = builtinSemanticDomain builtin.Name
+                  if classifiedDomain <> UnknownSemantics && classifiedDomain <> domain then
+                      yield {
+                          Kind = BuiltinSemanticDomainMismatch
+                          Path = path
+                          Node = node
+                          Domain = Some domain
+                          Message =
+                              sprintf
+                                  "builtin '%s' has explicit %s semantics but is classified as %s"
+                                  builtin.Name
+                                  (semanticDomainName domain)
+                                  (semanticDomainName classifiedDomain)
+                      }
               | _ -> ()
               match expr with
               | IfJsBool _ when options.WarnOnJsBoolValueIf ->
                   yield {
                       Kind = JsBoolValueConditionWarning
                       Path = path
+                      Node = node
                       Domain = Some JavaScriptSemantics
-                      Message = "JS bool-value branch in this semantic context; use IfRawBool for scalar bools or IfJsTruthy for raw JS conditions"
+                      Message = "JS bool-value branch in this semantic context; use IfFSharpBool for F# source booleans, IfRawBool for helper/machine scalar booleans, or IfJsTruthy for raw JS conditions"
+                  }
+              | RuntimeCall _ when options.WarnOnRuntimeCall ->
+                  yield {
+                      Kind = RuntimeCallSemanticWarning
+                      Path = path
+                      Node = node
+                      Domain = Some RuntimeSemantics
+                      Message = "RuntimeCall is an internal ABI call and is not valid source-language call semantics"
                   }
               | _ -> () ]
         let childWarnings =
@@ -385,6 +782,40 @@ let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
         domainWarnings @ childWarnings
 
     loop "root" expr
+
+let formatSemanticWarning (warning: SemanticWarning) =
+    let domain =
+        warning.Domain
+        |> Option.map semanticDomainName
+        |> Option.defaultValue "none"
+    sprintf "%s %s [%A/%s]: %s" warning.Path warning.Node warning.Kind domain warning.Message
+
+let formatSemanticWarnings (warnings: SemanticWarning list) =
+    warnings
+    |> List.map formatSemanticWarning
+    |> String.concat "\n"
+
+let requireSemantics (options: SemanticValidationOptions) (context: string) (expr: Expr) =
+    let warnings = validateSemantics options expr
+    match warnings with
+    | [] -> expr
+    | _ ->
+        failwithf
+            "HighLang semantic validation failed for %s:\n%s"
+            context
+            (formatSemanticWarnings warnings)
+
+let requireFSharpSemantics context expr =
+    requireSemantics strictFSharpSemanticValidationOptions context expr
+
+let requireJavaScriptSemantics context expr =
+    requireSemantics javaScriptSemanticValidationOptions context expr
+
+let requireWasmSemantics context expr =
+    requireSemantics wasmSemanticValidationOptions context expr
+
+let requireCoreBoundarySemantics context expr =
+    requireSemantics coreBoundarySemanticValidationOptions context expr
 
 // ============================================================================
 // Pretty printing
@@ -416,6 +847,8 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "%s;\n%s" (prettyPrint a) (prettyPrint b)
     | IfJsBool(c, t, e) ->
         sprintf "if[js-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
+    | IfFSharpBool(c, t, e) ->
+        sprintf "if[fsharp-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
     | IfRawBool(c, t, e) ->
         sprintf "if[raw-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
     | IfJsTruthy(c, t, e) ->
@@ -438,6 +871,12 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "store%A(%s, %s)" w (prettyPrint ptr) (prettyPrint v)
     | JsOp(op, args) ->
         sprintf "%A(%s)" op (args |> List.map prettyPrint |> String.concat ", ")
+    | FSharpOp(op, args) ->
+        sprintf "fsharp_%A(%s)" op (args |> List.map prettyPrint |> String.concat ", ")
+    | FSharpFieldGet(op, receiver, slot) ->
+        sprintf "fsharp_field_get[%s](%s, %s)" (fsharpFieldGetBuiltinName op) (prettyPrint receiver) (prettyPrint slot)
+    | FSharpFieldSet(op, receiver, slot, value) ->
+        sprintf "fsharp_field_set[%s](%s, %s, %s)" (fsharpFieldSetBuiltinName op) (prettyPrint receiver) (prettyPrint slot) (prettyPrint value)
     | JsPropGet(obj, prop) ->
         sprintf "%s.%s" (prettyPrint obj) prop
     | JsPropSet(obj, prop, v) ->
@@ -454,10 +893,16 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "[%s]" (elems |> List.map prettyPrint |> String.concat ", ")
     | JsNewObject props ->
         sprintf "{ %s }" (props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyPrint v)) |> String.concat ", ")
-    | Call(f, args) ->
-        sprintf "(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
-    | Builtin(name, args) ->
-        sprintf "@%s(%s)" name (args |> List.map prettyPrint |> String.concat ", ")
+    | RuntimeCall(f, args) ->
+        sprintf "runtime_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
+    | JsCall(f, args) ->
+        sprintf "js_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
+    | FSharpCall(f, args) ->
+        sprintf "fsharp_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
+    | WasmCall(f, args) ->
+        sprintf "wasm_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
+    | SemanticBuiltin(builtin, args) ->
+        sprintf "@%s:%s(%s)" (semanticDomainName builtin.Domain) builtin.Name (args |> List.map prettyPrint |> String.concat ", ")
     | Intrinsic(intr, args) ->
         sprintf "%%%A(%s)" intr (args |> List.map prettyPrint |> String.concat ", ")
     | Throw(tag, payload) ->
@@ -492,6 +937,7 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
     | Lambda(_, _, body) -> modifiedVars body
     | Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
     | IfJsBool(c, t, e)
+    | IfFSharpBool(c, t, e)
     | IfRawBool(c, t, e)
     | IfJsTruthy(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
     | Block body -> modifiedVars body
@@ -500,6 +946,9 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
     | Continue _ -> Set.empty
     | Return vs -> vs |> List.map modifiedVars |> Set.unionMany
     | Op(_, args) -> args |> List.map modifiedVars |> Set.unionMany
+    | FSharpOp(_, args) -> args |> List.map modifiedVars |> Set.unionMany
+    | FSharpFieldGet(_, receiver, slot) -> Set.union (modifiedVars receiver) (modifiedVars slot)
+    | FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [modifiedVars receiver; modifiedVars slot; modifiedVars value]
     | Load(_, ptr) -> modifiedVars ptr
     | Store(_, ptr, v) -> Set.union (modifiedVars ptr) (modifiedVars v)
     | JsOp(_, args) -> args |> List.map modifiedVars |> Set.unionMany
@@ -511,8 +960,11 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
     | JsArraySet(arr, idx, v) -> Set.unionMany [modifiedVars arr; modifiedVars idx; modifiedVars v]
     | JsNewArray elems -> elems |> List.map modifiedVars |> Set.unionMany
     | JsNewObject props -> props |> List.map (snd >> modifiedVars) |> Set.unionMany
-    | Call(f, args) -> Set.union (modifiedVars f) (args |> List.map modifiedVars |> Set.unionMany)
-    | Builtin(_, args) -> args |> List.map modifiedVars |> Set.unionMany
+    | RuntimeCall(f, args)
+    | JsCall(f, args)
+    | FSharpCall(f, args)
+    | WasmCall(f, args) -> Set.union (modifiedVars f) (args |> List.map modifiedVars |> Set.unionMany)
+    | SemanticBuiltin(_, args) -> args |> List.map modifiedVars |> Set.unionMany
     | Intrinsic(_, args) -> args |> List.map modifiedVars |> Set.unionMany
     | Throw(_, payload) -> payload |> List.map modifiedVars |> Set.unionMany
     | Try(body, catches, catchAll) ->
@@ -566,6 +1018,7 @@ let freeVars (expr: Expr) : Set<Ident> =
             work.Push(b, bound)
             work.Push(a, bound)
         | IfJsBool(c, t, e)
+        | IfFSharpBool(c, t, e)
         | IfRawBool(c, t, e)
         | IfJsTruthy(c, t, e) ->
             work.Push(e, bound)
@@ -576,8 +1029,15 @@ let freeVars (expr: Expr) : Set<Ident> =
         | Break(_, vs) | Return vs ->
             for v in vs do work.Push(v, bound)
         | Continue _ -> ()
-        | Op(_, args) | JsOp(_, args) | Builtin(_, args) | Intrinsic(_, args) ->
+        | Op(_, args) | FSharpOp(_, args) | JsOp(_, args) | SemanticBuiltin(_, args) | Intrinsic(_, args) ->
             for a in args do work.Push(a, bound)
+        | FSharpFieldGet(_, receiver, slot) ->
+            work.Push(slot, bound)
+            work.Push(receiver, bound)
+        | FSharpFieldSet(_, receiver, slot, value) ->
+            work.Push(value, bound)
+            work.Push(slot, bound)
+            work.Push(receiver, bound)
         | Load(_, ptr) ->
             work.Push(ptr, bound)
         | Store(_, ptr, v) ->
@@ -599,7 +1059,10 @@ let freeVars (expr: Expr) : Set<Ident> =
             for e in elems do work.Push(e, bound)
         | JsNewObject props ->
             for (_, v) in props do work.Push(v, bound)
-        | Call(f, args) ->
+        | RuntimeCall(f, args)
+        | JsCall(f, args)
+        | FSharpCall(f, args)
+        | WasmCall(f, args) ->
             for a in args do work.Push(a, bound)
             work.Push(f, bound)
         | Throw(_, payload) ->

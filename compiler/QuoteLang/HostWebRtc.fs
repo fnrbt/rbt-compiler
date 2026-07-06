@@ -7,8 +7,8 @@
 ///
 /// Method shapes mirror HostWebSocket. Each `failwith "QuoteLang marker"` stub
 /// is rewritten by compiler/QuoteLang/Compile.fs into the corresponding
-/// `browser_rtc_*` HL.Builtin, which the JIT routes to the F# trampolines in
-/// app/src/BrowserDomBridge.fs.
+/// explicit runtime semantic builtin, which the JIT routes to the F# trampolines
+/// in app/src/BrowserDomBridge.fs.
 module Js.QuoteLang.HostWebRtc
 
 [<Struct>]

@@ -19,13 +19,51 @@ type Primop =
     | LowOp of Op               // Sized arithmetic/logic (IAdd W64, etc.)
     | LowIntrinsic of Intrinsic // CPU-level intrinsics (MemRead64, etc.)
     | LowBuiltin of Builtin     // Runtime calls ("ArrayGet", "NewRecord", etc.)
+    | LowSemanticBuiltin of HighLang.SemanticBuiltinRef
     | LowJsOp of JsOp           // JS semantics operations
 
 let primopSemanticDomain = function
     | LowOp _
     | LowIntrinsic _ -> HighLang.MachineSemantics
     | LowJsOp _ -> HighLang.JavaScriptSemantics
-    | LowBuiltin name -> HighLang.builtinSemanticDomain name
+    | LowBuiltin _ -> HighLang.UnknownSemantics
+    | LowSemanticBuiltin builtin -> builtin.Domain
+
+let primopBuiltinName = function
+    | LowBuiltin name -> Some name
+    | LowSemanticBuiltin builtin -> Some builtin.Name
+    | _ -> None
+
+let semanticLowBuiltin domain name =
+    LowSemanticBuiltin(HighLang.semanticBuiltinRef domain name)
+
+let fsharpLowBuiltin name =
+    semanticLowBuiltin HighLang.FSharpSemantics name
+
+let javaScriptLowBuiltin name =
+    semanticLowBuiltin HighLang.JavaScriptSemantics name
+
+let sharedAbiLowBuiltin name =
+    semanticLowBuiltin HighLang.SharedAbiSemantics name
+
+let runtimeLowBuiltin name =
+    semanticLowBuiltin HighLang.RuntimeSemantics name
+
+let lowBuiltinLike _ name =
+    fsharpLowBuiltin name
+
+let normalizeSemanticPrimop = function
+    | LowSemanticBuiltin builtin -> LowBuiltin builtin.Name
+    | prim -> prim
+
+let private primopSemanticDomainMismatches path prim =
+    SemanticDomains.semanticDomainMismatchErrors
+        HighLang.builtinSemanticDomain
+        path
+        None
+        (fun _ -> None)
+        (function LowSemanticBuiltin builtin -> Some builtin | _ -> None)
+        prim
 
 let isFSharpPackedAggregateConstructorName (name: string) =
     BuiltinMetadata.isFSharpPackedAggregateConstructorName name
@@ -335,544 +373,122 @@ let lowerProgramGotoArgsToAssignments (program: Program) : Program =
     { Functions = program.Functions |> List.map lowerFunction
       Main = main }
 
-/// Lower Linear CPS to Low IR with initial variable mapping
-/// Eliminates: LetDup (becomes copy), string-based variables (becomes VRegs)
-let lowerWithVars (initVars: (Ident * VReg) list) (cps: LinearCps.Expr) : Expr =
-    let mutable nextVReg = initVars |> List.map snd |> function | [] -> 0 | xs -> (List.max xs) + 1
-    let fresh() = let v = nextVReg in nextVReg <- nextVReg + 1; v
-
-    let vars = System.Collections.Generic.Dictionary<Ident, VReg>()
-    initVars |> List.iter (fun (name, vreg) -> vars.[name] <- vreg)
-    let constants = System.Collections.Generic.Dictionary<Ident, int64>()
-
-    // Track current loop continuation for loop detection
-    let mutable currentLoopCont : (Ident * Ident list * VReg list) option = None
-
-    // Track pending continuations that should be inlined when AppCont is encountered
-    // Maps: continuation name -> (params, cbody)
-    let pendingConts = System.Collections.Generic.Dictionary<Ident, Ident list * LinearCps.Expr>()
-
-    let atomOf = function
-        | LinearCps.Const n -> Lit n
-        | LinearCps.Var v -> Vreg(vars.[v])
-
-    // Helper to lower a CPS expression that ends with AppCont to a specific continuation
-    // Returns the lowered expression with the continuation body inlined
-    let rec lowerWithCont go contName contParams contBody expr =
+let validateSemanticBuiltinDomains (expr: Expr) : string list =
+    let rec go path expr =
         match expr with
-        | LinearCps.AppCont(k, args) when k = contName ->
-            // Bind args to params and continue with contBody
-            match args, contParams with
-            | [arg], [param] ->
-                let r = fresh()
-                vars.[param] <- r
-                LetAtom(r, atomOf arg, go contBody)
-            | [], [] -> go contBody
-            | args, cParams when List.length args = List.length cParams ->
-                // Multiple params - FIRST bind all params to vars, THEN evaluate body
-                let argAtoms = args |> List.map atomOf  // evaluate atomOf before changing vars
-                let vregs = cParams |> List.map (fun p ->
-                    let r = fresh()
-                    vars.[p] <- r
-                    r)
-                // Now lower the body with params in scope
-                let loweredBody = go contBody
-                // Wrap with LetAtom bindings
-                let rec wrap vregs argAtoms body =
-                    match vregs, argAtoms with
-                    | [], [] -> body
-                    | v::vrest, a::arest -> LetAtom(v, a, wrap vrest arest body)
-                    | _ -> failwith "Mismatched args and params"
-                wrap vregs argAtoms loweredBody
-            | _ -> failwithf "Mismatched continuation args: %d args, %d params" (List.length args) (List.length contParams)
-        | LinearCps.LetVal(v, value, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            match value with
-            | LinearCps.Const n -> constants.[v] <- n
-            | _ -> ()
-            LetAtom(r, atomOf value, lowerWithCont go contName contParams contBody body)
-        | LinearCps.LetPrim(v, prim, args, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            match prim with
-            | LinearCps.POp op -> LetPrim(r, LowOp op, List.map atomOf args, lowerWithCont go contName contParams contBody body)
-            | LinearCps.PIntrinsic intr -> LetPrim(r, LowIntrinsic intr, List.map atomOf args, lowerWithCont go contName contParams contBody body)
-            | LinearCps.PBuiltin "fsharp_resize_array_new" ->
-                LetPrim(r, LowBuiltin "arr_alloc_empty_capacity", [Lit (smi 4L)], lowerWithCont go contName contParams contBody body)
-            | LinearCps.PBuiltin b when isFSharpAggregateAllocationConstructorName b ->
-                LetFSharpPackedAggregate(r, b, List.map atomOf args, lowerWithCont go contName contParams contBody body)
-            | LinearCps.PBuiltin b -> LetPrim(r, LowBuiltin b, List.map atomOf args, lowerWithCont go contName contParams contBody body)
-            | LinearCps.PJsOp jsOp -> LetPrim(r, LowJsOp jsOp, List.map atomOf args, lowerWithCont go contName contParams contBody body)
-        | LinearCps.Call(v, func, args, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            Call(r, Ident.toLabel func, List.map atomOf args, lowerWithCont go contName contParams contBody body)
-        | LinearCps.CallIndirect(v, addr, args, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            CallIndirect(r, atomOf addr, List.map atomOf args, lowerWithCont go contName contParams contBody body)
-        | LinearCps.IfJsBool(cond, thenBr, elseBr) ->
-            CaseJsBool(atomOf cond,
-                 lowerWithCont go contName contParams contBody thenBr,
-                 lowerWithCont go contName contParams contBody elseBr)
-        | LinearCps.LetCont(k, kParams, kCbody, kBody) ->
-            // Handle nested LetCont while keeping track of outer continuation
-            // Check if this is a loop
-            let rec hasLoopBack expr =
-                match expr with
-                | LinearCps.AppCont(kname, _) when kname = k -> true
-                | LinearCps.IfJsBool(_, thn, els) -> hasLoopBack thn || hasLoopBack els
-                | LinearCps.LetVal(_, _, b) -> hasLoopBack b
-                | LinearCps.LetPrim(_, _, _, b) -> hasLoopBack b
-                | LinearCps.LetCont(_, _, cb, b) -> hasLoopBack cb || hasLoopBack b
-                | LinearCps.LetDup(_, _, _, b) -> hasLoopBack b
-                | LinearCps.Drop(_, b) -> hasLoopBack b
-                | LinearCps.Call(_, _, _, b) -> hasLoopBack b
-                | LinearCps.CallIndirect(_, _, _, b) -> hasLoopBack b
-                | LinearCps.LetAwait(_, _, _, b) -> hasLoopBack b
-                | _ -> false
-            match kBody, hasLoopBack kCbody with
-            | LinearCps.AppCont(kname, initArgs), true when kname = k ->
-                // This is a loop - handle it, but use lowerWithCont for the loop body
-                // to keep tracking the outer continuation
-                let paramVregs = kParams |> List.map (fun p ->
-                    let r = fresh()
-                    vars.[p] <- r
-                    r)
-                let savedLoopCont = currentLoopCont
-                currentLoopCont <- Some (k, kParams, paramVregs)
-                let loopLabel = sprintf "loop_%s" (Ident.toLabel k)
-                let rec buildInits vregs args cont =
-                    match vregs, args with
-                    | [], [] -> cont
-                    | v::vrest, a::arest ->
-                        LetAtom(v, atomOf a, buildInits vrest arest cont)
-                    | _ -> failwith "Mismatched loop params and init args"
-                // Use lowerWithCont for loop body to keep tracking outer continuation
-                let loopBody = Label(loopLabel, lowerWithCont go contName contParams contBody kCbody)
-                let result = buildInits paramVregs initArgs loopBody
-                currentLoopCont <- savedLoopCont
-                result
-            | _ ->
-                // Not a loop - track this continuation in pendingConts and process body
-                pendingConts.[k] <- (kParams, kCbody)
-                let result = lowerWithCont go contName contParams contBody kBody
-                pendingConts.Remove(k) |> ignore
-                result
-        | LinearCps.AppCont(k, args) when pendingConts.ContainsKey(k) ->
-            // AppCont to a tracked pending continuation - inline it
-            let (kParams, kCbody) = pendingConts.[k]
-            match args, kParams with
-            | [arg], [param] ->
-                let r = fresh()
-                vars.[param] <- r
-                LetAtom(r, atomOf arg, lowerWithCont go contName contParams contBody kCbody)
-            | [], [] -> lowerWithCont go contName contParams contBody kCbody
-            | args, kParams when List.length args = List.length kParams ->
-                // FIRST bind all params to vars, THEN evaluate body
-                let argAtoms = args |> List.map atomOf  // evaluate atomOf before changing vars
-                let vregs = kParams |> List.map (fun p ->
-                    let r = fresh()
-                    vars.[p] <- r
-                    r)
-                // Now lower the body with params in scope
-                let loweredBody = lowerWithCont go contName contParams contBody kCbody
-                // Wrap with LetAtom bindings
-                let rec wrap vregs argAtoms body =
-                    match vregs, argAtoms with
-                    | [], [] -> body
-                    | v::vrest, a::arest -> LetAtom(v, a, wrap vrest arest body)
-                    | _ -> failwith "Mismatched args and params"
-                wrap vregs argAtoms loweredBody
-            | _ -> failwithf "Mismatched continuation args: %d args, %d params" (List.length args) (List.length kParams)
-        | _ -> go expr  // Fallback to regular lowering
+        | LetPrim(v, prim, _, body) ->
+            primopSemanticDomainMismatches (sprintf "%s.LetPrim(v%d)" path v) prim
+            @ go (sprintf "%s.body" path) body
+        | LetAtom(_, _, body)
+        | LetLoad(_, _, _, body)
+        | Store(_, _, _, body)
+        | LetPtrAdd(_, _, _, body)
+        | LetHeapLoad(_, _, _, _, body)
+        | HeapStore(_, _, _, _, body)
+        | LetAllocPtr(_, body)
+        | SetAllocPtr(_, body)
+        | LetFuncAddr(_, _, body)
+        | LetJsArgCount(_, body)
+        | LetJsArgsBase(_, body)
+        | LetICGet(_, _, _, _, body)
+        | Call(_, _, _, body)
+        | CallIndirect(_, _, _, body)
+        | CallDirect(_, _, _, body)
+        | JsCall(_, _, _, _, body)
+        | JsCallIndirect(_, _, _, _, body)
+        | Label(_, body)
+        | PushCatch(_, body)
+        | PopCatch body
+        | LetJsPropGet(_, _, _, body)
+        | LetJsPropGetDyn(_, _, _, body)
+        | JsPropSet(_, _, _, body)
+        | JsPropSetDyn(_, _, _, body)
+        | LetJsArrayGet(_, _, _, body)
+        | JsArraySet(_, _, _, body)
+        | LetJsNewArray(_, _, body)
+        | LetFSharpPackedAggregate(_, _, _, body)
+        | LetJsNewObject(_, _, body) ->
+            go (sprintf "%s.body" path) body
+        | CaseJsBool(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
+            go (sprintf "%s.then" path) thn @ go (sprintf "%s.else" path) els
+        | MultiLabel blocks ->
+            blocks
+            |> List.collect (fun (name, _, body) -> go (sprintf "%s.%s" path name) body)
+        | Loop(_, _, _, body, after) ->
+            go (sprintf "%s.loop-body" path) body @ go (sprintf "%s.after" path) after
+        | PushCatchFrame(_, _, body, afterBody) ->
+            go (sprintf "%s.catch-body" path) body @ go (sprintf "%s.after-catch" path) afterBody
+        | Return _
+        | Goto _
+        | GotoArgs _
+        | Throw _
+        | ThrowWithUnwind _ ->
+            []
 
-    let rec go = function
-        | LinearCps.LetVal(v, value, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            // Track if this is a constant for later substitution
-            match value with
-            | LinearCps.Const n -> constants.[v] <- n
-            | _ -> ()
-            LetAtom(r, atomOf value, go body)
+    go "root" expr
 
-        | LinearCps.LetPrim(v, prim, args, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            match prim with
-            | LinearCps.POp op ->
-                // Sized arithmetic/logic operations - pass through directly
-                LetPrim(r, LowOp op, List.map atomOf args, go body)
+let requireSemanticBuiltinDomains context expr =
+    match validateSemanticBuiltinDomains expr with
+    | [] -> expr
+    | errors ->
+        failwithf
+            "LowIR semantic builtin validation failed for %s:\n%s"
+            context
+            (String.concat "\n" errors)
 
-            | LinearCps.PIntrinsic intrinsic ->
-                // CPU-level intrinsics - pass through directly
-                LetPrim(r, LowIntrinsic intrinsic, List.map atomOf args, go body)
+let normalizeSemanticBuiltins (expr: Expr) : Expr =
+    let expr = requireSemanticBuiltinDomains "normalizeSemanticBuiltins" expr
+    let rec go expr =
+        match expr with
+        | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
+        | LetPrim(v, prim, args, body) -> LetPrim(v, normalizeSemanticPrimop prim, args, go body)
+        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
+        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
+        | Return _ -> expr
+        | Label(name, body) -> Label(name, go body)
+        | Goto _ -> expr
+        | GotoArgs _ -> expr
+        | MultiLabel blocks ->
+            MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
+        | Loop(loopVars, initValues, condition, body, after) ->
+            Loop(loopVars, initValues, condition, go body, go after)
+        | Call(v, func, args, body) -> Call(v, func, args, go body)
+        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
+        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
+        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
+        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
+        | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
+        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
+        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
+        | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
+        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
+        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
+        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
+        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
+        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
+        | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
+        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+        | Throw _ -> expr
+        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
+            PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
+        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
+        | PopCatch body -> PopCatch(go body)
+        | ThrowWithUnwind _ -> expr
+        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
+        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
+        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
+        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
+        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
+        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
+        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
+        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
 
-            | LinearCps.PBuiltin "fsharp_resize_array_new" ->
-                LetPrim(r, LowBuiltin "arr_alloc_empty_capacity", [Lit (smi 4L)], go body)
+    go expr
 
-            | LinearCps.PBuiltin builtin when isFSharpAggregateAllocationConstructorName builtin ->
-                LetFSharpPackedAggregate(r, builtin, List.map atomOf args, go body)
-
-            | LinearCps.PBuiltin builtin ->
-                // Runtime builtins - pass through directly
-                LetPrim(r, LowBuiltin builtin, List.map atomOf args, go body)
-
-            | LinearCps.PJsOp jsOp ->
-                // JS semantics operations - pass through directly
-                LetPrim(r, LowJsOp jsOp, List.map atomOf args, go body)
-
-        | LinearCps.LetDup(v1, v2, src, body) ->
-            // KEY: Duplication becomes two copy operations
-            let r1 = fresh()
-            let r2 = fresh()
-            vars.[v1] <- r1
-            vars.[v2] <- r2
-            LetAtom(r1, atomOf src,
-                LetAtom(r2, Vreg r1, go body))
-
-        | LinearCps.Drop(_, body) -> go body
-
-        | LinearCps.Call(v, func, args, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            Call(r, Ident.toLabel func, List.map atomOf args, go body)
-
-        | LinearCps.CallIndirect(v, addr, args, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            CallIndirect(r, atomOf addr, List.map atomOf args, go body)
-
-        | LinearCps.CallDirect(v, addr, args, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            CallDirect(r, addr, List.map atomOf args, go body)
-
-        | LinearCps.JsCall(v, func, thisArg, args, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            JsCall(r, Ident.toLabel func, atomOf thisArg, List.map atomOf args, go body)
-
-        | LinearCps.JsCallIndirect(v, addr, thisArg, args, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            JsCallIndirect(r, atomOf addr, atomOf thisArg, List.map atomOf args, go body)
-
-        | LinearCps.LetAllocPtr(v, body) ->
-            // v aliases R12 - allocate a VReg that codegen will map to R12
-            let r = fresh()
-            vars.[v] <- r
-            LetAllocPtr(r, go body)
-
-        | LinearCps.SetAllocPtr(value, body) ->
-            SetAllocPtr(atomOf value, go body)
-
-        | LinearCps.LetLoad(v, width, ptr, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetLoad(r, width, atomOf ptr, go body)
-
-        | LinearCps.Store(width, ptr, value, body) ->
-            Store(width, atomOf ptr, atomOf value, go body)
-
-        | LinearCps.LetPtrAdd(v, ptr, offset, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetPtrAdd(r, atomOf ptr, atomOf offset, go body)
-
-        | LinearCps.LetICGet(v, obj, propHash, icDataAddr, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetICGet(r, atomOf obj, propHash, icDataAddr, go body)
-
-        | LinearCps.LetFuncAddr(v, funcName, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetFuncAddr(r, Ident.toLabel funcName, go body)
-
-        | LinearCps.LetJsArgCount(v, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetJsArgCount(r, go body)
-
-        | LinearCps.LetJsArgsBase(v, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetJsArgsBase(r, go body)
-
-        | LinearCps.Halt(value) -> Return(atomOf value)
-
-        | LinearCps.Throw(contLabel, value) ->
-            // Throw jumps to exception continuation with value
-            Throw(Ident.toLabel contLabel, atomOf value)
-
-        | LinearCps.PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
-            // Lower both body and after-body
-            PushCatchFrame(atomOf ctxAddr, handlerLabel, go body, go afterBody)
-
-        | LinearCps.ThrowWithUnwind(ctxAddr, value) ->
-            ThrowWithUnwind(atomOf ctxAddr, atomOf value)
-
-        // JS structural operations
-        | LinearCps.LetJsPropGet(v, obj, prop, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetJsPropGet(r, atomOf obj, prop, go body)
-
-        | LinearCps.LetJsPropGetDyn(v, obj, key, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetJsPropGetDyn(r, atomOf obj, atomOf key, go body)
-
-        | LinearCps.JsPropSet(obj, prop, value, body) ->
-            JsPropSet(atomOf obj, prop, atomOf value, go body)
-
-        | LinearCps.JsPropSetDyn(obj, key, value, body) ->
-            JsPropSetDyn(atomOf obj, atomOf key, atomOf value, go body)
-
-        | LinearCps.LetJsArrayGet(v, arr, idx, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetJsArrayGet(r, atomOf arr, atomOf idx, go body)
-
-        | LinearCps.JsArraySet(arr, idx, value, body) ->
-            JsArraySet(atomOf arr, atomOf idx, atomOf value, go body)
-
-        | LinearCps.LetJsNewArray(v, elems, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetJsNewArray(r, List.map atomOf elems, go body)
-
-        | LinearCps.LetJsNewObject(v, props, body) ->
-            let r = fresh()
-            vars.[v] <- r
-            LetJsNewObject(r, List.map (fun (k, v) -> (k, atomOf v)) props, go body)
-
-        | LinearCps.LetAwait(v, promise, asyncPromise, body) ->
-            // Await: check promise state
-            // - If resolved (state == 0): get value and continue
-            // - If pending (state == 1): save continuation and return asyncPromise
-            let promiseReg = fresh()
-            let stateReg = fresh()
-            let r = fresh()
-            vars.[v] <- r
-            // Get the async function's promise variable
-            let asyncPromiseReg =
-                match vars.TryGetValue(asyncPromise) with
-                | true, reg -> reg
-                | false, _ ->
-                    // Should exist - async function sets it up
-                    let reg = fresh()
-                    vars.[asyncPromise] <- reg
-                    reg
-            LetAtom(promiseReg, atomOf promise,
-                LetPrim(stateReg, LowBuiltin "promise_get_state", [Vreg promiseReg],
-                    CaseJsBool(Vreg stateReg,
-                        // state != 0: pending - save continuation and return async promise
-                        // TODO: properly save continuation closure here
-                        // For now, just return the async function's promise
-                        Return(Vreg asyncPromiseReg),
-                        // state == 0: resolved - get value and continue
-                        LetPrim(r, LowBuiltin "promise_get_value", [Vreg promiseReg],
-                            go body))))
-
-        | LinearCps.IfJsBool(cond, thenBranch, elseBranch) ->
-            CaseJsBool(atomOf cond, go thenBranch, go elseBranch)
-
-        | LinearCps.LetCont(k, contParams, cbody, body) ->
-            // Check if this is a while loop: body is AppCont(k, initArgs) and cbody loops back
-            let rec hasLoopBack expr =
-                match expr with
-                | LinearCps.AppCont(kname, _) when kname = k -> true
-                | LinearCps.IfJsBool(_, thn, els) -> hasLoopBack thn || hasLoopBack els
-                | LinearCps.LetVal(_, _, b) -> hasLoopBack b
-                | LinearCps.LetPrim(_, _, _, b) -> hasLoopBack b
-                | LinearCps.LetCont(_, _, cb, b) -> hasLoopBack cb || hasLoopBack b
-                | LinearCps.LetDup(_, _, _, b) -> hasLoopBack b
-                | LinearCps.Drop(_, b) -> hasLoopBack b
-                | LinearCps.Call(_, _, _, b) -> hasLoopBack b
-                | LinearCps.CallIndirect(_, _, _, b) -> hasLoopBack b
-                | LinearCps.LetAwait(_, _, _, b) -> hasLoopBack b
-                | _ -> false
-
-            match body, hasLoopBack cbody with
-            | LinearCps.AppCont(kname, initArgs), true when kname = k ->
-                // This is a while loop!
-                // Allocate vregs for loop parameters
-                let paramVregs = contParams |> List.map (fun p ->
-                    let r = fresh()
-                    vars.[p] <- r
-                    r)
-
-                // Set loop context before lowering body
-                let savedLoopCont = currentLoopCont
-                currentLoopCont <- Some (k, contParams, paramVregs)
-
-                // Initialize loop variables and wrap body in a Label
-                let loopLabel = sprintf "loop_%s" (Ident.toLabel k)
-                let rec buildInits vregs args cont =
-                    match vregs, args with
-                    | [], [] -> cont
-                    | v::vrest, a::arest ->
-                        LetAtom(v, atomOf a, buildInits vrest arest cont)
-                    | _ -> failwith "Mismatched loop params and init args"
-
-                let loopBody = Label(loopLabel, go cbody)
-                let result = buildInits paramVregs initArgs loopBody
-                currentLoopCont <- savedLoopCont
-                result
-            | _ ->
-                // Not a loop, handle as before
-                match body with
-                | LinearCps.IfJsBool(cond, thenBranch, elseBranch) ->
-                    // Check if branches end in AppCont or Halt
-                    match (thenBranch, elseBranch) with
-                    | (LinearCps.AppCont(k1, thenArgs), LinearCps.AppCont(k2, elseArgs)) when k1 = k && k2 = k ->
-                        // Both branches jump to same continuation with different args
-                        CaseJsBool(atomOf cond,
-                            // Then branch: bind result to params, continue with cbody
-                            (match thenArgs, contParams with
-                             | [arg], [param] ->
-                                 let r = fresh()
-                                 vars.[param] <- r
-                                 LetAtom(r, atomOf arg, go cbody)
-                             | [], [] -> go cbody
-                             | _ -> failwith "Multiple continuation params not yet supported"),
-                            // Else branch: bind result to params, continue with cbody
-                            (match elseArgs, contParams with
-                             | [arg], [param] ->
-                                 let r = fresh()
-                                 vars.[param] <- r
-                                 LetAtom(r, atomOf arg, go cbody)
-                             | [], [] -> go cbody
-                             | _ -> failwith "Multiple continuation params not yet supported"))
-                    | _ when List.isEmpty contParams ->
-                        // No modified variables - LetCont is unused, just lower the If
-                        CaseJsBool(atomOf cond, go thenBranch, go elseBranch)
-                    | _ ->
-                        // General case: branches have computation before reaching continuation
-                        // Use lowerWithCont to inline the continuation body at each AppCont
-                        CaseJsBool(atomOf cond,
-                            lowerWithCont go k contParams cbody thenBranch,
-                            lowerWithCont go k contParams cbody elseBranch)
-                | _ ->
-                    // Exception continuation or other non-If body pattern
-                    // Check if body contains any Throw to this continuation
-                    let rec containsThrow expr =
-                        match expr with
-                        | LinearCps.Throw(kname, _) -> kname = k
-                        | LinearCps.LetVal(_, _, b) -> containsThrow b
-                        | LinearCps.LetPrim(_, _, _, b) -> containsThrow b
-                        | LinearCps.LetDup(_, _, _, b) -> containsThrow b
-                        | LinearCps.Drop(_, b) -> containsThrow b
-                        | LinearCps.LetCont(_, _, cb, b) -> containsThrow cb || containsThrow b
-                        | LinearCps.IfJsBool(_, t, e) -> containsThrow t || containsThrow e
-                        | LinearCps.Call(_, _, _, b) -> containsThrow b
-                        | LinearCps.CallIndirect(_, _, _, b) -> containsThrow b
-                        | LinearCps.CallDirect(_, _, _, b) -> containsThrow b
-                        | LinearCps.LetAllocPtr(_, b) -> containsThrow b
-                        | LinearCps.SetAllocPtr(_, b) -> containsThrow b
-                        | LinearCps.LetICGet(_, _, _, _, b) -> containsThrow b
-                        | LinearCps.LetLoad(_, _, _, b) -> containsThrow b
-                        | LinearCps.Store(_, _, _, b) -> containsThrow b
-                        | LinearCps.LetPtrAdd(_, _, _, b) -> containsThrow b
-                        | LinearCps.LetFuncAddr(_, _, b) -> containsThrow b
-                        | LinearCps.LetThis(_, b) | LinearCps.LetJsArgCount(_, b) | LinearCps.LetJsArgsBase(_, b) -> containsThrow b
-                        | LinearCps.JsCall(_, _, _, _, b) -> containsThrow b
-                        | LinearCps.JsCallIndirect(_, _, _, _, b) -> containsThrow b
-                        | LinearCps.PushCatchFrame(_, _, body, after) -> containsThrow body || containsThrow after
-                        | LinearCps.ThrowWithUnwind _ -> false
-                        | LinearCps.LetJsPropGet(_, _, _, b) -> containsThrow b
-                        | LinearCps.LetJsPropGetDyn(_, _, _, b) -> containsThrow b
-                        | LinearCps.JsPropSet(_, _, _, b) -> containsThrow b
-                        | LinearCps.JsPropSetDyn(_, _, _, b) -> containsThrow b
-                        | LinearCps.LetJsArrayGet(_, _, _, b) -> containsThrow b
-                        | LinearCps.JsArraySet(_, _, _, b) -> containsThrow b
-                        | LinearCps.LetJsNewArray(_, _, b) -> containsThrow b
-                        | LinearCps.LetJsNewObject(_, _, b) -> containsThrow b
-                        | LinearCps.LetAwait(_, _, _, b) -> containsThrow b
-                        | LinearCps.AppCont _ | LinearCps.Halt _ -> false
-
-                    if not (containsThrow body) then
-                        // Body doesn't throw to this continuation
-                        // Use lowerWithCont to handle AppCont to this continuation
-                        lowerWithCont go k contParams cbody body
-                    else
-                        // Body may throw - need to emit continuation as label
-                        // Allocate vregs for continuation parameters
-                        contParams |> List.iter (fun p ->
-                            let r = fresh()
-                            vars.[p] <- r)
-
-                        // Use Label to define the exception handler
-                        // Body comes first, then the labeled continuation
-                        // Throw will jump to the label
-                        let contLabel = sprintf "exn_%s" (Ident.toLabel k)
-                        Label(contLabel, go cbody)
-                        // TODO: This needs more work - we need to emit body then label
-                        // For now, just emit body (exception handling incomplete)
-                        |> ignore
-                        go body
-
-        | LinearCps.AppCont(k, args) ->
-            // Check if this is a loop-back
-            match currentLoopCont with
-            | Some (loopK, loopParams, loopVregs) when k = loopK ->
-                // This is a loop-back! Reassign loop variables and jump
-                let loopLabel = sprintf "loop_%s" (Ident.toLabel k)
-                let rec buildReassigns vregs args cont =
-                    match vregs, args with
-                    | [], [] -> cont
-                    | v::vrest, a::arest ->
-                        LetAtom(v, atomOf a, buildReassigns vrest arest cont)
-                    | _ -> failwith "Mismatched loop params and args in loop-back"
-                buildReassigns loopVregs args (Goto loopLabel)
-            | _ ->
-                failwith "Unexpected AppCont (should be inlined by LetCont handler)"
-
-        | _ -> failwith "TODO: other constructs"
-
-    go cps
-
-/// Lower Linear CPS to Low IR (wrapper with empty initial vars)
-let lower (cps: LinearCps.Expr) : Expr =
-    lowerWithVars [] cps
-
-/// Lower a program with function definitions
-let lowerProgram (cpsProg: LinearCps.Program) : Program =
-    // Lower each function - parameters need to be in the vars dictionary
-    let lowFuncs =
-        cpsProg.Functions |> List.map (fun cpsFunc ->
-            // Create fresh vregs for parameters
-            let paramVars =
-                cpsFunc.Params |> List.mapi (fun i param -> (param, i))
-
-            // Lower body with parameters in scope
-            { FunDef.Name = Ident.toLabel cpsFunc.Name
-              Params = List.length cpsFunc.Params
-              ThisParam = false
-              EnvParam = false
-              DirectCallAbi = false
-              Body = lowerWithVars paramVars cpsFunc.Body })
-
-    // Lower main
-    let lowMain = lower cpsProg.Main
-
-    { Program.Functions = lowFuncs
-      Main = lowMain }
-
-/// Lower a single function definition
-let lowerFunction (cpsFunc: LinearCps.FunDef) : FunDef =
-    // Create fresh vregs for parameters
-    let paramVars =
-        cpsFunc.Params |> List.mapi (fun i param -> (param, i))
-
-    // Lower body with parameters in scope
-    { FunDef.Name = Ident.toLabel cpsFunc.Name
-      Params = List.length cpsFunc.Params
-      ThisParam = false
-      EnvParam = false
-      DirectCallAbi = false
-      Body = lowerWithVars paramVars cpsFunc.Body }
+let normalizeSemanticBuiltinProgram (program: Program) : Program =
+    { Functions =
+        program.Functions
+        |> List.map (fun f -> { f with Body = normalizeSemanticBuiltins f.Body })
+      Main = normalizeSemanticBuiltins program.Main }

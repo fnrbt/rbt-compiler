@@ -109,7 +109,7 @@ let private collectHaltConts (expr: CpsExpr) : Set<Ident> =
             | CpsLetRec(funs, body) ->
                 for f in funs do worklist.Push(f.Body)
                 cur <- body
-            | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _
+            | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _
             | CpsThrow _ | CpsRethrow _ | CpsHalt _ ->
                 linear <- false
     haltConts
@@ -194,7 +194,15 @@ let private analyzeGroup (haltConts: Set<Ident>) (funs: CpsFunDef list) (body: C
             checkValue cond; walk enclosing thn; walk enclosing els
         | CpsAppFunIndirect(addr, args, _) ->
             checkValue addr; checkValues args
-        | CpsAppClosure(closure, args, _) ->
+        | CpsAppJsFun(_, args, _) ->
+            checkValues args
+        | CpsAppJsFunIndirect(addr, args, _) ->
+            checkValue addr; checkValues args
+        | CpsAppJsClosure(closure, args, _) ->
+            checkValue closure; checkValues args
+        | CpsAppInternalClosure(closure, args, _) ->
+            checkValue closure; checkValues args
+        | CpsAppFSharpClosure(closure, args, _) ->
             checkValue closure; checkValues args
         | CpsTry(body', catches, catchAll) ->
             walk enclosing body'
@@ -344,10 +352,25 @@ let private renameBody (pars: Ident list) (body: CpsExpr) : Ident list * CpsExpr
             let addr' = renameVal env addr
             let args' = renameVals env args
             CpsAppFunIndirect(addr', args', rename env cont)
-        | CpsAppClosure(clo, args, cont) ->
+        | CpsAppJsFun(f, args, cont) ->
+            let args' = renameVals env args
+            CpsAppJsFun(rename env f, args', rename env cont)
+        | CpsAppJsFunIndirect(addr, args, cont) ->
+            let addr' = renameVal env addr
+            let args' = renameVals env args
+            CpsAppJsFunIndirect(addr', args', rename env cont)
+        | CpsAppJsClosure(clo, args, cont) ->
             let clo' = renameVal env clo
             let args' = renameVals env args
-            CpsAppClosure(clo', args', rename env cont)
+            CpsAppJsClosure(clo', args', rename env cont)
+        | CpsAppInternalClosure(clo, args, cont) ->
+            let clo' = renameVal env clo
+            let args' = renameVals env args
+            CpsAppInternalClosure(clo', args', rename env cont)
+        | CpsAppFSharpClosure(clo, args, cont) ->
+            let clo' = renameVal env clo
+            let args' = renameVals env args
+            CpsAppFSharpClosure(clo', args', rename env cont)
         | CpsTry(body', catches, catchAll) ->
             CpsTry(walk env body',
                    catches |> List.map (fun (tag, binds, h) ->
@@ -380,6 +403,7 @@ let private rewriteCalls (haltConts: Set<Ident>) (contifiable: Set<Ident>) (expr
         | CpsAppFun(f, args, k) when contifiable.Contains(f) && haltConts.Contains(k) ->
             CpsAppCont(f, args)
         | CpsAppFun(f, args, k) -> CpsAppFun(f, args, k)
+        | CpsAppJsFun(f, args, k) -> CpsAppJsFun(f, args, k)
         | CpsLetVal(v, value, body) -> CpsLetVal(v, value, walk body)
         | CpsLetPrim(v, prim, args, body) -> CpsLetPrim(v, prim, args, walk body)
         | CpsLetLoad(v, w, ptr, body) -> CpsLetLoad(v, w, ptr, walk body)
@@ -407,7 +431,10 @@ let private rewriteCalls (haltConts: Set<Ident>) (contifiable: Set<Ident>) (expr
         | CpsIfJsBool(cond, thn, els) -> CpsIfJsBool(cond, walk thn, walk els)
         | CpsIfRawBool(cond, thn, els) -> CpsIfRawBool(cond, walk thn, walk els)
         | CpsAppFunIndirect(addr, args, k) -> CpsAppFunIndirect(addr, args, k)
-        | CpsAppClosure(clo, args, k) -> CpsAppClosure(clo, args, k)
+        | CpsAppJsFunIndirect(addr, args, k) -> CpsAppJsFunIndirect(addr, args, k)
+        | CpsAppJsClosure(clo, args, k) -> CpsAppJsClosure(clo, args, k)
+        | CpsAppInternalClosure(clo, args, k) -> CpsAppInternalClosure(clo, args, k)
+        | CpsAppFSharpClosure(clo, args, k) -> CpsAppFSharpClosure(clo, args, k)
         | CpsTry(body', catches, catchAll) ->
             CpsTry(walk body',
                    catches |> List.map (fun (tag, binds, h) -> (tag, binds, walk h)),
@@ -558,7 +585,7 @@ let contify (expr: CpsExpr) : CpsExpr =
                 frames.Add(fun b -> CpsPushCatch(handler, b)); cur <- body
             | CpsPopCatch body ->
                 frames.Add(fun b -> CpsPopCatch b); cur <- body
-            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _ ->
+            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _ ->
                 keepGoing <- false
             | CpsLetRec(funs, body) ->
                 let funs' = funs |> List.map (fun f -> { f with Body = contifyBranch f.Body })
@@ -578,7 +605,7 @@ let contify (expr: CpsExpr) : CpsExpr =
                               catches |> List.map (fun (tag, binds, h) -> (tag, binds, contifyBranch h)),
                               catchAll |> Option.map contifyBranch)
                 keepGoing <- false
-            | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppClosure _
+            | CpsAppCont _ | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _
             | CpsThrow _ | CpsRethrow _ | CpsHalt _ ->
                 keepGoing <- false
         // Rebuild chain from bottom up

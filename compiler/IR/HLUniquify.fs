@@ -70,14 +70,17 @@ let rec private maxNs (e: HL.Expr) : int =
         let prefix, tail = collectSeq e
         prefix |> List.fold (fun acc part -> max acc (maxNs part)) (maxNs tail)
     | HL.IfJsBool(c, t, e2)
+    | HL.IfFSharpBool(c, t, e2)
     | HL.IfRawBool(c, t, e2)
     | HL.IfJsTruthy(c, t, e2) -> max (maxNs c) (max (maxNs t) (maxNs e2))
     | HL.Block body | HL.Loop body -> maxNs body
     | HL.Break(_, vs) | HL.Return vs -> maxExprs vs
     | HL.Continue _ | HL.Rethrow _ -> 0
-    | HL.Op(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
-    | HL.Builtin(_, args) | HL.Intrinsic(_, args) ->
+    | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
+    | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
         maxExprs args
+    | HL.FSharpFieldGet(_, receiver, slot) -> max (maxNs receiver) (maxNs slot)
+    | HL.FSharpFieldSet(_, receiver, slot, value) -> max (maxNs receiver) (max (maxNs slot) (maxNs value))
     | HL.Load(_, ptr) -> maxNs ptr
     | HL.Store(_, ptr, v) -> max (maxNs ptr) (maxNs v)
     | HL.JsPropGet(obj, _) | HL.ICGet(obj, _, _) -> maxNs obj
@@ -87,7 +90,10 @@ let rec private maxNs (e: HL.Expr) : int =
         max (maxNs obj) (max (maxNs key) (maxNs v))
     | HL.JsNewObject props ->
         props |> List.fold (fun acc (_, v) -> max acc (maxNs v)) 0
-    | HL.Call(f, args) -> max (maxNs f) (maxExprs args)
+    | HL.RuntimeCall(f, args)
+    | HL.JsCall(f, args)
+    | HL.FSharpCall(f, args)
+    | HL.WasmCall(f, args) -> max (maxNs f) (maxExprs args)
     | HL.Throw(_, payload) -> maxExprs payload
     | HL.Try(body, catches, catchAll) ->
         let catchMax =
@@ -153,6 +159,7 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
         let tail' = rewrite gen env tail
         rebuildSeq prefix' tail'
     | HL.IfJsBool(c, t, e2) -> HL.IfJsBool(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
+    | HL.IfFSharpBool(c, t, e2) -> HL.IfFSharpBool(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
     | HL.IfRawBool(c, t, e2) -> HL.IfRawBool(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
     | HL.IfJsTruthy(c, t, e2) -> HL.IfJsTruthy(rewrite gen env c, rewrite gen env t, rewrite gen env e2)
     | HL.Block body -> HL.Block(rewrite gen env body)
@@ -161,6 +168,9 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
     | HL.Continue _ -> e
     | HL.Return vs -> HL.Return(vs |> List.map (rewrite gen env))
     | HL.Op(op, args) -> HL.Op(op, args |> List.map (rewrite gen env))
+    | HL.FSharpOp(op, args) -> HL.FSharpOp(op, args |> List.map (rewrite gen env))
+    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, rewrite gen env receiver, rewrite gen env slot)
+    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, rewrite gen env receiver, rewrite gen env slot, rewrite gen env value)
     | HL.Load(w, ptr) -> HL.Load(w, rewrite gen env ptr)
     | HL.Store(w, ptr, v) -> HL.Store(w, rewrite gen env ptr, rewrite gen env v)
     | HL.JsOp(op, args) -> HL.JsOp(op, args |> List.map (rewrite gen env))
@@ -172,8 +182,11 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
     | HL.JsArraySet(arr, idx, v) -> HL.JsArraySet(rewrite gen env arr, rewrite gen env idx, rewrite gen env v)
     | HL.JsNewArray elems -> HL.JsNewArray(elems |> List.map (rewrite gen env))
     | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, rewrite gen env v))
-    | HL.Call(f, args) -> HL.Call(rewrite gen env f, args |> List.map (rewrite gen env))
-    | HL.Builtin(name, args) -> HL.Builtin(name, args |> List.map (rewrite gen env))
+    | HL.RuntimeCall(f, args) -> HL.RuntimeCall(rewrite gen env f, args |> List.map (rewrite gen env))
+    | HL.JsCall(f, args) -> HL.JsCall(rewrite gen env f, args |> List.map (rewrite gen env))
+    | HL.FSharpCall(f, args) -> HL.FSharpCall(rewrite gen env f, args |> List.map (rewrite gen env))
+    | HL.WasmCall(f, args) -> HL.WasmCall(rewrite gen env f, args |> List.map (rewrite gen env))
+    | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, args |> List.map (rewrite gen env))
     | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, args |> List.map (rewrite gen env))
     | HL.Throw(tag, payload) -> HL.Throw(tag, payload |> List.map (rewrite gen env))
     | HL.Try(body, catches, catchAll) ->

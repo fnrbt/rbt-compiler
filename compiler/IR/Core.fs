@@ -28,13 +28,36 @@ type Expr =
     | EFuncAddr of Ident
     | EICGet of Expr * int64 * int64
     | ECall of Expr * Expr list
-    | EClosureCall of Expr * Expr list
+    | ERuntimeCall of Expr * Expr list
+    | EJsCall of Expr * Expr list
+    | EJsClosureCall of Expr * Expr list
+    | EInternalClosureCall of Expr * Expr list
+    | EFSharpClosureCall of Expr * Expr list
     | EBuiltin of string * Expr list
+    | ESemanticBuiltin of HighLang.SemanticBuiltinRef * Expr list
     | EIntrinsic of Intrinsic * Expr list
     | EMakeClosure of Ident * Expr list
     | EEnvGet of int
     | EAllocBox of Expr
     | ELoadBox of Expr
+
+let exprSemanticDomainMismatches context expr =
+    SemanticDomains.semanticDomainMismatchErrors
+        HighLang.builtinSemanticDomain
+        context
+        None
+        (fun _ -> None)
+        (function ESemanticBuiltin(builtin, _) -> Some builtin | _ -> None)
+        expr
+
+let requireExprSemanticDomain context expr =
+    match exprSemanticDomainMismatches context expr with
+    | [] -> expr
+    | errors ->
+        failwithf "Core semantic builtin validation failed for %s:\n%s" context (String.concat "\n" errors)
+
+let semanticBuiltinExpr domain name args =
+    ESemanticBuiltin(HighLang.semanticBuiltinRef domain name, args)
 
 /// Effects — no control flow
 type Stmt =
@@ -76,6 +99,7 @@ type Module = {
     Main: Term
 }
 
+
 // ============================================================================
 // Pretty printing
 // ============================================================================
@@ -103,8 +127,13 @@ let rec prettyExpr (e: Expr) : string =
     | EFuncAddr name -> sprintf "&%s" (Ident.toLabel name)
     | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyExpr obj) h ic
     | ECall(f, args) -> sprintf "(%s)(%s)" (prettyExpr f) (exprs args)
-    | EClosureCall(clo, args) -> sprintf "closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
+    | ERuntimeCall(f, args) -> sprintf "runtime_call(%s)(%s)" (prettyExpr f) (exprs args)
+    | EJsCall(f, args) -> sprintf "js_call(%s)(%s)" (prettyExpr f) (exprs args)
+    | EJsClosureCall(clo, args) -> sprintf "js_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
+    | EInternalClosureCall(clo, args) -> sprintf "internal_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
+    | EFSharpClosureCall(clo, args) -> sprintf "fsharp_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
     | EBuiltin(name, args) -> sprintf "@%s(%s)" name (exprs args)
+    | ESemanticBuiltin(builtin, args) -> sprintf "@%s:%s(%s)" (HighLang.semanticDomainName builtin.Domain) builtin.Name (exprs args)
     | EIntrinsic(intr, args) -> sprintf "%%%A(%s)" intr (exprs args)
     | EMakeClosure(f, caps) -> sprintf "make_closure(%s, [%s])" (Ident.toLabel f) (exprs caps)
     | EEnvGet slot -> sprintf "env_get(%d)" slot

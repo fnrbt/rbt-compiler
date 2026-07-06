@@ -103,10 +103,15 @@ let rec wrapStmts (stmts: C.Stmt list) (term: C.Term) : C.Term =
 let rec isSimple (e: HL.Expr) : bool =
     match e with
     | HL.Lit _ | HL.Var _ -> true
-    | HL.Op(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
-    | HL.Builtin(_, args) | HL.Intrinsic(_, args) ->
+    | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
+    | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
         args |> List.forall isSimple
-    | HL.Call(func, args) -> isSimple func && args |> List.forall isSimple
+    | HL.FSharpFieldGet(_, receiver, slot) -> isSimple receiver && isSimple slot
+    | HL.FSharpFieldSet(_, receiver, slot, value) -> isSimple receiver && isSimple slot && isSimple value
+    | HL.RuntimeCall(func, args)
+    | HL.JsCall(func, args)
+    | HL.FSharpCall(func, args)
+    | HL.WasmCall(func, args) -> isSimple func && args |> List.forall isSimple
     | HL.Load(_, ptr) -> isSimple ptr
     | HL.JsPropGet(obj, _) -> isSimple obj
     | HL.JsPropGetDyn(obj, key) -> isSimple obj && isSimple key
@@ -119,12 +124,14 @@ let rec isSimple (e: HL.Expr) : bool =
 /// Check if an HL expression contains control flow (can't be flattened to Stmt list)
 let rec hasControlFlow (e: HL.Expr) : bool =
     match e with
-    | HL.IfJsBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.IfJsBool _ | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
     | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
     | HL.Await _ | HL.Yield _ | HL.Lambda _ -> true
     | HL.Seq(e1, e2) -> hasControlFlow e1 || hasControlFlow e2
     | HL.Let(_, rhs, body) -> hasControlFlow rhs || hasControlFlow body
     | HL.Set(_, value) -> hasControlFlow value
+    | HL.FSharpFieldGet(_, receiver, slot) -> hasControlFlow receiver || hasControlFlow slot
+    | HL.FSharpFieldSet(_, receiver, slot, value) -> hasControlFlow receiver || hasControlFlow slot || hasControlFlow value
     | _ -> false
 
 let rec private hasSuspension (e: HL.Expr) : bool =
@@ -134,7 +141,10 @@ let rec private hasSuspension (e: HL.Expr) : bool =
     | HL.Seq(e1, e2) -> hasSuspension e1 || hasSuspension e2
     | HL.Let(_, rhs, body) -> hasSuspension rhs || hasSuspension body
     | HL.Set(_, value) -> hasSuspension value
+    | HL.FSharpFieldGet(_, receiver, slot) -> hasSuspension receiver || hasSuspension slot
+    | HL.FSharpFieldSet(_, receiver, slot, value) -> hasSuspension receiver || hasSuspension slot || hasSuspension value
     | HL.IfJsBool(cond, thn, els)
+    | HL.IfFSharpBool(cond, thn, els)
     | HL.IfRawBool(cond, thn, els)
     | HL.IfJsTruthy(cond, thn, els) -> hasSuspension cond || hasSuspension thn || hasSuspension els
     | HL.Block body
@@ -176,7 +186,169 @@ let private coreExprIsDiscardable = function
     | _ -> false
 
 let private jsTruthyAsBoolValue (cond: HL.Expr) =
-    HL.Builtin("js_not", [HL.Builtin("js_not", [cond])])
+    HL.javaScriptBuiltin "js_not" [HL.javaScriptBuiltin "js_not" [cond]]
+
+let private coreInt n =
+    C.ELit n
+
+let private corePrim op args =
+    C.EPrim(op, args)
+
+let private coreRawFloatIsNaN bits =
+    let exponent =
+        corePrim
+            (IAnd W64)
+            [
+                corePrim (IShrU W64) [bits; coreInt 52L]
+                coreInt 0x7FFL
+            ]
+    let mantissa =
+        corePrim
+            (IAnd W64)
+            [
+                bits
+                coreInt 0x000FFFFFFFFFFFFFL
+            ]
+    corePrim
+        (IAnd W64)
+        [
+            corePrim (ICmp(W64, Eq)) [exponent; coreInt 0x7FFL]
+            corePrim (ICmp(W64, Ne)) [mantissa; coreInt 0L]
+        ]
+
+let private coreRawFloatIsInfinity bits =
+    let absBits =
+        corePrim (IAnd W64) [bits; coreInt 0x7FFFFFFFFFFFFFFFL]
+    corePrim (ICmp(W64, Eq)) [absBits; coreInt 0x7FF0000000000000L]
+
+let private fsharpFloatCompareToCore cmp left right =
+    let nan =
+        corePrim (IOr W64) [coreRawFloatIsNaN left; coreRawFloatIsNaN right]
+    let rawCmp =
+        C.EIntrinsic(FloatCmp, [left; right])
+    let cmpTest =
+        match cmp with
+        | Lt -> corePrim (ICmp(W64, Lt)) [rawCmp; coreInt 0L]
+        | Le -> corePrim (ICmp(W64, Le)) [rawCmp; coreInt 0L]
+        | Gt -> corePrim (ICmp(W64, Gt)) [rawCmp; coreInt 0L]
+        | Ge -> corePrim (ICmp(W64, Ge)) [rawCmp; coreInt 0L]
+        | Eq -> corePrim (ICmp(W64, Eq)) [rawCmp; coreInt 0L]
+        | Ne -> corePrim (ICmp(W64, Ne)) [rawCmp; coreInt 0L]
+    match cmp with
+    | Ne -> corePrim (IOr W64) [nan; cmpTest]
+    | _ ->
+        let notNan = corePrim (ICmp(W64, Eq)) [nan; coreInt 0L]
+        corePrim (IAnd W64) [notNan; cmpTest]
+
+let private fsharpFloatUnaryMathIntrinsic = function
+    | HL.FloatMathAbs -> None
+    | HL.FloatMathSqrt -> Some FloatSqrt
+    | HL.FloatMathSin -> Some FloatSin
+    | HL.FloatMathCos -> Some FloatCos
+    | HL.FloatMathTan -> Some FloatTan
+    | HL.FloatMathAsin -> Some FloatAsin
+    | HL.FloatMathAcos -> Some FloatAcos
+    | HL.FloatMathAtan -> Some FloatAtan
+    | HL.FloatMathLog -> Some FloatLog
+    | HL.FloatMathLog2 -> Some FloatLog2
+    | HL.FloatMathLog10 -> Some FloatLog10
+    | HL.FloatMathExp -> Some FloatExp
+    | HL.FloatMathCbrt -> Some FloatCbrt
+    | HL.FloatMathFloor -> Some FloatFloor
+    | HL.FloatMathCeil -> Some FloatCeil
+    | HL.FloatMathRound -> Some FloatNearest
+    | HL.FloatMathTrunc -> Some FloatTrunc
+
+let private fsharpOpToCore op args =
+    match op, args with
+    | HL.FSharpIntCompare(width, isUnsigned, cmp), [left; right] ->
+        let prim =
+            if isUnsigned then ICmpU(width, cmp)
+            else ICmp(width, cmp)
+        C.EPrim(prim, [left; right])
+    | HL.FSharpIntBinary(width, isUnsigned, op), [left; right] ->
+        let prim =
+            match op with
+            | HL.IntAdd -> IAdd width
+            | HL.IntSub -> ISub width
+            | HL.IntMul -> IMul width
+            | HL.IntDiv -> if isUnsigned then IDivU width else IDiv width
+            | HL.IntRem -> if isUnsigned then IRemU width else IRem width
+            | HL.IntAnd -> IAnd width
+            | HL.IntOr -> IOr width
+            | HL.IntXor -> IXor width
+            | HL.IntShl -> IShl width
+            | HL.IntShr -> if isUnsigned then IShrU width else IShr width
+        C.EPrim(prim, [left; right])
+    | HL.FSharpIntUnary(width, _, op), [value] ->
+        match op with
+        | HL.IntNeg ->
+            corePrim (ISub width) [coreInt 0L; value]
+        | HL.IntAbs ->
+            let shift =
+                match width with
+                | W8 -> 7L
+                | W16 -> 15L
+                | W32 -> 31L
+                | W64 -> 63L
+            let mask = corePrim (IShr width) [value; coreInt shift]
+            corePrim (ISub width) [corePrim (IXor width) [value; mask]; mask]
+    | HL.FSharpIntMinMax(width, isUnsigned, op), [left; right] ->
+        let cmp =
+            match op with
+            | HL.IntMin -> Lt
+            | HL.IntMax -> Gt
+        let comparePrim =
+            if isUnsigned then ICmpU(width, cmp)
+            else ICmp(width, cmp)
+        let cond = corePrim comparePrim [left; right]
+        let mask = corePrim (ISub width) [coreInt 0L; cond]
+        let inverseMask = corePrim (IXor width) [mask; coreInt -1L]
+        corePrim
+            (IOr width)
+            [
+                corePrim (IAnd width) [mask; left]
+                corePrim (IAnd width) [inverseMask; right]
+            ]
+    | HL.FSharpBoolUnary op, [value] ->
+        match op with
+        | HL.BoolNot ->
+            corePrim (ICmp(W64, Eq)) [value; coreInt 0L]
+    | HL.FSharpIntToFloat64(_, _), [value] ->
+        C.EIntrinsic(FloatFromInt, [value])
+    | HL.FSharpFloatUnary op, [value] ->
+        match op with
+        | HL.FloatNeg ->
+            let signBit = corePrim (IShl W64) [coreInt 1L; coreInt 63L]
+            corePrim (IXor W64) [value; signBit]
+    | HL.FSharpFloatBinary op, [left; right] ->
+        let intrinsic =
+            match op with
+            | HL.FloatAdd -> FloatAdd
+            | HL.FloatSub -> FloatSub
+            | HL.FloatMul -> FloatMul
+            | HL.FloatDiv -> FloatDiv
+        C.EIntrinsic(intrinsic, [left; right])
+    | HL.FSharpFloatCompare cmp, [left; right] ->
+        fsharpFloatCompareToCore cmp left right
+    | HL.FSharpFloatToInt64, [value] ->
+        C.EIntrinsic(FloatToInt, [value])
+    | HL.FSharpFloatUnaryMath op, [value] ->
+        match fsharpFloatUnaryMathIntrinsic op with
+        | Some intrinsic -> C.EIntrinsic(intrinsic, [value])
+        | None -> corePrim (IAnd W64) [value; coreInt 0x7FFFFFFFFFFFFFFFL]
+    | HL.FSharpFloatBinaryMath op, [left; right] ->
+        let intrinsic =
+            match op with
+            | HL.FloatMathPow -> FloatPow
+            | HL.FloatMathAtan2 -> FloatAtan2
+        C.EIntrinsic(intrinsic, [left; right])
+    | HL.FSharpFloatPredicate op, [value] ->
+        match op with
+        | HL.FloatIsNaN -> coreRawFloatIsNaN value
+        | HL.FloatIsInfinity -> coreRawFloatIsInfinity value
+    | _ ->
+        failwithf "Unsupported HighLang FSharpOp lowering: %A with %d args" op args.Length
 
 let rec private appendSequencedTail (t1: C.Term) (t2: C.Term) : C.Term =
     match t1 with
@@ -218,6 +390,9 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     | HL.Op(op, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.Op(op, args'))
+    | HL.FSharpOp(op, args) ->
+        let args', binds = liftArgs gen args
+        wrapBinds binds (HL.FSharpOp(op, args'))
     | HL.JsOp(op, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.JsOp(op, args'))
@@ -247,7 +422,7 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     | HL.ICGet(obj, h, ic) ->
         let obj', binds = liftArg gen obj
         wrapBinds binds (HL.ICGet(obj', h, ic))
-    | HL.Call(func, args) ->
+    | HL.RuntimeCall(func, args) ->
         if hasSuspension func || (args |> List.exists hasSuspension) then
             let bindOperand prefix expr =
                 let lifted = liftCF gen expr
@@ -256,19 +431,85 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
             let func', funcBinds =
                 match func with
                 | HL.Var name when gen.KnownFunctions.Contains name -> func, []
-                | _ -> bindOperand "_call" func
+                | _ -> bindOperand "_runtime_call" func
             let args', argBinds =
                 args
                 |> List.mapi (fun i arg -> bindOperand (sprintf "_arg%d" i) arg)
                 |> List.unzip
-            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.Call(func', args'))
+            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.RuntimeCall(func', args'))
         else
             let func', b0 = liftArg gen func
             let args', b1 = liftArgs gen args
-            wrapBinds (b0 @ b1) (HL.Call(func', args'))
-    | HL.Builtin(name, args) ->
+            wrapBinds (b0 @ b1) (HL.RuntimeCall(func', args'))
+    | HL.JsCall(func, args) ->
+        if hasSuspension func || (args |> List.exists hasSuspension) then
+            let bindOperand prefix expr =
+                let lifted = liftCF gen expr
+                let tmp = gen.Fresh(prefix)
+                HL.Var tmp, [(tmp, lifted)]
+            let func', funcBinds =
+                match func with
+                | HL.Var name when gen.KnownFunctions.Contains name -> func, []
+                | _ -> bindOperand "_js_call" func
+            let args', argBinds =
+                args
+                |> List.mapi (fun i arg -> bindOperand (sprintf "_arg%d" i) arg)
+                |> List.unzip
+            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.JsCall(func', args'))
+        else
+            let func', b0 = liftArg gen func
+            let args', b1 = liftArgs gen args
+            wrapBinds (b0 @ b1) (HL.JsCall(func', args'))
+    | HL.FSharpCall(func, args) ->
+        if hasSuspension func || (args |> List.exists hasSuspension) then
+            let bindOperand prefix expr =
+                let lifted = liftCF gen expr
+                let tmp = gen.Fresh(prefix)
+                HL.Var tmp, [(tmp, lifted)]
+            let func', funcBinds =
+                match func with
+                | HL.Var name when gen.KnownFunctions.Contains name -> func, []
+                | _ -> bindOperand "_fsharp_call" func
+            let args', argBinds =
+                args
+                |> List.mapi (fun i arg -> bindOperand (sprintf "_arg%d" i) arg)
+                |> List.unzip
+            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.FSharpCall(func', args'))
+        else
+            let func', b0 = liftArg gen func
+            let args', b1 = liftArgs gen args
+            wrapBinds (b0 @ b1) (HL.FSharpCall(func', args'))
+    | HL.WasmCall(func, args) ->
+        if hasSuspension func || (args |> List.exists hasSuspension) then
+            let bindOperand prefix expr =
+                let lifted = liftCF gen expr
+                let tmp = gen.Fresh(prefix)
+                HL.Var tmp, [(tmp, lifted)]
+            let func', funcBinds =
+                match func with
+                | HL.Var name when gen.KnownFunctions.Contains name -> func, []
+                | _ -> bindOperand "_wasm_call" func
+            let args', argBinds =
+                args
+                |> List.mapi (fun i arg -> bindOperand (sprintf "_arg%d" i) arg)
+                |> List.unzip
+            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.WasmCall(func', args'))
+        else
+            let func', b0 = liftArg gen func
+            let args', b1 = liftArgs gen args
+            wrapBinds (b0 @ b1) (HL.WasmCall(func', args'))
+    | HL.SemanticBuiltin(builtin, args) ->
         let args', binds = liftArgs gen args
-        wrapBinds binds (HL.Builtin(name, args'))
+        wrapBinds binds (HL.SemanticBuiltin(builtin, args'))
+    | HL.FSharpFieldGet(op, receiver, slot) ->
+        let receiver', b1 = liftArg gen receiver
+        let slot', b2 = liftArg gen slot
+        wrapBinds (b1 @ b2) (HL.FSharpFieldGet(op, receiver', slot'))
+    | HL.FSharpFieldSet(op, receiver, slot, value) ->
+        let receiver', b1 = liftArg gen receiver
+        let slot', b2 = liftArg gen slot
+        let value', b3 = liftArg gen value
+        wrapBinds (b1 @ b2 @ b3) (HL.FSharpFieldSet(op, receiver', slot', value'))
     | HL.Intrinsic(intr, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.Intrinsic(intr, args'))
@@ -303,6 +544,9 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     | HL.IfJsBool(cond, thn, els) ->
         let cond', binds = liftArg gen cond
         wrapBinds binds (HL.IfJsBool(cond', liftCF gen thn, liftCF gen els))
+    | HL.IfFSharpBool(cond, thn, els) ->
+        let cond', binds = liftArg gen cond
+        wrapBinds binds (HL.IfFSharpBool(cond', liftCF gen thn, liftCF gen els))
     | HL.IfRawBool(cond, thn, els) ->
         let cond', binds = liftArg gen cond
         wrapBinds binds (HL.IfRawBool(cond', liftCF gen thn, liftCF gen els))
@@ -372,6 +616,9 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     | HL.Op(op, args) ->
         let ss, es = argsOf gen args
         ss, C.EPrim(op, es)
+    | HL.FSharpOp(op, args) ->
+        let ss, es = argsOf gen args
+        ss, fsharpOpToCore op es
     | HL.JsOp(op, args) ->
         let ss, es = argsOf gen args
         ss, C.EJsPrim(op, es)
@@ -401,16 +648,43 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         let ss, o = exprOf gen obj
         ss, C.EICGet(o, h, ic)
 
-    | HL.Call(HL.Var name, args) when gen.KnownFunctions.Contains name ->
+    | HL.RuntimeCall(HL.Var name, args) when gen.KnownFunctions.Contains name ->
+        let ss, es = argsOf gen args
+        ss, C.ERuntimeCall(C.EFuncAddr name, es)
+    | HL.RuntimeCall(func, args) ->
+        let s1, f = exprOf gen func
+        let s2, es = argsOf gen args
+        s1 @ s2, C.ERuntimeCall(f, es)
+    | HL.JsCall(HL.Var name, args) when gen.KnownFunctions.Contains name ->
+        let ss, es = argsOf gen args
+        ss, C.EJsCall(C.EFuncAddr name, es)
+    | HL.JsCall(func, args) ->
+        let s1, f = exprOf gen func
+        let s2, es = argsOf gen args
+        s1 @ s2, C.EJsClosureCall(f, es)
+    | HL.FSharpCall(HL.Var name, args) when gen.KnownFunctions.Contains name ->
+        let ss, es = argsOf gen args
+        ss, C.EFSharpClosureCall(C.EFuncAddr name, es)
+    | HL.FSharpCall(func, args) ->
+        let s1, f = exprOf gen func
+        let s2, es = argsOf gen args
+        s1 @ s2, C.EFSharpClosureCall(f, es)
+    | HL.WasmCall(HL.Var name, args) when gen.KnownFunctions.Contains name ->
         let ss, es = argsOf gen args
         ss, C.ECall(C.EFuncAddr name, es)
-    | HL.Call(func, args) ->
+    | HL.WasmCall(func, args) ->
         let s1, f = exprOf gen func
         let s2, es = argsOf gen args
         s1 @ s2, C.ECall(f, es)
-    | HL.Builtin(name, args) ->
+    | HL.SemanticBuiltin(builtin, args) ->
         let ss, es = argsOf gen args
-        ss, C.EBuiltin(name, es)
+        ss, C.ESemanticBuiltin(builtin, es)
+    | HL.FSharpFieldGet(op, receiver, slot) ->
+        let ss, es = argsOf gen [receiver; slot]
+        ss, C.ESemanticBuiltin(HL.semanticBuiltinRef HL.FSharpSemantics (HL.fsharpFieldGetBuiltinName op), es)
+    | HL.FSharpFieldSet(op, receiver, slot, value) ->
+        let ss, es = argsOf gen [receiver; slot; value]
+        ss, C.ESemanticBuiltin(HL.semanticBuiltinRef HL.FSharpSemantics (HL.fsharpFieldSetBuiltinName op), es)
     | HL.Intrinsic(intr, args) ->
         let ss, es = argsOf gen args
         ss, C.EIntrinsic(intr, es)
@@ -468,7 +742,7 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     // Control flow in value position: compile as term with result variable.
     // This arises when control-flow HL expressions are nested in non-tail positions.
     | HL.Let _ | HL.Set _ | HL.Seq _
-    | HL.IfJsBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.IfJsBool _ | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
     | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
     | HL.Await _ | HL.Yield _ ->
         failwithf "Control flow in value position: %A (should be handled by convertTerm)" (e.GetType().Name)
@@ -536,10 +810,10 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
     match e with
     // Values in tail position → THalt
     | HL.Lit _ | HL.Var _
-    | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
+    | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
-    | HL.Call _
-    | HL.Builtin _ | HL.Intrinsic _ ->
+    | HL.RuntimeCall _ | HL.JsCall _ | HL.FSharpCall _ | HL.WasmCall _
+    | HL.SemanticBuiltin _ | HL.FSharpFieldGet _ | HL.FSharpFieldSet _ | HL.Intrinsic _ ->
         let ss, expr = exprOf gen e
         wrapStmts ss (C.THalt expr)
 
@@ -625,6 +899,10 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
     | HL.IfJsBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
         wrapStmts ss (C.TIfJsBool(condE, convertTerm gen thn, convertTerm gen els))
+
+    | HL.IfFSharpBool(cond, thn, els) ->
+        let ss, condE = exprOf gen cond
+        wrapStmts ss (C.TIfRawBool(condE, convertTerm gen thn, convertTerm gen els))
 
     | HL.IfRawBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
@@ -723,10 +1001,10 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
     match e with
     // Expressions that would normally fall through → TContinue(0) instead
     | HL.Lit _ | HL.Var _
-    | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
+    | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
-    | HL.Call _
-    | HL.Builtin _ | HL.Intrinsic _ ->
+    | HL.RuntimeCall _ | HL.JsCall _ | HL.FSharpCall _ | HL.WasmCall _
+    | HL.SemanticBuiltin _ | HL.FSharpFieldGet _ | HL.FSharpFieldSet _ | HL.Intrinsic _ ->
         let ss, _ = exprOf gen e
         wrapStmts ss (C.TContinue(0, []))
 
@@ -806,6 +1084,10 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
         let ss, condE = exprOf gen cond
         wrapStmts ss (C.TIfJsBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
+    | HL.IfFSharpBool(cond, thn, els) ->
+        let ss, condE = exprOf gen cond
+        wrapStmts ss (C.TIfRawBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
+
     | HL.IfRawBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
         wrapStmts ss (C.TIfRawBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
@@ -837,7 +1119,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
         wrapStmts (s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]) (C.TContinue(0, []))
 
     // Control flow: these don't fall through, so delegate to convertTerm
-    | HL.IfRawBool _ | HL.IfJsTruthy _
+    | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _
     | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _ | HL.Return _
     | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
     | HL.Await _ | HL.Yield _ | HL.Lambda _ ->
@@ -873,7 +1155,7 @@ and convertTry (gen: FreshGen) (body: HL.Expr)
             handler
         | _ ->
             let tagVar = gen.Fresh("exn_tag")
-            let tagStmt = C.SLet(tagVar, C.EBuiltin("get_exn_tag", []))
+            let tagStmt = C.SLet(tagVar, C.ESemanticBuiltin(HL.semanticBuiltinRef HL.RuntimeSemantics "get_exn_tag", []))
             wrapStmts [tagStmt] (convertCatchChain gen catches' catchAll' tagVar)
     let tryTerm = C.TTry(bodyTerm, exnVar, handlerTerm)
     // Pre-define catch binding variables so they dominate the entire try scope
@@ -890,7 +1172,7 @@ and convertCatchChain (gen: FreshGen) (catches: (int * Ident list * C.Term) list
     | (tag, binds, handler) :: rest ->
         let cmpExpr = C.EPrim(ICmp(W64, Eq), [C.EVar tagVar; C.ELit(int64 tag)])
         let bindStmts = binds |> List.mapi (fun i name ->
-            C.SSet(name, C.EBuiltin("get_exn_payload", [C.ELit(int64 i)])))
+            C.SSet(name, C.ESemanticBuiltin(HL.semanticBuiltinRef HL.RuntimeSemantics "get_exn_payload", [C.ELit(int64 i)])))
         let matchTerm = wrapStmts bindStmts handler
         let nextTerm = convertCatchChain gen rest catchAll tagVar
         C.TIfRawBool(cmpExpr, matchTerm, nextTerm)
@@ -900,8 +1182,9 @@ and convertCatchChain (gen: FreshGen) (catches: (int * Ident list * C.Term) list
 // ============================================================================
 
 let private convertDirect (m: HL.Module) : C.Module =
+    let main = HL.requireCoreBoundarySemantics "HLToCore" m.Main
     let gen = FreshGen()
-    let mainTerm = convertTerm gen (liftCF gen m.Main)
+    let mainTerm = convertTerm gen (liftCF gen main)
     { C.Module.Main = mainTerm }
 
 let convert (m: HL.Module) : C.Module =

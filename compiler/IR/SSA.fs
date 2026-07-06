@@ -8,6 +8,9 @@ open Js.IR.Dominators
 open Js.IR.Ident
 module FrameState = Js.IR.FrameState
 
+let private legacyBuiltinError pass name =
+    failwithf "%s requires explicit SSemanticBuiltin nodes; found legacy builtin '%s'" pass name
+
 // ============================================================================
 // SSA types
 // ============================================================================
@@ -75,10 +78,16 @@ let private stmtUseVars = function
     | SJsPropSet(obj, _, value) -> atomsVars [obj; value]
     | SJsPropSetDyn(obj, key, value) -> atomsVars [obj; key; value]
     | SCall(_, _, args)
-    | SBuiltin(_, _, args)
+    | SJsCall(_, _, args)
+    | SSemanticBuiltin(_, _, args)
     | SIntrinsic(_, _, args) -> atomsVars args
+    | SBuiltin(_, name, _) ->
+        legacyBuiltinError "SSA.stmtUseVars" name
     | SCallIndirect(_, addr, args)
-    | SClosureCall(_, addr, args) -> Set.union (atomVars addr) (atomsVars args)
+    | SJsCallIndirect(_, addr, args)
+    | SJsClosureCall(_, addr, args)
+    | SInternalClosureCall(_, addr, args)
+    | SFSharpClosureCall(_, addr, args) -> Set.union (atomVars addr) (atomsVars args)
     | SAwait(_, promise, asyncPromise, _) -> Set.add asyncPromise (atomVars promise)
     | SYield(_, value, genState) -> Set.add genState (atomVars value)
     | SPushCatch _
@@ -97,11 +106,17 @@ let private stmtDefVars = function
     | SSet(v, _) -> Set.singleton v
     | SCall(r, _, _)
     | SCallIndirect(r, _, _)
-    | SClosureCall(r, _, _)
-    | SBuiltin(r, _, _)
+    | SJsCall(r, _, _)
+    | SJsCallIndirect(r, _, _)
+    | SJsClosureCall(r, _, _)
+    | SInternalClosureCall(r, _, _)
+    | SFSharpClosureCall(r, _, _)
+    | SSemanticBuiltin(r, _, _)
     | SIntrinsic(r, _, _)
     | SAwait(r, _, _, _)
     | SYield(r, _, _) -> Set.singleton r
+    | SBuiltin(_, name, _) ->
+        legacyBuiltinError "SSA.stmtDefVars" name
     | SStore _
     | SStoreBox _
     | SJsArraySet _
@@ -211,8 +226,12 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
                     | SLet(vars, _) -> vars |> List.map (fun v -> (v, [bid]))
                     | SSet(v, _) -> [(v, [bid])]
                     | SCall(r, _, _) | SCallIndirect(r, _, _)
-                    | SClosureCall(r, _, _) | SBuiltin(r, _, _)
+                    | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
+                    | SJsClosureCall(r, _, _)
+                    | SInternalClosureCall(r, _, _) | SFSharpClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
                     | SIntrinsic(r, _, _) | SAwait(r, _, _, _) | SYield(r, _, _) -> [(r, [bid])]
+                    | SBuiltin(_, name, _) ->
+                        legacyBuiltinError "SSA.defBlocks" name
                     | _ -> []))
         (paramDefs @ blockDefs)
         |> List.groupBy fst
@@ -343,17 +362,42 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             let n = freshSSA r
             pushVar r n
             SCallIndirect(n, addr', args'), [n]
-        | SClosureCall(r, clo, args) ->
+        | SJsCall(r, f, args) ->
+            let args' = args |> List.map renameAtom
+            let n = freshSSA r
+            pushVar r n
+            SJsCall(n, f, args'), [n]
+        | SJsCallIndirect(r, addr, args) ->
+            let addr' = renameAtom addr
+            let args' = args |> List.map renameAtom
+            let n = freshSSA r
+            pushVar r n
+            SJsCallIndirect(n, addr', args'), [n]
+        | SJsClosureCall(r, clo, args) ->
             let clo' = renameAtom clo
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SClosureCall(n, clo', args'), [n]
-        | SBuiltin(r, name, args) ->
+            SJsClosureCall(n, clo', args'), [n]
+        | SInternalClosureCall(r, clo, args) ->
+            let clo' = renameAtom clo
             let args' = args |> List.map renameAtom
             let n = freshSSA r
             pushVar r n
-            SBuiltin(n, name, args'), [n]
+            SInternalClosureCall(n, clo', args'), [n]
+        | SFSharpClosureCall(r, clo, args) ->
+            let clo' = renameAtom clo
+            let args' = args |> List.map renameAtom
+            let n = freshSSA r
+            pushVar r n
+            SFSharpClosureCall(n, clo', args'), [n]
+        | SBuiltin(_, name, _) ->
+            legacyBuiltinError "SSA" name
+        | SSemanticBuiltin(r, builtin, args) ->
+            let args' = args |> List.map renameAtom
+            let n = freshSSA r
+            pushVar r n
+            SSemanticBuiltin(n, builtin, args'), [n]
         | SIntrinsic(r, intr, args) ->
             let args' = args |> List.map renameAtom
             let n = freshSSA r
@@ -416,8 +460,12 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             | SLet(vars, _) -> vars
             | SSet(v, _) -> [v]
             | SCall(r, _, _) | SCallIndirect(r, _, _)
-            | SClosureCall(r, _, _) | SBuiltin(r, _, _)
+            | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
+            | SJsClosureCall(r, _, _)
+            | SInternalClosureCall(r, _, _) | SFSharpClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
             | SIntrinsic(r, _, _) | SAwait(r, _, _, _) | SYield(r, _, _) -> [r]
+            | SBuiltin(_, name, _) ->
+                legacyBuiltinError "SSA.stmtDefs" name
             | _ -> [])
         for v in stmtDefs do
             trackPush v

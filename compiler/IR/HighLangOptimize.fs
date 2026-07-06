@@ -8,6 +8,31 @@ open Js.IR.Types
 
 module HL = Js.IR.HighLang
 
+let private optimizerSemanticValidationOptions : HL.SemanticValidationOptions = {
+    AllowedDomains =
+        Set.ofList [
+            HL.SourceNeutralSemantics
+            HL.FSharpSemantics
+            HL.JavaScriptSemantics
+            HL.WasmSemantics
+            HL.SharedAbiSemantics
+            HL.RuntimeSemantics
+            HL.MachineSemantics
+        ]
+    WarnOnUnknownBuiltin = true
+    WarnOnBuiltinDomainMismatch = true
+    WarnOnJsBoolValueIf = false
+    WarnOnRuntimeCall = false
+}
+
+let private requireOptimizerSemantics context expr =
+    HL.requireSemantics optimizerSemanticValidationOptions context expr
+
+let private tryBuiltinRefCall =
+    function
+    | HL.SemanticBuiltin(builtin, args) -> Some(builtin, args)
+    | _ -> None
+
 let private isNoop =
     function
     | HL.Lit(HL.LInt 0L) -> true
@@ -27,6 +52,7 @@ let private tryJsBoolOfInt =
 
 let private rebuildIfLike original cond thn els =
     match original with
+    | HL.IfFSharpBool _ -> HL.IfFSharpBool(cond, thn, els)
     | HL.IfRawBool _ -> HL.IfRawBool(cond, thn, els)
     | HL.IfJsTruthy _ -> HL.IfJsTruthy(cond, thn, els)
     | _ -> HL.IfJsBool(cond, thn, els)
@@ -37,20 +63,29 @@ let private isFalseExpr =
     | HL.Lit(HL.LInt 0L) -> true
     | _ -> false
 
-let rec private branchOnShortCircuitAnd cond ifTrue ifFalse =
+let rec private branchOnShortCircuitAndWith makeBranch cond ifTrue ifFalse =
     match cond with
     | HL.IfJsBool(left, right, falseExpr) when isFalseExpr falseExpr ->
-        branchOnShortCircuitAnd left (branchOnShortCircuitAnd right ifTrue ifFalse) ifFalse
+        let makeJsBool c t e = HL.IfJsBool(c, t, e)
+        branchOnShortCircuitAndWith makeJsBool left (branchOnShortCircuitAndWith makeJsBool right ifTrue ifFalse) ifFalse
+    | HL.IfFSharpBool(left, right, falseExpr) when isFalseExpr falseExpr ->
+        let makeFSharpBool c t e = HL.IfFSharpBool(c, t, e)
+        branchOnShortCircuitAndWith makeFSharpBool left (branchOnShortCircuitAndWith makeFSharpBool right ifTrue ifFalse) ifFalse
     | HL.IfRawBool(left, right, falseExpr) when isFalseExpr falseExpr ->
-        branchOnShortCircuitAnd left (branchOnShortCircuitAnd right ifTrue ifFalse) ifFalse
+        let makeRawBool c t e = HL.IfRawBool(c, t, e)
+        branchOnShortCircuitAndWith makeRawBool left (branchOnShortCircuitAndWith makeRawBool right ifTrue ifFalse) ifFalse
     | _ ->
-        HL.IfRawBool(cond, ifTrue, ifFalse)
+        makeBranch cond ifTrue ifFalse
+
+let private branchOnShortCircuitAnd cond ifTrue ifFalse =
+    branchOnShortCircuitAndWith (fun c t e -> HL.IfRawBool(c, t, e)) cond ifTrue ifFalse
 
 let private compactShortCircuitAndLoopBody =
     function
     | HL.IfRawBool(cond, HL.Seq(loopBody, HL.Continue 0), HL.Break(0, [])) ->
         match cond with
         | HL.IfJsBool(_, _, falseExpr)
+        | HL.IfFSharpBool(_, _, falseExpr)
         | HL.IfRawBool(_, _, falseExpr) when isFalseExpr falseExpr ->
             Some(branchOnShortCircuitAnd cond (HL.Seq(loopBody, HL.Continue 0)) (HL.Break(0, [])))
         | _ ->
@@ -137,16 +172,23 @@ and private computeFreeVars expr =
         Set.difference (freeVars body) bound
     | HL.Seq(a, b) -> Set.union (freeVars a) (freeVars b)
     | HL.IfJsBool(c, t, e)
+    | HL.IfFSharpBool(c, t, e)
     | HL.IfRawBool(c, t, e)
     | HL.IfJsTruthy(c, t, e) -> Set.unionMany [freeVars c; freeVars t; freeVars e]
     | HL.Block body | HL.Loop body -> freeVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Continue _ -> Set.empty
     | HL.Op(_, args)
+    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
-    | HL.Builtin(_, args)
+        | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.Call(func, args) -> Set.union (freeVars func) (many args)
+    | HL.FSharpFieldGet(_, receiver, slot) -> Set.union (freeVars receiver) (freeVars slot)
+    | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [freeVars receiver; freeVars slot; freeVars value]
+    | HL.RuntimeCall(func, args)
+    | HL.JsCall(func, args)
+    | HL.FSharpCall(func, args)
+    | HL.WasmCall(func, args) -> Set.union (freeVars func) (many args)
     | HL.Load(_, ptr) -> freeVars ptr
     | HL.Store(_, ptr, value) -> Set.union (freeVars ptr) (freeVars value)
     | HL.JsPropGet(obj, _) -> freeVars obj
@@ -173,6 +215,7 @@ let rec private isPure expr =
     match expr with
     | HL.Lit _ | HL.Var _ -> true
     | HL.Op(_, args)
+    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
     | HL.Intrinsic(_, args) -> List.forall isPure args
     | HL.Load(_, ptr) -> isPure ptr
@@ -203,15 +246,22 @@ let rec private nodeCount expr =
     | HL.Lambda(_, _, body) -> 1 + nodeCount body
     | HL.Seq(a, b) -> 1 + nodeCount a + nodeCount b
     | HL.IfJsBool(c, t, e)
+    | HL.IfFSharpBool(c, t, e)
     | HL.IfRawBool(c, t, e)
     | HL.IfJsTruthy(c, t, e) -> 1 + nodeCount c + nodeCount t + nodeCount e
     | HL.Block body | HL.Loop body -> 1 + nodeCount body
     | HL.Break(_, values) | HL.Return values -> 1 + many values
     | HL.Op(_, args)
+    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
-    | HL.Builtin(_, args)
+        | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> 1 + many args
-    | HL.Call(func, args) -> 1 + nodeCount func + many args
+    | HL.FSharpFieldGet(_, receiver, slot) -> 1 + nodeCount receiver + nodeCount slot
+    | HL.FSharpFieldSet(_, receiver, slot, value) -> 1 + nodeCount receiver + nodeCount slot + nodeCount value
+    | HL.RuntimeCall(func, args)
+    | HL.JsCall(func, args)
+    | HL.FSharpCall(func, args)
+    | HL.WasmCall(func, args) -> 1 + nodeCount func + many args
     | HL.Load(_, ptr) -> 1 + nodeCount ptr
     | HL.Store(_, ptr, value) -> 1 + nodeCount ptr + nodeCount value
     | HL.JsPropGet(obj, _) -> 1 + nodeCount obj
@@ -251,13 +301,20 @@ let rec private hasHeavyControl expr =
     | HL.Set(_, value) -> hasHeavyControl value
     | HL.Seq(a, b) -> hasHeavyControl a || hasHeavyControl b
     | HL.IfJsBool(c, t, e)
+    | HL.IfFSharpBool(c, t, e)
     | HL.IfRawBool(c, t, e)
     | HL.IfJsTruthy(c, t, e) -> hasHeavyControl c || hasHeavyControl t || hasHeavyControl e
     | HL.Op(_, args)
+    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
-    | HL.Builtin(_, args)
+        | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> args |> List.exists hasHeavyControl
-    | HL.Call(func, args) -> hasHeavyControl func || (args |> List.exists hasHeavyControl)
+    | HL.FSharpFieldGet(_, receiver, slot) -> hasHeavyControl receiver || hasHeavyControl slot
+    | HL.FSharpFieldSet(_, receiver, slot, value) -> hasHeavyControl receiver || hasHeavyControl slot || hasHeavyControl value
+    | HL.RuntimeCall(func, args)
+    | HL.JsCall(func, args)
+    | HL.FSharpCall(func, args)
+    | HL.WasmCall(func, args) -> hasHeavyControl func || (args |> List.exists hasHeavyControl)
     | HL.Load(_, ptr) -> hasHeavyControl ptr
     | HL.Store(_, ptr, value) -> hasHeavyControl ptr || hasHeavyControl value
     | HL.JsPropGet(obj, _) -> hasHeavyControl obj
@@ -282,15 +339,22 @@ let rec private modifiedVars expr =
     | HL.Lambda(_, _, body) -> modifiedVars body
     | HL.Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
     | HL.IfJsBool(c, t, e)
+    | HL.IfFSharpBool(c, t, e)
     | HL.IfRawBool(c, t, e)
     | HL.IfJsTruthy(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
     | HL.Block body | HL.Loop body -> modifiedVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
+    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
-    | HL.Builtin(_, args)
+        | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.Call(func, args) -> Set.union (modifiedVars func) (many args)
+    | HL.FSharpFieldGet(_, receiver, slot) -> Set.union (modifiedVars receiver) (modifiedVars slot)
+    | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [modifiedVars receiver; modifiedVars slot; modifiedVars value]
+    | HL.RuntimeCall(func, args)
+    | HL.JsCall(func, args)
+    | HL.FSharpCall(func, args)
+    | HL.WasmCall(func, args) -> Set.union (modifiedVars func) (many args)
     | HL.Load(_, ptr) -> modifiedVars ptr
     | HL.Store(_, ptr, value) -> Set.union (modifiedVars ptr) (modifiedVars value)
     | HL.JsPropGet(obj, _) -> modifiedVars obj
@@ -340,15 +404,22 @@ let rec private boundVars expr =
         ]
     | HL.Seq(a, b) -> Set.union (boundVars a) (boundVars b)
     | HL.IfJsBool(c, t, e)
+    | HL.IfFSharpBool(c, t, e)
     | HL.IfRawBool(c, t, e)
     | HL.IfJsTruthy(c, t, e) -> Set.unionMany [boundVars c; boundVars t; boundVars e]
     | HL.Block body | HL.Loop body -> boundVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
+    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
-    | HL.Builtin(_, args)
+        | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.Call(func, args) -> Set.union (boundVars func) (many args)
+    | HL.FSharpFieldGet(_, receiver, slot) -> Set.union (boundVars receiver) (boundVars slot)
+    | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [boundVars receiver; boundVars slot; boundVars value]
+    | HL.RuntimeCall(func, args)
+    | HL.JsCall(func, args)
+    | HL.FSharpCall(func, args)
+    | HL.WasmCall(func, args) -> Set.union (boundVars func) (many args)
     | HL.Load(_, ptr) -> boundVars ptr
     | HL.Store(_, ptr, value) -> Set.union (boundVars ptr) (boundVars value)
     | HL.JsPropGet(obj, _) -> boundVars obj
@@ -420,6 +491,7 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
             HL.Lambda(ps, rest, substitute subst' body)
         | HL.Seq(a, b) -> HL.Seq(go a, go b)
         | HL.IfJsBool(c, t, e)
+        | HL.IfFSharpBool(c, t, e)
         | HL.IfRawBool(c, t, e)
         | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
         | HL.Block body -> HL.Block(go body)
@@ -427,6 +499,9 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
         | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
         | HL.Return values -> HL.Return(List.map go values)
         | HL.Op(op, args) -> HL.Op(op, List.map go args)
+        | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
+        | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
+        | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
         | HL.Load(w, ptr) -> HL.Load(w, go ptr)
         | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
         | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -438,8 +513,11 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
         | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
         | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
         | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
-        | HL.Call(func, args) -> HL.Call(go func, List.map go args)
-        | HL.Builtin(name, args) -> HL.Builtin(name, List.map go args)
+        | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
+        | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
+        | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
+        | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
+        | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map go args)
         | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, List.map go args)
         | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
         | HL.Try(body, catches, catchAll) ->
@@ -455,7 +533,7 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
 let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.Expr>) (expr: HL.Expr) : HL.Expr =
     let go = inlineCalls candidates
     match expr with
-    | HL.Call(HL.Var name, args) ->
+    | HL.RuntimeCall(HL.Var name, args) ->
         let args' = List.map go args
         match Map.tryFind name candidates with
         | Some(ps, body)
@@ -470,374 +548,45 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
                 |> Map.ofList
                 |> fun subst -> substitute subst body
             else
-                HL.Call(HL.Var name, args')
+                HL.RuntimeCall(HL.Var name, args')
         | _ ->
-            HL.Call(HL.Var name, args')
-    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> expr
-    | HL.Let(names, value, body) -> HL.Let(names, go value, go body)
-    | HL.Set(name, value) -> HL.Set(name, go value)
-    | HL.LetRec(bindings, body) ->
-        HL.LetRec(bindings |> List.map (fun (n, ps, rest, b) -> n, ps, rest, go b), go body)
-    | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
-    | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.IfJsBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
-    | HL.Block body -> HL.Block(go body)
-    | HL.Loop body ->
-        let body' = go body
-        HL.Loop(compactShortCircuitAndLoopBody body' |> Option.defaultValue body')
-    | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
-    | HL.Return values -> HL.Return(List.map go values)
-    | HL.Op(op, args) -> HL.Op(op, List.map go args)
-    | HL.Load(w, ptr) -> HL.Load(w, go ptr)
-    | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
-    | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
-    | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
-    | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
-    | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
-    | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-    | HL.JsArrayGet(arr, idx) -> HL.JsArrayGet(go arr, go idx)
-    | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
-    | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-    | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
-    | HL.Call(func, args) -> HL.Call(go func, List.map go args)
-    | HL.Builtin(name, args) -> HL.Builtin(name, List.map go args)
-    | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, List.map go args)
-    | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
-    | HL.Try(body, catches, catchAll) ->
-        HL.Try(go body, catches |> List.map (fun (tag, names, handler) -> tag, names, go handler), Option.map go catchAll)
-    | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
-    | HL.Await(promise, asyncPromise) -> HL.Await(go promise, asyncPromise)
-    | HL.Yield(value, generatorState) -> HL.Yield(go value, generatorState)
-
-type private ListWrapperSummary = {
-    Params: Ident.Ident list
-    ArrayExpr: HL.Expr
-}
-
-let private arrayLengthRaw arrayExpr =
-    HL.Op(IShr W64, [HL.Builtin("arr_len_smi", [arrayExpr]); HL.Lit(HL.LInt 3L)])
-
-let private isArrayLengthOf source =
-    function
-    | HL.Op(IShr W64, [HL.Builtin("arr_len_smi", [HL.Var source']); shift])
-        when source' = source && isIntLit 3L shift ->
-        true
-    | _ ->
-        false
-
-let rec private containsArrayToListCons source result expr =
-    let many xs = xs |> List.exists (containsArrayToListCons source result)
-    match expr with
-    | HL.Builtin(name, [HL.Builtin("arr_get_index", [HL.Var source'; _]); HL.Var result'])
-        when (name = "fsharp_list_cons"
-              || name.StartsWith("fsharp_list_cons:", System.StringComparison.Ordinal))
-             && source' = source
-             && result' = result ->
-        true
-    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> false
-    | HL.Let(_, value, body) -> containsArrayToListCons source result value || containsArrayToListCons source result body
-    | HL.Set(_, value) -> containsArrayToListCons source result value
-    | HL.LetRec(bindings, body) ->
-        containsArrayToListCons source result body
-        || (bindings |> List.exists (fun (_, _, _, b) -> containsArrayToListCons source result b))
-    | HL.Lambda(_, _, body) -> containsArrayToListCons source result body
-    | HL.Seq(a, b) -> containsArrayToListCons source result a || containsArrayToListCons source result b
-    | HL.IfJsBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) ->
-        containsArrayToListCons source result c
-        || containsArrayToListCons source result t
-        || containsArrayToListCons source result e
-    | HL.Block body | HL.Loop body -> containsArrayToListCons source result body
-    | HL.Break(_, values) | HL.Return values -> many values
-    | HL.Op(_, args)
-    | HL.JsOp(_, args)
-    | HL.Builtin(_, args)
-    | HL.Intrinsic(_, args) -> many args
-    | HL.Call(func, args) -> containsArrayToListCons source result func || many args
-    | HL.Load(_, ptr) -> containsArrayToListCons source result ptr
-    | HL.Store(_, ptr, value) -> containsArrayToListCons source result ptr || containsArrayToListCons source result value
-    | HL.JsPropGet(obj, _) -> containsArrayToListCons source result obj
-    | HL.JsPropSet(obj, _, value) -> containsArrayToListCons source result obj || containsArrayToListCons source result value
-    | HL.JsPropGetDyn(obj, key)
-    | HL.JsArrayGet(obj, key) -> containsArrayToListCons source result obj || containsArrayToListCons source result key
-    | HL.JsPropSetDyn(obj, key, value)
-    | HL.JsArraySet(obj, key, value) ->
-        containsArrayToListCons source result obj
-        || containsArrayToListCons source result key
-        || containsArrayToListCons source result value
-    | HL.JsNewArray elems -> many elems
-    | HL.JsNewObject props -> props |> List.exists (snd >> containsArrayToListCons source result)
-    | HL.Throw(_, payload) -> many payload
-    | HL.Try(body, catches, catchAll) ->
-        containsArrayToListCons source result body
-        || (catches |> List.exists (fun (_, _, h) -> containsArrayToListCons source result h))
-        || (catchAll |> Option.exists (containsArrayToListCons source result))
-    | HL.ICGet(obj, _, _) -> containsArrayToListCons source result obj
-    | HL.Await(promise, asyncPromise) -> source = asyncPromise || result = asyncPromise || containsArrayToListCons source result promise
-    | HL.Yield(value, generatorState) -> source = generatorState || result = generatorState || containsArrayToListCons source result value
-
-let private isFcsArrayToListLoop source result =
-    function
-    | HL.Loop(HL.IfJsBool(_, HL.Seq(loopBody, HL.Continue 0), HL.Break(0, [])))
-    | HL.Loop(HL.IfRawBool(_, HL.Seq(loopBody, HL.Continue 0), HL.Break(0, []))) ->
-        containsArrayToListCons source result loopBody
-    | _ ->
-        false
-
-let private tryArrayToListSource =
-    function
-    | HL.Let(
-        [source],
-        arrayExpr,
-        HL.Let(
-            [len],
-            lenExpr,
-            HL.Let(
-                [_i],
-                _initialIndex,
-                HL.Let(
-                    [result],
-                    nilValue,
-                    HL.Seq(loop, HL.Var result')))))
-        when result' = result
-             && isIntLit 0L nilValue
-             && isArrayLengthOf source lenExpr
-             && isFcsArrayToListLoop source result loop ->
-        Some arrayExpr
-    | _ ->
-        None
-
-let private isFcsListLengthLoop cur len =
-    let isLoopBody =
-        function
-        | HL.IfJsBool(
-            HL.Op(ICmp(W64, Ne), [HL.Var cur'; zero]),
-            HL.Seq(
-                HL.Seq(
-                    HL.Set(len', HL.Op(IAdd W64, [HL.Var lenUse; one])),
-                    HL.Set(curSet, HL.Builtin("arr_get_index", [HL.Var curUse; tailSlot]))),
-                HL.Continue 0),
-            HL.Break(0, []))
-        | HL.IfRawBool(
-            HL.Op(ICmp(W64, Ne), [HL.Var cur'; zero]),
-            HL.Seq(
-                HL.Seq(
-                    HL.Set(len', HL.Op(IAdd W64, [HL.Var lenUse; one])),
-                    HL.Set(curSet, HL.Builtin("arr_get_index", [HL.Var curUse; tailSlot]))),
-                HL.Continue 0),
-            HL.Break(0, []))
-            when cur' = cur
-                 && len' = len
-                 && lenUse = len
-                 && curSet = cur
-                 && curUse = cur
-                 && isIntLit 0L zero
-                 && isIntLit 1L one
-                 && isIntLit 1L tailSlot ->
-            true
-        | _ ->
-            false
-    function
-    | HL.Loop body when isLoopBody body -> true
-    | _ ->
-        false
-
-let private tryListLengthSource =
-    function
-    | HL.Let([source], HL.Var listValue, HL.Let([cur], HL.Var source', HL.Let([len], nilValue, HL.Seq(loop, HL.Var lenResult))))
-        when source' = source
-             && lenResult = len
-             && isIntLit 0L nilValue
-             && isFcsListLengthLoop cur len loop ->
-        Some listValue
-    | HL.Let([cur], HL.Var listValue, HL.Let([len], nilValue, HL.Seq(loop, HL.Var lenResult)))
-        when lenResult = len
-             && isIntLit 0L nilValue
-             && isFcsListLengthLoop cur len loop ->
-        Some listValue
-    | _ ->
-        None
-
-let rec private hasUseOutsideListLengthAliases aliases expr =
-    match tryListLengthSource expr with
-    | Some source when Set.contains source aliases -> false
-    | _ ->
-        let many xs = xs |> List.exists (hasUseOutsideListLengthAliases aliases)
-        match expr with
-        | HL.Var v -> Set.contains v aliases
-        | HL.Lit _ | HL.Continue _ | HL.Rethrow _ -> false
-        | HL.Let([alias], HL.Var source, body) when Set.contains source aliases ->
-            hasUseOutsideListLengthAliases (Set.add alias aliases) body
-        | HL.Let(names, value, body) ->
-            hasUseOutsideListLengthAliases aliases value
-            || hasUseOutsideListLengthAliases (names |> List.fold (fun acc name -> Set.remove name acc) aliases) body
-        | HL.Set(name, value) ->
-            Set.contains name aliases || hasUseOutsideListLengthAliases aliases value
-        | HL.LetRec(bindings, body) ->
-            let bindingNames = bindings |> List.map (fun (name, _, _, _) -> name)
-            let aliasesForBody = bindingNames |> List.fold (fun acc name -> Set.remove name acc) aliases
-            let bindingUses =
-                bindings
-                |> List.exists (fun (name, ps, rest, b) ->
-                    let aliasesForBinding =
-                        aliases
-                        |> Set.remove name
-                        |> fun s -> ps |> List.fold (fun acc p -> Set.remove p acc) s
-                        |> fun s -> rest |> Option.map (fun r -> Set.remove r s) |> Option.defaultValue s
-                    hasUseOutsideListLengthAliases aliasesForBinding b)
-            bindingUses
-            || hasUseOutsideListLengthAliases aliasesForBody body
-        | HL.Lambda(ps, rest, body) ->
-            let aliases' =
-                aliases
-                |> fun s -> ps |> List.fold (fun acc p -> Set.remove p acc) s
-                |> fun s -> rest |> Option.map (fun r -> Set.remove r s) |> Option.defaultValue s
-            hasUseOutsideListLengthAliases aliases' body
-        | HL.Seq(a, b) -> hasUseOutsideListLengthAliases aliases a || hasUseOutsideListLengthAliases aliases b
-        | HL.IfJsBool(c, t, e)
-        | HL.IfRawBool(c, t, e)
-        | HL.IfJsTruthy(c, t, e) ->
-            hasUseOutsideListLengthAliases aliases c
-            || hasUseOutsideListLengthAliases aliases t
-            || hasUseOutsideListLengthAliases aliases e
-        | HL.Block body | HL.Loop body -> hasUseOutsideListLengthAliases aliases body
-        | HL.Break(_, values) | HL.Return values -> many values
-        | HL.Op(_, args)
-        | HL.JsOp(_, args)
-        | HL.Builtin(_, args)
-        | HL.Intrinsic(_, args) -> many args
-        | HL.Call(func, args) -> hasUseOutsideListLengthAliases aliases func || many args
-        | HL.Load(_, ptr) -> hasUseOutsideListLengthAliases aliases ptr
-        | HL.Store(_, ptr, value) -> hasUseOutsideListLengthAliases aliases ptr || hasUseOutsideListLengthAliases aliases value
-        | HL.JsPropGet(obj, _) -> hasUseOutsideListLengthAliases aliases obj
-        | HL.JsPropSet(obj, _, value) -> hasUseOutsideListLengthAliases aliases obj || hasUseOutsideListLengthAliases aliases value
-        | HL.JsPropGetDyn(obj, key)
-        | HL.JsArrayGet(obj, key) -> hasUseOutsideListLengthAliases aliases obj || hasUseOutsideListLengthAliases aliases key
-        | HL.JsPropSetDyn(obj, key, value)
-        | HL.JsArraySet(obj, key, value) ->
-            hasUseOutsideListLengthAliases aliases obj
-            || hasUseOutsideListLengthAliases aliases key
-            || hasUseOutsideListLengthAliases aliases value
-        | HL.JsNewArray elems -> many elems
-        | HL.JsNewObject props -> props |> List.exists (snd >> hasUseOutsideListLengthAliases aliases)
-        | HL.Throw(_, payload) -> many payload
-        | HL.Try(body, catches, catchAll) ->
-            hasUseOutsideListLengthAliases aliases body
-            || (catches
-                |> List.exists (fun (_, names, h) ->
-                    let aliases' = names |> List.fold (fun acc name -> Set.remove name acc) aliases
-                    hasUseOutsideListLengthAliases aliases' h))
-            || (catchAll |> Option.exists (hasUseOutsideListLengthAliases aliases))
-        | HL.ICGet(obj, _, _) -> hasUseOutsideListLengthAliases aliases obj
-        | HL.Await(promise, asyncPromise) -> Set.contains asyncPromise aliases || hasUseOutsideListLengthAliases aliases promise
-        | HL.Yield(value, generatorState) -> Set.contains generatorState aliases || hasUseOutsideListLengthAliases aliases value
-
-let private hasUseOutsideListLength target expr =
-    hasUseOutsideListLengthAliases (Set.singleton target) expr
-
-let rec private rewriteListLengthUsesAliases aliases replacement expr =
-    match tryListLengthSource expr with
-    | Some source when Set.contains source aliases -> replacement
-    | _ ->
-        let go = rewriteListLengthUsesAliases aliases replacement
-        match expr with
-        | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> expr
-        | HL.Let([alias], HL.Var source, body) when Set.contains source aliases ->
-            rewriteListLengthUsesAliases (Set.add alias aliases) replacement body
-        | HL.Let(names, value, body) ->
-            let value' = go value
-            let aliases' = names |> List.fold (fun acc name -> Set.remove name acc) aliases
-            HL.Let(names, value', rewriteListLengthUsesAliases aliases' replacement body)
-        | HL.Set(name, value) -> HL.Set(name, go value)
-        | HL.LetRec(bindings, body) ->
-            let bindings' =
-                bindings
-                |> List.map (fun (name, ps, rest, b) ->
-                    let aliasesForBinding =
-                        aliases
-                        |> Set.remove name
-                        |> fun s -> ps |> List.fold (fun acc p -> Set.remove p acc) s
-                        |> fun s -> rest |> Option.map (fun r -> Set.remove r s) |> Option.defaultValue s
-                    name, ps, rest, rewriteListLengthUsesAliases aliasesForBinding replacement b)
-            let bindingNames = bindings |> List.map (fun (name, _, _, _) -> name)
-            let aliasesForBody = bindingNames |> List.fold (fun acc name -> Set.remove name acc) aliases
-            HL.LetRec(bindings', rewriteListLengthUsesAliases aliasesForBody replacement body)
-        | HL.Lambda(ps, rest, body) ->
-            let aliases' =
-                aliases
-                |> fun s -> ps |> List.fold (fun acc p -> Set.remove p acc) s
-                |> fun s -> rest |> Option.map (fun r -> Set.remove r s) |> Option.defaultValue s
-            HL.Lambda(ps, rest, rewriteListLengthUsesAliases aliases' replacement body)
-        | HL.Seq(a, b) -> HL.Seq(go a, go b)
-        | HL.IfJsBool(c, t, e)
-        | HL.IfRawBool(c, t, e)
-        | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
-        | HL.Block body -> HL.Block(go body)
-        | HL.Loop body -> HL.Loop(go body)
-        | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
-        | HL.Return values -> HL.Return(List.map go values)
-        | HL.Op(op, args) -> HL.Op(op, List.map go args)
-        | HL.Load(w, ptr) -> HL.Load(w, go ptr)
-        | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
-        | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
-        | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
-        | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
-        | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
-        | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-        | HL.JsArrayGet(arr, idx) -> HL.JsArrayGet(go arr, go idx)
-        | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
-        | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-        | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
-        | HL.Call(func, args) -> HL.Call(go func, List.map go args)
-        | HL.Builtin(name, args) -> HL.Builtin(name, List.map go args)
-        | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, List.map go args)
-        | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
-        | HL.Try(body, catches, catchAll) ->
-            let catches' =
-                catches
-                |> List.map (fun (tag, names, handler) ->
-                    let aliases' = names |> List.fold (fun acc name -> Set.remove name acc) aliases
-                    tag, names, rewriteListLengthUsesAliases aliases' replacement handler)
-            HL.Try(go body, catches', Option.map go catchAll)
-        | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
-        | HL.Await(promise, asyncPromise) ->
-            if Set.contains asyncPromise aliases then expr else HL.Await(go promise, asyncPromise)
-        | HL.Yield(value, generatorState) ->
-            if Set.contains generatorState aliases then expr else HL.Yield(go value, generatorState)
-
-let private rewriteListLengthUses target replacement expr =
-    rewriteListLengthUsesAliases (Set.singleton target) replacement expr
-
-let private collectListWrapperSummaries bindings =
-    bindings
-    |> List.choose (fun (name, ps, rest, body) ->
-        match rest, tryArrayToListSource body with
-        | None, Some arrayExpr -> Some(name, { Params = ps; ArrayExpr = arrayExpr })
-        | _ -> None)
-    |> Map.ofList
-
-let rec private rewriteListWrapperLengthCalls (summaries: Map<Ident.Ident, ListWrapperSummary>) expr =
-    let go = rewriteListWrapperLengthCalls summaries
-    match expr with
-    | HL.Let([name], HL.Call(HL.Var func, args), body) ->
+            HL.RuntimeCall(HL.Var name, args')
+    | HL.FSharpCall(HL.Var name, args) ->
         let args' = List.map go args
-        let body' = go body
-        match Map.tryFind func summaries with
-        | Some summary
-            when summary.Params.Length = args'.Length
-                 && List.forall isSimpleInlineArg args'
-                 && not (hasUseOutsideListLength name body') ->
-            let subst =
-                (summary.Params, args')
+        match Map.tryFind name candidates with
+        | Some(ps, body)
+            when ps.Length = args'.Length
+                 && List.forall isSimpleInlineArg args' ->
+            let argFree =
+                args'
+                |> List.fold (fun acc arg -> Set.union acc (freeVars arg)) Set.empty
+            if Set.isEmpty (Set.intersect argFree (boundVars body)) then
+                (ps, args')
                 ||> List.zip
                 |> Map.ofList
-            let arrayExpr = substitute subst summary.ArrayExpr |> go
-            HL.Let([name], arrayExpr, rewriteListLengthUses name (arrayLengthRaw (HL.Var name)) body')
+                |> fun subst -> substitute subst body
+            else
+                HL.FSharpCall(HL.Var name, args')
         | _ ->
-            HL.Let([name], HL.Call(HL.Var func, args'), body')
+            HL.FSharpCall(HL.Var name, args')
+    | HL.WasmCall(HL.Var name, args) ->
+        let args' = List.map go args
+        match Map.tryFind name candidates with
+        | Some(ps, body)
+            when ps.Length = args'.Length
+                 && List.forall isSimpleInlineArg args' ->
+            let argFree =
+                args'
+                |> List.fold (fun acc arg -> Set.union acc (freeVars arg)) Set.empty
+            if Set.isEmpty (Set.intersect argFree (boundVars body)) then
+                (ps, args')
+                ||> List.zip
+                |> Map.ofList
+                |> fun subst -> substitute subst body
+            else
+                HL.WasmCall(HL.Var name, args')
+        | _ ->
+            HL.WasmCall(HL.Var name, args')
     | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> expr
     | HL.Let(names, value, body) -> HL.Let(names, go value, go body)
     | HL.Set(name, value) -> HL.Set(name, go value)
@@ -846,6 +595,7 @@ let rec private rewriteListWrapperLengthCalls (summaries: Map<Ident.Ident, ListW
     | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) -> HL.Seq(go a, go b)
     | HL.IfJsBool(c, t, e)
+    | HL.IfFSharpBool(c, t, e)
     | HL.IfRawBool(c, t, e)
     | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
     | HL.Block body -> HL.Block(go body)
@@ -855,6 +605,9 @@ let rec private rewriteListWrapperLengthCalls (summaries: Map<Ident.Ident, ListW
     | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
+    | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
+    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
+    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -866,8 +619,11 @@ let rec private rewriteListWrapperLengthCalls (summaries: Map<Ident.Ident, ListW
     | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
     | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
     | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
-    | HL.Call(func, args) -> HL.Call(go func, List.map go args)
-    | HL.Builtin(name, args) -> HL.Builtin(name, List.map go args)
+    | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
+    | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
+    | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
+    | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
+    | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map go args)
     | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, List.map go args)
     | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
     | HL.Try(body, catches, catchAll) ->
@@ -905,18 +661,16 @@ let private lowerCaseLiteralTestsEnabled () =
 
 let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.Expr) (expr: HL.Expr) : HL.Expr =
     let go = rewriteLowercaseLiteralTests lowered source
-    let rewriteBuiltin name args =
-        match name, args with
-        | "fsharp_string_eq_lit", HL.Var value :: rest when value = lowered ->
-            HL.Builtin("fsharp_string_eq_lower_lit", source :: rest)
-        | "fsharp_string_eq_lit_value", HL.Var value :: rest when value = lowered ->
-            HL.Builtin("fsharp_string_eq_lower_lit", source :: rest)
-        | "fsharp_string_starts_with_lit", HL.Var value :: rest when value = lowered ->
-            HL.Builtin("fsharp_string_starts_with_lower_lit", source :: rest)
-        | "fsharp_string_ends_with_lit", HL.Var value :: rest when value = lowered ->
-            HL.Builtin("fsharp_string_ends_with_lower_lit", source :: rest)
+    let rewriteBuiltin builtin args =
+        match HL.tryFSharpStringLiteralTestBuiltin builtin, args with
+        | Some op, HL.Var value :: rest when value = lowered ->
+            match HL.fsharpLowercaseStringLiteralTestBuiltinRef op with
+            | Some replacement ->
+                HL.SemanticBuiltin(replacement, source :: rest)
+            | None ->
+                HL.SemanticBuiltin(builtin, args)
         | _ ->
-            HL.Builtin(name, args)
+            HL.SemanticBuiltin(builtin, args)
 
     match expr with
     | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> expr
@@ -954,6 +708,7 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
             HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) -> HL.Seq(go a, go b)
     | HL.IfJsBool(c, t, e)
+    | HL.IfFSharpBool(c, t, e)
     | HL.IfRawBool(c, t, e)
     | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
     | HL.Block body -> HL.Block(go body)
@@ -961,6 +716,9 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
     | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
+    | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
+    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
+    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -972,9 +730,12 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
     | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
     | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
     | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
-    | HL.Call(func, args) -> HL.Call(go func, List.map go args)
-    | HL.Builtin(name, args) ->
-        args |> List.map go |> rewriteBuiltin name
+    | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
+    | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
+    | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
+    | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
+    | HL.SemanticBuiltin(builtin, args) ->
+        rewriteBuiltin builtin (args |> List.map go)
     | HL.Intrinsic(intrinsic, args) -> HL.Intrinsic(intrinsic, List.map go args)
     | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
     | HL.Try(body, catches, catchAll) ->
@@ -996,12 +757,12 @@ let private maxOptimizePasses () =
     match Int32.TryParse(Environment.GetEnvironmentVariable("JS_HL_OPT_MAX_PASSES")) with
     | true, n when n > 0 -> n
     | _ ->
-        match Environment.GetEnvironmentVariable("JS_FCS_FAST_ITERATION") with
-        | "1" | "true" | "TRUE" -> 2
+        match Environment.GetEnvironmentVariable("JS_FSHARP_FAST_ITERATION") with
+        | "1" | "true" | "TRUE" -> 1
         | _ -> 4
 
-let rec optimizeExpr expr =
-    let go = optimizeExpr
+let rec private optimizeExprPass expr =
+    let go = optimizeExprPass
     match expr with
     | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> expr
     | HL.Let(names, value, body) ->
@@ -1009,9 +770,18 @@ let rec optimizeExpr expr =
         let body' = go body
         let expr' =
             match names, value' with
-            | [lowered], HL.Builtin("method_str_toLowerCase", [source])
-                when lowerCaseLiteralTestsEnabled()
-                     && not (Set.contains lowered (modifiedVars body')) ->
+            | [lowered], value' when
+                (match tryBuiltinRefCall value' with
+                 | Some(lowerBuiltin, [source]) ->
+                     lowerBuiltin.Domain = HL.FSharpSemantics
+                     && BuiltinMetadata.tryFSharpStringCaseConversionBuiltinName lowerBuiltin.Name = Some BuiltinMetadata.StringToLower
+                     && lowerCaseLiteralTestsEnabled()
+                     && not (Set.contains lowered (modifiedVars body'))
+                 | _ -> false) ->
+                let lowerBuiltin, source =
+                    match tryBuiltinRefCall value' with
+                    | Some(builtin, [source]) -> builtin, source
+                    | _ -> failwith "unreachable"
                 let sourceForTests, wrapSource =
                     if isSimpleInlineArg source then
                         source, id
@@ -1024,7 +794,7 @@ let rec optimizeExpr expr =
                 else
                     let lowerLive = Set.contains lowered (freeVars rewrittenBody)
                     if lowerLive then
-                        wrapSource (HL.Let(names, HL.Builtin("method_str_toLowerCase", [sourceForTests]), rewrittenBody))
+                        wrapSource (HL.Let(names, HL.SemanticBuiltin(lowerBuiltin, [sourceForTests]), rewrittenBody))
                     else
                         wrapSource rewrittenBody
             | _ ->
@@ -1072,14 +842,8 @@ let rec optimizeExpr expr =
                     |> List.map (fun (name, ps, rest, body) -> name, ps, rest, inlineCalls candidates body))
             let body'' =
                 timed "inline-body" (fun () -> inlineCalls candidates body')
-            let listWrapperSummaries =
-                timed "list-wrapper-summaries" (fun () -> collectListWrapperSummaries bindings'')
-            let bindings''' =
-                timed "rewrite-list-wrapper-bindings" (fun () ->
-                    bindings''
-                    |> List.map (fun (name, ps, rest, body) -> name, ps, rest, rewriteListWrapperLengthCalls listWrapperSummaries body))
-            let body''' =
-                timed "rewrite-list-wrapper-body" (fun () -> rewriteListWrapperLengthCalls listWrapperSummaries body'')
+            let bindings''' = bindings''
+            let body''' = body''
             let pruned =
                 timed "prune" (fun () -> pruneUnreferencedLetRec bindings''' body''')
             HL.LetRec(pruned, body''')
@@ -1104,6 +868,16 @@ let rec optimizeExpr expr =
             | Some false -> go els
             | None -> HL.IfJsBool(HL.Lit(HL.LInt n), go thn, go els)
         | cond' -> HL.IfJsBool(cond', go thn, go els)
+    | HL.IfFSharpBool(cond, thn, els) ->
+        match go cond with
+        | HL.Lit(HL.LBool true) -> go thn
+        | HL.Lit(HL.LBool false) -> go els
+        | HL.Lit(HL.LInt n) ->
+            match tryRawBoolOfInt n with
+            | Some true -> go thn
+            | Some false -> go els
+            | None -> HL.IfFSharpBool(HL.Lit(HL.LInt n), go thn, go els)
+        | cond' -> HL.IfFSharpBool(cond', go thn, go els)
     | HL.IfRawBool(cond, thn, els) ->
         match go cond with
         | HL.Lit(HL.LBool true) -> go thn
@@ -1152,6 +926,9 @@ let rec optimizeExpr expr =
             | IMul W64, [x; HL.Lit(HL.LInt 1L)]
             | IMul W64, [HL.Lit(HL.LInt 1L); x] -> x
             | _ -> HL.Op(op, args')
+    | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
+    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
+    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -1163,8 +940,11 @@ let rec optimizeExpr expr =
     | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
     | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
     | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
-    | HL.Call(func, args) -> HL.Call(go func, List.map go args)
-    | HL.Builtin(name, args) -> HL.Builtin(name, List.map go args)
+    | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
+    | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
+    | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
+    | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
+    | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map go args)
     | HL.Intrinsic(intrinsic, args) -> HL.Intrinsic(intrinsic, List.map go args)
     | HL.Throw(tag, payload) -> HL.Throw(tag, List.map go payload)
     | HL.Try(body, catches, catchAll) ->
@@ -1172,6 +952,12 @@ let rec optimizeExpr expr =
     | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
     | HL.Await(promise, asyncPromise) -> HL.Await(go promise, asyncPromise)
     | HL.Yield(value, generatorState) -> HL.Yield(go value, generatorState)
+
+let optimizeExpr expr =
+    expr
+    |> requireOptimizerSemantics "HighLangOptimize input"
+    |> optimizeExprPass
+    |> requireOptimizerSemantics "HighLangOptimize output"
 
 let optimizeModule (m: HL.Module) : HL.Module =
     let timing = traceTiming()

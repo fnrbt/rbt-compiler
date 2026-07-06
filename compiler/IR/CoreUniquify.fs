@@ -7,6 +7,9 @@ module FrameState = Js.IR.FrameState
 
 module C = Js.IR.Core
 
+let private legacyBuiltinError pass name =
+    failwithf "%s requires explicit ESemanticBuiltin nodes; found legacy builtin '%s'" pass name
+
 type private Env = Map<Ident, Ident list>
 
 type private FreshGen(startNs: int) =
@@ -41,8 +44,8 @@ let rec private maxNsExpr (e: C.Expr) : int =
     | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined -> 0
     | C.EVar v -> Ident.ns v
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
-    | C.EBuiltin(_, args) | C.EIntrinsic(_, args)
-    | C.ECall(_, args) | C.EClosureCall(_, args) | C.EMakeClosure(_, args) ->
+    | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args)
+    | C.ECall(_, args) | C.ERuntimeCall(_, args) | C.EJsCall(_, args) | C.EJsClosureCall(_, args) | C.EInternalClosureCall(_, args) | C.EFSharpClosureCall(_, args) | C.EMakeClosure(_, args) ->
         maxExprs args
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr
     | C.EJsPropGet(ptr, _) | C.EICGet(ptr, _, _) -> maxNsExpr ptr
@@ -101,8 +104,13 @@ let rec private rewriteExpr (gen: FreshGen) (env: Env) (e: C.Expr) : C.Expr =
     | C.EFuncAddr f -> C.EFuncAddr(lookup env f)
     | C.EICGet(obj, h, ic) -> C.EICGet(rewriteExpr gen env obj, h, ic)
     | C.ECall(f, args) -> C.ECall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
-    | C.EClosureCall(f, args) -> C.EClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
-    | C.EBuiltin(name, args) -> C.EBuiltin(name, args |> List.map (rewriteExpr gen env))
+    | C.ERuntimeCall(f, args) -> C.ERuntimeCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
+    | C.EJsCall(f, args) -> C.EJsCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
+    | C.EJsClosureCall(f, args) -> C.EJsClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
+    | C.EInternalClosureCall(f, args) -> C.EInternalClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
+    | C.EFSharpClosureCall(f, args) -> C.EFSharpClosureCall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
+    | C.EBuiltin(name, _) -> legacyBuiltinError "CoreUniquify" name
+    | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map (rewriteExpr gen env))
     | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map (rewriteExpr gen env))
     | C.EMakeClosure(f, caps) -> C.EMakeClosure(lookup env f, caps |> List.map (rewriteExpr gen env))
     | C.EEnvGet _ -> e

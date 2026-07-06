@@ -10,7 +10,7 @@ type Val = int32
 
 /// Marker attribute: when placed on a stub function, the quotation compiler
 /// auto-registers it at startup so any <@ ... @> quotation can call it as a
-/// normal F# function and get HL.Builtin(name, args).
+/// normal F# function and get an explicit semantic builtin call.
 [<AttributeUsage(AttributeTargets.Method, Inherited = false)>]
 type QuoteBuiltinAttribute() = inherit System.Attribute()
 

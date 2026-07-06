@@ -628,7 +628,7 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.EYield inner ->
         JIR.EYield(Some(lowerExpr scope inner))
     | AST.EYieldStar inner ->
-        JIR.EYield(Some(lowerExpr scope inner))
+        JIR.EYieldStar(lowerExpr scope inner)
     | AST.EGeneratorFunction(name, parameters, body) ->
         JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Generator false name name parameters body)
     | AST.ETemplateLiteral(strings, exprs) ->
@@ -841,7 +841,7 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
             | AST.ForLet name
             | AST.ForConst name -> withLexicalBindings [name] scope
             | _ -> scope
-        JIR.SLoop(JIR.IterationKind.ForOf, Some(lowerForDecl loopScope decl), Some(lowerExpr scope (AST.ECall(AST.EVar "forOfIter", [obj]))), None, lowerStmtMany loopScope body)
+        JIR.SLoop(JIR.IterationKind.ForOf, Some(lowerForDecl loopScope decl), Some(lowerExpr scope obj), None, lowerStmtMany loopScope body)
     | AST.SFunction(name, parameters, body) ->
         JIR.SFunctionDecl(name, lowerFuncDef scope JIR.FuncKind.Ordinary false (Some name) None parameters body)
     | AST.SAsyncFunction(name, parameters, body) ->

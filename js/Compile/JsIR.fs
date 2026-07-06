@@ -55,6 +55,7 @@ type Expr =
     | EBuiltinCall of name: string * args: Expr list
     | EAwait of Expr
     | EYield of Expr option
+    | EYieldStar of Expr
     | EUnary of Ast.UnaryOp * Expr
     | EBinary of Ast.BinOp * Expr * Expr
     | EConditional of Expr * Expr * Expr
@@ -161,6 +162,8 @@ module Analysis =
             1 + exprNodeCount inner
         | EYield inner ->
             1 + (inner |> Option.map exprNodeCount |> Option.defaultValue 0)
+        | EYieldStar inner ->
+            1 + exprNodeCount inner
         | EBinary(_, a, b)
         | EAssign(a, b)
         | EInstanceOf(a, b)
@@ -245,6 +248,8 @@ module Traversal =
             exprContainsFunction pred inner
         | EYield inner ->
             inner |> Option.exists (exprContainsFunction pred)
+        | EYieldStar inner ->
+            exprContainsFunction pred inner
         | EBinary(_, a, b)
         | EAssign(a, b)
         | EInstanceOf(a, b)
@@ -384,6 +389,8 @@ module Traversal =
             inner
             |> Option.map (exprContainsAwaitOrdinal ordinal next)
             |> Option.defaultValue (false, next)
+        | EYieldStar inner ->
+            exprContainsAwaitOrdinal ordinal next inner
         | EUnary(_, inner)
         | ETypeOf inner ->
             exprContainsAwaitOrdinal ordinal next inner
@@ -633,6 +640,10 @@ module Traversal =
                 | Some(mapped, _) -> EYield(Some mapped)
                 | None -> expr
             | None -> expr
+        | EYieldStar inner ->
+            match tryMap next inner with
+            | Some(mapped, _) -> EYieldStar mapped
+            | None -> expr
         | EUnary(op, inner) ->
             match tryMap next inner with
             | Some(mapped, _) -> EUnary(op, mapped)
@@ -750,6 +761,7 @@ module Pretty =
             | EBuiltinCall(name, args) -> sprintf "Builtin(%s,%d)" name args.Length
             | EAwait inner -> sprintf "Await(%s)" (exprShape (depth - 1) inner)
             | EYield inner -> sprintf "Yield(%s)" (inner |> Option.map (exprShape (depth - 1)) |> Option.defaultValue "None")
+            | EYieldStar inner -> sprintf "YieldStar(%s)" (exprShape (depth - 1) inner)
             | EUnary(_, inner) -> sprintf "Unary(%s)" (exprShape (depth - 1) inner)
             | EBinary(_, a, b) -> sprintf "Binary(%s,%s)" (exprShape (depth - 1) a) (exprShape (depth - 1) b)
             | EConditional(c, t, e) -> sprintf "Cond(%s,%s,%s)" (exprShape (depth - 1) c) (exprShape (depth - 1) t) (exprShape (depth - 1) e)

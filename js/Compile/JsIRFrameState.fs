@@ -111,6 +111,7 @@ let private recExprShape =
         | J.EGlobalThis -> "GlobalThis"
         | J.EAwait e -> sprintf "Await(%s)" (go (depth - 1) e)
         | J.EYield e -> sprintf "Yield(%s)" (e |> Option.map (go (depth - 1)) |> Option.defaultValue "")
+        | J.EYieldStar e -> sprintf "YieldStar(%s)" (go (depth - 1) e)
         | J.EBinary(_, a, b) -> sprintf "Binary(%s,%s)" (go (depth - 1) a) (go (depth - 1) b)
         | J.EAssign(a, b) -> sprintf "Assign(%s,%s)" (go (depth - 1) a) (go (depth - 1) b)
         | J.ERead(b, k, _) -> sprintf "Read(%s%s)" (go (depth - 1) b) (propKeyShape k)
@@ -179,6 +180,9 @@ let rec private evalExpr (st: WalkState) (expr: J.Expr) : FrameSlotOrigin * Walk
         let resume = FrameEval st.Stack.Length
         let st = addSafepoint pending resume (recExprShape expr) st
         resume, st
+    | J.EYieldStar inner ->
+        let _, st = evalExpr st inner
+        freshEval st
     | J.EUnary(_, e) | J.ETypeOf e ->
         let _, st = evalExpr st e
         freshEval st
@@ -407,6 +411,7 @@ let private collectChildFunctions body =
             args |> List.iter walkExpr
         | J.EAwait inner
         | J.EYield(Some inner)
+        | J.EYieldStar inner
         | J.EUnary(_, inner)
         | J.ETypeOf inner ->
             walkExpr inner
@@ -468,7 +473,8 @@ let private collectChildFunctions body =
 let rec private exprHasDirectSafepoint expr =
     match expr with
     | J.EAwait _
-    | J.EYield _ -> true
+    | J.EYield _
+    | J.EYieldStar _ -> true
     | J.EFunction _ -> false
     | J.EObject props ->
         props
@@ -627,6 +633,7 @@ let collectFunctionFrameMetadataScopesForCps (program: J.Program) : FunctionFram
         | J.EBuiltinCall(_, args) -> args |> List.iter walkExpr
         | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr e
         | J.EYield e -> e |> Option.iter walkExpr
+        | J.EYieldStar e -> walkExpr e
         | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) ->
             walkExpr a
             walkExpr b
@@ -727,6 +734,7 @@ let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
         | J.EBuiltinCall(_, args) -> args |> List.fold (fun (n, a) arg -> walkExpr n a arg) (nextSite, acc)
         | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr nextSite acc e
         | J.EYield e -> e |> Option.map (fun value -> walkExpr nextSite acc value) |> Option.defaultValue (nextSite, acc)
+        | J.EYieldStar e -> walkExpr nextSite acc e
         | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) ->
             let nextSite, acc = walkExpr nextSite acc a
             walkExpr nextSite acc b
@@ -817,6 +825,7 @@ let collectResultOriginEvents (program: J.Program) : ResultOriginEvent list =
         | J.EBuiltinCall(_, args) -> args |> List.iter walkExpr
         | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr e
         | J.EYield e -> e |> Option.iter walkExpr
+        | J.EYieldStar e -> walkExpr e
         | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) ->
             walkExpr a
             walkExpr b
@@ -886,6 +895,7 @@ let private collectLocalNamesFromFunction (fn: J.FuncDef) =
         | J.EBuiltinCall(_, args) -> args |> List.fold expr acc
         | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> expr acc e
         | J.EYield e -> e |> Option.map (expr acc) |> Option.defaultValue acc
+        | J.EYieldStar e -> expr acc e
         | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) -> expr (expr acc a) b
         | J.EConditional(c, t, e) -> expr (expr (expr acc c) t) e
         | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> acc
@@ -960,6 +970,7 @@ let collectFunctionLocalNames (program: J.Program) : Map<string, Set<string>> =
         | J.EBuiltinCall(_, args) -> args |> List.fold walkExpr acc
         | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr acc e
         | J.EYield e -> e |> Option.map (walkExpr acc) |> Option.defaultValue acc
+        | J.EYieldStar e -> walkExpr acc e
         | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) -> walkExpr (walkExpr acc a) b
         | J.EConditional(c, t, e) -> walkExpr (walkExpr (walkExpr acc c) t) e
         | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> acc

@@ -151,7 +151,6 @@ let private sourceInputsToHash =
       "compiler/QuoteLang"
       "compiler/IR"
       "compiler/CodeGen/LowCodeGen.fs"
-      "compiler/CodeGen/LinearCodeGen.fs"
       "compiler/QuoteLang"
       "compiler/Asm" ]
 
