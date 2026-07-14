@@ -1268,11 +1268,18 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         HasEnvParam = contHasEnvParam
                         CaptureParamCount = 0
                         UninitVRegs = ResizeArray<Low.VReg>()
-                        CatchHandlerConts = System.Collections.Generic.HashSet<string>()
+                        // A lifted continuation is lowered as its own function (below), so it
+                        // needs the same catch-handler pre-pass a function gets. Without it the
+                        // continuation's own handler conts are invisible to its ctx: they get
+                        // inlined away as ordinary one-shots, and a handler defined after its
+                        // push is never pre-registered — either way `push_catch` in a resume
+                        // continuation cannot find its handler label.
+                        CatchHandlerConts = scanCatchHandlers contBody
                         ForceOneShotLabels = ctx.ForceOneShotLabels
                     }
                     pars |> List.iteri (fun i p -> contCtx.Vars.[p] <- i)
                     contCtx.NextVReg <- List.length pars
+                    preRegisterHandlerConts contCtx contBody
                     push contCtx contBody (fun lowContBody ->
                         let contFun: Low.FunDef = {
                             Name = nameLabel

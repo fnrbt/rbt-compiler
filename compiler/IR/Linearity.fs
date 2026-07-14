@@ -2110,6 +2110,70 @@ let private dropUnusedContinuations expr =
     go expr
 
 
+/// `LPushCatch`'s handler is a *function-wide* label reference, not a lexical one.
+/// `LowerToLowIR.preRegisterHandlerConts` scans a whole function up front precisely
+/// because the CPS emitter parks a handler's `LLetCont` *below* the `push_catch` that
+/// names it: a handler block is entered by unwinding, never by a lexical jump, so
+/// nothing forces its definition to dominate the push.
+///
+/// Every rewrite in the await-resume slicer, by contrast, is lexically scoped.
+/// `freshenBinders` renames a continuation only within its own scope, and
+/// `dropUnusedContinuations` keeps a continuation only while its lexical body still
+/// refers to it. A push sitting *above* its handler's definition is invisible to both:
+/// slicing a resume body that enters a `try` renames the handler out from under the
+/// push and then deletes it as unused, and lowering fails with
+/// "push_catch references unknown handler continuation".
+///
+/// Normalize the shape once rather than teaching every rewrite about the back-reference:
+/// move each catch-handler definition so that it dominates its push. That is always
+/// sound — the handler is entered by unwinding from an arbitrary point of the protected
+/// region, so every value it reads already dominates the push.
+let private hoistCatchHandlerDefs (expr: LExpr) : LExpr =
+    let pushed = System.Collections.Generic.HashSet<Ident>()
+    let rec collectPushes e =
+        match e with
+        | LPushCatch(handler, _) -> pushed.Add handler |> ignore
+        | _ -> ()
+        mapOsrChildren (fun child -> collectPushes child; child) e |> ignore
+    collectPushes expr
+    if pushed.Count = 0 then expr
+    else
+
+    // Wherever the emitter parked it.
+    let defs = System.Collections.Generic.Dictionary<Ident, Ident list * LambdaKind * LExpr>()
+    let rec collectDefs e =
+        match e with
+        | LLetCont(name, pars, kind, contBody, _) when pushed.Contains name && not (defs.ContainsKey name) ->
+            defs.[name] <- (pars, kind, contBody)
+        | _ -> ()
+        mapOsrChildren (fun child -> collectDefs child; child) e |> ignore
+    collectDefs expr
+    if defs.Count = 0 then expr
+    else
+
+    // Drop the parked definitions and re-introduce one directly above each push that
+    // names them. `active` guards the case where a handler's own body re-enters the
+    // `try` it guards (a `try` in a loop): that push is already lexically inside the
+    // definition we are building, so it needs no second one.
+    let rec rewrite (active: Set<Ident>) e =
+        match e with
+        | LLetCont(name, _, _, _, body) when defs.ContainsKey name -> rewrite active body
+        | LPushCatch(handler, body) when defs.ContainsKey handler && not (Set.contains handler active) ->
+            let pars, kind, contBody = defs.[handler]
+            LLetCont(
+                handler,
+                pars,
+                kind,
+                rewrite (Set.add handler active) contBody,
+                LPushCatch(handler, rewrite active body))
+        | e -> mapOsrChildren (rewrite active) e
+    rewrite Set.empty expr
+
+let private hoistCatchHandlerDefsInProgram (prog: LProgram) : LProgram =
+    { prog with
+        Functions = prog.Functions |> List.map (fun f -> { f with Body = hoistCatchHandlerDefs f.Body })
+        Main = hoistCatchHandlerDefs prog.Main }
+
 let private collectOneShotContinuationDefs (prog: LProgram) =
     let defs = System.Collections.Generic.Dictionary<Ident, Ident list * LExpr>()
     let rec walk = function
@@ -2261,7 +2325,11 @@ let private substituteFreeValue target replacement expr =
         | LHalt value -> LHalt(substValue value)
     go expr
 
-let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
+let makeAwaitResumeMicrotaskProgram (prog0: LProgram) : LProgram =
+    // Slicing is a lexical rewrite; a catch handler defined below its push is not.
+    // Normalize first, then everything downstream (the resume-body copies, the
+    // rejected-path lookup, the one-shot def table) reads the same normalized tree.
+    let prog = hoistCatchHandlerDefsInProgram prog0
     let pendingStateBits = 1L
     let rejectedStateBits = 2L
     let undefinedBits = Js.IR.Types.Tag.Undefined
@@ -3826,4 +3894,12 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%slet %s = fsharp_closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
     | LLetEnvGet(x, env, slot, body) ->
         sprintf "%slet %s = %s[%d]\n%s" indent (Ident.toLabel x) (Ident.toLabel env) slot (prettyExpr indent body)
+    | LPushCatch(handler, body) ->
+        sprintf "%spush_catch %s\n%s" indent (Ident.toLabel handler) (prettyExpr indent body)
+    | LPopCatch body ->
+        sprintf "%spop_catch\n%s" indent (prettyExpr indent body)
+    | LThrow(tag, payload) ->
+        sprintf "%sthrow #%d(%s)" indent tag (payload |> List.map prettyValue |> String.concat ", ")
+    | LRethrow depth ->
+        sprintf "%srethrow %d" indent depth
     | _ -> sprintf "%s<unhandled>" indent
