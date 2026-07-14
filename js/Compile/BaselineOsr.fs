@@ -1,7 +1,6 @@
 module Js.Compile.BaselineOsr
 
 open Js.IR.FrameState
-open Js.Lang.Ast
 open System
 open System.Collections.Generic
 
@@ -61,14 +60,12 @@ and AwaitResumeDescriptor = {
 
 let private osrPoints = Dictionary<int, OsrPointInfo>()
 let mutable private nextOsrPointId = 1
-let private jsirAwaitSitesByFunction = Dictionary<string, Js.Compile.JsIRFrameState.AwaitSite list>()
-let private jsirFrameSafepointCursor = Dictionary<string, int>()
+/// The canonical safepoint map, keyed by the SiteId stamped on the JsIR node.
+/// There is no per-function cursor: a suspension point is named, not counted.
+let private jsirAwaitSitesBySiteId = Dictionary<int, Js.Compile.JsIRFrameState.AwaitSite>()
 let private awaitResumeDescriptorsBySite = Dictionary<int, AwaitResumeDescriptor>()
-let private awaitResumeDescriptorsByFunction = Dictionary<string, AwaitResumeDescriptor list>()
-let private awaitResumeDescriptorCursor = Dictionary<string, int>()
 let private awaitResumeDescriptorResolverAttemptsBySite = HashSet<int>()
-let private awaitResumeDescriptorResolverAttemptsByFunction = HashSet<string>()
-let mutable private awaitResumeDescriptorResolver : (int option -> int option -> AwaitResumeDescriptor list) option = None
+let mutable private awaitResumeDescriptorResolver : (int -> AwaitResumeDescriptor list) option = None
 let mutable private awaitResumeDescriptorMaterializations = 0
 
 let private buildOsrFrameSlots (parameters: string list) (locals: string list) (captures: string list) (evalDepth: int) (canonicalEvalStack: FrameSlotOrigin list) (controlDepth: int) (canonicalControlStack: FrameSlotOrigin list) =
@@ -100,70 +97,36 @@ let updateOsrPointEvalDepth (id: int) (evalDepth: int) =
         osrPoints.[id] <- info'
     | _ -> ()
 
-let private tryTakeCanonicalAwaitSite (functionName: string) =
-    match jsirAwaitSitesByFunction.TryGetValue functionName with
-    | true, sites when sites.Length > 0 ->
-        let idx = match jsirFrameSafepointCursor.TryGetValue functionName with true, v -> v | _ -> 0
-        jsirFrameSafepointCursor.[functionName] <- idx + 1
-        if idx < sites.Length then Some sites.[idx] else None
-    | _ -> None
-
 let private addAwaitResumeDescriptors (descriptors: AwaitResumeDescriptor list) =
     descriptors
     |> List.iter (fun descriptor ->
         descriptor.CanonicalSiteId
         |> Option.iter (fun siteId -> awaitResumeDescriptorsBySite.[siteId] <- descriptor))
-    descriptors
-    |> List.groupBy (fun d -> d.EnclosingFunction)
-    |> List.iter (fun (fn, items) ->
-        match fn with
-        | Some name -> awaitResumeDescriptorsByFunction.[name] <- items
-        | None -> ())
 
-let private tryLookupAwaitResumeDescriptor (functionName: string) (canonicalSite: Js.Compile.JsIRFrameState.AwaitSite option) =
-    match canonicalSite with
-    | Some site ->
-        match awaitResumeDescriptorsBySite.TryGetValue site.SiteId with
-        | true, descriptor -> Some descriptor
-        | _ -> None
-    | None ->
-        let byFunction =
-            match awaitResumeDescriptorsByFunction.TryGetValue functionName with
-            | true, descriptors when descriptors.Length > 0 ->
-                let idx = match awaitResumeDescriptorCursor.TryGetValue functionName with true, v -> v | _ -> 0
-                awaitResumeDescriptorCursor.[functionName] <- idx + 1
-                if idx < descriptors.Length then Some descriptors.[idx] else None
-            | _ -> None
-        byFunction
+let private tryLookupAwaitResumeDescriptor (siteId: int) =
+    match awaitResumeDescriptorsBySite.TryGetValue siteId with
+    | true, descriptor -> Some descriptor
+    | _ -> None
 
-let private maybeMaterializeAwaitResumeDescriptors (functionName: string) (canonicalSite: Js.Compile.JsIRFrameState.AwaitSite option) =
+let private maybeMaterializeAwaitResumeDescriptors (siteId: int) =
     match awaitResumeDescriptorResolver with
     | None -> ()
     | Some resolver ->
-        let siteId = canonicalSite |> Option.map (fun site -> site.SiteId)
-        let siteOrdinal = canonicalSite |> Option.map (fun site -> site.Ordinal)
-        let shouldResolve =
-            match siteId with
-            | Some id -> awaitResumeDescriptorResolverAttemptsBySite.Add id
-            | None -> awaitResumeDescriptorResolverAttemptsByFunction.Add functionName
-        if shouldResolve then
-            let descriptors = resolver siteId siteOrdinal
+        if awaitResumeDescriptorResolverAttemptsBySite.Add siteId then
+            let descriptors = resolver siteId
             awaitResumeDescriptorMaterializations <- awaitResumeDescriptorMaterializations + 1
             addAwaitResumeDescriptors descriptors
 
-let private tryTakeAwaitResumeDescriptor (functionName: string) (canonicalSite: Js.Compile.JsIRFrameState.AwaitSite option) =
-    match tryLookupAwaitResumeDescriptor functionName canonicalSite with
+let private tryTakeAwaitResumeDescriptor (siteId: int) =
+    match tryLookupAwaitResumeDescriptor siteId with
     | Some descriptor -> Some descriptor
     | None ->
-        maybeMaterializeAwaitResumeDescriptors functionName canonicalSite
-        tryLookupAwaitResumeDescriptor functionName canonicalSite
+        maybeMaterializeAwaitResumeDescriptors siteId
+        tryLookupAwaitResumeDescriptor siteId
 
 let clearAwaitResumeDescriptors () =
     awaitResumeDescriptorsBySite.Clear()
-    awaitResumeDescriptorsByFunction.Clear()
-    awaitResumeDescriptorCursor.Clear()
     awaitResumeDescriptorResolverAttemptsBySite.Clear()
-    awaitResumeDescriptorResolverAttemptsByFunction.Clear()
     awaitResumeDescriptorResolver <- None
     awaitResumeDescriptorMaterializations <- 0
 
@@ -171,7 +134,7 @@ let seedAwaitResumeDescriptors (descriptors: AwaitResumeDescriptor list) =
     clearAwaitResumeDescriptors()
     addAwaitResumeDescriptors descriptors
 
-let seedLazyAwaitResumeDescriptors (resolver: int option -> int option -> AwaitResumeDescriptor list) =
+let seedLazyAwaitResumeDescriptors (resolver: int -> AwaitResumeDescriptor list) =
     clearAwaitResumeDescriptors()
     awaitResumeDescriptorResolver <- Some resolver
 
@@ -186,38 +149,48 @@ let getAwaitResumeDescriptorsSnapshotForTesting () : AwaitResumeDescriptor list 
     |> Seq.toList
 
 let clearJsIrFrameSafepoints () =
-    jsirAwaitSitesByFunction.Clear()
-    jsirFrameSafepointCursor.Clear()
+    jsirAwaitSitesBySiteId.Clear()
 
 let seedJsIrAwaitSites (jsir: Js.Compile.JsIR.Program) =
     clearJsIrFrameSafepoints()
     try
-        let byFn = Js.Compile.JsIRFrameState.collectAwaitSites jsir
-        for KeyValue(name, sites) in byFn do
-            jsirAwaitSitesByFunction.[name] <- sites
+        for KeyValue(siteId, site) in Js.Compile.JsIRFrameState.collectAwaitSitesBySiteId jsir do
+            jsirAwaitSitesBySiteId.[siteId] <- site
         match Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") with
         | "1" ->
-            for KeyValue(_, sites) in byFn do
-                for site in sites do
-                    eprintfn "[baseline-osr-jsir-frame] %s" (Js.Compile.JsIRFrameState.formatAwaitSite site)
+            for KeyValue(_, site) in jsirAwaitSitesBySiteId do
+                eprintfn "[baseline-osr-jsir-frame] %s" (Js.Compile.JsIRFrameState.formatAwaitSite site)
         | _ -> ()
     with ex ->
         if Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
             eprintfn "[baseline-osr-jsir-frame] unavailable: %s" ex.Message
 
-let seedJsIrFrameSafepoints (program: Program) =
-    seedJsIrAwaitSites (Js.Compile.JsAstToJsIR.compileProgram program)
+/// The canonical safepoint for a JsIR suspension node. Seeding is unconditional
+/// for programs that contain await/async, so a lookup miss means the baseline is
+/// emitting a suspension the canonical walk never saw: a bug, not a fallback.
+let private canonicalAwaitSite (siteId: int) =
+    match jsirAwaitSitesBySiteId.TryGetValue siteId with
+    | true, site -> Some site
+    | _ ->
+        if jsirAwaitSitesBySiteId.Count = 0 then
+            // No JsIR safepoints seeded at all (program has no await/async, or the
+            // canonical walk was skipped). Nothing to correlate.
+            None
+        else
+            failwithf "baseline OSR: JsIR suspension site %d has no canonical safepoint" siteId
 
-let registerOsrPoint kind functionName functionIndex locals captures parameters evalDepth isAsyncFunction =
+/// Registers an OSR point for the JsIR suspension node `siteId`. The frame layout
+/// is taken from that node's canonical safepoint: no name sorting, no cursors.
+let registerOsrPoint kind (siteId: int) functionName functionIndex locals captures parameters evalDepth isAsyncFunction =
     let id = nextOsrPointId
     nextOsrPointId <- nextOsrPointId + 1
-    let canonical = tryTakeCanonicalAwaitSite functionName
+    let canonical = canonicalAwaitSite siteId
     let canonicalSafepoint = canonical |> Option.map (fun site -> site.Safepoint)
     let canonicalEvalStack = canonicalSafepoint |> Option.map (fun p -> p.EvalStack) |> Option.defaultValue []
     let canonicalControlStack = canonicalSafepoint |> Option.map (fun p -> p.ControlStack) |> Option.defaultValue []
     let canonicalPending = canonicalSafepoint |> Option.map (fun p -> p.Pending)
     let canonicalResume = canonicalSafepoint |> Option.map (fun p -> p.ResumeValue)
-    let awaitResume = tryTakeAwaitResumeDescriptor functionName canonical
+    let awaitResume = canonical |> Option.bind (fun site -> tryTakeAwaitResumeDescriptor site.SiteId)
     let evalDepth = requiredEvalDepth canonicalEvalStack canonicalPending canonicalResume evalDepth
     let controlDepth = max 2 canonicalControlStack.Length
     let frameSlots = buildOsrFrameSlots parameters locals captures evalDepth canonicalEvalStack controlDepth canonicalControlStack

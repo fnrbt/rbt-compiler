@@ -29,7 +29,6 @@ type private LowerCtx = {
     AsyncResolve: Ident option
     AsyncReject: Ident option
     Labels: Map<string, LabelTarget>
-    FunctionNames: System.Collections.Generic.Dictionary<FuncDef, string>
 }
 
 type CompileOptions = {
@@ -50,7 +49,6 @@ let private emptyCtx = {
     AsyncResolve = None
     AsyncReject = None
     Labels = Map.empty
-    FunctionNames = System.Collections.Generic.Dictionary<FuncDef, string>(HashIdentity.Reference)
 }
 
 let private id name = src name
@@ -168,6 +166,9 @@ let private callMethodExpr receiver name args =
 
 let private ordinaryFunction (fn: FuncDef) parameters body =
     {
+        // A lowering-internal helper of `fn` (generator state machine): it shares
+        // the source function's identity. HL naming uniquifies it further.
+        FuncId = fn.FuncId
         Name = None
         SelfBinding = None
         Kind = Ordinary
@@ -183,10 +184,10 @@ let private yieldValue = function
 
 let private tryCollectSequentialGeneratorBranches body =
     let branchOf = function
-        | SExpr(EYield value) -> Some(GeneratorYield(yieldValue value))
-        | SExpr(EYieldStar value) -> Some(GeneratorYieldStar value)
-        | SBlock [SExpr(EYield value)] -> Some(GeneratorYield(yieldValue value))
-        | SBlock [SExpr(EYieldStar value)] -> Some(GeneratorYieldStar value)
+        | SExpr(EYield(_, value)) -> Some(GeneratorYield(yieldValue value))
+        | SExpr(EYieldStar(_, value)) -> Some(GeneratorYieldStar value)
+        | SBlock [SExpr(EYield(_, value))] -> Some(GeneratorYield(yieldValue value))
+        | SBlock [SExpr(EYieldStar(_, value))] -> Some(GeneratorYieldStar value)
         | SReturn value -> Some(GeneratorReturn(value |> Option.defaultValue jsUndefinedExpr))
         | _ -> None
     let rec loop acc = function
@@ -246,9 +247,9 @@ let private buildGeneratorNextBody stateName branches =
 
 let private tryLowerGeneratorTryCatch (fn: FuncDef) stateName =
     match fn.Body with
-    | [ STry([ SExpr(EYield firstYield) ], Some catchClause, None) ] ->
+    | [ STry([ SExpr(EYield(_, firstYield)) ], Some catchClause, None) ] ->
         match catchClause.Binding, catchClause.Body with
-        | Some catchName, [ SExpr(EYield catchYield) ] ->
+        | Some catchName, [ SExpr(EYield(_, catchYield)) ] ->
             let throwName = freshJsName "genThrow"
             let nextFn =
                 ordinaryFunction fn [] [
@@ -370,11 +371,11 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
         lowerCall ctx target thisArg args kind
     | EBuiltinCall(name, args) ->
         builtin name (args |> List.map (lowerExpr ctx))
-    | EAwait inner ->
+    | EAwait(_, inner) ->
         match ctx.AsyncPromise with
         | Some asyncPromise -> HL.Await(lowerExpr ctx inner, asyncPromise)
         | None -> unsupported "await outside async function reached JsIRToHL"
-    | EYield inner ->
+    | EYield _ ->
         unsupported "yield outside JsIR generator state-machine lowering"
     | EYieldStar _ ->
         unsupported "yield* outside JsIR generator state-machine lowering"
@@ -640,7 +641,6 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
         AsyncResolve = asyncCapability |> Option.map (fun (_, resolveId, _) -> resolveId)
         AsyncReject = asyncCapability |> Option.map (fun (_, _, rejectId) -> rejectId)
         Labels = Map.empty
-        FunctionNames = ctx.FunctionNames
         WithScopes = ctx.WithScopes
     }
     let bodyExpr0 = lowerStmtList bodyCtx fn.Body
@@ -670,11 +670,9 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
     | Some name ->
         HL.LetRec([id name, paramIds, restId, bodyExpr], HL.Var(id name))
     | None ->
-        let anonLabel =
-            match ctx.FunctionNames.TryGetValue fn with
-            | true, name -> name
-            | false, _ -> "anon"
-        let anonName = gen anonLabel
+        // The anonymous-function label is the canonical JsIR name (FuncId based),
+        // so the CPS tier names the same function the baseline does.
+        let anonName = gen (Js.Compile.JsIRFrameState.canonicalFunctionName fn)
         HL.LetRec([anonName, paramIds, restId, bodyExpr], HL.Var anonName)
 
 and private lowerStmtListWithFallthrough (ctx: LowerCtx) (fallthrough: HL.Expr) (stmts: Stmt list) =
@@ -1019,11 +1017,11 @@ and private collectMutableLocals (stmts: Stmt list) =
             items |> List.fold expr acc
         | EFunction fn ->
             stmtList acc fn.Body
-        | EAwait inner
+        | EAwait(_, inner)
+        | EYieldStar(_, inner)
         | ETypeOf inner
         | EUnary(_, inner) -> expr acc inner
-        | EYield inner -> inner |> Option.map (expr acc) |> Option.defaultValue acc
-        | EYieldStar inner -> expr acc inner
+        | EYield(_, inner) -> inner |> Option.map (expr acc) |> Option.defaultValue acc
         | EBinary(_, a, b)
         | EInstanceOf(a, b)
         | EIn(a, b) -> expr (expr acc a) b
@@ -1081,11 +1079,11 @@ and private collectDeclaredNames (stmts: Stmt list) =
         | EArray items
         | ESequence items ->
             items |> List.fold expr acc
-        | EAwait inner
+        | EAwait(_, inner)
+        | EYieldStar(_, inner)
         | ETypeOf inner
         | EUnary(_, inner) -> expr acc inner
-        | EYield inner -> inner |> Option.map (expr acc) |> Option.defaultValue acc
-        | EYieldStar inner -> expr acc inner
+        | EYield(_, inner) -> inner |> Option.map (expr acc) |> Option.defaultValue acc
         | EBinary(_, a, b)
         | EInstanceOf(a, b)
         | EIn(a, b) -> expr (expr acc a) b
@@ -1148,7 +1146,6 @@ let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.
         emptyCtx with
             MutableLocals = collectMutableLocals program.Body
             ScopeNames = topScope
-            FunctionNames = Js.Compile.JsIRFrameState.buildCanonicalFunctionNameMap program
     }
     let mainBody = lowerStmtListWithTopLevelReturn ctx program.Body
     { HL.Main =

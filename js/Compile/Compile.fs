@@ -3753,37 +3753,33 @@ let private baselineAwaitOsrSyntaxScaffoldEnabled () =
     | value when System.String.Equals(value, "off", System.StringComparison.OrdinalIgnoreCase) -> false
     | _ -> true
 
-let private descriptorJsIrForAwaitSite (_siteId: int) (program: JIR.Program) : JIR.Program =
+let private descriptorJsIrForAwaitSite (siteId: int) (program: JIR.Program) : JIR.Program =
     // Descriptor OSR keeps JSIR as the shared substrate, but descriptor
     // materialization should not CPS/lower unrelated functions. This prune is
     // intentionally structural: it keeps only the function containing the
     // requested canonical await plus ancestor containers needed to bind it.
     // It does not reconstruct expression-context-specific resume code.
+    //
+    // The prune BUILDS NEW NODES. That is safe precisely because identity lives
+    // on the node: the surviving EAwait keeps its siteId and every surviving
+    // FuncDef keeps its FuncId, so the rewritten tree still names the same
+    // suspension point and the same function.
     let targetSite =
-        Js.Compile.JsIRFrameState.collectAwaitSites program
-        |> Seq.tryPick (fun kv ->
-            kv.Value
-            |> List.tryFind (fun site -> site.SiteId = _siteId))
+        Js.Compile.JsIRFrameState.collectAwaitSitesBySiteId program
+        |> Map.tryFind siteId
     match targetSite with
     | None -> program
     | Some targetSite ->
-        let targetAwaitOrdinal = targetSite.Ordinal
-        let targetFunctionOrdinal = targetSite.FunctionOrdinal
-        let functionInfos = Js.Compile.JsIRFrameState.buildCanonicalFunctionInfoMap program
+        let targetFuncId = targetSite.FunctionOrdinal
 
         let funcIsTarget (fn: JIR.FuncDef) =
-            match targetFunctionOrdinal, functionInfos.TryGetValue fn with
-            | Some ordinal, (true, info) -> info.Ordinal = ordinal
-            | _ -> false
+            targetFuncId = Some fn.FuncId
 
-        let exprContainsAwaitOrdinal ordinal next expr =
-            JIR.Traversal.exprContainsAwaitOrdinal ordinal next expr
+        let exprContainsAwaitSite expr =
+            JIR.Traversal.exprContainsAwaitSite siteId expr
 
-        let stmtContainsAwaitOrdinal ordinal next stmt =
-            JIR.Traversal.stmtContainsAwaitOrdinal ordinal next stmt
-
-        let stmtsContainAwaitOrdinal ordinal next stmts =
-            JIR.Traversal.stmtListContainsAwaitOrdinal ordinal next stmts
+        let stmtContainsAwaitSite stmt =
+            JIR.Traversal.stmtContainsAwaitSite siteId stmt
 
         let evalPlaceholder slot : JIR.Expr * JIR.VarInit =
             let name = sprintf "__osr_eval_slot_%d" slot
@@ -3838,14 +3834,13 @@ let private descriptorJsIrForAwaitSite (_siteId: int) (program: JIR.Program) : J
                     args |> List.iter walkExpr
                 | JIR.EBuiltinCall(_, args) ->
                     args |> List.iter walkExpr
-                | JIR.EAwait inner
+                | JIR.EAwait(_, inner)
+                | JIR.EYieldStar(_, inner)
                 | JIR.EUnary(_, inner)
                 | JIR.ETypeOf inner ->
                     walkExpr inner
-                | JIR.EYield inner ->
+                | JIR.EYield(_, inner) ->
                     inner |> Option.iter walkExpr
-                | JIR.EYieldStar inner ->
-                    walkExpr inner
                 | JIR.EBinary(_, a, b)
                 | JIR.EAssign(a, b)
                 | JIR.EInstanceOf(a, b)
@@ -3908,97 +3903,85 @@ let private descriptorJsIrForAwaitSite (_siteId: int) (program: JIR.Program) : J
                        FrameOrigin = None }])
             |> Seq.toList
 
-        let rec slicePrefixAtAwaitOrdinalWithDecls ordinal next expr =
+        let rec slicePrefixAtAwaitSiteWithDecls expr =
             let sequenceOnly () =
-                JIR.Traversal.sliceSequencePrefixAtAwaitOrdinal ordinal next expr, []
+                JIR.Traversal.sliceSequencePrefixAtAwaitSite siteId expr, []
 
-            let advance next expr =
-                let _, next = exprContainsAwaitOrdinal ordinal next expr
-                next
-
-            let sliceArgs baseSlot argStart args =
-                let rec loop index next revArgs decls remaining =
+            let sliceArgs baseSlot args =
+                let rec loop index revArgs decls remaining =
                     match remaining with
                     | [] -> None
                     | arg :: tail ->
-                        let found, nextAfter = exprContainsAwaitOrdinal ordinal next arg
-                        if found then
-                            let sliced, childDecls = slicePrefixAtAwaitOrdinalWithDecls ordinal next arg
+                        if exprContainsAwaitSite arg then
+                            let sliced, childDecls = slicePrefixAtAwaitSiteWithDecls arg
                             Some((List.rev revArgs) @ (sliced :: tail), uniqueDecls (decls @ childDecls))
                         else
                             let placeholder, decl = evalPlaceholder (baseSlot + index)
-                            loop (index + 1) nextAfter (placeholder :: revArgs) (decls @ [decl]) tail
-                loop 0 argStart [] [] args
+                            loop (index + 1) (placeholder :: revArgs) (decls @ [decl]) tail
+                loop 0 [] [] args
 
             match expr with
             | JIR.ECall(JIR.ERead(baseExpr, key, false), Some thisArg, args, JIR.CallKind.Method, opt) ->
                 let targetExpr = JIR.ERead(baseExpr, key, false)
-                let targetFound, afterTarget = exprContainsAwaitOrdinal ordinal next targetExpr
-                if targetFound then
-                    let sliced, decls = slicePrefixAtAwaitOrdinalWithDecls ordinal next targetExpr
+                if exprContainsAwaitSite targetExpr then
+                    let sliced, decls = slicePrefixAtAwaitSiteWithDecls targetExpr
                     JIR.ECall(sliced, Some thisArg, args, JIR.CallKind.Method, opt), decls
                 else
-                    match sliceArgs 2 afterTarget args with
+                    match sliceArgs 2 args with
                     | Some(args, decls) -> JIR.ECall(targetExpr, Some thisArg, args, JIR.CallKind.Method, opt), decls
                     | None -> sequenceOnly()
             | JIR.ECall(targetExpr, thisArg, args, kind, opt) ->
-                let targetFound, afterTarget = exprContainsAwaitOrdinal ordinal next targetExpr
-                if targetFound then
-                    let sliced, decls = slicePrefixAtAwaitOrdinalWithDecls ordinal next targetExpr
+                if exprContainsAwaitSite targetExpr then
+                    let sliced, decls = slicePrefixAtAwaitSiteWithDecls targetExpr
                     JIR.ECall(sliced, thisArg, args, kind, opt), decls
                 else
-                    let thisFound, afterThis =
+                    let thisFound =
                         match thisArg with
-                        | Some thisExpr -> exprContainsAwaitOrdinal ordinal afterTarget thisExpr
-                        | None -> false, afterTarget
+                        | Some thisExpr -> exprContainsAwaitSite thisExpr
+                        | None -> false
                     if thisFound then
-                        let sliced, decls = slicePrefixAtAwaitOrdinalWithDecls ordinal afterTarget thisArg.Value
+                        let sliced, decls = slicePrefixAtAwaitSiteWithDecls thisArg.Value
                         JIR.ECall(targetExpr, Some sliced, args, kind, opt), decls
                     else
                         let baseSlot = 1 + (if thisArg.IsSome then 1 else 0)
-                        match sliceArgs baseSlot afterThis args with
+                        match sliceArgs baseSlot args with
                         | Some(args, decls) -> JIR.ECall(targetExpr, thisArg, args, kind, opt), decls
                         | None -> sequenceOnly()
             | JIR.EBuiltinCall(name, args) ->
-                match sliceArgs 0 next args with
+                match sliceArgs 0 args with
                 | Some(args, decls) -> JIR.EBuiltinCall(name, args), decls
                 | None -> sequenceOnly()
             | _ ->
                 sequenceOnly()
 
-        let slicePrefixAtAwaitOrdinal ordinal next expr =
-            fst (slicePrefixAtAwaitOrdinalWithDecls ordinal next expr)
-
-        let sliceStmtPrefixAtAwaitOrdinal ordinal next stmt =
+        let sliceStmtPrefixAtAwaitSite stmt =
             match stmt with
             | JIR.SExpr expr ->
-                let expr, decls = slicePrefixAtAwaitOrdinalWithDecls ordinal next expr
+                let expr, decls = slicePrefixAtAwaitSiteWithDecls expr
                 JIR.SExpr expr, decls
             | JIR.SThrow expr ->
-                let expr, decls = slicePrefixAtAwaitOrdinalWithDecls ordinal next expr
+                let expr, decls = slicePrefixAtAwaitSiteWithDecls expr
                 JIR.SThrow expr, decls
             | JIR.SExportDefault expr ->
-                let expr, decls = slicePrefixAtAwaitOrdinalWithDecls ordinal next expr
+                let expr, decls = slicePrefixAtAwaitSiteWithDecls expr
                 JIR.SExportDefault expr, decls
             | JIR.SReturn(Some expr) ->
-                let expr, decls = slicePrefixAtAwaitOrdinalWithDecls ordinal next expr
+                let expr, decls = slicePrefixAtAwaitSiteWithDecls expr
                 JIR.SReturn(Some expr), decls
             | JIR.SVarDecl decls ->
-                let rec loop (prefix: JIR.VarInit list) next (remaining: JIR.VarInit list) =
+                let rec loop (prefix: JIR.VarInit list) (remaining: JIR.VarInit list) =
                     match remaining with
                     | [] -> JIR.SVarDecl(List.rev prefix), []
                     | decl :: tail ->
                         match decl.Value with
-                        | Some value ->
-                            let found, next' = exprContainsAwaitOrdinal ordinal next value
-                            if found then
-                                let value, placeholderDecls = slicePrefixAtAwaitOrdinalWithDecls ordinal next value
-                                JIR.SVarDecl((List.rev prefix) @ ({ decl with Value = Some value } :: tail)), placeholderDecls
-                            else
-                                loop ({ decl with Value = None } :: prefix) next' tail
+                        | Some value when exprContainsAwaitSite value ->
+                            let value, placeholderDecls = slicePrefixAtAwaitSiteWithDecls value
+                            JIR.SVarDecl((List.rev prefix) @ ({ decl with Value = Some value } :: tail)), placeholderDecls
+                        | Some _ ->
+                            loop ({ decl with Value = None } :: prefix) tail
                         | None ->
-                            loop (decl :: prefix) next tail
-                loop [] next decls
+                            loop (decl :: prefix) tail
+                loop [] decls
             | _ ->
                 stmt, []
 
@@ -4014,21 +3997,20 @@ let private descriptorJsIrForAwaitSite (_siteId: int) (program: JIR.Program) : J
             declShells @ functionCaptureShellsFromPrefix prefix
 
         let sliceTargetBody body =
-            let rec loop prefix next remaining =
+            let rec loop prefix remaining =
                 match remaining with
                 | [] -> body
                 | stmt :: tail ->
-                    let found, next' = stmtContainsAwaitOrdinal targetAwaitOrdinal next stmt
-                    if found then
-                        let stmt, placeholderDecls = sliceStmtPrefixAtAwaitOrdinal targetAwaitOrdinal next stmt
+                    if stmtContainsAwaitSite stmt then
+                        let stmt, placeholderDecls = sliceStmtPrefixAtAwaitSite stmt
                         let placeholderShells =
                             match uniqueDecls placeholderDecls with
                             | [] -> []
                             | decls -> [JIR.SVarDecl decls]
                         declarationShellsFromPrefix (List.rev prefix) @ placeholderShells @ (stmt :: tail)
                     else
-                        loop (stmt :: prefix) next' tail
-            loop [] 0 body
+                        loop (stmt :: prefix) tail
+            loop [] body
 
         let sliceTargetFunction fn =
             if funcIsTarget fn then
@@ -4102,9 +4084,9 @@ let private descriptorJsIrForAwaitSite (_siteId: int) (program: JIR.Program) : J
                     opt)
             | JIR.EBuiltinCall(name, args) ->
                 JIR.EBuiltinCall(name, args |> List.map (fun arg -> if exprContainsTarget arg then mapExpr arg else arg))
-            | JIR.EAwait inner -> JIR.EAwait(mapExpr inner)
-            | JIR.EYield inner -> JIR.EYield(inner |> Option.map mapExpr)
-            | JIR.EYieldStar inner -> JIR.EYieldStar(mapExpr inner)
+            | JIR.EAwait(id, inner) -> JIR.EAwait(id, mapExpr inner)
+            | JIR.EYield(id, inner) -> JIR.EYield(id, inner |> Option.map mapExpr)
+            | JIR.EYieldStar(id, inner) -> JIR.EYieldStar(id, mapExpr inner)
             | JIR.EUnary(op, inner) -> JIR.EUnary(op, mapExpr inner)
             | JIR.ETypeOf inner -> JIR.ETypeOf(mapExpr inner)
             | JIR.EBinary(op, a, b) ->
@@ -4592,37 +4574,23 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
         // such as labeled control flow before baseline gets a chance to run.
         Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
     else
-        Js.Compile.BaselineOsr.seedLazyAwaitResumeDescriptors (fun canonicalSiteId canonicalSiteOrdinal ->
+        Js.Compile.BaselineOsr.seedLazyAwaitResumeDescriptors (fun canonicalSiteId ->
             if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
-                eprintfn
-                    "[baseline-await-osr] lazy materialize site=%s ordinal=%s"
-                    (canonicalSiteId |> Option.map string |> Option.defaultValue "-")
-                    (canonicalSiteOrdinal |> Option.map string |> Option.defaultValue "-")
+                eprintfn "[baseline-await-osr] lazy materialize site=%d" canonicalSiteId
             let requestedAwaitSite =
-                canonicalSiteId
-                |> Option.bind (fun siteId ->
-                    Js.Compile.JsIRFrameState.collectAwaitSites jsir0
-                    |> Seq.tryPick (fun kv ->
-                        kv.Value
-                        |> List.tryFind (fun site -> site.SiteId = siteId)
-                        |> Option.map id))
-            let requestedFunctionName =
-                requestedAwaitSite
-                |> Option.map (fun site -> site.FunctionName)
+                Js.Compile.JsIRFrameState.collectAwaitSitesBySiteId jsir0
+                |> Map.tryFind canonicalSiteId
             let originalNodeCount = Js.Compile.JsIR.Analysis.stmtListNodeCount jsir0.Body
             let descriptorJsir =
-                match canonicalSiteId with
-                | Some siteId ->
-                    let descriptor = descriptorJsIrForAwaitSite siteId jsir0
-                    if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
-                        let descriptorNodes = Js.Compile.JsIR.Analysis.stmtListNodeCount descriptor.Body
-                        eprintfn
-                            "[baseline-await-osr] descriptor jsir site=%d nodes=%d/%d canonical=whole-jsir"
-                            siteId
-                            descriptorNodes
-                            originalNodeCount
-                    descriptor
-                | None -> jsir0
+                let descriptor = descriptorJsIrForAwaitSite canonicalSiteId jsir0
+                if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
+                    let descriptorNodes = Js.Compile.JsIR.Analysis.stmtListNodeCount descriptor.Body
+                    eprintfn
+                        "[baseline-await-osr] descriptor jsir site=%d nodes=%d/%d canonical=whole-jsir"
+                        canonicalSiteId
+                        descriptorNodes
+                        originalNodeCount
+                descriptor
             lastAwaitResumeDescriptorOriginalNodeCount <- originalNodeCount
             lastAwaitResumeDescriptorMaterializedNodeCount <- Js.Compile.JsIR.Analysis.stmtListNodeCount descriptorJsir.Body
             runWithLargeStack (fun () ->
@@ -4716,21 +4684,11 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                         (Set.empty, [])
                     |> snd
                     |> List.rev
+                // Identity, not correlation: the pruned descriptor JSIR carries the
+                // ORIGINAL siteId on its EAwait node, so the CPS tier tags its
+                // resume info with the very id the baseline asked for.
                 let matchesRequestedSite (info: Linearity.AwaitResumeInfo) =
-                    match canonicalSiteId with
-                    | Some siteId ->
-                        info.CanonicalSiteId = Some siteId
-                        || (
-                            (match canonicalSiteOrdinal with
-                             | Some ordinal -> info.CanonicalSiteOrdinal = Some ordinal
-                             | None -> true)
-                            && (match requestedFunctionName, info.EnclosingFunction with
-                                | Some requested, Some enclosing -> Id.name enclosing = requested
-                                | _ -> false))
-                    | None ->
-                        match canonicalSiteOrdinal with
-                        | Some ordinal -> info.CanonicalSiteOrdinal = Some ordinal
-                        | None -> true
+                    info.CanonicalSiteId = Some canonicalSiteId
                 let rec originShapeEq a b =
                     match a, b with
                     | Js.IR.FrameState.FrameResult _, Js.IR.FrameState.FrameResult _ -> true
@@ -4772,7 +4730,10 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                     let filtered = descriptorInfos |> List.filter matchesRequestedSite
                     if not filtered.IsEmpty then
                         filtered
-                    elif canonicalSiteId.IsSome then
+                    else
+                        // The CPS tier failed to tag its resume info with a site id at
+                        // all (missing frame metadata, not a lost identity). Fall back
+                        // on frame SHAPE, never on a name or a cursor.
                         let safepointFiltered =
                             requestedAwaitSite
                             |> Option.map (fun site -> descriptorInfos |> List.filter (matchesRequestedSafepoint site))
@@ -4780,23 +4741,14 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                         if safepointFiltered.Length = 1 then
                             safepointFiltered
                         elif descriptorInfos.Length = 1 then
-                            // descriptorJsIrForAwaitSite structurally prunes the source
-                            // down to the requested await owner. That can renumber or
-                            // drop the original await-site metadata, but a singleton
-                            // descriptor is still the canonical requested resume point.
+                            // The descriptor JSIR was pruned down to the requested await
+                            // owner: a singleton resume point is that await, by
+                            // construction.
                             descriptorInfos
                         else
                             failwithf
-                                "baseline await OSR missing descriptor for canonical site=%s ordinal=%s"
-                                (canonicalSiteId |> Option.map string |> Option.defaultValue "-")
-                                (canonicalSiteOrdinal |> Option.map string |> Option.defaultValue "-")
-                    elif canonicalSiteId.IsSome || canonicalSiteOrdinal.IsSome then
-                        failwithf
-                            "baseline await OSR missing descriptor for canonical site=%s ordinal=%s"
-                            (canonicalSiteId |> Option.map string |> Option.defaultValue "-")
-                            (canonicalSiteOrdinal |> Option.map string |> Option.defaultValue "-")
-                    else
-                        descriptorInfos
+                                "baseline await OSR missing descriptor for canonical site=%d"
+                                canonicalSiteId
                 let awaitResumeProg =
                     let descriptorConts = descriptorInfos |> List.map (fun info -> Id.toLabel info.ContName) |> Set.ofList
                     let descriptorContBases = descriptorInfos |> List.map (fun info -> Id.name info.ContName) |> Set.ofList
@@ -4990,19 +4942,19 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                                     |> List.map (sprintf "%A")
                                     |> String.concat ","
                                 eprintfn
-                                    "[baseline-await-osr-desc] cont=%s fn=%s site=%s ordinal=%s env=%b userParams=%d raw=[%s] normalized=[%s]"
+                                    "[baseline-await-osr-desc] cont=%s fn=%s site=%d ordinal=%s env=%b userParams=%d raw=[%s] normalized=[%s]"
                                     contName
                                     (enclosingFunction |> Option.defaultValue "-")
-                                    ((canonicalSiteId |> Option.orElse info.CanonicalSiteId) |> Option.map string |> Option.defaultValue "-")
-                                    ((canonicalSiteOrdinal |> Option.orElse info.CanonicalSiteOrdinal) |> Option.map string |> Option.defaultValue "-")
+                                    canonicalSiteId
+                                    ((requestedAwaitSite |> Option.map (fun site -> site.Ordinal) |> Option.orElse info.CanonicalSiteOrdinal) |> Option.map string |> Option.defaultValue "-")
                                     transformedHasEnvParam
                                     (max 0 continuationUserParamCount)
                                     (fmtOrigins info.ClosureCaptureOrigins)
                                     (fmtOrigins transformedCaptureOrigins)
                             Some {
                                 EnclosingFunction = enclosingFunction
-                                CanonicalSiteId = canonicalSiteId |> Option.orElse info.CanonicalSiteId
-                                CanonicalSiteOrdinal = canonicalSiteOrdinal |> Option.orElse info.CanonicalSiteOrdinal
+                                CanonicalSiteId = Some canonicalSiteId
+                                CanonicalSiteOrdinal = requestedAwaitSite |> Option.map (fun site -> site.Ordinal) |> Option.orElse info.CanonicalSiteOrdinal
                                 ContinuationName = contName
                                 ContinuationFuncTableIndex = ftIdx
                                 AwaitPendingOrigin = info.AwaitPendingOrigin
@@ -5217,6 +5169,23 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
         freshCounter := n + 1
         sprintf "$b4$async$%s%d" prefix n
 
+    // Functions synthesized by this rewrite need FuncIds of their own. Allocate
+    // them past every id the front end stamped, so identity stays unique and
+    // deterministic across the rewrite.
+    let maxExistingFuncId =
+        let mutable maxId = JIR.ProgramFuncId
+        let rec scanFn (fn: JIR.FuncDef) =
+            if fn.FuncId > maxId then maxId <- fn.FuncId
+            scanBody fn.Body
+        and scanBody body =
+            JIR.Traversal.stmtListContainsFunction (fun fn -> scanFn fn; false) body |> ignore
+        scanBody program.Body
+        maxId
+    let funcIdCounter = ref maxExistingFuncId
+    let freshFuncId () =
+        funcIdCounter := !funcIdCounter + 1
+        !funcIdCounter
+
     let named name = JIR.PropertyKey.Named name
     let var name = JIR.EVar name
     let undef = JIR.ELiteral JIR.Literal.LUndefined
@@ -5278,8 +5247,8 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
             exprHasAwait left || exprHasAwait right
         | JIR.EConditional(cond, thn, els) ->
             exprHasAwait cond || exprHasAwait thn || exprHasAwait els
-        | JIR.EYield value -> value |> Option.exists exprHasAwait
-        | JIR.EYieldStar value -> exprHasAwait value
+        | JIR.EYield(_, value) -> value |> Option.exists exprHasAwait
+        | JIR.EYieldStar(_, value) -> exprHasAwait value
         | JIR.ELiteral _
         | JIR.EVar _
         | JIR.EThis
@@ -5332,9 +5301,9 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
         | JIR.ECall(target, thisArg, args, kind, optional) ->
             JIR.ECall(mapExpr target, thisArg |> Option.map mapExpr, args |> List.map mapExpr, kind, optional)
         | JIR.EBuiltinCall(name, args) -> JIR.EBuiltinCall(name, args |> List.map mapExpr)
-        | JIR.EAwait inner -> JIR.EAwait(mapExpr inner)
-        | JIR.EYield value -> JIR.EYield(value |> Option.map mapExpr)
-        | JIR.EYieldStar value -> JIR.EYieldStar(mapExpr value)
+        | JIR.EAwait(id, inner) -> JIR.EAwait(id, mapExpr inner)
+        | JIR.EYield(id, value) -> JIR.EYield(id, value |> Option.map mapExpr)
+        | JIR.EYieldStar(id, value) -> JIR.EYieldStar(id, mapExpr value)
         | JIR.EUnary(op, inner) -> JIR.EUnary(op, mapExpr inner)
         | JIR.EBinary(op, left, right) -> JIR.EBinary(op, mapExpr left, mapExpr right)
         | JIR.EConditional(cond, thn, els) -> JIR.EConditional(mapExpr cond, mapExpr thn, mapExpr els)
@@ -5392,6 +5361,7 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
 
     and continuationFunction cap valueName body =
         let fn: JIR.FuncDef = {
+            FuncId = freshFuncId()
             Name = None
             SelfBinding = None
             Kind = JIR.FuncKind.Ordinary
@@ -5405,6 +5375,7 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
     and rejectionFunction cap throwFlow =
         let reason = fresh "reject"
         let fn: JIR.FuncDef = {
+            FuncId = freshFuncId()
             Name = None
             SelfBinding = None
             Kind = JIR.FuncKind.Ordinary
@@ -5458,7 +5429,7 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
             k (mapExpr expr)
         else
             match expr with
-            | JIR.EAwait awaited ->
+            | JIR.EAwait(_, awaited) ->
                 lowerExprCps cap returnFlow throwFlow awaited (fun awaitedValue ->
                     scheduleAwaitExpr cap returnFlow throwFlow awaitedValue k)
             | JIR.EBinary(op, left, right) ->
@@ -5672,6 +5643,7 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
                 loopFunctionBody
             | _ ->
                 let loopFn: JIR.FuncDef = {
+                    FuncId = freshFuncId()
                     Name = Some loopName
                     SelfBinding = None
                     Kind = JIR.FuncKind.Ordinary

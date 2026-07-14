@@ -12,7 +12,9 @@ module J = Js.Compile.JsIR
 
 /// A canonical safepoint discovered while walking JSIR.
 type Safepoint = {
-    Id: int
+    /// Identity of the suspension node this safepoint belongs to, read straight
+    /// off the JsIR node (EAwait/EYield siteId). Never a walk-order counter.
+    SiteId: int
     /// Abstract eval stack, bottom-to-top. Index in this list is FrameEval index.
     /// At await/yield this includes the resume value in the top canonical stack slot.
     EvalStack: FrameSlotOrigin list
@@ -29,16 +31,15 @@ type Safepoint = {
 }
 
 type AwaitSite = {
+    /// == Safepoint.SiteId == the JsIR node's stamped id.
     SiteId: int
     FunctionName: string
+    /// The owning function's JsIR FuncId (0 = top-level program body).
     FunctionOrdinal: int option
+    /// Position of this site within its function, for diagnostics only. Identity
+    /// is SiteId; nothing may correlate tiers by this sequence number.
     Ordinal: int
     Safepoint: Safepoint
-}
-
-type FunctionInfo = {
-    Ordinal: int
-    Name: string
 }
 
 type ResultOriginEvent = {
@@ -48,14 +49,20 @@ type ResultOriginEvent = {
 
 type private WalkState = {
     NextTemp: int
-    NextSafepoint: int
     Stack: FrameSlotOrigin list
     Safepoints: Safepoint list
     ResultEvents: ResultOriginEvent list
     ControlStack: FrameSlotOrigin list
 }
 
-let private empty = { NextTemp = 0; NextSafepoint = 1; Stack = []; Safepoints = []; ResultEvents = []; ControlStack = [] }
+let private empty = { NextTemp = 0; Stack = []; Safepoints = []; ResultEvents = []; ControlStack = [] }
+
+/// The one canonical function name. Both tiers derive it from the JsIR FuncId,
+/// so a rewritten (pruned/lifted) tree still names the same function.
+let canonicalFunctionName (fn: J.FuncDef) =
+    fn.Name |> Option.defaultValue (sprintf "<b4-fn-%d>" fn.FuncId)
+
+let [<Literal>] ScriptFunctionName = "<script>"
 
 let private pushFinallyControl st =
     let baseIdx = st.ControlStack.Length
@@ -109,9 +116,9 @@ let private recExprShape =
         | J.EVar n -> sprintf "Var(%s)" n
         | J.EThis -> "This"
         | J.EGlobalThis -> "GlobalThis"
-        | J.EAwait e -> sprintf "Await(%s)" (go (depth - 1) e)
-        | J.EYield e -> sprintf "Yield(%s)" (e |> Option.map (go (depth - 1)) |> Option.defaultValue "")
-        | J.EYieldStar e -> sprintf "YieldStar(%s)" (go (depth - 1) e)
+        | J.EAwait(_, e) -> sprintf "Await(%s)" (go (depth - 1) e)
+        | J.EYield(_, e) -> sprintf "Yield(%s)" (e |> Option.map (go (depth - 1)) |> Option.defaultValue "")
+        | J.EYieldStar(_, e) -> sprintf "YieldStar(%s)" (go (depth - 1) e)
         | J.EBinary(_, a, b) -> sprintf "Binary(%s,%s)" (go (depth - 1) a) (go (depth - 1) b)
         | J.EAssign(a, b) -> sprintf "Assign(%s,%s)" (go (depth - 1) a) (go (depth - 1) b)
         | J.ERead(b, k, _) -> sprintf "Read(%s%s)" (go (depth - 1) b) (propKeyShape k)
@@ -150,16 +157,16 @@ let private withCompletionControl kind st =
                 | _ -> true)
         { st with ControlStack = preserved @ [kind; completionValuePlaceholder] }
 
-let private addSafepoint pending resume shape st =
+let private addSafepoint siteId pending resume shape st =
     let controlStack =
         st.ControlStack
         |> List.map (function FrameCompletionValue(FrameUnknown "<pending-completion-value>") -> FrameCompletionValue resume | o -> o)
-    let sp = { Id = st.NextSafepoint; EvalStack = st.Stack @ [resume]; Pending = pending; ResumeValue = resume; ControlStack = controlStack; Shape = shape }
+    let sp = { SiteId = siteId; EvalStack = st.Stack @ [resume]; Pending = pending; ResumeValue = resume; ControlStack = controlStack; Shape = shape }
     let nextTemp =
         match resume with
         | FrameEval i -> max st.NextTemp (i + 1)
         | _ -> st.NextTemp
-    { st with NextTemp = nextTemp; NextSafepoint = st.NextSafepoint + 1; Safepoints = st.Safepoints @ [sp] }
+    { st with NextTemp = nextTemp; Safepoints = st.Safepoints @ [sp] }
 
 /// Evaluate an expression left-to-right, returning the origin of its result.
 /// Complex results become fresh FrameResult identities; source variables become
@@ -170,17 +177,17 @@ let rec private evalExpr (st: WalkState) (expr: J.Expr) : FrameSlotOrigin * Walk
     | J.EVar name -> FrameLocal name, st
     | J.EThis -> FrameThis, st
     | J.EGlobalThis -> FrameGlobalThis, st
-    | J.EAwait inner ->
+    | J.EAwait(siteId, inner) ->
         let awaited, st = evalExpr st inner
         let resume = FrameEval st.Stack.Length
-        let st = addSafepoint awaited resume (recExprShape expr) st
+        let st = addSafepoint siteId awaited resume (recExprShape expr) st
         resume, st
-    | J.EYield inner ->
+    | J.EYield(siteId, inner) ->
         let pending, st = match inner with Some e -> evalExpr st e | None -> FrameConst Js.Value.Tagged.Tag.Undefined, st
         let resume = FrameEval st.Stack.Length
-        let st = addSafepoint pending resume (recExprShape expr) st
+        let st = addSafepoint siteId pending resume (recExprShape expr) st
         resume, st
-    | J.EYieldStar inner ->
+    | J.EYieldStar(_, inner) ->
         let _, st = evalExpr st inner
         freshEval st
     | J.EUnary(_, e) | J.ETypeOf e ->
@@ -197,7 +204,7 @@ let rec private evalExpr (st: WalkState) (expr: J.Expr) : FrameSlotOrigin * Walk
         // Branches see the same incoming abstract stack. Merge result as a fresh temp.
         let _, stT = evalExpr st t
         let _, stE = evalExpr st e
-        let st = { st with NextTemp = max stT.NextTemp stE.NextTemp; NextSafepoint = max stT.NextSafepoint stE.NextSafepoint; Safepoints = stT.Safepoints @ (stE.Safepoints |> List.skip st.Safepoints.Length) }
+        let st = { st with NextTemp = max stT.NextTemp stE.NextTemp; Safepoints = stT.Safepoints @ (stE.Safepoints |> List.skip st.Safepoints.Length) }
         freshEval st
     | J.EAssign(lhs, rhs) ->
         let _, st = evalExpr st lhs
@@ -308,7 +315,7 @@ let rec private walkStmt (st: WalkState) (stmt: J.Stmt) : WalkState =
         let _, st = evalExpr st cond
         let stT = walkStmts st thn
         let stE = els |> Option.map (walkStmts st) |> Option.defaultValue st
-        { st with NextTemp = max stT.NextTemp stE.NextTemp; NextSafepoint = max stT.NextSafepoint stE.NextSafepoint; Safepoints = stT.Safepoints @ (stE.Safepoints |> List.skip st.Safepoints.Length) }
+        { st with NextTemp = max stT.NextTemp stE.NextTemp; Safepoints = stT.Safepoints @ (stE.Safepoints |> List.skip st.Safepoints.Length) }
     | J.STry(body, catchClause, finallyBody) ->
         let stBodyIn =
             st
@@ -320,7 +327,6 @@ let rec private walkStmt (st: WalkState) (stmt: J.Stmt) : WalkState =
         let st =
             { stBody with
                 NextTemp = max stBody.NextTemp stCatch.NextTemp
-                NextSafepoint = max stBody.NextSafepoint stCatch.NextSafepoint
                 Safepoints = stBody.Safepoints @ (stCatch.Safepoints |> List.skip stCatchIn.Safepoints.Length)
                 ControlStack = st.ControlStack }
         finallyBody |> Option.map (walkStmts st) |> Option.defaultValue st
@@ -344,9 +350,9 @@ let analyzeProgram (program: J.Program) : Safepoint list =
 let analyzeFunction (fn: J.FuncDef) : Safepoint list =
     (walkStmts empty fn.Body).Safepoints
 
-let private descriptorOfSafepoint siteId ordinal (point: Safepoint) =
+let private descriptorOfSafepoint ordinal (point: Safepoint) =
     {
-        SiteId = siteId
+        SiteId = Some point.SiteId
         Ordinal = ordinal
         Pending = point.Pending
         ResumeValue = point.ResumeValue
@@ -354,12 +360,12 @@ let private descriptorOfSafepoint siteId ordinal (point: Safepoint) =
         ControlStack = point.ControlStack
     }
 
-let private metadataScopeFromState debugName siteStart st =
+let private metadataScopeFromState debugName st =
     {
         DebugName = debugName
         AwaitSafepoints =
             st.Safepoints
-            |> List.mapi (fun i point -> descriptorOfSafepoint (Some(siteStart + i)) (Some i) point)
+            |> List.mapi (fun i point -> descriptorOfSafepoint (Some i) point)
             |> List.rev
         ResultEvents =
             st.ResultEvents
@@ -409,9 +415,9 @@ let private collectChildFunctions body =
             args |> List.iter walkExpr
         | J.EBuiltinCall(_, args) ->
             args |> List.iter walkExpr
-        | J.EAwait inner
-        | J.EYield(Some inner)
-        | J.EYieldStar inner
+        | J.EAwait(_, inner)
+        | J.EYield(_, Some inner)
+        | J.EYieldStar(_, inner)
         | J.EUnary(_, inner)
         | J.ETypeOf inner ->
             walkExpr inner
@@ -429,7 +435,7 @@ let private collectChildFunctions body =
         | J.EVar _
         | J.EThis
         | J.EGlobalThis
-        | J.EYield None -> ()
+        | J.EYield(_, None) -> ()
     let rec walkStmt stmt =
         match stmt with
         | J.SExpr expr
@@ -560,232 +566,75 @@ let rec private stmtHasDirectSafepoint stmt =
 and private stmtListHasDirectSafepoint body =
     body |> List.exists stmtHasDirectSafepoint
 
-let buildCanonicalFunctionInfoMap (program: J.Program) =
-    let infos = Dictionary<J.FuncDef, FunctionInfo>(HashIdentity.Reference)
-    let nextId = ref 1
-    let rec assignFunction (fn: J.FuncDef) =
-        let id = nextId.Value
-        nextId.Value <- id + 1
-        infos.[fn] <- { Ordinal = id; Name = fn.Name |> Option.defaultValue (sprintf "<b4-fn-%d>" id) }
-        collectChildFunctions fn.Body |> Array.iter assignFunction
-    collectChildFunctions program.Body |> Array.iter assignFunction
-    infos
+/// Every function in the program, in JsIR declaration order: a function is
+/// listed before the functions nested inside it. Identity comes from the node
+/// (`fn.FuncId`), never from a reference-keyed side table, so this survives any
+/// structural rewrite of the tree.
+let rec private enumerateFunctions (body: J.Stmt list) : J.FuncDef list =
+    collectChildFunctions body
+    |> Array.toList
+    |> List.collect (fun fn -> fn :: enumerateFunctions fn.Body)
 
-let buildCanonicalFunctionNameMap (program: J.Program) =
-    let names = Dictionary<J.FuncDef, string>(HashIdentity.Reference)
-    for KeyValue(fn, info) in buildCanonicalFunctionInfoMap program do
-        names.[fn] <- info.Name
-    names
+let private safepointsOfBody (body: J.Stmt list) =
+    if stmtListHasDirectSafepoint body then (walkStmts empty body).Safepoints
+    else []
 
-let private canonicalFunctionName (names: Dictionary<J.FuncDef, string>) (fn: J.FuncDef) =
-    match names.TryGetValue fn with
-    | true, name -> name
-    | false, _ -> fn.Name |> Option.defaultValue "<anonymous>"
+let private awaitSitesOfBody functionName funcId (points: Safepoint list) =
+    points
+    |> List.mapi (fun i point ->
+        {
+            SiteId = point.SiteId
+            FunctionName = functionName
+            FunctionOrdinal = Some funcId
+            Ordinal = i
+            Safepoint = point
+        })
 
-let private canonicalFunctionInfo (infos: Dictionary<J.FuncDef, FunctionInfo>) (fn: J.FuncDef) =
-    match infos.TryGetValue fn with
-    | true, info -> info
-    | false, _ -> { Ordinal = -1; Name = fn.Name |> Option.defaultValue "<anonymous>" }
+/// Canonical await/yield sites of a program, in JsIR order. Every SiteId is read
+/// off the JsIR node that created it.
+let collectAwaitSiteList (program: J.Program) : AwaitSite list =
+    let scriptSites =
+        awaitSitesOfBody ScriptFunctionName J.ProgramFuncId (safepointsOfBody program.Body)
+    let functionSites =
+        enumerateFunctions program.Body
+        |> List.collect (fun fn ->
+            awaitSitesOfBody (canonicalFunctionName fn) fn.FuncId (safepointsOfBody fn.Body))
+    scriptSites @ functionSites
+
+/// THE canonical safepoint map: SiteId -> Safepoint (frame layout). Both tiers
+/// look a suspension point up by the id stamped on its JsIR node. A miss is a
+/// bug, not a cue to fall back to a cursor.
+let collectAwaitSitesBySiteId (program: J.Program) : Map<int, AwaitSite> =
+    (Map.empty, collectAwaitSiteList program)
+    ||> List.fold (fun acc site ->
+        match Map.tryFind site.SiteId acc with
+        | Some existing ->
+            failwithf
+                "JsIR suspension site id %d is not unique (claimed by %s and %s)"
+                site.SiteId existing.FunctionName site.FunctionName
+        | None -> Map.add site.SiteId site acc)
+
+let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
+    (Map.empty, collectAwaitSiteList program)
+    ||> List.fold (fun acc site ->
+        let existing = Map.tryFind site.FunctionName acc |> Option.defaultValue []
+        Map.add site.FunctionName (existing @ [site]) acc)
 
 let collectFunctionFrameMetadataScopesForCps (program: J.Program) : FunctionFrameMetadataScope list =
-    let functionNames = buildCanonicalFunctionNameMap program
     let scopes = ResizeArray<FunctionFrameMetadataScope>()
+    for fn in enumerateFunctions program.Body do
+        let st =
+            if stmtListHasDirectSafepoint fn.Body then walkStmts empty fn.Body
+            else empty
+        if not st.Safepoints.IsEmpty then
+            scopes.Add(metadataScopeFromState (canonicalFunctionName fn) st)
     let scriptState =
         if stmtListHasDirectSafepoint program.Body then walkStmts empty program.Body
         else empty
-    let mutable nextSite = 1 + scriptState.Safepoints.Length
-    let addFunctionScope fn =
-        let debugName = canonicalFunctionName functionNames fn
-        if stmtListHasDirectSafepoint fn.Body then
-            let st = walkStmts empty fn.Body
-            if not st.Safepoints.IsEmpty then
-                scopes.Add(metadataScopeFromState debugName nextSite st)
-            nextSite <- nextSite + st.Safepoints.Length
-    let rec walkExpr e =
-        match e with
-        | J.EFunction fn ->
-            addFunctionScope fn
-            walkStmtsForFunctions fn.Body
-        | J.EObject props -> props |> List.iter (fun (_, v) -> walkExpr v)
-        | J.EArray items | J.ESequence items -> items |> List.iter walkExpr
-        | J.ERead(b, J.Computed k, _) | J.EDelete(b, J.Computed k) ->
-            walkExpr b
-            walkExpr k
-        | J.ERead(b, _, _) | J.EDelete(b, _) -> walkExpr b
-        | J.EWrite(b, J.Computed k, v, _) ->
-            walkExpr b
-            walkExpr k
-            walkExpr v
-        | J.EWrite(b, _, v, _) ->
-            walkExpr b
-            walkExpr v
-        | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
-            walkExpr baseExpr
-            walkExpr key
-            args |> List.iter walkExpr
-        | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
-            walkExpr baseExpr
-            args |> List.iter walkExpr
-        | J.ECall(t, thisArg, args, _, _) ->
-            walkExpr t
-            thisArg |> Option.iter walkExpr
-            args |> List.iter walkExpr
-        | J.EBuiltinCall(_, args) -> args |> List.iter walkExpr
-        | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr e
-        | J.EYield e -> e |> Option.iter walkExpr
-        | J.EYieldStar e -> walkExpr e
-        | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) ->
-            walkExpr a
-            walkExpr b
-        | J.EConditional(c, t, e) ->
-            walkExpr c
-            walkExpr t
-            walkExpr e
-        | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> ()
-    and walkStmtForFunctions s =
-        match s with
-        | J.SFunctionDecl(_, fn) ->
-            addFunctionScope fn
-            walkStmtsForFunctions fn.Body
-        | J.SExpr e | J.SReturn(Some e) | J.SThrow e | J.SExportDefault e -> walkExpr e
-        | J.SVarDecl decls -> decls |> List.iter (fun d -> d.Value |> Option.iter walkExpr)
-        | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmtsForFunctions body
-        | J.SIf(c, t, e) ->
-            walkExpr c
-            walkStmtsForFunctions t
-            e |> Option.iter walkStmtsForFunctions
-        | J.STry(body, catchClause, finallyBody) ->
-            walkStmtsForFunctions body
-            catchClause |> Option.iter (fun c -> walkStmtsForFunctions c.Body)
-            finallyBody |> Option.iter walkStmtsForFunctions
-        | J.SSwitch(e, cases) ->
-            walkExpr e
-            cases |> List.iter (fun c ->
-                c.Test |> Option.iter walkExpr
-                walkStmtsForFunctions c.Body)
-        | J.SLoop(_, init, cond, step, body) ->
-            init |> Option.iter walkStmtForFunctions
-            cond |> Option.iter walkExpr
-            walkStmtsForFunctions body
-            step |> Option.iter walkExpr
-        | J.SReturn None | J.SBreak _ | J.SContinue _ | J.SExportNamed _ -> ()
-    and walkStmtsForFunctions body =
-        body |> List.iter walkStmtForFunctions
-
-    walkStmtsForFunctions program.Body
     if not scriptState.Safepoints.IsEmpty then
-        scopes.Add(metadataScopeFromState "<script>" 1 scriptState)
+        scopes.Add(metadataScopeFromState ScriptFunctionName scriptState)
     scopes |> Seq.toList
 
-let private addAwaitSites functionName functionOrdinal (nextSite: int) (points: Safepoint list) =
-    let sites =
-        points
-        |> List.mapi (fun i point ->
-            {
-                SiteId = nextSite + i
-                FunctionName = functionName
-                FunctionOrdinal = functionOrdinal
-                Ordinal = i
-                Safepoint = point
-            })
-    nextSite + sites.Length, sites
-
-let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
-    let functionInfos = buildCanonicalFunctionInfoMap program
-    let addSitesToMap (functionName: string) (sites: AwaitSite list) (acc: Map<string, AwaitSite list>) =
-        if sites.IsEmpty then acc
-        else
-            let existing = Map.tryFind functionName acc |> Option.defaultValue []
-            Map.add functionName (existing @ sites) acc
-    let rec walkExpr nextSite acc e =
-        match e with
-        | J.EFunction fn ->
-            let functionInfo = canonicalFunctionInfo functionInfos fn
-            let points =
-                if stmtListHasDirectSafepoint fn.Body then analyzeFunction fn
-                else []
-            let nextSite, sites = addAwaitSites functionInfo.Name (Some functionInfo.Ordinal) nextSite points
-            let acc = addSitesToMap functionInfo.Name sites acc
-            walkStmtsForFunctions nextSite acc fn.Body
-        | J.EObject props -> props |> List.fold (fun (n, a) (_, v) -> walkExpr n a v) (nextSite, acc)
-        | J.EArray items | J.ESequence items -> items |> List.fold (fun (n, a) item -> walkExpr n a item) (nextSite, acc)
-        | J.ERead(b, J.Computed k, _) | J.EDelete(b, J.Computed k) ->
-            let nextSite, acc = walkExpr nextSite acc b
-            walkExpr nextSite acc k
-        | J.ERead(b, _, _) | J.EDelete(b, _) -> walkExpr nextSite acc b
-        | J.EWrite(b, J.Computed k, v, _) ->
-            let nextSite, acc = walkExpr nextSite acc b
-            let nextSite, acc = walkExpr nextSite acc k
-            walkExpr nextSite acc v
-        | J.EWrite(b, _, v, _) ->
-            let nextSite, acc = walkExpr nextSite acc b
-            walkExpr nextSite acc v
-        | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
-            let nextSite, acc = walkExpr nextSite acc baseExpr
-            let nextSite, acc = walkExpr nextSite acc key
-            args |> List.fold (fun (n, a) arg -> walkExpr n a arg) (nextSite, acc)
-        | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
-            let nextSite, acc = walkExpr nextSite acc baseExpr
-            args |> List.fold (fun (n, a) arg -> walkExpr n a arg) (nextSite, acc)
-        | J.ECall(t, thisArg, args, _, _) ->
-            let nextSite, acc = walkExpr nextSite acc t
-            let nextSite, acc = thisArg |> Option.map (fun thisExpr -> walkExpr nextSite acc thisExpr) |> Option.defaultValue (nextSite, acc)
-            args |> List.fold (fun (n, a) arg -> walkExpr n a arg) (nextSite, acc)
-        | J.EBuiltinCall(_, args) -> args |> List.fold (fun (n, a) arg -> walkExpr n a arg) (nextSite, acc)
-        | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr nextSite acc e
-        | J.EYield e -> e |> Option.map (fun value -> walkExpr nextSite acc value) |> Option.defaultValue (nextSite, acc)
-        | J.EYieldStar e -> walkExpr nextSite acc e
-        | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) ->
-            let nextSite, acc = walkExpr nextSite acc a
-            walkExpr nextSite acc b
-        | J.EConditional(c, t, e) ->
-            let nextSite, acc = walkExpr nextSite acc c
-            let nextSite, acc = walkExpr nextSite acc t
-            walkExpr nextSite acc e
-        | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> nextSite, acc
-    and walkStmtForFunctions nextSite acc s =
-        match s with
-        | J.SExpr e | J.SReturn(Some e) | J.SThrow e | J.SExportDefault e -> walkExpr nextSite acc e
-        | J.SVarDecl decls ->
-            decls |> List.fold (fun (n, a) d -> d.Value |> Option.map (fun value -> walkExpr n a value) |> Option.defaultValue (n, a)) (nextSite, acc)
-        | J.SFunctionDecl(name, fn) ->
-            let functionInfo = canonicalFunctionInfo functionInfos fn
-            let points =
-                if stmtListHasDirectSafepoint fn.Body then analyzeFunction fn
-                else []
-            let nextSite, sites = addAwaitSites functionInfo.Name (Some functionInfo.Ordinal) nextSite points
-            let acc = addSitesToMap functionInfo.Name sites acc
-            walkStmtsForFunctions nextSite acc fn.Body
-        | J.SBlock body | J.SLabel(_, body) | J.SWith(_, body) -> walkStmtsForFunctions nextSite acc body
-        | J.SIf(c, t, e) ->
-            let nextSite, acc = walkExpr nextSite acc c
-            let nextSite, acc = walkStmtsForFunctions nextSite acc t
-            e |> Option.map (fun body -> walkStmtsForFunctions nextSite acc body) |> Option.defaultValue (nextSite, acc)
-        | J.STry(body, catchClause, finallyBody) ->
-            let nextSite, acc = walkStmtsForFunctions nextSite acc body
-            let nextSite, acc = catchClause |> Option.map (fun c -> walkStmtsForFunctions nextSite acc c.Body) |> Option.defaultValue (nextSite, acc)
-            finallyBody |> Option.map (fun body -> walkStmtsForFunctions nextSite acc body) |> Option.defaultValue (nextSite, acc)
-        | J.SSwitch(e, cases) ->
-            let nextSite, acc = walkExpr nextSite acc e
-            cases
-            |> List.fold (fun (n, a) c ->
-                let n, a = c.Test |> Option.map (fun test -> walkExpr n a test) |> Option.defaultValue (n, a)
-                walkStmtsForFunctions n a c.Body) (nextSite, acc)
-        | J.SLoop(_, init, cond, step, body) ->
-            let nextSite, acc = init |> Option.map (fun initStmt -> walkStmtForFunctions nextSite acc initStmt) |> Option.defaultValue (nextSite, acc)
-            let nextSite, acc = cond |> Option.map (fun condExpr -> walkExpr nextSite acc condExpr) |> Option.defaultValue (nextSite, acc)
-            let nextSite, acc = walkStmtsForFunctions nextSite acc body
-            step |> Option.map (fun stepExpr -> walkExpr nextSite acc stepExpr) |> Option.defaultValue (nextSite, acc)
-        | J.SReturn None | J.SBreak _ | J.SContinue _ | J.SExportNamed _ -> nextSite, acc
-    and walkStmtsForFunctions nextSite acc body =
-        body |> List.fold (fun (n, a) stmt -> walkStmtForFunctions n a stmt) (nextSite, acc)
-
-    let scriptPoints =
-        if stmtListHasDirectSafepoint program.Body then analyzeProgram program
-        else []
-    let nextSite, scriptSites = addAwaitSites "<script>" (Some 0) 1 scriptPoints
-    let acc = if scriptSites.IsEmpty then Map.empty else Map.add "<script>" scriptSites Map.empty
-    snd (walkStmtsForFunctions nextSite acc program.Body)
 
 let collectFunctionResultOriginEvents (fn: J.FuncDef) : ResultOriginEvent list =
     (walkStmts empty fn.Body).ResultEvents
@@ -823,9 +672,8 @@ let collectResultOriginEvents (program: J.Program) : ResultOriginEvent list =
             thisArg |> Option.iter walkExpr
             args |> List.iter walkExpr
         | J.EBuiltinCall(_, args) -> args |> List.iter walkExpr
-        | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr e
-        | J.EYield e -> e |> Option.iter walkExpr
-        | J.EYieldStar e -> walkExpr e
+        | J.EAwait(_, e) | J.EYieldStar(_, e) | J.EUnary(_, e) | J.ETypeOf e -> walkExpr e
+        | J.EYield(_, e) -> e |> Option.iter walkExpr
         | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) ->
             walkExpr a
             walkExpr b
@@ -893,9 +741,8 @@ let private collectLocalNamesFromFunction (fn: J.FuncDef) =
             let acc = thisArg |> Option.map (expr acc) |> Option.defaultValue acc
             args |> List.fold expr acc
         | J.EBuiltinCall(_, args) -> args |> List.fold expr acc
-        | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> expr acc e
-        | J.EYield e -> e |> Option.map (expr acc) |> Option.defaultValue acc
-        | J.EYieldStar e -> expr acc e
+        | J.EAwait(_, e) | J.EYieldStar(_, e) | J.EUnary(_, e) | J.ETypeOf e -> expr acc e
+        | J.EYield(_, e) -> e |> Option.map (expr acc) |> Option.defaultValue acc
         | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) -> expr (expr acc a) b
         | J.EConditional(c, t, e) -> expr (expr (expr acc c) t) e
         | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> acc
@@ -968,9 +815,8 @@ let collectFunctionLocalNames (program: J.Program) : Map<string, Set<string>> =
             let acc = thisArg |> Option.map (walkExpr acc) |> Option.defaultValue acc
             args |> List.fold walkExpr acc
         | J.EBuiltinCall(_, args) -> args |> List.fold walkExpr acc
-        | J.EAwait e | J.EUnary(_, e) | J.ETypeOf e -> walkExpr acc e
-        | J.EYield e -> e |> Option.map (walkExpr acc) |> Option.defaultValue acc
-        | J.EYieldStar e -> walkExpr acc e
+        | J.EAwait(_, e) | J.EYieldStar(_, e) | J.EUnary(_, e) | J.ETypeOf e -> walkExpr acc e
+        | J.EYield(_, e) -> e |> Option.map (walkExpr acc) |> Option.defaultValue acc
         | J.EBinary(_, a, b) | J.EAssign(a, b) | J.EInstanceOf(a, b) | J.EIn(a, b) -> walkExpr (walkExpr acc a) b
         | J.EConditional(c, t, e) -> walkExpr (walkExpr (walkExpr acc c) t) e
         | J.ELiteral _ | J.EVar _ | J.EThis | J.EGlobalThis -> acc
@@ -1051,7 +897,7 @@ let rec formatOrigin = function
 let formatSafepoint sp =
     let stack = sp.EvalStack |> List.mapi (fun i o -> sprintf "eval[%d]=%s" i (formatOrigin o)) |> String.concat ","
     let control = sp.ControlStack |> List.mapi (fun i o -> sprintf "control[%d]=%s" i (formatOrigin o)) |> String.concat ","
-    sprintf "point=%d pending=%s resume=%s stack=[%s] control=[%s] shape=%s" sp.Id (formatOrigin sp.Pending) (formatOrigin sp.ResumeValue) stack control sp.Shape
+    sprintf "point=%d pending=%s resume=%s stack=[%s] control=[%s] shape=%s" sp.SiteId (formatOrigin sp.Pending) (formatOrigin sp.ResumeValue) stack control sp.Shape
 
 let formatAwaitSite site =
     sprintf "site=%d fn=%s fnOrdinal=%s ordinal=%d %s"

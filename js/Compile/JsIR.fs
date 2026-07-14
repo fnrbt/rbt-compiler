@@ -53,9 +53,12 @@ type Expr =
     | EDelete of baseExpr: Expr * key: PropertyKey
     | ECall of target: Expr * thisArg: Expr option * args: Expr list * kind: CallKind * isOptional: bool
     | EBuiltinCall of name: string * args: Expr list
-    | EAwait of Expr
-    | EYield of Expr option
-    | EYieldStar of Expr
+    /// Suspension points carry the identity stamped by JsAstToJsIR. The id is a
+    /// field on the node so it survives structural rewrites (pruning, lifting,
+    /// resume-continuation extraction). Nothing downstream re-derives it.
+    | EAwait of siteId: int * Expr
+    | EYield of siteId: int * Expr option
+    | EYieldStar of siteId: int * Expr
     | EUnary of Ast.UnaryOp * Expr
     | EBinary of Ast.BinOp * Expr * Expr
     | EConditional of Expr * Expr * Expr
@@ -71,6 +74,10 @@ and PropertyKey =
     | Private of int
 
 and FuncDef = {
+    /// Identity stamped by JsAstToJsIR. Dense, deterministic (same AST => same
+    /// ids), and stable across structural rewrites. 0 is the top-level program
+    /// body. Never re-derive function identity from names or reference tables.
+    FuncId: int
     Name: string option
     SelfBinding: string option
     Kind: FuncKind
@@ -125,6 +132,9 @@ type Program = {
     Body: Stmt list
 }
 
+/// Canonical FuncId of the top-level program body. Function stamping starts at 1.
+let [<Literal>] ProgramFuncId = 0
+
 module Analysis =
     let rec exprNodeCount (expr: Expr) =
         match expr with
@@ -156,14 +166,13 @@ module Analysis =
             + (args |> List.sumBy exprNodeCount)
         | EBuiltinCall(_, args) ->
             1 + (args |> List.sumBy exprNodeCount)
-        | EAwait inner
+        | EAwait(_, inner)
+        | EYieldStar(_, inner)
         | ETypeOf inner
         | EUnary(_, inner) ->
             1 + exprNodeCount inner
-        | EYield inner ->
+        | EYield(_, inner) ->
             1 + (inner |> Option.map exprNodeCount |> Option.defaultValue 0)
-        | EYieldStar inner ->
-            1 + exprNodeCount inner
         | EBinary(_, a, b)
         | EAssign(a, b)
         | EInstanceOf(a, b)
@@ -242,14 +251,13 @@ module Traversal =
             || (args |> List.exists (exprContainsFunction pred))
         | EBuiltinCall(_, args) ->
             args |> List.exists (exprContainsFunction pred)
-        | EAwait inner
+        | EAwait(_, inner)
+        | EYieldStar(_, inner)
         | EUnary(_, inner)
         | ETypeOf inner ->
             exprContainsFunction pred inner
-        | EYield inner ->
+        | EYield(_, inner) ->
             inner |> Option.exists (exprContainsFunction pred)
-        | EYieldStar inner ->
-            exprContainsFunction pred inner
         | EBinary(_, a, b)
         | EAssign(a, b)
         | EInstanceOf(a, b)
@@ -303,398 +311,269 @@ module Traversal =
     and stmtListContainsFunction pred stmts =
         stmts |> List.exists (stmtContainsFunction pred)
 
-    let rec exprContainsAwaitOrdinal ordinal next expr =
+    /// Does this subtree contain the suspension node stamped with `siteId`?
+    /// Identity is read straight off the node: no walk-order counting, no
+    /// ordinal threading. Nested function bodies are separate scopes, so a site
+    /// inside an `EFunction` is not "contained" by the enclosing function.
+    let rec exprContainsAwaitSite (siteId: int) (expr: Expr) =
         match expr with
-        | EAwait inner ->
-            let found, next = exprContainsAwaitOrdinal ordinal next inner
-            if found then
-                true, next
-            elif next = ordinal then
-                true, next + 1
-            else
-                false, next + 1
+        | EAwait(id, inner)
+        | EYieldStar(id, inner) ->
+            id = siteId || exprContainsAwaitSite siteId inner
+        | EYield(id, inner) ->
+            id = siteId || (inner |> Option.exists (exprContainsAwaitSite siteId))
         | EObject props ->
             props
-            |> List.fold (fun (found, next) (key, value) ->
-                if found then
-                    found, next
-                else
-                    let found, next =
-                        match key with
-                        | Computed keyExpr -> exprContainsAwaitOrdinal ordinal next keyExpr
-                        | _ -> false, next
-                    if found then found, next else exprContainsAwaitOrdinal ordinal next value)
-                (false, next)
+            |> List.exists (fun (key, value) ->
+                (match key with
+                 | Computed keyExpr -> exprContainsAwaitSite siteId keyExpr
+                 | _ -> false)
+                || exprContainsAwaitSite siteId value)
         | EArray items
         | ESequence items ->
-            items
-            |> List.fold (fun (found, next) item ->
-                if found then found, next else exprContainsAwaitOrdinal ordinal next item)
-                (false, next)
+            items |> List.exists (exprContainsAwaitSite siteId)
         | ERead(baseExpr, Computed key, _)
         | EDelete(baseExpr, Computed key) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next baseExpr
-            if found then found, next else exprContainsAwaitOrdinal ordinal next key
+            exprContainsAwaitSite siteId baseExpr || exprContainsAwaitSite siteId key
         | ERead(baseExpr, _, _)
         | EDelete(baseExpr, _) ->
-            exprContainsAwaitOrdinal ordinal next baseExpr
+            exprContainsAwaitSite siteId baseExpr
         | EWrite(baseExpr, Computed key, value, _) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next baseExpr
-            let found, next = if found then found, next else exprContainsAwaitOrdinal ordinal next key
-            if found then found, next else exprContainsAwaitOrdinal ordinal next value
+            exprContainsAwaitSite siteId baseExpr
+            || exprContainsAwaitSite siteId key
+            || exprContainsAwaitSite siteId value
         | EWrite(baseExpr, _, value, _) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next baseExpr
-            if found then found, next else exprContainsAwaitOrdinal ordinal next value
-        | ECall(ERead(baseExpr, Computed key, false), Some _, args, CallKind.Method, _) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next baseExpr
-            let found, next = if found then found, next else exprContainsAwaitOrdinal ordinal next key
-            if found then
-                found, next
-            else
-                args
-                |> List.fold (fun (found, next) arg ->
-                    if found then found, next else exprContainsAwaitOrdinal ordinal next arg)
-                    (false, next)
-        | ECall(ERead(baseExpr, _, false), Some _, args, CallKind.Method, _) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next baseExpr
-            if found then
-                found, next
-            else
-                args
-                |> List.fold (fun (found, next) arg ->
-                    if found then found, next else exprContainsAwaitOrdinal ordinal next arg)
-                    (false, next)
+            exprContainsAwaitSite siteId baseExpr || exprContainsAwaitSite siteId value
+        | ECall(ERead(baseExpr, key, false), Some _, args, CallKind.Method, _) ->
+            // The `this` argument aliases the receiver node; scan the receiver once.
+            exprContainsAwaitSite siteId baseExpr
+            || (match key with Computed keyExpr -> exprContainsAwaitSite siteId keyExpr | _ -> false)
+            || (args |> List.exists (exprContainsAwaitSite siteId))
         | ECall(targetExpr, thisArg, args, _, _) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next targetExpr
-            let found, next =
-                if found then
-                    found, next
-                else
-                    thisArg
-                    |> Option.map (exprContainsAwaitOrdinal ordinal next)
-                    |> Option.defaultValue (false, next)
-            if found then
-                found, next
-            else
-                args
-                |> List.fold (fun (found, next) arg ->
-                    if found then found, next else exprContainsAwaitOrdinal ordinal next arg)
-                    (false, next)
+            exprContainsAwaitSite siteId targetExpr
+            || (thisArg |> Option.exists (exprContainsAwaitSite siteId))
+            || (args |> List.exists (exprContainsAwaitSite siteId))
         | EBuiltinCall(_, args) ->
-            args
-            |> List.fold (fun (found, next) arg ->
-                if found then found, next else exprContainsAwaitOrdinal ordinal next arg)
-                (false, next)
-        | EYield inner ->
-            inner
-            |> Option.map (exprContainsAwaitOrdinal ordinal next)
-            |> Option.defaultValue (false, next)
-        | EYieldStar inner ->
-            exprContainsAwaitOrdinal ordinal next inner
+            args |> List.exists (exprContainsAwaitSite siteId)
         | EUnary(_, inner)
         | ETypeOf inner ->
-            exprContainsAwaitOrdinal ordinal next inner
+            exprContainsAwaitSite siteId inner
         | EBinary(_, a, b)
         | EAssign(a, b)
         | EInstanceOf(a, b)
         | EIn(a, b) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next a
-            if found then found, next else exprContainsAwaitOrdinal ordinal next b
+            exprContainsAwaitSite siteId a || exprContainsAwaitSite siteId b
         | EConditional(c, t, e) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next c
-            let found, next = if found then found, next else exprContainsAwaitOrdinal ordinal next t
-            if found then found, next else exprContainsAwaitOrdinal ordinal next e
+            exprContainsAwaitSite siteId c
+            || exprContainsAwaitSite siteId t
+            || exprContainsAwaitSite siteId e
         | EFunction _
         | ELiteral _
         | EVar _
         | EThis
-        | EGlobalThis ->
-            false, next
+        | EGlobalThis -> false
 
-    let rec stmtContainsAwaitOrdinal ordinal next stmt =
+    let rec stmtContainsAwaitSite (siteId: int) (stmt: Stmt) =
         match stmt with
         | SExpr expr
         | SThrow expr
         | SExportDefault expr ->
-            exprContainsAwaitOrdinal ordinal next expr
+            exprContainsAwaitSite siteId expr
         | SReturn value ->
-            value
-            |> Option.map (exprContainsAwaitOrdinal ordinal next)
-            |> Option.defaultValue (false, next)
+            value |> Option.exists (exprContainsAwaitSite siteId)
         | SVarDecl decls ->
-            decls
-            |> List.fold (fun (found, next) decl ->
-                if found then
-                    found, next
-                else
-                    decl.Value
-                    |> Option.map (exprContainsAwaitOrdinal ordinal next)
-                    |> Option.defaultValue (false, next))
-                (false, next)
+            decls |> List.exists (fun decl -> decl.Value |> Option.exists (exprContainsAwaitSite siteId))
         | SBlock body
         | SLabel(_, body)
         | SWith(_, body) ->
-            stmtListContainsAwaitOrdinal ordinal next body
+            stmtListContainsAwaitSite siteId body
         | SIf(cond, thn, els) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next cond
-            let found, next = if found then found, next else stmtListContainsAwaitOrdinal ordinal next thn
-            if found then
-                found, next
-            else
-                els
-                |> Option.map (stmtListContainsAwaitOrdinal ordinal next)
-                |> Option.defaultValue (false, next)
+            exprContainsAwaitSite siteId cond
+            || stmtListContainsAwaitSite siteId thn
+            || (els |> Option.exists (stmtListContainsAwaitSite siteId))
         | STry(body, catchClause, finallyBody) ->
-            let found, next = stmtListContainsAwaitOrdinal ordinal next body
-            let found, next =
-                if found then
-                    found, next
-                else
-                    catchClause
-                    |> Option.map (fun c -> stmtListContainsAwaitOrdinal ordinal next c.Body)
-                    |> Option.defaultValue (false, next)
-            if found then
-                found, next
-            else
-                finallyBody
-                |> Option.map (stmtListContainsAwaitOrdinal ordinal next)
-                |> Option.defaultValue (false, next)
+            stmtListContainsAwaitSite siteId body
+            || (catchClause |> Option.exists (fun c -> stmtListContainsAwaitSite siteId c.Body))
+            || (finallyBody |> Option.exists (stmtListContainsAwaitSite siteId))
         | SSwitch(expr, cases) ->
-            let found, next = exprContainsAwaitOrdinal ordinal next expr
-            if found then
-                found, next
-            else
-                cases
-                |> List.fold (fun (found, next) c ->
-                    if found then
-                        found, next
-                    else
-                        let found, next =
-                            c.Test
-                            |> Option.map (exprContainsAwaitOrdinal ordinal next)
-                            |> Option.defaultValue (false, next)
-                        if found then found, next else stmtListContainsAwaitOrdinal ordinal next c.Body)
-                    (false, next)
+            exprContainsAwaitSite siteId expr
+            || (cases
+                |> List.exists (fun c ->
+                    (c.Test |> Option.exists (exprContainsAwaitSite siteId))
+                    || stmtListContainsAwaitSite siteId c.Body))
         | SLoop(_, init, cond, step, body) ->
-            let found, next =
-                init
-                |> Option.map (stmtContainsAwaitOrdinal ordinal next)
-                |> Option.defaultValue (false, next)
-            let found, next =
-                if found then
-                    found, next
-                else
-                    cond
-                    |> Option.map (exprContainsAwaitOrdinal ordinal next)
-                    |> Option.defaultValue (false, next)
-            let found, next = if found then found, next else stmtListContainsAwaitOrdinal ordinal next body
-            if found then
-                found, next
-            else
-                step
-                |> Option.map (exprContainsAwaitOrdinal ordinal next)
-                |> Option.defaultValue (false, next)
+            (init |> Option.exists (stmtContainsAwaitSite siteId))
+            || (cond |> Option.exists (exprContainsAwaitSite siteId))
+            || stmtListContainsAwaitSite siteId body
+            || (step |> Option.exists (exprContainsAwaitSite siteId))
         | SFunctionDecl _
         | SBreak _
         | SContinue _
         | SExportNamed _ ->
-            false, next
+            false
 
-    and stmtListContainsAwaitOrdinal ordinal next stmts =
-        stmts
-        |> List.fold (fun (found, next) stmt ->
-            if found then found, next else stmtContainsAwaitOrdinal ordinal next stmt)
-            (false, next)
+    and stmtListContainsAwaitSite (siteId: int) (stmts: Stmt list) =
+        stmts |> List.exists (stmtContainsAwaitSite siteId)
 
-    let rec private mapFirstExprChildContainingAwaitOrdinal ordinal next mapChild expr =
-        let tryMap childStart child =
-            let found, nextAfter = exprContainsAwaitOrdinal ordinal childStart child
-            if found then
-                Some(mapChild childStart child, nextAfter)
-            else
-                None
+    let rec private mapFirstExprChildContainingAwaitSite siteId mapChild expr =
+        let tryMap child =
+            if exprContainsAwaitSite siteId child then Some(mapChild child) else None
 
         let mapList items =
-            let rec loop prefix next remaining =
+            let rec loop prefix remaining =
                 match remaining with
                 | [] -> List.rev prefix
                 | item :: tail ->
-                    match tryMap next item with
-                    | Some(mapped, _) -> (List.rev prefix) @ (mapped :: tail)
-                    | None ->
-                        let _, next = exprContainsAwaitOrdinal ordinal next item
-                        loop (item :: prefix) next tail
-            loop [] next items
+                    match tryMap item with
+                    | Some mapped -> (List.rev prefix) @ (mapped :: tail)
+                    | None -> loop (item :: prefix) tail
+            loop [] items
 
         let mapPropList props =
-            let rec loop prefix next remaining =
+            let rec loop prefix remaining =
                 match remaining with
                 | [] -> List.rev prefix
                 | (key, value) :: tail ->
-                    match key with
-                    | Computed keyExpr ->
-                        match tryMap next keyExpr with
-                        | Some(mapped, _) -> (List.rev prefix) @ ((Computed mapped, value) :: tail)
-                        | None ->
-                            let _, next = exprContainsAwaitOrdinal ordinal next keyExpr
-                            match tryMap next value with
-                            | Some(mapped, _) -> (List.rev prefix) @ ((key, mapped) :: tail)
-                            | None ->
-                                let _, next = exprContainsAwaitOrdinal ordinal next value
-                                loop ((key, value) :: prefix) next tail
-                    | _ ->
-                        match tryMap next value with
-                        | Some(mapped, _) -> (List.rev prefix) @ ((key, mapped) :: tail)
-                        | None ->
-                            let _, next = exprContainsAwaitOrdinal ordinal next value
-                            loop ((key, value) :: prefix) next tail
-            loop [] next props
+                    let mappedKey =
+                        match key with
+                        | Computed keyExpr -> tryMap keyExpr |> Option.map (fun mapped -> Computed mapped, value)
+                        | _ -> None
+                    match mappedKey with
+                    | Some entry -> (List.rev prefix) @ (entry :: tail)
+                    | None ->
+                        match tryMap value with
+                        | Some mapped -> (List.rev prefix) @ ((key, mapped) :: tail)
+                        | None -> loop ((key, value) :: prefix) tail
+            loop [] props
 
         match expr with
         | EObject props -> EObject(mapPropList props)
         | EArray items -> EArray(mapList items)
         | ESequence items -> ESequence(mapList items)
         | ERead(baseExpr, Computed key, opt) ->
-            match tryMap next baseExpr with
-            | Some(mapped, _) -> ERead(mapped, Computed key, opt)
+            match tryMap baseExpr with
+            | Some mapped -> ERead(mapped, Computed key, opt)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next baseExpr
-                match tryMap next key with
-                | Some(mapped, _) -> ERead(baseExpr, Computed mapped, opt)
+                match tryMap key with
+                | Some mapped -> ERead(baseExpr, Computed mapped, opt)
                 | None -> expr
         | ERead(baseExpr, key, opt) ->
-            match tryMap next baseExpr with
-            | Some(mapped, _) -> ERead(mapped, key, opt)
+            match tryMap baseExpr with
+            | Some mapped -> ERead(mapped, key, opt)
             | None -> expr
         | EDelete(baseExpr, Computed key) ->
-            match tryMap next baseExpr with
-            | Some(mapped, _) -> EDelete(mapped, Computed key)
+            match tryMap baseExpr with
+            | Some mapped -> EDelete(mapped, Computed key)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next baseExpr
-                match tryMap next key with
-                | Some(mapped, _) -> EDelete(baseExpr, Computed mapped)
+                match tryMap key with
+                | Some mapped -> EDelete(baseExpr, Computed mapped)
                 | None -> expr
         | EDelete(baseExpr, key) ->
-            match tryMap next baseExpr with
-            | Some(mapped, _) -> EDelete(mapped, key)
+            match tryMap baseExpr with
+            | Some mapped -> EDelete(mapped, key)
             | None -> expr
         | EWrite(baseExpr, Computed key, value, strict) ->
-            match tryMap next baseExpr with
-            | Some(mapped, _) -> EWrite(mapped, Computed key, value, strict)
+            match tryMap baseExpr with
+            | Some mapped -> EWrite(mapped, Computed key, value, strict)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next baseExpr
-                match tryMap next key with
-                | Some(mapped, _) -> EWrite(baseExpr, Computed mapped, value, strict)
+                match tryMap key with
+                | Some mapped -> EWrite(baseExpr, Computed mapped, value, strict)
                 | None ->
-                    let _, next = exprContainsAwaitOrdinal ordinal next key
-                    match tryMap next value with
-                    | Some(mapped, _) -> EWrite(baseExpr, Computed key, mapped, strict)
+                    match tryMap value with
+                    | Some mapped -> EWrite(baseExpr, Computed key, mapped, strict)
                     | None -> expr
         | EWrite(baseExpr, key, value, strict) ->
-            match tryMap next baseExpr with
-            | Some(mapped, _) -> EWrite(mapped, key, value, strict)
+            match tryMap baseExpr with
+            | Some mapped -> EWrite(mapped, key, value, strict)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next baseExpr
-                match tryMap next value with
-                | Some(mapped, _) -> EWrite(baseExpr, key, mapped, strict)
+                match tryMap value with
+                | Some mapped -> EWrite(baseExpr, key, mapped, strict)
                 | None -> expr
         | ECall(ERead(baseExpr, Computed key, false), Some thisArg, args, CallKind.Method, opt) ->
-            match tryMap next baseExpr with
-            | Some(mapped, _) -> ECall(ERead(mapped, Computed key, false), Some thisArg, args, CallKind.Method, opt)
+            match tryMap baseExpr with
+            | Some mapped -> ECall(ERead(mapped, Computed key, false), Some thisArg, args, CallKind.Method, opt)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next baseExpr
-                match tryMap next key with
-                | Some(mapped, _) -> ECall(ERead(baseExpr, Computed mapped, false), Some thisArg, args, CallKind.Method, opt)
+                match tryMap key with
+                | Some mapped -> ECall(ERead(baseExpr, Computed mapped, false), Some thisArg, args, CallKind.Method, opt)
                 | None ->
-                    let _, next = exprContainsAwaitOrdinal ordinal next key
-                    ECall(ERead(baseExpr, Computed key, false), Some thisArg, mapListWithStart ordinal next mapChild args, CallKind.Method, opt)
+                    ECall(ERead(baseExpr, Computed key, false), Some thisArg, mapList args, CallKind.Method, opt)
         | ECall(ERead(baseExpr, key, false), Some thisArg, args, CallKind.Method, opt) ->
-            match tryMap next baseExpr with
-            | Some(mapped, _) -> ECall(ERead(mapped, key, false), Some thisArg, args, CallKind.Method, opt)
+            match tryMap baseExpr with
+            | Some mapped -> ECall(ERead(mapped, key, false), Some thisArg, args, CallKind.Method, opt)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next baseExpr
-                ECall(ERead(baseExpr, key, false), Some thisArg, mapListWithStart ordinal next mapChild args, CallKind.Method, opt)
+                ECall(ERead(baseExpr, key, false), Some thisArg, mapList args, CallKind.Method, opt)
         | ECall(targetExpr, thisArg, args, kind, opt) ->
-            match tryMap next targetExpr with
-            | Some(mapped, _) -> ECall(mapped, thisArg, args, kind, opt)
+            match tryMap targetExpr with
+            | Some mapped -> ECall(mapped, thisArg, args, kind, opt)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next targetExpr
                 match thisArg with
                 | Some thisExpr ->
-                    match tryMap next thisExpr with
-                    | Some(mapped, _) -> ECall(targetExpr, Some mapped, args, kind, opt)
-                    | None ->
-                        let _, next = exprContainsAwaitOrdinal ordinal next thisExpr
-                        ECall(targetExpr, thisArg, mapListWithStart ordinal next mapChild args, kind, opt)
+                    match tryMap thisExpr with
+                    | Some mapped -> ECall(targetExpr, Some mapped, args, kind, opt)
+                    | None -> ECall(targetExpr, thisArg, mapList args, kind, opt)
                 | None ->
-                    ECall(targetExpr, thisArg, mapListWithStart ordinal next mapChild args, kind, opt)
+                    ECall(targetExpr, thisArg, mapList args, kind, opt)
         | EBuiltinCall(name, args) -> EBuiltinCall(name, mapList args)
-        | EAwait inner ->
-            match tryMap next inner with
-            | Some(mapped, _) -> EAwait mapped
+        | EAwait(id, inner) ->
+            match tryMap inner with
+            | Some mapped -> EAwait(id, mapped)
             | None -> expr
-        | EYield inner ->
+        | EYield(id, inner) ->
             match inner with
             | Some value ->
-                match tryMap next value with
-                | Some(mapped, _) -> EYield(Some mapped)
+                match tryMap value with
+                | Some mapped -> EYield(id, Some mapped)
                 | None -> expr
             | None -> expr
-        | EYieldStar inner ->
-            match tryMap next inner with
-            | Some(mapped, _) -> EYieldStar mapped
+        | EYieldStar(id, inner) ->
+            match tryMap inner with
+            | Some mapped -> EYieldStar(id, mapped)
             | None -> expr
         | EUnary(op, inner) ->
-            match tryMap next inner with
-            | Some(mapped, _) -> EUnary(op, mapped)
+            match tryMap inner with
+            | Some mapped -> EUnary(op, mapped)
             | None -> expr
         | ETypeOf inner ->
-            match tryMap next inner with
-            | Some(mapped, _) -> ETypeOf mapped
+            match tryMap inner with
+            | Some mapped -> ETypeOf mapped
             | None -> expr
         | EBinary(op, a, b) ->
-            match tryMap next a with
-            | Some(mapped, _) -> EBinary(op, mapped, b)
+            match tryMap a with
+            | Some mapped -> EBinary(op, mapped, b)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next a
-                match tryMap next b with
-                | Some(mapped, _) -> EBinary(op, a, mapped)
+                match tryMap b with
+                | Some mapped -> EBinary(op, a, mapped)
                 | None -> expr
         | EAssign(a, b) ->
-            match tryMap next a with
-            | Some(mapped, _) -> EAssign(mapped, b)
+            match tryMap a with
+            | Some mapped -> EAssign(mapped, b)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next a
-                match tryMap next b with
-                | Some(mapped, _) -> EAssign(a, mapped)
+                match tryMap b with
+                | Some mapped -> EAssign(a, mapped)
                 | None -> expr
         | EInstanceOf(a, b) ->
-            match tryMap next a with
-            | Some(mapped, _) -> EInstanceOf(mapped, b)
+            match tryMap a with
+            | Some mapped -> EInstanceOf(mapped, b)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next a
-                match tryMap next b with
-                | Some(mapped, _) -> EInstanceOf(a, mapped)
+                match tryMap b with
+                | Some mapped -> EInstanceOf(a, mapped)
                 | None -> expr
         | EIn(a, b) ->
-            match tryMap next a with
-            | Some(mapped, _) -> EIn(mapped, b)
+            match tryMap a with
+            | Some mapped -> EIn(mapped, b)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next a
-                match tryMap next b with
-                | Some(mapped, _) -> EIn(a, mapped)
+                match tryMap b with
+                | Some mapped -> EIn(a, mapped)
                 | None -> expr
         | EConditional(c, t, e) ->
-            match tryMap next c with
-            | Some(mapped, _) -> EConditional(mapped, t, e)
+            match tryMap c with
+            | Some mapped -> EConditional(mapped, t, e)
             | None ->
-                let _, next = exprContainsAwaitOrdinal ordinal next c
-                match tryMap next t with
-                | Some(mapped, _) -> EConditional(c, mapped, e)
+                match tryMap t with
+                | Some mapped -> EConditional(c, mapped, e)
                 | None ->
-                    let _, next = exprContainsAwaitOrdinal ordinal next t
-                    match tryMap next e with
-                    | Some(mapped, _) -> EConditional(c, t, mapped)
+                    match tryMap e with
+                    | Some mapped -> EConditional(c, t, mapped)
                     | None -> expr
         | EFunction _
         | ELiteral _
@@ -703,39 +582,27 @@ module Traversal =
         | EGlobalThis ->
             expr
 
-    and private mapListWithStart ordinal next mapChild items =
-        let rec loop prefix next remaining =
-            match remaining with
-            | [] -> List.rev prefix
-            | item :: tail ->
-                let found, nextAfter = exprContainsAwaitOrdinal ordinal next item
-                if found then
-                    (List.rev prefix) @ (mapChild next item :: tail)
-                else
-                    loop (item :: prefix) nextAfter tail
-        loop [] next items
-
-    let rec sliceSequencePrefixAtAwaitOrdinal ordinal next expr =
+    /// Drop the already-evaluated prefix of a comma sequence, keeping the
+    /// suffix from the suspension node `siteId` onwards.
+    let rec sliceSequencePrefixAtAwaitSite siteId expr =
         match expr with
         | ESequence items ->
-            let rec loop next prefix remaining =
+            let rec loop prefix remaining =
                 match remaining with
                 | [] -> List.rev prefix
                 | item :: tail ->
-                    let found, next' = exprContainsAwaitOrdinal ordinal next item
-                    if found then
-                        (List.rev prefix) @ ((sliceSequencePrefixAtAwaitOrdinal ordinal next item) :: tail)
+                    if exprContainsAwaitSite siteId item then
+                        (List.rev prefix) @ ((sliceSequencePrefixAtAwaitSite siteId item) :: tail)
                     else
-                        loop next' prefix tail
-            match loop next [] items with
+                        loop prefix tail
+            match loop [] items with
             | [] -> undefinedExpr
             | [single] -> single
             | kept -> ESequence kept
-        | EAwait inner ->
-            let found, _ = exprContainsAwaitOrdinal ordinal next inner
-            if found then EAwait(sliceSequencePrefixAtAwaitOrdinal ordinal next inner) else expr
+        | EAwait(id, inner) ->
+            if exprContainsAwaitSite siteId inner then EAwait(id, sliceSequencePrefixAtAwaitSite siteId inner) else expr
         | _ ->
-            mapFirstExprChildContainingAwaitOrdinal ordinal next (fun childStart child -> sliceSequencePrefixAtAwaitOrdinal ordinal childStart child) expr
+            mapFirstExprChildContainingAwaitSite siteId (sliceSequencePrefixAtAwaitSite siteId) expr
 
 module Pretty =
     let private propKey = function
@@ -759,9 +626,9 @@ module Pretty =
             | EDelete(baseExpr, key) -> sprintf "Delete(%s%s)" (exprShape (depth - 1) baseExpr) (propKey key)
             | ECall(target, _, args, kind, opt) -> sprintf "Call(%A,%b,%s,%d)" kind opt (exprShape (depth - 1) target) args.Length
             | EBuiltinCall(name, args) -> sprintf "Builtin(%s,%d)" name args.Length
-            | EAwait inner -> sprintf "Await(%s)" (exprShape (depth - 1) inner)
-            | EYield inner -> sprintf "Yield(%s)" (inner |> Option.map (exprShape (depth - 1)) |> Option.defaultValue "None")
-            | EYieldStar inner -> sprintf "YieldStar(%s)" (exprShape (depth - 1) inner)
+            | EAwait(id, inner) -> sprintf "Await#%d(%s)" id (exprShape (depth - 1) inner)
+            | EYield(id, inner) -> sprintf "Yield#%d(%s)" id (inner |> Option.map (exprShape (depth - 1)) |> Option.defaultValue "None")
+            | EYieldStar(id, inner) -> sprintf "YieldStar#%d(%s)" id (exprShape (depth - 1) inner)
             | EUnary(_, inner) -> sprintf "Unary(%s)" (exprShape (depth - 1) inner)
             | EBinary(_, a, b) -> sprintf "Binary(%s,%s)" (exprShape (depth - 1) a) (exprShape (depth - 1) b)
             | EConditional(c, t, e) -> sprintf "Cond(%s,%s,%s)" (exprShape (depth - 1) c) (exprShape (depth - 1) t) (exprShape (depth - 1) e)

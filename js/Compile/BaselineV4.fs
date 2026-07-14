@@ -117,6 +117,9 @@ type private ThreadedEmitter = {
     FunctionName: string
     FunctionIndex: int option
     Parameters: string list
+    /// Canonical frame slot order, in JsIR declaration order (never name-sorted).
+    SnapshotLocals: string list
+    SnapshotCaptures: string list
     RestFrameReadNames: Set<string>
     IsAsyncFunction: bool
     OnFunctionCompiled: (int -> FuncDef -> bool -> unit) option
@@ -626,8 +629,9 @@ let private exprEmitNodeKind expr =
     | ECall(_, _, _, kind, _) -> sprintf "expr.call.%s" (callKindName kind)
     | EBuiltinCall(name, _) -> sprintf "expr.builtin.%s" name
     | EAwait _ -> "expr.await"
-    | EYield None -> "expr.yield.none"
-    | EYield(Some _) -> "expr.yield.value"
+    | EYield(_, None) -> "expr.yield.none"
+    | EYield(_, Some _) -> "expr.yield.value"
+    | EYieldStar _ -> "expr.yieldstar"
     | EUnary(op, _) -> sprintf "expr.unary.%A" op
     | EBinary(op, _, _) -> sprintf "expr.binary.%A" op
     | EConditional _ -> "expr.conditional"
@@ -1305,8 +1309,9 @@ let rec private exprRefs (expr: Expr) =
             for arg in args do yield! exprRefs arg
         | EBuiltinCall(_, args) ->
             for arg in args do yield! exprRefs arg
-        | EAwait inner
-        | EYield(Some inner)
+        | EAwait(_, inner)
+        | EYield(_, Some inner)
+        | EYieldStar(_, inner)
         | EUnary(_, inner)
         | ETypeOf inner -> yield! exprRefs inner
         | EBinary(_, a, b)
@@ -1322,7 +1327,7 @@ let rec private exprRefs (expr: Expr) =
         | ELiteral _
         | EThis
         | EGlobalThis
-        | EYield None -> ()
+        | EYield(_, None) -> ()
     }
 
 let rec private stmtRefs (stmt: Stmt) =
@@ -1526,8 +1531,9 @@ let private computeRestFrameReadNames (fn: FuncDef) =
                 (thisArg |> Option.exists mentionsCandidate) ||
                 List.exists mentionsCandidate args
             | EBuiltinCall(_, args) -> List.exists mentionsCandidate args
-            | EAwait inner
-            | EYield(Some inner)
+            | EAwait(_, inner)
+            | EYield(_, Some inner)
+            | EYieldStar(_, inner)
             | EUnary(_, inner)
             | ETypeOf inner -> mentionsCandidate inner
             | EBinary(_, a, b)
@@ -1539,7 +1545,7 @@ let private computeRestFrameReadNames (fn: FuncDef) =
             | ELiteral _
             | EThis
             | EGlobalThis
-            | EYield None -> false
+            | EYield(_, None) -> false
 
         let rec validateExpr expr =
             if isAllowedRestRead expr then true
@@ -1568,8 +1574,9 @@ let private computeRestFrameReadNames (fn: FuncDef) =
                     (thisArg |> Option.forall validateExpr) &&
                     List.forall validateExpr args
                 | EBuiltinCall(_, args) -> List.forall validateExpr args
-                | EAwait inner
-                | EYield(Some inner)
+                | EAwait(_, inner)
+                | EYield(_, Some inner)
+                | EYieldStar(_, inner)
                 | EUnary(_, inner)
                 | ETypeOf inner -> validateExpr inner
                 | EBinary(_, a, b)
@@ -1582,7 +1589,7 @@ let private computeRestFrameReadNames (fn: FuncDef) =
                 | ELiteral _
                 | EThis
                 | EGlobalThis
-                | EYield None -> true
+                | EYield(_, None) -> true
 
         let validateDecl decl =
             if Set.contains decl.Name candidates then
@@ -1681,8 +1688,9 @@ let rec private addExprChildRefs (refs: ResizeArray<FunctionChildRef>) (expr: Ex
         for arg in args do addExprChildRefs refs arg
     | EBuiltinCall(_, args) ->
         for arg in args do addExprChildRefs refs arg
-    | EAwait inner
-    | EYield(Some inner)
+    | EAwait(_, inner)
+    | EYield(_, Some inner)
+    | EYieldStar(_, inner)
     | EUnary(_, inner)
     | ETypeOf inner ->
         addExprChildRefs refs inner
@@ -1700,7 +1708,7 @@ let rec private addExprChildRefs (refs: ResizeArray<FunctionChildRef>) (expr: Ex
     | EVar _
     | EThis
     | EGlobalThis
-    | EYield None -> ()
+    | EYield(_, None) -> ()
 
 and private addStmtChildRefs (refs: ResizeArray<FunctionChildRef>) (stmt: Stmt) =
     match stmt with
@@ -1829,8 +1837,9 @@ let rec private collectEscapingFunctionRefsExpr (acc: Set<string>) (expr: Expr) 
         List.fold collectEscapingFunctionRefsExpr acc args
     | EBuiltinCall(_, args) ->
         List.fold collectEscapingFunctionRefsExpr acc args
-    | EAwait inner
-    | EYield(Some inner)
+    | EAwait(_, inner)
+    | EYield(_, Some inner)
+    | EYieldStar(_, inner)
     | EUnary(_, inner)
     | ETypeOf inner ->
         collectEscapingFunctionRefsExpr acc inner
@@ -1847,7 +1856,7 @@ let rec private collectEscapingFunctionRefsExpr (acc: Set<string>) (expr: Expr) 
     | ELiteral _
     | EThis
     | EGlobalThis
-    | EYield None ->
+    | EYield(_, None) ->
         acc
 
 let rec private collectEscapingFunctionRefsStmt (acc: Set<string>) (stmt: Stmt) =
@@ -1932,8 +1941,9 @@ let rec private exprHasChildFunction (expr: Expr) =
         || List.exists exprHasChildFunction args
     | EBuiltinCall(_, args) ->
         List.exists exprHasChildFunction args
-    | EAwait inner
-    | EYield(Some inner)
+    | EAwait(_, inner)
+    | EYield(_, Some inner)
+    | EYieldStar(_, inner)
     | EUnary(_, inner)
     | ETypeOf inner ->
         exprHasChildFunction inner
@@ -1948,7 +1958,7 @@ let rec private exprHasChildFunction (expr: Expr) =
     | EVar _
     | EThis
     | EGlobalThis
-    | EYield None -> false
+    | EYield(_, None) -> false
 
 let rec private stmtHasChildFunction (stmt: Stmt) =
     match stmt with
@@ -2060,8 +2070,9 @@ let rec private collectLayoutExprInfo
         for arg in args do collectLayoutExprInfo childFns refs arg
     | EBuiltinCall(_, args) ->
         for arg in args do collectLayoutExprInfo childFns refs arg
-    | EAwait inner
-    | EYield(Some inner)
+    | EAwait(_, inner)
+    | EYield(_, Some inner)
+    | EYieldStar(_, inner)
     | EUnary(_, inner)
     | ETypeOf inner ->
         collectLayoutExprInfo childFns refs inner
@@ -2078,7 +2089,7 @@ let rec private collectLayoutExprInfo
     | ELiteral _
     | EThis
     | EGlobalThis
-    | EYield None -> ()
+    | EYield(_, None) -> ()
 
 and private collectLayoutStmtInfo
     (childFns: ResizeArray<FuncDef>)
@@ -2185,6 +2196,47 @@ let rec private collectDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
         | Some stmt -> collectDeclsInto decls stmt
         | None -> ()
         for stmt in body do collectDeclsInto decls stmt
+    | _ -> ()
+
+/// The same names `collectDeclsInto` collects, in JsIR declaration order.
+/// Frame slot order comes from the IR; nothing sorts or prefix-matches names.
+let rec private collectDeclOrderInto (order: ResizeArray<string>) (seen: HashSet<string>) (stmt: Stmt) =
+    let add (name: string) =
+        if seen.Add name then order.Add name
+    match stmt with
+    | SVarDecl vars ->
+        for decl in vars do add decl.Name
+    | SFunctionDecl(name, _) ->
+        add name
+    | SBlock body
+    | SLabel(_, body)
+    | SWith(_, body) ->
+        for stmt in body do collectDeclOrderInto order seen stmt
+    | SIf(_, thn, els) ->
+        for stmt in thn do collectDeclOrderInto order seen stmt
+        match els with
+        | Some body -> for stmt in body do collectDeclOrderInto order seen stmt
+        | None -> ()
+    | STry(body, catchClause, finallyBody) ->
+        for stmt in body do collectDeclOrderInto order seen stmt
+        match catchClause with
+        | Some c ->
+            match c.Binding with
+            | Some name -> add name
+            | None -> ()
+            for stmt in c.Body do collectDeclOrderInto order seen stmt
+        | None -> ()
+        match finallyBody with
+        | Some body -> for stmt in body do collectDeclOrderInto order seen stmt
+        | None -> ()
+    | SSwitch(_, cases) ->
+        for case in cases do
+            for stmt in case.Body do collectDeclOrderInto order seen stmt
+    | SLoop(_, init, _, _, body) ->
+        match init with
+        | Some stmt -> collectDeclOrderInto order seen stmt
+        | None -> ()
+        for stmt in body do collectDeclOrderInto order seen stmt
     | _ -> ()
 
 let rec private collectVarDeclsInto (decls: HashSet<string>) (stmt: Stmt) =
@@ -2414,9 +2466,10 @@ let rec private exprValueStackSlots (expr: Expr) =
         max 1 (cumulativeMax 0 args)
     | EUnary(_, inner)
     | ETypeOf inner
-    | EAwait inner ->
+    | EAwait(_, inner)
+    | EYieldStar(_, inner) ->
         exprValueStackSlots inner
-    | EYield inner ->
+    | EYield(_, inner) ->
         inner |> Option.map exprValueStackSlots |> Option.defaultValue 1
     | EBinary((Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce), a, b) ->
         max (exprValueStackSlots a) (exprValueStackSlots b)
@@ -9338,21 +9391,40 @@ let private emitLoadBindingToRax emitter name =
     | Global ->
         emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
 
-let private sortedSnapshotLocalNames (emitter: ThreadedEmitter) =
-    emitter.Layout.Locals
-    |> Seq.filter (fun name -> not (name.StartsWith("$b4$", StringComparison.Ordinal)))
-    |> Seq.sort
-    |> Seq.toList
+/// Canonical frame slot order for a function's locals: JsIR declaration order
+/// (self binding, parameters, rest, then bindings as declared). Both tiers agree
+/// because the IR — not an alphabetical sort of names — defines the order.
+let private declarationOrderedLocalNames (layout: FunctionLayout) (selfBinding: string option) (parameters: string list) (restParameter: string option) (body: Stmt list) =
+    let seen = newNameHashSet()
+    let ordered = ResizeArray<string>()
+    let add name =
+        if layout.Locals.Contains name && seen.Add name then ordered.Add name
+    selfBinding |> Option.iter add
+    for name in parameters do add name
+    restParameter |> Option.iter add
+    let declOrder = ResizeArray<string>()
+    let declSeen = newNameHashSet()
+    for stmt in body do collectDeclOrderInto declOrder declSeen stmt
+    for name in declOrder do add name
+    // Set-preserving safety net: any layout local the IR walk did not surface
+    // still gets a slot rather than silently vanishing from the frame.
+    for name in layout.Locals do add name
+    List.ofSeq ordered
 
-let private sortedSnapshotCaptureNames (emitter: ThreadedEmitter) =
-    emitter.Layout.Bindings
-    |> Seq.choose (fun kv ->
-        match kv.Value with
-        | ParentEnv _ -> Some kv.Key
-        | _ -> None)
-    |> Seq.distinct
-    |> Seq.sort
-    |> Seq.toList
+/// Canonical frame slot order for a function's captures: first-reference order in
+/// the function's own JsIR body, which is the same order the layout resolves
+/// parent-env bindings in.
+let private referenceOrderedCaptureNames (layout: FunctionLayout) (body: Stmt list) =
+    let seen = newNameHashSet()
+    let ordered = ResizeArray<string>()
+    let add name =
+        match layout.Bindings.TryGetValue name with
+        | true, ParentEnv _ -> if seen.Add name then ordered.Add name
+        | _ -> ()
+    for stmt in body do
+        for name in stmtRefs stmt do add name
+    for KeyValue(name, _) in layout.Bindings do add name
+    List.ofSeq ordered
 
 let private emitLoadFrameOriginToRdx (emitter: ThreadedEmitter) origin =
     let rec load origin =
@@ -9388,7 +9460,7 @@ let private emitLoadFrameOriginToRdx (emitter: ThreadedEmitter) origin =
                 emitLoadBindingToRax emitter name
                 emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
         | Js.IR.FrameState.FrameCapture idx ->
-            match sortedSnapshotCaptureNames emitter |> List.tryItem idx with
+            match emitter.SnapshotCaptures |> List.tryItem idx with
             | Some name ->
                 emitLoadBindingToRax emitter name
                 emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
@@ -9466,7 +9538,7 @@ let private emitStoreRaxToBinding emitter name =
     | Global -> ()
 
 let private emitInitializeStackLocalsInline emitter =
-    for name in sortedSnapshotLocalNames emitter do
+    for name in emitter.SnapshotLocals do
         match bindingRef emitter name with
         | StackLocal ->
             emitThreadedCall emitter (getInitLocalUndefinedWord emitter.Jit)
@@ -10108,95 +10180,6 @@ let private emitArraySetFromRdx emitter arrayTemp index =
     emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi index)))
     emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "arr_set")
 
-let private emitBuildAwaitOsrSnapshot emitter osrPointId awaitedTemp snapshotTemp =
-    let localsTemp = "$b4$osr_locals"
-    let argsTemp = "$b4$osr_args"
-    let controlTemp = "$b4$osr_control"
-    let evalTemp = "$b4$osr_eval"
-    let capturesTemp = "$b4$osr_captures"
-    let outerPromiseTemp = "$b4$osr_outer_promise"
-    let localNames = sortedSnapshotLocalNames emitter
-    let captureNames = sortedSnapshotCaptureNames emitter
-    let pointInfo = Js.Compile.BaselineOsr.tryGetOsrPointInfo osrPointId
-    let canonicalEvalStack = pointInfo |> Option.map (fun p -> p.CanonicalEvalStack) |> Option.defaultValue []
-    let canonicalControlStack = pointInfo |> Option.map (fun p -> p.CanonicalControlStack) |> Option.defaultValue []
-    let pendingOrigin = pointInfo |> Option.bind (fun p -> p.CanonicalPending)
-
-    emitAllocArrayToTemp emitter localsTemp localNames.Length
-    for i, name in List.indexed localNames do
-        emitLoadBindingToRax emitter name
-        emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-        emitArraySetFromRdx emitter localsTemp i
-
-    emitAllocArrayToTemp emitter argsTemp emitter.Parameters.Length
-    for i, name in List.indexed emitter.Parameters do
-        emitLoadBindingToRax emitter name
-        emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-        emitArraySetFromRdx emitter argsTemp i
-
-    let controlDepth = max 2 canonicalControlStack.Length
-    emitAllocArrayToTemp emitter controlTemp controlDepth
-    for i = 0 to controlDepth - 1 do
-        match canonicalControlStack |> List.tryItem i with
-        | Some origin -> emitLoadFrameOriginToRdx emitter origin
-        | None -> emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-        emitArraySetFromRdx emitter controlTemp i
-
-    let evalDepth = pointInfo |> Option.map (fun p -> p.EvalStackDepth) |> Option.defaultValue canonicalEvalStack.Length
-    Js.Compile.BaselineOsr.updateOsrPointEvalDepth osrPointId evalDepth
-    emitAllocArrayToTemp emitter evalTemp evalDepth
-    for i = 0 to evalDepth - 1 do
-        let origin = canonicalEvalStack |> List.tryItem i |> Option.defaultValue (Js.IR.FrameState.FrameEval i)
-        if pendingOrigin = Some origin then
-            emitLoadTempToRegInline emitter awaitedTemp Reg.RDX
-        else
-            emitLoadFrameOriginToRdx emitter origin
-        emitArraySetFromRdx emitter evalTemp i
-
-    emitAllocArrayToTemp emitter capturesTemp captureNames.Length
-    for i, name in List.indexed captureNames do
-        emitLoadBindingToRax emitter name
-        emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-        emitArraySetFromRdx emitter capturesTemp i
-
-    emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-    emitStoreRaxToTempInline emitter outerPromiseTemp
-
-    emitAllocArrayToTemp emitter snapshotTemp 12
-
-    let setSnapshotSlotFromTemp index valueTemp =
-        emitLoadTempToRegInline emitter snapshotTemp Reg.RDI
-        emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi index)))
-        emitLoadTempToRegInline emitter valueTemp Reg.RDX
-        emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "arr_set")
-
-    let setSnapshotSlotFromRdx index emitValue =
-        emitLoadTempToRegInline emitter snapshotTemp Reg.RDI
-        emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi index)))
-        emitValue()
-        emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "arr_set")
-
-    setSnapshotSlotFromRdx 0 (fun () -> emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi osrPointId))))
-    setSnapshotSlotFromRdx 1 (fun () -> emitLoadTempToRegInline emitter awaitedTemp Reg.RDX)
-    setSnapshotSlotFromRdx 2 (fun () -> emitLoadCurrentThisInline emitter; emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX))
-    setSnapshotSlotFromRdx 3 (fun () ->
-        if emitter.FunctionIndex.IsSome then
-            emitter.Buffer.Emit(movRegMemDisp8 Reg.RDX Reg.RBP 24y)
-            emitter.Buffer.Emit(X64.shlImm Reg.RDX 3)
-            emitter.Buffer.Emit(X64.orImm32 Reg.RDX 1)
-        else
-            emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi 0))))
-    setSnapshotSlotFromTemp 4 localsTemp
-    setSnapshotSlotFromRdx 5 (fun () ->
-        let ftIdx = emitter.FunctionIndex |> Option.defaultValue -1
-        emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi ftIdx))))
-    setSnapshotSlotFromTemp 6 argsTemp
-    setSnapshotSlotFromTemp 7 controlTemp
-    setSnapshotSlotFromTemp 8 evalTemp
-    setSnapshotSlotFromTemp 9 capturesTemp
-    setSnapshotSlotFromTemp 10 outerPromiseTemp
-    setSnapshotSlotFromRdx 11 (fun () -> emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.RBP envFrameDisp))
-
 let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineOsr.OsrPointInfo) awaitedTemp closureTemp =
     match pointInfo.AwaitResume with
     | None ->
@@ -10317,14 +10300,18 @@ let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineO
         emitBuiltinCall4RdiRsiRdxRcx emitter (getBuiltinAddr "linearity_closure_create_env")
         emitStoreRaxToTempInline emitter closureTemp
 
-let rec private emitAwaitOsrInline jit emitter awaited =
+/// `siteId` is the identity stamped on the JsIR EAwait node. The OSR point is
+/// registered under that id and takes its frame layout from that id's canonical
+/// safepoint — the baseline never re-derives which await this is.
+let rec private emitAwaitOsrInline jit emitter siteId awaited =
     let osrPointId =
         Js.Compile.BaselineOsr.registerOsrPoint
             Js.Compile.BaselineOsr.AwaitPoint
+            siteId
             emitter.FunctionName
             emitter.FunctionIndex
-            (sortedSnapshotLocalNames emitter)
-            (sortedSnapshotCaptureNames emitter)
+            emitter.SnapshotLocals
+            emitter.SnapshotCaptures
             emitter.Parameters
             0
             emitter.IsAsyncFunction
@@ -10464,9 +10451,11 @@ and private compileFunctionBodyIntoSlot
         Patches = ResizeArray()
         Locals = System.Collections.Generic.Dictionary<string, int32>()
         Layout = layout
-        FunctionName = fn.Name |> Option.defaultValue (sprintf "<b4-fn-%d>" layout.Id)
+        FunctionName = Js.Compile.JsIRFrameState.canonicalFunctionName fn
         FunctionIndex = Some funcIdx
         Parameters = fn.Parameters
+        SnapshotLocals = declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
+        SnapshotCaptures = referenceOrderedCaptureNames layout fn.Body
         RestFrameReadNames = restFrameReadNames
         IsAsyncFunction = fn.Kind = Async
         OnFunctionCompiled = onFunctionCompiled
@@ -11098,14 +11087,14 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         emitExpr jit emitter value
         emitThreadedCall emitter (getSemanticWriteWord jit)
         emitI32 emitter 0
-    | EAwait inner ->
-        emitAwaitOsrInline jit emitter inner
-    | EYield(Some inner) ->
+    | EAwait(siteId, inner) ->
+        emitAwaitOsrInline jit emitter siteId inner
+    | EYield(_, Some inner) ->
         emitExpr jit emitter inner
     | ETypeOf inner ->
         emitTypeofOperandValue jit emitter inner
         emitThreadedCall emitter (getTypeofWord jit)
-    | EYield None ->
+    | EYield(_, None) ->
         emitPushUndefinedInline emitter
     | EInstanceOf(a, b) ->
         emitExpr jit emitter a
@@ -11448,9 +11437,11 @@ let compileProgramWithOptions
         Patches = ResizeArray()
         Locals = System.Collections.Generic.Dictionary<string, int32>()
         Layout = layout
-        FunctionName = "<script>"
+        FunctionName = Js.Compile.JsIRFrameState.ScriptFunctionName
         FunctionIndex = None
         Parameters = []
+        SnapshotLocals = declarationOrderedLocalNames layout None [] None program.Body
+        SnapshotCaptures = referenceOrderedCaptureNames layout program.Body
         RestFrameReadNames = Set.empty
         IsAsyncFunction = false
         OnFunctionCompiled = options.OnFunctionCompiled

@@ -11,8 +11,25 @@ let private unsupported fmt =
 
 let mutable private nextSyntheticId = 0
 
+/// Per-program identity counters. Reset at the start of every `compileProgram`,
+/// so the same AST always yields the same dense FuncIds and site ids. These are
+/// the only identities OSR/tier-up is allowed to use: nothing downstream
+/// re-derives them from walk order, names, or reference tables.
+let mutable private nextFuncId = JIR.ProgramFuncId
+let mutable private nextSiteId = 0
+
 let resetProcessLocalStateForTesting () =
     nextSyntheticId <- 0
+    nextFuncId <- JIR.ProgramFuncId
+    nextSiteId <- 0
+
+let private freshFuncId () =
+    nextFuncId <- nextFuncId + 1
+    nextFuncId
+
+let private freshSiteId () =
+    nextSiteId <- nextSiteId + 1
+    nextSiteId
 
 let private freshSynthetic prefix =
     let id = nextSyntheticId
@@ -622,13 +639,19 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.EArrowFunction(parameters, body) ->
         JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Ordinary true None None parameters body)
     | AST.EAwait inner ->
-        JIR.EAwait(lowerExpr scope inner)
+        // Stamp after lowering the operand so ids follow l2r evaluation order:
+        // a nested suspension is numbered before the one that contains it, which
+        // is the order the canonical frame-state walk discovers safepoints in.
+        let lowered = lowerExpr scope inner
+        JIR.EAwait(freshSiteId(), lowered)
     | AST.EAsyncFunction(name, parameters, body) ->
         JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Async false name name parameters body)
     | AST.EYield inner ->
-        JIR.EYield(Some(lowerExpr scope inner))
+        let lowered = lowerExpr scope inner
+        JIR.EYield(freshSiteId(), Some lowered)
     | AST.EYieldStar inner ->
-        JIR.EYieldStar(lowerExpr scope inner)
+        let lowered = lowerExpr scope inner
+        JIR.EYieldStar(freshSiteId(), lowered)
     | AST.EGeneratorFunction(name, parameters, body) ->
         JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Generator false name name parameters body)
     | AST.ETemplateLiteral(strings, exprs) ->
@@ -739,6 +762,8 @@ and private lowerTemplateLiteral (scope: LowerScope) (strings: string list) (exp
         rest |> List.fold (fun acc item -> JIR.EBinary(AST.BinOp.Add, acc, item)) first
 
 and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBinding parameters body : JIR.FuncDef =
+    // Pre-order: a function is numbered before the functions nested inside it.
+    let funcId = freshFuncId()
     let positional, rest = splitParameters parameters
     let paramNames = parameters |> List.map stripRestPrefix |> Set.ofList
     let functionScopedNames = collectFunctionScopedNamesInBody body
@@ -776,6 +801,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
         | None -> loweredBody
         |> prependSyntheticVarDecls syntheticVars
     {
+        FuncId = funcId
         Name = name
         SelfBinding = selfBinding
         Kind = kind
@@ -935,6 +961,12 @@ and private compoundToBinary = function
     | AST.CompoundOp.NullCoalesceAssign -> AST.BinOp.NullCoalesce
 
 let compileProgram (program: AST.Program) : JIR.Program =
+    // Identity is per program and deterministic: recompiling the same AST yields
+    // the same FuncIds and site ids, so independently lowered copies of one
+    // program (baseline vs descriptor/CPS) name the same functions and the same
+    // suspension points.
+    nextFuncId <- JIR.ProgramFuncId
+    nextSiteId <- 0
     let thisAlias =
         if bodyNeedsArrowThisCapture program then Some(freshSynthetic "arrowThis")
         else None
