@@ -112,9 +112,34 @@ let private bindLabel name target (ctx: LowerCtx) =
 
 let mutable private asyncCapabilityCounter = 0
 
+// A function this module *synthesizes* (the generator state machine's next/
+// return/throw/@@iterator helpers) is a NEW function, not the source function it
+// was rewritten out of, so it needs a FuncId of its own. FuncId is the function's
+// identity: `canonicalFunctionName` turns it into the HL binder ident of an
+// anonymous function, and two functions sharing one binder ident is a miscompile
+// — CoreUniquify re-freshens only *source* binders (generated idents are assumed
+// unique by construction), and ClosureConvert keys per-function state (capture
+// layout, self-reference replacement, its rewrite cache) by ident.
+//
+// Allocated past every id the front end stamped on this program, so identity
+// stays unique and deterministic across the rewrite. Same as the baseline's
+// async rewrite does for the functions it synthesizes.
+let mutable private nextSyntheticFuncId = ProgramFuncId
+
+let private seedSyntheticFuncIds (program: Program) =
+    let rec maxOfBody body =
+        Traversal.collectChildFunctions body
+        |> List.fold (fun acc fn -> max acc (max fn.FuncId (maxOfBody fn.Body))) ProgramFuncId
+    nextSyntheticFuncId <- maxOfBody program.Body
+
+let private freshSyntheticFuncId () =
+    nextSyntheticFuncId <- nextSyntheticFuncId + 1
+    nextSyntheticFuncId
+
 let resetProcessLocalStateForTesting () =
     asyncCapabilityCounter <- 0
     tmpCounter <- 0
+    nextSyntheticFuncId <- ProgramFuncId
 
 let private freshAsyncCapabilityIdent prefix =
     let n = System.Threading.Interlocked.Increment(&asyncCapabilityCounter)
@@ -166,9 +191,10 @@ let private callMethodExpr receiver name args =
 
 let private ordinaryFunction (fn: FuncDef) parameters body =
     {
-        // A lowering-internal helper of `fn` (generator state machine): it shares
-        // the source function's identity. HL naming uniquifies it further.
-        FuncId = fn.FuncId
+        // A lowering-internal helper of `fn` (generator state machine). It is a
+        // distinct function from `fn` and from its sibling helpers, so it gets a
+        // distinct FuncId: nothing downstream re-uniquifies these binders.
+        FuncId = freshSyntheticFuncId ()
         Name = None
         InferredName = None
         SelfBinding = None
@@ -1148,6 +1174,7 @@ and private collectDeclaredNames (stmts: Stmt list) =
 
 let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.Module =
     tmpCounter <- 0
+    seedSyntheticFuncIds program
     // JsIR name reads are already lowered as live globalThis property reads
     // unless the name is lexical. There is no managed-global constant map
     // here, so AllowGlobalConstFold has no equivalent site.
