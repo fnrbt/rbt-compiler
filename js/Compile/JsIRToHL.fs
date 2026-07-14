@@ -170,6 +170,7 @@ let private ordinaryFunction (fn: FuncDef) parameters body =
         // the source function's identity. HL naming uniquifies it further.
         FuncId = fn.FuncId
         Name = None
+        InferredName = None
         SelfBinding = None
         Kind = Ordinary
         Parameters = parameters
@@ -677,6 +678,18 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
     | None ->
         // The anonymous-function label is the canonical JsIR name (FuncId based),
         // so the CPS tier names the same function the baseline does.
+        //
+        // `fn.InferredName` is deliberately NOT consulted here. On this tier a
+        // function's JS-visible name IS its Ident — LowerToLowIR.funcJsNames reads
+        // the *source* namespace of the ident and nothing else — so honouring the
+        // inferred name would mean handing the function a source ident, which (this
+        // being a LetRec) would also bind that name recursively over its body.
+        // SetFunctionName does no such binding, so that would shadow a real variable
+        // to buy a name. It would buy nothing anyway: this pipeline currently drops
+        // every function name, `function decl() {}` included (measured: `fn.name` is
+        // undefined for declarations too under JS_JSIR_HL_FRONTEND=1). Giving the
+        // CPS tier working names is a separate fix, below HL, and when it lands the
+        // inferred name is already on the FuncDef node waiting for it.
         let anonName = gen (Js.Compile.JsIRFrameState.canonicalFunctionName fn)
         HL.LetRec([anonName, paramIds, restId, bodyExpr], HL.Var anonName)
 

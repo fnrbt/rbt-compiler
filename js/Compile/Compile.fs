@@ -4702,6 +4702,7 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
         let fn: JIR.FuncDef = {
             FuncId = freshFuncId()
             Name = None
+            InferredName = None
             SelfBinding = None
             Kind = JIR.FuncKind.Ordinary
             Parameters = [valueName]
@@ -4716,6 +4717,7 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
         let fn: JIR.FuncDef = {
             FuncId = freshFuncId()
             Name = None
+            InferredName = None
             SelfBinding = None
             Kind = JIR.FuncKind.Ordinary
             Parameters = [reason]
@@ -4984,6 +4986,7 @@ let private lowerBaselineAsyncAwaitSuspensions (program: JIR.Program) : JIR.Prog
                 let loopFn: JIR.FuncDef = {
                     FuncId = freshFuncId()
                     Name = Some loopName
+                    InferredName = None
                     SelfBinding = None
                     Kind = JIR.FuncKind.Ordinary
                     Parameters = []

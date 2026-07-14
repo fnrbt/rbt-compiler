@@ -10629,7 +10629,14 @@ and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEm
             fn
             childLayout
             activationLazy
-    let nameBits = fn.Name |> Option.map getInternedStringBits |> Option.defaultValue (int64 Js.Value.Tagged.jsUndefined)
+    // `fn.name`: the source name, or the NamedEvaluation name the front-end inferred
+    // from the binding context. Both ride on the FuncDef node — the label the
+    // function is compiled under (canonicalFunctionName) is a separate question and
+    // stays separate.
+    let nameBits =
+        Js.Compile.JsIR.jsVisibleName fn
+        |> Option.map getInternedStringBits
+        |> Option.defaultValue (int64 Js.Value.Tagged.jsUndefined)
     emitPushFunctionObjectInline emitter funcIdx nameBits
 
 and private emitFunctionExpressionObject (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (activationLazy: bool) =

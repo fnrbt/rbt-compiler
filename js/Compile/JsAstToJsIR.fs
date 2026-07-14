@@ -623,7 +623,18 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.EObject props when hasObjectSpread props || hasObjectAccessor props ->
         lowerExpr scope (desugarObjectSpreadAst props)
     | AST.EObject props ->
-        JIR.EObject(props |> List.map (fun (k, v) -> lowerPropKey scope k, lowerExpr scope v))
+        // PropertyDefinitionEvaluation: a shorthand method `{ m() {} }` and a plain
+        // `{ m: function () {} }` both take the property key as the function name.
+        // A computed key would too, but its name is only known at runtime, so it is
+        // left anonymous here.
+        JIR.EObject(
+            props
+            |> List.map (fun (k, v) ->
+                let value =
+                    match k with
+                    | AST.PropName key -> lowerExprNamed scope key v
+                    | _ -> lowerExpr scope v
+                lowerPropKey scope k, value))
     | AST.EArray items when hasSpreadArgs items ->
         lowerExpr scope (desugarSpreadArrayAst items)
     | AST.EArray items ->
@@ -672,10 +683,14 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
 
 and private lowerAssign (scope: LowerScope) (lhs: AST.Expr) (rhs: AST.Expr) : JIR.Expr =
     match lhs with
+    // `x = function () {}` names the function "x" (the LHS is an identifier
+    // reference). `obj.x = function () {}` deliberately does NOT — the spec only
+    // runs NamedEvaluation for an identifier target, so the member-expression case
+    // below keeps lowering its RHS anonymously.
     | AST.EVar name ->
         match resolveLocalName scope name with
-        | Some localName -> JIR.EAssign(JIR.EVar localName, lowerExpr scope rhs)
-        | None -> JIR.EWrite(JIR.EGlobalThis, JIR.Named name, lowerExpr scope rhs, true)
+        | Some localName -> JIR.EAssign(JIR.EVar localName, lowerExprNamed scope name rhs)
+        | None -> JIR.EWrite(JIR.EGlobalThis, JIR.Named name, lowerExprNamed scope name rhs, true)
     | AST.EProperty(obj, name) -> JIR.EWrite(lowerExpr scope obj, JIR.Named name, lowerExpr scope rhs, true)
     | AST.EIndex(obj, AST.EPrivateSymbol id) -> JIR.EWrite(lowerExpr scope obj, JIR.Private id, lowerExpr scope rhs, true)
     | AST.EIndex(obj, key) -> JIR.EWrite(lowerExpr scope obj, JIR.Computed(lowerExpr scope key), lowerExpr scope rhs, true)
@@ -803,6 +818,7 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
     {
         FuncId = funcId
         Name = name
+        InferredName = None
         SelfBinding = selfBinding
         Kind = kind
         Parameters = positional
@@ -810,6 +826,23 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
         Body = loweredBody
         IsStrict = hasUseStrict body
     }
+
+/// ES2015 NamedEvaluation: lower an expression that sits in a *binding* position.
+/// If it is an anonymous function definition — and only then — SetFunctionName gives
+/// it the name of the binding. This is the single place the inference happens; the
+/// name rides on the FuncDef node from here on, so no downstream pass has to guess
+/// it back from a label. A named function expression already has a name and keeps it.
+///
+/// Matching the lowered node (rather than the AST) is exactly the spec's
+/// IsAnonymousFunctionDefinition test: only a bare `function`/`async function`/
+/// `function*`/arrow expression lowers straight to `EFunction`. `(0, function(){})`
+/// lowers to `ESequence` and `c ? f : g` to `EConditional`, so neither is named —
+/// which is what the spec says.
+and private lowerExprNamed (scope: LowerScope) (inferredName: string) (expr: AST.Expr) : JIR.Expr =
+    match lowerExpr scope expr with
+    | JIR.EFunction fn when fn.Name.IsNone && fn.InferredName.IsNone ->
+        JIR.EFunction { fn with InferredName = Some inferredName }
+    | lowered -> lowered
 
 and private lowerForDecl (scope: LowerScope) (decl: AST.ForVarDecl) : JIR.Stmt =
     match decl with
@@ -827,11 +860,11 @@ and private lowerForDecl (scope: LowerScope) (decl: AST.ForVarDecl) : JIR.Stmt =
 and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
     match stmt with
     | AST.SVar(name, init) ->
-        JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Var; Value = init |> Option.map (lowerExpr scope); FrameOrigin = None }]
+        JIR.SVarDecl [{ Name = name; Kind = JIR.BindingKind.Var; Value = init |> Option.map (lowerExprNamed scope name); FrameOrigin = None }]
     | AST.SLet(name, init) ->
-        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Let; Value = init |> Option.map (lowerExpr scope); FrameOrigin = None }]
+        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Let; Value = init |> Option.map (lowerExprNamed scope name); FrameOrigin = None }]
     | AST.SConst(name, init) ->
-        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Const; Value = Some(lowerExpr scope init); FrameOrigin = None }]
+        JIR.SVarDecl [{ Name = bindName scope name; Kind = JIR.BindingKind.Const; Value = Some(lowerExprNamed scope name init); FrameOrigin = None }]
     | AST.SExpr expr ->
         JIR.SExpr(lowerExpr scope expr)
     | AST.SBlock body ->
@@ -924,7 +957,9 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
     | AST.SExport(AST.ExportAllFrom _) ->
         JIR.SBlock []
     | AST.SExportDefault expr ->
-        JIR.SExportDefault(lowerExpr scope expr)
+        // `export default function () {}` binds the function to "default", and
+        // NamedEvaluation names it accordingly.
+        JIR.SExportDefault(lowerExprNamed scope "default" expr)
     | AST.SPrivateSymbolDecl id ->
         JIR.SVarDecl [{ Name = sprintf "__private_%d" id; Kind = JIR.BindingKind.Const; Value = Some(JIR.ELiteral(JIR.LNumber(float id))); FrameOrigin = None }]
 

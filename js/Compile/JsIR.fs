@@ -78,7 +78,17 @@ and FuncDef = {
     /// ids), and stable across structural rewrites. 0 is the top-level program
     /// body. Never re-derive function identity from names or reference tables.
     FuncId: int
+    /// The name written in the source: a declaration's name, or a *named* function
+    /// expression's name. This is also the function's self-binding scope name and
+    /// the canonical label, so it is the source text's name and nothing else.
     Name: string option
+    /// ES2015 NamedEvaluation (SetFunctionName): the name an *anonymous* function
+    /// takes from the binding it is being bound to — `const f = () => {}` gives the
+    /// arrow the name "f". Stamped by JsAstToJsIR, the single construction point,
+    /// where the binding context is known; nothing downstream re-derives it from a
+    /// label or a side table. Only ever `Some` when `Name` is `None`, and it is NOT
+    /// a binding: it never enters the function's scope and never names its label.
+    InferredName: string option
     SelfBinding: string option
     Kind: FuncKind
     Parameters: string list
@@ -134,6 +144,15 @@ type Program = {
 
 /// Canonical FuncId of the top-level program body. Function stamping starts at 1.
 let [<Literal>] ProgramFuncId = 0
+
+/// The value of `fn.name`: the source name if the function has one, otherwise the
+/// NamedEvaluation name inferred from its binding context. A *named* function
+/// expression keeps its own name, so `Name` wins. THE one place both tiers ask
+/// what a function is called at runtime — never re-derive this elsewhere.
+let jsVisibleName (fn: FuncDef) : string option =
+    match fn.Name with
+    | Some _ as declared -> declared
+    | None -> fn.InferredName
 
 module Analysis =
     let rec exprNodeCount (expr: Expr) =
