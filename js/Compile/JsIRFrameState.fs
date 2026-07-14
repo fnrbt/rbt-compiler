@@ -352,7 +352,7 @@ let analyzeFunction (fn: J.FuncDef) : Safepoint list =
 
 let private descriptorOfSafepoint ordinal (point: Safepoint) =
     {
-        SiteId = Some point.SiteId
+        SiteId = point.SiteId
         Ordinal = ordinal
         Pending = point.Pending
         ResumeValue = point.ResumeValue
@@ -360,13 +360,13 @@ let private descriptorOfSafepoint ordinal (point: Safepoint) =
         ControlStack = point.ControlStack
     }
 
-let private metadataScopeFromState debugName st =
+/// One function's canonical frame metadata. The safepoints are a set keyed by the
+/// SiteId of the JsIR node that produced each one — their order carries no meaning
+/// and nothing downstream may consume them positionally.
+let private metadataScopeFromState funcId st =
     {
-        DebugName = debugName
-        AwaitSafepoints =
-            st.Safepoints
-            |> List.mapi (fun i point -> descriptorOfSafepoint (Some i) point)
-            |> List.rev
+        FuncId = funcId
+        AwaitSafepoints = st.Safepoints |> List.mapi (fun i point -> descriptorOfSafepoint i point)
         ResultEvents =
             st.ResultEvents
             |> List.rev
@@ -520,6 +520,10 @@ let collectAwaitSites (program: J.Program) : Map<string, AwaitSite list> =
         let existing = Map.tryFind site.FunctionName acc |> Option.defaultValue []
         Map.add site.FunctionName (existing @ [site]) acc)
 
+/// Frame metadata for every function that suspends, keyed by JsIR FuncId. The CPS
+/// tier looks a scope up by the FuncId owning the site ids it is emitting, so this
+/// list's order is irrelevant and duplicate FuncDefs (a rewritten tree may embed
+/// the same function twice) collapse onto the same scope.
 let collectFunctionFrameMetadataScopesForCps (program: J.Program) : FunctionFrameMetadataScope list =
     let scopes = ResizeArray<FunctionFrameMetadataScope>()
     for fn in enumerateFunctions program.Body do
@@ -527,12 +531,12 @@ let collectFunctionFrameMetadataScopesForCps (program: J.Program) : FunctionFram
             if stmtListHasDirectSafepoint fn.Body then walkStmts empty fn.Body
             else empty
         if not st.Safepoints.IsEmpty then
-            scopes.Add(metadataScopeFromState (canonicalFunctionName fn) st)
+            scopes.Add(metadataScopeFromState fn.FuncId st)
     let scriptState =
         if stmtListHasDirectSafepoint program.Body then walkStmts empty program.Body
         else empty
     if not scriptState.Safepoints.IsEmpty then
-        scopes.Add(metadataScopeFromState ScriptFunctionName scriptState)
+        scopes.Add(metadataScopeFromState J.ProgramFuncId scriptState)
     scopes |> Seq.toList
 
 
@@ -751,21 +755,6 @@ let collectFunctionLocalNames (program: J.Program) : Map<string, Set<string>> =
         body |> List.fold walkStmt acc
 
     walkStmts Map.empty program.Body
-
-let collectAwaitSafepointDescriptors (program: J.Program) : AwaitSafepointDescriptor list =
-    collectAwaitSites program
-    |> Seq.collect (fun kv -> kv.Value)
-    |> Seq.sortBy (fun site -> site.SiteId)
-    |> Seq.map (fun site ->
-        {
-            SiteId = Some site.SiteId
-            Ordinal = Some site.Ordinal
-            Pending = site.Safepoint.Pending
-            ResumeValue = site.Safepoint.ResumeValue
-            EvalStack = site.Safepoint.EvalStack
-            ControlStack = site.Safepoint.ControlStack
-        })
-    |> Seq.toList
 
 let rec formatOrigin = function
     | FrameThis -> "this"

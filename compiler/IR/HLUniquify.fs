@@ -103,7 +103,7 @@ let rec private maxNs (e: HL.Expr) : int =
             ) 0
         let catchAllMax = catchAll |> Option.map maxNs |> Option.defaultValue 0
         max (maxNs body) (max catchMax catchAllMax)
-    | HL.Await(promise, asyncPromise) -> max (maxNs promise) (Ident.ns asyncPromise)
+    | HL.Await(promise, site) -> max (maxNs promise) (Ident.ns site.AsyncPromise)
     | HL.Yield(value, genState) -> max (maxNs value) (Ident.ns genState)
 
 let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
@@ -201,7 +201,8 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
         HL.Try(rewrite gen env body, catches', catchAll |> Option.map (rewrite gen env))
     | HL.Rethrow _ -> e
     | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(rewrite gen env obj, propHash, icDataAddr)
-    | HL.Await(promise, asyncPromise) -> HL.Await(rewrite gen env promise, lookup env asyncPromise)
+    | HL.Await(promise, site) ->
+        HL.Await(rewrite gen env promise, { site with AsyncPromise = lookup env site.AsyncPromise })
     | HL.Yield(value, genState) -> HL.Yield(rewrite gen env value, lookup env genState)
 
 let private convertDirect (m: HL.Module) : HL.Module =

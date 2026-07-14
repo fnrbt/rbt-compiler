@@ -371,9 +371,14 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
         lowerCall ctx target thisArg args kind
     | EBuiltinCall(name, args) ->
         builtin name (args |> List.map (lowerExpr ctx))
-    | EAwait(_, inner) ->
+    | EAwait(siteId, inner) ->
         match ctx.AsyncPromise with
-        | Some asyncPromise -> HL.Await(lowerExpr ctx inner, asyncPromise)
+        // The siteId stamped on the JsIR node IS the suspension point's identity.
+        // It rides the HL node down to the CPS frame-metadata boundary; nothing
+        // re-derives it from a name or a walk-order counter.
+        | Some asyncPromise ->
+            let site: HL.AwaitPoint = { AsyncPromise = asyncPromise; SiteId = siteId }
+            HL.Await(lowerExpr ctx inner, site)
         | None -> unsupported "await outside async function reached JsIRToHL"
     | EYield _ ->
         unsupported "yield outside JsIR generator state-machine lowering"

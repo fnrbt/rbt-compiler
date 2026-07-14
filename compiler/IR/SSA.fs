@@ -88,7 +88,7 @@ let private stmtUseVars = function
     | SJsClosureCall(_, addr, args)
     | SInternalClosureCall(_, addr, args)
     | SFSharpClosureCall(_, addr, args) -> Set.union (atomVars addr) (atomsVars args)
-    | SAwait(_, promise, asyncPromise, _) -> Set.add asyncPromise (atomVars promise)
+    | SAwait(_, promise, site, _) -> Set.add site.AsyncPromise (atomVars promise)
     | SYield(_, value, genState) -> Set.add genState (atomVars value)
     | SPushCatch _
     | SPopCatch -> Set.empty
@@ -403,12 +403,13 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             let n = freshSSA r
             pushVar r n
             SIntrinsic(n, intr, args'), [n]
-        | SAwait(r, p, ap, rejectedHandler) ->
+        | SAwait(r, p, site, rejectedHandler) ->
             let p' = renameAtom p
-            let ap' = currentName ap
+            // SSA renames the asyncPromise binding; the JsIR SiteId is identity and never changes.
+            let site' = { site with AsyncPromise = currentName site.AsyncPromise }
             let n = freshSSA r
             pushVar r n
-            SAwait(n, p', ap', rejectedHandler), [n]
+            SAwait(n, p', site', rejectedHandler), [n]
         | SYield(r, v, gs) ->
             let v' = renameAtom v
             let gs' = currentName gs

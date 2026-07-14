@@ -74,7 +74,7 @@ type Stmt =
     | SBuiltin of Var * string * Atom list
     | SSemanticBuiltin of Var * HighLang.SemanticBuiltinRef * Atom list
     | SIntrinsic of Var * Intrinsic * Atom list
-    | SAwait of Var * Atom * Ident * BlockId option
+    | SAwait of Var * Atom * HighLang.AwaitPoint * BlockId option
     | SYield of Var * Atom * Ident   // resultVar, yieldedValue, genStateVar
     // Runtime catch frame push/pop (for cross-function throws like IC TypeError)
     | SPushCatch of handlerBlock: BlockId
@@ -189,9 +189,9 @@ let prettyStmt (s: Stmt) : string =
     | SBuiltin(r, name, args) -> sprintf "let %s = @%s(%s)" (Ident.toLabel r) name (atoms args)
     | SSemanticBuiltin(r, builtin, args) -> sprintf "let %s = @%s:%s(%s)" (Ident.toLabel r) (HighLang.semanticDomainName builtin.Domain) builtin.Name (atoms args)
     | SIntrinsic(r, intr, args) -> sprintf "let %s = %%%A(%s)" (Ident.toLabel r) intr (atoms args)
-    | SAwait(r, p, ap, rejectedHandler) ->
+    | SAwait(r, p, site, rejectedHandler) ->
         let rejectedStr = rejectedHandler |> Option.map (sprintf ", rejected=B%d") |> Option.defaultValue ""
-        sprintf "let %s = await(%s, %s%s)" (Ident.toLabel r) (prettyAtom p) (Ident.toLabel ap) rejectedStr
+        sprintf "let %s = await#%d(%s, %s%s)" (Ident.toLabel r) site.SiteId (prettyAtom p) (Ident.toLabel site.AsyncPromise) rejectedStr
     | SYield(r, v, gs) -> sprintf "let %s = yield(%s, %s)" (Ident.toLabel r) (prettyAtom v) (Ident.toLabel gs)
     | SPushCatch(hb) -> sprintf "push_catch(B%d)" hb
     | SPopCatch -> "pop_catch"

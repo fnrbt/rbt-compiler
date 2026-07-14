@@ -575,9 +575,9 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let catchAll' = catchAll |> Option.map (liftCF gen)
         HL.Try(body', catches', catchAll')
     | HL.Rethrow _ -> e
-    | HL.Await(p, ap) ->
+    | HL.Await(p, site) ->
         let p', binds = liftArg gen p
-        wrapBinds binds (HL.Await(p', ap))
+        wrapBinds binds (HL.Await(p', site))
     | HL.Yield(v, gs) ->
         let v', binds = liftArg gen v
         wrapBinds binds (HL.Yield(v', gs))
@@ -984,10 +984,13 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
         let s3, v = exprOf gen value
         wrapStmts (s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]) (C.THalt v)
 
-    | HL.Await(promise, asyncPromise) ->
+    | HL.Await(promise, site) ->
         let ss, promE = exprOf gen promise
         let tmp = gen.Fresh("awaited")
-        wrapStmts ss (C.TAwait(promE, gen.Lookup asyncPromise, tmp, C.THalt(C.EVar tmp)))
+        // The suspension site travels with the node: its JsIR SiteId is carried
+        // through untouched, only the asyncPromise binding is renamed.
+        let site' = { site with AsyncPromise = gen.Lookup site.AsyncPromise }
+        wrapStmts ss (C.TAwait(promE, site', tmp, C.THalt(C.EVar tmp)))
 
     | HL.Yield(value, genState) ->
         let ss, valE = exprOf gen value

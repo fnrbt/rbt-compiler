@@ -85,7 +85,7 @@ type Term =
     | TTry of Term * Var * Term
     | TThrow of int * Expr list
     | THalt of Expr
-    | TAwait of Expr * Ident * Var * Term        // await expr, asyncPromise, result var, continuation
+    | TAwait of Expr * HighLang.AwaitPoint * Var * Term  // await expr, suspension site (asyncPromise + JsIR siteId), result var, continuation
     | TYield of Expr * Ident * Var * Term        // yield expr, genState, result var, continuation
 
 and FunDef = {
@@ -188,8 +188,8 @@ let rec prettyTerm (indent: string) (t: Term) : string =
         sprintf "%sthrow #%d(%s)" indent tag (exprs payload)
     | THalt e ->
         sprintf "%shalt %s" indent (prettyExpr e)
-    | TAwait(e, ap, r, cont) ->
-        sprintf "%s%s = await %s (asyncPromise=%s)\n%s" indent (Ident.toLabel r) (prettyExpr e) (Ident.toLabel ap) (prettyTerm indent cont)
+    | TAwait(e, site, r, cont) ->
+        sprintf "%s%s = await %s (asyncPromise=%s, site=%d)\n%s" indent (Ident.toLabel r) (prettyExpr e) (Ident.toLabel site.AsyncPromise) site.SiteId (prettyTerm indent cont)
     | TYield(e, gs, r, cont) ->
         sprintf "%s%s = yield %s (genState=%s)\n%s" indent (Ident.toLabel r) (prettyExpr e) (Ident.toLabel gs) (prettyTerm indent cont)
 

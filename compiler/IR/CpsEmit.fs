@@ -216,11 +216,14 @@ let private findLoopHeaders (ssa: SSACFG) (dom: DomInfo) : Set<BlockId> =
                 headers <- Set.add bid headers
     headers
 
-let private containsAwait (ssa: SSACFG) =
+/// The suspension sites this function body contains, by the ids their JsIR nodes
+/// carry. This is how the CPS tier names the function's frame-metadata scope: the
+/// owning JsIR FuncId is derived from these ids, never from `ssa.Name`.
+let private awaitSiteIds (ssa: SSACFG) =
     ssa.Blocks
-    |> Seq.exists (fun (KeyValue(_, block)) ->
-        block.Stmts
-        |> List.exists (function SAwait _ -> true | _ -> false))
+    |> Seq.collect (fun (KeyValue(_, block)) ->
+        block.Stmts |> Seq.choose (function SAwait(_, _, site, _) -> Some site.SiteId | _ -> None))
+    |> List.ofSeq
 
 // Module-level counter for yield continuation names (must be unique across calls)
 let private yieldGen = CpsGen()
@@ -344,10 +347,13 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
     | SSet _ ->
         // Should not exist after SSA — SSet is converted to SLet during rename
         failwith "SSet should not exist after SSA construction"
-    | SAwait(r, p, ap, rejectedHandler) ->
+    | SAwait(r, p, site, rejectedHandler) ->
+        let ap = site.AsyncPromise
         FrameState.set ap FrameAsyncPromise
         let controlStack =
-            match FrameState.tryTakeAwaitSafepoint() with
+            // The safepoint is named by the id the JsIR node stamped on this await
+            // and carried down here. Nothing is counted, popped, or matched by name.
+            match FrameState.tryAwaitSafepointForSite site.SiteId with
             | Some sp ->
                 match p with
                 | AVar pv -> FrameState.set pv sp.Pending
@@ -728,7 +734,7 @@ let private sortDomChildren (ssa: SSACFG) (dom: DomInfo) (children: BlockId list
 /// Each block becomes a CpsLetCont; children in the dom tree are nested.
 let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
     resetEvalOrigins()
-    FrameState.enterFunctionFrameMetadataScope (Ident.name ssa.Name) (containsAwait ssa)
+    FrameState.enterFunctionFrameMetadataScope (awaitSiteIds ssa)
     let loopHeaders = findLoopHeaders ssa dom
 
     /// Emit block B as a CpsLetCont, with its dom-tree children nested inside.
@@ -799,7 +805,7 @@ let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
 /// Read off CPS for main code (no function wrapper)
 let emitMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
     resetEvalOrigins()
-    FrameState.enterFunctionFrameMetadataScope "<script>" (containsAwait ssa)
+    FrameState.enterFunctionFrameMetadataScope (awaitSiteIds ssa)
     let loopHeaders = findLoopHeaders ssa dom
 
     let rec emitBlock (bid: BlockId) (inBody: CpsExpr) : CpsExpr =

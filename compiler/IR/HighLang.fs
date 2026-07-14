@@ -129,6 +129,22 @@ type SemanticBuiltinRef = SemanticDomains.SemanticBuiltinRef
 // Expressions
 // ============================================================================
 
+/// A JS suspension point, carried by HighLang `Await` and threaded unchanged
+/// through Core (`TAwait`) and CfgIR (`SAwait`) into the CPS frame-metadata
+/// boundary. `SiteId` is the id stamped on the JsIR `EAwait` node by
+/// `JsAstToJsIR` — the single construction point. Nothing downstream re-derives
+/// it from a debug name, a walk-order counter, or a reference-keyed side table.
+///
+/// Front-ends without JS suspension points (the F#/FCS front-end) never build an
+/// `Await`, so they owe no site id; there is no sentinel and no default.
+type AwaitPoint = {
+    /// The async function's own promise, returned to the caller if the awaited
+    /// value is still pending.
+    AsyncPromise: Ident
+    /// Identity of the JsIR `EAwait` node this await came from.
+    SiteId: int
+}
+
 type Expr =
     // Values
     | Lit of Literal
@@ -202,7 +218,7 @@ type Expr =
     | ICGet of obj:Expr * propHash:int64 * icDataAddr:int64  // inline cache get
 
     // Async/await
-    | Await of promise:Expr * asyncPromise:Ident       // await promise; asyncPromise is the async function's own promise to return if pending
+    | Await of promise:Expr * site:AwaitPoint          // await promise at an identified JsIR suspension site
 
     // Generators
     | Yield of value:Expr * generatorState:Ident       // yield value; generatorState is the generator's state variable
@@ -908,8 +924,8 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "rethrow %d" d
     | ICGet(obj, propHash, icDataAddr) ->
         sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyPrint obj) propHash icDataAddr
-    | Await(promise, asyncPromise) ->
-        sprintf "await %s (asyncPromise=%s)" (prettyPrint promise) (Ident.toLabel asyncPromise)
+    | Await(promise, site) ->
+        sprintf "await %s (asyncPromise=%s, site=%d)" (prettyPrint promise) (Ident.toLabel site.AsyncPromise) site.SiteId
     | Yield(value, genState) ->
         sprintf "yield %s (genState=%s)" (prettyPrint value) (Ident.toLabel genState)
 
