@@ -474,6 +474,21 @@ and private parseObjectLiteral state =
                 else
                     expect state TColon
                     (PropExpr keyExpr, parseAssignment state)
+            elif peek state = TStar then
+                // Generator method shorthand: { *gen() { ... } }. Like the
+                // ordinary method shorthand below, the function is anonymous:
+                // the property key names it via NamedEvaluation, not a binding.
+                advance state |> ignore  // consume *
+                let name =
+                    match advance state with
+                    | TIdent n | TString n -> n
+                    | TNumber n -> string n
+                    | tok ->
+                        let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
+                        failwithf "Expected generator method name, got %A at line %d" tok pos
+                let (parameters, defaultStmts) = parseParametersWithDefaults state
+                let body = parseBlock state
+                (PropName name, EGeneratorFunction(None, parameters, defaultStmts @ body))
             else
                 let name =
                     match peek state with
