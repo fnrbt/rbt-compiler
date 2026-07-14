@@ -3396,6 +3396,7 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "fsharp_private_field_get_smi_unchecked", [_; Lit _]
     | "fsharp_private_immutable_field_get", [_; Lit _]
     | "fsharp_compact_field_get_smi", [_; Lit _]
+    | "fsharp_float_unbox_raw", [_]
     | "fsharp_private_union_tag", [_]
     | "fsharp_union_tag", [_]
     | "fsharp_private_field_get_smi", [_; Lit _]
@@ -9204,6 +9205,68 @@ let rec private genPrimopWithCallerSaved
             ])
             (undef, seqList [
                 Instr(X64.movImm64 Reg.RAX 3UL)
+                Goto doneLabel
+            ])
+            (doneLabel, Nil)
+        ]
+
+    // Unboxing a float is a pointer chase and a load, not a function call.
+    //
+    // This is the exact semantics of the `fsharp_float_unbox_raw` builtin
+    // (js/Runtime/BuiltinRegistry.fs), transcribed:
+    //
+    //     tag = x &&& 7
+    //     if tag = 1                 then f64 (decodeSmi x)      // small int
+    //     elif tag = 0 && x <> 0 then
+    //          if header tag = 0     then load64 [abs + 4]       // boxed float
+    //          else                       NaN
+    //     else                            NaN
+    //
+    // No allocation, no call, no store: nothing here can trigger a collection,
+    // so no root frame is published and the value never needs a GC home. The
+    // result is raw f64 bits (ResultIsNonRoot), unchanged from the call form.
+    // `lowBuiltinIsInlineOnlyCodegen` must agree that this emits no call, or the
+    // pre-computed call-safepoint stack maps would shift by one.
+    | LowBuiltin("fsharp_float_unbox_raw"), [value] ->
+        let p = freshGuardLabel "fsharp_float_unbox_raw"
+        let entry = p + "_entry"
+        let heapRef = p + "_heap_ref"
+        let deref = p + "_deref"
+        let loadBits = p + "_load_bits"
+        let smiCheck = p + "_smi_check"
+        let fromSmi = p + "_from_smi"
+        let nan = p + "_nan"
+        let doneLabel = p + "_done"
+        LabelBlock [
+            (entry, seqList [
+                loadAtomTo ctx value Reg.RAX
+                Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                Instr(andImmBest Reg.RCX 7)
+                Br(Cond.CZero Reg.RCX, heapRef, smiCheck)
+            ])
+            // Tag 0 is a heap reference — except for the value 0, which is not.
+            (heapRef, Br(Cond.CZero Reg.RAX, nan, deref))
+            (deref, seqList [
+                Heap.absFromOffset Reg.RDX Reg.RAX
+                HeapNumber.loadTagByte Reg.RCX Reg.RDX
+                Br(Cond.CEqualImm32(Reg.RCX, int32 HeapTag.Number), loadBits, nan)
+            ])
+            (loadBits, seqList [
+                HeapNumber.loadBits Reg.RAX Reg.RDX
+                Goto doneLabel
+            ])
+            // Any other tag is a small integer, or it is not a number at all.
+            (smiCheck, Br(Cond.CEqualImm32(Reg.RCX, int32 Tag.Smi), fromSmi, nan))
+            (fromSmi, seqList [
+                // decodeSmi: sign-extend the low 32 bits, then drop the 3 tag bits.
+                Instr(X64.movsxd Reg.RAX)
+                Instr(X64.sarImm Reg.RAX 3)
+                Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
+                Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
+                Goto doneLabel
+            ])
+            (nan, seqList [
+                Instr(X64.movImm64 Reg.RAX 0x7FF8000000000000UL)
                 Goto doneLabel
             ])
             (doneLabel, Nil)

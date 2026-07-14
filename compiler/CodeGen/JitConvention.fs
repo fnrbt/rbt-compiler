@@ -274,6 +274,35 @@ module Heap =
     let subBase (reg: Reg) : S = Instr(subBaseBytes reg)
 
 // ============================================================================
+// Boxed float (HeapNumber)
+// ============================================================================
+
+/// A boxed float — the JS HeapNumber, and the representation an F# `float`
+/// takes when it is not a raw f64 in a register. Sixteen bytes:
+///
+///   [abs + 0] : uint32 header word (0x4200); its low byte is the heap type
+///               tag, and `HeapTag.Number` (0) is what says "boxed float"
+///   [abs + 4] : float64 payload      <- note: offset FOUR, not eight
+///   [abs + 12]: 4 bytes of slack to the 16-byte object size
+///
+/// Three sites already agree on this and must keep agreeing: `Heap.allocNumber`
+/// (js/Runtime/Heap.fs), the `Num.create`/`Num.bits` lowering
+/// (compiler/QuoteLang/Compile.fs), and the inline emitters here.
+module HeapNumber =
+
+    /// Displacement of the float64 payload from the object's absolute address.
+    let bitsSlot = 4
+
+    /// Total size in bytes.
+    let size = 16
+
+    /// movzx dst, byte [absReg]  — the header's heap type tag.
+    let loadTagByte (dst: Reg) (absReg: Reg) : S = Instr(movzxRegMemByte dst absReg)
+
+    /// mov dst, qword [absReg + 4]  — the float64 payload.
+    let loadBits (dst: Reg) (absReg: Reg) : S = loadFromBase dst absReg bitsSlot
+
+// ============================================================================
 // Bump allocation
 // ============================================================================
 
