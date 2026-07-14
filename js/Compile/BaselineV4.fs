@@ -303,21 +303,13 @@ let private baselineV4MonoICEnabled () =
     | "FALSE" -> false
     | _ -> true
 
-/// Inline the entry0 own-data fast path of the named-read IC directly at the
-/// access site instead of calling the shared IC word; misses fall through to the
-/// same word so semantics are identical.  DEFAULT OFF: a clean A/B on a warm
-/// YouTube load (2026-06-08) showed no measurable movement (totalApply 20.1s vs
-/// 19.8s control — within noise).  Reason: the receiver is already spilled to
-/// the value stack by withStackCacheSuppressed and the result must be written
-/// back there, so the inline path saves only the call/ret (~10-15 cyc) and keeps
-/// the same memory traffic; and the own-data monomorphic *hit* is the cheap path
-/// — the real property-runtime cost is proto-chain scans, dyn-map probes, and
-/// named writes, none of which this touches.  Kept behind the flag for reference
-/// (JS_BASELINE_V4_MIC_INLINE=1 to enable).
-let private baselineV4MICInlineEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_MIC_INLINE") with
-    | "1" | "true" | "True" | "TRUE" -> true
-    | _ -> false
+// NOTE (B6): inlining the entry0 own-data fast path of the named-read IC at the
+// access site was implemented and measured (2026-06-08) — no movement on a warm
+// YouTube load (totalApply 20.1s vs 19.8s control, within noise).  The receiver is
+// already spilled to the value stack by withStackCacheSuppressed and the result must
+// be written back there, so inlining saves only the call/ret and keeps the same
+// memory traffic; the own-data monomorphic hit is already the cheap path.  The dead
+// flag and its emitter were deleted.  Do not repeat read-side IC inlining.
 
 let private baselineV4ProfileNodeStatsEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PROFILE_NODES") = "1"
@@ -8910,69 +8902,13 @@ let private getSemanticNamedReadICWord jit =
     if wordSemanticNamedReadICAddr = 0L then wordSemanticNamedReadICAddr <- compileNamedReadICWord jit
     wordSemanticNamedReadICAddr
 
-/// Emit a named-property read through the per-site IC.  When MIC inlining is on,
-/// emit the entry0 own-data fast path inline (no threaded call, receiver kept in
-/// registers) and fall through to the shared IC word on any miss; otherwise emit
-/// the plain threaded call.  The inline path mirrors the entry0 own-shape path of
-/// compileNamedReadICWord exactly — heap-pointer check (low 3 bits 0, which also
-/// excludes undefined/null/smi/bool/symbol), ordinary-object tag (2), entry0
-/// shape match, own-data only (protoValidity == 0) — so every case it does not
-/// serve (non-ordinary/forwarded receivers, empty/poly/proto/dyn-map entries)
-/// bails to the word and keeps canonical semantics.  The receiver sits at
-/// [R13-8] (stack cache is flushed here) and the result replaces it in place, so
-/// the net stack effect is identical to the word (pop receiver, push value).
+/// Emit a named-property read through the per-site IC: a threaded call to the
+/// shared named-read IC word, with the symbol and IC slot address in the call
+/// stream.  The receiver sits at [R13-8] and the result replaces it in place.
 let private emitNamedReadIC (jit: JitCompiler) (emitter: ThreadedEmitter) (symbolOperand: int32) (icSlotAddr: int64) =
-    let buf = emitter.Buffer
-    if baselineV4MICInlineEnabled () then
-        let missPatches = ResizeArray<int>()
-        // receiver (heap offset) at [R13-8]
-        buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
-        // heap-pointer check: low 3 bits == 0
-        buf.Emit(X64.movRegReg Reg.RDX Reg.RDI)
-        buf.Emit(andImm32 Reg.RDX 7)
-        buf.Emit(X64.jneRel32 0); missPatches.Add(buf.Position - 4)
-        // abs(receiver) and ordinary-object heap tag (2)
-        buf.Emit(X64.movRegReg Reg.R8 Reg.RDI)
-        buf.Emit(X64.addRegReg Reg.R8 Reg.R14)
-        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 0)
-        buf.Emit(andImm32 Reg.RCX 0xFF)
-        buf.Emit(X64.cmpImm32 Reg.RCX 2)
-        buf.Emit(X64.jneRel32 0); missPatches.Add(buf.Position - 4)
-        // shape id and slot base
-        buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R8 4)
-        buf.Emit(X64.movImm64 Reg.R9 (uint64 icSlotAddr))
-        // entryCount >= 1
-        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (int32 icSlotEntryCountOffset))
-        buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
-        buf.Emit(X64.jeRel32 0); missPatches.Add(buf.Position - 4)
-        // entry0 shape match
-        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotShapeIdOffset))
-        buf.Emit(X64.cmpRegReg32 Reg.RCX Reg.R11)
-        buf.Emit(X64.jneRel32 0); missPatches.Add(buf.Position - 4)
-        // entry0 own-data only (protoValidity == 0 excludes proto and dyn-map)
-        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R9 (int32 icSlotProtoValidityOffset))
-        buf.Emit(X64.testRegReg Reg.R11 Reg.R11)
-        buf.Emit(X64.jneRel32 0); missPatches.Add(buf.Position - 4)
-        // HIT: value = [abs(props) + byteOffset - 4] (32-bit, zero-extended)
-        buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (int32 icSlotByteOffsetOffset))
-        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
-        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
-        buf.Emit(X64.subImm32 Reg.RDX 4)
-        buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
-        buf.Emit(movMemDisp8Reg Reg.R13 -8y Reg.RAX)
-        buf.Emit(X64.jmpRel32 0)
-        let afterPatch = buf.Position - 4
-        // MISS: shared named-read IC word (operands in the call stream)
-        let missPos = buf.Position
-        for p in missPatches do patchRel32 buf p missPos
-        emitThreadedCall emitter (getSemanticNamedReadICWord jit)
-        emitI32 emitter symbolOperand
-        emitI64 emitter icSlotAddr
-        patchRel32 buf afterPatch buf.Position
-    else
-        emitThreadedCall emitter (getSemanticNamedReadICWord jit)
-        emitI32 emitter symbolOperand
-        emitI64 emitter icSlotAddr
+    emitThreadedCall emitter (getSemanticNamedReadICWord jit)
+    emitI32 emitter symbolOperand
+    emitI64 emitter icSlotAddr
 
 let private getMethodNamedReadWord jit =
     if wordMethodNamedReadAddr = 0L then wordMethodNamedReadAddr <- compileMethodNamedReadWord jit

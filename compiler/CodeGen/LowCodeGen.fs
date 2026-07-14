@@ -275,31 +275,6 @@ let private localRaEnabled () =
     | "0" -> false
     | _ -> true
 
-let private localRaRegReuseEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_LOCAL_RA_REG_REUSE") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private localRaReleaseEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_LOCAL_RA_RELEASE") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private localRaStackReuseEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_LOCAL_RA_STACK_REUSE") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private localRaReleaseRootsEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_LOCAL_RA_RELEASE_ROOTS") with
-    | "1" | "true" | "TRUE" -> true
-    | _ -> false
-
-let private localRaCopyCoalesceEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_LOCAL_RA_COPY_COALESCE") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
 let mutable private diagLocalRaReleases = 0
 let mutable private diagLocalRaRegReuses = 0
 let mutable private diagLocalRaStackReuses = 0
@@ -328,7 +303,7 @@ let private locStillReferenced (ctx: AllocCtx) (owner: VReg) (loc: Location) =
     |> Seq.exists (fun kv -> kv.Key <> owner && kv.Value = loc)
 
 let private releaseVReg (ctx: AllocCtx) (vr: VReg) =
-    if localRaEnabled() && localRaReleaseEnabled() && not (ctx.ReleaseProtected.Contains vr) then
+    if localRaEnabled() && not (ctx.ReleaseProtected.Contains vr) then
         match ctx.VRegLoc.TryGetValue vr with
         | true, loc ->
             ctx.VRegLoc.Remove vr |> ignore
@@ -337,17 +312,12 @@ let private releaseVReg (ctx: AllocCtx) (vr: VReg) =
             ctx.KnownFreshHeapRefs.Remove vr |> ignore
             if not (locStillReferenced ctx vr loc) then
                 match loc with
-                | InReg reg ->
-                    if localRaRegReuseEnabled() then
-                        insertFreeReg ctx reg
-                | Stack offset ->
-                    if localRaStackReuseEnabled() then
-                        insertFreeStackSlot ctx offset
+                | InReg reg -> insertFreeReg ctx reg
+                | Stack offset -> insertFreeStackSlot ctx offset
             match ctx.GcHomes.TryGetValue vr with
             | true, home ->
                 ctx.GcHomes.Remove vr |> ignore
-                if localRaStackReuseEnabled() then
-                    insertFreeStackSlot ctx home
+                insertFreeStackSlot ctx home
             | false, _ -> ()
             ctx.LocalRaReleases <- ctx.LocalRaReleases + 1
             diagLocalRaReleases <- diagLocalRaReleases + 1
@@ -793,16 +763,6 @@ let private fsharpAggregateRootMask (ctorName: string) (fieldCount: int) =
     else
         (1L <<< fieldCount) - 1L
 
-let private inlineSmallArraysEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_LOWIR_INLINE_SMALL_ARRAYS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private skipDeadPrimResultStoreEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_LOWIR_SKIP_DEAD_PRIM_RESULT_STORE") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
 let private directCompareBranchEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_DIRECT_COMPARE_BRANCH") with
     | "0" | "false" | "FALSE" -> false
@@ -825,11 +785,6 @@ let private asciiPredicateBranchEnabled () =
 
 let private rawPrivateUnionTagEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_RAW_PRIVATE_UNION_TAG") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private arrPushFastPathEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_CODEGEN_ARR_PUSH_FAST_PATH") with
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
@@ -1631,9 +1586,7 @@ let private tryCoalesceCopy (ctx: AllocCtx) (dst: VReg) (src: VReg) : bool =
         match ctx.VRegBindCounts.TryGetValue(v) with
         | true, count -> count
         | false, _ -> 0
-    if not (localRaCopyCoalesceEnabled()) then
-        false
-    elif dst = src then
+    if dst = src then
         match ctx.VRegLoc.TryGetValue(src) with
         | true, _ ->
             ctx.RootKinds.[dst] <- sourceRootKind ()
@@ -2571,11 +2524,13 @@ let private releaseDeadAtomUsesWithLive (ctx: AllocCtx) (liveAfter: Set<VReg>) (
         for atom in atoms do
             match atom with
             | Vreg vr when not (Set.contains vr liveAfter) ->
+                // GC roots are never released here: a root's stack home must stay live
+                // for the collector until the frame is torn down.
                 let isRoot =
                     match ctx.RootKinds.TryGetValue vr with
                     | true, value -> value
                     | false, _ -> false
-                if (not isRoot) || localRaReleaseRootsEnabled() then
+                if not isRoot then
                     releaseVReg ctx vr
             | _ -> ()
 
@@ -2704,7 +2659,7 @@ let private callRootFrameSlots (mapOpt: GcStackMap option) =
     |> Option.defaultValue 0
 
 let private canSkipDeadPrimResultStore (ctx: AllocCtx) (vr: VReg) (primop: Primop) (body: Expr) =
-    if not (skipDeadPrimResultStoreEnabled()) || not (primHasOnlyDummyResult primop) then
+    if not (primHasOnlyDummyResult primop) then
         false
     else
         let bindCount =
@@ -3399,7 +3354,7 @@ let private computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr)
                 when isFSharpAggregateAllocationConstructor name ->
                 Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetJsNewArray(v, elems, _)
-                when inlineSmallArraysEnabled() && elems.Length < smallArrayLengthSentinel ->
+                when elems.Length < smallArrayLengthSentinel ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
             | LetFSharpPackedAggregate(v, _, elems, _) ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
@@ -3540,7 +3495,7 @@ let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry
                 when lowBuiltinEmitsCallSafepoint builtins name args ->
                 Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetJsNewArray(v, elems, _)
-                when not (inlineSmallArraysEnabled() && elems.Length < smallArrayLengthSentinel)
+                when not (elems.Length < smallArrayLengthSentinel)
                      && registeredBuiltinMaySafepoint builtins "arr_alloc" ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
             | _ -> None)
@@ -9523,7 +9478,7 @@ let rec private genPrimopWithCallerSaved
     | LowBuiltin("fsharp_byte_array_set_u8"), [arr; index; value] ->
         Instr(genFSharpByteArraySetU8 ctx arr index value true)
 
-    | LowBuiltin("method_arr_push"), [arr; value] when arrPushFastPathEnabled() && BuiltinRegistry.isRegistered builtins "method_arr_push" ->
+    | LowBuiltin("method_arr_push"), [arr; value] when BuiltinRegistry.isRegistered builtins "method_arr_push" ->
         genArrPushFastPath ctx builtins callerSavedRegs arr value
 
     | LowBuiltin("fsharp_array_alloc"), [length] ->
@@ -9923,7 +9878,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             advance body [arr; idx; value]
         | LetJsNewArray(vr, elems, body) ->
             let loc = allocate ctx vr
-            if inlineSmallArraysEnabled() && elems.Length < smallArrayLengthSentinel then
+            if elems.Length < smallArrayLengthSentinel then
                 ctx.RootKinds.[vr] <- false
                 let cap = smallArrayCapacity elems.Length
                 let allocationBytes = smallArrayAllocSize elems.Length
@@ -12423,7 +12378,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             advance body [arr; idx; value]
         | LetJsNewArray(vr, elems, body) ->
             let loc = allocate ctx vr
-            if inlineSmallArraysEnabled() && elems.Length < smallArrayLengthSentinel then
+            if elems.Length < smallArrayLengthSentinel then
                 ctx.RootKinds.[vr] <- false
                 let cap = smallArrayCapacity elems.Length
                 let allocationBytes = smallArrayAllocSize elems.Length

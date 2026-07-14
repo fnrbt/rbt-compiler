@@ -692,7 +692,6 @@ let private knownJavaScriptBuiltinNames =
         "objSetNamedObjectPropStruct"
         "objSetNamedObjectPropStructNewShape"
         "proxy_get_target"
-        "routeForwardRecur"
         "shape_transition_lookup"
         "shape_transition_record"
         "strictEqual"

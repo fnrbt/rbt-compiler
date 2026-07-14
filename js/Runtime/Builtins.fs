@@ -324,12 +324,8 @@ let private builtinPerfEnabledSlot = 36
 // so its address can be baked as an int64 immediate into compiled JIT bytes (and
 // the snapshot). Untouched by resetBuiltinPerfCounters (which only clears 0-35,37).
 let private computedKeyWriteFlagSlot = 38
-// Slot 40: route-forward promotion flag (JS_PROMOTE_ROUTE=1). When set, a brand-new
-// computed-key write on a SMALL plain object is routed to a shape transition instead
-// of the dyn-map (experiment: measure shapeDelta + dyn-insert reduction). In the
-// reset-preserved range (38-40), so JS_DYNMAP_STATS's counter reset won't clear it.
 // NOTE: slot 39 is the global read stub-cache base pointer (set below) — do NOT use it.
-let private promoteRouteFlagSlot = 40
+// Slot 40 is free (was the route-forward promotion flag; experiment closed, see B6).
 let private shapeAllocBuiltinSlot = 41
 let private shapeAllocCatchupSlot = 42
 let private shapeAllocNamedNewSlot = 43
@@ -465,11 +461,8 @@ let private dynInsLen4Slot = 157
 let private dynInsLen8Slot = 158
 let private dynInsLen16Slot = 159
 let private dynInsLen17Slot = 160
-// Recurrence-gate config: T (promotion threshold, from JS_PROMOTE_T) and a transient
-// force-shape flag (set per promoted write so the shape path skips the fanout/dyn-map
-// bounce — recurrence is a stronger "not churn" signal than the fanout heuristic).
-let private promoteThresholdSlot = 161
-let private routeForceShapeSlot = 162
+// Slots 161-162 are free (were the route-forward recurrence-gate threshold and the
+// transient force-shape flag; experiment closed, see B6).
 // Slot 163: monotone minor-GC counter (incremented at gc_collect_minor entry).
 // Diagnostic: lets crash logs/interval dumps tell whether a collection ever ran.
 let gcMinorCountSlot = 163
@@ -593,25 +586,6 @@ let clearGlobalReadStubCache () =
 
 /// Stable address of the computed-key-write signal flag (see slot comment above).
 let computedKeyWriteFlagAddr = builtinPerfAddr computedKeyWriteFlagSlot
-let private promoteRouteFlagAddr = builtinPerfAddr promoteRouteFlagSlot
-let private promoteThresholdAddr = builtinPerfAddr promoteThresholdSlot
-let routeForceShapeAddr = builtinPerfAddr routeForceShapeSlot
-do
-    // Set the route-forward flag once at startup from the env (runtime slot read by
-    // objSetComputedKey; not baked, so warm-snapshot loads honor it). Reset-preserved.
-    if System.Environment.GetEnvironmentVariable("JS_PROMOTE_ROUTE") = "1" then
-        Marshal.WriteInt64(nativeint promoteRouteFlagAddr, 1L)
-    let t =
-        match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_PROMOTE_T")) with
-        | true, v when v > 0L -> v
-        | _ -> 16L
-    Marshal.WriteInt64(nativeint promoteThresholdAddr, t)
-// Recurrence-gate table: open-addressed (transitionKey:i64, count:i64) pairs.
-// transitionKey = mix(shapeId, keyHash); a transition seen >= T times -> promote.
-let private routeRecurTableSlots = 1 <<< 20
-let private routeRecurTableMask = int64 (routeRecurTableSlots - 1)
-let private routeRecurTableAddr =
-    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x50010D000000L (routeRecurTableSlots * 16))
 // DOM thin-surface shared memory: command-ring header+buffer, weak wrapper
 // table, drop ring (see Js.QuoteLang.DomRingLayout and
 // docs/DOM-BATCHED-BOUNDARY-DESIGN.md). Allocated HERE — beside the collector
@@ -3796,9 +3770,6 @@ let objDynMapSetFlags (obj: int64) (nameStr: int64) (flags: int64) : int64 = bui
 let objDynMapLiveCount (obj: int64) : int64 = builtinStub "objDynMapLiveCount"
 let objDynMapEntryAt (obj: int64) (n: int64) (wantValue: int64) : int64 = builtinStub "objDynMapEntryAt"
 let objSetComputedKey (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetComputedKey"
-// Recurrence gate: returns 1 if the (object's shapeId, keyHash) transition has been
-// seen >= T times (a recurring record-type prefix worth promoting to a shape), else 0.
-let routeForwardRecur (obj: int64) (nameStr: int64) : int64 = builtinStub "routeForwardRecur"
 // Declared here (before obj_set_prop) so obj_set_prop's tiered named tail can call it.
 let objSetNamedObjectPropExisting (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropExisting"
 let objSetNamedObjectPropAfterOwnMiss (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropAfterOwnMiss"
@@ -3896,8 +3867,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let dirtyCardMinOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMin"))
     let dirtyCardMaxOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMax"))
     let computedFlagAddr = computedKeyWriteFlagAddr
-    let routeFlagAddr = promoteRouteFlagAddr
-    let forceShapeAddr = routeForceShapeAddr
     let objSetPropCounterAddr = builtinPerfAddr 3
     let setLengthCounterAddr = builtinPerfAddr 5
     let setYtCounterAddr = builtinPerfAddr 7
@@ -4445,32 +4414,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             // the key value. A key lives in the shape XOR the dynamic map; both setters
             // check BOTH tiers for an existing key and differ only in where a BRAND-NEW
             // key goes — computed -> map (kills dynamic-key shape churn), named -> shape.
-            // Route-forward (JS_PROMOTE_ROUTE): a brand-new computed key on a SMALL
-            // plain object takes the NAMED branch (shape transition) instead of the
-            // dyn-map. Correct because the named path hashes the actual nameStr and
-            // handles the same semantics (existing/proto/accessor/setter) as a named
-            // write; reads check shape-then-map, so it coexists with any dyn-map keys.
-            // Capped at <8 shape props so dynamic objects can't grow an unbounded chain.
-            // Route-forward + recurrence gate: promote a brand-new computed key to a shape
-            // only if the object is small AND this (shapeId,key) transition has recurred
-            // >= T times (a proven record-type prefix — not a one-off, so no churn).
-            let routeFwdSmall =
-                if load64i routeFlagAddr <> 0L && headerTag = 2L && computedKeyWrite <> 0L then
-                    let curShapeId = int64 (load32i(rawAbsPtr + 4L))
-                    let curDescAddr = load64i(ctxAddr + shapeTableOffset) + ((curShapeId >>> 8) * shapeDescSize)
-                    let curPropCount = int64 (Shape.propCountPtr (Shape.header curDescAddr) |> deref)
-                    if curPropCount < 8L && routeForwardRecur liveObjOff liveNameStr <> 0L then 1L else 0L
-                else 0L
-            if headerTag = 2L && computedKeyWrite <> 0L && routeFwdSmall = 1L then
-                // Clear the (possibly stale) active name symbol so the shape descriptor is
-                // tagged by hash only; force-shape so the fanout guard doesn't bounce this
-                // proven-recurring key back to the dyn-map. Then use the named path.
-                store64i(ctxAddr + currentNameSymbolOffset) 0L |> ignore
-                store64i forceShapeAddr 1L |> ignore
-                let r = objSetNamedObjectProp liveObjOff liveNameStr value
-                store64i forceShapeAddr 0L |> ignore
-                r
-            elif headerTag = 2L && computedKeyWrite <> 0L then
+            if headerTag = 2L && computedKeyWrite <> 0L then
                 objSetComputedKey liveObjOff liveNameStr value
             elif headerTag = 2L then
                 if perfEnabled then
@@ -4604,7 +4548,6 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapLiveCount @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapEntryAt @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetComputedKey @>)
-    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ routeForwardRecur @>)
 
 let createJsArrayBufferMaterializeHostDataBuiltin () : Builtin =
     let arrayBufferDataSlot = Js.QuoteLang.JsHeap.HiddenSlot.arrayBufferData
@@ -6598,7 +6541,6 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
     defineBuiltin "objSetNamedObjectPropCachedChild" quot.Raw
 
 let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
-    let routeForceShapeNSAddr = routeForceShapeAddr
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
     let shapeCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeCount"))
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
@@ -6747,18 +6689,13 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
                 hash <> prototypeHash &&
                 hash <> protoNameHash &&
                 hasLiveDynMapEntriesAt rawAbsPtr
-            // Recurrence-gate override: a promoted route-forward write (forceShape) has
-            // PROVEN this transition recurs, which is a stronger "not churn" signal than
-            // the fanout heuristic — so force the shape instead of bouncing to the map.
-            let forceShapeRF = load64i routeForceShapeNSAddr <> 0L
             let useMapForNewNamedShape =
-                not forceShapeRF &&
-                (hasDynamicMapEntries ||
-                 curPropCount >= namedShapeMapThreshold ||
-                 (not isGlobalThis &&
-                  hash <> prototypeHash &&
-                  hash <> protoNameHash &&
-                  namedParentFanoutCount curTableIdx >= namedShapeParentFanoutThreshold))
+                hasDynamicMapEntries ||
+                curPropCount >= namedShapeMapThreshold ||
+                (not isGlobalThis &&
+                 hash <> prototypeHash &&
+                 hash <> protoNameHash &&
+                 namedParentFanoutCount curTableIdx >= namedShapeParentFanoutThreshold)
             if useMapForNewNamedShape then
                 objDynMapSet liveObjOff nameStr liveValue
             else
@@ -8297,54 +8234,6 @@ let createObjDynMapEntryAtBuiltin (ctxAddr: int64) : Builtin =
                         result
     @>
     defineBuiltin "objDynMapEntryAt" quot.Raw
-
-let createRouteForwardRecurBuiltin (ctxAddr: int64) : Builtin =
-    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
-    let tableBase = routeRecurTableAddr
-    let tableMask = routeRecurTableMask
-    let tAddr = promoteThresholdAddr
-    let quot = <@
-        fun (obj: int64) (nameStr: int64) ->
-            if (obj &&& 7L) <> 0L || obj = 0L || (nameStr &&& 7L) <> 0L || nameStr = 0L then 0L
-            else
-                let hb = load64i(ctxAddr + heapBaseOffset)
-                let mutable abs = obj + hb
-                let mutable tg = int64 (load32i abs) &&& 0xFFL
-                while tg = 7L do
-                    abs <- (int64 (load32i(abs + 4L))) + hb
-                    tg <- int64 (load32i abs) &&& 0xFFL
-                if tg <> 2L then 0L
-                else
-                    let shapeId = int64 (load32i(abs + 4L))
-                    let s = Str.open_ (int32 nameStr)
-                    let n = Str.length s
-                    let mutable h = ~~~0x340d631b7bdddcdaL
-                    let mutable i = 0L
-                    while i < n do
-                        h <- (h ^^^ (Str.get s i)) * 0x100000001b3L
-                        i <- i + 1L
-                    let mixed = (shapeId * 0x9E3779B97F4A7C15L) ^^^ h
-                    let tk = if mixed = 0L then 1L else mixed
-                    let mutable idx = tk &&& tableMask
-                    let mutable result = 0L
-                    let mutable searching = 1L
-                    while searching = 1L do
-                        let entryAddr = tableBase + idx * 16L
-                        let slotKey = load64i entryAddr
-                        if slotKey = 0L then
-                            store64i entryAddr tk |> ignore
-                            store64i (entryAddr + 8L) 1L |> ignore
-                            searching <- 0L
-                        elif slotKey = tk then
-                            let c = (load64i (entryAddr + 8L)) + 1L
-                            store64i (entryAddr + 8L) c |> ignore
-                            if c >= (load64i tAddr) then result <- 1L
-                            searching <- 0L
-                        else
-                            idx <- (idx + 1L) &&& tableMask
-                    result
-    @>
-    defineBuiltin "routeForwardRecur" quot.Raw
 
 // --- DOM command-ring native enqueue builtins (raw-mode; no managed crossing) ---
 // The GC-mode DOM shell (ThinDomRuntime) calls these via DomRing.* markers to

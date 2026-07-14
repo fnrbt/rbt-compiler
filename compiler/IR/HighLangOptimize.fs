@@ -223,11 +223,6 @@ let rec private isPure expr =
     | HL.Lambda _ -> true
     | _ -> false
 
-let private hlInlineEnabled () =
-    match Environment.GetEnvironmentVariable("JS_HL_INLINE") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
 let private hlInlineMaxNodes () =
     match Int32.TryParse(Environment.GetEnvironmentVariable("JS_HL_INLINE_MAX_NODES")) with
     | true, n when n > 0 -> n
@@ -828,30 +823,23 @@ let rec private optimizeExprPass expr =
                     |> List.map (fun (name, ps, rest, body) -> name, ps, rest, go body)
                 let body' = go body
                 bindings', body')
-        if hlInlineEnabled() then
-            let maxNodes = hlInlineMaxNodes()
-            let candidates =
-                timed "inline-candidates" (fun () ->
-                    bindings'
-                    |> List.choose (fun (name, ps, rest, body) ->
-                        if inlineCandidate maxNodes name ps rest body then Some(name, (ps, body))
-                        else None)
-                    |> Map.ofList)
-            let bindings'' =
-                timed "inline-bindings" (fun () ->
-                    bindings'
-                    |> List.map (fun (name, ps, rest, body) -> name, ps, rest, inlineCalls candidates body))
-            let body'' =
-                timed "inline-body" (fun () -> inlineCalls candidates body')
-            let bindings''' = bindings''
-            let body''' = body''
-            let pruned =
-                timed "prune" (fun () -> pruneUnreferencedLetRec bindings''' body''')
-            HL.LetRec(pruned, body''')
-        else
-            let pruned =
-                timed "prune" (fun () -> pruneUnreferencedLetRec bindings' body')
-            HL.LetRec(pruned, body')
+        let maxNodes = hlInlineMaxNodes()
+        let candidates =
+            timed "inline-candidates" (fun () ->
+                bindings'
+                |> List.choose (fun (name, ps, rest, body) ->
+                    if inlineCandidate maxNodes name ps rest body then Some(name, (ps, body))
+                    else None)
+                |> Map.ofList)
+        let bindings'' =
+            timed "inline-bindings" (fun () ->
+                bindings'
+                |> List.map (fun (name, ps, rest, body) -> name, ps, rest, inlineCalls candidates body))
+        let body'' =
+            timed "inline-body" (fun () -> inlineCalls candidates body')
+        let pruned =
+            timed "prune" (fun () -> pruneUnreferencedLetRec bindings'' body'')
+        HL.LetRec(pruned, body'')
     | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) ->
         let a' = go a

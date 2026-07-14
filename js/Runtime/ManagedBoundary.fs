@@ -178,10 +178,10 @@ let private envEnabled name =
     | _ -> true
 
 let strictBoundaryEnabled () =
-    envEnabled "JS_MANAGED_BOUNDARY_STRICT" || envEnabled "JS_BOUNDARY_STRICT"
+    envEnabled "JS_MANAGED_BOUNDARY_STRICT"
 
 let traceBoundaryEnabled () =
-    envEnabled "JS_MANAGED_BOUNDARY_TRACE" || envEnabled "JS_BOUNDARY_TRACE"
+    envEnabled "JS_MANAGED_BOUNDARY_TRACE"
 
 let registerManagedCallbackSurface (name: string) (kind: ManagedCallbackKind) (arity: int) =
     if traceBoundaryEnabled() then

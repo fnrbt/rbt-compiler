@@ -3658,9 +3658,7 @@ let private createCompileShapeRegistry () =
     shapeRegistry
 
 let private seedFrontendInlineCaches (shapeRegistry: Js.Object.Shape.ShapeRegistry) (prog: HL.Module) : HL.Module =
-    match System.Environment.GetEnvironmentVariable("JS_HL_IC_SEED") with
-    | "0" -> prog
-    | _ -> Js.Compile.HlIcSeed.seedModule shapeRegistry prog
+    Js.Compile.HlIcSeed.seedModule shapeRegistry prog
 
 /// Test-only override: lets the JsIR→HL front-end engage on the HL/CPS tier
 /// without the baseline JIT being active (used by the A2 differential harness
@@ -7308,96 +7306,6 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     | None ->
         failwith "obj_set_prop function not found in compiled program"
 
-/// Test LetRec pipeline: compile HL modules with LetRec and check for errors
-let testLetRecPipeline () =
-    let mutable passed = 0
-    let mutable failed = 0
-    let testCase (name: string) (prog: HL.Module) =
-        try
-            let cpsProg = Pipeline.compile prog
-            let linearProg = Linearity.linearizeProgram cpsProg
-            let _lowProg = LowerToLowIR.lowerProgram linearProg false false
-            passed <- passed + 1
-        with ex ->
-            failed <- failed + 1
-
-    let s = Id.src
-    // Test 1: Simple recursive factorial
-    let factBody =
-        HL.IfJsBool(
-            HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]),
-            HL.Lit(HL.LInt 1L),
-            HL.Op(IMul W64, [HL.Var(s "n"); HL.FSharpCall(HL.Var(s "fact"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])])])
-        )
-    testCase "simple-fact" {
-        Main = HL.LetRec([(s "test1", [s "x"], None,
-                    HL.LetRec([(s "fact", [s "n"], None, factBody)], HL.FSharpCall(HL.Var(s "fact"), [HL.Var(s "x")])))],
-                  HL.Return [HL.Const 0L]) }
-
-    // Test 2: Two mutually recursive functions (isEven/isOdd)
-    let isEvenBody = HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
-                           HL.FSharpCall(HL.Var(s "isOdd"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
-    let isOddBody = HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 0L),
-                          HL.FSharpCall(HL.Var(s "isEven"), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
-    testCase "mutual-rec" {
-        Main = HL.LetRec([(s "test2", [s "x"], None,
-                    HL.LetRec([(s "isEven", [s "n"], None, isEvenBody); (s "isOdd", [s "n"], None, isOddBody)],
-                              HL.FSharpCall(HL.Var(s "isEven"), [HL.Var(s "x")])))],
-                  HL.Return [HL.Const 0L]) }
-
-    // Test 3: Recursive function with while loop in body
-    let sumBody =
-        HL.Let([s "acc"], HL.Lit(HL.LInt 0L),
-            HL.Let([s "i"], HL.Lit(HL.LInt 0L),
-                HL.Seq(HL.Loop(HL.IfJsBool(
-                    HL.Op(ICmp(W64, Lt), [HL.Var(s "i"); HL.Var(s "n")]),
-                    HL.Seq(HL.Set(s "acc", HL.Op(IAdd W64, [HL.Var(s "acc"); HL.Var(s "i")])),
-                           HL.Seq(HL.Set(s "i", HL.Op(IAdd W64, [HL.Var(s "i"); HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
-                    HL.Break(0, []))), HL.Var(s "acc"))))
-    testCase "rec-with-loop" {
-        Main = HL.LetRec([(s "test3", [s "x"], None,
-                    HL.LetRec([(s "sum", [s "n"], None, sumBody)], HL.FSharpCall(HL.Var(s "sum"), [HL.Var(s "x")])))],
-                  HL.Return [HL.Const 0L]) }
-
-    // Test 4: Multiple calls to same letrec function (multiple call sites)
-    testCase "multi-callsite" {
-        Main = HL.LetRec([(s "test4", [s "x"], None,
-                    HL.LetRec([(s "fact", [s "n"], None, factBody)],
-                              HL.Op(IAdd W64, [HL.FSharpCall(HL.Var(s "fact"), [HL.Var(s "x")]);
-                                               HL.FSharpCall(HL.Var(s "fact"), [HL.Op(IAdd W64, [HL.Var(s "x"); HL.Lit(HL.LInt 1L)])])])))],
-                  HL.Return [HL.Const 0L]) }
-
-    // Test 5: Complex mutual recursion with loops + cross-calls (mimics JSON stringify)
-    let writeValBody =
-        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt 1L),
-            HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "v"); HL.Lit(HL.LInt 1L)]), HL.Lit(HL.LInt 2L),
-                HL.FSharpCall(HL.Var(s "writeArr"), [HL.Var(s "v")])))
-    let writeArrBody =
-        HL.Let([s "i"], HL.Lit(HL.LInt 0L),
-                HL.Seq(HL.Loop(HL.IfJsBool(
-                    HL.Op(ICmp(W64, Lt), [HL.Var(s "i"); HL.Var(s "arr")]),
-                HL.Seq(HL.FSharpCall(HL.Var(s "writeVal"), [HL.Var(s "i")]),
-                       HL.Seq(HL.Set(s "i", HL.Op(IAdd W64, [HL.Var(s "i"); HL.Lit(HL.LInt 1L)])), HL.Continue 0)),
-                HL.Break(0, []))), HL.Var(s "arr")))
-    testCase "complex-mutual" {
-        Main = HL.LetRec([(s "test5", [s "x"], None,
-                    HL.LetRec([(s "writeVal", [s "v"], None, writeValBody); (s "writeArr", [s "arr"], None, writeArrBody)],
-                              HL.FSharpCall(HL.Var(s "writeVal"), [HL.Var(s "x")])))],
-                  HL.Return [HL.Const 0L]) }
-
-    // Test 6: 4 mutually recursive functions
-    let mkBody next retVal =
-        HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var(s "n"); HL.Lit(HL.LInt 0L)]), HL.Lit(HL.LInt retVal),
-              HL.FSharpCall(HL.Var(s next), [HL.Op(ISub W64, [HL.Var(s "n"); HL.Lit(HL.LInt 1L)])]))
-    testCase "4-way-mutual" {
-        Main = HL.LetRec([(s "test6", [s "x"], None,
-                    HL.LetRec([(s "fA", [s "n"], None, mkBody "fB" 0L); (s "fB", [s "n"], None, mkBody "fC" 1L);
-                               (s "fC", [s "n"], None, mkBody "fD" 2L); (s "fD", [s "n"], None, mkBody "fA" 3L)],
-                              HL.FSharpCall(HL.Var(s "fA"), [HL.Var(s "x")])))],
-                  HL.Return [HL.Const 0L]) }
-
-    printfn "  [letrec-test] %d/%d passed" passed (passed + failed)
-
 let private builtinCompileProfileEnabled () =
     System.Environment.GetEnvironmentVariable("JS_BUILTIN_COMPILE_PROFILE") = "1"
 
@@ -10214,8 +10122,6 @@ let forceMinorGcForTesting () =
 let initializeIC (jit: JitCompiler) =
     let ctxAddr = int64 contextPtr
     printfn "Initializing IC slow path with context at 0x%X" ctxAddr
-    if System.Environment.GetEnvironmentVariable("JS_RUN_LETREC_PIPELINE_SELFTEST") = "1" then
-        testLetRecPipeline () |> ignore
     compileSingleBuiltin jit (createStringHashValueBuiltin()) 1 |> ignore
     registerObjGetByNameMarkers()
     compileSingleBuiltin jit (createShapeTransitionLookupBuiltin ctxAddr) 2 |> ignore
@@ -10250,7 +10156,6 @@ let initializeIC (jit: JitCompiler) =
     // objSetComputedKey routes computed writes through the semantic front path,
     // then maps ordinary new own data properties.
     compileSingleBuiltin jit (createObjSetComputedKeyBuiltin ctxAddr) 3 |> ignore
-    compileSingleBuiltin jit (createRouteForwardRecurBuiltin ctxAddr) 2 |> ignore
     // DOM command-ring native enqueue builtins (called from the GC DOM shell via
     // DomRing.* markers; raw store64i into the shared ring, no managed crossing).
     compileSingleBuiltin jit (createDomRingCreateBuiltin ctxAddr) 2 |> ignore

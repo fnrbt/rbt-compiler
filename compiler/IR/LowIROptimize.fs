@@ -788,9 +788,6 @@ let private signCleanFoldEnabled () =
 let private fsharpAggregateFieldForwardEnabled () =
     System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FSHARP_AGG_FIELD_FORWARD") <> "0"
 
-let private deadFSharpAggregateDceEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_DEAD_FSHARP_AGG") <> "0"
-
 let private fsharpAggregateRootMask (ctorName: string) =
     let marker = ":gc="
     let idx = ctorName.LastIndexOf(marker, System.StringComparison.Ordinal)
@@ -2493,295 +2490,289 @@ let private computeLabelRefCounts expr =
     |> Seq.map (fun kv -> kv.Key, kv.Value)
     |> Map.ofSeq
 
-let private labelConstParamSpecializationEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_LABEL_CONST_PARAMS") <> "0"
-
 let private specializeConstantLabelParams expr =
-    if not (labelConstParamSpecializationEnabled()) then
-        expr, emptyStats
-    else
-        let protectedLabels = collectProtectedLabels expr
-        let mutable specialized = 0L
+    let protectedLabels = collectProtectedLabels expr
+    let mutable specialized = 0L
 
-        let rec go e =
+    let rec go e =
+        match e with
+        | MultiLabel blocks ->
+            let blocks0 = blocks |> List.map (fun (name, pars, body) -> name, pars, go body)
+            specializeMultiLabel blocks0
+        | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
+        | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
+        | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
+        | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
+        | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
+        | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
+        | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
+        | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
+        | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
+        | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
+        | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
+        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+        | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
+        | Call(v, func, args, body) -> Call(v, func, args, go body)
+        | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
+        | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
+        | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
+        | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
+        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
+        | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
+        | Label(name, body) -> Label(name, go body)
+        | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
+        | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
+        | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
+        | PopCatch body -> PopCatch(go body)
+        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
+        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
+        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
+        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
+        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
+        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
+        | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
+        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
+        | Return _
+        | Goto _
+        | GotoArgs _
+        | Throw _
+        | ThrowWithUnwind _ ->
+            e
+
+    and specializeMultiLabel blocks =
+        let sites = System.Collections.Generic.Dictionary<string, ResizeArray<Map<VReg, Atom>>>(System.StringComparer.Ordinal)
+        let blockParams =
+            blocks
+            |> List.map (fun (name, pars, _) -> name, pars)
+            |> Map.ofList
+
+        let addSite label assignments =
+            let map =
+                (Map.empty, assignments)
+                ||> List.fold (fun acc (v, atom) -> Map.add v atom acc)
+            match sites.TryGetValue label with
+            | true, entries -> entries.Add map
+            | false, _ ->
+                let entries = ResizeArray()
+                entries.Add map
+                sites.[label] <- entries
+
+        let rec collectChain assignmentsRev e =
             match e with
-            | MultiLabel blocks ->
-                let blocks0 = blocks |> List.map (fun (name, pars, body) -> name, pars, go body)
-                specializeMultiLabel blocks0
-            | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
-            | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go body)
-            | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, go body)
-            | Store(width, ptr, value, body) -> Store(width, ptr, value, go body)
-            | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, go body)
-            | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, go body)
-            | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
-            | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
-            | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
-            | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-            | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
-            | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
-            | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
-            | Call(v, func, args, body) -> Call(v, func, args, go body)
-            | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
-            | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
-            | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
-            | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-            | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
-            | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
-            | Label(name, body) -> Label(name, go body)
-            | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
-            | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-            | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
-            | PopCatch body -> PopCatch(go body)
-            | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
-            | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
-            | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
-            | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
-            | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
-            | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
-            | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
-            | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
+            | LetAtom(v, atom, body) ->
+                collectChain ((v, atom) :: assignmentsRev) body
+            | Goto label ->
+                addSite label (List.rev assignmentsRev)
+            | GotoArgs(label, args) ->
+                match Map.tryFind label blockParams with
+                | Some pars when pars.Length = args.Length ->
+                    addSite label ((List.rev assignmentsRev) @ (List.zip pars args))
+                | _ ->
+                    addSite label (List.rev assignmentsRev)
+            | other ->
+                collectSites other
+
+        and collectSites e =
+            match e with
+            | LetAtom(v, atom, body) ->
+                collectChain [v, atom] body
+            | Goto label ->
+                addSite label []
+            | GotoArgs(label, args) ->
+                match Map.tryFind label blockParams with
+                | Some pars when pars.Length = args.Length -> addSite label (List.zip pars args)
+                | _ -> addSite label []
+            | LetPrim(_, _, _, body)
+            | LetLoad(_, _, _, body)
+            | Store(_, _, _, body)
+            | LetPtrAdd(_, _, _, body)
+            | LetHeapLoad(_, _, _, _, body)
+            | HeapStore(_, _, _, _, body)
+            | LetAllocPtr(_, body)
+            | SetAllocPtr(_, body)
+            | LetFuncAddr(_, _, body)
+            | LetJsArgCount(_, body)
+            | LetJsArgsBase(_, body)
+            | LetICGet(_, _, _, _, body)
+            | Call(_, _, _, body)
+            | CallIndirect(_, _, _, body)
+            | CallDirect(_, _, _, body)
+            | JsCall(_, _, _, _, body)
+            | JsCallIndirect(_, _, _, _, body)
+            | Label(_, body)
+            | PushCatch(_, body)
+            | PopCatch body
+            | LetJsPropGet(_, _, _, body)
+            | LetJsPropGetDyn(_, _, _, body)
+            | JsPropSet(_, _, _, body)
+            | JsPropSetDyn(_, _, _, body)
+            | LetJsArrayGet(_, _, _, body)
+            | JsArraySet(_, _, _, body)
+            | LetJsNewArray(_, _, body)
+            | LetFSharpPackedAggregate(_, _, _, body)
+            | LetJsNewObject(_, _, body) ->
+                collectSites body
+            | CaseJsBool(_, thn, els)
+            | CaseRawBool(_, thn, els) ->
+                collectSites thn
+                collectSites els
+            | MultiLabel nested ->
+                nested |> List.iter (fun (_, _, body) -> collectSites body)
+            | Loop(_, _, _, body, after) ->
+                collectSites body
+                collectSites after
+            | PushCatchFrame(_, _, body, afterBody) ->
+                collectSites body
+                collectSites afterBody
             | Return _
-            | Goto _
-            | GotoArgs _
             | Throw _
             | ThrowWithUnwind _ ->
-                e
+                ()
 
-        and specializeMultiLabel blocks =
-            let sites = System.Collections.Generic.Dictionary<string, ResizeArray<Map<VReg, Atom>>>(System.StringComparer.Ordinal)
-            let blockParams =
-                blocks
-                |> List.map (fun (name, pars, _) -> name, pars)
-                |> Map.ofList
+        blocks |> List.iter (fun (_, _, body) -> collectSites body)
 
-            let addSite label assignments =
-                let map =
-                    (Map.empty, assignments)
-                    ||> List.fold (fun acc (v, atom) -> Map.add v atom acc)
-                match sites.TryGetValue label with
-                | true, entries -> entries.Add map
-                | false, _ ->
-                    let entries = ResizeArray()
-                    entries.Add map
-                    sites.[label] <- entries
+        let labelSpecs =
+            blocks
+            |> List.choose (fun (name, pars, _) ->
+                if pars.IsEmpty || protectedLabels.Contains name then
+                    None
+                else
+                    match sites.TryGetValue name with
+                    | false, _ -> None
+                    | true, entries when entries.Count = 0 -> None
+                    | true, entries ->
+                        let specs =
+                            pars
+                            |> List.choose (fun p ->
+                                let mutable value: int64 option = None
+                                let mutable ok = true
+                                let mutable i = 0
+                                while ok && i < entries.Count do
+                                    match Map.tryFind p entries.[i] with
+                                    | Some(Lit lit) ->
+                                        match value with
+                                        | None -> value <- Some lit
+                                        | Some existing when existing = lit -> ()
+                                        | Some _ -> ok <- false
+                                    | _ ->
+                                        ok <- false
+                                    i <- i + 1
+                                if ok then value |> Option.map (fun lit -> p, lit) else None)
+                        match specs with
+                        | [] -> None
+                        | _ -> Some(name, Map.ofList specs))
+            |> Map.ofList
 
-            let rec collectChain assignmentsRev e =
+        if labelSpecs.IsEmpty then
+            MultiLabel blocks
+        else
+            let atomWithSpecs specs atom =
+                match atom with
+                | Vreg v ->
+                    match Map.tryFind v specs with
+                    | Some lit -> Lit lit
+                    | None -> atom
+                | Lit _ -> atom
+
+            let rec rewriteChain assignmentsRev e =
                 match e with
                 | LetAtom(v, atom, body) ->
-                    collectChain ((v, atom) :: assignmentsRev) body
+                    rewriteChain ((v, atom) :: assignmentsRev) body
                 | Goto label ->
-                    addSite label (List.rev assignmentsRev)
+                    match Map.tryFind label labelSpecs with
+                    | Some specs ->
+                        let assignments =
+                            assignmentsRev
+                            |> List.rev
+                            |> List.choose (fun (v, atom) ->
+                                if Map.containsKey v specs then
+                                    None
+                                else
+                                    Some(v, atomWithSpecs specs atom))
+                        List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) assignments (Goto label)
+                    | None ->
+                        List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) (Goto label)
                 | GotoArgs(label, args) ->
-                    match Map.tryFind label blockParams with
-                    | Some pars when pars.Length = args.Length ->
-                        addSite label ((List.rev assignmentsRev) @ (List.zip pars args))
-                    | _ ->
-                        addSite label (List.rev assignmentsRev)
+                    let edge =
+                        match Map.tryFind label labelSpecs, Map.tryFind label blockParams with
+                        | Some specs, Some pars when pars.Length = args.Length ->
+                            let args' =
+                                List.zip pars args
+                                |> List.choose (fun (p, atom) ->
+                                    if Map.containsKey p specs then None
+                                    else Some(atomWithSpecs specs atom))
+                            GotoArgs(label, args')
+                        | Some specs, _ ->
+                            GotoArgs(label, args |> List.map (atomWithSpecs specs))
+                        | None, _ ->
+                            GotoArgs(label, args)
+                    List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) edge
                 | other ->
-                    collectSites other
+                    List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) (rewriteSites other)
 
-            and collectSites e =
+            and rewriteSites e =
                 match e with
                 | LetAtom(v, atom, body) ->
-                    collectChain [v, atom] body
-                | Goto label ->
-                    addSite label []
-                | GotoArgs(label, args) ->
-                    match Map.tryFind label blockParams with
-                    | Some pars when pars.Length = args.Length -> addSite label (List.zip pars args)
-                    | _ -> addSite label []
-                | LetPrim(_, _, _, body)
-                | LetLoad(_, _, _, body)
-                | Store(_, _, _, body)
-                | LetPtrAdd(_, _, _, body)
-                | LetHeapLoad(_, _, _, _, body)
-                | HeapStore(_, _, _, _, body)
-                | LetAllocPtr(_, body)
-                | SetAllocPtr(_, body)
-                | LetFuncAddr(_, _, body)
-                | LetJsArgCount(_, body)
-                | LetJsArgsBase(_, body)
-                | LetICGet(_, _, _, _, body)
-                | Call(_, _, _, body)
-                | CallIndirect(_, _, _, body)
-                | CallDirect(_, _, _, body)
-                | JsCall(_, _, _, _, body)
-                | JsCallIndirect(_, _, _, _, body)
-                | Label(_, body)
-                | PushCatch(_, body)
-                | PopCatch body
-                | LetJsPropGet(_, _, _, body)
-                | LetJsPropGetDyn(_, _, _, body)
-                | JsPropSet(_, _, _, body)
-                | JsPropSetDyn(_, _, _, body)
-                | LetJsArrayGet(_, _, _, body)
-                | JsArraySet(_, _, _, body)
-                | LetJsNewArray(_, _, body)
-                | LetFSharpPackedAggregate(_, _, _, body)
-                | LetJsNewObject(_, _, body) ->
-                    collectSites body
-                | CaseJsBool(_, thn, els)
-                | CaseRawBool(_, thn, els) ->
-                    collectSites thn
-                    collectSites els
-                | MultiLabel nested ->
-                    nested |> List.iter (fun (_, _, body) -> collectSites body)
-                | Loop(_, _, _, body, after) ->
-                    collectSites body
-                    collectSites after
-                | PushCatchFrame(_, _, body, afterBody) ->
-                    collectSites body
-                    collectSites afterBody
+                    rewriteChain [v, atom] body
+                | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, rewriteSites body)
+                | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, rewriteSites body)
+                | Store(width, ptr, value, body) -> Store(width, ptr, value, rewriteSites body)
+                | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, rewriteSites body)
+                | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, rewriteSites body)
+                | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, rewriteSites body)
+                | LetAllocPtr(v, body) -> LetAllocPtr(v, rewriteSites body)
+                | SetAllocPtr(atom, body) -> SetAllocPtr(atom, rewriteSites body)
+                | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, rewriteSites body)
+                | LetJsArgCount(v, body) -> LetJsArgCount(v, rewriteSites body)
+                | LetJsArgsBase(v, body) -> LetJsArgsBase(v, rewriteSites body)
+                | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, rewriteSites body)
+                | Call(v, func, args, body) -> Call(v, func, args, rewriteSites body)
+                | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, rewriteSites body)
+                | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, rewriteSites body)
+                | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, rewriteSites body)
+                | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, rewriteSites body)
+                | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, rewriteSites thn, rewriteSites els)
+                | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, rewriteSites thn, rewriteSites els)
+                | Label(name, body) -> Label(name, rewriteSites body)
+                | MultiLabel nested -> MultiLabel(nested |> List.map (fun (name, pars, body) -> name, pars, rewriteSites body))
+                | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, rewriteSites body, rewriteSites after)
+                | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, rewriteSites body, rewriteSites afterBody)
+                | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
+                | PopCatch body -> PopCatch(rewriteSites body)
+                | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, rewriteSites body)
+                | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, rewriteSites body)
+                | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, rewriteSites body)
+                | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, rewriteSites body)
+                | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, rewriteSites body)
+                | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, rewriteSites body)
+                | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
+                | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, rewriteSites body)
+                | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, rewriteSites body)
+                | Goto _
+                | GotoArgs _ ->
+                    rewriteChain [] e
                 | Return _
                 | Throw _
                 | ThrowWithUnwind _ ->
-                    ()
+                    e
 
-            blocks |> List.iter (fun (_, _, body) -> collectSites body)
-
-            let labelSpecs =
+            let blocks' =
                 blocks
-                |> List.choose (fun (name, pars, _) ->
-                    if pars.IsEmpty || protectedLabels.Contains name then
-                        None
-                    else
-                        match sites.TryGetValue name with
-                        | false, _ -> None
-                        | true, entries when entries.Count = 0 -> None
-                        | true, entries ->
-                            let specs =
-                                pars
-                                |> List.choose (fun p ->
-                                    let mutable value: int64 option = None
-                                    let mutable ok = true
-                                    let mutable i = 0
-                                    while ok && i < entries.Count do
-                                        match Map.tryFind p entries.[i] with
-                                        | Some(Lit lit) ->
-                                            match value with
-                                            | None -> value <- Some lit
-                                            | Some existing when existing = lit -> ()
-                                            | Some _ -> ok <- false
-                                        | _ ->
-                                            ok <- false
-                                        i <- i + 1
-                                    if ok then value |> Option.map (fun lit -> p, lit) else None)
-                            match specs with
-                            | [] -> None
-                            | _ -> Some(name, Map.ofList specs))
-                |> Map.ofList
+                |> List.map (fun (name, pars, body) ->
+                    match Map.tryFind name labelSpecs with
+                    | Some specs ->
+                        specialized <- specialized + int64 specs.Count
+                        let body' =
+                            (body, specs)
+                            ||> Map.fold (fun acc p lit -> substituteVReg p (Lit lit) acc)
+                        let pars' = pars |> List.filter (fun p -> not (Map.containsKey p specs))
+                        name, pars', rewriteSites body'
+                    | None ->
+                        name, pars, rewriteSites body)
+            MultiLabel blocks'
 
-            if labelSpecs.IsEmpty then
-                MultiLabel blocks
-            else
-                let atomWithSpecs specs atom =
-                    match atom with
-                    | Vreg v ->
-                        match Map.tryFind v specs with
-                        | Some lit -> Lit lit
-                        | None -> atom
-                    | Lit _ -> atom
-
-                let rec rewriteChain assignmentsRev e =
-                    match e with
-                    | LetAtom(v, atom, body) ->
-                        rewriteChain ((v, atom) :: assignmentsRev) body
-                    | Goto label ->
-                        match Map.tryFind label labelSpecs with
-                        | Some specs ->
-                            let assignments =
-                                assignmentsRev
-                                |> List.rev
-                                |> List.choose (fun (v, atom) ->
-                                    if Map.containsKey v specs then
-                                        None
-                                    else
-                                        Some(v, atomWithSpecs specs atom))
-                            List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) assignments (Goto label)
-                        | None ->
-                            List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) (Goto label)
-                    | GotoArgs(label, args) ->
-                        let edge =
-                            match Map.tryFind label labelSpecs, Map.tryFind label blockParams with
-                            | Some specs, Some pars when pars.Length = args.Length ->
-                                let args' =
-                                    List.zip pars args
-                                    |> List.choose (fun (p, atom) ->
-                                        if Map.containsKey p specs then None
-                                        else Some(atomWithSpecs specs atom))
-                                GotoArgs(label, args')
-                            | Some specs, _ ->
-                                GotoArgs(label, args |> List.map (atomWithSpecs specs))
-                            | None, _ ->
-                                GotoArgs(label, args)
-                        List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) edge
-                    | other ->
-                        List.foldBack (fun (v, atom) body -> LetAtom(v, atom, body)) (List.rev assignmentsRev) (rewriteSites other)
-
-                and rewriteSites e =
-                    match e with
-                    | LetAtom(v, atom, body) ->
-                        rewriteChain [v, atom] body
-                    | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, rewriteSites body)
-                    | LetLoad(v, width, ptr, body) -> LetLoad(v, width, ptr, rewriteSites body)
-                    | Store(width, ptr, value, body) -> Store(width, ptr, value, rewriteSites body)
-                    | LetPtrAdd(v, ptr, offset, body) -> LetPtrAdd(v, ptr, offset, rewriteSites body)
-                    | LetHeapLoad(v, width, ptr, offset, body) -> LetHeapLoad(v, width, ptr, offset, rewriteSites body)
-                    | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, rewriteSites body)
-                    | LetAllocPtr(v, body) -> LetAllocPtr(v, rewriteSites body)
-                    | SetAllocPtr(atom, body) -> SetAllocPtr(atom, rewriteSites body)
-                    | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, rewriteSites body)
-                    | LetJsArgCount(v, body) -> LetJsArgCount(v, rewriteSites body)
-                    | LetJsArgsBase(v, body) -> LetJsArgsBase(v, rewriteSites body)
-                    | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, rewriteSites body)
-                    | Call(v, func, args, body) -> Call(v, func, args, rewriteSites body)
-                    | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, rewriteSites body)
-                    | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, rewriteSites body)
-                    | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, rewriteSites body)
-                    | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, rewriteSites body)
-                    | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, rewriteSites thn, rewriteSites els)
-                    | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, rewriteSites thn, rewriteSites els)
-                    | Label(name, body) -> Label(name, rewriteSites body)
-                    | MultiLabel nested -> MultiLabel(nested |> List.map (fun (name, pars, body) -> name, pars, rewriteSites body))
-                    | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, rewriteSites body, rewriteSites after)
-                    | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, rewriteSites body, rewriteSites afterBody)
-                    | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
-                    | PopCatch body -> PopCatch(rewriteSites body)
-                    | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, rewriteSites body)
-                    | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, rewriteSites body)
-                    | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, rewriteSites body)
-                    | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, rewriteSites body)
-                    | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, rewriteSites body)
-                    | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, rewriteSites body)
-                    | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
-                    | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, rewriteSites body)
-                    | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, rewriteSites body)
-                    | Goto _
-                    | GotoArgs _ ->
-                        rewriteChain [] e
-                    | Return _
-                    | Throw _
-                    | ThrowWithUnwind _ ->
-                        e
-
-                let blocks' =
-                    blocks
-                    |> List.map (fun (name, pars, body) ->
-                        match Map.tryFind name labelSpecs with
-                        | Some specs ->
-                            specialized <- specialized + int64 specs.Count
-                            let body' =
-                                (body, specs)
-                                ||> Map.fold (fun acc p lit -> substituteVReg p (Lit lit) acc)
-                            let pars' = pars |> List.filter (fun p -> not (Map.containsKey p specs))
-                            name, pars', rewriteSites body'
-                        | None ->
-                            name, pars, rewriteSites body)
-                MultiLabel blocks'
-
-        go expr, { emptyStats with LabelConstParamsSpecialized = specialized }
+    go expr, { emptyStats with LabelConstParamsSpecialized = specialized }
 
 let private atomUsesVReg target = function
     | Lit _ -> false
@@ -3719,7 +3710,6 @@ let private optimizeExpr foldBranches purePrimDce expr =
     let protectedVRegs = collectProtectedVRegs expr
     let mutable stats = emptyStats
     let forwardLiteralAtoms = literalAtomForwardingEnabled()
-    let removeDeadFSharpAggregates = deadFSharpAggregateDceEnabled()
 
     let isProtected v = protectedVRegs.Contains v
     let bindingIsDead v free = not (isProtected v) && not (Set.contains v free)
@@ -3997,7 +3987,7 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 let elems' = substList elems
                 bind v
                 frames.Add(fun (body', bodyFree) ->
-                    if removeDeadFSharpAggregates && canRemoveDeadFSharpAggregate ctorName && bindingIsDead v bodyFree then
+                    if canRemoveDeadFSharpAggregate ctorName && bindingIsDead v bodyFree then
                         stats <- { stats with DeadFSharpAggregatesRemoved = stats.DeadFSharpAggregatesRemoved + 1L }
                         body', bodyFree
                     else
