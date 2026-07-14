@@ -4222,6 +4222,19 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                 registerCodeBlock (int64 codeBase) code.Length labelOffsets
                 let ftIndices = LowerToLowIR.getLinearityFuncTableIndices()
                 if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
+                    // Every lowered function, with the ABI it was compiled for.
+                    // A resume continuation is entered from JS (the promise
+                    // reaction drain calls it through fn_apply), so it MUST be
+                    // js-abi; a direct-call-abi resume reads its parameters from
+                    // the wrong stack slots.
+                    for f in lowProg.Functions do
+                        eprintfn
+                            "[baseline-await-osr-lowfun] fn=%s params=%d this=%b env=%b directAbi=%b"
+                            f.Name
+                            f.Params
+                            f.ThisParam
+                            f.EnvParam
+                            f.DirectCallAbi
                     let lowFuncsByName =
                         lowProg.Functions
                         |> List.map (fun f -> f.Name, f)
@@ -4231,11 +4244,12 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                         match Map.tryFind contName lowFuncsByName with
                         | Some f ->
                             eprintfn
-                                "[baseline-await-osr-lowfun] cont=%s params=%d this=%b env=%b"
+                                "[baseline-await-osr-lowfun] cont=%s params=%d this=%b env=%b directAbi=%b"
                                 contName
                                 f.Params
                                 f.ThisParam
                                 f.EnvParam
+                                f.DirectCallAbi
                         | None ->
                             eprintfn "[baseline-await-osr-lowfun] cont=%s missing" contName
                 for KeyValue(funcName, ftIdx) in ftIndices do

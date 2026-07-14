@@ -152,6 +152,15 @@ type LFunDef = {
     Params: Ident list
     HasThisParam: bool
     HasEnvParam: bool
+    /// True when the function is entered from JavaScript through the generic
+    /// call path (`fn_apply`) rather than from lowered code through the compact
+    /// internal direct-call ABI. Await-resume continuations are the case that
+    /// matters: the promise reaction drain invokes them as ordinary JS
+    /// functions, so they must read their parameters from the JsCall stack
+    /// slots ([RBP+16]=this, [RBP+24]=argCount, [RBP+32...]=env,args). Lowering
+    /// such a function with the direct-call ABI reads every parameter from the
+    /// wrong slot.
+    IsJsEntry: bool
     Body: LExpr
 }
 
@@ -163,15 +172,6 @@ type LProgram = {
 
 let private rebuildIfLike raw cond thn els =
     if raw then LIfRawBool(cond, thn, els) else LIfJsBool(cond, thn, els)
-
-type AwaitResumeOsrInput = {
-    ContName: Ident
-    OutcomeTagParam: Ident
-    RejectedOutcomeTagBits: int64
-    ResumeValueParam: Ident
-    ThrowMarkerBits: int64
-    RejectedContName: Ident option
-}
 
 let private isEnvParam (p: Ident) =
     match FrameState.tryGet p with
@@ -2261,105 +2261,6 @@ let private substituteFreeValue target replacement expr =
         | LHalt value -> LHalt(substValue value)
     go expr
 
-let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LProgram =
-    let contName = input.ContName
-    let outcomeTagParam = input.OutcomeTagParam
-    let rejectedOutcomeTagBits = input.RejectedOutcomeTagBits
-    let resumeValueParam = input.ResumeValueParam
-    let throwMarkerBits = input.ThrowMarkerBits
-    let rejectedContName = input.RejectedContName
-    let oneShotContinuationDefs = collectOneShotContinuationDefs prog
-    let existingTargetCaptures = tryFindClosureCaptureValues contName prog |> Option.defaultValue []
-    let existingTargetCaptureIds =
-        existingTargetCaptures
-        |> List.choose (function LVar id -> Some id | LConst _ -> None)
-        |> Set.ofList
-    let mutable targetExtraCaptures : Ident list = []
-
-    let rememberTargetExtraCaptures (pars: Ident list) (contBody: LExpr) =
-        let bound = Set.ofList (contName :: pars)
-        let existing = Set.union existingTargetCaptureIds (Set.ofList targetExtraCaptures)
-        let extras =
-            Set.difference (freeVarsL contBody) bound
-            |> Set.filter (fun id -> id <> resumeValueParam && not (Set.contains id existing))
-            |> Set.toList
-        targetExtraCaptures <- targetExtraCaptures @ extras
-        extras
-
-    let prependExtraCaptureLoads (pars: Ident list) (extras: Ident list) (contBody: LExpr) =
-        match pars with
-        | envParam :: _ ->
-            extras
-            |> List.mapi (fun i id -> id, existingTargetCaptures.Length + i)
-            |> List.foldBack (fun (id, slot) body -> LLetEnvGet(id, envParam, slot, body)) <| contBody
-        | [] -> contBody
-
-    let extendTargetClosureCaptures captures =
-        if targetExtraCaptures.IsEmpty then captures
-        else captures @ (targetExtraCaptures |> List.map LVar)
-
-    let rejectedContDeadBody =
-        rejectedContName
-        |> Option.bind (fun rejected -> findRejectedContinuationBody resumeValueParam rejected prog)
-
-    let rec replaceAwait = function
-        | LLetAwait(var, _, _, _, resumeBody) ->
-            let fulfilledReplacement = LLetVal(var, LVar resumeValueParam, resumeBody)
-            let replacement =
-                match rejectedContName with
-                | Some rejected ->
-                    let rejectedReplacement =
-                        match rejectedContDeadBody with
-                        | Some body -> rewriteRejectedExceptionLoads resumeValueParam body |> rewriteAsyncResolve
-                        | None ->
-                            enterRejectedContinuation resumeValueParam rejected resumeBody
-                            |> Option.defaultValue (LThrow(0, [LVar resumeValueParam]))
-                    let isRejected = Ident.gen "osrIsRejectedOutcome"
-                    LLetPrim(
-                        isRejected,
-                        LOp(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq)),
-                        [LVar outcomeTagParam; LConst rejectedOutcomeTagBits],
-                        LIfRawBool(LVar isRejected, rejectedReplacement, fulfilledReplacement))
-                | None -> fulfilledReplacement
-            dropStaleCatchPops (rewriteAsyncResolve replacement), true
-        | expr ->
-            let tryReplace child =
-                let child', ok = replaceAwait child
-                if ok then Some child' else None
-            match tryMapOsrSearchChild tryReplace expr with
-            | Some expr' -> expr', true
-            | None -> expr, false
-
-    and rewriteAsyncResolve = function
-        | LLetPrim(_, BuiltinName "promise_resolve_any", [_asyncPromise; value], LHalt _) -> LHalt value
-        | LThrow(_, value :: _) ->
-            let arr = osrFreshName "osrThrow"
-            LLetJsNewArray(arr, [LConst throwMarkerBits; value], LHalt(LVar arr))
-        | LThrow _ ->
-            let arr = osrFreshName "osrThrow"
-            LLetJsNewArray(arr, [LConst throwMarkerBits; LConst 3L], LHalt(LVar arr))
-        | expr -> mapOsrChildren rewriteAsyncResolve expr
-
-    let rec mapExpr = function
-        | LLetCont(n, pars, AwaitResume, contBody, body) when n = contName ->
-            let contBody', _ = replaceAwait contBody
-            let contBody' = inlineExternalOneShotContinuationApps oneShotContinuationDefs contBody'
-            let contBody' = rewriteClosureCallsThroughFnApply contBody'
-            let pars' = pars @ [outcomeTagParam; resumeValueParam]
-            let contBody' =
-                match rejectedContDeadBody with
-                | Some _ ->
-                    let extras = rememberTargetExtraCaptures pars' contBody'
-                    prependExtraCaptureLoads pars' extras contBody'
-                | None -> contBody'
-            LLetCont(n, pars', AwaitResume, contBody', mapExpr body)
-        | LLetMakeClosure(v, f, caps, body) ->
-            let caps = if f = contName then extendTargetClosureCaptures caps else caps
-            LLetMakeClosure(v, f, caps, mapExpr body)
-        | LLetCont(n, ps, k, cb, body) -> LLetCont(n, ps, k, rewriteAsyncResolve (mapExpr cb), mapExpr body)
-        | expr -> mapOsrChildren mapExpr expr
-    { prog with Functions = prog.Functions |> List.map (fun f -> { f with Body = mapExpr f.Body }); Main = mapExpr prog.Main }
-
 let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
     let pendingStateBits = 1L
     let rejectedStateBits = 2L
@@ -3064,6 +2965,9 @@ let private liftAwaitResumeConts (targets: Set<string>) (prog: LProgram) =
                         Params = pars
                         HasThisParam = false
                         HasEnvParam = contHasEnvParam pars contBody
+                        // An await-resume continuation is entered by the promise
+                        // reaction drain calling it as a JS function.
+                        IsJsEntry = true
                         Body = contBody
                     }
             | _ -> ()
@@ -3686,7 +3590,7 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                 | f :: rest ->
                     push curCtx f.Body [] (fun lfunBody ->
                         let pars, hasThisParam, hasEnvParam = repairEnvParamFromBody f.Params lfunBody
-                        curCtx.HoistedFuns.Add(({ Name = f.Name; Params = pars; HasThisParam = hasThisParam; HasEnvParam = hasEnvParam; Body = lfunBody } : LFunDef))
+                        curCtx.HoistedFuns.Add(({ Name = f.Name; Params = pars; HasThisParam = hasThisParam; HasEnvParam = hasEnvParam; IsJsEntry = false; Body = lfunBody } : LFunDef))
                         scheduleFuns rest)
             scheduleFuns funs
         | _ ->
@@ -3777,6 +3681,7 @@ let private linearizeProgramDirect (optimizationContract: ProgramOptimizationCon
           Params = pars
           HasThisParam = hasThisParam
           HasEnvParam = hasEnvParam
+          IsJsEntry = false
           Body = body }
 
     let linearProgram =
