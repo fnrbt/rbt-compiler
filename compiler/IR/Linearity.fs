@@ -1,9 +1,12 @@
-/// Linearity Pass for CPS
-/// Transforms CpsExpr to enforce linear use of variables:
-/// - Variables used 0 times → insert Drop
-/// - Variables used 2+ times → insert LetDup
+/// CpsExpr -> LExpr, plus the await-resume/OSR program rewrites that run on L.
 ///
-/// After this pass, each variable is used exactly once.
+/// Despite the name, this module no longer enforces linearity: variable names
+/// carry over from CPS unchanged and may be referenced at any number of use
+/// sites. The dup/drop nodes that made every variable single-use were erased
+/// again by LowerToLowIR (LetDup aliased both names to one vreg; Drop lowered
+/// to nothing) and fed nothing else -- GC stack maps are built in LowCodeGen
+/// from per-vreg root classification and liveness -- so they were removed.
+/// The module name is kept only to avoid churning every call site.
 module Js.IR.Linearity
 
 open Js.IR.Ident
@@ -85,10 +88,6 @@ type LExpr =
 
     // Primitive operation
     | LLetPrim of var: Ident * prim: LPrim * args: LValue list * body: LExpr
-
-    // Linearity management
-    | LLetDup of var1: Ident * var2: Ident * source: LValue * body: LExpr
-    | LDrop of var: Ident * body: LExpr
 
     // Memory operations
     | LLetLoad of var: Ident * width: Js.IR.Types.Width * ptr: LValue * body: LExpr
@@ -225,13 +224,6 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
     | LLetPrim(var, _, args, body) ->
         Set.union (freeValues args) (Set.remove var (freeVarsL body))
 
-    | LLetDup(var1, var2, src, body) ->
-        let bodyFv = freeVarsL body
-        Set.union (freeValue src) (bodyFv |> Set.remove var1 |> Set.remove var2)
-
-    | LDrop(var, body) ->
-        Set.add var (freeVarsL body)
-
     | LLetLoad(var, _, ptr, body) ->
         Set.union (freeValue ptr) (Set.remove var (freeVarsL body))
 
@@ -346,21 +338,18 @@ type private LinearFSharpAggregateStats = {
     ConstructorsRemoved: int64
     ProjectionsForwarded: int64
     LengthsForwarded: int64
-    DropsInserted: int64
 }
 
 let private emptyLinearFSharpAggregateStats = {
     ConstructorsRemoved = 0L
     ProjectionsForwarded = 0L
     LengthsForwarded = 0L
-    DropsInserted = 0L
 }
 
 let private addLinearFSharpAggregateStats a b = {
     ConstructorsRemoved = a.ConstructorsRemoved + b.ConstructorsRemoved
     ProjectionsForwarded = a.ProjectionsForwarded + b.ProjectionsForwarded
     LengthsForwarded = a.LengthsForwarded + b.LengthsForwarded
-    DropsInserted = a.DropsInserted + b.DropsInserted
 }
 
 let private linearFSharpAggregateOptimizeEnabled () =
@@ -430,12 +419,6 @@ let rec private exprMentionsAliases aliases expr =
         | LLetPrim(var, _, args, body) ->
             many args
             || exprMentionsAliases (Set.remove var aliases) body
-        | LLetDup(var1, var2, source, body) ->
-            valueUsesAny aliases source
-            || exprMentionsAliases (aliases |> Set.remove var1 |> Set.remove var2) body
-        | LDrop(var, body) ->
-            Set.contains var aliases
-            || exprMentionsAliases aliases body
         | LLetLoad(var, _, ptr, body) ->
             valueUsesAny aliases ptr
             || exprMentionsAliases (Set.remove var aliases) body
@@ -595,7 +578,14 @@ let private tryFreshAggregateLengthRead aliases prim args =
         Some aggregate
     | _ -> None
 
-let private aggregatePlanIsLinearSafe elems plan =
+/// Every slot the plan forwards must name an element we can substitute for it.
+/// A constant element can be substituted at any number of use sites; a variable
+/// element is substituted by name, so re-reading the same variable slot would
+/// duplicate that name. Both are fine now that names are not linear, but the
+/// pass has never forwarded a repeated variable slot and this keeps that shape
+/// stable. Elements must also be pairwise distinct: repeating a variable across
+/// two slots would make the slot->element map ambiguous.
+let private aggregatePlanIsSubstitutable elems plan =
     let elemVars =
         elems
         |> List.choose (function LVar id -> Some id | LConst _ -> None)
@@ -608,21 +598,11 @@ let private aggregatePlanIsLinearSafe elems plan =
             | Some (LVar _) -> count <= 1
             | None -> false))
 
-let private aggregatePlanDroppedVarCount elems plan =
-    elems
-    |> List.mapi (fun i value -> int64 i, value)
-    |> List.sumBy (fun (slot, value) ->
-        if Map.containsKey slot plan.SlotUses then
-            0L
-        else
-            match value with
-            | LVar _ -> 1L
-            | LConst _ -> 0L)
-
-let private aggregatePlanIsProfitable elems plan =
-    let forwarded = plan.Projections + plan.Lengths
-    let droppedVars = aggregatePlanDroppedVarCount elems plan
-    forwarded > 0L && forwarded >= droppedVars
+/// Removing the constructor is a win as soon as it forwards a read: the
+/// elements stay bound where they already were, and any element left unread
+/// just becomes a dead binding for LowIR DCE to collect.
+let private aggregatePlanIsProfitable plan =
+    plan.Projections + plan.Lengths > 0L
 
 let private optimizeLinearFSharpAggregates (prog: LProgram) =
     if not (linearFSharpAggregateOptimizeEnabled()) then
@@ -643,12 +623,6 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             | LLetPrim(var, prim, args, body) ->
                 let body', stats = optExpr body
                 LLetPrim(var, prim, args, body'), stats
-            | LLetDup(var1, var2, source, body) ->
-                let body', stats = optExpr body
-                LLetDup(var1, var2, source, body'), stats
-            | LDrop(var, body) ->
-                let body', stats = optExpr body
-                LDrop(var, body'), stats
             | LLetLoad(var, width, ptr, body) ->
                 let body', stats = optExpr body
                 LLetLoad(var, width, ptr, body'), stats
@@ -768,33 +742,22 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             else
                 match expr with
                 | LLetVal(alias, LVar source, body) when Set.contains source aliases ->
-                    let aliases' = aliases |> Set.remove source |> Set.add alias
-                    tryAnalyzeFreshAggregate aliases' elems plan body
+                    // A name is no longer consumed by being used, so `source`
+                    // stays an alias alongside the new one.
+                    tryAnalyzeFreshAggregate (Set.add alias aliases) elems plan body
                 | LLetVal(alias, value, body) ->
                     if Set.contains alias aliases || valueUsesAny aliases value then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
-                | LLetDup(alias1, alias2, LVar source, body) when Set.contains source aliases ->
-                    let aliases' =
-                        aliases
-                        |> Set.remove source
-                        |> Set.add alias1
-                        |> Set.add alias2
-                    tryAnalyzeFreshAggregate aliases' elems plan body
-                | LLetDup(alias1, alias2, source, body) ->
-                    if Set.contains alias1 aliases || Set.contains alias2 aliases || valueUsesAny aliases source then None
-                    else tryAnalyzeFreshAggregate aliases elems plan body
-                | LDrop(alias, body) when Set.contains alias aliases ->
-                    tryAnalyzeFreshAggregate (Set.remove alias aliases) elems plan body
-                | LDrop(_, body) ->
-                    tryAnalyzeFreshAggregate aliases elems plan body
                 | LLetPrim(var, prim, args, body) ->
                     match tryFreshAggregateProjectionSlot aliases elems prim args with
-                    | Some(aggregate, slot) ->
-                        tryAnalyzeFreshAggregate (Set.remove aggregate aliases) elems (addFreshAggregateSlotUse slot plan) body
+                    | Some(_, slot) ->
+                        // Reading through an alias does not retire it; the plan's
+                        // per-slot counts are what bound the rewrite.
+                        tryAnalyzeFreshAggregate aliases elems (addFreshAggregateSlotUse slot plan) body
                     | None ->
                         match tryFreshAggregateLengthRead aliases prim args with
-                        | Some aggregate ->
-                            tryAnalyzeFreshAggregate (Set.remove aggregate aliases) elems (addFreshAggregateLengthUse plan) body
+                        | Some _ ->
+                            tryAnalyzeFreshAggregate aliases elems (addFreshAggregateLengthUse plan) body
                         | None ->
                             if Set.contains var aliases || valuesUseAny aliases args then None
                             else tryAnalyzeFreshAggregate aliases elems plan body
@@ -892,37 +855,21 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             else
                 match expr with
                 | LLetVal(alias, LVar source, body) when Set.contains source aliases ->
-                    let aliases' = aliases |> Set.remove source |> Set.add alias
-                    rewriteFreshAggregateUses aliases' elems body
+                    rewriteFreshAggregateUses (Set.add alias aliases) elems body
                 | LLetVal(var, value, body) ->
                     let body', stats = rewriteFreshAggregateUses aliases elems body
                     LLetVal(var, value, body'), stats
-                | LLetDup(alias1, alias2, LVar source, body) when Set.contains source aliases ->
-                    let aliases' =
-                        aliases
-                        |> Set.remove source
-                        |> Set.add alias1
-                        |> Set.add alias2
-                    rewriteFreshAggregateUses aliases' elems body
-                | LLetDup(var1, var2, source, body) ->
-                    let body', stats = rewriteFreshAggregateUses aliases elems body
-                    LLetDup(var1, var2, source, body'), stats
-                | LDrop(alias, body) when Set.contains alias aliases ->
-                    rewriteFreshAggregateUses (Set.remove alias aliases) elems body
-                | LDrop(var, body) ->
-                    let body', stats = rewriteFreshAggregateUses aliases elems body
-                    LDrop(var, body'), stats
                 | LLetPrim(var, prim, args, body) ->
                     match tryFreshAggregateProjectionSlot aliases elems prim args with
-                    | Some(aggregate, slot) ->
-                        let body', stats = rewriteFreshAggregateUses (Set.remove aggregate aliases) elems body
+                    | Some(_, slot) ->
+                        let body', stats = rewriteFreshAggregateUses aliases elems body
                         let value = List.item (int slot) elems
                         LLetVal(var, value, body'),
                             { stats with ProjectionsForwarded = stats.ProjectionsForwarded + 1L }
                     | None ->
                         match tryFreshAggregateLengthRead aliases prim args with
-                        | Some aggregate ->
-                            let body', stats = rewriteFreshAggregateUses (Set.remove aggregate aliases) elems body
+                        | Some _ ->
+                            let body', stats = rewriteFreshAggregateUses aliases elems body
                             LLetVal(var, LConst(smiConst elems.Length), body'),
                                 { stats with LengthsForwarded = stats.LengthsForwarded + 1L }
                         | None ->
@@ -1003,23 +950,8 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
         and tryEliminateFreshAggregate aggregate elems body =
             let aliases = Set.singleton aggregate
             match tryAnalyzeFreshAggregate aliases elems emptyFreshAggregateUsePlan body with
-            | Some plan when aggregatePlanIsLinearSafe elems plan && aggregatePlanIsProfitable elems plan ->
-                let body', stats = rewriteFreshAggregateUses aliases elems body
-                let mutable drops = 0L
-                let bodyWithDrops =
-                    elems
-                    |> List.mapi (fun i value -> int64 i, value)
-                    |> List.foldBack (fun (slot, value) acc ->
-                        if Map.containsKey slot plan.SlotUses then
-                            acc
-                        else
-                            match value with
-                            | LVar id ->
-                                drops <- drops + 1L
-                                LDrop(id, acc)
-                            | LConst _ ->
-                                acc) <| body'
-                Some(bodyWithDrops, { stats with DropsInserted = stats.DropsInserted + drops })
+            | Some plan when aggregatePlanIsSubstitutable elems plan && aggregatePlanIsProfitable plan ->
+                Some(rewriteFreshAggregateUses aliases elems body)
             | _ ->
                 None
 
@@ -1101,8 +1033,6 @@ let private collectContLiveParamSets (prog: LProgram) =
             walk contBody; walk body
         | LLetVal(_, _, body)
         | LLetPrim(_, _, _, body)
-        | LLetDup(_, _, _, body)
-        | LDrop(_, body)
         | LLetLoad(_, _, _, body)
         | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body)
@@ -1143,8 +1073,6 @@ let private meaningfulValueUses (liveParams: Map<Ident, Ident list * Set<Ident>>
         match e with
         | LLetVal(var, value, body) -> Set.union (valueVars value) (Set.remove var (loop body))
         | LLetPrim(var, _, args, body) -> Set.union (valuesVars args) (Set.remove var (loop body))
-        | LLetDup(var1, var2, _, body) -> loop body |> Set.remove var1 |> Set.remove var2
-        | LDrop(_, body) -> loop body
         | LLetLoad(var, _, ptr, body) -> Set.union (valueVars ptr) (Set.remove var (loop body))
         | LStore(_, ptr, value, body) -> Set.unionMany [valueVars ptr; valueVars value; loop body]
         | LLetAllocBox(var, initial, body) -> Set.union (valueVars initial) (Set.remove var (loop body))
@@ -1225,8 +1153,6 @@ let private tryFindClosureCaptureValuesInExpr (name: Ident) (e: LExpr) : LValue 
             Some captures
         | LLetVal(_, _, body)
         | LLetPrim(_, _, _, body)
-        | LLetDup(_, _, _, body)
-        | LDrop(_, body)
         | LLetLoad(_, _, _, body)
         | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body)
@@ -1275,8 +1201,6 @@ let tryFindFunctionClosureCaptureValues (funcName: Ident) (prog: LProgram) : LVa
             Some captures
         | LLetVal(_, _, body)
         | LLetPrim(_, _, _, body)
-        | LLetDup(_, _, _, body)
-        | LDrop(_, body)
         | LLetLoad(_, _, _, body)
         | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body)
@@ -1345,9 +1269,6 @@ let propagateLinearFrameOrigins (prog: LProgram) =
         | LLetVal(var, value, body) ->
             bindIfUnknown var (originOfValue value)
             walk contParams body
-        | LLetDup(_, copy, value, body) ->
-            bindIfUnknown copy (originOfValue value)
-            walk contParams body
         | LLetAllocBox(var, initial, body) ->
             bindIfUnknown var (FrameBox(Ident.toLabel var, originOfValue initial))
             walk contParams body
@@ -1386,7 +1307,6 @@ let propagateLinearFrameOrigins (prog: LProgram) =
             bindIfUnknown var (FrameClosure(Ident.toLabel funcName, captures |> List.map originOfValue))
             walk contParams body
         | LLetPrim(_, _, _, body)
-        | LDrop(_, body)
         | LLetLoad(_, _, _, body)
         | LStore(_, _, _, body)
         | LLetLoadBox(_, _, body)
@@ -1423,8 +1343,6 @@ let private collectLinearityEnvParams (prog: LProgram) =
         | LLetEnvGet(_, env, _, body) -> walk (Set.add env acc) body
         | LLetVal(_, _, body)
         | LLetPrim(_, _, _, body)
-        | LLetDup(_, _, _, body)
-        | LDrop(_, body)
         | LLetLoad(_, _, _, body)
         | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body)
@@ -1497,8 +1415,6 @@ let private envSlotsReadFrom (envIds: Set<Ident>) (e: LExpr) : int list =
         match expr with
         | LLetVal(_, _, body)
         | LLetPrim(_, _, _, body)
-        | LLetDup(_, _, _, body)
-        | LDrop(_, body)
         | LLetLoad(_, _, _, body)
         | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body)
@@ -1551,8 +1467,6 @@ let rec private containsEnvGet (e: LExpr) : bool =
     | LLetEnvGet _ -> true
     | LLetVal(_, _, body)
     | LLetPrim(_, _, _, body)
-    | LLetDup(_, _, _, body)
-    | LDrop(_, body)
     | LLetLoad(_, _, _, body)
     | LStore(_, _, _, body)
     | LLetAllocBox(_, _, body)
@@ -1599,8 +1513,6 @@ let private tryFindEnvId (expr: LExpr) : Ident option =
             work.Push(body)
         | LLetVal(_, _, body)
         | LLetPrim(_, _, _, body)
-        | LLetDup(_, _, _, body)
-        | LDrop(_, body)
         | LLetLoad(_, _, _, body)
         | LStore(_, _, _, body)
         | LLetAllocBox(_, _, body)
@@ -1668,8 +1580,6 @@ let rec private valueUses names = function
 let rec private exprUses names = function
     | LLetVal(_, x, body) -> valueUses names x || exprUses names body
     | LLetPrim(_, _, args, body) -> List.exists (valueUses names) args || exprUses names body
-    | LLetDup(_, _, v, body) -> valueUses names v || exprUses names body
-    | LDrop(v, body) -> Set.contains v names || exprUses names body
     | LLetLoad(_, _, p, body) -> valueUses names p || exprUses names body
     | LStore(_, p, v, body) -> valueUses names p || valueUses names v || exprUses names body
     | LLetAllocBox(_, init, body) -> valueUses names init || exprUses names body
@@ -1709,8 +1619,6 @@ let rec private exprUses names = function
 let private tryPickOsrSearchChild visit = function
     | LLetVal(_, _, body)
     | LLetPrim(_, _, _, body)
-    | LLetDup(_, _, _, body)
-    | LDrop(_, body)
     | LLetLoad(_, _, _, body)
     | LStore(_, _, _, body)
     | LLetAllocBox(_, _, body)
@@ -1750,8 +1658,6 @@ let private tryPickOsrSearchChild visit = function
 let private tryMapOsrSearchChild visit = function
     | LLetVal(v, x, body) -> visit body |> Option.map (fun body' -> LLetVal(v, x, body'))
     | LLetPrim(v, p, args, body) -> visit body |> Option.map (fun body' -> LLetPrim(v, p, args, body'))
-    | LLetDup(a, b, x, body) -> visit body |> Option.map (fun body' -> LLetDup(a, b, x, body'))
-    | LDrop(v, body) -> visit body |> Option.map (fun body' -> LDrop(v, body'))
     | LLetLoad(v, w, p, body) -> visit body |> Option.map (fun body' -> LLetLoad(v, w, p, body'))
     | LStore(w, p, v, body) -> visit body |> Option.map (fun body' -> LStore(w, p, v, body'))
     | LLetAllocBox(v, init, body) -> visit body |> Option.map (fun body' -> LLetAllocBox(v, init, body'))
@@ -1811,8 +1717,6 @@ let private tryMapOsrSearchChild visit = function
 let private mapOsrChildrenWithDepth visit depth = function
     | LLetVal(v, x, body) -> LLetVal(v, x, visit depth body)
     | LLetPrim(v, p, args, body) -> LLetPrim(v, p, args, visit depth body)
-    | LLetDup(a, b, x, body) -> LLetDup(a, b, x, visit depth body)
-    | LDrop(v, body) -> LDrop(v, visit depth body)
     | LLetLoad(v, w, p, body) -> LLetLoad(v, w, p, visit depth body)
     | LStore(w, p, v, body) -> LStore(w, p, v, visit depth body)
     | LLetAllocBox(v, init, body) -> LLetAllocBox(v, init, visit depth body)
@@ -1877,12 +1781,6 @@ let private freshenBinders expr =
         | LLetPrim(v, prim, args, body) ->
             let v' = freshLike v
             LLetPrim(v', prim, args |> List.map (substValue env), go (Map.add v v' env) contEnv body)
-        | LLetDup(a, b, source, body) ->
-            let a' = freshLike a
-            let b' = freshLike b
-            LLetDup(a', b', substValue env source, go (addMany [a, a'; b, b'] env) contEnv body)
-        | LDrop(v, body) ->
-            LDrop(substId env v, go env contEnv body)
         | LLetLoad(v, width, ptr, body) ->
             let v' = freshLike v
             LLetLoad(v', width, substValue env ptr, go (Map.add v v' env) contEnv body)
@@ -2008,9 +1906,6 @@ let private tryFindIdentWithOrigin targetOrigin expr =
         | LInternalClosureCall(v, _, _, body)
         | LFSharpClosureCall(v, _, _, body) ->
             matches v |> Option.orElseWith (fun () -> go body)
-        | LLetDup(a, b, _, body) ->
-            matches a |> Option.orElseWith (fun () -> matches b) |> Option.orElseWith (fun () -> go body)
-        | LDrop(_, body)
         | LStore(_, _, _, body)
         | LStoreBox(_, _, body)
         | LLetMakeClosure(_, _, _, body)
@@ -2090,12 +1985,6 @@ let private substituteContParams (resumeValueParam: Ident) target expr =
     let rec substExpr subst = function
         | LLetVal(v, x, body) -> LLetVal(v, substValue subst x, substExpr (Map.remove v subst) body)
         | LLetPrim(v, p, args, body) -> LLetPrim(v, p, args |> List.map (substValue subst), substExpr (Map.remove v subst) body)
-        | LLetDup(a, b, x, body) -> LLetDup(a, b, substValue subst x, substExpr (subst |> Map.remove a |> Map.remove b) body)
-        | LDrop(v, body) ->
-            match Map.tryFind v subst with
-            | Some (LVar replacement) -> LDrop(replacement, substExpr subst body)
-            | Some (LConst _) -> substExpr subst body
-            | None -> LDrop(v, substExpr subst body)
         | LLetLoad(v, w, p, body) -> LLetLoad(v, w, substValue subst p, substExpr (Map.remove v subst) body)
         | LStore(w, p, v, body) -> LStore(w, substValue subst p, substValue subst v, substExpr subst body)
         | LLetAllocBox(v, init, body) -> LLetAllocBox(v, substValue subst init, substExpr (Map.remove v subst) body)
@@ -2298,12 +2187,6 @@ let private substituteFreeValue target replacement expr =
             LLetVal(v, substValue value, if v = target then body else go body)
         | LLetPrim(v, prim, args, body) ->
             LLetPrim(v, prim, args |> List.map substValue, if v = target then body else go body)
-        | LLetDup(a, b, source, body) ->
-            LLetDup(a, b, substValue source, if a = target || b = target then body else go body)
-        | LDrop(v, body) ->
-            match substValue (LVar v) with
-            | LVar v' -> LDrop(v', go body)
-            | LConst _ -> go body
         | LLetLoad(v, width, ptr, body) ->
             LLetLoad(v, width, substValue ptr, if v = target then body else go body)
         | LStore(width, ptr, value, body) ->
@@ -2449,7 +2332,6 @@ let makeAwaitResumeOsrProgram (input: AwaitResumeOsrInput) (prog: LProgram) : LP
 
     and rewriteAsyncResolve = function
         | LLetPrim(_, BuiltinName "promise_resolve_any", [_asyncPromise; value], LHalt _) -> LHalt value
-        | LLetPrim(tmp, BuiltinName "promise_resolve_any", [_asyncPromise; value], LDrop(dropVar, LHalt _)) when tmp = dropVar -> LHalt value
         | LThrow(_, value :: _) ->
             let arr = osrFreshName "osrThrow"
             LLetJsNewArray(arr, [LConst throwMarkerBits; value], LHalt(LVar arr))
@@ -2801,11 +2683,6 @@ let makeAwaitResumeMicrotaskProgram (prog: LProgram) : LProgram =
             LLetVal(v, x, mapExpr (addVisibleFrameOrigin visible v) body)
         | LLetPrim(v, p, args, body) ->
             LLetPrim(v, p, args, mapExpr (addVisibleFrameOrigin visible v) body)
-        | LLetDup(a, b, x, body) ->
-            let visible' = addVisibleFrameOrigin (addVisibleFrameOrigin visible a) b
-            LLetDup(a, b, x, mapExpr visible' body)
-        | LDrop(v, body) ->
-            LDrop(v, mapExpr visible body)
         | LLetLoad(v, width, ptr, body) ->
             LLetLoad(v, width, ptr, mapExpr (addVisibleFrameOrigin visible v) body)
         | LStore(width, ptr, value, body) ->
@@ -2943,10 +2820,6 @@ let rewriteAwaitResumeBoxCaptures (prog: LProgram) : LProgram =
                     wrapReloads [value] (LLetVal(v, value, reload body))
                 | LLetPrim(v, prim, args, body) ->
                     wrapReloads args (LLetPrim(v, prim, args, reload body))
-                | LLetDup(a, b, source, body) ->
-                    wrapReloads [source] (LLetDup(a, b, source, reload body))
-                | LDrop(v, body) ->
-                    wrapReloads [LVar v] (LDrop(v, reload body))
                 | LLetLoad(v, width, ptr, body) ->
                     wrapReloads [ptr] (LLetLoad(v, width, ptr, reload body))
                 | LStore(width, ptr, value, body) ->
@@ -3226,8 +3099,10 @@ let private reserveAwaitResumeFuncTableSlots (targets: Set<string>) (prog: LProg
         let main =
             List.foldBack
                 (fun (f: LFunDef) body ->
+                    // The closure exists only so that lowering registers a func-table
+                    // slot for f; nothing reads tmp.
                     let tmp = Ident.gen "osrReserveClosure"
-                    LLetMakeClosure(tmp, f.Name, [], LDrop(tmp, body)))
+                    LLetMakeClosure(tmp, f.Name, [], body))
                 targetFunctions
                 prog.Main
         { prog with Main = main }
@@ -3467,9 +3342,6 @@ let collectAwaitResumeInfos (prog: LProgram) : AwaitResumeInfo list =
         | LPushCatch(_, body)
         | LPopCatch body ->
             walk enclosing visible body
-        | LLetDup(a, b, _, body) ->
-            walk enclosing (addVisibleFrameOrigin (addVisibleFrameOrigin visible a) b) body
-        | LDrop(_, body)
         | LStore(_, _, _, body)
         | LStoreBox(_, _, body)
         | LJsPropSet(_, _, _, body)
@@ -3489,137 +3361,6 @@ let collectAwaitResumeInfos (prog: LProgram) : AwaitResumeInfo list =
     infos |> Seq.toList
 
 // ============================================================================
-// Use counting
-// ============================================================================
-
-/// Count uses of each variable in an expression using a single mutable dictionary.
-/// Iterative walk to avoid stack overflows on long cons-shaped CPS terms.
-let countUses (e: CpsExpr) : System.Collections.Generic.Dictionary<Ident, int> =
-    let counts = System.Collections.Generic.Dictionary<Ident, int>()
-    let inline addUse (var: Ident) =
-        match counts.TryGetValue(var) with
-        | true, n -> counts.[var] <- n + 1
-        | _ -> counts.[var] <- 1
-    let countValue = function CpsVar x -> addUse x | CpsConst _ -> ()
-    let countValues vs = List.iter countValue vs
-    let work = System.Collections.Generic.Stack<CpsExpr>()
-    work.Push(e)
-    while work.Count > 0 do
-        match work.Pop() with
-        | CpsLetVal(_, v, body) ->
-            countValue v
-            work.Push(body)
-        | CpsLetPrim(_, _, args, body) ->
-            countValues args
-            work.Push(body)
-        | CpsLetLoad(_, _, ptr, body) ->
-            countValue ptr
-            work.Push(body)
-        | CpsStore(_, ptr, value, body) ->
-            countValue ptr
-            countValue value
-            work.Push(body)
-        | CpsLetAllocBox(_, initial, body) ->
-            countValue initial
-            work.Push(body)
-        | CpsLetLoadBox(_, box, body) ->
-            countValue box
-            work.Push(body)
-        | CpsStoreBox(box, value, body) ->
-            countValue box
-            countValue value
-            work.Push(body)
-        | CpsLetMakeClosure(_, _, captures, body) ->
-            countValues captures
-            work.Push(body)
-        | CpsLetEnvGet(_, _, body) ->
-            work.Push(body)
-        | CpsLetJsPropGet(_, obj, _, body) ->
-            countValue obj
-            work.Push(body)
-        | CpsJsPropSet(obj, _, value, body) ->
-            countValue obj
-            countValue value
-            work.Push(body)
-        | CpsLetJsPropGetDyn(_, obj, key, body) ->
-            countValue obj
-            countValue key
-            work.Push(body)
-        | CpsJsPropSetDyn(obj, key, value, body) ->
-            countValue obj
-            countValue key
-            countValue value
-            work.Push(body)
-        | CpsLetJsArrayGet(_, arr, idx, body) ->
-            countValue arr
-            countValue idx
-            work.Push(body)
-        | CpsJsArraySet(arr, idx, value, body) ->
-            countValue arr
-            countValue idx
-            countValue value
-            work.Push(body)
-        | CpsLetJsNewArray(_, elems, body) ->
-            countValues elems
-            work.Push(body)
-        | CpsLetJsNewObject(_, props, body) ->
-            List.iter (snd >> countValue) props
-            work.Push(body)
-        | CpsLetFuncAddr(_, _, body) ->
-            work.Push(body)
-        | CpsLetICGet(_, obj, _, _, body) ->
-            countValue obj
-            work.Push(body)
-        | CpsPushCatch(_, body)
-        | CpsPopCatch body ->
-            work.Push(body)
-        | CpsAppFun(_, args, _) ->
-            countValues args
-        | CpsAppFunIndirect(addr, args, _) ->
-            countValue addr
-            countValues args
-        | CpsAppJsFun(_, args, _) ->
-            countValues args
-        | CpsAppJsFunIndirect(addr, args, _) ->
-            countValue addr
-            countValues args
-        | CpsAppJsClosure(closure, args, _) ->
-            countValue closure
-            countValues args
-        | CpsAppInternalClosure(closure, args, _) ->
-            countValue closure
-            countValues args
-        | CpsAppFSharpClosure(closure, args, _) ->
-            countValue closure
-            countValues args
-        | CpsLetCont(_, _, _, contBody, body) ->
-            work.Push(body)
-            work.Push(contBody)
-        | CpsIfJsBool(cond, thn, els)
-        | CpsIfRawBool(cond, thn, els) ->
-            countValue cond
-            work.Push(els)
-            work.Push(thn)
-        | CpsLetRec(funs, body) ->
-            work.Push(body)
-            for f in funs do work.Push(f.Body)
-        | CpsTry(body, catches, catchAll) ->
-            work.Push(body)
-            for (_, _, h) in catches do work.Push(h)
-            match catchAll with
-            | Some h -> work.Push(h)
-            | None -> ()
-        | CpsAppCont(_, args) ->
-            countValues args
-        | CpsThrow(_, payload) ->
-            countValues payload
-        | CpsRethrow _ -> ()
-        | CpsHalt v ->
-            countValue v
-
-    counts
-
-// ============================================================================
 // Linearization transformation
 // ============================================================================
 
@@ -3629,13 +3370,10 @@ type FreshGen() =
         counter <- counter + 1
         Ident.gen (prefix + "_" + string counter)
 
-/// Context for linearization
+/// Context for the CPS -> L translation
 type LinearCtx = {
     Fresh: FreshGen
-    /// Mutable map from original var to list of available copies
-    /// Consuming a copy shortens the list; empty means consumed
-    Copies: System.Collections.Generic.Dictionary<Ident, Ident list>
-    /// Functions hoisted out of CpsLetRec during linearization.
+    /// Functions hoisted out of CpsLetRec during translation.
     HoistedFuns: ResizeArray<LFunDef>
 }
 
@@ -3646,34 +3384,15 @@ type private LinearizeWorkItem = {
     Cont: LExpr -> unit
 }
 
-/// Get a copy of a variable (consumes one copy, mutates ctx.Copies)
-let getCopy (ctx: LinearCtx) (var: Ident) : Ident =
-    match System.Environment.GetEnvironmentVariable("JS_LINEARITY_TRACE_CONSUME") with
-    | null | "" -> ()
-    | prefix when (Ident.toLabel var).StartsWith(prefix) ->
-        eprintfn "[consume] %s remaining=%d\n%s" (Ident.toLabel var)
-            (match ctx.Copies.TryGetValue(var) with true, l -> l.Length | _ -> -1)
-            (System.Diagnostics.StackTrace(1, true).ToString().Split('\n') |> Array.truncate 6 |> String.concat "\n")
-    | _ -> ()
-    match ctx.Copies.TryGetValue(var) with
-    | true, (copy :: rest) ->
-        ctx.Copies.[var] <- rest
-        copy
-    | true, [] ->
-        failwithf "Variable %s already consumed (no copies left)" (Ident.toLabel var)
-    | false, _ ->
-        // Not tracked, use as-is (external variable)
-        var
-
-/// Convert CpsValue to LValue, consuming a copy if needed (mutates ctx.Copies)
-let linearizeValue (ctx: LinearCtx) (v: CpsValue) : LValue =
+/// Convert CpsValue to LValue. Names carry over unchanged: a variable may be
+/// referenced at any number of use sites.
+let linearizeValue (v: CpsValue) : LValue =
     match v with
     | CpsConst n -> LConst n
-    | CpsVar x -> LVar (getCopy ctx x)
+    | CpsVar x -> LVar x
 
-/// Convert list of values (mutates ctx.Copies)
-let linearizeValues (ctx: LinearCtx) (vs: CpsValue list) : LValue list =
-    vs |> List.map (linearizeValue ctx)
+let linearizeValues (vs: CpsValue list) : LValue list =
+    vs |> List.map linearizeValue
 
 /// Convert CpsPrim to LPrim
 let linearizePrim (p: CpsPrim) : LPrim =
@@ -3686,25 +3405,8 @@ let linearizePrim (p: CpsPrim) : LPrim =
     | CpsSemanticBuiltin builtin -> LSemanticBuiltin builtin
     | CpsIntrinsic intr -> LIntrinsic intr
 
-/// Linearize an expression (iterative for sequential cases, stack-safe)
-/// For each binding, we look up pre-computed use counts and insert LetDup as needed
-let rec linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
-    let sw = System.Diagnostics.Stopwatch.StartNew()
-    let counts = countUses e
-    let tCount = sw.ElapsedMilliseconds
-    sw.Restart()
-    let result = linearizeWithCounts ctx counts e
-    let tLinear = sw.ElapsedMilliseconds
-    if tCount > 100L || tLinear > 100L then
-        eprintfn "[linearity-detail] countUses=%dms linearizeWithCounts=%dms entries=%d" tCount tLinear counts.Count
-    result
-
-and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.Dictionary<Ident, int>) (e: CpsExpr) : LExpr =
-    let inline getUseCount (var: Ident) =
-        match useCounts.TryGetValue(var) with
-        | true, n -> n
-        | _ -> 0
-
+/// Translate a CPS expression to L (iterative for sequential cases, stack-safe).
+let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
     let applyStack (result: LExpr) (stack: (LExpr -> LExpr) list) : LExpr =
         let mutable res = result
         let mutable remaining = stack
@@ -3748,141 +3450,99 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
         while continuePeeling do
             match curExpr with
             | CpsLetVal(var, value, body) ->
-                let lv = linearizeValue curCtx value
+                let lv = linearizeValue value
                 bindIfMissing var (originOfLValue lv)
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetVal(var, lv, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetVal(var, lv, result)) :: curStack
                 curExpr <- body
             | CpsLetPrim(var, prim, args, body) ->
-                let largs = linearizeValues curCtx args
+                let largs = linearizeValues args
                 bindJsResultIfMissing var ResultEval
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetPrim(var, linearizePrim prim, largs, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetPrim(var, linearizePrim prim, largs, result)) :: curStack
                 curExpr <- body
             | CpsLetLoad(var, width, ptr, body) ->
-                let lptr = linearizeValue curCtx ptr
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetLoad(var, width, lptr, wrapper result)) :: curStack
+                let lptr = linearizeValue ptr
+                curStack <- (fun result -> LLetLoad(var, width, lptr, result)) :: curStack
                 curExpr <- body
             | CpsStore(width, ptr, value, body) ->
-                let lptr = linearizeValue curCtx ptr
-                let lvalue = linearizeValue curCtx value
+                let lptr = linearizeValue ptr
+                let lvalue = linearizeValue value
                 curStack <- (fun result -> LStore(width, lptr, lvalue, result)) :: curStack
                 curExpr <- body
             | CpsLetAllocBox(var, initial, body) ->
-                let linitial = linearizeValue curCtx initial
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetAllocBox(var, linitial, wrapper result)) :: curStack
+                let linitial = linearizeValue initial
+                curStack <- (fun result -> LLetAllocBox(var, linitial, result)) :: curStack
                 curExpr <- body
             | CpsLetLoadBox(var, box, body) ->
-                let lbox = linearizeValue curCtx box
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetLoadBox(var, lbox, wrapper result)) :: curStack
+                let lbox = linearizeValue box
+                curStack <- (fun result -> LLetLoadBox(var, lbox, result)) :: curStack
                 curExpr <- body
             | CpsStoreBox(box, value, body) ->
-                let lbox = linearizeValue curCtx box
-                let lvalue = linearizeValue curCtx value
+                let lbox = linearizeValue box
+                let lvalue = linearizeValue value
                 curStack <- (fun result -> LStoreBox(lbox, lvalue, result)) :: curStack
                 curExpr <- body
             | CpsLetMakeClosure(var, funcName, captures, body) ->
-                let lcaptures = linearizeValues curCtx captures
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetMakeClosure(var, funcName, lcaptures, wrapper result)) :: curStack
+                let lcaptures = linearizeValues captures
+                curStack <- (fun result -> LLetMakeClosure(var, funcName, lcaptures, result)) :: curStack
                 curExpr <- body
             | CpsLetEnvGet(var, slot, body) ->
                 bindIfMissing var (FrameEnvSlot slot)
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetEnvGet(var, Ident.gen "env", slot, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetEnvGet(var, Ident.gen "env", slot, result)) :: curStack
                 curExpr <- body
             | CpsLetJsPropGet(var, obj, prop, body) ->
-                let lobj = linearizeValue curCtx obj
+                let lobj = linearizeValue obj
                 match originOfLValue lobj with
                 | FrameGlobalThis
                 | FrameEnvSlot 1 -> bindIfMissing var (FrameLocal prop)
                 | baseOrigin -> bindIfMissing var (FrameProperty(baseOrigin, prop))
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetJsPropGet(var, lobj, prop, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetJsPropGet(var, lobj, prop, result)) :: curStack
                 curExpr <- body
             | CpsJsPropSet(obj, prop, value, body) ->
-                let lobj = linearizeValue curCtx obj
-                let lvalue = linearizeValue curCtx value
+                let lobj = linearizeValue obj
+                let lvalue = linearizeValue value
                 curStack <- (fun result -> LJsPropSet(lobj, prop, lvalue, result)) :: curStack
                 curExpr <- body
             | CpsLetJsPropGetDyn(var, obj, key, body) ->
-                let lobj = linearizeValue curCtx obj
-                let lkey = linearizeValue curCtx key
+                let lobj = linearizeValue obj
+                let lkey = linearizeValue key
                 bindJsResultIfMissing var ResultPropGetDyn
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetJsPropGetDyn(var, lobj, lkey, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetJsPropGetDyn(var, lobj, lkey, result)) :: curStack
                 curExpr <- body
             | CpsJsPropSetDyn(obj, key, value, body) ->
-                let lobj = linearizeValue curCtx obj
-                let lkey = linearizeValue curCtx key
-                let lvalue = linearizeValue curCtx value
+                let lobj = linearizeValue obj
+                let lkey = linearizeValue key
+                let lvalue = linearizeValue value
                 curStack <- (fun result -> LJsPropSetDyn(lobj, lkey, lvalue, result)) :: curStack
                 curExpr <- body
             | CpsLetJsArrayGet(var, arr, idx, body) ->
-                let larr = linearizeValue curCtx arr
-                let lidx = linearizeValue curCtx idx
+                let larr = linearizeValue arr
+                let lidx = linearizeValue idx
                 bindJsResultIfMissing var ResultArrayGet
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetJsArrayGet(var, larr, lidx, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetJsArrayGet(var, larr, lidx, result)) :: curStack
                 curExpr <- body
             | CpsJsArraySet(arr, idx, value, body) ->
-                let larr = linearizeValue curCtx arr
-                let lidx = linearizeValue curCtx idx
-                let lvalue = linearizeValue curCtx value
+                let larr = linearizeValue arr
+                let lidx = linearizeValue idx
+                let lvalue = linearizeValue value
                 curStack <- (fun result -> LJsArraySet(larr, lidx, lvalue, result)) :: curStack
                 curExpr <- body
             | CpsLetJsNewArray(var, elems, body) ->
-                let lelems = linearizeValues curCtx elems
+                let lelems = linearizeValues elems
                 bindJsResultIfMissing var ResultNewArray
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetJsNewArray(var, lelems, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetJsNewArray(var, lelems, result)) :: curStack
                 curExpr <- body
             | CpsLetJsNewObject(var, props, body) ->
-                let lprops = props |> List.map (fun (name, v) -> (name, linearizeValue curCtx v))
+                let lprops = props |> List.map (fun (name, v) -> (name, linearizeValue v))
                 bindJsResultIfMissing var ResultNewObject
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetJsNewObject(var, lprops, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetJsNewObject(var, lprops, result)) :: curStack
                 curExpr <- body
             | CpsLetFuncAddr(var, funcName, body) ->
                 bindIfMissing var (FrameLocal(Ident.name funcName))
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetFuncAddr(var, funcName, wrapper result)) :: curStack
+                curStack <- (fun result -> LLetFuncAddr(var, funcName, result)) :: curStack
                 curExpr <- body
             | CpsLetICGet(var, obj, propHash, icDataAddr, body) ->
-                let lobj = linearizeValue curCtx obj
-                let uses = getUseCount var
-                let copies, wrapper = createCopies curCtx.Fresh var uses
-                curCtx.Copies.[var] <- copies
-                curStack <- (fun result -> LLetICGet(var, lobj, propHash, icDataAddr, wrapper result)) :: curStack
+                let lobj = linearizeValue obj
+                curStack <- (fun result -> LLetICGet(var, lobj, propHash, icDataAddr, result)) :: curStack
                 curExpr <- body
             | CpsPushCatch(handler, body) ->
                 curStack <- (fun result -> LPushCatch(handler, result)) :: curStack
@@ -3895,45 +3555,45 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
 
         match curExpr with
         | CpsAppFun(func, args, cont) ->
-            let largs = linearizeValues curCtx args
+            let largs = linearizeValues args
             let tmp = curCtx.Fresh.Fresh "call"
             item.Cont (applyStack (LCall(tmp, func, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppFunIndirect(addr, args, cont) ->
-            let laddr = linearizeValue curCtx addr
-            let largs = linearizeValues curCtx args
+            let laddr = linearizeValue addr
+            let largs = linearizeValues args
             let tmp = curCtx.Fresh.Fresh "calli"
             item.Cont (applyStack (LCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppJsFun(func, args, cont) ->
-            let largs = linearizeValues curCtx args
+            let largs = linearizeValues args
             let tmp = curCtx.Fresh.Fresh "js_call"
             item.Cont (applyStack (LJsCall(tmp, func, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppJsFunIndirect(addr, args, cont) ->
-            let laddr = linearizeValue curCtx addr
-            let largs = linearizeValues curCtx args
+            let laddr = linearizeValue addr
+            let largs = linearizeValues args
             let tmp = curCtx.Fresh.Fresh "js_calli"
             item.Cont (applyStack (LJsCallIndirect(tmp, laddr, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppJsClosure(closure, args, cont) ->
-            let lclosure = linearizeValue curCtx closure
-            let largs = linearizeValues curCtx args
+            let lclosure = linearizeValue closure
+            let largs = linearizeValues args
             let tmp = curCtx.Fresh.Fresh "js_clo"
             item.Cont (applyStack (LJsClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppInternalClosure(closure, args, cont) ->
-            let lclosure = linearizeValue curCtx closure
-            let largs = linearizeValues curCtx args
+            let lclosure = linearizeValue closure
+            let largs = linearizeValues args
             let tmp = curCtx.Fresh.Fresh "clo"
             item.Cont (applyStack (LInternalClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsAppFSharpClosure(closure, args, cont) ->
-            let lclosure = linearizeValue curCtx closure
-            let largs = linearizeValues curCtx args
+            let lclosure = linearizeValue closure
+            let largs = linearizeValues args
             let tmp = curCtx.Fresh.Fresh "fsharp_clo"
             item.Cont (applyStack (LFSharpClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsIfJsBool(cond, thn, els) ->
-            let lcond = linearizeValue curCtx cond
+            let lcond = linearizeValue cond
             push curCtx thn [] (fun lthn ->
                 push curCtx els [] (fun lels ->
                     item.Cont (applyStack (LIfJsBool(lcond, lthn, lels)) curStack)))
         | CpsIfRawBool(cond, thn, els) ->
-            let lcond = linearizeValue curCtx cond
+            let lcond = linearizeValue cond
             push curCtx thn [] (fun lthn ->
                 push curCtx els [] (fun lels ->
                     item.Cont (applyStack (LIfRawBool(lcond, lthn, lels)) curStack)))
@@ -3947,19 +3607,18 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                     | None ->
                         item.Cont (applyStack (LTry(lbody, lcatches, None)) curStack)))
         | CpsAppCont(cont, args) ->
-            let largs = linearizeValues curCtx args
+            let largs = linearizeValues args
             item.Cont (applyStack (LAppCont(cont, largs)) curStack)
         | CpsThrow(tag, payload) ->
-            let lpayload = linearizeValues curCtx payload
+            let lpayload = linearizeValues payload
             item.Cont (applyStack (LThrow(tag, lpayload)) curStack)
         | CpsRethrow depth ->
             item.Cont (applyStack (LRethrow depth) curStack)
         | CpsHalt v ->
-            let lv = linearizeValue curCtx v
+            let lv = linearizeValue v
             item.Cont (applyStack (LHalt lv) curStack)
         | CpsLetCont(name, pars, kind, contBody, body) ->
-            let contCtx = { curCtx with Copies = System.Collections.Generic.Dictionary<Ident, Ident list>() }
-            push contCtx contBody [] (fun lcontBody ->
+            push curCtx contBody [] (fun lcontBody ->
                 let lkind =
                     match kind with
                     | CpsConvert.OneShot -> OneShot
@@ -3974,7 +3633,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                     match lkind, pars, body with
                     | AwaitResume, [resumeParam], CpsLetPrim(v, prim, [promise; CpsVar asyncPromise], CpsAppCont(kname, [CpsVar arg]))
                         when kname = name && v = arg && CpsConvert.cpsPrimBuiltinName prim = Some "await" ->
-                        let promiseValue = linearizeValue curCtx promise
+                        let promiseValue = linearizeValue promise
                         let awaitBody = LLetAwait(resumeParam, promiseValue, asyncPromise, name, lcontBody)
                         let freeVars = freeVarsL awaitBody |> Set.toList
                         let isSelfRef = List.contains name freeVars
@@ -3991,19 +3650,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                             let awaitBodyFinal =
                                 if isSelfRef then LLetVal(name, LVar envParam, awaitBodyWithEnv)
                                 else awaitBodyWithEnv
-                            // The awaited operand appears in captureVars because it is
-                            // free in awaitBody (embedded as promiseValue). Its copy was
-                            // already consumed at the LLetAwait above and countUses only
-                            // saw that single syntactic use — consuming again throws
-                            // "already consumed" (single-use operands) or silently steals
-                            // a later consumer's copy NAME (multi-use operands; the
-                            // await-OSR frame machinery matches locals by name). Reuse
-                            // the consumed copy for that capture slot instead.
-                            let captureVals =
-                                captureVars |> List.map (fun fv ->
-                                    match promiseValue with
-                                    | LVar consumedCopy when fv = consumedCopy -> promiseValue
-                                    | _ -> linearizeValue curCtx (CpsVar fv))
+                            let captureVals = captureVars |> List.map LVar
                             item.Cont (applyStack (LLetCont(name, envParams, AwaitResume, awaitBodyFinal,
                                 LLetMakeClosure(name, name, captureVals, awaitBody))) curStack)
                     | _ ->
@@ -4026,7 +3673,7 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                         let lcontBodyFinal =
                             if isSelfRef then LLetVal(name, LVar envParam, lcontBodyWithEnv)
                             else lcontBodyWithEnv
-                        let captureVals = captureVars |> List.map (fun fv -> linearizeValue curCtx (CpsVar fv))
+                        let captureVals = captureVars |> List.map LVar
                         let frame =
                             fun result ->
                                 LLetCont(name, envParams, lkind, lcontBodyFinal,
@@ -4037,45 +3684,17 @@ and linearizeWithCounts (ctx: LinearCtx) (useCounts: System.Collections.Generic.
                 match remaining with
                 | [] -> push curCtx body curStack item.Cont
                 | f :: rest ->
-                    let funCtx = { curCtx with Copies = System.Collections.Generic.Dictionary<Ident, Ident list>() }
-                    push funCtx f.Body [] (fun lfunBody ->
+                    push curCtx f.Body [] (fun lfunBody ->
                         let pars, hasThisParam, hasEnvParam = repairEnvParamFromBody f.Params lfunBody
                         curCtx.HoistedFuns.Add(({ Name = f.Name; Params = pars; HasThisParam = hasThisParam; HasEnvParam = hasEnvParam; Body = lfunBody } : LFunDef))
                         scheduleFuns rest)
             scheduleFuns funs
         | _ ->
-            failwith "internal linearizeWithCounts: unhandled sequential form after peeling"
+            failwith "internal linearize: unhandled sequential form after peeling"
 
     match result with
     | Some l -> l
-    | None -> failwith "linearizeWithCounts produced no result"
-
-/// Create copies for a variable based on use count
-/// Returns: list of copy names, wrapper function
-and createCopies (fresh: FreshGen) (var: Ident) (uses: int) : Ident list * (LExpr -> LExpr) =
-    match uses with
-    | 0 ->
-        // Not used - will need Drop
-        [], fun body -> LDrop(var, body)
-    | 1 ->
-        // Used exactly once - no duplication needed
-        [var], id
-    | n ->
-        // Used multiple times - create n-1 dups
-        // Chain of dups: var -> (var, copy1) -> (copy1, copy2) -> ...
-        let rec makeDups prev remaining acc wrappers =
-            if remaining <= 1 then
-                prev :: acc, wrappers
-            else
-                let copy = fresh.Fresh "dup"
-                FrameState.copy copy prev
-                let wrapper body = LLetDup(prev, copy, LVar prev, body)
-                makeDups copy (remaining - 1) (prev :: acc) (wrapper :: wrappers)
-        let copies, wrappers = makeDups var n [] []
-        // Compose wrappers so that the first dup (var -> copy1) is outermost
-        // (acc >> w)(x) = w(acc(x)), so wrappers are applied in list order
-        let wrapper = wrappers |> List.fold (fun acc w -> acc >> w) id
-        copies, wrapper
+    | None -> failwith "linearize produced no result"
 
 // ============================================================================
 // Entry points
@@ -4148,7 +3767,7 @@ let private linearizeProgramDirect (optimizationContract: ProgramOptimizationCon
 
     let linearizeFun (f: CpsFunDef) : LFunDef =
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        let ctx = { Fresh = fresh; Copies = System.Collections.Generic.Dictionary<Ident, Ident list>(); HoistedFuns = hoisted }
+        let ctx = { Fresh = fresh; HoistedFuns = hoisted }
         let body = linearize ctx f.Body
         let t = sw.ElapsedMilliseconds
         if t > 200L then
@@ -4162,19 +3781,17 @@ let private linearizeProgramDirect (optimizationContract: ProgramOptimizationCon
 
     let linearProgram =
         { Functions = (prog.Functions |> List.map linearizeFun) @ (hoisted |> Seq.toList)
-          Main = linearize { Fresh = fresh; Copies = System.Collections.Generic.Dictionary<Ident, Ident list>(); HoistedFuns = hoisted } prog.Main }
+          Main = linearize { Fresh = fresh; HoistedFuns = hoisted } prog.Main }
     let optimized, aggregateStats = optimizeLinearFSharpAggregates linearProgram
     if shouldTraceLinearFSharpAggregateOptimize()
        && (aggregateStats.ConstructorsRemoved <> 0L
            || aggregateStats.ProjectionsForwarded <> 0L
-           || aggregateStats.LengthsForwarded <> 0L
-           || aggregateStats.DropsInserted <> 0L) then
+           || aggregateStats.LengthsForwarded <> 0L) then
         eprintfn
-            "[linear-fsharp-agg] constructorsRemoved=%d projectionsForwarded=%d lengthsForwarded=%d dropsInserted=%d"
+            "[linear-fsharp-agg] constructorsRemoved=%d projectionsForwarded=%d lengthsForwarded=%d"
             aggregateStats.ConstructorsRemoved
             aggregateStats.ProjectionsForwarded
             aggregateStats.LengthsForwarded
-            aggregateStats.DropsInserted
     optimized
 
 let linearizeProgramWithOptimizationContract (optimizationContract: ProgramOptimizationContract) (prog: CpsProgram) : LProgram =
@@ -4220,10 +3837,6 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
             | LIntrinsic intr -> sprintf "%A" intr
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%slet %s = %s(%s)\n%s" indent (Ident.toLabel x) primStr argsStr (prettyExpr indent body)
-    | LLetDup(x1, x2, src, body) ->
-        sprintf "%slet (%s, %s) = dup(%s)\n%s" indent (Ident.toLabel x1) (Ident.toLabel x2) (prettyValue src) (prettyExpr indent body)
-    | LDrop(x, body) ->
-        sprintf "%sdrop %s\n%s" indent (Ident.toLabel x) (prettyExpr indent body)
     | LLetCont(name, pars, kind, contBody, body) ->
         let kindStr = match kind with OneShot -> "oneshot" | AwaitResume -> "await-resume" | Escaping -> "escaping"
         sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr (Ident.toLabel name) (pars |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr i contBody) indent (prettyExpr indent body)
