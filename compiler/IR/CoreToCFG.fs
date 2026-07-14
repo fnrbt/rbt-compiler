@@ -7,6 +7,7 @@ module Js.IR.CoreToCFG
 open Js.IR.Types
 open Js.IR.CfgIR
 open Js.IR.Ident
+open Js.IR.SemanticDomains
 module FrameState = Js.IR.FrameState
 
 let private traceCoreToCfgFunc () =
@@ -1678,7 +1679,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         bb.FinishAndStartBlock(TGoto joinBlock, handlerBlock)
 
         // Load exception from context field (written by ThrowWithUnwind or store_exn_value)
-        bb.Emit(SSemanticBuiltin(exnVar, HighLang.semanticBuiltinRef HighLang.RuntimeSemantics "load_exn_value", []))
+        bb.Emit(SSemanticBuiltin(exnVar, HighLang.semanticBuiltinRef RuntimeSemantics "load_exn_value", []))
         let hVal = convertTerm ctx handler
         bb.Emit(SStoreBox(AVar resultBoxVar, hVal))
         bb.FinishAndStartBlock(TGoto joinBlock, joinBlock)
@@ -1694,7 +1695,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                 if payload.IsEmpty then AInt 0L
                 else exprToAtom ctx (List.head payload)
             // Store exception value to context field for handler to read
-            bb.Emit(SSemanticBuiltin(Ident.gen "_exn_store", HighLang.semanticBuiltinRef HighLang.RuntimeSemantics "store_exn_value", [payloadVal]))
+            bb.Emit(SSemanticBuiltin(Ident.gen "_exn_store", HighLang.semanticBuiltinRef RuntimeSemantics "store_exn_value", [payloadVal]))
             // Pop catch frame before jumping to handler (lexical throw bypasses ThrowWithUnwind)
             bb.Emit(SPopCatch)
             bb.FinishAndStartBlock(TGoto tryInfo.HandlerBlock, bb.NewBlock())

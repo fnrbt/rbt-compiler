@@ -7,6 +7,7 @@ module Js.IR.HighLang
 open System
 open Js.IR.Types
 open Js.IR.Ident
+open Js.IR.SemanticDomains
 
 // ============================================================================
 // Literals
@@ -123,15 +124,6 @@ type FSharpStringCaseConversionOp =
 
 type SemanticDomain = SemanticDomains.SemanticDomain
 type SemanticBuiltinRef = SemanticDomains.SemanticBuiltinRef
-
-let SourceNeutralSemantics = SemanticDomains.SourceNeutralSemantics
-let FSharpSemantics = SemanticDomains.FSharpSemantics
-let JavaScriptSemantics = SemanticDomains.JavaScriptSemantics
-let WasmSemantics = SemanticDomains.WasmSemantics
-let SharedAbiSemantics = SemanticDomains.SharedAbiSemantics
-let RuntimeSemantics = SemanticDomains.RuntimeSemantics
-let MachineSemantics = SemanticDomains.MachineSemantics
-let UnknownSemantics = SemanticDomains.UnknownSemantics
 
 // ============================================================================
 // Expressions

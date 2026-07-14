@@ -10,6 +10,7 @@ open Js.IR.SSA
 open Js.IR.Dominators
 open Js.IR.CpsConvert
 open Js.IR.FrameState
+open Js.IR.SemanticDomains
 
 // ============================================================================
 // Name generation for continuations
@@ -370,7 +371,7 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
             FrameState.setAwaitRejectedContinuation r (contName handlerBlock)
         | None, _ -> ()
         let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [r], AwaitResume, body, CpsLetPrim(r, CpsSemanticBuiltin(HighLang.semanticBuiltinRef HighLang.RuntimeSemantics "await"), [atomToValue p; CpsVar ap], CpsAppCont(k, [CpsVar r])))
+        CpsLetCont(k, [r], AwaitResume, body, CpsLetPrim(r, CpsSemanticBuiltin(HighLang.semanticBuiltinRef RuntimeSemantics "await"), [atomToValue p; CpsVar ap], CpsAppCont(k, [CpsVar r])))
     | SYield(r, v, genState) ->
         // Yield: save continuation to generator state, halt with yielded value
         // The rest of the code (body) becomes the resume continuation
@@ -381,14 +382,14 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         let throwVal = yieldGen.Fresh("_throwVal")
         let isThrow = yieldGen.Fresh("_isThrow")
         let throwCheckBody =
-            CpsLetPrim(throwVal, CpsSemanticBuiltin(HighLang.semanticBuiltinRef HighLang.RuntimeSemantics "gen_check_throw"), [CpsVar genState],
+            CpsLetPrim(throwVal, CpsSemanticBuiltin(HighLang.semanticBuiltinRef RuntimeSemantics "gen_check_throw"), [CpsVar genState],
                 CpsLetPrim(isThrow, CpsOp (ICmp(W64, Ne)), [CpsVar throwVal; CpsConst 3L],
                     CpsIfRawBool(CpsVar isThrow,
                         CpsHalt(CpsVar throwVal),
                         body)))
         CpsLetCont(kResume, [r], AwaitResume,
             throwCheckBody,
-            CpsLetPrim(Ident.gen "_ysc", CpsSemanticBuiltin(HighLang.semanticBuiltinRef HighLang.RuntimeSemantics "gen_save_cont"),
+            CpsLetPrim(Ident.gen "_ysc", CpsSemanticBuiltin(HighLang.semanticBuiltinRef RuntimeSemantics "gen_save_cont"),
                 [CpsVar genState; CpsVar kResume],
                 CpsHalt(atomToValue v)))
     | SPushCatch(handlerBlock) ->

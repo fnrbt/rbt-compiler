@@ -10,6 +10,7 @@ open Js.IR.Ident
 open Js.IR.CpsConvert
 open Js.IR.FrameState
 open Js.IR.Types
+open Js.IR.SemanticDomains
 open System.Threading
 
 // ============================================================================
@@ -37,9 +38,9 @@ type LPrim =
 
 let lprimSemanticDomain = function
     | LOp _
-    | LIntrinsic _ -> HighLang.MachineSemantics
-    | LJsOp _ -> HighLang.JavaScriptSemantics
-    | LBuiltin _ -> HighLang.UnknownSemantics
+    | LIntrinsic _ -> MachineSemantics
+    | LJsOp _ -> JavaScriptSemantics
+    | LBuiltin _ -> UnknownSemantics
     | LSemanticBuiltin builtin -> builtin.Domain
 
 let lprimBuiltinName = function
@@ -51,13 +52,13 @@ let private semanticBuiltin domain name =
     LSemanticBuiltin(HighLang.semanticBuiltinRef domain name)
 
 let private fsharpBuiltin name =
-    semanticBuiltin HighLang.FSharpSemantics name
+    semanticBuiltin FSharpSemantics name
 
 let private javaScriptBuiltin name =
-    semanticBuiltin HighLang.JavaScriptSemantics name
+    semanticBuiltin JavaScriptSemantics name
 
 let private runtimeBuiltin name =
-    semanticBuiltin HighLang.RuntimeSemantics name
+    semanticBuiltin RuntimeSemantics name
 
 let (|BuiltinName|_|) prim =
     lprimBuiltinName prim

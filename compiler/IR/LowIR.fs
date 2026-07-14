@@ -4,6 +4,7 @@ module Js.IR.LowIR
 
 open Js.IR.Types
 open Js.IR.Ident
+open Js.IR.SemanticDomains
 
 /// Virtual register
 type VReg = int
@@ -24,9 +25,9 @@ type Primop =
 
 let primopSemanticDomain = function
     | LowOp _
-    | LowIntrinsic _ -> HighLang.MachineSemantics
-    | LowJsOp _ -> HighLang.JavaScriptSemantics
-    | LowBuiltin _ -> HighLang.UnknownSemantics
+    | LowIntrinsic _ -> MachineSemantics
+    | LowJsOp _ -> JavaScriptSemantics
+    | LowBuiltin _ -> UnknownSemantics
     | LowSemanticBuiltin builtin -> builtin.Domain
 
 let primopBuiltinName = function
@@ -38,16 +39,16 @@ let semanticLowBuiltin domain name =
     LowSemanticBuiltin(HighLang.semanticBuiltinRef domain name)
 
 let fsharpLowBuiltin name =
-    semanticLowBuiltin HighLang.FSharpSemantics name
+    semanticLowBuiltin FSharpSemantics name
 
 let javaScriptLowBuiltin name =
-    semanticLowBuiltin HighLang.JavaScriptSemantics name
+    semanticLowBuiltin JavaScriptSemantics name
 
 let sharedAbiLowBuiltin name =
-    semanticLowBuiltin HighLang.SharedAbiSemantics name
+    semanticLowBuiltin SharedAbiSemantics name
 
 let runtimeLowBuiltin name =
-    semanticLowBuiltin HighLang.RuntimeSemantics name
+    semanticLowBuiltin RuntimeSemantics name
 
 let lowBuiltinLike _ name =
     fsharpLowBuiltin name

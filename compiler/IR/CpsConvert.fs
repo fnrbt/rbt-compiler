@@ -7,6 +7,7 @@ module Js.IR.CpsConvert
 
 open Js.IR.Types
 open Js.IR.Ident
+open Js.IR.SemanticDomains
 
 // ============================================================================
 // CPS IR
@@ -33,9 +34,9 @@ type CpsPrim =
 
 let cpsPrimSemanticDomain = function
     | CpsOp _
-    | CpsIntrinsic _ -> HighLang.MachineSemantics
-    | CpsJsOp _ -> HighLang.JavaScriptSemantics
-    | CpsBuiltin _ -> HighLang.UnknownSemantics
+    | CpsIntrinsic _ -> MachineSemantics
+    | CpsJsOp _ -> JavaScriptSemantics
+    | CpsBuiltin _ -> UnknownSemantics
     | CpsSemanticBuiltin builtin -> builtin.Domain
 
 let cpsPrimBuiltinName = function

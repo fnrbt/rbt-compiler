@@ -17,6 +17,7 @@ open Js.QuoteLang.QuoteLang  // For allocPtr, allocPtrSet, load32i, load8i
 open Js.Runtime.Context
 open Js.Runtime.Promise
 open Js.Runtime.Microtask
+open Js.IR.SemanticDomains
 
 module HL = Js.IR.HighLang
 module Low = Js.IR.LowIR
@@ -234,7 +235,7 @@ let resetForTesting () =
 let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
     let rec rw e =
         match e with
-        | HL.SemanticBuiltin(builtin, args) when builtin.Domain = HL.RuntimeSemantics && Set.contains builtin.Name names ->
+        | HL.SemanticBuiltin(builtin, args) when builtin.Domain = RuntimeSemantics && Set.contains builtin.Name names ->
             HL.RuntimeCall(HL.Var (Js.IR.Ident.gen builtin.Name), List.map rw args)
         | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map rw args)
         | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> e

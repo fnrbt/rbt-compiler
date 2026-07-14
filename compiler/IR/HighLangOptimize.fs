@@ -5,19 +5,20 @@ open System
 open System.Runtime.CompilerServices
 open Js.IR
 open Js.IR.Types
+open Js.IR.SemanticDomains
 
 module HL = Js.IR.HighLang
 
 let private optimizerSemanticValidationOptions : HL.SemanticValidationOptions = {
     AllowedDomains =
         Set.ofList [
-            HL.SourceNeutralSemantics
-            HL.FSharpSemantics
-            HL.JavaScriptSemantics
-            HL.WasmSemantics
-            HL.SharedAbiSemantics
-            HL.RuntimeSemantics
-            HL.MachineSemantics
+            SourceNeutralSemantics
+            FSharpSemantics
+            JavaScriptSemantics
+            WasmSemantics
+            SharedAbiSemantics
+            RuntimeSemantics
+            MachineSemantics
         ]
     WarnOnUnknownBuiltin = true
     WarnOnBuiltinDomainMismatch = true
@@ -773,7 +774,7 @@ let rec private optimizeExprPass expr =
             | [lowered], value' when
                 (match tryBuiltinRefCall value' with
                  | Some(lowerBuiltin, [source]) ->
-                     lowerBuiltin.Domain = HL.FSharpSemantics
+                     lowerBuiltin.Domain = FSharpSemantics
                      && BuiltinMetadata.tryFSharpStringCaseConversionBuiltinName lowerBuiltin.Name = Some BuiltinMetadata.StringToLower
                      && lowerCaseLiteralTestsEnabled()
                      && not (Set.contains lowered (modifiedVars body'))

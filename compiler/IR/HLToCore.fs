@@ -9,6 +9,7 @@ module Js.IR.HLToCore
 
 open Js.IR.Types
 open Js.IR.Ident
+open Js.IR.SemanticDomains
 open System.Threading
 module HL = Js.IR.HighLang
 module C = Js.IR.Core
@@ -681,10 +682,10 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         ss, C.ESemanticBuiltin(builtin, es)
     | HL.FSharpFieldGet(op, receiver, slot) ->
         let ss, es = argsOf gen [receiver; slot]
-        ss, C.ESemanticBuiltin(HL.semanticBuiltinRef HL.FSharpSemantics (HL.fsharpFieldGetBuiltinName op), es)
+        ss, C.ESemanticBuiltin(HL.semanticBuiltinRef FSharpSemantics (HL.fsharpFieldGetBuiltinName op), es)
     | HL.FSharpFieldSet(op, receiver, slot, value) ->
         let ss, es = argsOf gen [receiver; slot; value]
-        ss, C.ESemanticBuiltin(HL.semanticBuiltinRef HL.FSharpSemantics (HL.fsharpFieldSetBuiltinName op), es)
+        ss, C.ESemanticBuiltin(HL.semanticBuiltinRef FSharpSemantics (HL.fsharpFieldSetBuiltinName op), es)
     | HL.Intrinsic(intr, args) ->
         let ss, es = argsOf gen args
         ss, C.EIntrinsic(intr, es)
@@ -1155,7 +1156,7 @@ and convertTry (gen: FreshGen) (body: HL.Expr)
             handler
         | _ ->
             let tagVar = gen.Fresh("exn_tag")
-            let tagStmt = C.SLet(tagVar, C.ESemanticBuiltin(HL.semanticBuiltinRef HL.RuntimeSemantics "get_exn_tag", []))
+            let tagStmt = C.SLet(tagVar, C.ESemanticBuiltin(HL.semanticBuiltinRef RuntimeSemantics "get_exn_tag", []))
             wrapStmts [tagStmt] (convertCatchChain gen catches' catchAll' tagVar)
     let tryTerm = C.TTry(bodyTerm, exnVar, handlerTerm)
     // Pre-define catch binding variables so they dominate the entire try scope
@@ -1172,7 +1173,7 @@ and convertCatchChain (gen: FreshGen) (catches: (int * Ident list * C.Term) list
     | (tag, binds, handler) :: rest ->
         let cmpExpr = C.EPrim(ICmp(W64, Eq), [C.EVar tagVar; C.ELit(int64 tag)])
         let bindStmts = binds |> List.mapi (fun i name ->
-            C.SSet(name, C.ESemanticBuiltin(HL.semanticBuiltinRef HL.RuntimeSemantics "get_exn_payload", [C.ELit(int64 i)])))
+            C.SSet(name, C.ESemanticBuiltin(HL.semanticBuiltinRef RuntimeSemantics "get_exn_payload", [C.ELit(int64 i)])))
         let matchTerm = wrapStmts bindStmts handler
         let nextTerm = convertCatchChain gen rest catchAll tagVar
         C.TIfRawBool(cmpExpr, matchTerm, nextTerm)
