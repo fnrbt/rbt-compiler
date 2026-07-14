@@ -13,7 +13,6 @@ open Js.Lang.Parser
 open Js.Runtime.Builtins
 open Js.Runtime.Context
 open Js.Runtime.BuiltinRegistry
-open Js.Compile.JsToHL
 module HL = Js.IR.HighLang
 module Cfg = Js.IR.CfgIR
 module CpsConvert = Js.IR.CpsConvert
@@ -1029,7 +1028,6 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
         LowerToLowIR.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
-        LowerToLowIR.lookupFuncExprJsName <- Js.Compile.JsToHL.getFuncExprJsName
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let prog: HL.Module = { Main = ir }
         eprintfn "[compile-ir] stage=cps"
@@ -1143,7 +1141,6 @@ let compileProgramToMachineCodeWithOptimizationContract
         LowerToLowIR.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
-        LowerToLowIR.lookupFuncExprJsName <- Js.Compile.JsToHL.getFuncExprJsName
         let gc0b = System.GC.CollectionCount(0)
         let gc1b = System.GC.CollectionCount(1)
         let gc2b = System.GC.CollectionCount(2)
@@ -1228,15 +1225,6 @@ let compileProgramToMachineCodeWithOptimizationContract
         registerCodeBlock (int64 codeBase) code.Length labelOffsets
         eprintfn "[code-base] 0x%X (size=%d)" (int64 codeBase) code.Length
         // Patch FuncTable entries with absolute function addresses
-        // JsToHL closure funcTable entries
-        let funcTableIndices = Js.Compile.JsToHL.getLastFuncTableIndices()
-        for KeyValue(funcName, ftIdx) in funcTableIndices do
-            match Map.tryFind funcName labelOffsets with
-            | Some byteOffset ->
-                let absAddr = int64 codeBase + int64 byteOffset
-                Js.Runtime.FuncTable.patch ftIdx absAddr
-            | None ->
-                eprintfn "WARNING: JsToHL funcTable entry '%s' (idx=%d) not found in labels!" funcName ftIdx
         // Linearity continuation funcTable entries
         let linearityFtIndices = LowerToLowIR.getLinearityFuncTableIndices()
         for KeyValue(funcName, ftIdx) in linearityFtIndices do
@@ -3620,30 +3608,6 @@ let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: 
         codeBase
     )
 
-/// Compile JS source to executable function (with heap state)
-let compileWithHeap (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    let backend = X64Backend() :> IBackend
-
-    // Parse JS → Js.Lang.Ast.Program (which is Stmt list)
-    let ast = parse source
-
-    // JS AST → Expr
-    let ir = compileProgram ast
-
-    // Expr → machine code
-    let addr = compileIRToMachineCode backend jit ir
-
-    // Create callable delegate
-    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
-
-/// Compile JS source to executable function without heap state.
-let compile (jit: JitCompiler) (source: string) : CompiledFunc =
-    let backend = X64Backend() :> IBackend
-    let ast = parse source
-    let ir = compileProgram ast
-    let addr = compileIRToMachineCode backend jit ir
-    Marshal.GetDelegateForFunctionPointer<CompiledFunc>(addr)
-
 /// Default minimum number of deferrable functions to trigger lazy compilation.
 /// Can be overridden with JS_LAZY_THRESHOLD.
 let [<Literal>] private DefaultLazyThreshold = 1000000
@@ -3698,38 +3662,37 @@ let private seedFrontendInlineCaches (shapeRegistry: Js.Object.Shape.ShapeRegist
     | "0" -> prog
     | _ -> Js.Compile.HlIcSeed.seedModule shapeRegistry prog
 
-let private jsIrHlFrontendEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_FORCE_JSTOHL") with
-    | "1" -> false
-    | _ ->
-        // Compatibility: JS_BASELINE_USE_JSIR used to opt into this path. The
-        // HL/CPS tier now defaults to JsIR, so the old variable is accepted as
-        // a no-op and JS_FORCE_JSTOHL is the explicit escape hatch.
-        match System.Environment.GetEnvironmentVariable("JS_BASELINE_USE_JSIR") with
-        | _ -> true
-
 /// Test-only override: lets the JsIR→HL front-end engage on the HL/CPS tier
 /// without the baseline JIT being active (used by the A2 differential harness
 /// via plain `--run`). Default off; the app never sets it.
 let private jsIrHlFrontendOverride () =
     System.Environment.GetEnvironmentVariable("JS_JSIR_HL_FRONTEND") = "1"
 
-let private compileProgramViaJsIrIfEnabled (_allowGlobalConstFold: bool) (source: string) (ast: Js.Lang.Ast.Program) =
-    if jsIrHlFrontendEnabled () then
-        try
-            let jsIr = ast |> Js.Compile.JsAstToJsIR.compileProgram
-            eprintfn "[jsir] using JsIR baseline path (stmts=%d strict=%b)" jsIr.Body.Length jsIr.IsStrict
-            match jsIr.Body with
-            | first :: _ ->
-                eprintfn "[jsir] first=%s" (Js.Compile.JsIR.Pretty.stmtShape 6 first)
-            | [] -> ()
-            Some jsIr
-        with
-        | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
-            eprintfn "[jsir] fallback to JsToHL: %s" ex.Message
-            None
-    else
-        None
+/// Lower a JS AST to JsIR. JsIR is the only JS front-end: an unsupported
+/// construct is a hard error, never a silent fallback to another lowering.
+let private compileProgramToJsIr (ast: Js.Lang.Ast.Program) =
+    let jsIr = ast |> Js.Compile.JsAstToJsIR.compileProgram
+    eprintfn "[jsir] front-end (stmts=%d strict=%b)" jsIr.Body.Length jsIr.IsStrict
+    match jsIr.Body with
+    | first :: _ ->
+        eprintfn "[jsir] first=%s" (Js.Compile.JsIR.Pretty.stmtShape 6 first)
+    | [] -> ()
+    jsIr
+
+/// The JS front-end: AST → JsIR → HighLang, with front-end inline caches seeded.
+let private compileAstToHl
+    (allowGlobalConstFold: bool)
+    (preferBuiltinNamedGet: bool)
+    (compileShapes: Js.Object.Shape.ShapeRegistry)
+    (ast: Js.Lang.Ast.Program)
+    : HL.Module =
+    let options =
+        { Js.Compile.JsIRToHL.defaultCompileOptions with
+            AllowGlobalConstFold = allowGlobalConstFold
+            PreferBuiltinNamedGet = preferBuiltinNamedGet }
+    compileProgramToJsIr ast
+    |> Js.Compile.JsIRToHL.compileProgramWithOptions options
+    |> seedFrontendInlineCaches compileShapes
 
 /// Baseline owns the outer async path and only transfers to CPS/OSR at real
 /// suspension points. Generators still require a full resumable state machine
@@ -4604,7 +4567,6 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
             Js.IR.CpsEmit.allocPermanentString <- allocPermString
             Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
             LowerToLowIR.preseedIndices <- []
-            LowerToLowIR.lookupFuncExprJsName <- Js.Compile.JsToHL.getFuncExprJsName
             let backend = X64Backend() :> IBackend
             let sw = System.Diagnostics.Stopwatch.StartNew()
             let stageSw = System.Diagnostics.Stopwatch.StartNew()
@@ -6733,13 +6695,7 @@ let private compileAstViaHlPath
     (ast: Js.Lang.Ast.Program)
     : CompiledFuncWithHeap =
     let backend = X64Backend() :> IBackend
-    let prog =
-        Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
-            allowGlobalConstFold
-            directOptimizing
-            compileShapes
-            ast
-        |> seedFrontendInlineCaches compileShapes
+    let prog = compileAstToHl allowGlobalConstFold directOptimizing compileShapes ast
     syncShapeTable compileShapes
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
@@ -6758,41 +6714,20 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
     logHlCpsStage "after-parse"
     let directOptimizing = (not useBaselineJIT) && directOptimizingEntryEnabled ()
     let preferBuiltinNamedGet = directOptimizing
-    logHlCpsStage "before-jsir-probe"
-    let jsIrProgOpt = compileProgramViaJsIrIfEnabled allowGlobalConstFold source ast
-    logHlCpsStage (sprintf "after-jsir-probe jsir=%b" jsIrProgOpt.IsSome)
-    if jsIrProgOpt.IsSome then
-        let preview =
-            if source.Length <= 220 then source
-            else source.Substring(0, 220) + "..."
-        eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-    let compileViaAst () =
-        Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
-            allowGlobalConstFold
-            preferBuiltinNamedGet
-            compileShapes
-            ast
-        |> seedFrontendInlineCaches compileShapes
-    let compileViaAstFallback reason =
-        eprintfn "[jsir] fallback to JsToHL at HL lowering: %s" reason
-        compileViaAst ()
+    logHlCpsStage "before-jsir"
+    let jsIrProg = compileProgramToJsIr ast
+    logHlCpsStage "after-jsir"
+    let preview =
+        if source.Length <= 220 then source
+        else source.Substring(0, 220) + "..."
+    eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
     let prog = lazy (
-        try
-            match jsIrProgOpt with
-            | Some jsIr ->
-                let options =
-                    { Js.Compile.JsIRToHL.defaultCompileOptions with
-                        AllowGlobalConstFold = allowGlobalConstFold
-                        PreferBuiltinNamedGet = preferBuiltinNamedGet }
-                Js.Compile.JsIRToHL.compileProgramWithOptions options jsIr
-                |> seedFrontendInlineCaches compileShapes
-            | None ->
-                compileViaAst ()
-        with
-        | :? Js.Compile.JsAstToJsIR.UnsupportedJsIrLowering as ex ->
-            compileViaAstFallback ex.Message
-        | :? Js.Compile.JsIRToHL.UnsupportedJsIrToHl as ex ->
-            compileViaAstFallback ex.Message)
+        let options =
+            { Js.Compile.JsIRToHL.defaultCompileOptions with
+                AllowGlobalConstFold = allowGlobalConstFold
+                PreferBuiltinNamedGet = preferBuiltinNamedGet }
+        Js.Compile.JsIRToHL.compileProgramWithOptions options jsIrProg
+        |> seedFrontendInlineCaches compileShapes)
     syncShapeTable compileShapes
 
     funcNameToFtIdx.Clear()
@@ -6827,22 +6762,11 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
     if lazyCompileCounterAddr <> 0n then
         Marshal.WriteInt64(lazyCompileCounterAddr, 0L)
 
-    logHlCpsStage "before-ft-indices"
-    let ftIndices = Js.Compile.JsToHL.getLastFuncTableIndices()
-    logHlCpsStage (sprintf "after-ft-indices count=%d" ftIndices.Count)
-    let ftIndexList = ftIndices |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Seq.toList
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_RUNTIME_SOURCE_FT") = "1" then
-        let preview =
-            if source.Length <= 180 then source
-            else source.Substring(0, 180) + "..."
-        eprintfn "[runtime-ft] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
-        for (name, idx) in ftIndexList |> List.sortBy snd do
-            eprintfn "[runtime-ft]   ftIdx=%d name=%s" idx name
-    for (name, idx) in ftIndexList do
-        funcNameToFtIdx.[name] <- idx
-        recordFuncTableName idx name
-
     lazyCompilations <- lazyCompilations + 1
+
+    // The JS front-end registers no FuncTable entries of its own — Linearity owns
+    // funcTable registration and patching — so there is nothing to pre-seed here.
+    let ftIndexList : (string * int) list = []
 
     logHlCpsStage "before-prog-force-main"
     let forcedProg = prog.Force()
@@ -6943,7 +6867,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
     lazyEagerCount <- eagerCount
     lazyDeferrableCount <- deferrableCount
     eprintfn "[lazy] threshold=%d total=%d eager=%d deferrable=%d lowReachable=%d hlReachable=%d initReachable=%d strictInit=%b (funcTable=%d)"
-        lazyThreshold totalIrFunctions eagerCount deferrableCount directCallReachable.Count hlMainReachable.Count initReachable.Count strictInitReachable ftIndices.Count
+        lazyThreshold totalIrFunctions eagerCount deferrableCount directCallReachable.Count hlMainReachable.Count initReachable.Count strictInitReachable ftIndexList.Length
 
     if deferrableCount < lazyThreshold then
         LowerToLowIR.preseedIndices <- ftIndexList
@@ -7382,14 +7306,8 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
                     (compileTicksToUs totalTicks)
             result
         else
-            let jsIrProgOpt = compileProgramViaJsIrIfEnabled allowGlobalConstFold source ast
-            if jsIrProgOpt.IsSome then
-                let preview =
-                    if source.Length <= 220 then source
-                    else source.Substring(0, 220) + "..."
-                eprintfn "[jsir] source=%s" (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
             let largeSource = source.Length >= 500_000
-            eprintfn "[jsir-wrapper] branch=hl-cps baseline=%b large=%b jsir=%b" useBaselineJIT largeSource jsIrProgOpt.IsSome
+            eprintfn "[jsir-wrapper] branch=hl-cps baseline=%b large=%b" useBaselineJIT largeSource
             compileWithFunctionsCoreHlCps allowGlobalConstFold jit source
     if useBaselineJIT && baselineCompilerEnabled() then
         withBaselineCompileTimer (sprintf "baseline-v4.source len=%d" source.Length) compile
@@ -7643,13 +7561,7 @@ let compileSharedRuntimeWithFunctions (jit: JitCompiler) (source: string) : Comp
     let compileShapes = createCompileShapeRegistry ()
     let backend = X64Backend() :> IBackend
     let ast = parse source
-    let prog =
-        Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
-            true
-            true
-            compileShapes
-            ast
-        |> seedFrontendInlineCaches compileShapes
+    let prog = compileAstToHl true true compileShapes ast
     syncShapeTable compileShapes
     let addr = compileProgramToMachineCode backend jit prog
     Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
@@ -7681,13 +7593,7 @@ let compileWithBuiltinAccess (jit: JitCompiler) (source: string) : CompiledFuncW
                 compileBaselineAstOrHl true jit compileShapes false ast
             else
                 let compileShapes = createCompileShapeRegistry ()
-                let prog =
-                    Js.Compile.JsToHL.compileProgramToIRWithRegistryWithOptions
-                        true
-                        directOptimizing
-                        compileShapes
-                        ast
-                    |> seedFrontendInlineCaches compileShapes
+                let prog = compileAstToHl true directOptimizing compileShapes ast
                 let tIR = sw0.ElapsedMilliseconds
                 eprintfn "[compileWithBuiltinAccess] parse=%dms IR=%dms" tParse (tIR - tParse)
                 let backend = X64Backend() :> IBackend
@@ -11242,8 +11148,8 @@ let initHeapState () =
     // Static registry shapes occupy reserved low table indexes. Seed them before
     // runtime allocation so JIT-created shapes cannot overwrite base descriptors.
     syncShapeTable Js.Object.Shape.registry
-    writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
-    writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
+    writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
+    writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.IcSlots.getICSlotCount())
     // Initialize validity cells for proto IC caching
     writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
     writeCtx64 (int ContextOffsets.NextValidityCell) 4L  // start at byte offset 4 (offset 0 is sentinel)
@@ -11278,8 +11184,8 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     Js.Runtime.Context.initNativeShapeTransitionTable()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()
     syncShapeTable Js.Object.Shape.registry
-    writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
-    writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
+    writeCtx64 (int ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
+    writeCtx64 (int ContextOffsets.ICSlotCount) (Js.Compile.IcSlots.getICSlotCount())
     writeCtx64 (int ContextOffsets.ValidityCellBase) (int64 validityCellPtr)
     writeCtx64 (int ContextOffsets.NextValidityCell) 4L
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
@@ -11837,430 +11743,3 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
 let runWithHeap (func: CompiledFuncWithHeap) : int64 =
     runWithHeapNamed "<unnamed>" func
 
-let demo () =
-    printfn ""
-    printfn "=========================================="
-    printfn "JS → IR COMPILER WITH INTRINSIC INLINING"
-    printfn "=========================================="
-    printfn ""
-
-    // Initialize heap state
-    initHeapState()
-    printfn "Heap initialized. AllocPtr = 0x%X" (readCtx(int ContextOffsets.AllocPtr))
-
-    // Create JIT
-    use jit = new JitCompiler(1024 * 1024)
-    let backend = X64Backend() :> IBackend
-
-    printfn ""
-    printfn "Test 1: Simple Smi arithmetic"
-    printfn "  Source: 21 + 21"
-    let source1 = "21 + 21"
-    let ast1 = parse source1
-    printfn "  AST: %A" ast1
-    let ir1 = compileProgram ast1
-    printfn "  IR: %A" ir1
-    let func1 = compileWithFunctions jit source1
-    let result1 = runWithHeap func1
-    // Result is Smi-encoded with 3-bit tagging: (42<<3)|1 = 337
-    printfn "  Result (raw): %d" result1
-    printfn "  Result (decoded): %d" (result1 >>> 3)
-    printfn "  Expected: 42"
-    printfn ""
-
-    printfn "Test 2: Comparison"
-    printfn "  Source: 21 < 42"
-    let source2 = "21 < 42"
-    let ast2 = parse source2
-    printfn "  AST: %A" ast2
-    let ir2 = compileProgram ast2
-    printfn "  IR: %A" ir2
-    let func2 = compileWithFunctions jit source2
-    let result2 = runWithHeap func2
-    // true = 5, false = 4 with 3-bit tagging
-    printfn "  Result (raw): %d (5=true, 4=false)" result2
-    printfn "  Expected: 5 (true)"
-    printfn ""
-
-    printfn "Test 3: Strict equality"
-    printfn "  Source: 42 === 42"
-    let source3 = "42 === 42"
-    let func3 = compileWithFunctions jit source3
-    let result3 = runWithHeap func3
-    // true = 5 with 3-bit tagging
-    printfn "  Result (raw): %d (5=true, 4=false)" result3
-    printfn "  Expected: 5 (true)"
-    printfn ""
-
-    printfn "Test 4: Multiplication"
-    printfn "  Source: 6 * 7"
-    let source4 = "6 * 7"
-    let func4 = compileWithFunctions jit source4
-    let result4 = runWithHeap func4
-    printfn "  Result (raw): %d" result4
-    printfn "  Result (decoded): %d" (result4 >>> 3)
-    printfn "  Expected: 42"
-    printfn ""
-
-    printfn "Test 4b: Ternary expression"
-    printfn "  Source: 1 < 2 ? 42 : 0"
-    let source4b = "1 < 2 ? 42 : 0"
-    try
-        let func4b = compileWithFunctions jit source4b
-        let result4b = runWithHeap func4b
-        printfn "  Result (raw): %d" result4b
-        printfn "  Result (decoded): %d" (result4b >>> 3)
-        printfn "  Expected: 42"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 4c: Function with ternary"
-    printfn "  Source: function myAbs(x) { return x < 0 ? -x : x; } myAbs(-21)"
-    let source4c = "function myAbs(x) { return x < 0 ? -x : x; } myAbs(-21)"
-    try
-        let func4c = compileUserWithFunctions jit source4c
-        let result4c = runWithHeap func4c
-        printfn "  Result (raw): %d" result4c
-        printfn "  Result (decoded): %d" (result4c >>> 3)
-        printfn "  Expected: 21"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 5: Function definition and call"
-    printfn "  Source: function double(x) { return x + x; } double(21)"
-    let source5 = "function double(x) { return x + x; } double(21)"
-    try
-        let func5 = compileUserWithFunctions jit source5
-        let result5 = runWithHeap func5
-        // 21 as Smi is 42, double(42) = 84, which is Smi for 42
-        printfn "  Result (raw): %d" result5
-        printfn "  Result (decoded): %d" (result5 >>> 3)
-        printfn "  Expected: 42"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 6: Closure (lambda lifting)"
-    printfn "  Source: var y = 10; function addY(x) { return x + y; } addY(32)"
-    let source6 = "var y = 10; function addY(x) { return x + y; } addY(32)"
-    try
-        let func6 = compileUserWithFunctions jit source6
-        let result6 = runWithHeap func6
-        // y=10, addY(32) = 32 + 10 = 42
-        printfn "  Result (raw): %d" result6
-        printfn "  Result (decoded): %d" (result6 >>> 3)
-        printfn "  Expected: 42"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 7: Multiple function calls"
-    printfn "  Source: function inc(x) { return x + 1; } inc(inc(40))"
-    let source7 = "function inc(x) { return x + 1; } inc(inc(40))"
-    try
-        let func7 = compileUserWithFunctions jit source7
-        let result7 = runWithHeap func7
-        // inc(40) = 41, inc(41) = 42
-        printfn "  Result (raw): %d" result7
-        printfn "  Result (decoded): %d" (result7 >>> 3)
-        printfn "  Expected: 42"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 8: Two functions with multiply"
-    printfn "  Source: function add(a,b) { return a+b; } function mul(a,b) { return a*b; } add(mul(6,7),0)"
-    let source8 = "function add(a,b) { return a+b; } function mul(a,b) { return a*b; } add(mul(6,7),0)"
-    try
-        let func8 = compileUserWithFunctions jit source8
-        let result8 = runWithHeap func8
-        // mul(6,7) = 42, add(42,0) = 42
-        printfn "  Result (raw): %d" result8
-        printfn "  Result (decoded): %d" (result8 >>> 3)
-        printfn "  Expected: 42"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 9: Object allocation with R12 heap pointer"
-    printfn "  Source: var p = {x: 1, y: 2}; p.x"
-    let source9 = "var p = {x: 1, y: 2}; p.x"
-    printfn "  AllocPtr before: 0x%X" (readCtx(int ContextOffsets.AllocPtr))
-    try
-        let func9 = compileUserWithFunctions jit source9
-        let result9 = runWithHeap func9
-        printfn "  AllocPtr after: 0x%X" (readCtx(int ContextOffsets.AllocPtr))
-        printfn "  Result (raw): %d" result9
-        printfn "  Result (decoded): %d" (result9 >>> 3)
-        printfn "  Expected: 1"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 9b: Array literal and index access"
-    printfn "  Source: var arr = [10, 20, 30]; arr[1]"
-    let source9b = "var arr = [10, 20, 30]; arr[1]"
-    try
-        let func9b = compileUserWithFunctions jit source9b
-        let result9b = runWithHeap func9b
-        printfn "  Result (raw): %d" result9b
-        printfn "  Result (decoded): %d" (result9b >>> 3)
-        printfn "  Expected: 20"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 9c: If/else statement"
-    printfn "  Source: var x = 10; if (x > 5) { x = 42; } x"
-    let source9c = "var x = 10; if (x > 5) { x = 42; } x"
-    try
-        let func9c = compileUserWithFunctions jit source9c
-        let result9c = runWithHeap func9c
-        printfn "  Result (raw): %d, decoded: %d" result9c (result9c >>> 3)
-        printfn "  Expected: 42"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 9d: While loop"
-    printfn "  Source: var sum = 0; var i = 1; while (i < 5) { sum = sum + i; i = i + 1; } sum"
-    let source9d = "var sum = 0; var i = 1; while (i < 5) { sum = sum + i; i = i + 1; } sum"
-    try
-        let func9d = compileUserWithFunctions jit source9d
-        let result9d = runWithHeap func9d
-        printfn "  Result (raw): %d, decoded: %d" result9d (result9d >>> 3)
-        printfn "  Expected: 10 (1+2+3+4)"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 9e: For loop"
-    printfn "  Source: var sum = 0; for (var i = 1; i <= 5; i = i + 1) { sum = sum + i; } sum"
-    let source9e = "var sum = 0; for (var i = 1; i <= 5; i = i + 1) { sum = sum + i; } sum"
-    try
-        let func9e = compileUserWithFunctions jit source9e
-        let result9e = runWithHeap func9e
-        printfn "  Result (raw): %d, decoded: %d" result9e (result9e >>> 3)
-        printfn "  Expected: 15 (1+2+3+4+5)"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 9f: Logical AND"
-    printfn "  Source: 5 > 3 && 10 > 5"
-    let source9f = "5 > 3 && 10 > 5"
-    try
-        let func9f = compileUserWithFunctions jit source9f
-        let result9f = runWithHeap func9f
-        printfn "  Result (raw): %d (5=true, 4=false)" result9f
-        printfn "  Expected: 5 (true)"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 9g: Logical OR"
-    printfn "  Source: 5 < 3 || 10 > 5"
-    let source9g = "5 < 3 || 10 > 5"
-    try
-        let func9g = compileUserWithFunctions jit source9g
-        let result9g = runWithHeap func9g
-        printfn "  Result (raw): %d (5=true, 4=false)" result9g
-        printfn "  Expected: 5 (true)"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-        printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
-    printfn ""
-
-    printfn "Test 10: Inline cache property access"
-    printfn "  Source: function getX(obj) { return obj.x; } var p = {x: 21, y: 2}; getX(p) + getX(p)"
-    let source10 = "function getX(obj) { return obj.x; } var p = {x: 21, y: 2}; getX(p) + getX(p)"
-    try
-        let func10 = compileUserWithFunctions jit source10
-        let result10 = runWithHeap func10
-        // getX(p) returns 21 (Smi 42), getX(p) + getX(p) = 21 + 21 = 42
-        printfn "  Result (raw): %d" result10
-        printfn "  Result (decoded): %d" (result10 >>> 3)
-        printfn "  Expected: 42"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-        printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
-    printfn ""
-
-    printfn "Test 11: Function expression (callback)"
-    printfn "  Source: var add = function(a, b) { return a + b; }; add(20, 22)"
-    let source11 = "var add = function(a, b) { return a + b; }; add(20, 22)"
-    try
-        // Debug: trace through compilation
-        let ast11 = parse source11
-        let prog11 = Js.Compile.JsToHL.compileProgramToIR ast11
-        printfn "  Module compiled (functions are in LetRec within Main)"
-        printfn "  HL Main (first 1000 chars): %s"
-            (HL.prettyPrint prog11.Main |> fun s -> if s.Length > 1000 then s.Substring(0, 1000) + "..." else s)
-        let func11 = compileUserWithFunctions jit source11
-        let result11 = runWithHeap func11
-        // add(20, 22) = 42
-        printfn "  Result (raw): %d" result11
-        printfn "  Result (decoded): %d" (result11 >>> 3)
-        printfn "  Expected: 42"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-        printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
-    printfn ""
-
-    printfn "Test 12: Function in object property"
-    printfn "  Source: function f(x) { return x + 1; } var obj = {fn: f}; obj.fn"
-    let source12 = "function f(x) { return x + 1; } var obj = {fn: f}; obj.fn"
-    try
-        let func12 = compileUserWithFunctions jit source12
-        let result12 = runWithHeap func12
-        printfn "  Result (raw): 0x%X (tag=%d)" result12 (result12 &&& 7L)
-        printfn "  Expected: heap pointer to closure"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-        printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
-    printfn ""
-
-    // Minimal test: assign function closure to variable and return it directly
-    printfn "Test 12c: Just return the function variable"
-    printfn "  Source: function f(x) { return x; } f"
-    let source12c = "function f(x) { return x; } f"
-    try
-        let func12c = compileUserWithFunctions jit source12c
-        let result12c = runWithHeap func12c
-        printfn "  Result (raw): 0x%X (tag=%d)" result12c (result12c &&& 7L)
-        printfn "  Expected: heap pointer to closure"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-        printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
-    printfn ""
-
-    printfn "Test 12b: Nested object with function (SKIPPED - HeapBase fix needs more work)"
-    // Temporarily skipped while investigating HeapBase compression fix
-    (*
-    printfn "  Source: function f(x) { return x; } var outer = { inner: { fn: f } }; outer.inner.fn"
-    let source12b = "function f(x) { return x; } var outer = { inner: { fn: f } }; outer.inner.fn"
-    try
-        let ast12b = parse source12b
-        let prog12b = Js.Compile.JsToHL.compileProgramToIR ast12b
-        printfn "  Functions: %A" (prog12b.Functions |> List.map (fun f -> f.Name))
-
-        // Debug: trace through pipeline
-        printfn "  HL Main (first 1500 chars): %s"
-            (HL.prettyPrint prog12b.Main |> fun s -> if s.Length > 1500 then s.Substring(0, 1500) + "..." else s)
-
-        // Skip detailed CPS debug for now
-
-        let func12b = compileUserWithFunctions jit source12b
-        let result12b = runWithHeap func12b
-        printfn "  Result (raw): 0x%X (tag=%d)" result12b (result12b &&& 7L)
-        printfn "  Expected: heap pointer to closure"
-    with ex ->
-        printfn "  Error: %s" ex.Message
-        printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
-    *)
-    printfn ""
-    // Temporarily skipped to test array intrinsics
-    //let source12 = "var x = 10; var addX = function(n) { return n + x; }; addX(32)"
-    //try
-    //    System.Console.Out.Flush()
-    //    printfn "  [DEBUG] Compiling..."
-    //    System.Console.Out.Flush()
-    //    let func12 = compileUserWithFunctions jit source12
-    //    printfn "  [DEBUG] Compiled OK, about to run..."
-    //    System.Console.Out.Flush()
-    //    let result12 = runWithHeap func12
-    //    // addX(32) = 32 + 10 = 42
-    //    printfn "  Result (raw): %d" result12
-    //    printfn "  Result (decoded): %d" (result12 >>> 3)
-    //    printfn "  Expected: 42"
-    //with ex ->
-    //    printfn "  Error: %s" ex.Message
-    //    printfn "  Stack: %s" (ex.StackTrace.Split('\n').[0])
-    //printfn ""
-
-    printfn "Test 13a: Low-level small array allocation"
-    printfn "  Source: __small_arr_alloc(5)"
-    let source13a = "__small_arr_alloc(5)"
-    try
-        let func13a = compileWithFunctions jit source13a
-        let result13a = runWithHeap func13a
-        printfn "  Result: 0x%X (isPointer: %b)" result13a ((result13a &&& 1L) = 1L)
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 13b: Array shape on fresh array"
-    printfn "  Source: __arr_shape(__small_arr_alloc(5))"
-    let source13b = "__arr_shape(__small_arr_alloc(5))"
-    try
-        let func13b = compileWithFunctions jit source13b
-        let result13b = runWithHeap func13b
-        printfn "  Result: %d (expected: 0 for small array)" result13b
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 13c: Array length on fresh array"
-    printfn "  Source: __arr_len(__small_arr_alloc(5))"
-    let source13c = "__arr_len(__small_arr_alloc(5))"
-    try
-        let func13c = compileWithFunctions jit source13c
-        let result13c = runWithHeap func13c
-        printfn "  Result: %d (expected: 5)" result13c
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 13: Array allocation and push (intrinsics)"
-    printfn "  Source: var arr = __arr_alloc(0); __arr_push(arr, 42); __arr_get(arr, 0)"
-    // Simpler test first: just allocation and get
-    let source13simple = "__arr_get(__arr_alloc(0), 0)"
-    printfn "  Testing simpler: __arr_get(__arr_alloc(0), 0)"
-    try
-        let func13s = compileWithFunctions jit source13simple
-        let result13s = runWithHeap func13s
-        printfn "    Result: %d (expected: 0 - uninitialized)" result13s
-    with ex ->
-        printfn "    Error: %s" ex.Message
-    // Test set+get - note: must allocate with capacity for 1 element (length=1 means SMI 2)
-    let source13sg = "var arr = __arr_alloc(2); __arr_set(arr, 0, 42); __arr_get(arr, 0)"
-    printfn "  Testing set+get: var arr = __arr_alloc(2); __arr_set(arr, 0, 42); __arr_get(arr, 0)"
-    try
-        let func13sg = compileWithFunctions jit source13sg
-        let result13sg = runWithHeap func13sg
-        printfn "    Result: %d (raw), %d (decoded), expected: 42" result13sg (result13sg >>> 3)
-    with ex ->
-        printfn "    Error: %s" ex.Message
-    // Test 13: Full push test
-    let source13full = "var arr = __arr_alloc(0); __arr_push(arr, 42); __arr_get(arr, 0)"
-    printfn "  Testing full push: var arr = __arr_alloc(0); __arr_push(arr, 42); __arr_get(arr, 0)"
-    try
-        let func13full = compileWithFunctions jit source13full
-        let result13full = runWithHeap func13full
-        printfn "    Result: %d (raw), %d (decoded), expected: 42" result13full (result13full >>> 3)
-    with ex ->
-        printfn "    Error: %s" ex.Message
-    printfn ""
-
-    printfn "Test 14: Multiple pushes to array"
-    printfn "  Source: var arr = __arr_alloc(0); __arr_push(arr, 10); __arr_push(arr, 20); __arr_len(arr)"
-    let source14 = "var arr = __arr_alloc(0); __arr_push(arr, 10); __arr_push(arr, 20); __arr_len(arr)"
-    try
-        let func14 = compileWithFunctions jit source14
-        let result14 = runWithHeap func14
-        printfn "  Result: %d (expected: 2)" result14
-    with ex ->
-        printfn "  Error: %s" ex.Message
-    printfn ""
-
-    printfn "=========================================="
-    printfn "Pipeline: JS → AST → Expr → CPS → LowIR → x64"
-    printfn "Intrinsics inlined at Expr level"
-    printfn "Objects: Compile-time slot layout, R12 bump allocation"
-    printfn "IC: Inline cache for property access on unknown objects"
-    printfn "=========================================="
-
-    // Suppress unused variable warning
-    ignore backend

@@ -28,7 +28,7 @@ let private writeICMetadata (name: string) (addr: int64) =
     propHash
 
 let private allocNamedICSlot (name: string) =
-    let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+    let addr = int64 (Js.Compile.IcSlots.allocICSlot())
     let propHash = writeICMetadata name addr
     propHash, addr
 

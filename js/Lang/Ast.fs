@@ -129,7 +129,7 @@ and Stmt =
     | SImport of ImportClause * string           // import { ... } from "path"
     | SExport of ExportClause                    // export ...
     | SExportDefault of Expr                     // export default expr
-    // Private class field symbol declaration (JsToHL creates Id.gen var holding Symbol())
+    // Private class field symbol declaration (the front-end creates a generated var holding Symbol())
     | SPrivateSymbolDecl of int
 
 /// Import clause variants

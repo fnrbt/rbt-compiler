@@ -55,8 +55,8 @@ type JsTabContext(heapSize: int) =
         Js.Compile.Compile.setPropNameStringCache propNameStringCache
         Js.Runtime.Context.setValidityCellState validityCellPtr validityCellCapacity validityCellSize
         Js.Runtime.Context.initNativeShapeTransitionTable()
-        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
-        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICSlotCount) (Js.Compile.JsToHL.getICSlotCount())
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
+        Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICSlotCount) (Js.Compile.IcSlots.getICSlotCount())
         Js.Runtime.Gc.cardTableBase <- cardTableBase
         Js.Runtime.Gc.cardTableSize <- cardTableSize
         Js.Runtime.Gc.gcGeneration <- gcGeneration

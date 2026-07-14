@@ -92,9 +92,6 @@ let mutable preseedFunctionNames: (string * string) list = []
 /// Callback to allocate a permanent string on the heap (set by js/Compile before lowering)
 let mutable allocPermanentString: (string -> int64) = fun _ -> 3L
 
-/// Callback to look up JS-visible name for function expressions (set by js/Compile)
-let mutable lookupFuncExprJsName: (string -> string option) = fun _ -> None
-
 /// Get all Linearity funcTable indices for patching after compilation
 let getLinearityFuncTableIndices() =
     linearityFuncTableIndices |> Seq.map (|KeyValue|) |> Map.ofSeq
@@ -1382,7 +1379,6 @@ let resetProcessLocalStateForTesting () =
     funcJsNames <- System.Collections.Generic.Dictionary<Ident, string>()
     preseedFunctionNames <- []
     allocPermanentString <- fun _ -> 3L
-    lookupFuncExprJsName <- fun _ -> None
     preseedIndices <- []
 
 /// Lower a linear program to LowIR
@@ -1428,17 +1424,15 @@ let lowerProgramWithOptimizationContract
             match CoreToCFG.captureParamCounts.TryGetValue(fLabel) with true, c -> c | _ -> 0
         let userParams = f.Params.Length - (if hasThis then 1 else 0) - (if hasEnv then 1 else 0) - captureCount
         funcUserParamCounts.[f.Name] <- userParams
-        // Extract JS-visible name: source names keep their name, generated names check funcExprJsNames
+        // Extract JS-visible name: source names keep their name, generated names
+        // (compiler-minted idents) have no JS-visible name.
         let jsName =
             match explicitFunctionNames.TryGetValue(fLabel) with
             | true, n -> n
             | false, _ ->
                 match f.Name with
                 | (n, 0) -> n
-                | _ ->
-                    match lookupFuncExprJsName (Ident.toLabel f.Name) with
-                    | Some n -> n
-                    | None -> ""
+                | _ -> ""
         funcJsNames.[f.Name] <- jsName
     // Shared collection for lifted continuations across all functions
     let liftedConts = ResizeArray<Low.FunDef>()

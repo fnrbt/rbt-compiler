@@ -462,7 +462,7 @@ and private lowerCall ctx target thisArg args kind =
                 | _ -> callThisArg
             | _, Some thisExpr -> lowerExpr ctx thisExpr
             | _ -> callThisArg
-        // Calls go through the runtime's generic fn_apply (like JsToHL does):
+        // Calls go through the runtime's generic fn_apply:
         // it dispatches BOTH compiled closures and native builtin methods with
         // the correct this/args separation. A direct HL.JsCall(callee, this::args)
         // is only honored by compiled JS closures — native method adapters read
@@ -886,7 +886,7 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
     | SVarDecl decls ->
         // Names in ScopeNames are lexical (function/block scope) → HL.Let.
         // Names NOT in ScopeNames are program-scope vars → globalThis properties
-        // (JS semantics; also what JsToHL does). Binding them as Lets breaks
+        // (JS semantics). Binding them as Lets breaks
         // closures created in the initializer that reference the name (capture
         // before definition) and diverges from `globalThis.x === x`.
         decls
@@ -1131,12 +1131,12 @@ and private collectDeclaredNames (stmts: Stmt list) =
 let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.Module =
     tmpCounter <- 0
     // JsIR name reads are already lowered as live globalThis property reads
-    // unless the name is lexical. Unlike JsToHL, there is no managed-global
-    // constant map here, so AllowGlobalConstFold has no equivalent site.
+    // unless the name is lexical. There is no managed-global constant map
+    // here, so AllowGlobalConstFold has no equivalent site.
     let _allowGlobalConstFold = options.AllowGlobalConstFold
     let _preferBuiltinNamedGet = options.PreferBuiltinNamedGet
     // Program-scope declarations are NOT lexical: top-level vars/functions live
-    // on globalThis (matching JS semantics and the JsToHL front-end). Only
+    // on globalThis (matching JS semantics). Only
     // globalThis/this are pre-bound locals of main.
     let topScope =
         Set.empty

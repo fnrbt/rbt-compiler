@@ -380,7 +380,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldAllocPtr) (int64 (heap.OldGenBase()))
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldGenEnd) (int64 (heap.OldGenEnd()))
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase) (Js.Compile.Compile.getShapeTableBase())
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.JsToHL.getICDataBase())
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ValidityCellBase) (int64 Js.Runtime.Context.validityCellPtr)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CardTableBase) (int64 Js.Runtime.Gc.cardTableBase)
     Js.Runtime.Context.initNativeHiddenShapeTable()
@@ -556,7 +556,6 @@ let resetEngineForTesting () =
     Js.IR.LowerToLowIR.resetProcessLocalStateForTesting()
     Js.Compile.JsAstToJsIR.resetProcessLocalStateForTesting()
     Js.Compile.JsIRToHL.resetProcessLocalStateForTesting()
-    Js.Compile.JsToHL.resetProcessLocalStateForTesting()
     Js.Compile.BaselineOsr.resetProcessLocalStateForTesting()
     Js.Runtime.BuiltinRegistry.resetForTesting()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()
@@ -5021,20 +5020,12 @@ let private mainInner (args: string[]) =
         eprintfn "Parsing %d chars..." code.Length
         let ast = Js.Lang.Parser.parse code
         eprintfn "Parsed %d statements" (List.length ast)
-        let ir = Js.Compile.JsToHL.compileProgramToIR ast
+        let ir = ast |> Js.Compile.JsAstToJsIR.compileProgram |> Js.Compile.JsIRToHL.compileProgram
+        ignore ir
         eprintfn "IR compiled (functions in LetRec within Main)"
         0
-    elif args.Length > 1 && args.[0] = "--print-hl" then
-        // Parse file and print full HighLang IR for frontend debugging.
-        let filePath = args.[1]
-        let code = System.IO.File.ReadAllText(filePath)
-        let ast = Js.Lang.Parser.parse code
-        let ir = Js.Compile.JsToHL.compileProgramToIR ast
-        printfn "%s" (Js.IR.HighLang.prettyPrint ir.Main)
-        0
-    elif args.Length > 1 && args.[0] = "--print-hl-jsir" then
-        // Same as --print-hl but through the JsIR front-end (AST → JsIR → HL),
-        // for A2 differential front-end debugging.
+    elif args.Length > 1 && (args.[0] = "--print-hl" || args.[0] = "--print-hl-jsir") then
+        // Parse file and print full HighLang IR (AST → JsIR → HL) for front-end debugging.
         let filePath = args.[1]
         let code = System.IO.File.ReadAllText(filePath)
         let ast = Js.Lang.Parser.parse code

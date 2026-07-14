@@ -2602,7 +2602,7 @@ let private writeNamedICMetadata (name: string) (addr: int64) =
     Marshal.WriteInt64(nativeint addr + nativeint Js.Runtime.Context.ICDataPropHashOffset, propHash)
 
 let private allocNamedICSlot (name: string) : int64 =
-    let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+    let addr = int64 (Js.Compile.IcSlots.allocICSlot())
     writeNamedICMetadata name addr
     allNamedICSlots.Add addr
     addr
@@ -2618,7 +2618,7 @@ let private getOrAllocGlobalICSlot (name: string) : int64 =
         writeMetadata addr
         addr
     | _ ->
-        let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+        let addr = int64 (Js.Compile.IcSlots.allocICSlot())
         writeMetadata addr
         allNamedICSlots.Add addr
         globalICSlotByName.[name] <- addr
@@ -2637,12 +2637,12 @@ let private allocNamedWriteICSlot (name: string) : int64 =
     addr
 
 let private allocDynamicReadICSlot () : int64 =
-    let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+    let addr = int64 (Js.Compile.IcSlots.allocICSlot())
     allNamedICSlots.Add addr
     addr
 
 let private allocDynamicWriteICSlot () : int64 =
-    let addr = int64 (Js.Compile.JsToHL.allocICSlot())
+    let addr = int64 (Js.Compile.IcSlots.allocICSlot())
     allNamedICSlots.Add addr
     addr
 

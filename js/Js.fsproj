@@ -61,7 +61,7 @@
     <Compile Include="Compile\JsAstToJsIR.fs" />
     <Compile Include="Compile\BaselineOsr.fs" />
     <Compile Include="Compile\JsIRToHL.fs" />
-    <Compile Include="Compile\JsToHL.fs" />
+    <Compile Include="Compile\IcSlots.fs" />
     <Compile Include="Compile\HlIcSeed.fs" />
     <Compile Include="Compile\BaselineV4.fs" />
     <Compile Include="Compile\Compile.fs" />
