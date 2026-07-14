@@ -9854,10 +9854,6 @@ let private emitNativeMicrotaskCheckpointBody
     buf.Emit(X64.jeRel32 0)
     doneCondPatches.Add(jzDonePos)
 
-    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP localDisp)
-    buf.Emit(X64.addImm32 Reg.RAX 1)
-    buf.Emit(movMemDisp8Reg Reg.RBP localDisp Reg.RAX)
-
     // Queue head is a compressed heap value pointing at a small JS array node:
     // [callback, argsArrayOrZero, nextNodeOrZero]. Follow any forwarding cell
     // before reading its slots.
@@ -9972,6 +9968,13 @@ let private emitNativeMicrotaskCheckpointBody
     buf.Emit(X64.movImm64 Reg.RAX undefinedBits)
     buf.Emit(X64.push Reg.RAX)                        // thisArg = undefined
     buf.Emit(X64.push Reg.RBX)                        // fn
+    // Count DISPATCHED callbacks, not popped nodes.  Every reject path above
+    // jumps back to the loop head without running the callback; bumping the
+    // counter before those checks made a silently-dropped microtask report as
+    // successfully drained.
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP localDisp)
+    buf.Emit(X64.addImm32 Reg.RAX 1)
+    buf.Emit(movMemDisp8Reg Reg.RBP localDisp Reg.RAX)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocDisp)
     buf.EmitCallAddr (int64 fnApplyAddr)
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
@@ -10021,8 +10024,15 @@ let private compileNativeMicrotaskCheckpoint (jit: JitCompiler) : unit =
         managedBuf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
         managedBuf.Emit(X64.pop Reg.RBP)
         managedBuf.Emit(X64.ret ())
-        let managedCode = managedBuf.ToArray()
-        let managedAddr = int64 (jit.WriteCode(managedCode))
+        // MUST go through writeCodeBuffer: the body's `call fn_apply` is emitted by
+        // EmitCallAddr as a `call rel32` with a placeholder displacement plus a
+        // pending address patch.  jit.WriteCode does NOT apply address patches, so
+        // writing this buffer with it left the displacement at 0 — `call $+0` —
+        // which pushed a return address, fell through to the next instruction, and
+        // let the following `mov rsp, rbp` quietly undo the damage.  Result: every
+        // microtask was dequeued and counted as drained, but its callback never ran.
+        let managedAddrNative, managedCode = writeCodeBuffer jit managedBuf
+        let managedAddr = int64 managedAddrNative
         nativeMicrotaskCheckpointDelegate <- Some (Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(nativeint managedAddr))
         printfn "  compiled native_microtask_checkpoint_managed (%d bytes) @ 0x%X" managedCode.Length managedAddr
 
@@ -10039,8 +10049,10 @@ let private compileNativeMicrotaskCheckpoint (jit: JitCompiler) : unit =
         builtinBuf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
         builtinBuf.Emit(X64.pop Reg.RBP)
         builtinBuf.Emit(X64.ret ())
-        let builtinCode = builtinBuf.ToArray()
-        let builtinAddr = int64 (jit.WriteCode(builtinCode))
+        // Same reason as the managed entry above: this buffer also contains an
+        // EmitCallAddr `call fn_apply` that needs its address patch applied.
+        let builtinAddrNative, builtinCode = writeCodeBuffer jit builtinBuf
+        let builtinAddr = int64 builtinAddrNative
         nativeMicrotaskCheckpointBuiltinAddr <- Some builtinAddr
         Js.Runtime.BuiltinRegistry.registerByAddress "microtask_checkpoint" builtinAddr 0
         printfn "  compiled microtask_checkpoint (%d bytes) @ 0x%X" builtinCode.Length builtinAddr
