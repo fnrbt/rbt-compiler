@@ -3716,24 +3716,20 @@ let private baselineAwaitOsrSyntaxScaffoldEnabled () =
     | value when System.String.Equals(value, "off", System.StringComparison.OrdinalIgnoreCase) -> false
     | _ -> true
 
-let private descriptorJsIrForAwaitSite (siteId: int) (program: JIR.Program) : JIR.Program =
-    // Descriptor OSR keeps JSIR as the shared substrate, but descriptor
-    // materialization should not CPS/lower unrelated functions. This prune is
-    // intentionally structural: it keeps only the function containing the
-    // requested canonical await plus ancestor containers needed to bind it.
-    // It does not reconstruct expression-context-specific resume code.
-    //
-    // The prune BUILDS NEW NODES. That is safe precisely because identity lives
-    // on the node: the surviving EAwait keeps its siteId and every surviving
-    // FuncDef keeps its FuncId, so the rewritten tree still names the same
-    // suspension point and the same function.
-    let targetSite =
-        Js.Compile.JsIRFrameState.collectAwaitSitesBySiteId program
-        |> Map.tryFind siteId
-    match targetSite with
-    | None -> program
-    | Some targetSite ->
-        let targetFuncId = targetSite.FunctionOrdinal
+/// `compile(JsIR, entry = S)`, as a JsIR-to-JsIR rewrite: the program restricted
+/// to what the resume continuation for suspension site S needs. The owning
+/// function is kept (sliced so that everything the baseline already executed
+/// before S is reduced to the declarations it left in the frame); every other
+/// function collapses to a shell. Ancestors survive only where they are needed
+/// to bind the owner.
+///
+/// The rewrite BUILDS NEW NODES. That is safe precisely because identity lives
+/// on the node: the surviving EAwait keeps its siteId and every surviving
+/// FuncDef keeps its FuncId, so the rewritten tree still names the same
+/// suspension point and the same function. Nothing downstream re-derives them.
+let private resumeEntryJsIr (site: Js.Compile.JsIRFrameState.AwaitSite) (program: JIR.Program) : JIR.Program =
+        let siteId = site.SiteId
+        let targetFuncId = site.FunctionOrdinal
 
         let funcIsTarget (fn: JIR.FuncDef) =
             targetFuncId = Some fn.FuncId
@@ -3762,109 +3758,18 @@ let private descriptorJsIrForAwaitSite (siteId: int) (program: JIR.Program) : JI
                 (Set.empty, [])
             |> snd
 
+        // Shells for the closures the baseline already created before S: the
+        // resume body may capture them, so they must still be bound. Identity
+        // (FuncId) dedupes; the walk order is JsIR declaration order.
         let functionCaptureShellsFromPrefix prefix =
-            let funcs = ResizeArray<JIR.FuncDef>()
-            let rec walkExpr expr =
-                match expr with
-                | JIR.EFunction fn ->
-                    funcs.Add fn
-                | JIR.EObject props ->
-                    props |> List.iter (fun (key, value) ->
-                        match key with
-                        | JIR.Computed keyExpr -> walkExpr keyExpr
-                        | _ -> ()
-                        walkExpr value)
-                | JIR.EArray items
-                | JIR.ESequence items ->
-                    items |> List.iter walkExpr
-                | JIR.ERead(baseExpr, JIR.Computed key, _)
-                | JIR.EDelete(baseExpr, JIR.Computed key) ->
-                    walkExpr baseExpr
-                    walkExpr key
-                | JIR.ERead(baseExpr, _, _)
-                | JIR.EDelete(baseExpr, _) ->
-                    walkExpr baseExpr
-                | JIR.EWrite(baseExpr, JIR.Computed key, value, _) ->
-                    walkExpr baseExpr
-                    walkExpr key
-                    walkExpr value
-                | JIR.EWrite(baseExpr, _, value, _) ->
-                    walkExpr baseExpr
-                    walkExpr value
-                | JIR.ECall(targetExpr, thisArg, args, _, _) ->
-                    walkExpr targetExpr
-                    thisArg |> Option.iter walkExpr
-                    args |> List.iter walkExpr
-                | JIR.EBuiltinCall(_, args) ->
-                    args |> List.iter walkExpr
-                | JIR.EAwait(_, inner)
-                | JIR.EYieldStar(_, inner)
-                | JIR.EUnary(_, inner)
-                | JIR.ETypeOf inner ->
-                    walkExpr inner
-                | JIR.EYield(_, inner) ->
-                    inner |> Option.iter walkExpr
-                | JIR.EBinary(_, a, b)
-                | JIR.EAssign(a, b)
-                | JIR.EInstanceOf(a, b)
-                | JIR.EIn(a, b) ->
-                    walkExpr a
-                    walkExpr b
-                | JIR.EConditional(cond, thn, els) ->
-                    walkExpr cond
-                    walkExpr thn
-                    walkExpr els
-                | JIR.ELiteral _
-                | JIR.EVar _
-                | JIR.EThis
-                | JIR.EGlobalThis -> ()
-            let rec walkStmt stmt =
-                match stmt with
-                | JIR.SFunctionDecl(_, fn) ->
-                    funcs.Add fn
-                | JIR.SExpr expr
-                | JIR.SThrow expr
-                | JIR.SExportDefault expr ->
-                    walkExpr expr
-                | JIR.SReturn value ->
-                    value |> Option.iter walkExpr
-                | JIR.SVarDecl decls ->
-                    decls |> List.iter (fun decl -> decl.Value |> Option.iter walkExpr)
-                | JIR.SBlock body
-                | JIR.SLabel(_, body)
-                | JIR.SWith(_, body) ->
-                    body |> List.iter walkStmt
-                | JIR.SIf(cond, thn, els) ->
-                    walkExpr cond
-                    thn |> List.iter walkStmt
-                    els |> Option.iter (List.iter walkStmt)
-                | JIR.STry(body, catchClause, finallyBody) ->
-                    body |> List.iter walkStmt
-                    catchClause |> Option.iter (fun c -> c.Body |> List.iter walkStmt)
-                    finallyBody |> Option.iter (List.iter walkStmt)
-                | JIR.SSwitch(expr, cases) ->
-                    walkExpr expr
-                    cases |> List.iter (fun c ->
-                        c.Test |> Option.iter walkExpr
-                        c.Body |> List.iter walkStmt)
-                | JIR.SLoop(_, init, cond, step, body) ->
-                    init |> Option.iter walkStmt
-                    cond |> Option.iter walkExpr
-                    body |> List.iter walkStmt
-                    step |> Option.iter walkExpr
-                | JIR.SReturn None
-                | JIR.SBreak _
-                | JIR.SContinue _
-                | JIR.SExportNamed _ -> ()
-            prefix |> List.iter walkStmt
-            funcs
-            |> Seq.mapi (fun i fn ->
+            JIR.Traversal.collectChildFunctions prefix
+            |> List.distinctBy (fun fn -> fn.FuncId)
+            |> List.mapi (fun i fn ->
                 JIR.SVarDecl
                     [{ Name = sprintf "$b4$osr_prefix_fn_%d" i
                        Kind = JIR.BindingKind.Var
                        Value = Some(JIR.EFunction fn)
                        FrameOrigin = None }])
-            |> Seq.toList
 
         let rec slicePrefixAtAwaitSiteWithDecls expr =
             let sequenceOnly () =
@@ -4129,403 +4034,6 @@ let private descriptorJsIrForAwaitSite (siteId: int) (program: JIR.Program) : JI
 
         { program with Body = mapStmts program.Body }
 
-let private containsTargetAwaitResumeContinuation (targetConts: Set<string>) (expr: Linearity.LExpr) =
-    let rec loop = function
-        | Linearity.LLetCont(name, _, Linearity.AwaitResume, contBody, body) ->
-            Set.contains (Id.toLabel name) targetConts || loop contBody || loop body
-        | Linearity.LLetCont(_, _, _, contBody, body) ->
-            loop contBody || loop body
-        | Linearity.LLetVal(_, _, body)
-        | Linearity.LLetPrim(_, _, _, body)
-        | Linearity.LLetDup(_, _, _, body)
-        | Linearity.LDrop(_, body)
-        | Linearity.LLetLoad(_, _, _, body)
-        | Linearity.LStore(_, _, _, body)
-        | Linearity.LLetAllocBox(_, _, body)
-        | Linearity.LLetLoadBox(_, _, body)
-        | Linearity.LStoreBox(_, _, body)
-        | Linearity.LLetMakeClosure(_, _, _, body)
-        | Linearity.LLetEnvGet(_, _, _, body)
-        | Linearity.LLetJsPropGet(_, _, _, body)
-        | Linearity.LJsPropSet(_, _, _, body)
-        | Linearity.LLetJsPropGetDyn(_, _, _, body)
-        | Linearity.LJsPropSetDyn(_, _, _, body)
-        | Linearity.LLetJsArrayGet(_, _, _, body)
-        | Linearity.LJsArraySet(_, _, _, body)
-        | Linearity.LLetJsNewArray(_, _, body)
-        | Linearity.LLetJsNewObject(_, _, body)
-        | Linearity.LLetFuncAddr(_, _, body)
-        | Linearity.LLetICGet(_, _, _, _, body)
-        | Linearity.LPushCatch(_, body)
-        | Linearity.LPopCatch body
-        | Linearity.LLetAwait(_, _, _, _, body)
-        | Linearity.LCall(_, _, _, body)
-        | Linearity.LCallIndirect(_, _, _, body)
-        | Linearity.LJsCall(_, _, _, body)
-        | Linearity.LJsCallIndirect(_, _, _, body)
-        | Linearity.LJsClosureCall(_, _, _, body)
-        | Linearity.LInternalClosureCall(_, _, _, body)
-        | Linearity.LFSharpClosureCall(_, _, _, body) ->
-            loop body
-        | Linearity.LIfJsBool(_, thn, els)
-        | Linearity.LIfRawBool(_, thn, els) ->
-            loop thn || loop els
-        | Linearity.LTry(body, catches, catchAll) ->
-            loop body
-            || (catches |> List.exists (fun (_, _, handler) -> loop handler))
-            || (catchAll |> Option.exists loop)
-        | Linearity.LAppCont _
-        | Linearity.LThrow _
-        | Linearity.LRethrow _
-        | Linearity.LHalt _ ->
-            false
-    loop expr
-
-let private filterAwaitResumeProgramForContinuations (targetConts: Set<string>) (prog: Linearity.LProgram) =
-    if Set.isEmpty targetConts then prog
-    else
-        let contains = containsTargetAwaitResumeContinuation targetConts
-        let functions =
-            prog.Functions
-            |> List.filter (fun f ->
-                Set.contains (Id.toLabel f.Name) targetConts || contains f.Body)
-        let main =
-            if contains prog.Main then prog.Main
-            else Linearity.LHalt(Linearity.LConst Tag.Undefined)
-        { prog with Functions = functions; Main = main }
-
-let private liftTargetAwaitResumeContinuations (targetConts: Set<string>) (prog: Linearity.LProgram) =
-    if Set.isEmpty targetConts then prog
-    else
-        let hasEnvParam pars body =
-            match pars with
-            | [] -> false
-            | envParam :: _ ->
-                let rec usesAsEnv = function
-                    | Linearity.LLetEnvGet(_, env, _, body) ->
-                        env = envParam || usesAsEnv body
-                    | Linearity.LLetCont(_, _, _, contBody, body) ->
-                        usesAsEnv contBody || usesAsEnv body
-                    | Linearity.LLetVal(_, _, body)
-                    | Linearity.LLetPrim(_, _, _, body)
-                    | Linearity.LLetDup(_, _, _, body)
-                    | Linearity.LDrop(_, body)
-                    | Linearity.LLetLoad(_, _, _, body)
-                    | Linearity.LStore(_, _, _, body)
-                    | Linearity.LLetAllocBox(_, _, body)
-                    | Linearity.LLetLoadBox(_, _, body)
-                    | Linearity.LStoreBox(_, _, body)
-                    | Linearity.LLetMakeClosure(_, _, _, body)
-                    | Linearity.LLetJsPropGet(_, _, _, body)
-                    | Linearity.LJsPropSet(_, _, _, body)
-                    | Linearity.LLetJsPropGetDyn(_, _, _, body)
-                    | Linearity.LJsPropSetDyn(_, _, _, body)
-                    | Linearity.LLetJsArrayGet(_, _, _, body)
-                    | Linearity.LJsArraySet(_, _, _, body)
-                    | Linearity.LLetJsNewArray(_, _, body)
-                    | Linearity.LLetJsNewObject(_, _, body)
-                    | Linearity.LLetFuncAddr(_, _, body)
-                    | Linearity.LLetICGet(_, _, _, _, body)
-                    | Linearity.LPushCatch(_, body)
-                    | Linearity.LPopCatch body
-                    | Linearity.LLetAwait(_, _, _, _, body)
-                    | Linearity.LCall(_, _, _, body)
-                    | Linearity.LCallIndirect(_, _, _, body)
-                    | Linearity.LJsCall(_, _, _, body)
-                    | Linearity.LJsCallIndirect(_, _, _, body)
-                    | Linearity.LJsClosureCall(_, _, _, body)
-                    | Linearity.LInternalClosureCall(_, _, _, body)
-                    | Linearity.LFSharpClosureCall(_, _, _, body) ->
-                        usesAsEnv body
-                    | Linearity.LIfJsBool(_, thn, els)
-                    | Linearity.LIfRawBool(_, thn, els) ->
-                        usesAsEnv thn || usesAsEnv els
-                    | Linearity.LTry(body, catches, catchAll) ->
-                        usesAsEnv body
-                        || (catches |> List.exists (fun (_, _, handler) -> usesAsEnv handler))
-                        || (catchAll |> Option.exists usesAsEnv)
-                    | Linearity.LAppCont _
-                    | Linearity.LThrow _
-                    | Linearity.LRethrow _
-                    | Linearity.LHalt _ ->
-                        false
-                match Js.IR.FrameState.tryGet envParam with
-                | Some Js.IR.FrameState.FrameEnv -> true
-                | _ -> usesAsEnv body
-        let existing =
-            prog.Functions
-            |> List.map (fun f -> Id.toLabel f.Name)
-            |> Set.ofList
-        let seen = System.Collections.Generic.HashSet<string>(existing)
-        let lifted = ResizeArray<Linearity.LFunDef>()
-        let rec walk = function
-            | Linearity.LLetCont(name, pars, Linearity.AwaitResume, contBody, body) ->
-                let label = Id.toLabel name
-                if Set.contains label targetConts && seen.Add label then
-                    lifted.Add({
-                        Name = name
-                        Params = pars
-                        HasThisParam = false
-                        HasEnvParam = hasEnvParam pars contBody
-                        Body = contBody
-                    })
-                walk contBody
-                walk body
-            | Linearity.LLetCont(_, _, _, contBody, body) ->
-                walk contBody
-                walk body
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LDrop(_, body)
-            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LPushCatch(_, body)
-            | Linearity.LPopCatch body
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LJsCall(_, _, _, body)
-            | Linearity.LJsCallIndirect(_, _, _, body)
-            | Linearity.LJsClosureCall(_, _, _, body)
-            | Linearity.LInternalClosureCall(_, _, _, body)
-            | Linearity.LFSharpClosureCall(_, _, _, body) ->
-                walk body
-            | Linearity.LIfJsBool(_, thn, els)
-            | Linearity.LIfRawBool(_, thn, els) ->
-                walk thn
-                walk els
-            | Linearity.LTry(body, catches, catchAll) ->
-                walk body
-                for (_, _, handler) in catches do
-                    walk handler
-                catchAll |> Option.iter walk
-            | Linearity.LAppCont _
-            | Linearity.LThrow _
-            | Linearity.LRethrow _
-            | Linearity.LHalt _ ->
-                ()
-        for f in prog.Functions do
-            walk f.Body
-        walk prog.Main
-        if lifted.Count = 0 then prog
-        else { prog with Functions = prog.Functions @ (lifted |> Seq.toList) }
-
-let private collectAwaitResumeContinuationLabelsByBase (targetBases: Set<string>) (prog: Linearity.LProgram) =
-    let labels = System.Collections.Generic.HashSet<string>()
-    let rec walk = function
-        | Linearity.LLetCont(name, _, Linearity.AwaitResume, contBody, body) ->
-            if Set.contains (Id.name name) targetBases then
-                labels.Add(Id.toLabel name) |> ignore
-            walk contBody
-            walk body
-        | Linearity.LLetCont(_, _, _, contBody, body) ->
-            walk contBody
-            walk body
-        | Linearity.LLetVal(_, _, body)
-        | Linearity.LLetPrim(_, _, _, body)
-        | Linearity.LLetDup(_, _, _, body)
-        | Linearity.LDrop(_, body)
-        | Linearity.LLetLoad(_, _, _, body)
-        | Linearity.LStore(_, _, _, body)
-        | Linearity.LLetAllocBox(_, _, body)
-        | Linearity.LLetLoadBox(_, _, body)
-        | Linearity.LStoreBox(_, _, body)
-        | Linearity.LLetMakeClosure(_, _, _, body)
-        | Linearity.LLetEnvGet(_, _, _, body)
-        | Linearity.LLetJsPropGet(_, _, _, body)
-        | Linearity.LJsPropSet(_, _, _, body)
-        | Linearity.LLetJsPropGetDyn(_, _, _, body)
-        | Linearity.LJsPropSetDyn(_, _, _, body)
-        | Linearity.LLetJsArrayGet(_, _, _, body)
-        | Linearity.LJsArraySet(_, _, _, body)
-        | Linearity.LLetJsNewArray(_, _, body)
-        | Linearity.LLetJsNewObject(_, _, body)
-        | Linearity.LLetFuncAddr(_, _, body)
-        | Linearity.LLetICGet(_, _, _, _, body)
-        | Linearity.LPushCatch(_, body)
-        | Linearity.LPopCatch body
-        | Linearity.LLetAwait(_, _, _, _, body)
-        | Linearity.LCall(_, _, _, body)
-        | Linearity.LCallIndirect(_, _, _, body)
-        | Linearity.LJsCall(_, _, _, body)
-        | Linearity.LJsCallIndirect(_, _, _, body)
-        | Linearity.LJsClosureCall(_, _, _, body)
-        | Linearity.LInternalClosureCall(_, _, _, body)
-        | Linearity.LFSharpClosureCall(_, _, _, body) ->
-            walk body
-        | Linearity.LIfJsBool(_, thn, els)
-        | Linearity.LIfRawBool(_, thn, els) ->
-            walk thn
-            walk els
-        | Linearity.LTry(body, catches, catchAll) ->
-            walk body
-            for (_, _, handler) in catches do
-                walk handler
-            catchAll |> Option.iter walk
-        | Linearity.LAppCont _
-        | Linearity.LThrow _
-        | Linearity.LRethrow _
-        | Linearity.LHalt _ ->
-            ()
-    for f in prog.Functions do
-        walk f.Body
-    walk prog.Main
-    labels |> Seq.toList |> Set.ofList
-
-let private collectNestedAwaitResumeContinuationLabels (rootConts: Set<string>) (prog: Linearity.LProgram) =
-    if Set.isEmpty rootConts then Set.empty
-    else
-        let labels = System.Collections.Generic.HashSet<string>()
-        let rec collectAll = function
-            | Linearity.LLetCont(name, _, Linearity.AwaitResume, contBody, body) ->
-                labels.Add(Id.toLabel name) |> ignore
-                collectAll contBody
-                collectAll body
-            | Linearity.LLetCont(_, _, _, contBody, body) ->
-                collectAll contBody
-                collectAll body
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LDrop(_, body)
-            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LPushCatch(_, body)
-            | Linearity.LPopCatch body
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LJsCall(_, _, _, body)
-            | Linearity.LJsCallIndirect(_, _, _, body)
-            | Linearity.LJsClosureCall(_, _, _, body)
-            | Linearity.LInternalClosureCall(_, _, _, body)
-            | Linearity.LFSharpClosureCall(_, _, _, body) ->
-                collectAll body
-            | Linearity.LIfJsBool(_, thn, els)
-            | Linearity.LIfRawBool(_, thn, els) ->
-                collectAll thn
-                collectAll els
-            | Linearity.LTry(body, catches, catchAll) ->
-                collectAll body
-                for (_, _, handler) in catches do
-                    collectAll handler
-                catchAll |> Option.iter collectAll
-            | Linearity.LAppCont _
-            | Linearity.LThrow _
-            | Linearity.LRethrow _
-            | Linearity.LHalt _ ->
-                ()
-        let rec walk = function
-            | Linearity.LLetCont(name, _, Linearity.AwaitResume, contBody, body) ->
-                if Set.contains (Id.toLabel name) rootConts then
-                    collectAll contBody
-                walk contBody
-                walk body
-            | Linearity.LLetCont(_, _, _, contBody, body) ->
-                walk contBody
-                walk body
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LDrop(_, body)
-            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LPushCatch(_, body)
-            | Linearity.LPopCatch body
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LJsCall(_, _, _, body)
-            | Linearity.LJsCallIndirect(_, _, _, body)
-            | Linearity.LJsClosureCall(_, _, _, body)
-            | Linearity.LInternalClosureCall(_, _, _, body)
-            | Linearity.LFSharpClosureCall(_, _, _, body) ->
-                walk body
-            | Linearity.LIfJsBool(_, thn, els)
-            | Linearity.LIfRawBool(_, thn, els) ->
-                walk thn
-                walk els
-            | Linearity.LTry(body, catches, catchAll) ->
-                walk body
-                for (_, _, handler) in catches do
-                    walk handler
-                catchAll |> Option.iter walk
-            | Linearity.LAppCont _
-            | Linearity.LThrow _
-            | Linearity.LRethrow _
-            | Linearity.LHalt _ ->
-                ()
-        for f in prog.Functions do
-            walk f.Body
-        walk prog.Main
-        labels |> Seq.toList |> Set.ofList
-
-let private reserveTargetContinuationFuncTableSlots (targetConts: Set<string>) (prog: Linearity.LProgram) =
-    if Set.isEmpty targetConts then prog
-    else
-        let targetFunctions : Linearity.LFunDef list =
-            prog.Functions
-            |> List.filter (fun f -> Set.contains (Id.toLabel f.Name) targetConts)
-        if targetFunctions.IsEmpty then prog
-        else
-            let main =
-                List.foldBack (fun (f: Linearity.LFunDef) body ->
-                    let tmp = Id.gen "osrReserveClosure"
-                    Linearity.LLetMakeClosure(
-                        tmp,
-                        f.Name,
-                        [],
-                        Linearity.LDrop(tmp, body)))
-                    targetFunctions
-                    prog.Main
-            { prog with Main = main }
-
 let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: JIR.Program) =
     if not (baselineAwaitOsrScaffoldEnabled()) then
         Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
@@ -4540,16 +4048,21 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
         Js.Compile.BaselineOsr.seedLazyAwaitResumeDescriptors (fun canonicalSiteId ->
             if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
                 eprintfn "[baseline-await-osr] lazy materialize site=%d" canonicalSiteId
+            // THE canonical safepoint for this site. Seeding covers the same jsir0,
+            // so a miss means the baseline registered a suspension the canonical
+            // walk never saw: a bug, not a cue to compile the whole program.
             let requestedAwaitSite =
-                Js.Compile.JsIRFrameState.collectAwaitSitesBySiteId jsir0
-                |> Map.tryFind canonicalSiteId
+                match Js.Compile.JsIRFrameState.collectAwaitSitesBySiteId jsir0 |> Map.tryFind canonicalSiteId with
+                | Some site -> site
+                | None ->
+                    failwithf "baseline await OSR: canonical site=%d has no JsIR safepoint" canonicalSiteId
             let originalNodeCount = Js.Compile.JsIR.Analysis.stmtListNodeCount jsir0.Body
             let descriptorJsir =
-                let descriptor = descriptorJsIrForAwaitSite canonicalSiteId jsir0
+                let descriptor = resumeEntryJsIr requestedAwaitSite jsir0
                 if System.Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
                     let descriptorNodes = Js.Compile.JsIR.Analysis.stmtListNodeCount descriptor.Body
                     eprintfn
-                        "[baseline-await-osr] descriptor jsir site=%d nodes=%d/%d canonical=whole-jsir"
+                        "[baseline-await-osr] resume-entry jsir site=%d nodes=%d/%d"
                         canonicalSiteId
                         descriptorNodes
                         originalNodeCount
@@ -4635,162 +4148,28 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
             if infos.IsEmpty then
                 []
             else
+                // Identity, not correlation: the resume-entry JSIR carries the
+                // ORIGINAL siteId on its EAwait node, so the CPS tier tags its
+                // resume info with the very id the baseline asked for. A miss is
+                // a bug in the tagging, never a cue to guess by shape or name.
                 let descriptorInfos =
                     infos
-                    |> List.fold (fun (seen: Set<string>, acc) info ->
-                        let key = Id.toLabel info.ContName
-                        if Set.contains key seen then
-                            (seen, acc)
-                        else
-                            (Set.add key seen, info :: acc))
-                        (Set.empty, [])
-                    |> snd
-                    |> List.rev
-                // Identity, not correlation: the pruned descriptor JSIR carries the
-                // ORIGINAL siteId on its EAwait node, so the CPS tier tags its
-                // resume info with the very id the baseline asked for.
-                let matchesRequestedSite (info: Linearity.AwaitResumeInfo) =
-                    info.CanonicalSiteId = Some canonicalSiteId
-                let rec originShapeEq a b =
-                    match a, b with
-                    | Js.IR.FrameState.FrameResult _, Js.IR.FrameState.FrameResult _ -> true
-                    | Js.IR.FrameState.FrameThis, Js.IR.FrameState.FrameThis
-                    | Js.IR.FrameState.FrameGlobalThis, Js.IR.FrameState.FrameGlobalThis
-                    | Js.IR.FrameState.FrameEnv, Js.IR.FrameState.FrameEnv
-                    | Js.IR.FrameState.FrameAsyncPromise, Js.IR.FrameState.FrameAsyncPromise
-                    | Js.IR.FrameState.FrameAsyncResolve, Js.IR.FrameState.FrameAsyncResolve
-                    | Js.IR.FrameState.FrameAsyncReject, Js.IR.FrameState.FrameAsyncReject -> true
-                    | Js.IR.FrameState.FrameArg a, Js.IR.FrameState.FrameArg b
-                    | Js.IR.FrameState.FrameCapture a, Js.IR.FrameState.FrameCapture b
-                    | Js.IR.FrameState.FrameEval a, Js.IR.FrameState.FrameEval b
-                    | Js.IR.FrameState.FrameControl a, Js.IR.FrameState.FrameControl b
-                    | Js.IR.FrameState.FrameCatch a, Js.IR.FrameState.FrameCatch b
-                    | Js.IR.FrameState.FrameEnvSlot a, Js.IR.FrameState.FrameEnvSlot b -> a = b
-                    | Js.IR.FrameState.FrameLocal a, Js.IR.FrameState.FrameLocal b -> a = b
-                    | Js.IR.FrameState.FrameConst a, Js.IR.FrameState.FrameConst b -> a = b
-                    | Js.IR.FrameState.FrameCompletionKind a, Js.IR.FrameState.FrameCompletionKind b -> a = b
-                    | Js.IR.FrameState.FrameCompletionValue a, Js.IR.FrameState.FrameCompletionValue b -> originShapeEq a b
-                    | Js.IR.FrameState.FrameClosure(_, aCaptures), Js.IR.FrameState.FrameClosure(_, bCaptures) ->
-                        aCaptures.Length = bCaptures.Length
-                        && List.forall2 originShapeEq aCaptures bCaptures
-                    | Js.IR.FrameState.FrameBox(_, aInitial), Js.IR.FrameState.FrameBox(_, bInitial) -> originShapeEq aInitial bInitial
-                    | Js.IR.FrameState.FrameProperty(aBase, aName), Js.IR.FrameState.FrameProperty(bBase, bName) ->
-                        aName = bName && originShapeEq aBase bBase
-                    | Js.IR.FrameState.FrameUnknown _, Js.IR.FrameState.FrameUnknown _ -> true
-                    | _ -> false
-                let originListShapeEq (a: Js.IR.FrameState.FrameSlotOrigin list) (b: Js.IR.FrameState.FrameSlotOrigin list) =
-                    a.Length = b.Length && List.forall2 originShapeEq a b
-                let matchesRequestedSafepoint (site: Js.Compile.JsIRFrameState.AwaitSite) (info: Linearity.AwaitResumeInfo) =
-                    let sp = site.Safepoint
-                    let pendingMatches =
-                        info.AwaitPendingOrigin
-                        |> Option.exists (fun pending -> originShapeEq pending sp.Pending)
-                    pendingMatches
-                    && originListShapeEq info.AwaitEvalStack sp.EvalStack
-                    && originListShapeEq info.AwaitControlStack sp.ControlStack
-                let descriptorInfos =
-                    let filtered = descriptorInfos |> List.filter matchesRequestedSite
-                    if not filtered.IsEmpty then
-                        filtered
-                    else
-                        // The CPS tier failed to tag its resume info with a site id at
-                        // all (missing frame metadata, not a lost identity). Fall back
-                        // on frame SHAPE, never on a name or a cursor.
-                        let safepointFiltered =
-                            requestedAwaitSite
-                            |> Option.map (fun site -> descriptorInfos |> List.filter (matchesRequestedSafepoint site))
-                            |> Option.defaultValue []
-                        if safepointFiltered.Length = 1 then
-                            safepointFiltered
-                        elif descriptorInfos.Length = 1 then
-                            // The descriptor JSIR was pruned down to the requested await
-                            // owner: a singleton resume point is that await, by
-                            // construction.
-                            descriptorInfos
-                        else
-                            failwithf
-                                "baseline await OSR missing descriptor for canonical site=%d"
-                                canonicalSiteId
-                let awaitResumeProg =
-                    let descriptorConts = descriptorInfos |> List.map (fun info -> Id.toLabel info.ContName) |> Set.ofList
-                    let descriptorContBases = descriptorInfos |> List.map (fun info -> Id.name info.ContName) |> Set.ofList
-                    let microtaskProg = Linearity.makeAwaitResumeMicrotaskProgram linearProg
-                    let transformedConts =
-                        collectAwaitResumeContinuationLabelsByBase descriptorContBases microtaskProg
-                    let descendantConts = collectNestedAwaitResumeContinuationLabels transformedConts microtaskProg
-                    let targetConts = Set.unionMany [ descriptorConts; transformedConts; descendantConts ]
-                    microtaskProg
-                    |> liftTargetAwaitResumeContinuations targetConts
-                    |> filterAwaitResumeProgramForContinuations targetConts
-                    |> reserveTargetContinuationFuncTableSlots targetConts
-                let awaitResumeParamCounts, awaitResumeHasEnvParam =
-                    let counts = System.Collections.Generic.Dictionary<string, int>()
-                    let hasEnvParam = System.Collections.Generic.Dictionary<string, bool>()
-                    let isEnvParam p =
-                        match Js.IR.FrameState.tryGet p with
-                        | Some Js.IR.FrameState.FrameEnv -> true
-                        | _ -> false
-                    let rec walk = function
-                        | Linearity.LLetCont(name, pars, Linearity.AwaitResume, contBody, body) ->
-                            let label = Id.toLabel name
-                            counts.[label] <- pars.Length
-                            hasEnvParam.[label] <- pars |> List.exists isEnvParam
-                            walk contBody
-                            walk body
-                        | Linearity.LLetCont(_, _, _, contBody, body) ->
-                            walk contBody
-                            walk body
-                        | Linearity.LLetVal(_, _, body)
-                        | Linearity.LLetPrim(_, _, _, body)
-                        | Linearity.LLetDup(_, _, _, body)
-                        | Linearity.LDrop(_, body)
-                        | Linearity.LLetLoad(_, _, _, body)
-                        | Linearity.LStore(_, _, _, body)
-                        | Linearity.LLetAllocBox(_, _, body)
-                        | Linearity.LLetLoadBox(_, _, body)
-                        | Linearity.LStoreBox(_, _, body)
-                        | Linearity.LLetMakeClosure(_, _, _, body)
-                        | Linearity.LLetEnvGet(_, _, _, body)
-                        | Linearity.LLetJsPropGet(_, _, _, body)
-                        | Linearity.LJsPropSet(_, _, _, body)
-                        | Linearity.LLetJsPropGetDyn(_, _, _, body)
-                        | Linearity.LJsPropSetDyn(_, _, _, body)
-                        | Linearity.LLetJsArrayGet(_, _, _, body)
-                        | Linearity.LJsArraySet(_, _, _, body)
-                        | Linearity.LLetJsNewArray(_, _, body)
-                        | Linearity.LLetJsNewObject(_, _, body)
-                        | Linearity.LLetFuncAddr(_, _, body)
-                        | Linearity.LLetICGet(_, _, _, _, body)
-                        | Linearity.LPushCatch(_, body)
-                        | Linearity.LPopCatch body
-                        | Linearity.LLetAwait(_, _, _, _, body)
-                        | Linearity.LCall(_, _, _, body)
-                        | Linearity.LCallIndirect(_, _, _, body)
-                        | Linearity.LJsCall(_, _, _, body)
-                        | Linearity.LJsCallIndirect(_, _, _, body)
-                        | Linearity.LJsClosureCall(_, _, _, body)
-                        | Linearity.LInternalClosureCall(_, _, _, body)
-                        | Linearity.LFSharpClosureCall(_, _, _, body) ->
-                            walk body
-                        | Linearity.LIfJsBool(_, thn, els)
-                        | Linearity.LIfRawBool(_, thn, els) ->
-                            walk thn
-                            walk els
-                        | Linearity.LTry(body, catches, catchAll) ->
-                            walk body
-                            for (_, _, handler) in catches do
-                                walk handler
-                            catchAll |> Option.iter walk
-                        | Linearity.LAppCont _
-                        | Linearity.LThrow _
-                        | Linearity.LRethrow _
-                        | Linearity.LHalt _ ->
-                            ()
-                    for f in awaitResumeProg.Functions do
-                        walk f.Body
-                    walk awaitResumeProg.Main
-                    counts |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq,
-                    hasEnvParam |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+                    |> List.distinctBy (fun info -> info.ContName)
+                    |> List.filter (fun info -> info.CanonicalSiteId = Some canonicalSiteId)
+                if descriptorInfos.IsEmpty then
+                    failwithf
+                        "baseline await OSR: no CPS resume info tagged with canonical site=%d (tagged sites: %A)"
+                        canonicalSiteId
+                        (infos |> List.map (fun info -> info.CanonicalSiteId) |> List.distinct)
+                // The resume continuation for the requested site: derived from the
+                // continuation the CPS tier named, not re-found by walk order.
+                let awaitResume =
+                    Linearity.buildAwaitResumeProgram
+                        (descriptorInfos |> List.map (fun info -> info.ContName))
+                        linearProg
+                let awaitResumeProg = awaitResume.Program
+                let awaitResumeParamCounts = awaitResume.ParamCounts
+                let awaitResumeHasEnvParam = awaitResume.HasEnvParam
                 let priorCaptureOrigins (info: Linearity.AwaitResumeInfo) =
                     (info.ClosureCaptureValues, info.ClosureCaptureOrigins)
                     ||> List.zip
@@ -4904,11 +4283,11 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                                     |> List.map (sprintf "%A")
                                     |> String.concat ","
                                 eprintfn
-                                    "[baseline-await-osr-desc] cont=%s fn=%s site=%d ordinal=%s env=%b userParams=%d raw=[%s] normalized=[%s]"
+                                    "[baseline-await-osr-desc] cont=%s fn=%s site=%d ordinal=%d env=%b userParams=%d raw=[%s] normalized=[%s]"
                                     contName
                                     (enclosingFunction |> Option.defaultValue "-")
                                     canonicalSiteId
-                                    ((requestedAwaitSite |> Option.map (fun site -> site.Ordinal) |> Option.orElse info.CanonicalSiteOrdinal) |> Option.map string |> Option.defaultValue "-")
+                                    requestedAwaitSite.Ordinal
                                     transformedHasEnvParam
                                     (max 0 continuationUserParamCount)
                                     (fmtOrigins info.ClosureCaptureOrigins)
@@ -4916,7 +4295,7 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
                             Some {
                                 EnclosingFunction = enclosingFunction
                                 CanonicalSiteId = Some canonicalSiteId
-                                CanonicalSiteOrdinal = requestedAwaitSite |> Option.map (fun site -> site.Ordinal) |> Option.orElse info.CanonicalSiteOrdinal
+                                CanonicalSiteOrdinal = Some requestedAwaitSite.Ordinal
                                 ContinuationName = contName
                                 ContinuationFuncTableIndex = ftIdx
                                 AwaitPendingOrigin = info.AwaitPendingOrigin

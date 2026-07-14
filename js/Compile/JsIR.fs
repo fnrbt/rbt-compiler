@@ -220,6 +220,118 @@ module Analysis =
 module Traversal =
     let undefinedExpr = ELiteral LUndefined
 
+    /// Every function declared directly in `stmts`, in JsIR declaration order.
+    /// Nested function bodies are separate scopes: a function inside a collected
+    /// function is NOT collected here (walk its body to reach those).
+    ///
+    /// THE canonical child-function walk. Both the frame-state analysis and the
+    /// OSR resume-entry rewrite consume this, so neither can drift from the other.
+    let collectChildFunctions (stmts: Stmt list) : FuncDef list =
+        let funcs = ResizeArray<FuncDef>()
+        let rec walkExpr expr =
+            match expr with
+            | EFunction fn ->
+                funcs.Add fn
+            | EObject props ->
+                props
+                |> List.iter (fun (key, value) ->
+                    match key with
+                    | Computed keyExpr -> walkExpr keyExpr
+                    | _ -> ()
+                    walkExpr value)
+            | EArray items
+            | ESequence items ->
+                items |> List.iter walkExpr
+            | ERead(baseExpr, Computed key, _)
+            | EDelete(baseExpr, Computed key) ->
+                walkExpr baseExpr
+                walkExpr key
+            | ERead(baseExpr, _, _)
+            | EDelete(baseExpr, _) ->
+                walkExpr baseExpr
+            | EWrite(baseExpr, Computed key, value, _) ->
+                walkExpr baseExpr
+                walkExpr key
+                walkExpr value
+            | EWrite(baseExpr, _, value, _) ->
+                walkExpr baseExpr
+                walkExpr value
+            | ECall(ERead(baseExpr, Computed key, false), Some _, args, CallKind.Method, _) ->
+                // The `this` argument aliases the receiver node; walk it once.
+                walkExpr baseExpr
+                walkExpr key
+                args |> List.iter walkExpr
+            | ECall(ERead(baseExpr, _, false), Some _, args, CallKind.Method, _) ->
+                walkExpr baseExpr
+                args |> List.iter walkExpr
+            | ECall(target, thisArg, args, _, _) ->
+                walkExpr target
+                thisArg |> Option.iter walkExpr
+                args |> List.iter walkExpr
+            | EBuiltinCall(_, args) ->
+                args |> List.iter walkExpr
+            | EAwait(_, inner)
+            | EYield(_, Some inner)
+            | EYieldStar(_, inner)
+            | EUnary(_, inner)
+            | ETypeOf inner ->
+                walkExpr inner
+            | EBinary(_, a, b)
+            | EAssign(a, b)
+            | EInstanceOf(a, b)
+            | EIn(a, b) ->
+                walkExpr a
+                walkExpr b
+            | EConditional(cond, thn, els) ->
+                walkExpr cond
+                walkExpr thn
+                walkExpr els
+            | ELiteral _
+            | EVar _
+            | EThis
+            | EGlobalThis
+            | EYield(_, None) -> ()
+        let rec walkStmt stmt =
+            match stmt with
+            | SExpr expr
+            | SThrow expr
+            | SExportDefault expr ->
+                walkExpr expr
+            | SReturn value ->
+                value |> Option.iter walkExpr
+            | SBlock body
+            | SLabel(_, body)
+            | SWith(_, body) ->
+                body |> List.iter walkStmt
+            | SVarDecl decls ->
+                decls |> List.iter (fun decl -> decl.Value |> Option.iter walkExpr)
+            | SFunctionDecl(_, fn) ->
+                funcs.Add fn
+            | SIf(cond, thn, els) ->
+                walkExpr cond
+                thn |> List.iter walkStmt
+                els |> Option.iter (List.iter walkStmt)
+            | STry(body, catchClause, finallyBody) ->
+                body |> List.iter walkStmt
+                catchClause |> Option.iter (fun c -> c.Body |> List.iter walkStmt)
+                finallyBody |> Option.iter (List.iter walkStmt)
+            | SSwitch(expr, cases) ->
+                walkExpr expr
+                cases
+                |> List.iter (fun case ->
+                    case.Test |> Option.iter walkExpr
+                    case.Body |> List.iter walkStmt)
+            | SLoop(_, init, cond, step, body) ->
+                init |> Option.iter walkStmt
+                cond |> Option.iter walkExpr
+                step |> Option.iter walkExpr
+                body |> List.iter walkStmt
+            | SBreak _
+            | SContinue _
+            | SExportNamed _ -> ()
+        stmts |> List.iter walkStmt
+        funcs |> List.ofSeq
+
     let rec exprContainsFunction (pred: FuncDef -> bool) (expr: Expr) =
         match expr with
         | EFunction fn ->

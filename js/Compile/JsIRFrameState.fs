@@ -373,108 +373,9 @@ let private metadataScopeFromState debugName st =
             |> List.map (fun event -> event.Kind, event.Origin)
     }
 
+/// Direct child functions of `body`, via THE canonical JsIR child-function walk.
 let private collectChildFunctions body =
-    let childFns = ResizeArray<J.FuncDef>()
-    let rec walkExpr expr =
-        match expr with
-        | J.EFunction fn ->
-            childFns.Add fn
-        | J.EObject props ->
-            props |> List.iter (fun (key, value) ->
-                match key with
-                | J.Computed keyExpr -> walkExpr keyExpr
-                | _ -> ()
-                walkExpr value)
-        | J.EArray items
-        | J.ESequence items ->
-            items |> List.iter walkExpr
-        | J.ERead(baseExpr, J.Computed key, _)
-        | J.EDelete(baseExpr, J.Computed key) ->
-            walkExpr baseExpr
-            walkExpr key
-        | J.ERead(baseExpr, _, _)
-        | J.EDelete(baseExpr, _) ->
-            walkExpr baseExpr
-        | J.EWrite(baseExpr, J.Computed key, value, _) ->
-            walkExpr baseExpr
-            walkExpr key
-            walkExpr value
-        | J.EWrite(baseExpr, _, value, _) ->
-            walkExpr baseExpr
-            walkExpr value
-        | J.ECall(J.ERead(baseExpr, J.Computed key, false), Some _, args, J.CallKind.Method, _) ->
-            walkExpr baseExpr
-            walkExpr key
-            args |> List.iter walkExpr
-        | J.ECall(J.ERead(baseExpr, _, false), Some _, args, J.CallKind.Method, _) ->
-            walkExpr baseExpr
-            args |> List.iter walkExpr
-        | J.ECall(target, thisArg, args, _, _) ->
-            walkExpr target
-            thisArg |> Option.iter walkExpr
-            args |> List.iter walkExpr
-        | J.EBuiltinCall(_, args) ->
-            args |> List.iter walkExpr
-        | J.EAwait(_, inner)
-        | J.EYield(_, Some inner)
-        | J.EYieldStar(_, inner)
-        | J.EUnary(_, inner)
-        | J.ETypeOf inner ->
-            walkExpr inner
-        | J.EBinary(_, a, b)
-        | J.EAssign(a, b)
-        | J.EInstanceOf(a, b)
-        | J.EIn(a, b) ->
-            walkExpr a
-            walkExpr b
-        | J.EConditional(cond, thn, els) ->
-            walkExpr cond
-            walkExpr thn
-            walkExpr els
-        | J.ELiteral _
-        | J.EVar _
-        | J.EThis
-        | J.EGlobalThis
-        | J.EYield(_, None) -> ()
-    let rec walkStmt stmt =
-        match stmt with
-        | J.SExpr expr
-        | J.SThrow expr
-        | J.SExportDefault expr ->
-            walkExpr expr
-        | J.SReturn value ->
-            value |> Option.iter walkExpr
-        | J.SBlock body
-        | J.SLabel(_, body)
-        | J.SWith(_, body) ->
-            body |> List.iter walkStmt
-        | J.SVarDecl decls ->
-            decls |> List.iter (fun decl -> decl.Value |> Option.iter walkExpr)
-        | J.SFunctionDecl(_, fn) ->
-            childFns.Add fn
-        | J.SIf(cond, thn, els) ->
-            walkExpr cond
-            thn |> List.iter walkStmt
-            els |> Option.iter (List.iter walkStmt)
-        | J.STry(body, catchClause, finallyBody) ->
-            body |> List.iter walkStmt
-            catchClause |> Option.iter (fun c -> c.Body |> List.iter walkStmt)
-            finallyBody |> Option.iter (List.iter walkStmt)
-        | J.SSwitch(expr, cases) ->
-            walkExpr expr
-            cases |> List.iter (fun case ->
-                case.Test |> Option.iter walkExpr
-                case.Body |> List.iter walkStmt)
-        | J.SLoop(_, init, cond, step, body) ->
-            init |> Option.iter walkStmt
-            cond |> Option.iter walkExpr
-            step |> Option.iter walkExpr
-            body |> List.iter walkStmt
-        | J.SBreak _
-        | J.SContinue _
-        | J.SExportNamed _ -> ()
-    body |> List.iter walkStmt
-    childFns.ToArray()
+    J.Traversal.collectChildFunctions body
 
 let rec private exprHasDirectSafepoint expr =
     match expr with
@@ -572,7 +473,6 @@ and private stmtListHasDirectSafepoint body =
 /// structural rewrite of the tree.
 let rec private enumerateFunctions (body: J.Stmt list) : J.FuncDef list =
     collectChildFunctions body
-    |> Array.toList
     |> List.collect (fun fn -> fn :: enumerateFunctions fn.Body)
 
 let private safepointsOfBody (body: J.Stmt list) =

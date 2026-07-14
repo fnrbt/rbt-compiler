@@ -4977,6 +4977,205 @@ let rewriteAwaitResumeBoxCaptures (prog: LProgram) : LProgram =
                 go boxes Map.empty prog.Main
     }
 
+// ============================================================================
+// Await-resume continuation extraction (baseline OSR resume materialization)
+//
+// The resume continuation for a canonical await site is the AwaitResume
+// continuation the CPS tier emitted for that site. Materializing it means:
+// take the microtask-form program, keep ONLY that continuation plus the nested
+// resumes reachable from it, lift them to top-level functions, and reserve
+// func-table slots for them.
+//
+// Every traversal below goes through the shared OSR child combinators
+// (`iterOsrChildren` / `existsOsrChild`). There is no per-walker copy of the
+// LExpr case list, and no correlation by cursor or walk order.
+// ============================================================================
+
+/// Visit every child of `expr` (continuation bodies included).
+let private iterOsrChildren (visit: LExpr -> unit) (expr: LExpr) : unit =
+    mapOsrChildren (fun child -> visit child; child) expr |> ignore
+
+/// Does any child of `expr` satisfy `pred`?
+let private existsOsrChild (pred: LExpr -> bool) (expr: LExpr) : bool =
+    tryPickOsrSearchChild (fun child -> if pred child then Some() else None) expr
+    |> Option.isSome
+
+/// A parameter the CPS tier tagged as the closure environment. Strictly by
+/// frame origin: a parameter is never classified by its name.
+let private isFrameEnvParam (p: Ident) =
+    match FrameState.tryGet p with
+    | Some FrameEnv -> true
+    | _ -> false
+
+let private iterProgram (visit: LExpr -> unit) (prog: LProgram) =
+    for f in prog.Functions do
+        visit f.Body
+    visit prog.Main
+
+/// The lifted continuation takes an env parameter if its first parameter is the
+/// frame env, or if the body dereferences that parameter as an environment.
+let private contHasEnvParam (pars: Ident list) (contBody: LExpr) =
+    match pars with
+    | [] -> false
+    | envParam :: _ ->
+        if isFrameEnvParam envParam then
+            true
+        else
+            let rec usesAsEnv expr =
+                match expr with
+                | LLetEnvGet(_, env, _, _) when env = envParam -> true
+                | _ -> existsOsrChild usesAsEnv expr
+            usesAsEnv contBody
+
+/// Labels of the AwaitResume continuations whose ident satisfies `pick`.
+let private awaitResumeContLabelsWhere (pick: Ident -> bool) (prog: LProgram) =
+    let labels = System.Collections.Generic.HashSet<string>()
+    let rec walk expr =
+        match expr with
+        | LLetCont(name, _, AwaitResume, _, _) when pick name ->
+            labels.Add(Ident.toLabel name) |> ignore
+        | _ -> ()
+        iterOsrChildren walk expr
+    iterProgram walk prog
+    labels |> Set.ofSeq
+
+/// Labels of every AwaitResume continuation declared inside the bodies of the
+/// continuations named by `roots` — the resumes a resume can itself reach.
+let private nestedAwaitResumeContLabels (roots: Set<string>) (prog: LProgram) =
+    if Set.isEmpty roots then
+        Set.empty
+    else
+        let labels = System.Collections.Generic.HashSet<string>()
+        let rec collectAll expr =
+            match expr with
+            | LLetCont(name, _, AwaitResume, _, _) -> labels.Add(Ident.toLabel name) |> ignore
+            | _ -> ()
+            iterOsrChildren collectAll expr
+        let rec walk expr =
+            match expr with
+            | LLetCont(name, _, AwaitResume, contBody, _) when Set.contains (Ident.toLabel name) roots ->
+                collectAll contBody
+            | _ -> ()
+            iterOsrChildren walk expr
+        iterProgram walk prog
+        labels |> Set.ofSeq
+
+let private containsAwaitResumeCont (targets: Set<string>) (expr: LExpr) =
+    let rec loop expr =
+        match expr with
+        | LLetCont(name, _, AwaitResume, _, _) when Set.contains (Ident.toLabel name) targets -> true
+        | _ -> existsOsrChild loop expr
+    loop expr
+
+/// Lift the target AwaitResume continuations to top-level functions so they can
+/// be given func-table entries and entered directly from baseline.
+let private liftAwaitResumeConts (targets: Set<string>) (prog: LProgram) =
+    if Set.isEmpty targets then
+        prog
+    else
+        let seen =
+            System.Collections.Generic.HashSet<string>(prog.Functions |> List.map (fun f -> Ident.toLabel f.Name))
+        let lifted = ResizeArray<LFunDef>()
+        let rec walk expr =
+            match expr with
+            | LLetCont(name, pars, AwaitResume, contBody, _) ->
+                let label = Ident.toLabel name
+                if Set.contains label targets && seen.Add label then
+                    lifted.Add {
+                        Name = name
+                        Params = pars
+                        HasThisParam = false
+                        HasEnvParam = contHasEnvParam pars contBody
+                        Body = contBody
+                    }
+            | _ -> ()
+            iterOsrChildren walk expr
+        iterProgram walk prog
+        if lifted.Count = 0 then prog
+        else { prog with Functions = prog.Functions @ (lifted |> List.ofSeq) }
+
+/// Drop everything that cannot reach a target resume continuation: descriptor
+/// materialization must not lower unrelated code.
+let private filterAwaitResumeProgram (targets: Set<string>) (prog: LProgram) =
+    if Set.isEmpty targets then
+        prog
+    else
+        let functions =
+            prog.Functions
+            |> List.filter (fun f ->
+                Set.contains (Ident.toLabel f.Name) targets || containsAwaitResumeCont targets f.Body)
+        let main =
+            if containsAwaitResumeCont targets prog.Main then prog.Main
+            else LHalt(LConst Tag.Undefined)
+        { prog with Functions = functions; Main = main }
+
+/// Force a func-table slot for every target continuation by touching it from
+/// Main; the lowering only registers functions it sees referenced.
+let private reserveAwaitResumeFuncTableSlots (targets: Set<string>) (prog: LProgram) =
+    let targetFunctions =
+        prog.Functions
+        |> List.filter (fun f -> Set.contains (Ident.toLabel f.Name) targets)
+    if targetFunctions.IsEmpty then
+        prog
+    else
+        let main =
+            List.foldBack
+                (fun (f: LFunDef) body ->
+                    let tmp = Ident.gen "osrReserveClosure"
+                    LLetMakeClosure(tmp, f.Name, [], LDrop(tmp, body)))
+                targetFunctions
+                prog.Main
+        { prog with Main = main }
+
+/// Parameter shape of each AwaitResume continuation *after* the microtask
+/// transform: the transform can add captures, so the pre-transform CPS info is
+/// not authoritative about the lowered signature.
+let private awaitResumeContParamShapes (prog: LProgram) =
+    let counts = System.Collections.Generic.Dictionary<string, int>()
+    let hasEnvParam = System.Collections.Generic.Dictionary<string, bool>()
+    let rec walk expr =
+        match expr with
+        | LLetCont(name, pars, AwaitResume, _, _) ->
+            let label = Ident.toLabel name
+            counts.[label] <- pars.Length
+            hasEnvParam.[label] <- pars |> List.exists isFrameEnvParam
+        | _ -> ()
+        iterOsrChildren walk expr
+    iterProgram walk prog
+    counts |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq,
+    hasEnvParam |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+
+type AwaitResumeProgram = {
+    /// Microtask-form program containing only the requested resume
+    /// continuations (and their nested resumes), lifted to top-level functions.
+    Program: LProgram
+    /// Continuation label -> lowered parameter count.
+    ParamCounts: Map<string, int>
+    /// Continuation label -> whether the lowered continuation takes an env param.
+    HasEnvParam: Map<string, bool>
+}
+
+/// The resume continuations named by `contNames`, materialized as lowerable
+/// top-level functions. `contNames` are the continuation idents the CPS tier
+/// emitted for the requested canonical await site: identity in, identity out.
+let buildAwaitResumeProgram (contNames: Ident list) (prog: LProgram) : AwaitResumeProgram =
+    let rootLabels = contNames |> List.map Ident.toLabel |> Set.ofList
+    // The microtask transform freshens binders, so a root continuation reappears
+    // under a new ident sharing the original base name.
+    let rootBases = contNames |> List.map Ident.name |> Set.ofList
+    let microtaskProg = makeAwaitResumeMicrotaskProgram prog
+    let transformed =
+        awaitResumeContLabelsWhere (fun name -> Set.contains (Ident.name name) rootBases) microtaskProg
+    let descendants = nestedAwaitResumeContLabels transformed microtaskProg
+    let targets = Set.unionMany [ rootLabels; transformed; descendants ]
+    let program =
+        microtaskProg
+        |> liftAwaitResumeConts targets
+        |> filterAwaitResumeProgram targets
+        |> reserveAwaitResumeFuncTableSlots targets
+    let paramCounts, hasEnvParam = awaitResumeContParamShapes program
+    { Program = program; ParamCounts = paramCounts; HasEnvParam = hasEnvParam }
+
 let collectAwaitResumeInfos (prog: LProgram) : AwaitResumeInfo list =
     propagateLinearFrameOrigins prog
     let infos = ResizeArray<AwaitResumeInfo>()
