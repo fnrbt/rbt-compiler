@@ -376,10 +376,21 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
         HL.JsNewArray(items |> List.map (lowerExpr ctx))
     | EFunction fn ->
         lowerFuncDef ctx fn
+    // A non-optional property read requires the receiver to be object-coercible:
+    // a read on null/undefined throws a TypeError (RequireObjectCoercible). The
+    // coercible builtin performs that check and then the ordinary get, so the
+    // HL/CPS tier matches the baseline read words. Optional (`?.`) reads keep the
+    // plain get, which yields undefined on a nullish receiver.
+    | ERead(baseExpr, Named name, false) ->
+        builtin "obj_get_val_coercible" [lowerExpr ctx baseExpr; HL.Lit(HL.LString name)]
     | ERead(baseExpr, Named name, _) ->
         HL.JsPropGet(lowerExpr ctx baseExpr, name)
+    | ERead(baseExpr, Computed key, false) ->
+        builtin "obj_get_val_coercible" [lowerExpr ctx baseExpr; lowerExpr ctx key]
     | ERead(baseExpr, Computed key, _) ->
         HL.JsPropGetDyn(lowerExpr ctx baseExpr, lowerExpr ctx key)
+    | ERead(baseExpr, Private pid, false) ->
+        builtin "obj_get_val_coercible" [lowerExpr ctx baseExpr; HL.Lit(HL.LFloat(float pid))]
     | ERead(baseExpr, Private pid, _) ->
         HL.JsPropGetDyn(lowerExpr ctx baseExpr, HL.Lit(HL.LFloat(float pid)))
     | EWrite(baseExpr, Named name, value, _) ->

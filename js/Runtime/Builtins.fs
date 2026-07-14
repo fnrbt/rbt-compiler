@@ -4474,6 +4474,8 @@ let objSetNamedObjectPropNewShape (obj: int64) (nameStr: int64) (value: int64) :
 let objSetNamedObjectPropStructNewShape (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropStructNewShape"
 let objSetNamedObjectPropStruct (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropStruct"
 let js_throw_range_error () : int64 = builtinStub "js_throw_range_error"
+let js_throw_type_error_null () : int64 = builtinStub "js_throw_type_error_null"
+let js_throw_type_error_undefined () : int64 = builtinStub "js_throw_type_error_undefined"
 let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_by_name @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ shape_transition_lookup @>)
@@ -4539,6 +4541,8 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropStructNewShape @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectPropStruct @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_range_error @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_type_error_null @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ js_throw_type_error_undefined @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objSetNamedObjectProp @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDictInsert @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDynMapGet @>)
@@ -10937,6 +10941,22 @@ let createObjGetByValBuiltin (ctxAddr: int64) : Builtin =
                 if keyName <> 0L then getNamedKey obj keyName else 3L
     @>
     defineBuiltin "obj_get_by_val" quot.Raw
+
+/// Property read that requires an object-coercible receiver (RequireObjectCoercible).
+/// A read on null (tag 2) or undefined (tag 3) throws a TypeError via the throw
+/// trampoline; every other receiver delegates to the ordinary keyed get. The
+/// HL/CPS front-end routes non-optional property reads here so it throws the same
+/// TypeError the baseline read words do. `defineBuiltin` gives a null/undefined
+/// receiver the generic message; the trampoline picks the null vs undefined text.
+let createObjGetValCoercibleBuiltin (_ctxAddr: int64) : Builtin =
+    let quot = <@
+        fun (obj: int64) (key: int64) ->
+            let tag = obj &&& 7L
+            if tag = 2L then js_throw_type_error_null ()
+            elif tag = 3L then js_throw_type_error_undefined ()
+            else obj_get_by_val obj key
+    @>
+    defineBuiltin "obj_get_val_coercible" quot.Raw
 
 let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
     let nativeRootTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NativeRootTableBase"))

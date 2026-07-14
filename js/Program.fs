@@ -648,6 +648,7 @@ let ensureJitInitialized() =
         if snapshotLoaded.IsNone then
             Js.Compile.Compile.initTypeErrorThrow jit
             Js.Compile.Compile.initRangeErrorThrow jit
+            Js.Compile.Compile.initTypeErrorCoerceThrows jit
             // Initialize IC slow path (needed for dynamic property access)
             Js.QuoteLang.Compile.runOnCompilerStack "initialize-ic" (fun () ->
                 Js.Compile.Compile.initializeIC jit)
