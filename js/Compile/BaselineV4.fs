@@ -10306,7 +10306,6 @@ let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineO
 let rec private emitAwaitOsrInline jit emitter siteId awaited =
     let osrPointId =
         Js.Compile.BaselineOsr.registerOsrPoint
-            Js.Compile.BaselineOsr.AwaitPoint
             siteId
             emitter.FunctionName
             emitter.FunctionIndex
@@ -11765,18 +11764,5 @@ let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: Re
 
 do installLazyStubsImpl <- compileBaselineV4LazyStubs
 
-let compileProgramWithTierUpRegistration
-    (jit: JitCompiler)
-    (onFunctionCompiled: (int -> FuncDef -> bool -> unit) option)
-    (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
-    (program: Program)
-    : CompileResult =
-    compileProgramWithOptions
-        jit
-        { defaultCompileOptions with
-            OnFunctionCompiled = onFunctionCompiled
-            ShapeRegistry = shapeRegistry }
-        program
-
 let compileProgram (jit: JitCompiler) (program: Program) : CompileResult =
-    compileProgramWithTierUpRegistration jit None None program
+    compileProgramWithOptions jit defaultCompileOptions program

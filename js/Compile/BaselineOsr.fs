@@ -4,11 +4,6 @@ open Js.IR.FrameState
 open System
 open System.Collections.Generic
 
-type OsrPointKind =
-    | AwaitPoint
-    | YieldPoint
-    | HotLoopPoint
-
 type OsrFrameSlotKind =
     | OsrThisSlot
     | OsrArgSlot of int
@@ -27,7 +22,6 @@ type OsrPointInfo = {
     Id: int
     FunctionName: string
     FunctionIndex: int option
-    Kind: OsrPointKind
     CanonicalAwaitSiteId: int option
     CanonicalAwaitSiteOrdinal: int option
     Locals: string list
@@ -181,7 +175,9 @@ let private canonicalAwaitSite (siteId: int) =
 
 /// Registers an OSR point for the JsIR suspension node `siteId`. The frame layout
 /// is taken from that node's canonical safepoint: no name sorting, no cursors.
-let registerOsrPoint kind (siteId: int) functionName functionIndex locals captures parameters evalDepth isAsyncFunction =
+/// Await suspension is the only kind of OSR point there is: there is no tiering
+/// JIT, so no hot-loop entry, and generators do not register points here.
+let registerOsrPoint (siteId: int) functionName functionIndex locals captures parameters evalDepth isAsyncFunction =
     let id = nextOsrPointId
     nextOsrPointId <- nextOsrPointId + 1
     let canonical = canonicalAwaitSite siteId
@@ -198,7 +194,6 @@ let registerOsrPoint kind (siteId: int) functionName functionIndex locals captur
         Id = id
         FunctionName = functionName
         FunctionIndex = functionIndex
-        Kind = kind
         CanonicalAwaitSiteId = canonical |> Option.map (fun site -> site.SiteId)
         CanonicalAwaitSiteOrdinal = canonical |> Option.map (fun site -> site.Ordinal)
         Locals = locals
@@ -215,8 +210,8 @@ let registerOsrPoint kind (siteId: int) functionName functionIndex locals captur
     }
     osrPoints.[id] <- info
     if Environment.GetEnvironmentVariable("JS_BASELINE_TRACE_OSR") = "1" then
-        eprintfn "[baseline-osr] point=%d kind=%A fn=%s ft=%A locals=%d captures=%d stackDepth=%d async=%b localNames=[%s] captureNames=[%s] params=[%s]"
-            id kind info.FunctionName info.FunctionIndex info.Locals.Length info.Captures.Length info.EvalStackDepth info.IsAsyncFunction
+        eprintfn "[baseline-osr] point=%d fn=%s ft=%A locals=%d captures=%d stackDepth=%d async=%b localNames=[%s] captureNames=[%s] params=[%s]"
+            id info.FunctionName info.FunctionIndex info.Locals.Length info.Captures.Length info.EvalStackDepth info.IsAsyncFunction
             (String.concat "," info.Locals) (String.concat "," info.Captures) (String.concat "," info.Parameters)
     id
 
