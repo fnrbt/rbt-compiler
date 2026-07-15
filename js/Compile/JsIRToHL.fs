@@ -794,13 +794,23 @@ and private lowerStmtIntoWithFinalizer (ctx: LowerCtx) (finalizer: HL.Expr) (fin
         lowerStmtInto ctx other rest
 
 and private lowerTryStmt (ctx: LowerCtx) (body: Stmt list) (catchClause: CatchClause option) (finallyBody: Stmt list option) (rest: HL.Expr) =
+    // A catch parameter is block-scoped (lexical) to the catch body, even at the
+    // program level: `try{}catch(e){e}` binds `e`, it is never a globalThis
+    // property. Function bodies already have it in ScopeNames (collectDeclaredNames
+    // adds catch bindings), but the top-level topScope does not, so a program-body
+    // catch read of `e` fell through to globalRead → undefined. Add the binding to
+    // ScopeNames for the catch body so `e` lowers to its lexical HL.Var.
+    let catchBodyCtx (c: CatchClause) =
+        match c.Binding with
+        | Some b -> { ctx with ScopeNames = Set.add b ctx.ScopeNames }
+        | None -> ctx
     match finallyBody with
     | None ->
         let catches =
             catchClause
             |> Option.map (fun c ->
                 let ids = c.Binding |> Option.map (fun b -> [id b]) |> Option.defaultValue []
-                [0, ids, lowerStmtListNested ctx c.Body])
+                [0, ids, lowerStmtListNested (catchBodyCtx c) c.Body])
             |> Option.defaultValue []
         HL.Seq(HL.Try(lowerStmtListNested ctx body, catches, None), rest)
     | Some finalStmts ->
@@ -816,7 +826,7 @@ and private lowerTryStmt (ctx: LowerCtx) (body: Stmt list) (catchClause: CatchCl
                 let handler =
                     // Once catch is running, its abrupt exits leave the whole
                     // try/finally statement and must execute the finalizer.
-                    lowerStmtListWithFinalizer ctx finalizer true (HL.Lit HL.LUndefined) c.Body
+                    lowerStmtListWithFinalizer (catchBodyCtx c) finalizer true (HL.Lit HL.LUndefined) c.Body
                 [0, ids, handler])
             |> Option.defaultValue []
         let tryExpr = HL.Try(bodyExpr, catches, Some(HL.Seq(finalizer, HL.Rethrow 0)))
