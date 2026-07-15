@@ -532,6 +532,21 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and dynamicImportImpl (_thisArg: JsHeap.Value) (_specifier: JsHeap.Value) =
             promiseResolve (JsHeap.undefined()) (JsHeap.undefined())
 
+        and subscribeMemberThen (target: JsHeap.Value) (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) =
+            // Subscribe a static combinator (all/race/allSettled/any) to one of its
+            // member promises. This routes through the member's own `then` method via
+            // the generic JS call path (fn_apply), which binds the receiver correctly.
+            //
+            // A direct QuoteLang call `promiseThen target onFulfilled onRejected` cannot
+            // be used here: `promiseThen` is registered as the `Promise.prototype.then`
+            // method, and a direct call to a method-registered helper whose argument is a
+            // locally-defined capturing closure mis-binds — the receiver is dropped and
+            // the arguments shift left by one, so the member subscription never fires and
+            // the combinator never settles. Going through `then` (the same path user
+            // `p.then(f)` uses) avoids that and is what the spec prescribes for thenables.
+            let thenFn = JsHeap.get target (JsHeap.nameLiteral "then")
+            JsHeap.call2 thenFn target onFulfilled onRejected
+
         and promiseAll (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
             let len = JsHeap.arrayLength values
             let result = makePromise 0L (JsHeap.undefined())
@@ -553,7 +568,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                             JsHeap.undefined()
                         let onRejected (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
                             rejectController controller reason
-                        promiseThen
+                        subscribeMemberThen
                             item
                             (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.all.fulfill"))
                             (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.all.reject"))
@@ -580,7 +595,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                         JsHeap.undefined()
                     let onRejected (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
                         rejectController controller reason
-                    promiseThen
+                    subscribeMemberThen
                         item
                         (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.race.fulfill"))
                         (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.race.reject"))
@@ -621,7 +636,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                                 decrementRemaining controller |> ignore
                                 resolveControllerIfDone controller |> ignore
                             JsHeap.undefined()
-                        promiseThen
+                        subscribeMemberThen
                             item
                             (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.allSettled.fulfill"))
                             (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.allSettled.reject"))
@@ -658,7 +673,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                                 if intProp controller (JsHeap.nameLiteral "remaining") <= 0L then
                                     rejectController controller (makeAnyError()) |> ignore
                             JsHeap.undefined()
-                        promiseThen
+                        subscribeMemberThen
                             item
                             (JsHeap.functionValue onFulfilled (JsHeap.nameLiteral "Promise.any.fulfill"))
                             (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.any.reject"))
