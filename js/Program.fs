@@ -573,6 +573,13 @@ let resetEngineForTesting () =
 
 /// Initialize JIT and heap for tests
 let ensureJitInitialized() =
+    // Inject the runtime-context offsets of the pre-built TypeError singletons so
+    // the HL/CPS lowering can throw a catchable TypeError on a nullish property
+    // read (RequireObjectCoercible). The compiler project cannot reference the
+    // runtime; these constants are the single source of truth. Set every call
+    // (idempotent) so the cached-JIT fast path below is covered too.
+    Js.IR.LowerToLowIR.typeErrorNullValueOffset <- int64 Js.Runtime.Context.ContextOffsets.TypeErrorNullValue
+    Js.IR.LowerToLowIR.typeErrorUndefinedValueOffset <- int64 Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue
     match globalTestJit with
     | Some jit -> jit
     | None ->

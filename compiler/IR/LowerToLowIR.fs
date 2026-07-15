@@ -75,6 +75,15 @@ let mutable funcTablePatch: (int -> int64 -> unit) = fun _ _ -> ()
 /// Linearity closures use heap-relative offsets (32-bit) for GC safety.
 let mutable heapBaseAddr: int64 = 0L
 
+/// Runtime-context byte offsets of the pre-built TypeError singletons used for
+/// RequireObjectCoercible on a nullish property read. Set once by js/Compile from
+/// Js.Runtime.Context.ContextOffsets (the compiler project cannot reference the
+/// runtime, so the values are injected). A property read on null/undefined loads
+/// the matching singleton (via [R14 + offset]) and throws it, so the HL/CPS tier
+/// throws the same catchable TypeError the baseline read words do.
+let mutable typeErrorNullValueOffset: int64 = 0L
+let mutable typeErrorUndefinedValueOffset: int64 = 0L
+
 /// Track funcTable indices for Linearity continuation functions
 let mutable private linearityFuncTableIndices = System.Collections.Generic.Dictionary<string, int>()
 
@@ -439,6 +448,51 @@ let lowerValue (ctx: LowerCtx) (v: LValue) : Low.Atom =
 
 let lowerValues (ctx: LowerCtx) (vs: LValue list) : Low.Atom list =
     vs |> List.map (lowerValue ctx)
+
+/// RequireObjectCoercible for a property read (`obj.p`, `obj[k]`, `obj.#p`).
+/// Per spec a read on a null/undefined receiver throws a TypeError; the baseline
+/// read words already do, but the HL/CPS lowering fed every read to a plain get
+/// that returns `undefined`, so the tiers disagreed and a null-deref inside a
+/// try/catch across an await was swallowed. This wraps the ordinary get with the
+/// coercible check: when `objAtom` is null (tag 2) or undefined (tag 3) it loads
+/// the pre-built context TypeError singleton (null vs undefined chosen by tag)
+/// and throws it via ThrowWithUnwind — the same singleton the baseline throws —
+/// so the surrounding handler observes a catchable TypeError. Otherwise it runs
+/// `getThenBody`, the caller's real get bound to the result vreg and threaded to
+/// the continuation. No new runtime builtin is introduced (only obj_get_by_val /
+/// the IC, both already present in every compile path and snapshot), so this
+/// lowers in the main compile, the await-OSR descriptor recompile, and the
+/// scaffold paths alike. Optional (`?.`) chains are desugared to an explicit
+/// nullish guard before the read reaches here, so they never throw.
+///
+/// The six scratch vregs are allocated eagerly (call time, matching the other
+/// linear lowerings) and captured by the returned wrapper, which the frame
+/// machinery invokes with the fully-lowered continuation.
+let private coercibleReadWrapper (ctx: LowerCtx) (objAtom: Low.Atom) : (Low.Expr -> Low.Expr) =
+    let tagReg = fresh ctx
+    let maskedReg = fresh ctx
+    let isNullishReg = fresh ctx
+    let isNullReg = fresh ctx
+    let errNullReg = fresh ctx
+    let errUndefReg = fresh ctx
+    // The runtime context lives just below the heap base: field f is at
+    // [R14 + (f - ContextSize)] (R14 = heapBase), exactly as Context.loadField and
+    // the baseline TypeError trampoline address it. LetHeapLoad(_, _, Lit 0L, d)
+    // emits [R14 + d], so d is the field offset minus ContextSize.
+    let ctxDisp (fieldOffset: int64) = fieldOffset - int64 RuntimeContextLayout.ContextSize
+    fun getThenBody ->
+        // tag = objAtom & 7; (tag & 6) == 2 iff tag is null (010) or undefined (011).
+        let throwBranch =
+            Low.LetPrim(isNullReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg tagReg; Low.Lit Tag.Null],
+                Low.CaseRawBool(Low.Vreg isNullReg,
+                    Low.LetHeapLoad(errNullReg, W64, Low.Lit 0L, ctxDisp typeErrorNullValueOffset,
+                        Low.ThrowWithUnwind(Low.Lit 0L, Low.Vreg errNullReg)),
+                    Low.LetHeapLoad(errUndefReg, W64, Low.Lit 0L, ctxDisp typeErrorUndefinedValueOffset,
+                        Low.ThrowWithUnwind(Low.Lit 0L, Low.Vreg errUndefReg))))
+        Low.LetPrim(tagReg, Low.LowOp(IAnd W64), [objAtom; Low.Lit 7L],
+            Low.LetPrim(maskedReg, Low.LowOp(IAnd W64), [Low.Vreg tagReg; Low.Lit 6L],
+                Low.LetPrim(isNullishReg, Low.LowOp(ICmp(W64, Eq)), [Low.Vreg maskedReg; Low.Lit Tag.Null],
+                    Low.CaseRawBool(Low.Vreg isNullishReg, throwBranch, getThenBody))))
 
 let private bindContArgsAsLets (pars: Ident list) (args: LValue list) (body: LExpr) : LExpr =
     if pars.Length <> args.Length then
@@ -955,7 +1009,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
-                    frames.Add(fun b -> Low.LetPrim(vreg, Low.javaScriptLowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
+                    let coercible = coercibleReadWrapper ctx objAtom
+                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, Low.javaScriptLowBuiltin "obj_get_by_val", [objAtom; keyAtom], b))); cur <- body
                 | LJsPropSet(obj, prop, value, body) ->
                     clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
@@ -967,7 +1022,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
                     let keyAtom = lowerValue ctx key
-                    frames.Add(fun b -> Low.LetPrim(vreg, Low.javaScriptLowBuiltin "obj_get_by_val", [objAtom; keyAtom], b)); cur <- body
+                    let coercible = coercibleReadWrapper ctx objAtom
+                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, Low.javaScriptLowBuiltin "obj_get_by_val", [objAtom; keyAtom], b))); cur <- body
                 | LJsPropSetDyn(obj, key, value, body) ->
                     clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
@@ -1003,7 +1059,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let objAtom = lowerValue ctx obj
-                    frames.Add(fun b -> Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b)); cur <- body
+                    // Same RequireObjectCoercible guard as the plain reads: HlIcSeed
+                    // rewrites an in-loop named read to this IC node, so a nullish
+                    // receiver must still throw (never probe the IC with a non-object).
+                    let coercible = coercibleReadWrapper ctx objAtom
+                    frames.Add(fun b -> coercible (Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b))); cur <- body
                 | LLetAwait _ ->
                     clearLinearPrimCse cse
                     keepGoing <- false
