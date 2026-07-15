@@ -1977,6 +1977,44 @@ let private appendMissingIdentCaptures visible ids captures =
                     | None -> LVar id
                 captures @ [capture])
 
+/// Map each `let X = <op over values>` binding to the idents that flow into its
+/// definition. Used to trace a post-await temp (the running value of a JS variable,
+/// e.g. the result of `sum += await …`) back to the frame variable it accumulates.
+let private collectValueDefOperands (expr: LExpr) : System.Collections.Generic.Dictionary<Ident, Ident list> =
+    let m = System.Collections.Generic.Dictionary<Ident, Ident list>()
+    let idOf = function LVar x -> [x] | LConst _ -> []
+    let idsOf vs = vs |> List.collect idOf
+    let rec go e =
+        (match e with
+         | LLetVal(v, x, _) -> if not (m.ContainsKey v) then m.[v] <- idOf x
+         | LLetPrim(v, _, args, _) -> if not (m.ContainsKey v) then m.[v] <- idsOf args
+         | LLetJsPropGet(v, o, _, _) -> if not (m.ContainsKey v) then m.[v] <- idOf o
+         | LLetICGet(v, o, _, _, _) -> if not (m.ContainsKey v) then m.[v] <- idOf o
+         | LLetLoadBox(v, b, _) -> if not (m.ContainsKey v) then m.[v] <- idOf b
+         | _ -> ())
+        mapOsrChildren (fun c -> go c; c) e |> ignore
+    go expr
+    m
+
+/// Resolve a post-await temp to the visible frame variable it accumulates. A catch
+/// or finally handler that lexically precedes an await inside its protected region
+/// reads the *current* value of a JS variable; the compiler names that value with a
+/// post-await SSA temp that does not dominate the handler. On the await-reject
+/// reconstruction the temp is unavailable, but the variable still holds its
+/// await-point (frame) value — which is exactly the `isVisible` operand this walks to.
+let private revertLeakedToVisible
+        (defOps: System.Collections.Generic.Dictionary<Ident, Ident list>)
+        (isVisible: Ident -> bool)
+        (start: Ident) : Ident option =
+    let rec go seen id =
+        if isVisible id then Some id
+        elif Set.contains id seen then None
+        else
+            match defOps.TryGetValue id with
+            | true, ops -> ops |> List.tryPick (go (Set.add id seen))
+            | _ -> None
+    go Set.empty start
+
 let private substituteContParams (resumeValueParam: Ident) target expr =
     let substValue subst = function
         | LVar v -> subst |> Map.tryFind v |> Option.defaultValue (LVar v)
@@ -2325,6 +2363,76 @@ let private substituteFreeValue target replacement expr =
         | LHalt value -> LHalt(substValue value)
     go expr
 
+/// Every binder introduced within a subtree.
+let private allBindersIn (root: LExpr) : System.Collections.Generic.HashSet<Ident> =
+    let s = System.Collections.Generic.HashSet<Ident>()
+    let rec go e =
+        (match e with
+         | LLetVal(v,_,_) | LLetPrim(v,_,_,_) | LLetLoad(v,_,_,_) | LLetAllocBox(v,_,_)
+         | LLetLoadBox(v,_,_) | LLetMakeClosure(v,_,_,_) | LLetEnvGet(v,_,_,_)
+         | LLetJsPropGet(v,_,_,_) | LLetJsPropGetDyn(v,_,_,_) | LLetJsArrayGet(v,_,_,_)
+         | LLetJsNewArray(v,_,_) | LLetJsNewObject(v,_,_) | LLetFuncAddr(v,_,_) | LLetICGet(v,_,_,_,_)
+         | LLetAwait(v,_,_,_,_) | LCall(v,_,_,_) | LCallIndirect(v,_,_,_) | LJsCall(v,_,_,_)
+         | LJsCallIndirect(v,_,_,_) | LJsClosureCall(v,_,_,_) | LInternalClosureCall(v,_,_,_)
+         | LFSharpClosureCall(v,_,_,_) -> s.Add v |> ignore
+         | LLetCont(n, ps, _, _, _) -> s.Add n |> ignore; ps |> List.iter (fun p -> s.Add p |> ignore)
+         | _ -> ())
+        mapOsrChildren (fun c -> go c; c) e |> ignore
+    go root
+    s
+
+/// Replace every await-resume region (an `LLetAwait` resumeBody, discarded at
+/// lowering, and an `AwaitResume` continuation body, sliced into its own function)
+/// with a leaf, so `freeVarsL` of the result yields only references made OUTSIDE those
+/// regions.
+let rec private blankResumeRegions (e: LExpr) : LExpr =
+    match e with
+    | LLetAwait(v, p, ap, k, _) -> LLetAwait(v, p, ap, k, LHalt(LConst Js.IR.Types.Tag.Undefined))
+    | LLetCont(n, ps, AwaitResume, _, body) -> LLetCont(n, ps, AwaitResume, LHalt(LConst Js.IR.Types.Tag.Undefined), blankResumeRegions body)
+    | _ -> mapOsrChildren blankResumeRegions e
+
+/// A catch/finally handler continuation that lexically precedes an await inside its
+/// protected region reads the running value of a JS variable via an SSA temp defined
+/// only in the await's resumeBody. `LLetAwait` discards that resumeBody at lowering
+/// (the resume is a separately-compiled function), so the handler's reference is never
+/// bound ("used but not defined in func …"). Rewrite each such reference — a binder
+/// defined inside a resume region yet used outside every region — to the dominating
+/// value it accumulates (its await-point value): on any throw the handler catches, the
+/// variable still holds that value, so the substitution is sound as well as compilable.
+let private repairDiscardedAwaitLocalLeaks (body: LExpr) : LExpr =
+    let regionBinders =
+        let s = System.Collections.Generic.HashSet<Ident>()
+        let rec findRegions e =
+            (match e with
+             | LLetAwait(v, _, _, _, rb) -> s.Add v |> ignore; for b in allBindersIn rb do s.Add b |> ignore
+             | LLetCont(_, _, AwaitResume, cb, _) -> for b in allBindersIn cb do s.Add b |> ignore
+             | _ -> ())
+            mapOsrChildren (fun c -> findRegions c; c) e |> ignore
+        findRegions body
+        s
+    if regionBinders.Count = 0 then body
+    else
+    let blanked = blankResumeRegions body
+    let outsideRefs = freeVarsL blanked
+    // A binder can be introduced BOTH outside a region (its dominating definition, e.g.
+    // a loop-continuation parameter) and inside one (an env-load of the same ident in a
+    // resume slice). Such an ident is available at the leak site, so it is neither
+    // leaked nor a valid revert target's obstacle: key the dominating test on "bound
+    // outside every region", not on "never bound inside one".
+    let outsideBinders = allBindersIn blanked
+    let leaked =
+        outsideRefs
+        |> Set.filter (fun id -> regionBinders.Contains id && not (outsideBinders.Contains id))
+    if Set.isEmpty leaked then body
+    else
+    let defOps = collectValueDefOperands body
+    let dominates id = outsideBinders.Contains id
+    (body, leaked |> Set.toList)
+    ||> List.fold (fun body id ->
+        match revertLeakedToVisible defOps dominates id with
+        | Some v when v <> id -> substituteFreeValue id (LVar v) body
+        | _ -> body)
+
 let makeAwaitResumeMicrotaskProgram (prog0: LProgram) : LProgram =
     // Slicing is a lexical rewrite; a catch handler defined below its push is not.
     // Normalize first, then everything downstream (the resume-body copies, the
@@ -2570,6 +2678,17 @@ let makeAwaitResumeMicrotaskProgram (prog0: LProgram) : LProgram =
             let asyncReject = requiredAsyncReject visible
             requiredOriginsForContinuation visible AwaitResume |> List.iter (rememberRequiredCaptureOrigin n)
             let contBodyForReplace = mapExpr contVisible contBody
+            // Inline external one-shot continuations (a catch/finally handler whose
+            // LLetCont sits in an enclosing scope) into the resume cont body BEFORE
+            // replaceFirstAwait. replaceFirstAwait duplicates the await's resumeBody per
+            // reaction/poll path and `freshenBinders` renames every binder defined in it
+            // (e.g. the post-await `sum += await` result). If the handler that reads that
+            // post-await value is inlined only afterwards (from the un-freshened external
+            // def) its reference no longer matches the freshened definition, so on the
+            // fulfilled+throw path the inlined catch reads the stale pre-await value.
+            // Inlining first makes the handler's use part of resumeBody so it is
+            // freshened consistently with the value's definition.
+            let contBodyForReplace = inlineExternalOneShotContinuationApps oneShotContinuationDefs contBodyForReplace
             let contBody', _ = replaceFirstAwait asyncResolve asyncReject reactionStateParam reactionValueParam contBodyForReplace
             let contBody' = dropUnusedContinuations contBody'
             let contBody' = inlineExternalOneShotContinuationApps oneShotContinuationDefs contBody'
@@ -2725,8 +2844,8 @@ let makeAwaitResumeMicrotaskProgram (prog0: LProgram) : LProgram =
         prog with
             Functions =
                 prog.Functions
-                |> List.map (fun f -> { f with Body = mapExpr (addVisibleFrameOrigins f.Params Map.empty) f.Body })
-            Main = mapExpr Map.empty prog.Main
+                |> List.map (fun f -> { f with Body = repairDiscardedAwaitLocalLeaks (mapExpr (addVisibleFrameOrigins f.Params Map.empty) f.Body) })
+            Main = repairDiscardedAwaitLocalLeaks (mapExpr Map.empty prog.Main)
     }
 
 let rewriteAwaitResumeBoxCaptures (prog: LProgram) : LProgram =
@@ -3765,7 +3884,12 @@ let private linearizeProgramDirect (optimizationContract: ProgramOptimizationCon
             aggregateStats.ConstructorsRemoved
             aggregateStats.ProjectionsForwarded
             aggregateStats.LengthsForwarded
-    optimized
+    // Repair catch/finally handlers that read a value defined only inside an await's
+    // resumeBody (discarded at lowering); rewrite the leaked reference to the
+    // dominating await-point value it accumulates. See repairDiscardedAwaitLocalLeaks.
+    { optimized with
+        Functions = optimized.Functions |> List.map (fun f -> { f with Body = repairDiscardedAwaitLocalLeaks f.Body })
+        Main = repairDiscardedAwaitLocalLeaks optimized.Main }
 
 let linearizeProgramWithOptimizationContract (optimizationContract: ProgramOptimizationContract) (prog: CpsProgram) : LProgram =
     let mutable result = Unchecked.defaultof<LProgram>
