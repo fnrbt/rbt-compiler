@@ -2524,15 +2524,21 @@ let makeAwaitResumeMicrotaskProgram (prog0: LProgram) : LProgram =
         match asyncResolve with
         | None -> expr
         | Some resolveFn ->
+            // The fulfilled resume path settles the outer async promise by calling
+            // the capability's resolve closure. Depending on how the callee lowered,
+            // that call may be any closure-call form (LowerToLowIR emits the resolve
+            // capability call as LJsClosureCall; internal/fsharp forms are handled for
+            // symmetry). All of them carry the resolve value as the LAST argument
+            // ([thisArg; value] or [value]). Rewrite the direct settle into the native
+            // promise_resolve_any low-settle path so the context reaction drain runs;
+            // otherwise the promise settles correctly but bypasses that native path.
             let rec go = function
-                | LInternalClosureCall(v, LVar fn, args, body) when fn = resolveFn ->
-                    match args with
-                    | [_; value] ->
-                        resolveOuterAsync v asyncPromise value (go body)
-                    | [value] ->
-                        resolveOuterAsync v asyncPromise value (go body)
-                    | _ ->
-                        LInternalClosureCall(v, LVar fn, args, go body)
+                | (LInternalClosureCall(v, LVar fn, args, body)
+                  | LJsClosureCall(v, LVar fn, args, body)
+                  | LFSharpClosureCall(v, LVar fn, args, body))
+                        when fn = resolveFn && (List.length args = 1 || List.length args = 2) ->
+                    let value = List.last args
+                    resolveOuterAsync v asyncPromise value (go body)
                 | expr -> mapOsrChildren go expr
             go expr
 
