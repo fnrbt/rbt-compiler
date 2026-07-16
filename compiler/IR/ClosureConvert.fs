@@ -48,6 +48,174 @@ let private memoTermSet (cache: System.Collections.Generic.Dictionary<C.Term, Se
         result
 
 // ============================================================================
+// Raw-f64 variable analysis
+//
+// The typed F# front-end keeps `let mutable` floats as RAW f64 bits (64-bit) in
+// locals; a value only gets tagged (fsharp_float_box_raw) when it crosses into a
+// 32-bit heap slot (list/tuple element, closure capture). A ClosureConvert box is
+// ALSO a 32-bit heap slot, but it is inserted here, AFTER the front-end, so a raw
+// f64 stored into it via SStoreBox is truncated by the W32 box value slot (and the
+// truncated low-32 bits would be traced as a heap pointer by the GC). We therefore
+// tag on store/init and untag on load for boxes whose variable holds a raw f64.
+//
+// Soundness: a variable is classified raw-f64 only if it participates in a raw-f64
+// operation (an f64-typed intrinsic argument/result, the fsharp_float_box_raw /
+// fsharp_float_unbox_raw builtins) directly or through a pure copy (`let a = b`).
+// In typed F# a variable has a single type, so a copy never crosses int/ptr↔f64,
+// and JS never emits f64 intrinsics on named values — so JS/ptr boxes are never
+// classified.
+// ============================================================================
+
+/// Intrinsics whose result is raw f64 bits.
+let private intrinsicResultIsF64 (i: Intrinsic) : bool =
+    match i with
+    | FloatSqrt | FloatSin | FloatCos | FloatTan | FloatLog | FloatLog2 | FloatLog10 | FloatExp
+    | FloatCbrt | FloatPow | FloatAtan2 | FloatHypot | FloatAsin | FloatAcos | FloatAtan
+    | FloatSinh | FloatCosh | FloatTanh | FloatLog1p | FloatExpm1 | FloatAsinh | FloatAcosh | FloatAtanh
+    | FloatAdd | FloatSub | FloatMul | FloatDiv
+    | FloatCeil | FloatFloor | FloatTrunc | FloatNearest | FloatMin | FloatMax
+    | FloatFromInt | Float32ToFloat64 -> true
+    | _ -> false
+
+/// Intrinsics whose arguments are raw f64 bits.
+let private intrinsicArgsAreF64 (i: Intrinsic) : bool =
+    match i with
+    | FloatSqrt | FloatSin | FloatCos | FloatTan | FloatLog | FloatLog2 | FloatLog10 | FloatExp
+    | FloatCbrt | FloatPow | FloatAtan2 | FloatHypot | FloatAsin | FloatAcos | FloatAtan
+    | FloatSinh | FloatCosh | FloatTanh | FloatLog1p | FloatExpm1 | FloatAsinh | FloatAcosh | FloatAtanh
+    | FloatAdd | FloatSub | FloatMul | FloatDiv
+    | FloatCeil | FloatFloor | FloatTrunc | FloatNearest | FloatMin | FloatMax
+    | FloatCmp | FloatToInt | Float64ToFloat32 -> true
+    | _ -> false
+
+let private rawFloatArgBuiltin (name: string) : bool =
+    match name with
+    | "fsharp_float_box_raw" | "fsharp_float_compare_raw" | "fsharp_float_arith"
+    | "fsharp_float_to_string" | "fsharp_float_to_int_raw" -> true
+    | _ -> false
+
+let private rawFloatResultBuiltin (name: string) : bool =
+    match name with
+    | "fsharp_float_unbox_raw" | "fsharp_float_from_value_raw" | "fsharp_float_arith"
+    | "fsharp_float_parse_ok_raw" -> true
+    | _ -> false
+
+/// Collect raw-f64 seed variables and pure-copy edges from an expression.
+let rec private collectRawFloatExpr (seeds: System.Collections.Generic.HashSet<C.Var>) (e: C.Expr) : unit =
+    let seedArgVars args = args |> List.iter (function C.EVar v -> seeds.Add v |> ignore | _ -> ())
+    match e with
+    | C.EIntrinsic(i, args) ->
+        if intrinsicArgsAreF64 i then seedArgVars args
+        args |> List.iter (collectRawFloatExpr seeds)
+    | C.ESemanticBuiltin(builtin, args) ->
+        if rawFloatArgBuiltin builtin.Name then seedArgVars args
+        args |> List.iter (collectRawFloatExpr seeds)
+    | C.EVar _ | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
+    | C.EFuncAddr _ | C.EEnvGet _ -> ()
+    | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args | C.EBuiltin(_, args) ->
+        args |> List.iter (collectRawFloatExpr seeds)
+    | C.ELoad(_, p) | C.EAllocBox p | C.ELoadBox p -> collectRawFloatExpr seeds p
+    | C.EJsPropGet(o, _) | C.EICGet(o, _, _) -> collectRawFloatExpr seeds o
+    | C.EJsPropGetDyn(o, k) | C.EJsArrayGet(o, k) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds k
+    | C.EJsNewObject props -> props |> List.iter (snd >> collectRawFloatExpr seeds)
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args)
+    | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+        collectRawFloatExpr seeds f; args |> List.iter (collectRawFloatExpr seeds)
+    | C.EMakeClosure(_, caps) -> caps |> List.iter (collectRawFloatExpr seeds)
+
+/// Is `e` a raw-f64-producing expression (used for assignment seeding)?
+let private exprProducesRawF64 (e: C.Expr) : bool =
+    match e with
+    | C.EIntrinsic(i, _) -> intrinsicResultIsF64 i
+    | C.ESemanticBuiltin(builtin, _) -> rawFloatResultBuiltin builtin.Name
+    | _ -> false
+
+/// Analyse a term collecting raw-f64 seeds (into `seeds`) and pure-copy edges
+/// (into `edges` as (dst, src)).
+let rec private collectRawFloatTerm
+        (seeds: System.Collections.Generic.HashSet<C.Var>)
+        (edges: ResizeArray<C.Var * C.Var>)
+        (t: C.Term) : unit =
+    let doStmt (s: C.Stmt) =
+        match s with
+        | C.SLet(v, e) | C.SSet(v, e) ->
+            (match e with C.EVar b -> edges.Add(v, b) | _ -> ())
+            if exprProducesRawF64 e then seeds.Add v |> ignore
+            collectRawFloatExpr seeds e
+        | C.SDo e -> collectRawFloatExpr seeds e
+        | C.SStore(_, p, v) -> collectRawFloatExpr seeds p; collectRawFloatExpr seeds v
+        | C.SJsPropSet(o, _, v) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds v
+        | C.SJsPropSetDyn(o, k, v) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds k; collectRawFloatExpr seeds v
+        | C.SJsArraySet(a, i, v) -> collectRawFloatExpr seeds a; collectRawFloatExpr seeds i; collectRawFloatExpr seeds v
+        | C.SStoreBox(b, v) -> collectRawFloatExpr seeds b; collectRawFloatExpr seeds v
+    let work = System.Collections.Generic.Stack<C.Term>()
+    work.Push t
+    while work.Count > 0 do
+        match work.Pop() with
+        | C.THalt e -> collectRawFloatExpr seeds e
+        | C.TSeq(stmts, term) -> stmts |> List.iter doStmt; work.Push term
+        | C.TSeqTerm(t1, t2) -> work.Push t2; work.Push t1
+        | C.TIfJsBool(c, thn, els) | C.TIfRawBool(c, thn, els) ->
+            collectRawFloatExpr seeds c; work.Push els; work.Push thn
+        | C.TBlock b | C.TLoop b -> work.Push b
+        | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+            vs |> List.iter (collectRawFloatExpr seeds)
+        | C.TLetRec(funs, body) ->
+            for f in funs do work.Push f.Body
+            work.Push body
+        | C.TTry(body, _, handler) -> work.Push handler; work.Push body
+        | C.TAwait(e, _, _, k) | C.TYield(e, _, _, k) -> collectRawFloatExpr seeds e; work.Push k
+
+/// Compute the set of variables that hold raw f64 bits, closing seeds over pure copies.
+let private analyzeRawFloatVars (t: C.Term) : Set<C.Var> =
+    let seeds = System.Collections.Generic.HashSet<C.Var>()
+    let edges = ResizeArray<C.Var * C.Var>()
+    collectRawFloatTerm seeds edges t
+    if seeds.Count = 0 then Set.empty
+    else
+        // Undirected adjacency over pure-copy edges.
+        let adj = System.Collections.Generic.Dictionary<C.Var, ResizeArray<C.Var>>()
+        let addAdj a b =
+            match adj.TryGetValue a with
+            | true, xs -> xs.Add b
+            | false, _ -> let xs = ResizeArray<C.Var>() in xs.Add b; adj.[a] <- xs
+        for (a, b) in edges do addAdj a b; addAdj b a
+        let result = System.Collections.Generic.HashSet<C.Var>()
+        let work = System.Collections.Generic.Stack<C.Var>()
+        for s in seeds do
+            if result.Add s then work.Push s
+        while work.Count > 0 do
+            let v = work.Pop()
+            match adj.TryGetValue v with
+            | true, neighbours -> for n in neighbours do if result.Add n then work.Push n
+            | false, _ -> ()
+        Set.ofSeq result
+
+/// Variables (globally unique after CoreUniquify) whose ClosureConvert box must
+/// hold a TAGGED float. Set once per `convert`; read at box read/write/alloc sites.
+let mutable private rawFloatVars : Set<C.Var> = Set.empty
+let private isRawFloatVar (v: C.Var) : bool = Set.contains v rawFloatVars
+
+let private fsharpFloatBoxRawExpr (e: C.Expr) : C.Expr =
+    C.ESemanticBuiltin(HighLang.semanticBuiltinRef Js.IR.SemanticDomains.FSharpSemantics "fsharp_float_box_raw", [e])
+let private fsharpFloatUnboxRawExpr (e: C.Expr) : C.Expr =
+    C.ESemanticBuiltin(HighLang.semanticBuiltinRef Js.IR.SemanticDomains.FSharpSemantics "fsharp_float_unbox_raw", [e])
+
+/// Wrap a box VALUE READ (load_box result) so a raw-f64 box untags to raw bits.
+let private wrapBoxLoad (v: C.Var) (loadExpr: C.Expr) : C.Expr =
+    if isRawFloatVar v then fsharpFloatUnboxRawExpr loadExpr else loadExpr
+/// Wrap a box STORE value so a raw-f64 box holds a tagged float.
+let private wrapBoxStoreVal (v: C.Var) (valExpr: C.Expr) : C.Expr =
+    if isRawFloatVar v then fsharpFloatBoxRawExpr valExpr else valExpr
+/// Wrap a box INIT value (EAllocBox arg). An EUndefined placeholder becomes tagged 0.0.
+let private wrapBoxInit (v: C.Var) (initExpr: C.Expr) : C.Expr =
+    if isRawFloatVar v then
+        match initExpr with
+        | C.EUndefined -> fsharpFloatBoxRawExpr (C.ELit 0L)
+        | e -> fsharpFloatBoxRawExpr e
+    else initExpr
+
+// ============================================================================
 // Fresh name generator
 // ============================================================================
 
@@ -691,6 +859,11 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
         let rec validateExpr boxedSet allowBoxInit e =
             match e with
             | C.EVar v when Set.contains v boxedSet && not allowBoxInit -> fail "read" v (sprintf " in expr `%s`" (C.prettyExpr e))
+            // A raw-f64 box's init is `alloc_box(fsharp_float_box_raw(<initial value>))`;
+            // the initial-value read is the same legitimate capture read a bare init is,
+            // so thread allowBoxInit through the tagging wrapper.
+            | C.ESemanticBuiltin(builtin, [inner]) when builtin.Name = "fsharp_float_box_raw" ->
+                validateExpr boxedSet allowBoxInit inner
             | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
             | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) | C.EMakeClosure(_, args) ->
                 args |> List.iter (validateExpr boxedSet false)
@@ -766,14 +939,14 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
     | C.EVar v ->
         match Map.tryFind v ctx.EnvVars with
         | Some slot ->
-            if Map.containsKey v ctx.BoxedVars then C.ELoadBox(C.EEnvGet slot)
+            if Map.containsKey v ctx.BoxedVars then wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
             else C.EEnvGet slot
         | None ->
             match Map.tryFind v ctx.BoxedVars with
             | Some boxName ->
                 match Map.tryFind boxName ctx.EnvVars with
-                | Some slot -> C.ELoadBox(C.EEnvGet slot)
-                | None -> C.ELoadBox(C.EVar boxName)
+                | Some slot -> wrapBoxLoad v (C.ELoadBox(C.EEnvGet slot))
+                | None -> wrapBoxLoad v (C.ELoadBox(C.EVar boxName))
             | None ->
             // EVar for a sibling LetRec function name (e.g., `new Constructor()` compiles
             // via compileExpr producing EVar, not EFuncAddr). Resolve the same way as
@@ -930,24 +1103,26 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
         | Some boxName ->
             // Variable is boxed — store value into the pre-allocated box.
             // Resolve box pointer through EnvVars (inside closure) or EVar (body scope).
+            let storeVal = wrapBoxStoreVal v (rewriteExpr ctx e)
             match Map.tryFind v ctx.EnvVars with
-            | Some slot -> C.SStoreBox(C.EEnvGet slot, rewriteExpr ctx e)
+            | Some slot -> C.SStoreBox(C.EEnvGet slot, storeVal)
             | None ->
                 match Map.tryFind boxName ctx.EnvVars with
-                | Some slot -> C.SStoreBox(C.EEnvGet slot, rewriteExpr ctx e)
-                | None -> C.SStoreBox(C.EVar boxName, rewriteExpr ctx e)
+                | Some slot -> C.SStoreBox(C.EEnvGet slot, storeVal)
+                | None -> C.SStoreBox(C.EVar boxName, storeVal)
         | None -> C.SLet(v, rewriteExpr ctx e)
     | C.SSet(v, e) ->
         if traceCC && Ident.name v = "b" && Map.containsKey v ctx.BoxedVars then
             eprintfn "[CC-SSET-DBG] SSet(b) -> SStoreBox, boxName=%s, envVars=%b" (Ident.toLabel (Map.find v ctx.BoxedVars)) (Map.containsKey (Map.find v ctx.BoxedVars) ctx.EnvVars)
+        let storeVal () = wrapBoxStoreVal v (rewriteExpr ctx e)
         match Map.tryFind v ctx.EnvVars with
-        | Some slot -> C.SStoreBox(C.EEnvGet slot, rewriteExpr ctx e)
+        | Some slot -> C.SStoreBox(C.EEnvGet slot, storeVal ())
         | None ->
             match Map.tryFind v ctx.BoxedVars with
             | Some boxName ->
                 match Map.tryFind boxName ctx.EnvVars with
-                | Some slot -> C.SStoreBox(C.EEnvGet slot, rewriteExpr ctx e)
-                | None -> C.SStoreBox(C.EVar boxName, rewriteExpr ctx e)
+                | Some slot -> C.SStoreBox(C.EEnvGet slot, storeVal ())
+                | None -> C.SStoreBox(C.EVar boxName, storeVal ())
             | None ->
                 if traceCC && Ident.name v = "b" then
                     eprintfn "[CC-SSET-DBG] SSet(b=%s) NOT boxed! isEscaping=%b currentFunc=%A envVars=%d boxedVars=%d" (Ident.toLabel v) ctx.IsEscaping ctx.CurrentFunc (Map.count ctx.EnvVars) (Map.count ctx.BoxedVars)
@@ -1228,7 +1403,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     let initExpr =
                         if Set.contains origVar chainDefined then C.EUndefined
                         else rewriteExpr ctx (C.EVar origVar)
-                    C.SLet(boxName, C.EAllocBox(initExpr)))
+                    C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
             C.TSeq(hoistStmts, result)
     | (C.TIfJsBool(cond, thn, els)
       | C.TIfRawBool(cond, thn, els)) as term ->
@@ -1280,7 +1455,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 let initExpr =
                     if Set.contains origVar branchDefined then C.EUndefined
                     else rewriteExpr ctx (C.EVar origVar)
-                C.SLet(boxName, C.EAllocBox(initExpr)))
+                C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
             C.TSeq(hoistStmts, rebuild (rewriteExpr updatedCtx cond) thn'' els'')
     | C.TBlock body ->
         // Track boxing introduced inside a block. Blocks execute exactly once,
@@ -1303,7 +1478,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 let initExpr =
                     if Set.contains origVar blockDefined then C.EUndefined
                     else rewriteExpr ctx (C.EVar origVar)
-                C.SLet(boxName, C.EAllocBox(initExpr)))
+                C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
             C.TBlock(C.TSeq(blockStmts, body''))
     | C.TLoop body ->
         // Track box allocations created inside the loop body.
@@ -1328,14 +1503,14 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     { c with BoxedVars = Map.add origVar boxName c.BoxedVars }) ctx
             let body'' = rewriteTerm updatedCtx body
             // Per-iteration box allocations go at the start of the loop body
-            let perIterAllocs = loopLocalEntries |> List.map (fun (_, boxName) ->
-                C.SLet(boxName, C.EAllocBox(C.EUndefined)))
+            let perIterAllocs = loopLocalEntries |> List.map (fun (origVar, boxName) ->
+                C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar C.EUndefined)))
             let bodyWithPerIter =
                 if perIterAllocs.IsEmpty then body''
                 else C.TSeq(perIterAllocs, body'')
             // Outer box allocations are hoisted before the loop
             let hoistStmts = outerEntries |> List.map (fun (origVar, boxName) ->
-                C.SLet(boxName, C.EAllocBox(rewriteExpr ctx (C.EVar origVar))))
+                C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar (rewriteExpr ctx (C.EVar origVar)))))
             if hoistStmts.IsEmpty then C.TLoop(bodyWithPerIter)
             else C.TSeq(hoistStmts, C.TLoop(bodyWithPerIter))
     | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (rewriteExpr ctx))
@@ -1369,7 +1544,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 let initExpr =
                     if Set.contains origVar tryDefined then C.EUndefined
                     else rewriteExpr ctx (C.EVar origVar)
-                C.SLet(boxName, C.EAllocBox(initExpr)))
+                C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
             C.TSeq(boxStmts, C.TTry(body2, exnVar, handler'))
     | C.TAwait(e, ap, r, k) ->
         let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
@@ -1390,7 +1565,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 let initExpr =
                     if Set.contains origVar contDefined then C.EUndefined
                     else rewriteExpr ctx (C.EVar origVar)
-                C.SLet(boxName, C.EAllocBox(initExpr)))
+                C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
             let k' =
                 if boxStmts.IsEmpty then k2
                 else C.TSeq(boxStmts, k2)
@@ -1414,7 +1589,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 let initExpr =
                     if Set.contains origVar contDefined then C.EUndefined
                     else rewriteExpr ctx (C.EVar origVar)
-                C.SLet(boxName, C.EAllocBox(initExpr)))
+                C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
             let k' =
                 if boxStmts.IsEmpty then k2
                 else C.TSeq(boxStmts, k2)
@@ -2281,7 +2456,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     let initExpr =
                         if Set.contains origVar bodyDefinedCaptured then C.EUndefined
                         else rewriteExpr ctx (C.EVar origVar)
-                    C.SLet(boxName, C.EAllocBox(initExpr)))
+                    C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
 
             // Allocate boxes for closure sharing between siblings
             let closureBoxAllocStmts =
@@ -2352,6 +2527,13 @@ let convert (m: C.Module) : C.Module =
     simpleEscapingSingletonCache.Clear()
     definedVarsTermCache.Clear()
     freeVarsTermCache.Clear()
+    // Which variables hold raw f64 bits (typed F# floats). A box for such a var
+    // must tag on store / untag on load, because the box value slot is 32-bit.
+    rawFloatVars <- analyzeRawFloatVars m.Main
+    if traceCC && not (Set.isEmpty rawFloatVars) then
+        eprintfn "[CC-RAWF64] %d raw-f64 vars: %s"
+            (Set.count rawFloatVars)
+            (rawFloatVars |> Set.toList |> List.truncate 16 |> List.map Ident.toLabel |> String.concat ", ")
     let gen = FreshGen()
     let scopeMutations = mutatedVarsTerm m.Main
     let mkCtx (preBoxed: Map<C.Var, C.Var>) = {
@@ -2387,7 +2569,7 @@ let convert (m: C.Module) : C.Module =
                 eprintfn "[CC-FIXPOINT] converged round=%d preBoxed=%d" round (Map.count preBoxed)
             let finalBoxed = late |> List.fold (fun acc (k, v) -> Map.add k v acc) preBoxed
             let hoistAllocs =
-                [ for KeyValue(_, boxName) in preBoxed -> C.SLet(boxName, C.EAllocBox C.EUndefined) ]
+                [ for KeyValue(origVar, boxName) in preBoxed -> C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar C.EUndefined)) ]
             let final = if hoistAllocs.IsEmpty then main' else C.TSeq(hoistAllocs, main')
             (final, finalBoxed)
         else
