@@ -316,7 +316,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 166
+let private builtinPerfSlotCount = 170
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -704,6 +704,12 @@ let private icPopulateOwnDataCallsAddr = builtinPerfAddr icPopulateOwnDataCallsS
 let private icPopulateOwnDataShapeScanStepsAddr = builtinPerfAddr icPopulateOwnDataShapeScanStepsSlot
 let private icPopulateOwnDataDynAttemptsAddr = builtinPerfAddr icPopulateOwnDataDynAttemptsSlot
 let private icPopulateOwnDataDynProbesAddr = builtinPerfAddr icPopulateOwnDataDynProbesSlot
+// TEMP DIAG: word emits the raw immediate R9 here at the top of the named-write IC word.
+let icWriteDiagImmAddr = builtinPerfAddr 161
+// TEMP DIAG: word emits R9 here right after reloading it post-baseline_named_set.
+let icWriteDiagReloadAddr = builtinPerfAddr 162
+// TEMP DIAG: word emits R13 (value-stack ptr) right before the populate call.
+let icWriteDiagR13Addr = builtinPerfAddr 166
 let private objSetNamedExistingCallsAddr = builtinPerfAddr objSetNamedExistingCallsSlot
 let private objSetNamedExistingShapeScanStepsAddr = builtinPerfAddr objSetNamedExistingShapeScanStepsSlot
 let private objSetPropNamedPreExistingCallsAddr = builtinPerfAddr objSetPropNamedPreExistingCallsSlot

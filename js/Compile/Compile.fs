@@ -7356,6 +7356,8 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
             builtin.Name paramCount hl.Length cps.Length lin.Length low.Length code.Length
         try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.hl" builtin.Name, hl) with _ -> ()
         try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.lowir" builtin.Name, low) with _ -> ()
+        try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.cps" builtin.Name, cps) with _ -> ()
+        try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.lin" builtin.Name, lin) with _ -> ()
      | _ -> ())
     let codeBase = writeCodeWithAddrPatches jit code addrPatches
     let tWrite = sw.ElapsedMilliseconds

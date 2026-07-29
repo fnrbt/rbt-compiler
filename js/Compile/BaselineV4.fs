@@ -2626,6 +2626,11 @@ let private allocNamedWriteICSlot (name: string) : int64 =
     let addr = allocNamedICSlot name
     Marshal.WriteInt32(nativeint addr + 0n, 0)
     Marshal.WriteInt32(nativeint addr + 4n, 0)
+    if System.Environment.GetEnvironmentVariable("JS_IC_SLOT_TRACE") = "1" then
+        eprintfn "[ic-slot-write] name=%s addr=%x arenaBase=%x ctxICDataBase=%x slotCount=%d"
+            name addr (Js.Compile.IcSlots.getICDataBase())
+            (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase))
+            (Js.Compile.IcSlots.getICSlotCount())
     addr
 
 let private allocDynamicReadICSlot () : int64 =
@@ -6355,6 +6360,13 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 12)
     buf.Emit(X64.push Reg.R10)
 
+    // TEMP DIAG: publish the raw immediate R9 (the IC slot addr as read from the
+    // instruction stream) so the harness can compare it against what populate sees.
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.icWriteDiagImmAddr))
+    buf.Emit(movMemReg Reg.RAX Reg.R9)
+    buf.Emit(X64.pop Reg.RAX)
+
     // --- Pop obj and value from the value stack. ---
     buf.Emit(X64.subImm32 Reg.R13 16)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)           // obj
@@ -6481,6 +6493,14 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     patchRel32 buf jePopulatePatch populatePos
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(X64.movRegReg Reg.RSI Reg.R9)
+    // TEMP DIAG: publish RSI (populate arg1 = ic slot) and R13 (value-stack ptr)
+    // right before the call, to compare against what the builtin actually reads.
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.icWriteDiagReloadAddr))
+    buf.Emit(movMemReg Reg.RAX Reg.RSI)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Runtime.Builtins.icWriteDiagR13Addr))
+    buf.Emit(movMemReg Reg.RAX Reg.R13)
+    buf.Emit(X64.pop Reg.RAX)
     emitRootedRawBuiltinCall buf 16 2 "ic_populate_own_data"
     let skipPopulatePos = buf.Position
     patchRel32 buf jmpSkipPopulatePatch skipPopulatePos
