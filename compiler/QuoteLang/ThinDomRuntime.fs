@@ -560,11 +560,18 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     //     (ShadyDOM/web-animations do prototype surgery) and instanceof works.
     let thinEventTargetCtor (thisArg: JsHeap.Value) = thisArg
     let thinNodeCtor (thisArg: JsHeap.Value) = thisArg
+    // One constructor function per class: defineClass points the constructor's
+    // `prototype` at the class prototype, so a constructor shared between two
+    // classes ends up with the LAST class's prototype (and `instanceof` against
+    // the earlier class, or patching its prototype, silently misses).
+    let thinDocumentCtor (thisArg: JsHeap.Value) = thisArg
     let thinDocumentFragmentCtor (thisArg: JsHeap.Value) = thisArg
     let thinShadowRootCtor (thisArg: JsHeap.Value) = thisArg
     let thinElementCtor (thisArg: JsHeap.Value) = thisArg
     let thinHtmlElementCtor (thisArg: JsHeap.Value) = thisArg
     let thinMediaElementCtor (thisArg: JsHeap.Value) = thisArg
+    let thinVideoElementCtor (thisArg: JsHeap.Value) = thisArg
+    let thinAudioElementCtor (thisArg: JsHeap.Value) = thisArg
     let thinTextCtor (thisArg: JsHeap.Value) = thisArg
 
     let objectCtorGlobal = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Object")
@@ -735,16 +742,16 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsClass.defineClass<ThinHTMLMediaElementBrand, _> (JsHeap.nameLiteral "HTMLMediaElement") thinMediaElementCtor htmlElementProtoValue
     let htmlMediaElementProtoValue = htmlMediaElementClass |> JsClass.classPrototype |> JsClass.prototypeValue
     let htmlVideoElementClass =
-        JsClass.defineClass<ThinHTMLVideoElementBrand, _> (JsHeap.nameLiteral "HTMLVideoElement") thinMediaElementCtor htmlMediaElementProtoValue
+        JsClass.defineClass<ThinHTMLVideoElementBrand, _> (JsHeap.nameLiteral "HTMLVideoElement") thinVideoElementCtor htmlMediaElementProtoValue
     let htmlVideoElementProtoValue = htmlVideoElementClass |> JsClass.classPrototype |> JsClass.prototypeValue
     let htmlAudioElementClass =
-        JsClass.defineClass<ThinHTMLAudioElementBrand, _> (JsHeap.nameLiteral "HTMLAudioElement") thinMediaElementCtor htmlMediaElementProtoValue
+        JsClass.defineClass<ThinHTMLAudioElementBrand, _> (JsHeap.nameLiteral "HTMLAudioElement") thinAudioElementCtor htmlMediaElementProtoValue
     let htmlAudioElementProtoValue = htmlAudioElementClass |> JsClass.classPrototype |> JsClass.prototypeValue
     let textClass =
         JsClass.defineClass<ThinTextBrand, _> (JsHeap.nameLiteral "Text") thinTextCtor nodeProtoValue
     let textProtoValue = textClass |> JsClass.classPrototype |> JsClass.prototypeValue
     let documentClass =
-        JsClass.defineClass<ThinDocumentBrand, _> (JsHeap.nameLiteral "Document") thinNodeCtor nodeProtoValue
+        JsClass.defineClass<ThinDocumentBrand, _> (JsHeap.nameLiteral "Document") thinDocumentCtor nodeProtoValue
     let documentProtoValue = documentClass |> JsClass.classPrototype |> JsClass.prototypeValue
     let domParserClass =
         JsClass.defineClass<ThinDOMParserBrand, _> (JsHeap.nameLiteral "DOMParser") domParserCtor objectPrototype
@@ -1962,6 +1969,100 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.styleOwner proxy |> ignore
             proxy
 
+    // dataset (DOMStringMap): a proxy over the element's data-* attributes, so
+    // `el.dataset.fooBar` and `el.getAttribute('data-foo-bar')` always agree.
+    // The proxy target carries the owner's node id; the proxy is cached
+    // per-wrapper in the datasetOwner slot.
+    let datasetAttrName (prop: JsHeap.Value) =
+        // camelCase -> data-kebab-case ("fooBar" -> "data-foo-bar").
+        let propStr = JsHeap.toString prop
+        let len = JsHeap.stringLength propStr
+        let mutable out = JsHeap.stringLiteral "data-"
+        let mutable i = 0L
+        while i < len do
+            let cu = JsHeap.stringCharCodeAt propStr i
+            if cu >= 65L && cu <= 90L then
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit 45L)
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit (cu + 32L))
+            else
+                out <- JsHeap.concat out (JsHeap.stringFromCodeUnit cu)
+            i <- i + 1L
+        out
+
+    // Names containing '-' or starting with a digit never map to a data-*
+    // attribute (WHATWG DOMStringMap).
+    let datasetIsValidPropName (prop: JsHeap.Value) =
+        let propStr = JsHeap.toString prop
+        let len = JsHeap.stringLength propStr
+        if len = 0L then false
+        else
+            let first = JsHeap.stringCharCodeAt propStr 0L
+            if first >= 48L && first <= 57L then false
+            else
+                let mutable i = 0L
+                let mutable valid = true
+                while valid && i < len do
+                    if JsHeap.stringCharCodeAt propStr i = 45L then valid <- false
+                    i <- i + 1L
+                valid
+
+    let thinDatasetGet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) (_receiver: JsHeap.Value) =
+        let direct = JsHeap.getByValue target prop
+        if usable direct then direct
+        elif JsHeap.kind prop = JsHeap.ValueKind.string && datasetIsValidPropName prop then
+            let value = attributeValueOrNull (idOf target) (datasetAttrName prop)
+            if usable value then value else JsHeap.undefined ()
+        else
+            JsHeap.undefined ()
+
+    let thinDatasetSet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) (value: JsHeap.Value) (_receiver: JsHeap.Value) =
+        if JsHeap.kind prop = JsHeap.ValueKind.string && datasetIsValidPropName prop then
+            // Through the element's own setAttribute so attributeChangedCallback
+            // observers see dataset writes like any other attribute write.
+            elementSetAttribute (wrapNodeId (idOf target)) (datasetAttrName prop) value |> ignore
+        else
+            JsHeap.setByValue target prop value |> ignore
+        JsHeap.bool true
+
+    let thinDatasetHas (_thisArg: JsHeap.Value) (target: JsHeap.Value) (prop: JsHeap.Value) =
+        let direct = JsHeap.getByValue target prop
+        if usable direct then JsHeap.bool true
+        elif JsHeap.kind prop = JsHeap.ValueKind.string && datasetIsValidPropName prop then
+            JsHeap.bool (DomRing.hasAttribute (idOf target) (textChainId (datasetAttrName prop)) <> 0L)
+        else
+            JsHeap.bool false
+
+    let datasetGetter (thisArg: JsHeap.Value) =
+        let existing = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.datasetOwner
+        if isObjectLike existing then existing
+        else
+            let target = JsHeap.newObject ()
+            JsHeap.hiddenSet target JsHeap.HiddenSlot.domNodeId (JsHeap.int (idOf thisArg)) |> ignore
+            let proxy =
+                JsHeap.proxyCreate
+                    target
+                    (JsHeap.newObject ())
+                    (JsHeap.functionValue thinDatasetGet (JsHeap.nameLiteral "DOMStringMap.[[Get]]"))
+                    (JsHeap.functionValue thinDatasetSet (JsHeap.nameLiteral "DOMStringMap.[[Set]]"))
+                    (JsHeap.functionValue thinDatasetHas (JsHeap.nameLiteral "DOMStringMap.[[HasProperty]]"))
+            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.datasetOwner proxy |> ignore
+            proxy
+
+    // Script elements report their load state: the host marks a script that has
+    // finished (or failed) with data-loaded / data-error, and loaders poll
+    // `script.readyState` to decide whether to wait for `onload`. Media elements
+    // shadow this with their own numeric readyState data property.
+    let elementReadyStateGetter (thisArg: JsHeap.Value) =
+        let nodeId = idOf thisArg
+        if stringValueEquals (nodeTagLower nodeId) (JsHeap.stringLiteral "script") then
+            if stringValueEquals (attributeValueOrNull nodeId (JsHeap.stringLiteral "data-loaded")) (JsHeap.stringLiteral "true")
+               || stringValueEquals (attributeValueOrNull nodeId (JsHeap.stringLiteral "data-error")) (JsHeap.stringLiteral "true") then
+                JsHeap.stringLiteral "complete"
+            else
+                JsHeap.stringLiteral "loading"
+        else
+            JsHeap.undefined ()
+
     // Node basics.
     let nodeTypeGetter (thisArg: JsHeap.Value) =
         JsHeap.int (DomRing.nodeKind (idOf thisArg))
@@ -2246,6 +2347,8 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         (JsHeap.functionValue srcSetter (JsHeap.nameLiteral "Element.src.set"))
         true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "classList") (JsHeap.functionValue classListGetter (JsHeap.nameLiteral "Element.classList.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "dataset") (JsHeap.functionValue datasetGetter (JsHeap.nameLiteral "HTMLElement.dataset.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "readyState") (JsHeap.functionValue elementReadyStateGetter (JsHeap.nameLiteral "Element.readyState.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "tagName") (JsHeap.functionValue tagNameGetter (JsHeap.nameLiteral "Element.tagName.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "localName") (JsHeap.functionValue localNameGetter (JsHeap.nameLiteral "Element.localName.get")) true true
     |> JsObjectDef.defineGetter (JsHeap.nameLiteral "namespaceURI") (JsHeap.functionValue namespaceUriGetter (JsHeap.nameLiteral "Element.namespaceURI.get")) true true
@@ -4383,26 +4486,26 @@ let thinDomProbeQuotation : Expr<JsHeap.Value> = <@
             i <- i + 1L
         HostBuffer.id (HostBuffer.commitBuilder builder)
 
-    let createEl (_this: JsHeap.Value) (tag: JsHeap.Value) =
+    let createEl (_thisArg: JsHeap.Value) (tag: JsHeap.Value) =
         JsHeap.int (DomRing.create Layout.OP_CREATE_ELEMENT (textChainId tag))
 
-    let createText (_this: JsHeap.Value) (text: JsHeap.Value) =
+    let createText (_thisArg: JsHeap.Value) (text: JsHeap.Value) =
         JsHeap.int (DomRing.create Layout.OP_CREATE_TEXT (textChainId text))
 
-    let appendChild (_this: JsHeap.Value) (parent: JsHeap.Value) (child: JsHeap.Value) =
+    let appendChild (_thisArg: JsHeap.Value) (parent: JsHeap.Value) (child: JsHeap.Value) =
         DomRing.push3 Layout.OP_APPEND_CHILD (JsHeap.intValue parent) (JsHeap.intValue child) |> ignore
         child
 
-    let setAttr (_this: JsHeap.Value) (node: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
+    let setAttr (_thisArg: JsHeap.Value) (node: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
         DomRing.push4 Layout.OP_SET_ATTR (JsHeap.intValue node) (textChainId name) (textChainId value) |> ignore
         JsHeap.undefined ()
 
-    let setText (_this: JsHeap.Value) (node: JsHeap.Value) (text: JsHeap.Value) =
+    let setText (_thisArg: JsHeap.Value) (node: JsHeap.Value) (text: JsHeap.Value) =
         DomRing.push3 Layout.OP_SET_TEXT (JsHeap.intValue node) (textChainId text) |> ignore
         JsHeap.undefined ()
 
     // Header slot 4 = bodyIdAddr (HeaderBase + 32); the managed install seeds it.
-    let bodyId (_this: JsHeap.Value) =
+    let bodyId (_thisArg: JsHeap.Value) =
         JsHeap.int (DomRing.read 4L)
 
     JsHeap.setGlobal (JsHeap.nameLiteral "__domCreateEl") (JsHeap.functionValue createEl (JsHeap.nameLiteral "__domCreateEl")) |> ignore

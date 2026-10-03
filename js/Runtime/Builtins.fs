@@ -18950,6 +18950,7 @@ let createObjAllocDefaultBuiltin () : Builtin =
 
 let createObjDefineOwnDataByNameBuiltin (ctxAddr: int64) : Builtin =
     let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
+    let propertyLookupFoundOffset = int64 (Marshal.OffsetOf<RuntimeContext>("PropertyLookupFound"))
     let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
     let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
@@ -19073,11 +19074,32 @@ let createObjDefineOwnDataByNameBuiltin (ctxAddr: int64) : Builtin =
                 let written =
                     if existing >= 0L then existing
                     else
-                        let cachedWrite = objSetNamedObjectPropCachedChild liveObjOff nameStr value
-                        if cachedWrite >= 0L then
-                            cachedWrite
+                        // Cross-tier check (same rule as the named-set slow path): a
+                        // key first written by value (o[expr] = v) lives in the
+                        // dynamic map, not the shape. Defining it here as a NEW shape
+                        // property would give the object two own properties with one
+                        // name, and by-name vs by-value reads would then disagree on
+                        // which one they see. Update the dynamic-map entry instead.
+                        let hasDynMap =
+                            if headerTag = 2L then
+                                let liveObjHdr = ptr<JsObjectHeader> rawAbsPtr
+                                let dynSlot = JsObject.dynMapSlot liveObjHdr
+                                let dynRef = int64 ((dynSlot .*-> fun s -> s.Value) |> deref)
+                                dynRef <> 0L && (dynRef &&& 7L) = 0L
+                            else false
+                        let inDynMap =
+                            if hasDynMap then
+                                let _mapProbe = objDynMapGet liveObjOff nameStr
+                                load64i(ctxAddr + propertyLookupFoundOffset) <> 0L
+                            else false
+                        if inDynMap then
+                            objDynMapSet liveObjOff nameStr value
                         else
-                            objSetNamedObjectPropNewShape liveObjOff nameStr value
+                            let cachedWrite = objSetNamedObjectPropCachedChild liveObjOff nameStr value
+                            if cachedWrite >= 0L then
+                                cachedWrite
+                            else
+                                objSetNamedObjectPropNewShape liveObjOff nameStr value
                 written
     @>
     defineBuiltin "obj_define_own_data_by_name" quot.Raw

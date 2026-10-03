@@ -93,6 +93,12 @@ let mutable private funcUserParamCounts = System.Collections.Generic.Dictionary<
 /// Map function Ident → JS name string (for function.name)
 let mutable private funcJsNames = System.Collections.Generic.Dictionary<Ident, string>()
 
+/// Per closure-converted scope (function or lifted continuation): env slot ->
+/// the function whose closure that slot always holds. Recomputed per program by
+/// `computeEnvSlotClosureTargets`.
+let mutable private envSlotClosureTargets =
+    System.Collections.Generic.Dictionary<Ident, System.Collections.Generic.Dictionary<int, Ident>>()
+
 /// Function JS names to pre-seed before lowering. QuoteLang runtime builders use
 /// this to keep object-definition code declarative while closure allocation still
 /// writes the normal function metadata at creation time.
@@ -151,6 +157,12 @@ type LowerCtx = {
     FuncEnvParams: System.Collections.Generic.Dictionary<Ident, bool>
     /// Closure values materialized in the current lowered scope.
     ClosureFuncVars: System.Collections.Generic.Dictionary<Ident, Ident>
+    /// The current scope's env identifier and, per env slot, the function whose
+    /// closure that slot is statically known to hold (see
+    /// `computeEnvSlotClosureTargets`). A closure loaded from such a slot has a
+    /// known target, so a call through it can use the target's real calling
+    /// convention instead of the unknown-target default.
+    EnvSlotClosureTargets: (Ident * System.Collections.Generic.Dictionary<int, Ident>) option
     /// Functions that can use the cheaper internal direct-call ABI even when the
     /// enclosing module uses JS-call convention at public/closure boundaries.
     DirectCallFuncs: System.Collections.Generic.HashSet<Ident>
@@ -769,6 +781,151 @@ let private collectJsEntryFunctions (prog: LProgram) =
     walk prog.Main
     result
 
+/// The env identifier of a scope with parameters `pars`: the env parameter is
+/// the first parameter, or the second when a `this` parameter precedes it.
+let private envParamOf (pars: Ident list) : Ident option =
+    match pars with
+    | first :: _ when isEnvParam first -> Some first
+    | _ :: second :: _ when isEnvParam second -> Some second
+    | _ -> None
+
+/// For every closure-converted scope (function or lifted continuation), find the
+/// env slots that provably always hold a closure of one specific function.
+///
+/// A closure's env is written exactly once, by the `LLetMakeClosure` that creates
+/// it, with captures in slot order. So slot `i` of `G`'s env holds a closure of
+/// `F` when EVERY `LLetMakeClosure(_, G, caps)` in the program has `caps[i]`
+/// bound to a closure of `F` — either made in the same scope, or itself loaded
+/// from an env slot already known to hold a closure of `F` (hence the fixpoint).
+/// Anything else (a capture that is not a known closure, or two sites that
+/// disagree) leaves the slot unknown.
+///
+/// Why this matters: a closure call picks its calling convention from the
+/// TARGET's shape (`this`/env parameters). A target reached through a captured
+/// variable is loaded with `LLetEnvGet`; without this analysis it is "unknown"
+/// and the call falls back to the env-without-this direct convention, which is
+/// wrong whenever the captured function takes a `this` parameter and was
+/// therefore compiled with the JsCall frame layout.
+let private computeEnvSlotClosureTargets (prog: LProgram) =
+    let scopeKey (owner: Ident) (slot: int) = struct (owner, slot)
+    let mutable facts = System.Collections.Generic.Dictionary<struct (Ident * int), Ident option>()
+
+    let computeRound (prev: System.Collections.Generic.Dictionary<struct (Ident * int), Ident option>) =
+        let next = System.Collections.Generic.Dictionary<struct (Ident * int), Ident option>()
+        let record (target: Ident) (slot: int) (value: Ident option) =
+            let key = scopeKey target slot
+            match next.TryGetValue key with
+            | true, existing -> if existing <> value then next.[key] <- None
+            | false, _ -> next.[key] <- value
+        let walkScope (owner: (Ident * Ident) option) (rootBody: LExpr) (walkNested: (Ident * Ident) option -> LExpr -> unit) =
+            let known = System.Collections.Generic.Dictionary<Ident, Ident>()
+            let rec walk e =
+                match e with
+                | LLetVal(var, LVar source, body) ->
+                    match known.TryGetValue source with
+                    | true, target -> known.[var] <- target
+                    | false, _ -> ()
+                    walk body
+                | LLetMakeClosure(var, funcName, captures, body) ->
+                    captures
+                    |> List.iteri (fun slot cap ->
+                        let value =
+                            match cap with
+                            | LVar capId ->
+                                match known.TryGetValue capId with
+                                | true, target -> Some target
+                                | false, _ -> None
+                            | LConst _ -> None
+                        record funcName slot value)
+                    known.[var] <- funcName
+                    walk body
+                | LLetEnvGet(var, env, slot, body) ->
+                    match owner with
+                    | Some(envId, ownerName) when envId = env ->
+                        match prev.TryGetValue(scopeKey ownerName slot) with
+                        | true, Some target -> known.[var] <- target
+                        | _ -> ()
+                    | _ -> ()
+                    walk body
+                | LLetCont(name, pars, kind, contBody, body) ->
+                    match kind with
+                    | Linearity.AwaitResume | Linearity.Escaping ->
+                        // Lifted into its own function with its own env.
+                        walkNested (envParamOf pars |> Option.map (fun envId -> envId, name)) contBody
+                    | _ -> walk contBody
+                    walk body
+                | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
+                | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
+                | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
+                | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
+                | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
+                | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
+                | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+                | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
+                | LPushCatch(_, body) | LPopCatch body
+                | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
+                | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
+                | LJsClosureCall(_, _, _, body)
+                | LInternalClosureCall(_, _, _, body)
+                | LFSharpClosureCall(_, _, _, body)
+                | LLetAwait(_, _, _, _, body) ->
+                    walk body
+                | LIfJsBool(_, thn, els)
+                | LIfRawBool(_, thn, els) ->
+                    walk thn
+                    walk els
+                | LTry(body, catches, catchAll) ->
+                    walk body
+                    catches |> List.iter (fun (_, _, h) -> walk h)
+                    catchAll |> Option.iter walk
+                | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+            walk rootBody
+        let rec walkScopeRec owner body = walkScope owner body walkScopeRec
+        for f in prog.Functions do
+            let owner =
+                if f.HasEnvParam then envParamOf f.Params |> Option.map (fun envId -> envId, f.Name)
+                else None
+            walkScopeRec owner f.Body
+        walkScopeRec None prog.Main
+        next
+
+    let sameFacts
+        (a: System.Collections.Generic.Dictionary<struct (Ident * int), Ident option>)
+        (b: System.Collections.Generic.Dictionary<struct (Ident * int), Ident option>) =
+        a.Count = b.Count
+        && a |> Seq.forall (fun kv ->
+            match b.TryGetValue kv.Key with
+            | true, value -> value = kv.Value
+            | false, _ -> false)
+
+    // Each round can only turn unknown slots into known ones (a slot is known
+    // only when every creation site resolved, and resolved captures stay
+    // resolved), so this converges; the bound is a safety net.
+    let mutable rounds = 0
+    let mutable fixedPoint = false
+    while not fixedPoint && rounds < 64 do
+        let next = computeRound facts
+        fixedPoint <- sameFacts facts next
+        facts <- next
+        rounds <- rounds + 1
+
+    let result = System.Collections.Generic.Dictionary<Ident, System.Collections.Generic.Dictionary<int, Ident>>()
+    if fixedPoint then
+        for kv in facts do
+            match kv.Value with
+            | Some target ->
+                let struct (owner, slot) = kv.Key
+                let slots =
+                    match result.TryGetValue owner with
+                    | true, slots -> slots
+                    | false, _ ->
+                        let slots = System.Collections.Generic.Dictionary<int, Ident>()
+                        result.[owner] <- slots
+                        slots
+                slots.[slot] <- target
+            | None -> ()
+    result
+
 let private computeDirectCallAbiCandidates (prog: LProgram) =
     let result = System.Collections.Generic.HashSet<Ident>()
     let addressTaken = collectAddressTakenFunctions prog
@@ -827,6 +984,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 match cur with
                 | LLetVal(var, LVar source, body) ->
                     ctx.Vars.[var] <- getVar ctx source
+                    match ctx.ClosureFuncVars.TryGetValue source with
+                    | true, target -> ctx.ClosureFuncVars.[var] <- target
+                    | false, _ -> ()
                     cur <- body
                 | LLetVal(var, value, body) ->
                     let vreg = bindVar ctx var
@@ -1002,6 +1162,12 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 | LLetEnvGet(var, env, slot, body) ->
                     let vreg = bindVar ctx var
                     let envReg = getVar ctx env
+                    match ctx.EnvSlotClosureTargets with
+                    | Some(envId, slots) when envId = env ->
+                        match slots.TryGetValue slot with
+                        | true, target -> ctx.ClosureFuncVars.[var] <- target
+                        | false, _ -> ()
+                    | _ -> ()
                     frames.Add(fun b -> Low.LetHeapLoad(vreg, W32, Low.Vreg envReg, ClosureLayout.captureOffset slot, b))
                     cur <- body
                 | LLetJsPropGet(var, obj, prop, body) ->
@@ -1323,6 +1489,10 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         FuncThisParams = ctx.FuncThisParams
                         FuncEnvParams = ctx.FuncEnvParams
                         ClosureFuncVars = System.Collections.Generic.Dictionary<Ident, Ident>()
+                        EnvSlotClosureTargets =
+                            match envParamOf pars, envSlotClosureTargets.TryGetValue name with
+                            | Some envId, (true, slots) -> Some(envId, slots)
+                            | _ -> None
                         DirectCallFuncs = ctx.DirectCallFuncs
                         JsEntryFuncs = ctx.JsEntryFuncs
                         HasEnvParam = contHasEnvParam
@@ -1558,6 +1728,7 @@ let lowerProgramWithOptimizationContract
     // from the IR: the AwaitResume continuation kind, and `IsJsEntry` on the
     // functions those continuations were lifted into. No names, no walk order.
     let jsEntryFuncs = collectJsEntryFunctions prog
+    envSlotClosureTargets <- computeEnvSlotClosureTargets prog
     let explicitFunctionNames = System.Collections.Generic.Dictionary<string, string>()
     for (funcLabel, jsName) in preseedFunctionNames do
         explicitFunctionNames.[funcLabel] <- jsName
@@ -1607,6 +1778,12 @@ let lowerProgramWithOptimizationContract
             FuncThisParams = funcThisParams
             FuncEnvParams = funcEnvParams
             ClosureFuncVars = System.Collections.Generic.Dictionary<Ident, Ident>()
+            EnvSlotClosureTargets =
+                if jsCallConvention && f.HasEnvParam then
+                    match envParamOf f.Params, envSlotClosureTargets.TryGetValue f.Name with
+                    | Some envId, (true, slots) -> Some(envId, slots)
+                    | _ -> None
+                else None
             DirectCallFuncs = directCallFuncs
             JsEntryFuncs = jsEntryFuncs
             HasEnvParam = false
@@ -1658,6 +1835,7 @@ let lowerProgramWithOptimizationContract
         FuncThisParams = funcThisParams
         FuncEnvParams = funcEnvParams
         ClosureFuncVars = System.Collections.Generic.Dictionary<Ident, Ident>()
+        EnvSlotClosureTargets = None
         DirectCallFuncs = directCallFuncs
         JsEntryFuncs = jsEntryFuncs
         HasEnvParam = false
