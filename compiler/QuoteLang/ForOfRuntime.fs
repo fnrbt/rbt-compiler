@@ -142,9 +142,7 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
             if isFunction iteratorFn || isUndefinedOrNull iteratorFn then iteratorFn
             else throwNotIterable ()
 
-        /// The done sentinel. Always read from its context slot at the point of
-        /// comparison: a copy held in a local across a call that collects was
-        /// observed to go stale (the comparison is by identity).
+        /// The done sentinel: an object compared by identity, never dereferenced.
         and doneSentinel () =
             JsHeap.runtimeContextGet Layout.ContextSlot.forofDone
 
@@ -277,10 +275,11 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                 let iteratorFn = iteratorMethodOf source
                 if isFunction iteratorFn then
                     let record = openRecord source iteratorFn
+                    let doneValue = doneSentinel ()
                     let mutable running = true
                     while running do
                         let value = stepRecord record
-                        if value = doneSentinel () then running <- false
+                        if value = doneValue then running <- false
                         else JsHeap.arrayPush target value |> ignore
                 else
                     let len = lengthOf source
@@ -308,11 +307,12 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                     let limit = JsHeap.intValue count
                     let record = openRecord source iteratorFn
                     let result = JsHeap.newArray 0L
+                    let doneValue = doneSentinel ()
                     let mutable taken = 0L
                     let mutable exhausted = false
                     while not exhausted && (limit < 0L || taken < limit) do
                         let value = stepRecord record
-                        if value = doneSentinel () then exhausted <- true
+                        if value = doneValue then exhausted <- true
                         else
                             JsHeap.arrayPush result value |> ignore
                             taken <- taken + 1L
@@ -332,10 +332,11 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
             let mutable index = 0L
             if isFunction iteratorFn then
                 let record = openRecord source iteratorFn
+                let doneValue = doneSentinel ()
                 let mutable running = true
                 while running do
                     let value = stepRecord record
-                    if value = doneSentinel () then running <- false
+                    if value = doneValue then running <- false
                     else
                         let mapped =
                             if isFunction mapper then JsHeap.call2 mapper mapThisArg value (JsHeap.int index)

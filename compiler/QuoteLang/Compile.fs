@@ -2190,7 +2190,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                     ctxAddrExpr Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
                     HL.Op(IMul W64, [slotImp; intLit 8L])
                 ])
-        (HL.Load(W64, slotAddr), TInt64, env')
+        // A context heap slot holds a JS value. The load width is what tells the
+        // backend whether the result is a GC root: only a W32 load is one
+        // (LowCodeGen's LetLoad rule - a W64 load is raw bits). The slot is 8 bytes
+        // with the value zero-extended, so its low word is the whole value.
+        (HL.Load(W32, slotAddr), TInt64, env')
 
     | Call(None, mi, [slotExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "runtimeContextSet" ->
         let (slotImp, _, env') = compileExpr env slotExpr

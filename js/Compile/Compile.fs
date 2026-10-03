@@ -7620,19 +7620,42 @@ let private compileFnApply (jit: JitCompiler) : int64 =
 /// Protected JIT-side fn_apply wrapper.
 /// This preserves the no-managed-reentry rule while giving QuoteLang runtime
 /// code the same exception isolation that the old managed callback path used:
-/// the callee records an uncaught throw in context.ExceptionValue and returns
-/// `undefined`; the QuoteLang caller can then consume that exception explicitly.
+/// an exception that leaves the callee is recorded in context.ExceptionValue and
+/// the call returns `undefined`; the QuoteLang caller can then consume that
+/// exception explicitly.
+///
+/// The wrapper is a real handler: it links a handler record of its own onto the
+/// exception chain, so a throw anywhere below - in the callee or in anything the
+/// callee calls, on either tier - unwinds to this frame like to any `catch`.
+/// (It used to clear the chain and EntryRBP instead and rely on the throwers'
+/// "no handler, no entry frame" fallback, which does not unwind: the baseline
+/// throw word returned into the throwing function, which then ran the statements
+/// after its `throw`, and the optimizing tier returned from the throwing function
+/// only, so a caller in between carried on with `undefined`.)
+///
+/// Record layout is the baseline one (BaselineV4 emitPushExceptionHandlerInline),
+/// a superset of the optimizing tier's CatchFrame:
+///   [0] prev  [8] handler  [16] RBP  [24] GcRootSpillBase  [32] R13  [40] R14
+///   [48] R15  [56] catch target
+/// Every thrower enters the handler with RSP = record and RAX = exception value.
 let private compileFnApplyProtected (jit: JitCompiler) (fnApplyAddr: int64) : int64 =
     let buf = CodeBuffer()
     let entryRBPDisp = int ContextOffsets.EntryRBP - ContextSize
     let exceptionHandlerChainDisp = int ContextOffsets.ExceptionHandlerChain - ContextSize
     let exceptionValueDisp = int ContextOffsets.ExceptionValue - ContextSize
+    let gcRootSpillBaseDisp = int ContextOffsets.GcRootSpillBase - ContextSize
+    let gcRootSpillCountDisp = int ContextOffsets.GcRootSpillCount - ContextSize
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    // Frame: [rbp-8] RBX, [rbp-16] R15, [rbp-24] saved EntryRBP,
+    // [rbp-32] saved handler chain, [rbp-96 .. rbp-32) the handler record.
+    let recordBytes = 64
+    let recordDisp (field: int) = int8 (-32 - recordBytes + field)
 
     buf.Emit(X64.push Reg.RBP)
     buf.Emit(X64.movRegReg Reg.RBP Reg.RSP)
     buf.Emit(X64.push Reg.RBX)
     buf.Emit(X64.push Reg.R15)
-    buf.Emit(X64.subImm32 Reg.RSP 16)
+    buf.Emit(X64.subImm32 Reg.RSP (16 + recordBytes))
 
     buf.Emit(movRegMemDisp8 Reg.RBX Reg.RBP 16y)
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.RBP 24y)
@@ -7645,10 +7668,25 @@ let private compileFnApplyProtected (jit: JitCompiler) (fnApplyAddr: int64) : in
     buf.Emit(movMemDisp8Reg Reg.RBP (int8 -24) Reg.R15)
     buf.Emit(movRegMemDisp32 Reg.R15 Reg.R14 exceptionHandlerChainDisp)
     buf.Emit(movMemDisp8Reg Reg.RBP (int8 -32) Reg.R15)
+
+    // Handler record.
+    buf.Emit(movMemDisp8Reg Reg.RBP (recordDisp 0) Reg.R15)        // prev
+    buf.Emit([| 0x48uy; 0x8Duy; 0x05uy; 0uy; 0uy; 0uy; 0uy |])     // lea rax, [rip+handler]
+    let handlerPatch = buf.Position - 4
+    buf.Emit(movMemDisp8Reg Reg.RBP (recordDisp 8) Reg.RAX)        // handler
+    buf.Emit(movMemDisp8Reg Reg.RBP (recordDisp 56) Reg.RAX)       // catch target
+    buf.Emit(movMemDisp8Reg Reg.RBP (recordDisp 16) Reg.RBP)
+    buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 gcRootSpillBaseDisp)
+    buf.Emit(movMemDisp8Reg Reg.RBP (recordDisp 24) Reg.RAX)
+    buf.Emit(movMemDisp8Reg Reg.RBP (recordDisp 32) Reg.R13)
+    buf.Emit(movMemDisp8Reg Reg.RBP (recordDisp 40) Reg.R14)
+    buf.Emit(movMemDisp8Reg Reg.RBP (recordDisp 48) Reg.R15)
+
     buf.Emit(X64.xorRegReg Reg.RAX Reg.RAX)
     buf.Emit(movMemDisp32Reg Reg.R14 entryRBPDisp Reg.RAX)
-    buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RAX)
     buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RAX)
+    // RSP is the record's address here.
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionHandlerChainDisp Reg.RSP)
 
     buf.Emit(X64.push Reg.RDX)
     buf.Emit(X64.push Reg.RCX)
@@ -7656,6 +7694,9 @@ let private compileFnApplyProtected (jit: JitCompiler) (fnApplyAddr: int64) : in
     buf.EmitCallAddr fnApplyAddr
     buf.Emit(X64.truncate32 Reg.RAX)
 
+    // Common exit: drop the record and the arguments, put the caller's EntryRBP
+    // and handler chain back.
+    let exitPos = buf.Position
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.subImm32 Reg.RSP 32)
     buf.Emit(movRegMemDisp8 Reg.R15 Reg.RBP (int8 -24))
@@ -7669,6 +7710,31 @@ let private compileFnApplyProtected (jit: JitCompiler) (fnApplyAddr: int64) : in
     buf.Emit(X64.movRegReg Reg.RSP Reg.RBP)
     buf.Emit(X64.pop Reg.RBP)
     buf.Emit(X64.ret ())
+
+    // Handler: RSP = record, RAX = exception value; nothing else is promised.
+    // The frames between the thrower and here were abandoned, so everything they
+    // would have undone on a normal return is undone from the record: the frame
+    // pointer, the pinned registers, and the GC root-frame chain as it was on
+    // entry. The thrower's R12 is the live allocation pointer (throwers that keep
+    // it in the context have just written the same value there).
+    let handlerPos = buf.Position
+    buf.PatchInt32(handlerPatch, handlerPos - (handlerPatch + 4))
+    buf.Emit(movRegMemDisp8 Reg.RBP Reg.RSP 16y)
+    buf.Emit(movRegMemDisp8 Reg.R14 Reg.RSP 40y)
+    buf.Emit(movRegMemDisp8 Reg.R13 Reg.RSP 32y)
+    buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RAX)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.RSP 24y)
+    buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.RDX)
+    buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jeRel32 0)
+    let noRootFramePatch = buf.Position - 4
+    buf.Emit(movRegMemDisp8 Reg.R9 Reg.RDX 8y)
+    buf.PatchInt32(noRootFramePatch, buf.Position - (noRootFramePatch + 4))
+    buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillCountDisp Reg.R9)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jmpRel32 (exitPos - (buf.Position + 5)))
 
     let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr

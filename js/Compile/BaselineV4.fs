@@ -10263,17 +10263,14 @@ let private emitFramePrologue (emitter: ThreadedEmitter) (funcIdx: int) =
     emitInitializeRootMetadata emitter
     emitter.Buffer.Emit(X64.movRegReg Reg.R13 Reg.RSP)
 
-/// Everything of a suspendable function that lives after its epilogue: the
-/// outermost handler, the resume entry, one resume stub per site and the dispatch
-/// table. Returns the code offset of the resume entry.
+/// Everything of a suspendable function that lives after its epilogue: the resume
+/// entry, one resume stub per site and the dispatch table. Returns the code offset
+/// of the resume entry.
 ///
-/// Outermost handler. The body of a suspendable function only ever runs in a frame
-/// entered through the resume entry, and every such frame has this handler below
-/// all others. An exception that leaves the body lands here, the activation is
-/// marked completed, and the exception continues to the caller's handlers. (The
-/// design has the driver do this around a protected call; `fn_apply_protected`
-/// zeroes the handler chain and an uncaught throw then *returns into the thrower*,
-/// so the mark has to be made on the unwinding path itself.)
+/// The body of a suspendable function only ever runs in a frame entered through the
+/// resume entry, which the runtime driver calls through `fn_apply_protected`. An
+/// exception that leaves the body unwinds to that call, and the driver marks the
+/// activation completed and rethrows (CoroutineRuntime `resume`).
 ///
 /// Resume entry: frame prologue only - no parameter binding, no `this`
 /// substitution, no env allocation; all of that is in the saved frame. Argument 0
@@ -10287,34 +10284,8 @@ let private emitSuspendTail
     (jit: JitCompiler)
     (emitter: ThreadedEmitter)
     (suspend: SuspendState)
-    (funcIdx: int)
-    (baseHandler: HandlerRecordInfo)
-    (epiloguePos: int) =
+    (funcIdx: int) =
     let buf = emitter.Buffer
-    // -- outermost handler
-    baseHandler.RestoreStubPos <- buf.Position
-    emitB4CatchRestoreStub buf
-    baseHandler.TargetPos <- buf.Position
-    buf.Emit(X64.addImm32 Reg.RSP 64)
-    emitRspCheckSave buf
-    emitValueStackAtBaseCheck buf
-    emitter.StackCacheDepth <- 0
-    emitPushRaxMemoryInline emitter
-    emitLoadTempToRegInline emitter coroActTemp Reg.RCX
-    buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 (uint32 (Js.Value.Tagged.mkSmi (int CoroLayout.stateCompleted)))))
-    buf.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.state) Reg.RDX)
-    buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-    buf.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.frame) Reg.RDX)
-    buf.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.resumeValue) Reg.RDX)
-    emitThreadedCall emitter (getSemanticThrowWord jit)
-    emitI32 emitter 0
-    // Reached only when no handler exists on this call path: the throw word left
-    // the exception pending in the context and returned. Return like any function.
-    emitPushUndefinedInline emitter
-    emitFlushStackCache emitter
-    let toEpilogue = emitJumpInline emitter
-    patchRel32FromAfterOperand emitter toEpilogue epiloguePos
 
     // -- resume entry
     let resumeEntryPos = buf.Position
@@ -10355,12 +10326,15 @@ let private emitSuspendTail
             buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX (coroSlotDisp CoroLayout.frame))
             emitThreadedCallUnchecked emitter (getRestoreSuspendFrameWord jit)
             if stackCheckEnabledLazy.Value then
-                // I5: the handler chain head is the innermost record just pushed,
-                // and the native stack holds exactly the re-pushed records.
-                buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 exceptionHandlerChainDisp)
-                buf.Emit(X64.cmpRegReg Reg.R11 Reg.RSP)
-                buf.Emit([| 0x74uy; 0x02uy |])  // je +2
-                buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+                // I5: the handler chain head is the innermost record just pushed
+                // (with none, it is the driver's protected-call record, outside
+                // this frame), and the native stack holds exactly the re-pushed
+                // records.
+                if not site.Handlers.IsEmpty then
+                    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 exceptionHandlerChainDisp)
+                    buf.Emit(X64.cmpRegReg Reg.R11 Reg.RSP)
+                    buf.Emit([| 0x74uy; 0x02uy |])  // je +2
+                    buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
                 buf.Emit(X64.movRegReg Reg.R11 Reg.RSP)
                 buf.Emit(X64.addImm32 Reg.R11 (64 * site.Handlers.Length))
                 buf.Emit(movRegMemDisp8 Reg.R9 Reg.RBP (int8 valueStackBaseDisp))
@@ -10692,15 +10666,8 @@ and private compileFunctionBodyIntoSlot
             emitTraceHoistIfNeeded emitter "after" name childIndex
 
     // Suspendable: the normal entry ends at site 0. From here on the code runs only
-    // in frames entered through the resume entry, under the outermost handler.
-    let suspendBaseHandler = { RestoreStubPos = -1; TargetPos = -1 }
-    suspend
-    |> Option.iter (fun state ->
-        emitSuspendStartSite jit emitter state
-        // The start site belongs to the resumed body: it resumes under the handler too.
-        state.Sites.[0] <- { state.Sites.[0] with Handlers = [ suspendBaseHandler ] }
-        state.HandlerStack <- [ suspendBaseHandler ]
-        emitter.ActiveExceptionHandlers <- 1)
+    // in frames entered through the resume entry.
+    suspend |> Option.iter (fun state -> emitSuspendStartSite jit emitter state)
 
     for stmt in fn.Body do
         emitStmt jit emitter stmt
@@ -10708,9 +10675,6 @@ and private compileFunctionBodyIntoSlot
     if emitter.IsAsyncFunction then
         emitResolveAsyncWithTopValue jit emitter
     emitFlushStackCache emitter
-    if suspend.IsSome then
-        emitPopActiveExceptionHandlersInline emitter
-        emitter.ActiveExceptionHandlers <- 0
     let epiloguePos = emitter.Buffer.Position
     for patch in emitter.ReturnPatches do
         patchRel32FromAfterOperand emitter patch epiloguePos
@@ -10725,7 +10689,7 @@ and private compileFunctionBodyIntoSlot
     emitter.Buffer.Emit(X64.pop Reg.RBP)
     emitter.Buffer.Emit(X64.ret())
     let resumeEntryPos =
-        suspend |> Option.map (fun state -> emitSuspendTail jit emitter state funcIdx suspendBaseHandler epiloguePos)
+        suspend |> Option.map (fun state -> emitSuspendTail jit emitter state funcIdx)
     patchStackFrameSize emitter
     let code = emitter.Buffer.ToArray()
     let patches = List.ofSeq emitter.Patches @ addrPatchesOfBuffer emitter.Buffer
@@ -10964,7 +10928,8 @@ and private emitSuspendYield (jit: JitCompiler) (emitter: ThreadedEmitter) (susp
     emitter.Buffer.Emit(X64.jneRel32 0)
     let returnPatch = emitter.Buffer.Position - 4
     // Throw: raise it here, so the re-pushed handlers run the generator's own
-    // catch/finally. The outermost handler always exists, so this does not return.
+    // catch/finally. The frame was entered through the driver's protected call,
+    // whose handler record is below all of these, so this does not return.
     emitThreadedCall emitter (getSemanticThrowWord jit)
     emitI32 emitter 0
     emitter.Buffer.Emit([| 0x0Fuy; 0x0Buy |])  // ud2

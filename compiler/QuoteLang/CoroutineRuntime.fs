@@ -76,20 +76,19 @@ let coroutineGlobalsQuotation : Expr<JsHeap.Value> =
         /// coro_resume: enter the activation at the site it is suspended at and
         /// deliver `mode`/`value` there. The resume entry marks it executing; a
         /// suspend stores the new site; a return leaves it executing, which is how
-        /// completion is recognised here. An exception leaving the body is marked
-        /// completed by the body's own outermost handler before it propagates.
+        /// completion is recognised here. The call is protected: an exception that
+        /// leaves the body comes back pending, the activation is marked completed
+        /// and the exception is rethrown to the caller of next / throw / return.
         and resume (act: JsHeap.Value) (mode: int64) (value: JsHeap.Value) =
             actSet act Layout.resumeMode (JsHeap.int mode) |> ignore
             actSet act Layout.resumeValue value |> ignore
-            let result = JsHeap.call1 (actGet act Layout.resumeFn) (actGet act Layout.thisVal) act
-            let state = stateOf act
-            if state = Layout.stateExecuting then
+            let result = JsHeap.call1Protected (actGet act Layout.resumeFn) (actGet act Layout.thisVal) act
+            if JsHeap.hasException() then
+                complete act |> ignore
+                JsHeap.throwValue (JsHeap.takeException())
+            elif stateOf act = Layout.stateExecuting then
                 complete act |> ignore
                 iteratorResult result true
-            elif state = Layout.stateCompleted then
-                // The body threw and no handler exists on this call path: the
-                // exception is pending in the context, as for any other call.
-                JsHeap.undefined()
             elif JsHeap.intValue (actGet act Layout.suspendKind) = Layout.kindYieldDelegate then
                 // Suspended inside a `yield*`: `result` is the inner iterator's own
                 // result object and is passed through untouched. The resume request
