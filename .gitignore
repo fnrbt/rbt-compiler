@@ -23,3 +23,11 @@ jit_code_*.bin
 
 # Test renders
 renders/
+
+# Accidentally committed scratch/profiling output
+.tmp/
+perf.data
+*.nettrace
+*.html.out
+*.html.err
+/tmp-*
