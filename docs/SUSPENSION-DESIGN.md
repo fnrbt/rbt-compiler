@@ -176,6 +176,20 @@ Runtime builtins need no CPS await: the "prelude" is F# quotations with no await
 yield. The only remaining client of CPS await is JS compiled by the HL tier when
 baseline is off.
 
+## Decisions (owner, 2026-10-03)
+
+- Await goes on the activation mechanism (stage S4), not on the CPS tier. The earlier
+  strategy - baseline until the first await, then tier up into a CPS-compiled
+  continuation - is retired in S5. Considered and rejected: compiling every function
+  that contains `await` on the CPS tier from the start (no mid-function transfer). It
+  deletes the same machinery, but needs the CPS tier to be page-correct, costs about
+  30 ms per function to compile (JS runtime batch: 264 functions in ~7.9 s), and
+  needs a closure representation shared between the tiers.
+- The CPS tier's own correctness problems for JS (finally dropped on
+  break/continue/loops/switch/labels, try/catch/finally failing to compile, continue
+  out of try/finally overflowing the compiler stack, for-of not compiling) get fixed
+  regardless; it still compiles the runtime and may compile JS.
+
 ## Open questions
 
 - Q1. Route every script containing a suspendable function to baseline regardless of
