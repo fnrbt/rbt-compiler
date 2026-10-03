@@ -3653,12 +3653,22 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
             )
         )
 
-let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
+/// Generator features in a program, as far as tier routing cares:
+/// (contains a generator function or a yield, contains a `yield*`).
+/// Generators compile on baseline (docs/SUSPENSION-DESIGN.md stage S2: activation
+/// objects, suspend/resume in BaselineV4). `yield*` delegation is stage S3 and is
+/// still only known to the HL/CPS generator rewrite.
+let private programGeneratorFeatures (program: Js.Lang.Ast.Program) =
+    let mutable sawGenerator = false
     let rec exprHasCpsOnlyFeature (expr: Js.Lang.Ast.Expr) =
         match expr with
-        | Js.Lang.Ast.EYield _
-        | Js.Lang.Ast.EYieldStar _
-        | Js.Lang.Ast.EGeneratorFunction _ -> true
+        | Js.Lang.Ast.EYieldStar _ -> true
+        | Js.Lang.Ast.EYield inner ->
+            sawGenerator <- true
+            exprHasCpsOnlyFeature inner
+        | Js.Lang.Ast.EGeneratorFunction(_, _, body) ->
+            sawGenerator <- true
+            List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.EAsyncFunction(_, _, body) ->
             List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.EBinary(_, a, b)
@@ -3694,7 +3704,9 @@ let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
         | _ -> false
     and stmtHasCpsOnlyFeature (stmt: Js.Lang.Ast.Stmt) =
         match stmt with
-        | Js.Lang.Ast.SGeneratorFunction _ -> true
+        | Js.Lang.Ast.SGeneratorFunction(_, _, body) ->
+            sawGenerator <- true
+            List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.SAsyncFunction(_, _, body) ->
             List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.SExpr e -> exprHasCpsOnlyFeature e
@@ -3739,7 +3751,9 @@ let private programContainsCpsOnlyFeatures (program: Js.Lang.Ast.Program) =
             | Js.Lang.Ast.ExportDecl stmt -> stmtHasCpsOnlyFeature stmt
             | _ -> false
         | _ -> false
-    List.exists stmtHasCpsOnlyFeature program
+    // Not List.exists: every statement is visited so sawGenerator is complete.
+    let sawYieldStar = program |> List.fold (fun acc stmt -> stmtHasCpsOnlyFeature stmt || acc) false
+    sawGenerator, sawYieldStar
 
 let private programContainsAwaitOrAsync (program: Js.Lang.Ast.Program) =
     let rec exprHasAwaitOrAsync (expr: Js.Lang.Ast.Expr) =
@@ -5067,8 +5081,16 @@ let private compileBaselineAstOrHl
     (deferFunctionBodies: bool)
     (program: Js.Lang.Ast.Program)
     : CompiledFuncWithHeap =
-    if programContainsCpsOnlyFeatures program then
-        eprintfn "[baseline-v4] bailout=cps-only async/generator"
+    // Routing. A script whose only suspendable functions are generators compiles on
+    // baseline. Two shapes keep the HL/CPS path they have always had:
+    //  - `yield*` anywhere (delegation is stage S3);
+    //  - generators together with async functions / await: the baseline await path
+    //    slices the program and recompiles the slice through the CPS pipeline, which
+    //    would see the generators through the old shape-matched rewrite. Until await
+    //    moves onto activations (stage S4) such a script is routed exactly as before.
+    let hasGenerator, hasYieldStar = programGeneratorFeatures program
+    if hasYieldStar || (hasGenerator && programContainsAwaitOrAsync program) then
+        eprintfn "[baseline-v4] bailout=cps-only %s" (if hasYieldStar then "yield*" else "generator+async")
         compileAstViaHlPath allowGlobalConstFold true jit compileShapes program
     elif programContainsAwaitOrAsync program && not (baselineAwaitOsrScaffoldEnabled()) then
         eprintfn "[baseline-v4] desugar=async-promise-stub"

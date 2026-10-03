@@ -121,6 +121,7 @@ module RuntimeContextSlot =
     let mediaSourceOpenQueue = 16L
     let sourceBufferUpdateQueue = 17L
     let arrayIteratorFunction = 18L
+    // 19..26: suspension intrinsics and spread roots, numbered in CoroutineLayout.ContextSlot.
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 let runtimeContextSet (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
@@ -299,6 +300,7 @@ module HiddenSlot =
     let fetchCompletionPayloadText = 122L
     let promiseDeferredReactionQueue = 123L
     let promiseReactionDrain = 124L
+    // 136: generator activation, see CoroutineLayout.hiddenActivation.
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"
 let hiddenSet (_obj: Value) (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"

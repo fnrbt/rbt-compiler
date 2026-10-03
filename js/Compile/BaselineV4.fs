@@ -127,6 +127,33 @@ type private FinallyScope = {
     JumpExits: ResizeArray<JumpTarget>
 }
 
+/// A handler record that is live in the frame while some region is emitted. A resume
+/// stub re-pushes one record per live entry, so it needs the two code positions the
+/// record points at. Both are known by the time the stubs are emitted.
+type private HandlerRecordInfo = {
+    mutable RestoreStubPos: int
+    mutable TargetPos: int
+}
+
+/// One suspension site of a suspendable function (docs/SUSPENSION-DESIGN.md).
+type private SuspendSite = {
+    /// Handler records live at the site, outermost first.
+    Handlers: HandlerRecordInfo list
+    /// Where execution continues once the frame is restored.
+    mutable ResumePos: int
+}
+
+/// Per-function state of the suspend/resume mechanism; present exactly for
+/// suspendable functions.
+type private SuspendState = {
+    /// FuncTable index of the resume entry of this code blob.
+    ResumeFuncIdx: int
+    /// Site 0 is the start site; every yield adds one.
+    Sites: ResizeArray<SuspendSite>
+    /// Handler records live at the current emit position, innermost first.
+    mutable HandlerStack: HandlerRecordInfo list
+}
+
 type private ThreadedEmitter = {
     Jit: JitCompiler
     Buffer: CodeBuffer
@@ -141,6 +168,9 @@ type private ThreadedEmitter = {
     SnapshotCaptures: string list
     RestFrameReadNames: Set<string>
     IsAsyncFunction: bool
+    /// Some for a suspendable function (a generator): its frame can be saved into an
+    /// activation and restored through the resume entry.
+    Suspend: SuspendState option
     OnFunctionCompiled: (int -> FuncDef -> bool -> unit) option
     ShapeRegistry: Js.Object.Shape.ShapeRegistry option
     SyncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option
@@ -862,6 +892,7 @@ let mutable private wordAddAddr = 0L
 let mutable private wordTypeofAddr = 0L
 let mutable private wordPushNumberAddr = 0L
 let mutable private wordForceMinorGcAddr = 0L
+let mutable private wordRestoreSuspendFrameAddr = 0L
 let mutable private wordObjectGetOwnPropertyDescriptorAddr = 0L
 
 let private stackCacheActive (emitter: ThreadedEmitter) =
@@ -891,8 +922,14 @@ let private localRootCountDisp = -64
 // against this slot and ud2s on drift (perf-mapped rip names the call site).
 // Re-saved at the legitimate inline RSP transitions (try push/pop, catch entry).
 let private rspCheckDisp = -72
-let private effectCheckDisp = -80
-let private fixedInternalLocalBytes = 72
+// The frame's own live GC root frame (the value ctx.GcRootSpillBase had right after
+// emitPushValueStackRootFrame pushed it), or 0. A throw that unwinds to a handler of
+// this frame skips the matching pop, so the frame's env and rooted locals would keep
+// the values they had before the call-out even though every collection since then
+// only rewrote the root frame. The catch restore stub copies them back from here.
+let private ownRootFrameDisp = -80
+let private effectCheckDisp = -88
+let private fixedInternalLocalBytes = 80
 
 let private alignAssertEnabledLazy =
     lazy (System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_ALIGN_ASSERT") = "1")
@@ -904,7 +941,7 @@ let private effectCheckEnabledLazy =
     lazy (System.Environment.GetEnvironmentVariable("JS_B4_EFFECT_CHECK") = "1")
 
 let private initialInternalLocalBytes () =
-    if effectCheckEnabledLazy.Value then 80 else fixedInternalLocalBytes
+    if effectCheckEnabledLazy.Value then 88 else fixedInternalLocalBytes
 
 /// JS_B4_STACK_CHECK=1: re-save the body RSP into the shadow slot at a
 /// legitimate inline RSP transition (prologue, try push/pop, catch entry).
@@ -1049,6 +1086,12 @@ let private emitLeaRipRel32Placeholder (buf: CodeBuffer) (dst: Reg) =
     buf.Emit([| rex; 0x8Duy; modrm; 0uy; 0uy; 0uy; 0uy |])
     buf.Position - 4
 
+let private callerBaselineFtTemp = "$b4$callerFt"
+
+/// Invariant I3 of docs/SUSPENSION-DESIGN.md: in a suspendable function every frame
+/// slot except the caller's FuncTable index is rooted, because the saved frame of an
+/// activation is exactly the GC root set. That includes the smi-valued loop temps
+/// that ordinary functions leave unrooted.
 let private localDisp (emitter: ThreadedEmitter) name =
     match emitter.Locals.TryGetValue name with
     | true, disp -> disp
@@ -1056,6 +1099,8 @@ let private localDisp (emitter: ThreadedEmitter) name =
         emitter.NextLocalDisp <- emitter.NextLocalDisp + 8
         let disp = -emitter.NextLocalDisp
         emitter.Locals.[name] <- disp
+        if emitter.Suspend.IsSome && name <> callerBaselineFtTemp && not (emitter.LocalRootDisps.Contains disp) then
+            emitter.LocalRootDisps.Add disp
         disp
 
 let private rootDispTableFor (rootDisps: int32 list) =
@@ -1087,8 +1132,6 @@ let private localRootDisp (emitter: ThreadedEmitter) name =
     let disp = localDisp emitter name
     markLocalRootDisp emitter disp
     disp
-
-let private callerBaselineFtTemp = "$b4$callerFt"
 
 let private emitEnterCurrentBaselineFtIdxInline (emitter: ThreadedEmitter) (ftIdx: int) =
     let callerFtDisp = localDisp emitter callerBaselineFtTemp
@@ -1184,6 +1227,7 @@ let private emitPushValueStackRootFrame (buf: CodeBuffer) consumedBytes =
     buf.Emit(X64.addImm32 Reg.RCX 16)
     buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.RCX)
     buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillCountDisp Reg.R10)
+    buf.Emit(movMemDisp32Reg Reg.RBP ownRootFrameDisp Reg.RCX)
 
     buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
     let valueLoopPos = buf.Position
@@ -1280,7 +1324,47 @@ let private emitPopValueStackRootFrame (buf: CodeBuffer) =
     let countDonePos = buf.Position
     patchRel32 buf (countDonePatch + 1) countDonePos
     buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillCountDisp Reg.RCX)
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(movMemDisp32Reg Reg.RBP ownRootFrameDisp Reg.RCX)
     buf.Emit(X64.addRegReg Reg.RSP Reg.R10)
+
+/// Catch-side counterpart of emitPopValueStackRootFrame. Runs with RBP = the frame
+/// that owns the handler, right after a throw unwound to it. If the frame was in a
+/// call-out when the throw happened its root frame was never popped: copy env and
+/// the rooted locals back from it (the collector kept that copy current) and forget
+/// it. The eval slots are not copied - the handler resets the eval stack. The root
+/// frame lies below RSP by now; it is read before anything is pushed over it.
+/// Preserves RAX (the exception).
+let private emitResyncFrameFromOwnRootFrame (buf: CodeBuffer) =
+    buf.Emit(movRegMemDisp32 Reg.RDX Reg.RBP ownRootFrameDisp)
+    buf.Emit(X64.testRegReg Reg.RDX Reg.RDX)
+    buf.Emit(X64.jeRel32 0)
+    let nonePatch = buf.Position - 4
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(movMemDisp32Reg Reg.RBP ownRootFrameDisp Reg.RCX)
+    // RDX = root frame base: [-16] eval count, [-8] local-root count, [+16...] slots.
+    buf.Emit(movRegMemDisp8 Reg.R8 Reg.RDX -16y)
+    buf.Emit(movRegMemDisp8 Reg.R10 Reg.RDX -8y)
+    buf.Emit(movReg32MemSibDisp8 Reg.RCX Reg.RDX Reg.R8 8 16y)
+    buf.Emit(movMemDisp32Reg32 Reg.RBP envFrameDisp Reg.RCX)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBP (int8 localRootTableDisp))
+    buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+    let loopPos = buf.Position
+    buf.Emit(X64.cmpRegReg Reg.R10 Reg.R9)
+    buf.Emit(X64.jleRel32 0)
+    let donePatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.RDI Reg.R8)
+    buf.Emit(X64.addImm32 Reg.RDI 1)
+    buf.Emit(X64.addRegReg Reg.RDI Reg.R9)
+    buf.Emit(movReg32MemSibDisp8 Reg.RCX Reg.RDX Reg.RDI 8 16y)
+    buf.Emit(movsxdRegMemSibDisp8 Reg.R11 Reg.RSI Reg.R9 4 0y)
+    buf.Emit(movMemSibDisp8Reg32 Reg.RBP Reg.R11 1 0y Reg.RCX)
+    buf.Emit(X64.addImm32 Reg.R9 1)
+    let backPatch = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    patchRel32 buf (backPatch + 1) loopPos
+    patchRel32 buf donePatch buf.Position
+    patchRel32 buf nonePatch buf.Position
 
 let rec private exprRefs (expr: Expr) =
     seq {
@@ -2459,7 +2543,8 @@ let rec private exprValueStackSlots (expr: Expr) =
     | EYieldStar(_, inner) ->
         exprValueStackSlots inner
     | EYield(_, inner) ->
-        inner |> Option.map exprValueStackSlots |> Option.defaultValue 1
+        // The suspend passes (activation, site, operand) to the save builtin on the eval stack.
+        3 + (inner |> Option.map exprValueStackSlots |> Option.defaultValue 1)
     | EBinary((Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce), a, b) ->
         max (exprValueStackSlots a) (exprValueStackSlots b)
     | EBinary(_, a, b)
@@ -2733,6 +2818,7 @@ let resetProcessLocalCachesForTesting () =
     wordTypeofAddr <- 0L
     wordPushNumberAddr <- 0L
     wordForceMinorGcAddr <- 0L
+    wordRestoreSuspendFrameAddr <- 0L
     wordObjectGetOwnPropertyDescriptorAddr <- 0L
 
 let builtinCall4WordAddressForTesting () =
@@ -3726,6 +3812,74 @@ let private compileForceMinorGcWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileForceMinorGcWord" buf
+
+/// Byte offset of slot `slot` of an activation (a small JS array) from its absolute address.
+let private coroSlotDisp (slot: int64) =
+    int32 (Js.QuoteLang.TypedPtr.Offsets.ArrayData + slot * 4L)
+
+/// b4_restore_frame (docs/SUSPENSION-DESIGN.md): the inverse of `coro_save_frame`.
+/// In: RAX = the saved frame array `[evalCount, eval..., env, localRoot...]`
+/// (compressed ref), R13 = the value-stack base of a frame whose prologue has run.
+/// Out: the eval slots are back on the value stack with R13 past them, env and every
+/// rooted local hold the saved values. Nothing here allocates.
+/// Invariant I5 is checked unconditionally: the array must be a small array of
+/// exactly evalCount + 2 + rootCount elements for this frame's root table, else ud2.
+let private compileRestoreSuspendFrameWord (jit: JitCompiler) =
+    let buf = CodeBuffer()
+    let dataDisp = int8 Js.QuoteLang.TypedPtr.Offsets.ArrayData
+    let firstSlotDisp = int8 (Js.QuoteLang.TypedPtr.Offsets.ArrayData + 4L)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    buf.Emit(movReg32MemDisp8 Reg.RCX Reg.RAX dataDisp)        // frame[0] = smi evalCount
+    buf.Emit(X64.shrImm Reg.RCX 3)
+    buf.Emit(movRegMemDisp8 Reg.R10 Reg.RBP (int8 localRootCountDisp))
+    buf.Emit(movReg32MemDisp8 Reg.RDX Reg.RAX 0y)              // header: length in bits 16-31
+    buf.Emit(X64.shrImm Reg.RDX 16)
+    buf.Emit(X64.movRegReg Reg.R9 Reg.RCX)
+    buf.Emit(X64.addRegReg Reg.R9 Reg.R10)
+    buf.Emit(X64.addImm32 Reg.R9 2)
+    buf.Emit(X64.cmpRegReg Reg.RDX Reg.R9)
+    buf.Emit([| 0x74uy; 0x02uy |])  // je +2
+    buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+
+    buf.Emit(movRegMemDisp8 Reg.R11 Reg.RBP (int8 valueStackBaseDisp))
+    buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+    let evalLoopPos = buf.Position
+    buf.Emit(X64.cmpRegReg Reg.RCX Reg.R9)
+    buf.Emit(X64.jleRel32 0)
+    let evalDonePatch = buf.Position - 4
+    buf.Emit(movReg32MemSibDisp8 Reg.RDX Reg.RAX Reg.R9 4 firstSlotDisp)
+    buf.Emit(movMemSibDisp8Reg Reg.R11 Reg.R9 8 0y Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.R9 1)
+    let evalBackPatch = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    patchRel32 buf (evalBackPatch + 1) evalLoopPos
+    patchRel32 buf evalDonePatch buf.Position
+    buf.Emit(X64.movRegReg Reg.R13 Reg.RCX)
+    buf.Emit(X64.shlImm Reg.R13 3)
+    buf.Emit(X64.addRegReg Reg.R13 Reg.R11)
+
+    buf.Emit(movReg32MemSibDisp8 Reg.RDX Reg.RAX Reg.RCX 4 firstSlotDisp)   // env
+    buf.Emit(movMemDisp32Reg Reg.RBP envFrameDisp Reg.RDX)
+
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.RBP (int8 localRootTableDisp))
+    buf.Emit(X64.xorRegReg Reg.R9 Reg.R9)
+    let localLoopPos = buf.Position
+    buf.Emit(X64.cmpRegReg Reg.R10 Reg.R9)
+    buf.Emit(X64.jleRel32 0)
+    let localDonePatch = buf.Position - 4
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RCX)
+    buf.Emit(X64.addImm32 Reg.RDI 1)
+    buf.Emit(X64.addRegReg Reg.RDI Reg.R9)
+    buf.Emit(movReg32MemSibDisp8 Reg.RDX Reg.RAX Reg.RDI 4 firstSlotDisp)
+    buf.Emit(movsxdRegMemSibDisp8 Reg.R8 Reg.RSI Reg.R9 4 0y)
+    buf.Emit(movMemSibDisp8Reg Reg.RBP Reg.R8 1 0y Reg.RDX)
+    buf.Emit(X64.addImm32 Reg.R9 1)
+    let localBackPatch = buf.Position
+    buf.Emit(X64.jmpRel32 0)
+    patchRel32 buf (localBackPatch + 1) localLoopPos
+    patchRel32 buf localDonePatch buf.Position
+    buf.Emit(X64.ret())
+    writePerfMappedBuffer jit "b4_compileRestoreSuspendFrameWord" buf
 
 let private emitBuiltinCall1Rax (emitter: ThreadedEmitter) (addr: int64) =
     emitThreadedCall emitter (getBuiltinCall1RaxWord emitter.Jit)
@@ -8758,6 +8912,10 @@ let private getForceMinorGcWord jit =
     if wordForceMinorGcAddr = 0L then wordForceMinorGcAddr <- compileForceMinorGcWord jit
     wordForceMinorGcAddr
 
+let private getRestoreSuspendFrameWord jit =
+    if wordRestoreSuspendFrameAddr = 0L then wordRestoreSuspendFrameAddr <- compileRestoreSuspendFrameWord jit
+    wordRestoreSuspendFrameAddr
+
 let private getSemanticObjectWord jit =
     if wordSemanticObjectAddr = 0L then wordSemanticObjectAddr <- compileCreateObjectWord jit
     wordSemanticObjectAddr
@@ -8986,6 +9144,29 @@ let private emitInitializeRootMetadata emitter =
     emitter.LocalRootCountPatches.Add(emitter.Buffer.Position - 8)
     emitter.Buffer.Emit(movMemDisp8Reg Reg.RBP (int8 localRootCountDisp) Reg.RAX)
 
+    emitter.Buffer.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP ownRootFrameDisp Reg.RCX)
+
+    // Every rooted frame slot is copied into each GC root frame of this function
+    // (and into a suspended activation's saved frame) whether or not the path that
+    // reached the call-out wrote it: compiler temps such as the finally completion
+    // record are written on some paths only. Give them all a defined value before
+    // the first call-out, so the collector never scans a stale stack word.
+    // RAX = root count, patched together with the table.
+    emitter.Buffer.Emit(movRegMemDisp8 Reg.R11 Reg.RBP (int8 localRootTableDisp))
+    emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+    let initLoopPos = emitter.Buffer.Position
+    emitter.Buffer.Emit(X64.testRegReg Reg.RAX Reg.RAX)
+    emitter.Buffer.Emit(X64.jeRel32 0)
+    let initDonePatch = emitter.Buffer.Position - 4
+    emitter.Buffer.Emit(X64.subImm32 Reg.RAX 1)
+    emitter.Buffer.Emit(movsxdRegMemSibDisp8 Reg.RCX Reg.R11 Reg.RAX 4 0y)
+    emitter.Buffer.Emit(movMemSibDisp8Reg Reg.RBP Reg.RCX 1 0y Reg.RDX)
+    let initBackPatch = emitter.Buffer.Position
+    emitter.Buffer.Emit(X64.jmpRel32 0)
+    patchRel32 emitter.Buffer (initBackPatch + 1) initLoopPos
+    patchRel32 emitter.Buffer initDonePatch emitter.Buffer.Position
+
 let private emitReleaseStackFrame emitter =
     emitter.Buffer.Emit(X64.addImm32 Reg.RSP 0)
     emitter.StackSizePatches.Add(emitter.Buffer.Position - 4)
@@ -9007,6 +9188,18 @@ let private patchStackFrameSize emitter =
     let localRootTable =
         if localRootCount = 0 then nativeint 0
         else rootDispTableFor localRootDisps
+    if emitter.Suspend.IsSome then
+        // Invariant I3: the saved frame of an activation is the GC root set, so a
+        // frame slot outside it would silently not survive a suspension.
+        for kv in emitter.Locals do
+            if kv.Key <> callerBaselineFtTemp && not (emitter.LocalRootDisps.Contains kv.Value) then
+                failwithf "B4 suspend invariant I3: frame slot %s of %s is not rooted" kv.Key emitter.FunctionName
+        // Invariant I6: nothing reads the caller-pushed argument area after site 0.
+        if not (Set.isEmpty emitter.RestFrameReadNames) then
+            failwithf "B4 suspend invariant I6: rest frame reads in suspendable function %s" emitter.FunctionName
+        // The saved frame must stay a small array (b4_restore_frame reads that layout).
+        if localRootCount + emitter.ValueStackSlots * 4 + 64 >= 0xFFFF then
+            failwithf "B4 suspend: frame of %s is too large to save (%d rooted slots)" emitter.FunctionName localRootCount
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FRAME") = "1" then
         eprintfn
             "[b4-frame] fn=%s localsBytes=%d localRoots=%d valueSlots=%d frameBytes=%d patches=%d"
@@ -9434,6 +9627,15 @@ let private emitArrayGetToStackInline emitter iterTemp idxTemp =
     emitter.Buffer.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RDX Reg.RAX 4 8y)
     emitPushExistingRaxCachedFromK0 emitter
 
+/// Header of a baseline env object: `[header][parent env][slot 0]...`.
+/// Heap tag 2 with magic 0x43 (ordinary objects are tag 2 / magic 0x42 and keep a
+/// shape id at +4): the collector recognises the combination and traces the parent
+/// link at +4 together with the value slots. With the object magic the parent link
+/// was never traced or updated - it only kept resolving through from-space
+/// forwarding markers until that memory was reused.
+let private b4EnvHeaderBits (objectSlots: int) =
+    2L ||| (0x43L <<< 8) ||| (int64 objectSlots <<< 16)
+
 let private emitAllocateEnvInline emitter =
     let slotCount = emitter.Layout.EnvSlots.Count
     if slotCount > 0 then
@@ -9441,7 +9643,7 @@ let private emitAllocateEnvInline emitter =
         let objectSize = align8 (8 + slotCount * 4)
         emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R12)
         emitter.Buffer.Emit(subRegReg Reg.RAX Reg.R14)
-        emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 (2L ||| (0x42L <<< 8) ||| (int64 objectSlots <<< 16))))
+        emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 (b4EnvHeaderBits objectSlots)))
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 0 Reg.RCX)
         emitter.Buffer.Emit(movRegMemDisp32 Reg.RCX Reg.RBP envFrameDisp)
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 4 Reg.RCX)
@@ -9464,7 +9666,7 @@ let private emitCloneEnvInline emitter =
         emitter.Buffer.Emit(X64.addRegReg Reg.R11 Reg.R14)
         emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R12)
         emitter.Buffer.Emit(subRegReg Reg.RAX Reg.R14)
-        emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 (2L ||| (0x42L <<< 8) ||| (int64 objectSlots <<< 16))))
+        emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 (b4EnvHeaderBits objectSlots)))
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 0 Reg.RCX)
         emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 4)
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 4 Reg.RCX)
@@ -9607,6 +9809,7 @@ let private emitB4CatchRestoreStub (buf: CodeBuffer) =
     buf.Emit(movRegMemDisp8 Reg.R13 Reg.RSP 32y)
     buf.Emit(movRegMemDisp8 Reg.R14 Reg.RSP 40y)
     buf.Emit(movRegMemDisp8 Reg.R15 Reg.RSP 48y)
+    emitResyncFrameFromOwnRootFrame buf
     buf.Emit(movRegMemDisp8 Reg.R8 Reg.RSP 56y)
     buf.Emit(X64.xorRegReg Reg.RDX Reg.RDX)
     buf.Emit(movMemDisp32Reg Reg.R14 exceptionValueDisp Reg.RDX)
@@ -9989,6 +10192,185 @@ let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineO
         emitBuiltinCall4RdiRsiRdxRcx emitter (getBuiltinAddr "linearity_closure_create_env")
         emitStoreRaxToTempInline emitter closureTemp
 
+// ---------------------------------------------------------------------------
+// Suspension (docs/SUSPENSION-DESIGN.md, stage S2)
+// ---------------------------------------------------------------------------
+
+module CoroLayout = Js.QuoteLang.CoroutineLayout
+
+/// The activation of the running frame. A rooted frame temp, so every saved frame
+/// carries it and a resumed frame gets it back with the rest of the locals.
+let private coroActTemp = "$b4$coro_act"
+/// `this` and the callee, captured at the top of the normal entry: the caller-pushed
+/// copies at [rbp+16] / [rbp+32] are not GC roots, these temps are.
+let private coroThisTemp = "$b4$coro_this"
+let private coroCalleeTemp = "$b4$coro_callee"
+let private coroFunctionTemp = "$b4$coro_fn"
+
+/// JS_B4_SUSPEND_GC_STRESS=1: force a minor collection at every suspend (after the
+/// frame is saved, before the frame is left) and at every resume (after the frame
+/// is restored, before the resume request is delivered).
+let private suspendGcStressLazy =
+    lazy (System.Environment.GetEnvironmentVariable("JS_B4_SUSPEND_GC_STRESS") = "1")
+
+let private runtimeContextSlotDisp (slot: int64) =
+    int32 (Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L - int64 contextSize)
+
+/// Push an intrinsic kept in a runtime-context heap slot. The slot is a GC root and
+/// is not reachable from page code, so this is not a name lookup.
+let private emitPushRuntimeContextSlotInline (emitter: ThreadedEmitter) (slot: int64) =
+    emitFlushStackCache emitter
+    emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 (runtimeContextSlotDisp slot))
+    emitPushRaxMemoryInline emitter
+
+let private emitForceMinorGcForStress (jit: JitCompiler) (emitter: ThreadedEmitter) =
+    if suspendGcStressLazy.Value then
+        emitThreadedCall emitter (getForceMinorGcWord jit)
+        emitDropInline emitter
+
+/// Invariant I2 under JS_B4_STACK_CHECK=1: at a suspend the stack cache is flushed
+/// and the only thing on the native stack below the value-stack base is the live
+/// handler records, 64 bytes each. ud2 on violation.
+let private emitSuspendInvariantCheck (emitter: ThreadedEmitter) =
+    if emitter.StackCacheDepth <> 0 then
+        failwithf "B4 suspend invariant I2: stack cache depth %d at a suspend in %s" emitter.StackCacheDepth emitter.FunctionName
+    if stackCheckEnabledLazy.Value then
+        emitter.Buffer.Emit(X64.movRegReg Reg.R11 Reg.RSP)
+        emitter.Buffer.Emit(X64.addImm32 Reg.R11 (64 * emitter.ActiveExceptionHandlers))
+        emitter.Buffer.Emit(movRegMemDisp8 Reg.R9 Reg.RBP (int8 valueStackBaseDisp))
+        emitter.Buffer.Emit(X64.cmpRegReg Reg.R11 Reg.R9)
+        emitter.Buffer.Emit([| 0x74uy; 0x02uy |])  // je +2
+        emitter.Buffer.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+
+/// The frame prologue shared by the normal entry and the resume entry.
+let private emitFramePrologue (emitter: ThreadedEmitter) (funcIdx: int) =
+    emitter.Buffer.Emit(X64.push Reg.RBP)
+    emitter.Buffer.Emit(X64.movRegReg Reg.RBP Reg.RSP)
+    emitter.Buffer.Emit(X64.push Reg.R12)
+    emitter.Buffer.Emit(X64.push Reg.R13)
+    emitter.Buffer.Emit(X64.push Reg.R14)
+    emitter.Buffer.Emit(X64.push Reg.R15)
+    emitReserveStackFrame emitter
+    emitEnterCurrentBaselineFtIdxInline emitter funcIdx
+    emitInitializeRootMetadata emitter
+    emitter.Buffer.Emit(X64.movRegReg Reg.R13 Reg.RSP)
+
+/// Everything of a suspendable function that lives after its epilogue: the
+/// outermost handler, the resume entry, one resume stub per site and the dispatch
+/// table. Returns the code offset of the resume entry.
+///
+/// Outermost handler. The body of a suspendable function only ever runs in a frame
+/// entered through the resume entry, and every such frame has this handler below
+/// all others. An exception that leaves the body lands here, the activation is
+/// marked completed, and the exception continues to the caller's handlers. (The
+/// design has the driver do this around a protected call; `fn_apply_protected`
+/// zeroes the handler chain and an uncaught throw then *returns into the thrower*,
+/// so the mark has to be made on the unwinding path itself.)
+///
+/// Resume entry: frame prologue only - no parameter binding, no `this`
+/// substitution, no env allocation; all of that is in the saved frame. Argument 0
+/// is the activation. Reads `state`, traps unless it is a site of this function
+/// (I4), marks the activation executing and jumps through the table.
+///
+/// Resume stub k: re-push one handler record per record that was live at site k,
+/// outermost first (R13 is at the value-stack base, as at every `try` entry),
+/// restore the saved frame, continue at the site.
+let private emitSuspendTail
+    (jit: JitCompiler)
+    (emitter: ThreadedEmitter)
+    (suspend: SuspendState)
+    (funcIdx: int)
+    (baseHandler: HandlerRecordInfo)
+    (epiloguePos: int) =
+    let buf = emitter.Buffer
+    // -- outermost handler
+    baseHandler.RestoreStubPos <- buf.Position
+    emitB4CatchRestoreStub buf
+    baseHandler.TargetPos <- buf.Position
+    buf.Emit(X64.addImm32 Reg.RSP 64)
+    emitRspCheckSave buf
+    emitValueStackAtBaseCheck buf
+    emitter.StackCacheDepth <- 0
+    emitPushRaxMemoryInline emitter
+    emitLoadTempToRegInline emitter coroActTemp Reg.RCX
+    buf.Emit(X64.addRegReg Reg.RCX Reg.R14)
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (uint32 (Js.Value.Tagged.mkSmi (int CoroLayout.stateCompleted)))))
+    buf.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.state) Reg.RDX)
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.frame) Reg.RDX)
+    buf.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.resumeValue) Reg.RDX)
+    emitThreadedCall emitter (getSemanticThrowWord jit)
+    emitI32 emitter 0
+    // Reached only when no handler exists on this call path: the throw word left
+    // the exception pending in the context and returned. Return like any function.
+    emitPushUndefinedInline emitter
+    emitFlushStackCache emitter
+    let toEpilogue = emitJumpInline emitter
+    patchRel32FromAfterOperand emitter toEpilogue epiloguePos
+
+    // -- resume entry
+    let resumeEntryPos = buf.Position
+    emitFramePrologue emitter funcIdx
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP 40)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RAX (coroSlotDisp CoroLayout.state))
+    // I4: state must be a smi k with 0 <= k < siteCount.
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RCX)
+    buf.Emit(andImm32 Reg.RDX 7)
+    buf.Emit(X64.cmpImm32 Reg.RDX 1)
+    buf.Emit([| 0x74uy; 0x02uy |])  // je +2
+    buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+    buf.Emit(X64.shrImm Reg.RCX 3)
+    buf.Emit(X64.cmpImm32 Reg.RCX suspend.Sites.Count)
+    buf.Emit([| 0x72uy; 0x02uy |])  // jb +2
+    buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (uint32 (Js.Value.Tagged.mkSmi (int CoroLayout.stateExecuting)))))
+    buf.Emit(movMemDisp32Reg32 Reg.RAX (coroSlotDisp CoroLayout.state) Reg.RDX)
+    let tablePatch = emitLeaRipRel32Placeholder buf Reg.R11
+    buf.Emit(movsxdRegMemSibDisp8 Reg.RCX Reg.R11 Reg.RCX 4 0y)
+    buf.Emit(X64.addRegReg Reg.R11 Reg.RCX)
+    buf.Emit(jmpReg Reg.R11)
+
+    // -- resume stubs
+    let stubPositions =
+        suspend.Sites
+        |> Seq.map (fun site ->
+            let stubPos = buf.Position
+            for handler in site.Handlers do
+                if handler.RestoreStubPos < 0 || handler.TargetPos < 0 || site.ResumePos < 0 then
+                    failwithf "B4 suspend: unresolved resume position in %s" emitter.FunctionName
+                let stubPatch, targetPatch = emitPushExceptionHandlerInline emitter
+                patchRel32 buf stubPatch handler.RestoreStubPos
+                patchRel32 buf targetPatch handler.TargetPos
+            buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP 40)
+            buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+            buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX (coroSlotDisp CoroLayout.frame))
+            emitThreadedCallUnchecked emitter (getRestoreSuspendFrameWord jit)
+            if stackCheckEnabledLazy.Value then
+                // I5: the handler chain head is the innermost record just pushed,
+                // and the native stack holds exactly the re-pushed records.
+                buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 exceptionHandlerChainDisp)
+                buf.Emit(X64.cmpRegReg Reg.R11 Reg.RSP)
+                buf.Emit([| 0x74uy; 0x02uy |])  // je +2
+                buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+                buf.Emit(X64.movRegReg Reg.R11 Reg.RSP)
+                buf.Emit(X64.addImm32 Reg.R11 (64 * site.Handlers.Length))
+                buf.Emit(movRegMemDisp8 Reg.R9 Reg.RBP (int8 valueStackBaseDisp))
+                buf.Emit(X64.cmpRegReg Reg.R11 Reg.R9)
+                buf.Emit([| 0x74uy; 0x02uy |])  // je +2
+                buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+            buf.Emit(X64.jmpRel32 0)
+            patchRel32 buf (buf.Position - 4) site.ResumePos
+            stubPos)
+        |> Seq.toArray
+
+    // -- dispatch table: rel32 from the table to each stub
+    let tablePos = buf.Position
+    patchRel32 buf tablePatch tablePos
+    for stubPos in stubPositions do
+        buf.Emit(BitConverter.GetBytes(int32 (stubPos - tablePos)))
+    resumeEntryPos
+
 /// `siteId` is the identity stamped on the JsIR EAwait node. The OSR point is
 /// registered under that id and takes its frame layout from that id's canonical
 /// safepoint — the baseline never re-derives which await this is.
@@ -10126,7 +10508,18 @@ and private compileFunctionBodyIntoSlot
     (activationLazy: bool) =
     let profileEnabled = profile.IsSome
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
-    let restFrameReadNames = computeRestFrameReadNames fn
+    // A generator is suspendable: one code blob, a normal entry and a resume entry
+    // (its own FuncTable slot), a frame that can be saved into an activation.
+    let suspend =
+        if fn.Kind = Generator then
+            Some { ResumeFuncIdx = Js.Runtime.FuncTable.allocSlot(); Sites = ResizeArray(); HandlerStack = [] }
+        else
+            None
+    // The start site and the generator-function wiring use a few eval slots themselves.
+    let valueStackSlots = if suspend.IsSome then max 8 valueStackSlots else valueStackSlots
+    // I6: a resumed frame has no caller-pushed arguments, so a suspendable function
+    // never reads the rest parameter from the frame; it is always materialised.
+    let restFrameReadNames = if suspend.IsSome then Set.empty else computeRestFrameReadNames fn
     let materializeRestParameter =
         match fn.RestParameter with
         | Some _ ->
@@ -10146,6 +10539,7 @@ and private compileFunctionBodyIntoSlot
         SnapshotCaptures = referenceOrderedCaptureNames layout fn.Body
         RestFrameReadNames = restFrameReadNames
         IsAsyncFunction = fn.Kind = Async
+        Suspend = suspend
         OnFunctionCompiled = onFunctionCompiled
         ShapeRegistry = shapeRegistry
         SyncShapeTable = syncShapeTable
@@ -10215,16 +10609,7 @@ and private compileFunctionBodyIntoSlot
         emitter.Buffer.Emit([| 0x74uy; 0x01uy |])
         // int3
         emitter.Buffer.Emit([| 0xCCuy |])
-    emitter.Buffer.Emit(X64.push Reg.RBP)
-    emitter.Buffer.Emit(X64.movRegReg Reg.RBP Reg.RSP)
-    emitter.Buffer.Emit(X64.push Reg.R12)
-    emitter.Buffer.Emit(X64.push Reg.R13)
-    emitter.Buffer.Emit(X64.push Reg.R14)
-    emitter.Buffer.Emit(X64.push Reg.R15)
-    emitReserveStackFrame emitter
-    emitEnterCurrentBaselineFtIdxInline emitter funcIdx
-    emitInitializeRootMetadata emitter
-    emitter.Buffer.Emit(X64.movRegReg Reg.R13 Reg.RSP)
+    emitFramePrologue emitter funcIdx
 
     if not fn.IsStrict then
         emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 16y)
@@ -10241,6 +10626,13 @@ and private compileFunctionBodyIntoSlot
         emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
         emitter.Buffer.Emit(movMemDisp8Reg Reg.RBP 16y Reg.RAX)
         patchRel32FromAfterOperand emitter keepThisPatch emitter.Buffer.Position
+
+    if suspend.IsSome then
+        // Nothing has allocated yet: the caller-pushed `this` and callee are current.
+        emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP 16)
+        emitStoreRaxToTempInline emitter coroThisTemp
+        emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP 32)
+        emitStoreRaxToTempInline emitter coroCalleeTemp
 
     emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 32y)
     emitter.Buffer.Emit(X64.addRegReg Reg.RAX Reg.R14)
@@ -10291,12 +10683,26 @@ and private compileFunctionBodyIntoSlot
             emitStoreLocalAndDropInline jit emitter name
             emitTraceHoistIfNeeded emitter "after" name childIndex
 
+    // Suspendable: the normal entry ends at site 0. From here on the code runs only
+    // in frames entered through the resume entry, under the outermost handler.
+    let suspendBaseHandler = { RestoreStubPos = -1; TargetPos = -1 }
+    suspend
+    |> Option.iter (fun state ->
+        emitSuspendStartSite jit emitter state
+        // The start site belongs to the resumed body: it resumes under the handler too.
+        state.Sites.[0] <- { state.Sites.[0] with Handlers = [ suspendBaseHandler ] }
+        state.HandlerStack <- [ suspendBaseHandler ]
+        emitter.ActiveExceptionHandlers <- 1)
+
     for stmt in fn.Body do
         emitStmt jit emitter stmt
     emitPushUndefinedInline emitter
     if emitter.IsAsyncFunction then
         emitResolveAsyncWithTopValue jit emitter
     emitFlushStackCache emitter
+    if suspend.IsSome then
+        emitPopActiveExceptionHandlersInline emitter
+        emitter.ActiveExceptionHandlers <- 0
     let epiloguePos = emitter.Buffer.Position
     for patch in emitter.ReturnPatches do
         patchRel32FromAfterOperand emitter patch epiloguePos
@@ -10310,6 +10716,8 @@ and private compileFunctionBodyIntoSlot
     emitter.Buffer.Emit(X64.pop Reg.R12)
     emitter.Buffer.Emit(X64.pop Reg.RBP)
     emitter.Buffer.Emit(X64.ret())
+    let resumeEntryPos =
+        suspend |> Option.map (fun state -> emitSuspendTail jit emitter state funcIdx suspendBaseHandler epiloguePos)
     patchStackFrameSize emitter
     let code = emitter.Buffer.ToArray()
     let patches = List.ofSeq emitter.Patches @ addrPatchesOfBuffer emitter.Buffer
@@ -10323,6 +10731,9 @@ and private compileFunctionBodyIntoSlot
         p.NestedFunctionCount <- p.NestedFunctionCount + 1
         p.NestedFunctionBytes <- p.NestedFunctionBytes + code.Length
         p.NestedFunctionWriteTicks <- p.NestedFunctionWriteTicks + writeTicks)
+    match suspend, resumeEntryPos with
+    | Some state, Some pos -> Js.Runtime.FuncTable.patch state.ResumeFuncIdx (addr + int64 pos)
+    | _ -> ()
     if activationLazy && baselineV4ActivationStubsEnabled() then
         let stubAddr = compileActivationStub jit funcIdx addr
         Js.Runtime.FuncTable.patch funcIdx stubAddr
@@ -10392,6 +10803,14 @@ and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEm
         |> Option.map getInternedStringBits
         |> Option.defaultValue (int64 Js.Value.Tagged.jsUndefined)
     emitPushFunctionObjectInline emitter funcIdx nameBits
+    if fn.Kind = Generator then
+        // coroInitFunction(fn) returns fn with [[Prototype]] %GeneratorFunction.prototype%
+        // and a fresh `prototype` object inheriting from %GeneratorPrototype%.
+        emitStoreTopToTempInline emitter coroFunctionTemp
+        emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.coroInitFunction
+        emitPushUndefinedInline emitter
+        emitPushTempInline emitter coroFunctionTemp
+        emitCallFromStackInline emitter 1 Plain (ELiteral LUndefined)
 
 and private emitFunctionExpressionObject (jit: JitCompiler) (emitter: ThreadedEmitter) (fn: FuncDef) (activationLazy: bool) =
     let childLayout = childLayoutForFunction emitter fn emitter.NextChildIndex
@@ -10443,6 +10862,90 @@ and private emitReturnTopValue (jit: JitCompiler) (emitter: ThreadedEmitter) =
             emitResolveAsyncWithTopValue jit emitter
         emitPopActiveExceptionHandlersInline emitter
         emitter.ReturnPatches.Add(emitJumpInline emitter)
+
+/// Site 0 of a suspendable function, at the end of the normal entry: parameters are
+/// bound and declarations hoisted, the body has not run. Create the activation, save
+/// the frame, and return what the runtime makes of it (the generator object). The
+/// body that follows is only ever entered through the resume entry.
+and private emitSuspendStartSite (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) =
+    let site = { Handlers = List.rev suspend.HandlerStack; ResumePos = -1 }
+    suspend.Sites.Add site
+    emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.coroCreate
+    emitPushUndefinedInline emitter
+    emitPushTempInline emitter coroThisTemp
+    emitPushTempInline emitter coroCalleeTemp
+    emitPushFunctionObjectInline emitter suspend.ResumeFuncIdx (int64 Js.Value.Tagged.jsUndefined)
+    emitCallFromStackInline emitter 3 Plain (ELiteral LUndefined)
+    emitStoreTopToTempInline emitter coroActTemp
+    emitFlushStackCache emitter
+    emitLoadTempToRegInline emitter coroActTemp Reg.RDI
+    emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi 0)))
+    emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
+    emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "coro_save_frame")
+    emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.coroStart
+    emitPushUndefinedInline emitter
+    emitPushTempInline emitter coroActTemp
+    emitCallFromStackInline emitter 1 Plain (ELiteral LUndefined)
+    emitForceMinorGcForStress jit emitter
+    // No handler is live in the normal-entry frame.
+    emitter.ReturnPatches.Add(emitJumpInline emitter)
+    site.ResumePos <- emitter.Buffer.Position
+    emitter.StackCacheDepth <- 0
+    // The value sent by the first resume is dropped; throw/return on a start-suspended
+    // activation never reach the body (the driver completes it without resuming).
+    emitForceMinorGcForStress jit emitter
+
+/// A yield: the operand is on top of the eval stack. Save the frame (eval stack
+/// below the operand, env, rooted locals), leave the frame returning the operand,
+/// and - at the resume point - deliver the resume request as the value of the
+/// yield expression.
+and private emitSuspendYield (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) =
+    let siteIndex = suspend.Sites.Count
+    let site = { Handlers = List.rev suspend.HandlerStack; ResumePos = -1 }
+    suspend.Sites.Add site
+    emitFlushStackCache emitter
+    emitSuspendInvariantCheck emitter
+    emitter.Buffer.Emit(X64.subImm32 Reg.R13 8)
+    emitter.Buffer.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
+    emitLoadTempToRegInline emitter coroActTemp Reg.RDI
+    emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi siteIndex)))
+    emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "coro_save_frame")
+    emitPushRaxMemoryInline emitter
+    emitForceMinorGcForStress jit emitter
+    emitPopActiveExceptionHandlersInline emitter
+    emitter.ReturnPatches.Add(emitJumpInline emitter)
+
+    // Resume point: the stub restored the frame, the eval stack is what it was
+    // under the operand, the handler records are back.
+    site.ResumePos <- emitter.Buffer.Position
+    emitter.StackCacheDepth <- 0
+    emitForceMinorGcForStress jit emitter
+    emitLoadTempToRegInline emitter coroActTemp Reg.RAX
+    emitter.Buffer.Emit(X64.addRegReg Reg.RAX Reg.R14)
+    emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RCX Reg.RAX (coroSlotDisp CoroLayout.resumeMode))
+    emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.RAX (coroSlotDisp CoroLayout.resumeValue))
+    emitPushRaxMemoryInline emitter
+    // Next: the sent value is the value of the yield expression.
+    emitter.Buffer.Emit(X64.cmpImm32 Reg.RCX (int32 (Js.Value.Tagged.mkSmi (int CoroLayout.modeNext))))
+    emitter.Buffer.Emit(X64.jeRel32 0)
+    let nextPatch = emitter.Buffer.Position - 4
+    emitter.Buffer.Emit(X64.cmpImm32 Reg.RCX (int32 (Js.Value.Tagged.mkSmi (int CoroLayout.modeThrow))))
+    emitter.Buffer.Emit(X64.jneRel32 0)
+    let returnPatch = emitter.Buffer.Position - 4
+    // Throw: raise it here, so the re-pushed handlers run the generator's own
+    // catch/finally. The outermost handler always exists, so this does not return.
+    emitThreadedCall emitter (getSemanticThrowWord jit)
+    emitI32 emitter 0
+    emitter.Buffer.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
+    // Return: the same completion a `return` statement at this position produces;
+    // whatever else the expression had on the eval stack is abandoned first.
+    patchRel32 emitter.Buffer returnPatch emitter.Buffer.Position
+    emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.R13 -8y)
+    emitter.Buffer.Emit(movRegMemDisp8 Reg.R13 Reg.RBP (int8 valueStackBaseDisp))
+    emitPushRaxMemoryInline emitter
+    emitReturnTopValue jit emitter
+    emitter.StackCacheDepth <- 0
+    patchRel32 emitter.Buffer nextPatch emitter.Buffer.Position
 
 and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
     match emitter.EmitStats with
@@ -10801,13 +11304,16 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         emitI32 emitter 0
     | EAwait(siteId, inner) ->
         emitAwaitOsrInline jit emitter siteId inner
-    | EYield(_, Some inner) ->
-        emitExpr jit emitter inner
+    | EYield(_, operand) ->
+        match operand with
+        | Some inner -> emitExpr jit emitter inner
+        | None -> emitPushUndefinedInline emitter
+        // Outside a suspendable function (which the parser does not produce) a
+        // yield is just its operand, as before.
+        emitter.Suspend |> Option.iter (emitSuspendYield jit emitter)
     | ETypeOf inner ->
         emitTypeofOperandValue jit emitter inner
         emitThreadedCall emitter (getTypeofWord jit)
-    | EYield(_, None) ->
-        emitPushUndefinedInline emitter
     | EInstanceOf(a, b) ->
         emitExpr jit emitter a
         emitExpr jit emitter b
@@ -10987,8 +11493,19 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         let outerDepth = emitter.ActiveExceptionHandlers
         let outerFinallyStack = emitter.FinallyStack
         let scope = finallyBody |> Option.map (fun _ -> makeFinallyScope emitter)
+        // In a suspendable function a resume stub re-pushes every handler record that
+        // is live at its site: keep the live records' code positions on a stack that
+        // mirrors ActiveExceptionHandlers.
+        let outerHandlerStack = emitter.Suspend |> Option.map (fun suspend -> suspend.HandlerStack)
+        let setLiveHandlers (live: HandlerRecordInfo list) =
+            match emitter.Suspend, outerHandlerStack with
+            | Some suspend, Some outer -> suspend.HandlerStack <- live @ outer
+            | _ -> ()
+        let tryHandlerInfo = { RestoreStubPos = -1; TargetPos = -1 }
+        let catchHandlerInfo = { RestoreStubPos = -1; TargetPos = -1 }
         let restoreStubPatch, catchTargetPatch = emitPushExceptionHandlerInline emitter
         emitter.ActiveExceptionHandlers <- outerDepth + 1
+        setLiveHandlers [ tryHandlerInfo ]
         scope |> Option.iter (fun s -> emitter.FinallyStack <- s :: outerFinallyStack)
         for stmt in body do emitStmt jit emitter stmt
         // Normal completion of the try body.
@@ -11001,14 +11518,18 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
                 emitPopExceptionHandlerInline emitter
                 Some(emitJumpInline emitter)
         emitter.ActiveExceptionHandlers <- outerDepth
+        setLiveHandlers []
         let restoreStubPos = emitter.Buffer.Position
         patchRel32 emitter.Buffer restoreStubPatch restoreStubPos
+        tryHandlerInfo.RestoreStubPos <- restoreStubPos
+        catchHandlerInfo.RestoreStubPos <- restoreStubPos
         emitB4CatchRestoreStub emitter.Buffer
         // Landing of a handler of this try: the throw word already unlinked the
         // record; release its 64 bytes (see emitPushExceptionHandlerInline). RAX
         // holds the exception, R13 is what it was when the handler was pushed.
-        let emitHandlerLanding targetPatch =
+        let emitHandlerLanding (info: HandlerRecordInfo) targetPatch =
             patchRel32 emitter.Buffer targetPatch emitter.Buffer.Position
+            info.TargetPos <- emitter.Buffer.Position
             emitter.Buffer.Emit(X64.addImm32 Reg.RSP 64)
             emitRspCheckSave emitter.Buffer
             emitValueStackAtBaseCheck emitter.Buffer
@@ -11024,7 +11545,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             emitStoreTaggedRegToTempInline emitter s.ValueTemp Reg.RAX
             emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi finallyKindThrow)))
             emitStoreTaggedRegToTempInline emitter s.KindTemp Reg.RDX
-        emitHandlerLanding catchTargetPatch
+        emitHandlerLanding tryHandlerInfo catchTargetPatch
         match catchClause, scope with
         | Some c, None ->
             emitBindCatchParameter c
@@ -11037,10 +11558,12 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             let catchStubPatch, catchThrowPatch = emitPushExceptionHandlerInline emitter
             patchRel32 emitter.Buffer catchStubPatch restoreStubPos
             emitter.ActiveExceptionHandlers <- outerDepth + 1
+            setLiveHandlers [ catchHandlerInfo ]
             for stmt in c.Body do emitStmt jit emitter stmt
             emitEnterFinallyInline emitter s finallyKindNormal
             emitter.ActiveExceptionHandlers <- outerDepth
-            emitHandlerLanding catchThrowPatch
+            setLiveHandlers []
+            emitHandlerLanding catchHandlerInfo catchThrowPatch
             emitRecordThrowCompletion s
         | None, Some s ->
             emitRecordThrowCompletion s
@@ -11210,6 +11733,7 @@ let compileProgramWithOptions
         SnapshotCaptures = referenceOrderedCaptureNames layout program.Body
         RestFrameReadNames = Set.empty
         IsAsyncFunction = false
+        Suspend = None
         OnFunctionCompiled = options.OnFunctionCompiled
         ShapeRegistry = options.ShapeRegistry
         SyncShapeTable = options.SyncShapeTable

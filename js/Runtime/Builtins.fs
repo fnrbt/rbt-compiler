@@ -2851,6 +2851,14 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 4L)
                 elif tag = 6L then
                     rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 12L)
+                elif tag = 2L && magic = 0x43L then
+                    // Baseline env object (BaselineV4.b4EnvHeaderBits): the parent env
+                    // link at +4, then the captured-variable slots. slotCount counts
+                    // the parent link plus the value slots.
+                    let mutable envSlot = 0L
+                    while envSlot < slotCount do
+                        rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 4L + envSlot * 4L)
+                        envSlot <- envSlot + 1L
                 elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
                     let mutable startOff = 0L
                     let mutable scanCount = 0L
@@ -13859,8 +13867,16 @@ let createJsArrayFromBuiltins
     (fnApplyAddr: int64)
     (methodArrPushAddr: int64)
     : Builtin list =
-    let spreadTargetRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot4"))
-    let spreadSourceRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot5"))
+    // The spread target and source/iterator must stay rooted across `next()`, which is
+    // arbitrary code. They used to sit in RuntimeScratchRoot4/5, which the property
+    // builtins (obj_set_accessor_setter and friends) also use as transient roots and
+    // zero afterwards: a `next()` that defines a property lost the spread its target.
+    // They have their own context heap slots now (GC roots like every
+    // RuntimeContextHeapSlot).
+    let spreadTargetRootOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.CoroutineLayout.ContextSlot.spreadTarget * 8L
+    let spreadSourceRootOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.CoroutineLayout.ContextSlot.spreadSource * 8L
     defineBuiltins <@
         let hasMapper (mapFn: int64) =
             let mutable hasMapper = 1L
@@ -13929,19 +13945,26 @@ let createJsArrayFromBuiltins
                 if iterFn = int64 jsUndefined then hasIter <- 0L
                 if iterFn = int64 jsNull then hasIter <- 0L
                 if hasIter = 1L then
-                    let noArgsAbs = Arr.create 1L
-                    Arr.setLength noArgsAbs 0L
-                    let noArgs = int64 (Arr.finish noArgsAbs)
-                    let iter = callIndirect3 fnApplyAddr iterFn (load64i (ctx + spreadSourceRootOffset)) noArgs
+                    // Locals of this builtin are not GC roots, and `next()` is arbitrary
+                    // code that can collect (a generator resume allocates a frame array
+                    // on every yield). The iterator is the only thing needed from here
+                    // on, so it takes over the source root slot and is re-read from it
+                    // after every call; calls pass no argument array (fn_apply treats a
+                    // non-heap argsArray as "no arguments").
+                    let noArgs = int64 jsUndefined
+                    let iter0 = callIndirect3 fnApplyAddr iterFn (load64i (ctx + spreadSourceRootOffset)) noArgs
+                    store64i (ctx + spreadSourceRootOffset) iter0 |> ignore
                     let mutable done_ = 0L
                     while done_ = 0L do
-                        let nextFn = obj_get_by_name iter nextName
-                        let step = callIndirect3 fnApplyAddr nextFn iter noArgs
-                        let isDone = obj_get_by_name step doneName
+                        // The property-name strings are heap values too: take them
+                        // afresh after each call instead of holding them across it.
+                        let nextFn = obj_get_by_name (load64i (ctx + spreadSourceRootOffset)) (int64 (Str.literal "next"))
+                        let step = callIndirect3 fnApplyAddr nextFn (load64i (ctx + spreadSourceRootOffset)) noArgs
+                        let isDone = obj_get_by_name step (int64 (Str.literal "done"))
                         if isDone = int64 jsTrue then
                             done_ <- 1L
                         else
-                            let value = obj_get_by_name step valueName
+                            let value = obj_get_by_name step (int64 (Str.literal "value"))
                             callIndirect2 methodArrPushAddr (load64i (ctx + spreadTargetRootOffset)) value |> ignore
                 else
                     let lenVal = obj_get_by_name (load64i (ctx + spreadSourceRootOffset)) lengthName

@@ -7611,6 +7611,54 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // =========================================================================
+        // Suspension (docs/SUSPENSION-DESIGN.md): save the frame of a baseline
+        // activation. Called from BaselineV4 through the 3-argument builtin-call
+        // word, which pushes the three arguments on the eval stack and then the
+        // GC root frame, so the top root frame of the context holds
+        //   [eval slots..., act, site, operand, env, local roots...]
+        // with the eval count (including the three arguments) at base-16 and the
+        // local-root count at base-8. The save set is therefore exactly the GC
+        // root set of the frame. The saved array is
+        //   [evalCount, eval slots..., env, local roots...]
+        // and is stored into the activation together with the suspension site.
+        // Returns the operand (the value the activation suspends with).
+        //
+        // The array is allocated first: an allocation may collect, and the
+        // collector rewrites the root frame in place, so every value is read from
+        // the root frame afterwards rather than from the argument registers.
+        // =========================================================================
+        let coroFrameSlot = Js.QuoteLang.CoroutineLayout.frame
+        let coroStateSlot = Js.QuoteLang.CoroutineLayout.state
+        let coroKindSlot = Js.QuoteLang.CoroutineLayout.suspendKind
+        let coroKindStart = int32 Js.QuoteLang.CoroutineLayout.kindStart
+        let coroKindYield = int32 Js.QuoteLang.CoroutineLayout.kindYield
+        define "coro_save_frame" <@ fun (_act: Val) (_site: Val) (_operand: Val) ->
+            let rootBase = load64i (contextBase() + ContextOffsets.GcRootSpillBase)
+            let evalCount = load64i (rootBase - 16L) - 3L
+            let rootCount = load64i (rootBase - 8L)
+            let total = evalCount + 1L + rootCount
+            let a = Arr.create (total + 1L)
+            let slots = rootBase + 16L
+            Arr.set a 0L (mkSmi (int32 evalCount))
+            let mutable i = 0L
+            while i < evalCount do
+                Arr.set a (1L + i) (load32i (slots + i * 8L))
+                i <- i + 1L
+            // env, then the local roots, sit after the three arguments.
+            let mutable j = 0L
+            while j <= rootCount do
+                Arr.set a (1L + evalCount + j) (load32i (slots + (evalCount + 3L + j) * 8L))
+                j <- j + 1L
+            let frame = Arr.finish a
+            let act = Arr.open_ (load32i (slots + evalCount * 8L))
+            Arr.set act coroFrameSlot frame
+            let site = load32i (slots + (evalCount + 1L) * 8L)
+            Arr.set act coroStateSlot site
+            Arr.set act coroKindSlot (if site = mkSmi 0 then mkSmi coroKindStart else mkSmi coroKindYield)
+            load32i (slots + (evalCount + 2L) * 8L)
+        @>
+
+        // =========================================================================
         // Math builtins (IEEE 754 bit manipulation in QuoteLang)
         // =========================================================================
 
