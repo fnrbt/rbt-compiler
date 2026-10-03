@@ -108,6 +108,25 @@ type private LabelTarget = {
     ContinueTarget: JumpTarget option
 }
 
+/// One `try ... finally` whose protected region (the try body and, if present, the
+/// catch body) is being emitted. Every way of leaving that region records a
+/// completion in two rooted frame temps and jumps to the single emitted copy of
+/// the finally body; the dispatch after the body continues the completion.
+type private FinallyScope = {
+    /// ActiveExceptionHandlers outside the try. The finally body runs at this depth,
+    /// and every jump target with HandlerDepth <= this lies outside the try.
+    HandlerDepth: int
+    /// Completion kind (tagged smi): 0 normal, 1 throw, 2 return, 3+i jump to JumpExits.[i].
+    KindTemp: string
+    /// Completion value: the return value or the exception.
+    ValueTemp: string
+    /// Jumps into the finally body, patched when it is emitted.
+    EntryPatches: ResizeArray<int>
+    mutable HasReturn: bool
+    /// break/continue targets outside the try that the protected region jumps to.
+    JumpExits: ResizeArray<JumpTarget>
+}
+
 type private ThreadedEmitter = {
     Jit: JitCompiler
     Buffer: CodeBuffer
@@ -151,6 +170,8 @@ type private ThreadedEmitter = {
     mutable PendingLabel: string option
     mutable LoopStack: LoopControl list
     mutable BreakStack: JumpTarget list
+    /// Enclosing try..finally scopes whose protected region we are inside, innermost first.
+    mutable FinallyStack: FinallyScope list
     mutable StackCacheDepth: int
     mutable StackCacheSuppression: int
 }
@@ -890,6 +911,17 @@ let private initialInternalLocalBytes () =
 let private emitRspCheckSave (buf: CodeBuffer) =
     if stackCheckEnabledLazy.Value then
         buf.Emit(movMemDisp32Reg Reg.RBP rspCheckDisp Reg.RSP)
+
+/// JS_B4_STACK_CHECK=1, invariant I1 of docs/SUSPENSION-DESIGN.md: at a statement
+/// boundary the eval stack is empty, i.e. R13 equals the value-stack base. Handler
+/// records capture R13 and finally completions are entered by jumps from several
+/// eval-stack contexts, so both rely on it. ud2 on violation.
+let private emitValueStackAtBaseCheck (buf: CodeBuffer) =
+    if stackCheckEnabledLazy.Value then
+        buf.Emit(movRegMemDisp8 Reg.R11 Reg.RBP (int8 valueStackBaseDisp))
+        buf.Emit(X64.cmpRegReg Reg.R13 Reg.R11)
+        buf.Emit([| 0x74uy; 0x02uy |])  // je +2
+        buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
 
 let private emitValueStackDepthCheckCountedSlots (buf: CodeBuffer) fixedSlots countReg =
     if stackCheckEnabledLazy.Value then
@@ -9672,9 +9704,49 @@ let private emitPopExceptionHandlersToDepthInline (emitter: ThreadedEmitter) tar
     for _ = 1 to popCount do
         emitPopExceptionHandlerInline emitter
 
+let private finallyKindNormal = 0
+let private finallyKindThrow = 1
+let private finallyKindReturn = 2
+let private finallyKindFirstJump = 3
+
+let private makeFinallyScope (emitter: ThreadedEmitter) : FinallyScope =
+    let suffix = emitter.Buffer.Position
+    { HandlerDepth = emitter.ActiveExceptionHandlers
+      KindTemp = sprintf "$b4$finKind%d" suffix
+      ValueTemp = sprintf "$b4$finValue%d" suffix
+      EntryPatches = ResizeArray()
+      HasReturn = false
+      JumpExits = ResizeArray() }
+
+/// Leave the region protected by `scope` for its finally body: pop every handler
+/// pushed since the try began (the try's own and those of trys nested in it),
+/// record the completion kind and jump to the finally entry. The eval stack must
+/// be empty; a completion value is already in scope.ValueTemp.
+let private emitEnterFinallyInline (emitter: ThreadedEmitter) (scope: FinallyScope) kind =
+    emitFlushStackCache emitter
+    emitPopExceptionHandlersToDepthInline emitter scope.HandlerDepth
+    emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi kind)))
+    emitStoreTaggedRegToTempInline emitter scope.KindTemp Reg.RDX
+    scope.EntryPatches.Add(emitJumpInline emitter)
+
+/// break/continue. A target outside the innermost enclosing try..finally is reached
+/// through that finally: the jump becomes a recorded completion, and the dispatch
+/// after the finally body re-issues it from there (so it passes through each
+/// enclosing finally in turn). Otherwise jump directly, popping handlers to the
+/// target's depth.
 let private emitJumpToTargetInline (emitter: ThreadedEmitter) (target: JumpTarget) =
-    emitPopExceptionHandlersToDepthInline emitter target.HandlerDepth
-    target.Patches.Add(emitJumpInline emitter)
+    match emitter.FinallyStack with
+    | scope :: _ when target.HandlerDepth <= scope.HandlerDepth ->
+        let index =
+            match scope.JumpExits.FindIndex(fun known -> obj.ReferenceEquals(known.Patches, target.Patches)) with
+            | -1 ->
+                scope.JumpExits.Add target
+                scope.JumpExits.Count - 1
+            | known -> known
+        emitEnterFinallyInline emitter scope (finallyKindFirstJump + index)
+    | _ ->
+        emitPopExceptionHandlersToDepthInline emitter target.HandlerDepth
+        target.Patches.Add(emitJumpInline emitter)
 
 let private patchJumpTarget (emitter: ThreadedEmitter) (target: JumpTarget) targetPos =
     for patch in target.Patches do
@@ -10103,6 +10175,7 @@ and private compileFunctionBodyIntoSlot
         PendingLabel = None
         LoopStack = []
         BreakStack = []
+        FinallyStack = []
         StackCacheDepth = 0
         StackCacheSuppression = 0
     }
@@ -10354,6 +10427,22 @@ and private emitResolveAsyncWithTopValue (jit: JitCompiler) (emitter: ThreadedEm
     emitCallFromStackInline emitter 1 Plain (EVar "$b4$async_resolve")
     emitDropInline emitter
     emitPushTempInline emitter asyncPromiseTemp
+
+/// Return the value on top of the eval stack. Inside a try..finally the return is
+/// a recorded completion (the value moves to a rooted temp, so it survives whatever
+/// the finally body allocates or calls) and the finally dispatch calls this again
+/// one level out; with no enclosing finally it is the function's real return.
+and private emitReturnTopValue (jit: JitCompiler) (emitter: ThreadedEmitter) =
+    match emitter.FinallyStack with
+    | scope :: _ ->
+        emitStoreTopToTempInline emitter scope.ValueTemp
+        scope.HasReturn <- true
+        emitEnterFinallyInline emitter scope finallyKindReturn
+    | [] ->
+        if emitter.IsAsyncFunction then
+            emitResolveAsyncWithTopValue jit emitter
+        emitPopActiveExceptionHandlersInline emitter
+        emitter.ReturnPatches.Add(emitJumpInline emitter)
 
 and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
     match emitter.EmitStats with
@@ -10755,6 +10844,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         emitter.NextTraceSite <- site + 1
         emitSiteMarkerDetail emitter site traceKind (traceKindName traceKind) (markerStmtDetail stmt)
     emitter.CurrentTraceStmtSite <- traceSite
+    emitValueStackAtBaseCheck emitter.Buffer
     match stmt with
     | SExpr expr ->
         emitExpr jit emitter expr
@@ -10779,10 +10869,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         match value with
         | Some expr -> emitExpr jit emitter expr
         | None -> emitPushUndefinedInline emitter
-        if emitter.IsAsyncFunction then
-            emitResolveAsyncWithTopValue jit emitter
-        emitPopActiveExceptionHandlersInline emitter
-        emitter.ReturnPatches.Add(emitJumpInline emitter)
+        emitReturnTopValue jit emitter
     | SThrow expr ->
         emitExpr jit emitter expr
         emitThreadedCall emitter (getSemanticThrowWord jit)
@@ -10895,57 +10982,113 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         emitter.BreakStack <- List.tail emitter.BreakStack
         restoreLabel ()
     | STry(body, catchClause, finallyBody) ->
-        let emitFinallyReturn value =
-            match value with
-            | Some expr -> emitExpr jit emitter expr
-            | None -> emitPushUndefinedInline emitter
-            let savedActive = emitter.ActiveExceptionHandlers
-            emitPopExceptionHandlerInline emitter
-            emitter.ActiveExceptionHandlers <- max 0 (savedActive - 1)
-            finallyBody |> Option.iter (fun body -> for stmt in body do emitStmt jit emitter stmt)
-            emitPopActiveExceptionHandlersInline emitter
-            emitter.ReturnPatches.Add(emitJumpInline emitter)
-            emitter.ActiveExceptionHandlers <- savedActive
-        let emitTryBodyStmt stmt =
-            match finallyBody, stmt with
-            | Some _, SReturn value -> emitFinallyReturn value
-            | _ -> emitStmt jit emitter stmt
+        // Completion-record finally (docs/SUSPENSION-DESIGN.md, stage S1). A try
+        // without a finally gets no scope and compiles exactly as it always did.
+        let outerDepth = emitter.ActiveExceptionHandlers
+        let outerFinallyStack = emitter.FinallyStack
+        let scope = finallyBody |> Option.map (fun _ -> makeFinallyScope emitter)
         let restoreStubPatch, catchTargetPatch = emitPushExceptionHandlerInline emitter
-        emitter.ActiveExceptionHandlers <- emitter.ActiveExceptionHandlers + 1
-        for stmt in body do
-            emitTryBodyStmt stmt
-        emitter.ActiveExceptionHandlers <- emitter.ActiveExceptionHandlers - 1
-        emitPopExceptionHandlerInline emitter
-        let noExceptionPatch = emitJumpInline emitter
+        emitter.ActiveExceptionHandlers <- outerDepth + 1
+        scope |> Option.iter (fun s -> emitter.FinallyStack <- s :: outerFinallyStack)
+        for stmt in body do emitStmt jit emitter stmt
+        // Normal completion of the try body.
+        let noExceptionPatch =
+            match scope with
+            | Some s ->
+                emitEnterFinallyInline emitter s finallyKindNormal
+                None
+            | None ->
+                emitPopExceptionHandlerInline emitter
+                Some(emitJumpInline emitter)
+        emitter.ActiveExceptionHandlers <- outerDepth
         let restoreStubPos = emitter.Buffer.Position
         patchRel32 emitter.Buffer restoreStubPatch restoreStubPos
         emitB4CatchRestoreStub emitter.Buffer
-        let catchPos = emitter.Buffer.Position
-        patchRel32 emitter.Buffer catchTargetPatch catchPos
-        // Match the 64-byte alloc in emitPushExceptionHandlerInline.
-        emitter.Buffer.Emit(X64.addImm32 Reg.RSP 64)
-        emitRspCheckSave emitter.Buffer
-        match catchClause with
-        | Some c ->
+        // Landing of a handler of this try: the throw word already unlinked the
+        // record; release its 64 bytes (see emitPushExceptionHandlerInline). RAX
+        // holds the exception, R13 is what it was when the handler was pushed.
+        let emitHandlerLanding targetPatch =
+            patchRel32 emitter.Buffer targetPatch emitter.Buffer.Position
+            emitter.Buffer.Emit(X64.addImm32 Reg.RSP 64)
+            emitRspCheckSave emitter.Buffer
+            emitValueStackAtBaseCheck emitter.Buffer
             emitter.StackCacheDepth <- 0
+        let emitBindCatchParameter (c: CatchClause) =
             match c.Binding with
             | Some name ->
                 emitPushExistingRaxCachedFromK0 emitter
                 emitStoreLocalAndDropInline jit emitter name
             | None -> ()
+        // An exception leaving the protected region: record it and fall into the finally body.
+        let emitRecordThrowCompletion (s: FinallyScope) =
+            emitStoreTaggedRegToTempInline emitter s.ValueTemp Reg.RAX
+            emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi finallyKindThrow)))
+            emitStoreTaggedRegToTempInline emitter s.KindTemp Reg.RDX
+        emitHandlerLanding catchTargetPatch
+        match catchClause, scope with
+        | Some c, None ->
+            emitBindCatchParameter c
             for stmt in c.Body do emitStmt jit emitter stmt
-        | None ->
-            let exceptionTemp = sprintf "$b4$tryException%d" catchPos
-            emitStoreTaggedRegToTempInline emitter exceptionTemp Reg.RAX
-            finallyBody |> Option.iter (fun body -> for stmt in body do emitStmt jit emitter stmt)
-            emitLoadTempToRegInline emitter exceptionTemp Reg.RAX
+        | Some c, Some s ->
+            emitBindCatchParameter c
+            // The catch body is part of the region the finally protects: give it a
+            // handler of its own that lands on the throw completion, so a throw,
+            // return, break or continue inside catch still runs the finally body.
+            let catchStubPatch, catchThrowPatch = emitPushExceptionHandlerInline emitter
+            patchRel32 emitter.Buffer catchStubPatch restoreStubPos
+            emitter.ActiveExceptionHandlers <- outerDepth + 1
+            for stmt in c.Body do emitStmt jit emitter stmt
+            emitEnterFinallyInline emitter s finallyKindNormal
+            emitter.ActiveExceptionHandlers <- outerDepth
+            emitHandlerLanding catchThrowPatch
+            emitRecordThrowCompletion s
+        | None, Some s ->
+            emitRecordThrowCompletion s
+        | None, None ->
             emitPushRaxInline emitter
             emitThreadedCall emitter (getSemanticThrowWord jit)
             emitI32 emitter 0
             emitDropInline emitter
-        let noExceptionPos = emitter.Buffer.Position
-        patchRel32FromAfterOperand emitter noExceptionPatch noExceptionPos
-        finallyBody |> Option.iter (fun body -> for stmt in body do emitStmt jit emitter stmt)
+        emitter.FinallyStack <- outerFinallyStack
+        match scope, finallyBody with
+        | Some s, Some finallyStmts ->
+            // The one copy of the finally body. It is outside its own scope: a
+            // return/throw/break of its own simply replaces the recorded completion.
+            emitFlushStackCache emitter
+            patchRel32Operands emitter (List.ofSeq s.EntryPatches) emitter.Buffer.Position
+            emitValueStackAtBaseCheck emitter.Buffer
+            for stmt in finallyStmts do emitStmt jit emitter stmt
+            // Dispatch on the recorded completion. Every non-normal arm ends in a
+            // jump or a throw, so RAX still holds the kind on each fall-through.
+            emitFlushStackCache emitter
+            emitLoadTempToRegInline emitter s.KindTemp Reg.RAX
+            let emitArm kind (emitBody: unit -> unit) =
+                emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkSmi kind)))
+                emitter.Buffer.Emit(X64.jneRel32 0)
+                let skipPatch = emitter.Buffer.Position - 4
+                emitBody ()
+                emitFlushStackCache emitter
+                patchRel32 emitter.Buffer skipPatch emitter.Buffer.Position
+            emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkSmi finallyKindNormal)))
+            emitter.Buffer.Emit(X64.jeRel32 0)
+            let normalPatch = emitter.Buffer.Position - 4
+            if s.HasReturn then
+                emitArm finallyKindReturn (fun () ->
+                    emitPushTempInline emitter s.ValueTemp
+                    emitReturnTopValue jit emitter)
+            s.JumpExits
+            |> Seq.iteri (fun index target ->
+                emitArm (finallyKindFirstJump + index) (fun () -> emitJumpToTargetInline emitter target))
+            // Whatever is left is the throw completion: rethrow to the enclosing handler.
+            emitPushTempInline emitter s.ValueTemp
+            emitThreadedCall emitter (getSemanticThrowWord jit)
+            emitI32 emitter 0
+            emitDropInline emitter
+            emitFlushStackCache emitter
+            patchRel32 emitter.Buffer normalPatch emitter.Buffer.Position
+        | _ ->
+            noExceptionPatch
+            |> Option.iter (fun patch -> patchRel32FromAfterOperand emitter patch emitter.Buffer.Position)
     | SSwitch(expr, cases) ->
         let switchBreakTarget: JumpTarget = makeJumpTarget emitter
         let restoreLabel = bindPendingLabel emitter switchBreakTarget None
@@ -11096,6 +11239,7 @@ let compileProgramWithOptions
         PendingLabel = None
         LoopStack = []
         BreakStack = []
+        FinallyStack = []
         StackCacheDepth = 0
         StackCacheSuppression = 0
     }
