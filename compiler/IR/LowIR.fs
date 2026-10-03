@@ -44,9 +44,6 @@ let fsharpLowBuiltin name =
 let javaScriptLowBuiltin name =
     semanticLowBuiltin JavaScriptSemantics name
 
-let sharedAbiLowBuiltin name =
-    semanticLowBuiltin SharedAbiSemantics name
-
 let runtimeLowBuiltin name =
     semanticLowBuiltin RuntimeSemantics name
 

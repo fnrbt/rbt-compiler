@@ -20,14 +20,6 @@ module HL = Js.IR.HighLang
 module Linearity = Js.IR.Linearity
 module LowerToLowIR = Js.IR.LowerToLowIR
 
-/// Transform HighLang expression through full pipeline to LowIR
-let private transformToLowIR (expr: Expr) : Js.IR.LowIR.Expr =
-    let hlModule: HL.Module = { Main = expr }
-    let cpsModule = Js.IR.NewPipeline.compileNew hlModule
-    let linearModule = Linearity.linearizeProgram cpsModule
-    let lowModule = LowerToLowIR.lowerProgram linearModule false false
-    lowModule.Main
-
 // ============================================================================
 // Real Intrinsic Implementations
 // These work with actual JsValue bit patterns
@@ -37,9 +29,6 @@ let private transformToLowIR (expr: Expr) : Js.IR.LowIR.Expr =
 /// Returns 1 if Smi, 0 if heap pointer
 let isSmi (x: int64) : int64 = failwith "marker"
 
-/// Check if value is heap object (LSB = 1)
-let isHeapObject (x: int64) : int64 = failwith "marker"
-
 /// Extract integer from Smi (arithmetic right shift by 1)
 /// Only valid if isSmi(x) = 1
 let smiValue (x: int64) : int64 = failwith "marker"
@@ -47,29 +36,9 @@ let smiValue (x: int64) : int64 = failwith "marker"
 /// Create Smi from integer (left shift by 1)
 let mkSmi (x: int64) : int64 = failwith "marker"
 
-/// Add two Smis (direct addition preserves Smi encoding)
-/// (a<<1) + (b<<1) = (a+b)<<1
-let smiAdd (a: int64) (b: int64) : int64 = failwith "marker"
-
-/// Subtract two Smis
-/// (a<<1) - (b<<1) = (a-b)<<1
-let smiSub (a: int64) (b: int64) : int64 = failwith "marker"
-
-/// Negate Smi (works directly because -(a<<1) = (-a)<<1)
-let smiNeg (x: int64) : int64 = failwith "marker"
-
-/// Get heap pointer from tagged value (clear LSB)
-let toPointer (x: int64) : int64 = failwith "marker"
-
-/// Tag a pointer (set LSB)
-let tagPointer (x: int64) : int64 = failwith "marker"
-
 // ============================================================================
 // Arguments Object
 // ============================================================================
-
-/// Shape ID for Arguments objects (constant, set during init)
-let mutable argumentsShapeId : int64 = 0L
 
 /// Create an arguments object from stack arguments
 /// ctxPtr: pointer to RuntimeContext (at [R14-200]), allocPtr is at [ctxPtr+0]
@@ -118,14 +87,6 @@ let normalizeArgs (declaredCount: int64) (argCount: int64) (srcPtr: int64) (dest
 ///   ...
 ///
 /// __proto__ is ALWAYS at slot 0. When creating an object, slot 0 must be set.
-
-/// Slot index for __proto__ (always 0)
-[<Literal>]
-let PROTO_SLOT = 0
-
-/// Byte offset of __proto__ in object (header size + slot 0)
-[<Literal>]
-let PROTO_OFFSET = 8L  // 8 byte header, then slot 0
 
 /// Null value (tagged pointer to null object)
 /// Will be set during init
@@ -516,97 +477,3 @@ let init (jit: JitCompiler) (ctxAddr: int64) : IntrinsicsTable =
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type TestFunc = delegate of unit -> int64
-
-/// Compile a test stub that calls a function with constant arguments
-let compileTestStub (backend: IBackend) (jit: JitCompiler) (funcAddr: nativeint) (args: int64 list) : nativeint =
-    let stmt = Return [CallIndirect(Lit(LInt (int64 funcAddr)), args |> List.map Const)]
-    let lowIR = transformToLowIR stmt
-    let (code, patches) = Js.IR.LowCodeGen.compileToBytesWithPatches backend Js.IR.Types.BuiltinRegistry.empty lowIR
-    jit.WriteCodeWithPatches(code, patches)
-
-/// Demo: test the real intrinsics
-let runDemo () =
-    printfn ""
-    printfn "=========================================="
-    printfn "REAL SYSTEM F# INTRINSICS"
-    printfn "=========================================="
-    printfn ""
-    printfn "JsValue representation:"
-    printfn "  LSB=0: Smi (value << 1)"
-    printfn "  LSB=1: Heap pointer"
-    printfn ""
-
-    let backend = X64Backend() :> IBackend
-    let jit = new JitCompiler(1024 * 1024)
-
-    // Use the global runtime context buffer
-    let ctxAddr = int64 Js.Runtime.Context.contextPtr
-
-    let table = init jit ctxAddr
-
-    // Helper to create/decode Smi
-    let mkSmi n = int64 n <<< 1
-    let getSmi bits = bits >>> 1
-
-    let test name funcAddr args expected =
-        let addr = compileTestStub backend jit funcAddr args
-        let func = Marshal.GetDelegateForFunctionPointer<TestFunc>(addr)
-        let result = func.Invoke()
-        let pass = result = expected
-        printfn "  %-25s %s" name (if pass then "[PASS]" else sprintf "[FAIL] got %d, expected %d" result expected)
-        pass
-
-    printfn "Testing isSmi:"
-    test "isSmi(Smi(42))" table.IsSmi [mkSmi 42] 1L |> ignore
-    test "isSmi(HeapPtr)" table.IsSmi [0x12345L ||| 1L] 0L |> ignore
-
-    printfn ""
-    printfn "Testing isHeapObject:"
-    test "isHeapObject(Smi)" table.IsHeapObject [mkSmi 42] 0L |> ignore
-    test "isHeapObject(HeapPtr)" table.IsHeapObject [0x12345L ||| 1L] 1L |> ignore
-
-    printfn ""
-    printfn "Testing smiValue (extract int):"
-    test "smiValue(Smi(42))" table.SmiValue [mkSmi 42] 42L |> ignore
-    test "smiValue(Smi(-17))" table.SmiValue [mkSmi -17] -17L |> ignore
-
-    printfn ""
-    printfn "Testing mkSmi (create Smi):"
-    test "mkSmi(42)" table.MkSmi [42L] (mkSmi 42) |> ignore
-    test "mkSmi(-5)" table.MkSmi [-5L] (mkSmi -5) |> ignore
-
-    printfn ""
-    printfn "Testing smiAdd:"
-    test "smiAdd(10, 32) = 42" table.SmiAdd [mkSmi 10; mkSmi 32] (mkSmi 42) |> ignore
-    test "smiAdd(-5, 8) = 3" table.SmiAdd [mkSmi -5; mkSmi 8] (mkSmi 3) |> ignore
-
-    printfn ""
-    printfn "Testing smiSub:"
-    test "smiSub(50, 8) = 42" table.SmiSub [mkSmi 50; mkSmi 8] (mkSmi 42) |> ignore
-
-    printfn ""
-    printfn "Testing smiNeg:"
-    test "smiNeg(42) = -42" table.SmiNeg [mkSmi 42] (mkSmi -42) |> ignore
-
-    printfn ""
-    printfn "Testing toPointer (clear tag):"
-    test "toPointer(0x123|1)" table.ToPointer [0x123L ||| 1L] 0x122L |> ignore
-
-    printfn ""
-    printfn "Testing tagPointer (set tag):"
-    test "tagPointer(0x122)" table.TagPointer [0x122L] 0x123L |> ignore
-
-    printfn ""
-    printfn "=========================================="
-    printfn "Intrinsic addresses:"
-    printfn "  isSmi:        0x%X" table.IsSmi
-    printfn "  isHeapObject: 0x%X" table.IsHeapObject
-    printfn "  smiValue:     0x%X" table.SmiValue
-    printfn "  mkSmi:        0x%X" table.MkSmi
-    printfn "  smiAdd:       0x%X" table.SmiAdd
-    printfn "  smiSub:       0x%X" table.SmiSub
-    printfn "  smiNeg:       0x%X" table.SmiNeg
-    printfn "  toPointer:    0x%X" table.ToPointer
-    printfn "  tagPointer:   0x%X" table.TagPointer
-    printfn "=========================================="
-    printfn ""

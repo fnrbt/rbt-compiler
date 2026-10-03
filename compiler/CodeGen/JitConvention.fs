@@ -69,9 +69,6 @@ let storeToBaseBytes (baseReg: Reg) (disp: int) (src: Reg) : byte[] =
 let loadFromBase (dst: Reg) (baseReg: Reg) (disp: int) : S =
     Instr(loadFromBaseBytes dst baseReg disp)
 
-let storeToBase (baseReg: Reg) (disp: int) (src: Reg) : S =
-    Instr(storeToBaseBytes baseReg disp src)
-
 // ============================================================================
 // Frame
 // ============================================================================

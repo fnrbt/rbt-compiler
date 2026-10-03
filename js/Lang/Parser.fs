@@ -17,9 +17,6 @@ type ParserState = {
 let create (tokens: TokenInfo list) =
     { Tokens = Array.ofList tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = "" }
 
-let createWithInput (tokens: TokenInfo list) (input: string) =
-    { Tokens = Array.ofList tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = input }
-
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
     { Tokens = tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = input }
 

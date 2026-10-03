@@ -56,9 +56,6 @@ let requireExprSemanticDomain context expr =
     | errors ->
         failwithf "Core semantic builtin validation failed for %s:\n%s" context (String.concat "\n" errors)
 
-let semanticBuiltinExpr domain name args =
-    ESemanticBuiltin(HighLang.semanticBuiltinRef domain name, args)
-
 /// Effects — no control flow
 type Stmt =
     | SLet of Var * Expr

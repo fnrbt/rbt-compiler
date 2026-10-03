@@ -39,23 +39,8 @@ type FunCFG = {
 // May-throw classification for exception edges
 // ============================================================================
 
-/// Does a statement potentially throw an exception?
-let rec stmtMayThrow (s: Stmt) : bool =
-    match s with
-    | SCall _ | SCallIndirect _
-    | SJsCall _ | SJsCallIndirect _
-    | SJsClosureCall _
-    | SInternalClosureCall _ | SFSharpClosureCall _ | SBuiltin _ | SSemanticBuiltin _ -> true
-    | SLet(_, expr) -> exprMayThrow expr
-    | SAwait _ | SYield _ -> true
-    // Pure statements don't throw
-    | SSet _ | SStore _ | SStoreBox _ -> false
-    | SJsPropSet _ | SJsPropSetDyn _ | SJsArraySet _ -> true
-    | SIntrinsic _ -> false
-    | SPushCatch _ | SPopCatch -> false
-
 /// Does an expression potentially throw?
-and exprMayThrow (e: Expr) : bool =
+let exprMayThrow (e: Expr) : bool =
     match e with
     | EAtom _ | EOp _ | EFuncAddr _ | EEnvGet _ -> false
     | EJsOp _ -> true  // type coercion may throw
@@ -193,75 +178,9 @@ let pruneUnreachable (cfg: FunCFG) : FunCFG =
 // Exception edge insertion
 // ============================================================================
 
-/// Add exception edges based on the try stack information encoded
-/// in the Core blocks. For each block that contains may-throw statements,
-/// if it's inside a try region, set ExnSucc to the handler block.
-///
-/// tryMap: BlockId -> handler BlockId (populated during HighLangToCore)
-let addExnEdges (tryMap: Map<BlockId, BlockId>) (cfg: FunCFG) : FunCFG =
-    let blocks' =
-        cfg.Blocks |> Map.map (fun id block ->
-            match Map.tryFind id tryMap with
-            | Some handler ->
-                // Check if any statement in this block may throw
-                let hasThrowingStmt = block.Stmts |> List.exists stmtMayThrow
-                if hasThrowingStmt then
-                    { block with ExnSucc = Some handler }
-                else
-                    block
-            | None -> block)
-    { cfg with Blocks = blocks' }
-
 // ============================================================================
 // Block splitting for precise exception edges
 // ============================================================================
-
-/// Split blocks at may-throw points to get precise exception edges.
-/// If a block inside a try has multiple may-throw statements,
-/// split it so each may-throw is at the end of its own block.
-let splitAtThrowPoints (tryMap: Map<BlockId, BlockId>) (cfg: FunCFG) : FunCFG =
-    let mutable newBlocks = Map.empty
-    let mutable nextId = (cfg.Blocks |> Map.toSeq |> Seq.map fst |> Seq.max) + 1
-    let freshBlock () =
-        let id = nextId
-        nextId <- nextId + 1
-        id
-
-    for KeyValue(id, block) in cfg.Blocks do
-        match Map.tryFind id tryMap with
-        | Some handler when block.Stmts |> List.exists stmtMayThrow ->
-            // Split: group stmts into segments ending at may-throw points
-            let rec split (stmts: Stmt list) (currentId: BlockId) (acc: Stmt list) =
-                match stmts with
-                | [] ->
-                    // Remaining stmts + original terminator
-                    let b = { Id = currentId; Stmts = List.rev acc; Term = block.Term
-                              Succs = termSuccs block.Term; ExnSucc = None; Preds = [] }
-                    newBlocks <- Map.add currentId b newBlocks
-                | s :: rest when stmtMayThrow s && not rest.IsEmpty ->
-                    // Split here: this block ends after s, next block continues
-                    let nextBlockId = freshBlock()
-                    let b = { Id = currentId; Stmts = List.rev (s :: acc); Term = TGoto nextBlockId
-                              Succs = [nextBlockId]; ExnSucc = Some handler; Preds = [] }
-                    newBlocks <- Map.add currentId b newBlocks
-                    split rest nextBlockId []
-                | s :: rest ->
-                    split rest currentId (s :: acc)
-            split block.Stmts id []
-        | _ ->
-            newBlocks <- Map.add id block newBlocks
-
-    // Rebuild defs
-    let defs' =
-        newBlocks |> Map.toList |> List.collect (fun (bid, block) ->
-            let coreBlock = { CoreBlock.Id = bid; Stmts = block.Stmts; Term = block.Term }
-            let vars = blockDefs coreBlock
-            vars |> List.map (fun v -> (v, bid)))
-        |> List.groupBy fst
-        |> List.map (fun (v, pairs) -> (v, pairs |> List.map snd))
-        |> Map.ofList
-
-    { cfg with Blocks = newBlocks; Defs = defs' }
 
 // ============================================================================
 // Pretty printing
@@ -277,8 +196,3 @@ let prettyBlock (b: Block) : string =
     let parts = [header; preds; succs] @ (if exn <> "" then [exn] else [])
                 @ (if stmts <> "" then [stmts] else []) @ [term]
     String.concat "\n" parts
-
-let prettyCFG (cfg: FunCFG) : string =
-    let blocks = cfg.Blocks |> Map.toList |> List.sortBy fst
-                 |> List.map (snd >> prettyBlock) |> String.concat "\n\n"
-    sprintf "fun %s(%s) entry=B%d\n%s" (Ident.toLabel cfg.Name) (cfg.Params |> List.map Ident.toLabel |> String.concat ", ") cfg.Entry blocks

@@ -131,16 +131,6 @@ module Float64 =
     let inline isZero (bits: int64) = (bits &&& AbsMask) = 0L
     let inline isPositive (bits: int64) = (bits &&& SignMask) = 0L
 
-/// Check if float64 bits represent NaN (for use in quotations)
-let float64IsNaN (bits: int64) : int64 =
-    let exp = (bits >>> 52) &&& 0x7FFL
-    let man = bits &&& Float64.MantissaMask
-    if exp = 0x7FFL && man <> 0L then 1L else 0L
-
-/// Check if float64 bits represent zero (+0 or -0)
-let float64IsZero (bits: int64) : int64 =
-    if (bits &&& Float64.AbsMask) = 0L then 1L else 0L
-
 // ============================================================================
 // Registration
 // ============================================================================

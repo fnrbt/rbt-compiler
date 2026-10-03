@@ -67,20 +67,12 @@ let valueMember key value attrs =
 
 let data name value = valueMember (StringKey name) value PropertyAttrs.data
 
-let readonlyData name value = valueMember (StringKey name) value PropertyAttrs.frozen
-
-let symbolData keyBits value = valueMember (SymbolValueKey keyBits) value PropertyAttrs.data
-
-let symbolReadonlyData keyBits value = valueMember (SymbolValueKey keyBits) value PropertyAttrs.frozen
-
 let private methodMember key valueDef =
     ValueMember {
         Key = key
         Value = valueDef
         Attrs = PropertyAttrs.method_
     }
-
-let methodBuiltin name builtinName = methodMember (StringKey name) (NativeBuiltin(builtinName, None))
 
 let methodBuiltin0 name builtinName = methodMember (StringKey name) (NativeBuiltin(builtinName, Some 0))
 
@@ -97,10 +89,6 @@ let accessor key getter setter attrs =
         Setter = setter
         Attrs = attrs
     }
-
-let accessorNamed name getter setter attrs = accessor (StringKey name) getter setter attrs
-
-let accessorSymbol keyBits getter setter attrs = accessor (SymbolValueKey keyBits) getter setter attrs
 
 let prototype debugName prototypeOf slotCapacity members = {
     DebugName = debugName

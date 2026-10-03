@@ -124,40 +124,6 @@ type private SharedBufferEntry = {
     mutable RefCount: int
 }
 
-let private sharedBuffers = ConcurrentDictionary<int, SharedBufferEntry>()
-let mutable private nextSharedBufferId = 0
-
-let createSharedBuffer (bytes: byte[]) : SharedBufferHandle =
-    let id = Interlocked.Increment(&nextSharedBufferId)
-    sharedBuffers.[id] <- { Bytes = Array.copy bytes; RefCount = 1 }
-    SharedBufferHandle(id)
-
-let createOwnedSharedBuffer (bytes: byte[]) : SharedBufferHandle =
-    let id = Interlocked.Increment(&nextSharedBufferId)
-    sharedBuffers.[id] <- { Bytes = bytes; RefCount = 1 }
-    SharedBufferHandle(id)
-
-let addSharedBufferRef (handle: SharedBufferHandle) : bool =
-    match sharedBuffers.TryGetValue(handle.Raw) with
-    | true, entry ->
-        Interlocked.Increment(&entry.RefCount) |> ignore
-        true
-    | false, _ -> false
-
-let releaseSharedBuffer (handle: SharedBufferHandle) : bool =
-    match sharedBuffers.TryGetValue(handle.Raw) with
-    | true, entry ->
-        if Interlocked.Decrement(&entry.RefCount) <= 0 then
-            let mutable removed = Unchecked.defaultof<SharedBufferEntry>
-            sharedBuffers.TryRemove(handle.Raw, &removed) |> ignore
-        true
-    | false, _ -> false
-
-let readSharedBuffer (handle: SharedBufferHandle) : byte[] option =
-    match sharedBuffers.TryGetValue(handle.Raw) with
-    | true, entry -> Some(Array.copy entry.Bytes)
-    | false, _ -> None
-
 type ManagedCallbackKind =
     | RingBufferMessage
     | PrimitiveCallback
@@ -177,9 +143,6 @@ let private envEnabled name =
     | null | "" | "0" | "false" | "False" | "FALSE" -> false
     | _ -> true
 
-let strictBoundaryEnabled () =
-    envEnabled "JS_MANAGED_BOUNDARY_STRICT"
-
 let traceBoundaryEnabled () =
     envEnabled "JS_MANAGED_BOUNDARY_TRACE"
 
@@ -190,6 +153,3 @@ let registerManagedCallbackSurface (name: string) (kind: ManagedCallbackKind) (a
     let registration = { Id = id; Name = name; Kind = kind; Arity = arity }
     callbackRegistrations.[id] <- registration
     registration
-
-let registrationsSnapshot () =
-    callbackRegistrations.Values |> Seq.toArray

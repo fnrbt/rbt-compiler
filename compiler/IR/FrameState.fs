@@ -209,9 +209,6 @@ let seedFunctionFrameMetadataScopes (scopes: FunctionFrameMetadataScope list) =
             awaitSafepointsBySiteId.[safepoint.SiteId] <- safepoint
     frameMetadataSeeded <- not scopes.IsEmpty
 
-/// True once canonical JsIR frame metadata has been seeded for this compilation.
-let hasSeededFrameMetadata () = frameMetadataSeeded
-
 /// Enter the metadata scope of the JsIR function that owns `siteIds` — the
 /// suspension sites the function body being emitted actually contains, read off
 /// its `SAwait` nodes. The owning FuncId is looked up by site id: no debug name,

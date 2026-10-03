@@ -146,16 +146,3 @@ type ARM64Backend() =
 // ============================================================================
 // Backend Selection
 // ============================================================================
-
-/// Get default backend for current platform
-let getDefaultBackend() : IBackend =
-    // For now, always use x64
-    // TODO: Detect platform and return appropriate backend
-    X64Backend() :> IBackend
-
-/// Get backend by name
-let getBackend (name: string) : IBackend =
-    match name.ToLowerInvariant() with
-    | "x64" | "x86-64" | "amd64" -> X64Backend() :> IBackend
-    | "arm64" | "aarch64" -> ARM64Backend() :> IBackend
-    | _ -> failwithf "Unknown backend: %s" name

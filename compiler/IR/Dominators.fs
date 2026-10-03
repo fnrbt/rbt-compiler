@@ -207,14 +207,3 @@ let dominates (dom: DomInfo) (_entry: BlockId) (a: BlockId) (b: BlockId) : bool 
         | Some aIn, Some aOut, Some bIn ->
             aIn <= bIn && bIn < aOut
         | _ -> false
-
-/// Get all blocks dominated by a given block
-let dominatedBy (dom: DomInfo) (bid: BlockId) : BlockId list =
-    let result = ResizeArray<BlockId>()
-    let rec collect b =
-        result.Add(b)
-        match Map.tryFind b dom.DomChildren with
-        | Some kids -> for k in kids do collect k
-        | None -> ()
-    collect bid
-    Seq.toList result

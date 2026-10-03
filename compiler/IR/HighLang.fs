@@ -241,9 +241,6 @@ let lit n = Lit(LInt n)
 /// Create a variable reference
 let var s = Var(src s)
 
-/// Create a single-value let binding
-let letVal name value body = Let([name], value, body)
-
 /// Create a variable reference from an Ident
 let varId id = Var id
 
@@ -290,12 +287,6 @@ let semanticBuiltinRef domain name =
 
 let semanticBuiltin domain name args =
     SemanticBuiltin(semanticBuiltinRef domain name, args)
-
-let semanticBuiltinName (builtin: SemanticBuiltinRef) =
-    builtin.Name
-
-let semanticBuiltinDomain (builtin: SemanticBuiltinRef) =
-    builtin.Domain
 
 let private semanticDomainLabel = SemanticDomains.semanticDomainName
 
@@ -413,16 +404,6 @@ let HeapBase = runtimeBuiltin "HeapBase" []
 
 /// Context pointer read (first parameter passed to JIT functions, contains heap state)
 let CtxPtr = runtimeBuiltin "CtxPtr" []
-
-/// Load with integer width (8, 16, 32, 64)
-let loadN width ptr =
-    let w = match width with 8 -> W8 | 16 -> W16 | 32 -> W32 | 64 -> W64 | _ -> W64
-    Load(w, ptr)
-
-/// Store with integer width (8, 16, 32, 64)
-let storeN width ptr value =
-    let w = match width with 8 -> W8 | 16 -> W16 | 32 -> W32 | 64 -> W64 | _ -> W64
-    Store(w, ptr, value)
 
 // ============================================================================
 // Semantic domains

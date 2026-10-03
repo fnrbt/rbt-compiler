@@ -399,14 +399,6 @@ type LargeArrayHeader =
 // Array Tag Constants
 // ============================================================================
 
-/// Small array tag (inline storage)
-[<Literal>]
-let SmallArrayTag = 0
-
-/// Large array tag (trie-based)
-[<Literal>]
-let LargeArrayTag = 1
-
 // ============================================================================
 // Size Constants
 // ============================================================================

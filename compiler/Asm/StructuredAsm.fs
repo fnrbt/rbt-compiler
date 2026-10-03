@@ -816,13 +816,6 @@ let emit (backend: IBackend) (func: CFunc) : byte[] =
 // ============================================================================
 
 /// Compile structured assembly to machine code (single function)
-/// Returns (code bytes, list of address patches)
-let compileWithPatches (backend: IBackend) (funcName: string) (body: S) : byte[] * AddrPatch list =
-    let cfg = lowerToCfg funcName Map.empty body
-    let (code, patches, _) = emitWithAddrPatches backend cfg
-    (code, patches)
-
-/// Compile structured assembly to machine code (single function)
 let compile (backend: IBackend) (funcName: string) (body: S) : byte[] =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let cfg = lowerToCfg funcName Map.empty body

@@ -34,9 +34,6 @@ let private clearNativeScratchRootsUnsafe () =
     for i = 0 to nativeScratchRootCount - 1 do
         writeGlobalRootValueByIndex i 0L
 
-let private isPersistentRootSlot (slot: int) =
-    slot >= nativeScratchRootCount && slot < globalRootCount
-
 let private ensureGlobalRootCapacity (neededCount: int) =
     if neededCount > globalRootCapacity then
         let oldCap = globalRootCapacity
@@ -49,16 +46,6 @@ let private ensureGlobalRootCapacity (neededCount: int) =
             Marshal.WriteByte(newPtr + nativeint i, Marshal.ReadByte(globalRootTable + nativeint i))
         globalRootTable <- newPtr
         writeGlobalRootContext ()
-
-let private allocNativeRootSlot (value: int64) =
-    lock globalRootTableLock (fun () ->
-        ensureGlobalRootCapacity (globalRootCount + 1)
-        let slot = globalRootCount
-        writeGlobalRootValueByIndex slot value
-        globalRootCount <- globalRootCount + 1
-        pinnedRootFloor <- max pinnedRootFloor globalRootCount
-        writeGlobalRootContext ()
-        slot)
 
 let clearNativeRootTableForNewWorld () =
     lock globalRootTableLock (fun () ->
@@ -90,47 +77,10 @@ let writeTemporaryRoot (index: int) (value: int64) =
     lock globalRootTableLock (fun () ->
         writeGlobalRootValueByIndex index value)
 
-let pinTemporaryRoots (start: int) (count: int) =
-    lock globalRootTableLock (fun () ->
-        pinnedRootFloor <- max pinnedRootFloor (start + count)
-        if globalRootCount < pinnedRootFloor then
-            globalRootCount <- pinnedRootFloor
-        writeGlobalRootContext ())
-
 let popTemporaryRoots (start: int) =
     lock globalRootTableLock (fun () ->
         globalRootCount <- max start pinnedRootFloor
         writeGlobalRootContext ())
-
-let allocPersistentRoot (value: int64) =
-    lock globalRootTableLock (fun () ->
-        if persistentRootFreeSlots.Count > 0 then
-            let slot = persistentRootFreeSlots.Pop()
-            persistentRootFreeSet.Remove(slot) |> ignore
-            writeGlobalRootValueByIndex slot value
-            persistentRootActiveCount <- persistentRootActiveCount + 1
-            slot
-        else
-            let slot = allocNativeRootSlot value
-            persistentRootActiveCount <- persistentRootActiveCount + 1
-            slot)
-
-let readPersistentRoot (slot: int) =
-    lock globalRootTableLock (fun () ->
-        if not (isPersistentRootSlot slot) then int64 jsUndefined
-        else readGlobalRootValueByIndex slot)
-
-let writePersistentRoot (slot: int) (value: int64) =
-    lock globalRootTableLock (fun () ->
-        if isPersistentRootSlot slot then
-            writeGlobalRootValueByIndex slot value)
-
-let releasePersistentRoot (slot: int) =
-    lock globalRootTableLock (fun () ->
-        if slot >= nativeScratchRootCount && slot < pinnedRootFloor && persistentRootFreeSet.Add(slot) then
-            writeGlobalRootValueByIndex slot (int64 jsUndefined)
-            persistentRootActiveCount <- max 0 (persistentRootActiveCount - 1)
-            persistentRootFreeSlots.Push(slot))
 
 let getPersistentRootActiveCount () =
     lock globalRootTableLock (fun () -> persistentRootActiveCount)

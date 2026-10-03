@@ -31,8 +31,6 @@ let StateRejected = 2
 /// value: 32-bit compressed JS value
 /// continuation: 32-bit closure ref (heap-relative)
 let PromiseSize = 40L
-let PromiseHeaderOffset = 0L
-let PromiseShapeIdOffset = 4L
 let PromiseStateOffset = 8L
 let PromiseValueOffset = 12L
 let PromiseContinuationOffset = 16L

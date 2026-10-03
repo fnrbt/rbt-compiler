@@ -313,9 +313,6 @@ let measureProgram (program: CpsProgram) : ProgramMetrics =
     { Nodes = main.Nodes + funs.Nodes
       Continuations = main.Continuations + funs.Continuations }
 
-let private isAdminSafe name contBody =
-    not (recExprUsesContOrValue name contBody)
-
 let private collectContinuationSelfUses (expr: CpsExpr) =
     let active = System.Collections.Generic.HashSet<Ident>()
     let selfUses = System.Collections.Generic.HashSet<Ident>()
@@ -612,9 +609,6 @@ let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
 
     let result = go expr
     result, removed
-
-let private labelOf name =
-    Ident.toLabel name
 
 type private ContinuationDef = {
     Kind: LambdaKind
@@ -2037,23 +2031,6 @@ let optionsFromEnvironment () =
         | true, n when n > 1 -> n
         | _ -> 8 }
 
-let private disabledOptions = {
-    AdminContinuations = false
-    ForwardContinuations = false
-    InlineSingleUseContinuations = false
-    InlineSmallMultiUseContinuations = false
-    PruneContinuationParams = false
-    Cleanup = false
-    FoldConstantBranches = false
-    PurePrimitiveDce = false
-    RemoveUnusedContinuations = false
-    MaxIterations = 1
-    MaxInlineNodes = 80L
-    MaxMultiInlineNodes = 1L
-    MaxMultiInlineTotalNodes = 24L
-    MaxMultiInlineUses = 8
-}
-
 let private anyPassEnabled options =
     options.AdminContinuations
     || options.ForwardContinuations
@@ -2216,9 +2193,3 @@ let optimizeProgramWithStats (program: CpsProgram) : CpsProgram * OptimizeStats 
 
 let optimizeProgram program =
     optimizeProgramWithStats program |> fst
-
-let optimizeProgramAdminOnly program =
-    optimizeProgramWithOptions { disabledOptions with AdminContinuations = true } program |> fst
-
-let optimizeProgramPruneOnly program =
-    optimizeProgramWithOptions { disabledOptions with PruneContinuationParams = true } program |> fst

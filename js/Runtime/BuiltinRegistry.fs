@@ -212,10 +212,6 @@ let getMethodInfo (expr: Expr) : MethodInfo =
         | _ -> failwithf "Expected method call in quotation, got: %A" e
     extract expr
 
-/// Extract MethodInfo from a typed quotation
-let getMethodInfoTyped<'T> (expr: Expr<'T>) : MethodInfo =
-    getMethodInfo expr.Raw
-
 // ============================================================================
 // Compilation Pipeline
 // ============================================================================
@@ -522,12 +518,6 @@ let private registerBuiltinGroup (quotation: Expr) =
 let defineBuiltins (quotation: Expr) =
     registerBuiltinGroup quotation
 
-let defineRuntimeBuiltins (quotation: Expr) =
-    registerBuiltinGroupWithMode (Some QLang.RuntimeGc) quotation
-
-let defineLowLevelBuiltins (quotation: Expr) =
-    registerBuiltinGroupWithMode (Some QLang.LowLevelNoGc) quotation
-
 // ============================================================================
 // Public API - MethodInfo-based Registration
 // ============================================================================
@@ -562,38 +552,6 @@ let registerBuiltinWithMode (mode: QLang.BuiltinMode option) (marker: Expr) (imp
 
 let registerBuiltin (marker: Expr) (impl: Expr) =
     registerBuiltinWithMode None marker impl
-
-let registerRuntimeBuiltin (marker: Expr) (impl: Expr) =
-    registerBuiltinWithMode (Some QLang.RuntimeGc) marker impl
-
-let registerLowLevelBuiltin (marker: Expr) (impl: Expr) =
-    registerBuiltinWithMode (Some QLang.LowLevelNoGc) marker impl
-
-/// Register a builtin with typed marker
-let registerBuiltinTyped<'T> (marker: Expr<'T>) (impl: Expr) =
-    registerBuiltin marker.Raw impl
-
-let registerRuntimeBuiltinTyped<'T> (marker: Expr<'T>) (impl: Expr) =
-    registerRuntimeBuiltin marker.Raw impl
-
-let registerLowLevelBuiltinTyped<'T> (marker: Expr<'T>) (impl: Expr) =
-    registerLowLevelBuiltin marker.Raw impl
-
-/// Check if a MethodInfo is a registered builtin
-let isBuiltinMethod (mi: MethodInfo) : bool =
-    builtinsByMethod.ContainsKey(mi)
-
-/// Get builtin by MethodInfo
-let tryGetByMethod (mi: MethodInfo) : CompiledBuiltin option =
-    match builtinsByMethod.TryGetValue(mi) with
-    | true, b -> Some b
-    | false, _ -> None
-
-/// Get address of a builtin by MethodInfo
-let getAddressByMethod (mi: MethodInfo) : int64 =
-    match builtinsByMethod.TryGetValue(mi) with
-    | true, b -> b.Address
-    | false, _ -> failwithf "Unknown builtin method: %s.%s" mi.DeclaringType.Name mi.Name
 
 // ============================================================================
 // Name-based compatibility API

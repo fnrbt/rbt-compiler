@@ -213,14 +213,6 @@ let private coreGlobalSyncNames =
       "typeErrorNullObj"
       "typeErrorUndefinedObj" ]
 
-let private managedBoundaryStrict () =
-    match Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT") with
-    | "1"
-    | "true"
-    | "True"
-    | "TRUE" -> true
-    | _ -> false
-
 let private envValueIsExplicitFalse (value: string) =
     match value with
     | "0"
@@ -253,32 +245,6 @@ let private configuredSnapshotLoadPath () =
         else
             None
     | path -> Some (path, false)
-
-let private configuredSnapshotSavePath (loadedFromSnapshot: bool) (usedAutoLoadPath: string option) =
-    match Environment.GetEnvironmentVariable("JS_SNAPSHOT_SAVE") with
-    | null
-    | "" ->
-        if loadedFromSnapshot then
-            None
-        else
-            usedAutoLoadPath
-    | path -> Some path
-
-let private saveSnapshotAtomically (path: string) (jit: JitCompiler) (repoRoot: string) =
-    let dir = System.IO.Path.GetDirectoryName(path)
-    if not (String.IsNullOrEmpty dir) then
-        System.IO.Directory.CreateDirectory(dir) |> ignore
-    let tmpPath =
-        sprintf "%s.%d.tmp" path System.Environment.ProcessId
-    try
-        if System.IO.File.Exists(tmpPath) then
-            System.IO.File.Delete(tmpPath)
-        let bytes = Js.Runtime.Snapshot.save tmpPath jit repoRoot
-        System.IO.File.Move(tmpPath, path, true)
-        bytes
-    finally
-        if System.IO.File.Exists(tmpPath) then
-            try System.IO.File.Delete(tmpPath) with _ -> ()
 
 let private saveSnapshotAtomicallyWithRuntimeExtension
     (path: string)
@@ -359,9 +325,6 @@ let private syncCoreGlobalsToGlobalThis () =
     // Global publication is owned by runtime/QuoteLang installers writing
     // shaped properties on globalThis. There is no side replay path.
     ignore coreGlobalSyncNames
-
-let syncCoreRuntimeGlobalsToGlobalThis () =
-    syncCoreGlobalsToGlobalThis ()
 
 let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     let heap = Js.Runtime.Heap.get()
@@ -459,9 +422,6 @@ let tryGetLoadedRuntimeThunkAddresses () : (string * int64)[] option =
     loadedRuntimeExtension
     |> Option.map (fun extension ->
         extension.Thunks |> Array.map (fun entry -> entry.Label, entry.Address))
-
-let hasLoadedRuntimeExtension () =
-    loadedRuntimeExtension.IsSome
 
 let private makeRuntimeExtensionSnapshot (thunks: (string * int64)[]) : Js.Runtime.Snapshot.RuntimeExtension =
     { FuncTable = Js.Runtime.FuncTable.snapshot()
@@ -1183,24 +1143,6 @@ let private runModuleBits (entryPath: string) : int64 =
 let runModuleToString (entryPath: string) : string =
     valueBitsToString (runModuleBits entryPath)
 
-/// Run a pre-resolved module graph (for browser-side URL-based modules).
-let private runModuleGraphCoreBits (syncCoreGlobals: bool) (modules: Js.Compile.ModuleLoader.ResolvedModule list) : int64 =
-    withSerializedJsExecution (fun () ->
-    let jit = ensureJitInitialized()
-    withBaselineExecutionTimeout (sprintf "module-graph count=%d" modules.Length) (fun () ->
-    let func = Js.Compile.Compile.compileModuleGraph jit modules
-    if syncCoreGlobals then
-        syncCoreGlobalsToGlobalThis ()
-    let currentShapeCount = int (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount))
-    Js.Compile.Compile.ensureShapeCapacity (currentShapeCount + 2048)
-    let label = sprintf "module-graph count=%d" modules.Length
-    let result = Js.Compile.Compile.runWithHeapNamed label func
-    raisePendingJsException label
-    result))
-
-let runModuleGraphToString (modules: Js.Compile.ModuleLoader.ResolvedModule list) : string =
-    valueBitsToString (runModuleGraphCoreBits true modules)
-
 let runModuleGraphForEffects (modules: Js.Compile.ModuleLoader.ResolvedModule list) : unit =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()
@@ -1252,9 +1194,6 @@ let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64
 
 let runPageScriptToString (code: string) : string =
     valueBitsToString (runPageScriptCoreBits true code)
-
-let runPageScriptNoCoreGlobalSyncToString (code: string) : string =
-    valueBitsToString (runPageScriptCoreBits false code)
 
 let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
     withSerializedJsExecution (fun () ->
@@ -1336,25 +1275,6 @@ let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
 
 let runPageScriptForEffects (code: string) : unit =
     runPageScriptForEffectsTimed code |> ignore
-
-/// Demo: Parser
-let demoParser() =
-    printfn "=== Parser Demo ==="
-
-    let testParse code =
-        try
-            let ast = parse code
-            printfn "  '%s' -> %d statements" code (List.length ast)
-        with ex ->
-            printfn "  '%s' -> Error: %s" code ex.Message
-
-    testParse "var x = 10;"
-    testParse "console.log(1 + 2);"
-    testParse "function add(a, b) { return a + b; }"
-    testParse "var obj = { x: 1, y: 2 };"
-    testParse "if (x > 0) { y = 1; } else { y = 2; }"
-
-    printfn ""
 
 /// Run a test and check the result (using JIT compiler)
 let runTest (name: string) (code: string) (expected: string option) =
@@ -4879,82 +4799,6 @@ let private runBaselineV4Levels maxLevel =
             eprintfn "First failing B4 level: %d (%d/%d)" level passed total
             1
         | None -> 0)
-
-/// Test JIT compiler with simple programs
-let testJit() =
-    printfn "\n=== JIT Compiler Tests ==="
-
-    let testJitExpect name code expected =
-        printf "  JIT: %-35s " name
-        try
-            let resultStr = runToString code
-            if resultStr = expected then
-                printfn "[PASS] -> %s" resultStr
-                true
-            else
-                printfn "[FAIL] expected %s, got %s" expected resultStr
-                false
-        with ex ->
-            printfn "[CRASH] %s" ex.Message
-            false
-
-    let mutable passed = 0
-    let mutable total = 0
-
-    let test name code expected =
-        total <- total + 1
-        if testJitExpect name code expected then passed <- passed + 1
-
-    // Literals
-    test "Number literal" "42" "42"
-    test "Boolean true" "true" "true"
-    test "Boolean false" "false" "false"
-    test "Null" "null" "null"
-    test "Undefined" "undefined" "undefined"
-
-    // Arithmetic
-    test "Addition" "10 + 20" "30"
-    test "Subtraction" "50 - 8" "42"
-    test "Multiplication" "6 * 7" "42"
-    test "Division" "84 / 2" "42"
-
-    // Variables
-    test "Variable decl" "var x = 5; x" "5"
-    test "Variable assign" "var x = 1; x = 42; x" "42"
-
-    // Functions
-    test "Simple function" "function f() { return 42; } f()" "42"
-    test "Function with param" "function f(x) { return x; } f(42)" "42"
-    test "Two params return first" "function f(a,b) { return a; } f(10,32)" "10"
-    test "Two params return second" "function f(a,b) { return b; } f(10,32)" "32"
-    // Functions with arithmetic
-    test "Function returns constant" "function f() { return 42; } f()" "42"
-    test "Function nested calls" "function f() { return 42; } function g() { return f(); } g()" "42"
-    test "Function add constants" "function f() { return 10 + 32; } f()" "42"
-    test "Function subtract" "function f() { return 50 - 8; } f()" "42"
-    test "Function multiply" "function f() { return 6 * 7; } f()" "42"
-    test "Function divide" "function f() { return 84 / 2; } f()" "42"
-    test "Function with params add" "function add(a,b) { return a + b; } add(10, 32)" "42"
-    test "Function complex expr" "function f(x) { return x * 2 + 10; } f(16)" "42"
-
-    // Conditionals
-    test "If true branch" "var x = 0; if (true) { x = 1; } x" "1"
-    test "If false branch" "var x = 0; if (false) { x = 1; } x" "0"
-
-    // Loops with arithmetic
-    test "While loop" "var i = 0; var sum = 0; while (i < 5) { sum = sum + i; i = i + 1; } sum" "10"
-    test "For loop" "var sum = 0; for (var i = 0; i < 5; i = i + 1) { sum = sum + i; } sum" "10"
-    test "Factorial" "function fact(n) { if (n < 2) { return 1; } return n * fact(n - 1); } fact(5)" "120"
-    test "Fibonacci" "function fib(n) { if (n < 2) { return n; } return fib(n-1) + fib(n-2); } fib(10)" "55"
-
-    // Comparisons
-    test "Less than true" "5 < 10" "true"
-    test "Less than false" "10 < 5" "false"
-    test "Greater than" "10 > 5" "true"
-    test "Equality" "42 == 42" "true"
-    test "Inequality" "42 != 10" "true"
-
-    printfn "  JIT: %d/%d passed" passed total
 
 /// Interactive REPL for testing JavaScript
 let replLoop () =

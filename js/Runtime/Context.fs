@@ -49,9 +49,6 @@ type ShapeHeader =
     val mutable ValidityCellIdx: int32 // [12:4] Byte offset into validity cell array (0 = none)
     // PropDescriptor[] follows immediately after
 
-/// Maximum properties per shape for fixed-size allocation.
-let MaxPropsPerShape = 32
-
 /// Size of each shape block in bytes.
 /// 1KB is large enough for common small shapes while avoiding the old 4KB-per-shape waste.
 let ShapeBlockSize = 1024
@@ -816,9 +813,6 @@ module ICState =
     let Monomorphic = 1
     let Polymorphic = 2
     let Megamorphic = 3
-
-/// Size of polymorphic IC data
-let PolyICDataSize = Marshal.SizeOf<PolyICData>()
 
 /// Native IC arena stride.  Each slot stores the 72-byte PolyICData payload
 /// followed by B4 property metadata used by threaded IC words.

@@ -28,8 +28,6 @@ let private domHooks = {
     SetTextContent = None
 }
 
-let getDomHooks () = domHooks
-
 let clearDomHooks () =
     domHooks.GetElementById <- None
     domHooks.GetBody <- None

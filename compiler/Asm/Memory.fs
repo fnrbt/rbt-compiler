@@ -142,17 +142,6 @@ let freeExecutable (ptr: nativeint) (size: int) =
     else
         Unix.munmap(ptr, unativeint size) |> ignore
 
-/// Make memory executable (if not already)
-let makeExecutable (ptr: nativeint) (size: int) =
-    if isWindows then
-        let mutable oldProtect = 0u
-        if not (Windows.VirtualProtect(ptr, unativeint size, Windows.PAGE_EXECUTE_READ, &oldProtect)) then
-            failwithf "VirtualProtect failed: %d" (Marshal.GetLastWin32Error())
-    else
-        let prot = Unix.PROT_READ ||| Unix.PROT_EXEC
-        if Unix.mprotect(ptr, unativeint size, prot) <> 0 then
-            failwithf "mprotect failed: %d" (Marshal.GetLastWin32Error())
-
 /// Copy code to executable memory
 let copyCode (code: byte[]) (dest: nativeint) =
     Marshal.Copy(code, 0, dest, code.Length)

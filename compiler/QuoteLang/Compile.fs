@@ -154,13 +154,6 @@ let private requireTypedPointerNoByteArithmetic (name: string) =
     | GcManagedOnly ->
         failwithf "QuoteLang pointer marker '%s' requires typed-unsafe mode" name
 
-let private requireGcOrRawAllocation (name: string) =
-    match (currentOptions()).MemoryAccess, (currentOptions()).Allocation with
-    | RawMemory, _
-    | _, GcAllocation -> ()
-    | _ ->
-        failwithf "QuoteLang allocation marker '%s' requires GC allocation mode or raw memory mode" name
-
 /// Type/id environment for quotation-local variables.
 ///
 /// HighLang source-name uniquification is not currently active in the main
@@ -214,11 +207,6 @@ let private bindName (env: TypeEnv) (name: string) (typ: TrackedType) =
         Types = Map.add name typ env.Types
         NameIds = Map.add name id env.NameIds },
     id
-
-let private bindNameWithId (env: TypeEnv) (name: string) (typ: TrackedType) (id: Ident.Ident) =
-    { env with
-        Types = Map.add name typ env.Types
-        NameIds = Map.add name id env.NameIds }
 
 let private tryFindType (env: TypeEnv) (name: string) =
     Map.tryFind name env.Types
@@ -590,11 +578,6 @@ let private defineDataPropertyWithFlagsExpr target name value flags =
                                         jsBuiltin "obj_set_prop_flags" [targetRef; nameRef; flagsRef],
                                         valueRef))))))))
 
-let private defineBootstrapDataPropertyExpr target name value =
-    HL.Seq(
-        jsBuiltin "obj_define_own_data_by_name" [target; name; value],
-        value)
-
 let private definePropertyValueExpr
     (target: HL.Expr)
     (name: HL.Expr)
@@ -673,17 +656,6 @@ let private defineAccessorPropertyValueExpr
                     actions.Add(jsBuiltin "obj_set_accessor_setter" [target; nameRef; setterRef])
                 actions.Add(jsBuiltin "obj_set_prop_flags" [target; nameRef; flags])
                 HL.seqList (Seq.toList actions))))
-
-let private defineAccessorPropertyExpr target name getter setter enumerable configurable =
-    defineAccessorPropertyValueExpr
-        target
-        name
-        getter
-        setter
-        (HL.Lit(HL.LBool enumerable))
-        (HL.Lit(HL.LBool configurable))
-        true
-        true
 
 let private setPropertyExpr target name value =
     jsBuiltin "obj_set_by_val" [target; name; value]
@@ -5664,9 +5636,6 @@ let private compileTypedQuotationWithOptionsNamed (name: string) (options: Compi
                 tCompile
         result)
 
-let compileTypedQuotationWithOptions (options: CompileOptions) (expr: Expr) : HL.Expr =
-    compileTypedQuotationWithOptionsNamed "<anon>" options expr
-
 let private compileStmtWithCtxWithOptionsNamed (name: string) (options: CompileOptions) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
     withOptions options (fun () ->
         let profile = qlangCompileProfileEnabled()
@@ -5680,9 +5649,6 @@ let private compileStmtWithCtxWithOptionsNamed (name: string) (options: CompileO
                 tCompile
                 tCompile
         result)
-
-let compileStmtWithCtxWithOptions (options: CompileOptions) (ctx: CompileCtx) (expr: Expr) : HL.Expr * CompileCtx =
-    compileStmtWithCtxWithOptionsNamed "<stmt>" options ctx expr
 
 let compileTypedQuotationOnCompilerStack (name: string) (expr: Expr) : HL.Expr =
     withCompilerStack name (fun () -> compileTypedQuotationWithOptionsNamed name rawMemoryOptions expr)
@@ -5698,18 +5664,3 @@ let compileStmtWithCtxOnCompilerStackWithMode (mode: BuiltinMode) (name: string)
 
 let compileGcQuotation (expr: Expr) : HL.Expr =
     withCompilerStack "quotelang-gc" (fun () -> compileTypedQuotationWithOptionsNamed "quotelang-gc" gcSafeOptions expr)
-
-let compileTypedUnsafeQuotation (expr: Expr) : HL.Expr =
-    compileTypedQuotationWithOptions typedUnsafeOptions expr
-
-/// Top-level: compile typed quotation to imperative statement.
-/// Existing runtime builtins still use the raw mode until they are
-/// converted to typed accessors.
-let compileTypedQuotation (expr: Expr) : HL.Expr =
-    compileTypedQuotationWithOptions rawMemoryOptions expr
-
-let compileRawQuotation (expr: Expr) : HL.Expr =
-    let lowered = lowerRestrictedLocalHelpers expr
-    withOptions rawMemoryOptions (fun () ->
-        let (result, _, _) = compileExpr emptyTypeEnv lowered
-        result)

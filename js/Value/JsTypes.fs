@@ -160,20 +160,11 @@ let toRaw (v: JsVal) : int64 =
     | Smi n -> (int64 n <<< 3) ||| ValueTag.Smi
     | Heap ptr -> ptr
 
-/// Create a JsVal from a boolean
-let jsBool (b: bool) : JsVal = Bool b
-
 /// The null value
 let jsNull : JsVal = Null
 
 /// The undefined value
 let jsUndefined : JsVal = Undefined
-
-/// Create a JsVal from an integer (as Smi)
-let jsSmi (n: int32) : JsVal = Smi n
-
-/// Create a JsVal from a heap pointer
-let jsHeap (ptr: int64) : JsVal = Heap ptr
 
 // ============================================================================
 // Opaque Heap Pointer Types (compatibility)
@@ -198,26 +189,11 @@ type JsFunction = private JsFunction of int64
 // Intrinsic Operations (compatibility)
 // ============================================================================
 
-/// Get array length
-let arrayLen (a: JsArray) : int32 = failwith "intrinsic"
-
 /// Get array element (no bounds check)
 let arrayGet (a: JsArray) (i: int32) : int64 = failwith "intrinsic"
 
 /// Set array element (no bounds check)
 let arraySet (a: JsArray) (i: int32) (v: int64) : unit = failwith "intrinsic"
 
-/// Get object shape ID
-let objectShape (o: JsObject) : int32 = failwith "intrinsic"
-
-/// Get object slot by index
-let objectSlot (o: JsObject) (i: int32) : int64 = failwith "intrinsic"
-
-/// Set object slot by index
-let objectSetSlot (o: JsObject) (i: int32) (v: int64) : unit = failwith "intrinsic"
-
 /// Get string length
 let stringLen (s: JsString) : int32 = failwith "intrinsic"
-
-/// Get character at index (as code point)
-let stringChar (s: JsString) (i: int32) : int32 = failwith "intrinsic"

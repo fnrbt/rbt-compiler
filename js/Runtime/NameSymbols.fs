@@ -260,12 +260,6 @@ let internName (text: string) : int32 =
         writeContext()
         symbol
 
-let tryFindName (text: string) : int32 =
-    ensureInitialized()
-    let hash = hashText text
-    let slot = mapFindSlot hash text
-    Marshal.ReadInt32(mapEntryPtr slot + nativeint MapSymbolOffset)
-
 let stringBits symbol =
     ensureInitialized()
     if symbol <= 0 || int symbol >= count then

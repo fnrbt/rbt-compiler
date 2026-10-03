@@ -366,7 +366,6 @@ let mutable private diagJsCallIndirect = 0
 let mutable private diagCopyCoalesced = 0
 let mutable private diagFlattenSFallback = 0
 let mutable private diagFlattenSCalls = 0
-let mutable private diagBlocksBefore = 0
 let mutable private diagGcStackMapsBuilt = 0
 let mutable private diagGcStackMapFrames = 0
 let mutable private diagGcStackMapRootSlots = 0
@@ -453,15 +452,6 @@ let private gcSiteTraceEnabled () =
     | "1" | "true" | "TRUE" | "True" -> true
     | _ -> false
 
-let clearLastGcSiteDiagnostic () =
-    Marshal.WriteInt64(gcSiteDiagBuf, 0L)
-
-let resetGcSiteDiagnostics () =
-    lock gcSiteLock (fun () ->
-        gcSiteCounter <- 0L
-        gcSiteDescriptions.Clear())
-    clearLastGcSiteDiagnostic ()
-
 let getLastGcSiteId () =
     Marshal.ReadInt64(gcSiteDiagBuf)
 
@@ -521,13 +511,6 @@ let private loadContextFieldBytes (dest: Reg) (offset: int) = Context.loadFieldB
 let storeContextField (offset: int) (src: Reg) : S = Context.storeField offset src
 
 let private storeContextFieldBytes (offset: int) (src: Reg) = Context.storeFieldBytes offset src
-
-/// Convert a JS heap offset in RAX to an absolute address.
-/// Used when dereferencing a heap pointer to access object fields/slots.
-let derefHeapPtr () : S list =
-    [
-        Heap.absFromOffset Reg.RAX Reg.RAX
-    ]
 
 /// Conditionally set EntryRBP in context: only if it's currently 0.
 /// When called from managed code, EntryRBP is 0 and we set it to RBP.
@@ -659,7 +642,6 @@ let getTypeErrorAbortCountRaw () = Marshal.ReadInt64(typeErrorAbortCountBuf)
 /// Counter for IC abort fallthroughs (pinned memory for JIT access)
 let private icAbortFallthroughCountBuf = Js.Asm.Memory.StableAlloc.alloc 8
 do Marshal.WriteInt64(icAbortFallthroughCountBuf, 0L)
-let icAbortFallthroughCountPtr = icAbortFallthroughCountBuf
 let getIcAbortFallthroughCount () = Marshal.ReadInt64(icAbortFallthroughCountBuf)
 
 /// Counter for ThrowWithUnwind instruction (raw, pinned for JIT)
@@ -667,10 +649,6 @@ let private throwWithUnwindCountBuf = Js.Asm.Memory.StableAlloc.alloc 48  // [co
 do for i in 0..5 do Marshal.WriteInt64(throwWithUnwindCountBuf + nativeint (i * 8), 0L)
 let throwWithUnwindCountPtr = throwWithUnwindCountBuf
 let getThrowWithUnwindCount () = Marshal.ReadInt64(throwWithUnwindCountBuf)
-let getThrowWithUnwindLastValue () = Marshal.ReadInt64(throwWithUnwindCountBuf + 8n)
-let getThrowWithUnwindLastIP () = Marshal.ReadInt64(throwWithUnwindCountBuf + 16n)
-let getThrowWithUnwindLastSiteId () = Marshal.ReadInt64(throwWithUnwindCountBuf + 24n)
-let getThrowWithUnwindLastChain () = Marshal.ReadInt64(throwWithUnwindCountBuf + 32n)
 let getThrowWithUnwindTookAbort () = Marshal.ReadInt64(throwWithUnwindCountBuf + 40n)
 let mutable private twuSiteCounter = 0
 
@@ -807,10 +785,6 @@ let mutable disableICGetForDebug = false
 let private useConservativeJitICGet =
     System.Environment.GetEnvironmentVariable("JS_JIT_IC_CONSERVATIVE") <> "0"
 
-// IC instruction helpers
-/// Mask 3 low tag bits: and rax, 0xFFFFFFF8
-let icMaskTags () = andImmBest Reg.RAX -8
-
 /// Load 32-bit shape ID from [rax+4]: mov ecx, [rax+4] (after uniform header)
 let icLoadShapeRax () = movReg32MemDisp8 Reg.RCX Reg.RAX 4y
 
@@ -823,23 +797,11 @@ let icLoadDwordR8 () = movReg32Mem Reg.R8 Reg.R8
 /// Load 32-bit value from [r8]: mov r9d, [r8]
 let icLoadR9FromR8 () = movReg32Mem Reg.R9 Reg.R8
 
-/// Load 32-bit value from [r8+disp8]: mov r8d, [r8+disp8]
-let icLoadR8Disp8 (disp: int8) = movReg32MemDisp8 Reg.R8 Reg.R8 disp
-
 /// Load 32-bit value from [r8+disp8]: mov r11d, [r8+disp8]
 let icLoadR11FromR8Disp8 (disp: int8) = movReg32MemDisp8 Reg.R11 Reg.R8 disp
 
 /// Load 32-bit value from [r8+disp8]: mov edx, [r8+disp8]
 let icLoadEdxFromR8Disp8 (disp: int8) = movReg32MemDisp8 Reg.RDX Reg.R8 disp
-
-/// Load 32-bit value from [r8+disp8]: mov r9d, [r8+disp8]
-let icLoadR9FromR8Disp8 (disp: int8) = movReg32MemDisp8 Reg.R9 Reg.R8 disp
-
-/// Sign-extend load dword from [rax+r8]: movsxd rax, dword [rax+r8]
-let icMovsxdRaxR8 () = movsxdRegMemSib Reg.RAX Reg.RAX Reg.R8
-
-/// Sign-extend load dword from [rax+r11]: movsxd rax, dword [rax+r11]
-let icMovsxdRaxR11 () = movsxdRegMemSib Reg.RAX Reg.RAX Reg.R11
 
 /// Caller-saved registers that need save/restore around calls
 let private callerSavedRegSet = System.Collections.Generic.HashSet([Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.R13; Reg.RDX])
@@ -1143,25 +1105,6 @@ let private directRegParamLoad (ctx: AllocCtx) (paramCount: int) =
                 pending.RemoveAt 0
     items |> Seq.toList |> seqList
 
-let private storeRegToRspOffset (offset: int) (src: Reg) : S =
-    if offset >= -128 && offset <= 127 then
-        Instr(movMemDisp8Reg Reg.RSP (int8 offset) src)
-    else
-        Instr(movMemDisp32Reg Reg.RSP offset src)
-
-let private storeImm64ToRspOffsetBest (offset: int) (value: int64) : S =
-    match tryImm32 value with
-    | Some imm ->
-        if offset >= -128 && offset <= 127 then
-            Instr(movMemDisp8Imm32 Reg.RSP (int8 offset) imm)
-        else
-            Instr(movMemDisp32Imm32 Reg.RSP offset imm)
-    | None ->
-        seqList [
-            Instr(movImmBest Reg.RDX value)
-            storeRegToRspOffset offset Reg.RDX
-        ]
-
 let private pushImm64Best (value: int64) : S =
     match tryImm32 value with
     | Some imm ->
@@ -1196,20 +1139,6 @@ let private storeImm32ToMemOffsetBest (baseReg: Reg) (offset: int) (value: int32
         Instr(movMemDisp8Imm32_32 baseReg (int8 offset) value)
     else
         Instr(movMemDisp32Imm32_32 baseReg offset value)
-
-let private loadLocToReg (loc: Location) (dst: Reg) : S =
-    match loc with
-    | InReg reg ->
-        if reg = dst then Nil
-        else Instr(X64.movRegReg dst reg)
-    | Stack offset -> loadStackSlotToReg offset dst
-
-let private storeRegToLoc (loc: Location) (src: Reg) : S =
-    match loc with
-    | InReg reg ->
-        if reg = src then Nil
-        else Instr(X64.movRegReg reg src)
-    | Stack offset -> storeRegToStackSlot offset src
 
 let private ensureGcHome (ctx: AllocCtx) (vr: VReg) =
     match ctx.GcHomes.TryGetValue(vr) with
@@ -1358,82 +1287,6 @@ let private popGcBitmapRootFrame (map: GcStackMap) =
             Instr(X64.xorRegReg Reg.RDX Reg.RDX)
             storeContextField Context.GcRootSpillCount Reg.RDX
         ]
-
-let private currentRootLocs (ctx: AllocCtx) =
-    ctx.RootKinds
-    |> Seq.choose (fun kv ->
-        if kv.Value then
-            match ctx.VRegLoc.TryGetValue(kv.Key) with
-            | true, loc -> Some loc
-            | _ -> None
-        else
-            None)
-    |> Seq.distinct
-    |> Seq.toArray
-
-let private consumeAllocSafepointRootLocs (ctx: AllocCtx) (kind: string) =
-    let liveRoots =
-        if ctx.NextAllocSafepoint < ctx.AllocSafepointRoots.Length then
-            let roots = ctx.AllocSafepointRoots.[ctx.NextAllocSafepoint]
-            ctx.NextAllocSafepoint <- ctx.NextAllocSafepoint + 1
-            roots
-        else
-            [||]
-    let rootLocs =
-        liveRoots
-        |> Array.choose (fun vr ->
-            match ctx.RootKinds.TryGetValue(vr), ctx.VRegLoc.TryGetValue(vr) with
-            | (true, true), (true, loc) -> Some loc
-            | _ -> None)
-        |> Seq.distinct
-        |> Seq.toArray
-    if shouldTraceGcRoots () then
-        let fmtLoc = function
-            | InReg r -> sprintf "reg:%A" r
-            | Stack off -> sprintf "stack:%d" off
-        eprintfn "[gc-root-trace] func=%s kind=%s ap=%d liveRoots=%d rootLocs=%d sampleLive=%A sampleLocs=%A"
-            currentCompileFuncName
-            kind
-            ctx.NextAllocSafepoint
-            liveRoots.Length
-            rootLocs.Length
-            (liveRoots |> Array.truncate 24)
-            (rootLocs |> Array.truncate 24 |> Array.map fmtLoc)
-    rootLocs
-
-let private consumeCallSafepointRootLocs (ctx: AllocCtx) (kind: string) =
-    let found, liveRoots =
-        if ctx.NextJsCallSafepoint < ctx.JsCallSafepointRoots.Length then
-            let roots = ctx.JsCallSafepointRoots.[ctx.NextJsCallSafepoint]
-            ctx.NextJsCallSafepoint <- ctx.NextJsCallSafepoint + 1
-            true, roots
-        else
-            false, [||]
-    let rootLocs =
-        if found then
-            liveRoots
-            |> Array.choose (fun vr ->
-                match ctx.RootKinds.TryGetValue(vr), ctx.VRegLoc.TryGetValue(vr) with
-                | (true, true), (true, loc) -> Some loc
-                | _ -> None)
-            |> Seq.distinct
-            |> Seq.toArray
-        else
-            currentRootLocs ctx
-    if shouldTraceGcRoots () then
-        let fmtLoc = function
-            | InReg r -> sprintf "reg:%A" r
-            | Stack off -> sprintf "stack:%d" off
-        eprintfn "[gc-root-trace] func=%s kind=%s ap=%d found=%b liveRoots=%d rootLocs=%d sampleLive=%A sampleLocs=%A"
-            currentCompileFuncName
-            kind
-            ctx.NextJsCallSafepoint
-            found
-            liveRoots.Length
-            rootLocs.Length
-            (liveRoots |> Array.truncate 24)
-            (rootLocs |> Array.truncate 24 |> Array.map fmtLoc)
-    rootLocs
 
 let private consumeAllocSafepointStackMap (ctx: AllocCtx) (kind: string) =
     let liveRoots =
@@ -2315,9 +2168,6 @@ let rec private freeVRegsWithLabelsCached
         cache.[expr] <- live
         live
 
-let private freeVRegsWithLabels (labelLiveIns: Map<string, Set<VReg>>) (expr: Expr) : Set<VReg> =
-    freeVRegsWithLabelsCached (emptyFreeVRegsCache()) labelLiveIns expr
-
 let rec private freeVRegsCached (ctx: AllocCtx) (expr: Expr) : Set<VReg> =
     match ctx.FreeVRegsCache.TryGetValue expr with
     | true, live -> live
@@ -2470,9 +2320,6 @@ let private computeLabelLiveIns (expr: Expr) : Map<string, Set<VReg>> =
                 liveIns <- Map.add name computed liveIns
                 changed <- true
     liveIns
-
-let private freeVRegs (expr: Expr) : Set<VReg> =
-    freeVRegsWithLabels (computeLabelLiveIns expr) expr
 
 let private releaseDeadAtomUsesWithLive (ctx: AllocCtx) (liveAfter: Set<VReg>) (atoms: Atom list) =
     if localRaEnabled() then
@@ -3323,19 +3170,6 @@ let computeAllocSafepointRoots (expr: Expr) : VReg array array =
 let computeAllocSafepointRootsForTesting (expr: Expr) : VReg array array =
     computeAllocSafepointRoots expr
 
-let private computeJsCallSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr) : VReg array array =
-    computeSafepointRoots
-        (fun node bodyFree ->
-            match node with
-            | JsCall(v, _, _, _, _)
-            | JsCallIndirect(v, _, _, _, _) -> Some (Set.remove v bodyFree |> Set.toArray)
-            | _ -> None)
-        labelLiveIns
-        expr
-
-let computeJsCallSafepointRoots (expr: Expr) : VReg array array =
-    computeJsCallSafepointRootsWithLabelLiveIns (computeLabelLiveIns expr) expr
-
 let private registeredBuiltinMaySafepoint (builtins: BuiltinRegistry) name =
     BuiltinRegistry.isRegistered builtins name
     && name <> "fsharp_array_set"
@@ -3643,69 +3477,6 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
 
 /// Address of normalizeArgs intrinsic (set during init)
 let mutable normalizeArgsAddr : int64 = 0L
-
-/// Set the normalizeArgs intrinsic address
-let setNormalizeArgs (addr: int64) =
-    normalizeArgsAddr <- addr
-
-/// Generate JS function prologue
-/// declaredParams: number of declared parameters
-/// needsArguments: whether function uses 'arguments' object
-/// Returns: prologue code and stack offset for first local after params
-let genJsPrologue (declaredParams: int) (needsArguments: bool) : S * int =
-    let paramSlotsSize = declaredParams * 8
-
-    let prologue = LabelBlock [
-        ("js_prologue", seqList [
-            // Standard frame setup
-            Frame.enter
-            // Reserve space for local param slots + locals
-            Instr(X64.subImmBest Reg.RSP (paramSlotsSize + 2048))
-
-            Frame.loadArgCount Reg.RAX
-
-            // Compare with declared param count
-            Instr(X64.movImm64 Reg.RCX (uint64 declaredParams))
-            Instr(X64.cmpRegReg Reg.RAX Reg.RCX)
-            Br(Cond.CEqual(Reg.RAX, Reg.RCX), "js_fast_path", "js_slow_path")
-        ])
-
-        // Fast path: argCount == declaredParams, copy the incoming args down
-        // into the local param slots.
-        ("js_fast_path", seqList [
-            yield! [0 .. declaredParams - 1] |> List.map (fun i ->
-                seqList [
-                    Frame.loadArg Reg.RAX i
-                    Frame.storeLocalParam i Reg.RAX
-                ])
-            Js.Asm.StructuredAsm.Goto "js_prologue_done"
-        ])
-
-        // Slow path: call normalizeArgs intrinsic
-        ("js_slow_path", seqList [
-            // Args: declaredCount (RCX), argCount (RDX), srcPtr (R8), destPtr (R9)
-            Instr(X64.movImm64 Reg.RCX (uint64 declaredParams))  // declaredCount
-            Frame.loadArgCount Reg.RDX
-            // srcPtr = address of incoming arg 0
-            Instr(X64.movRegReg Reg.R8 framePtr)
-            Instr(X64.addImmBest Reg.R8 (Frame.argSlot 0))
-            // destPtr = address of local param slot 0
-            Instr(X64.movRegReg Reg.R9 framePtr)
-            Instr(X64.addImmBest Reg.R9 (Frame.localParamSlot 0))
-            // Shadow space
-            Instr(X64.subImmBest Reg.RSP 32)
-            // Call normalizeArgs
-            if normalizeArgsAddr <> 0L then CallAddr normalizeArgsAddr
-            else Nil
-            Instr(X64.addImmBest Reg.RSP 32)
-            Js.Asm.StructuredAsm.Goto "js_prologue_done"
-        ])
-
-        ("js_prologue_done", Nil)
-    ]
-
-    // Return prologue and the first stack offset past the local param slots
-    (prologue, Frame.localParamSlot declaredParams)
 
 let private genFSharpFieldSetSmi (ctx: AllocCtx) prefix followForwarding writeResult arr index value =
     let disp = compactArrayFieldDisp index
@@ -9520,9 +9291,6 @@ let private genPrimopEffectOnlyWithCallerSaved
     | _ ->
         genPrimopWithCallerSaved ctx builtins callerSavedRegs primop args
 
-let private genPrimopEffectOnly (ctx: AllocCtx) (builtins: BuiltinRegistry) (primop: Primop) (args: Atom list) : S =
-    genPrimopEffectOnlyWithCallerSaved ctx builtins None primop args
-
 /// Process linear LowIR nodes in a tight loop, returning the first non-linear node.
 let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: ResizeArray<S>) (startExpr: Expr) : LinearTerminal =
     let mutable current = startExpr
@@ -10965,140 +10733,6 @@ let genStackAlloc (ownerName: string) (frameSize: int) : S =
 /// live roots at safepoints, and non-root temporaries may contain arbitrary bits.
 let genFrameInit (_ctx: AllocCtx) (_initialStackOffset: int) (_frameSize: int) : S =
     Nil
-
-/// Compile to executable bytes
-/// Generated function signature: nativeint (contextPtr) -> int64
-/// contextPtr points to RuntimeContext (immediately before heap base)
-let compileToBytes (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] =
-    let expr =
-        expr
-        |> LowIR.lowerGotoArgsToAssignments
-        |> LowIR.normalizeSemanticBuiltins
-    currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
-    currentCompileFuncName <- "<main>"
-    let initialStackOffset = Frame.firstSpillSlot
-    let exnChainSlot = exnChainSlotFor initialStackOffset expr
-    let labelLiveIns = computeLabelLiveIns expr
-    let ctx = {
-        FreeRegs = allocatableRegs
-        FreeStackSlots = []
-        VRegLoc = System.Collections.Generic.Dictionary()
-        VRegBindCounts = computeVRegBindCounts expr
-        RootKinds = System.Collections.Generic.Dictionary()
-        KnownAllocPtrs = System.Collections.Generic.HashSet()
-        KnownFreshHeapRefs = System.Collections.Generic.HashSet()
-        GcHomes = System.Collections.Generic.Dictionary()
-        ReleaseProtected = System.Collections.Generic.HashSet()
-        LabelLiveIns = labelLiveIns
-        FreeVRegsCache = emptyFreeVRegsCache()
-        VRegRootFacts = Set.empty
-        LabelRefCounts = computeLabelRefCounts expr
-        FunctionReturnRoots = Map.empty
-        FunctionParamRoots = Map.empty
-        FunctionMaySafepoints = Map.empty
-        DirectRegCallAbiFunctions = Set.empty
-        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns expr
-        NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns expr
-        NextJsCallSafepoint = 0
-        StackOffset = stackOffsetAfterReservedSlots initialStackOffset exnChainSlot
-        InitialStackOffset = initialStackOffset
-        ExnChainSlot = exnChainSlot
-        IsMainEntry = true
-        AllocatedCallerSaved = System.Collections.Generic.HashSet()
-        GcStackMapCount = 0
-        GcStackMapRootSlots = 0
-        GcStackMapBitmapWords = 0
-        LocalRaReleases = 0
-        LocalRaRegReuses = 0
-        LocalRaStackReuses = 0
-    }
-
-    let body = compile ctx builtins expr
-    currentCompileFuncName <- ""
-    let argReg = entryContextReg
-    let frameSize = computeFrameSize ctx initialStackOffset
-    eprintfn "[codegen-main] frame=%d bytes (%d stack slots)" frameSize (frameSize / 8)
-
-    let full = seqList [
-        Frame.enter
-        Frame.saveManagedPreserved
-        genStackAlloc "<main>" frameSize
-        Context.loadPinnedRegsFrom argReg
-        // Store entry RBP in context for GC stack scanning
-        conditionalSetEntryRBP
-        genFrameInit ctx initialStackOffset frameSize
-        saveEntryExnChain ctx
-        body
-    ]
-
-    Js.Asm.StructuredAsm.compile backend "<main>" full
-
-/// Compile to executable bytes with patches for direct calls
-/// Generated function signature: nativeint (contextPtr) -> int64
-let compileToBytesWithPatches (backend: IBackend) (builtins: BuiltinRegistry) (expr: Expr) : byte[] * AddrPatch list =
-    let expr =
-        expr
-        |> LowIR.lowerGotoArgsToAssignments
-        |> LowIR.normalizeSemanticBuiltins
-    currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
-    currentCompileFuncName <- "<main>"
-    let initialStackOffset = Frame.firstSpillSlot
-    let exnChainSlot = exnChainSlotFor initialStackOffset expr
-    let labelLiveIns = computeLabelLiveIns expr
-    let ctx = {
-        FreeRegs = allocatableRegs
-        FreeStackSlots = []
-        VRegLoc = System.Collections.Generic.Dictionary()
-        VRegBindCounts = computeVRegBindCounts expr
-        RootKinds = System.Collections.Generic.Dictionary()
-        KnownAllocPtrs = System.Collections.Generic.HashSet()
-        KnownFreshHeapRefs = System.Collections.Generic.HashSet()
-        GcHomes = System.Collections.Generic.Dictionary()
-        ReleaseProtected = System.Collections.Generic.HashSet()
-        LabelLiveIns = labelLiveIns
-        FreeVRegsCache = emptyFreeVRegsCache()
-        VRegRootFacts = Set.empty
-        LabelRefCounts = computeLabelRefCounts expr
-        FunctionReturnRoots = Map.empty
-        FunctionParamRoots = Map.empty
-        FunctionMaySafepoints = Map.empty
-        DirectRegCallAbiFunctions = Set.empty
-        AllocSafepointRoots = computeAllocSafepointRootsWithLabelLiveIns labelLiveIns expr
-        NextAllocSafepoint = 0
-        JsCallSafepointRoots = computeCallSafepointRootsWithLabelLiveIns builtins labelLiveIns expr
-        NextJsCallSafepoint = 0
-        StackOffset = stackOffsetAfterReservedSlots initialStackOffset exnChainSlot
-        InitialStackOffset = initialStackOffset
-        ExnChainSlot = exnChainSlot
-        IsMainEntry = true
-        AllocatedCallerSaved = System.Collections.Generic.HashSet()
-        GcStackMapCount = 0
-        GcStackMapRootSlots = 0
-        GcStackMapBitmapWords = 0
-        LocalRaReleases = 0
-        LocalRaRegReuses = 0
-        LocalRaStackReuses = 0
-    }
-
-    let body = compile ctx builtins expr
-    currentCompileFuncName <- ""
-    let argReg = entryContextReg
-    let frameSize = computeFrameSize ctx initialStackOffset
-    eprintfn "[codegen-main-p] frame=%d bytes (%d stack slots)" frameSize (frameSize / 8)
-
-    let full = seqList [
-        Frame.enter
-        Frame.saveManagedPreserved
-        genStackAlloc "<main>" frameSize
-        Context.loadPinnedRegsFrom argReg
-        conditionalSetEntryRBP
-        genFrameInit ctx initialStackOffset frameSize
-        saveEntryExnChain ctx
-        body
-    ]
-
-    Js.Asm.StructuredAsm.compileWithPatches backend "<main>" full
 
 /// Compile a standalone function with internal calling convention
 /// Used for builtins - no main wrapper, just the function itself

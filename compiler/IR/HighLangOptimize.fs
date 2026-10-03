@@ -451,11 +451,6 @@ let private inlineCandidate maxNodes (name: Ident.Ident) (ps: Ident.Ident list) 
     && Set.isEmpty (Set.intersect (modifiedVars body) (Set.ofList ps))
     && not (Set.contains name (freeVars body))
 
-let private isIntLit n =
-    function
-    | HL.Lit(HL.LInt m) -> m = n
-    | _ -> false
-
 let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : HL.Expr =
     if Map.isEmpty subst then
         expr

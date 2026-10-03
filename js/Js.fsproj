@@ -42,9 +42,6 @@
     <Compile Include="Runtime\StructuredClone.fs" />
     <Compile Include="Runtime\JsEntityDef.fs" />
 
-    <Compile Include="Runtime\TypedRuntime.fs" />
-    <Compile Include="Runtime\TypedPtrExamples.fs" />
-    <Compile Include="Runtime\Array.fs" />
 
     <!-- Language: JS → AST -->
     <Compile Include="Lang\Ast.fs" />
@@ -52,9 +49,6 @@
     <Compile Include="Lang\Parser.fs" />
 
     <!-- Compile: JS AST → HighLang -->
-    <Compile Include="Compile\BaselineIR.fs" />
-    <Compile Include="Compile\BaselineResolve.fs" />
-    <Compile Include="Compile\BaselineValidate.fs" />
     <Compile Include="Compile\ModuleLoader.fs" />
     <Compile Include="Compile\JsIR.fs" />
     <Compile Include="Compile\JsIRFrameState.fs" />

@@ -4208,8 +4208,5 @@ let optimizeProgramWithContractAndStats (contract: ProgramOptimizationContract) 
 let optimizeProgramWithStats (program: Program) : Program * OptimizeStats =
     optimizeProgramWithContractAndStats ProgramOptimizationContract.openWorld program
 
-let optimizeProgramWithContract contract program =
-    optimizeProgramWithContractAndStats contract program |> fst
-
 let optimizeProgram program =
     optimizeProgramWithStats program |> fst

@@ -219,10 +219,6 @@ let private wrapBoxInit (v: C.Var) (initExpr: C.Expr) : C.Expr =
 // Fresh name generator
 // ============================================================================
 
-/// Check if a variable is a source (user-defined) variable, not a compiler-generated temp
-let private isSourceVar (v: C.Var) : bool =
-    Ident.isSource v
-
 type private FreshGen() =
     let mutable counter = 0
     /// Generate a compiler-generated variable (Gen namespace, so isSourceVar returns false)
@@ -1186,19 +1182,6 @@ let rec private rewriteSelfOnlyExpr (selfName: Ident) (selfParams: Ident list) (
     | C.EAllocBox e -> C.EAllocBox(rewriteSelfOnlyExpr selfName selfParams e)
     | C.ELoadBox e -> C.ELoadBox(rewriteSelfOnlyExpr selfName selfParams e)
     | _ -> e
-
-let private rewriteSelfOnlyStmt (selfName: Ident) (selfParams: Ident list) (s: C.Stmt) : C.Stmt =
-    match s with
-    | C.SLet(v, e) -> C.SLet(v, rewriteSelfOnlyExpr selfName selfParams e)
-    | C.SSet(v, e) -> C.SSet(v, rewriteSelfOnlyExpr selfName selfParams e)
-    | C.SDo e -> C.SDo(rewriteSelfOnlyExpr selfName selfParams e)
-    | C.SStore(w, ptr, v) -> C.SStore(w, rewriteSelfOnlyExpr selfName selfParams ptr, rewriteSelfOnlyExpr selfName selfParams v)
-    | C.SJsPropSet(obj, prop, v) -> C.SJsPropSet(rewriteSelfOnlyExpr selfName selfParams obj, prop, rewriteSelfOnlyExpr selfName selfParams v)
-    | C.SJsPropSetDyn(obj, key, v) ->
-        C.SJsPropSetDyn(rewriteSelfOnlyExpr selfName selfParams obj, rewriteSelfOnlyExpr selfName selfParams key, rewriteSelfOnlyExpr selfName selfParams v)
-    | C.SJsArraySet(arr, idx, v) ->
-        C.SJsArraySet(rewriteSelfOnlyExpr selfName selfParams arr, rewriteSelfOnlyExpr selfName selfParams idx, rewriteSelfOnlyExpr selfName selfParams v)
-    | C.SStoreBox(b, v) -> C.SStoreBox(rewriteSelfOnlyExpr selfName selfParams b, rewriteSelfOnlyExpr selfName selfParams v)
 
 // ============================================================================
 // Pre-replacement of EFuncAddr → EVar for outer sibling closures

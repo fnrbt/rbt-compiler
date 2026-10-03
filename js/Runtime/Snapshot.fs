@@ -178,9 +178,6 @@ let private computeSourceHash (repoRoot: string) : byte[] =
         ms.Write(bytes, 0, bytes.Length)
     sha.ComputeHash(ms.ToArray())
 
-let computeCurrentSourceHash (repoRoot: string) : byte[] =
-    computeSourceHash repoRoot
-
 let private allowStaleSnapshotForFastIteration () =
     match Environment.GetEnvironmentVariable("JS_SNAPSHOT_ALLOW_STALE") with
     | "1"

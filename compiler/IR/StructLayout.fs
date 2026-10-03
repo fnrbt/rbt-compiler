@@ -140,29 +140,6 @@ and getStructLayout (t: Type) : StructLayout =
                 |> Array.toList
         computeLayout t.Name fields)
 
-/// Get element size for array operations
-let elementSize (elemType: LayoutType) : int =
-    layoutSize elemType
-
 // ============================================================================
 // Built-in struct definitions for JS engine
 // ============================================================================
-
-/// Object header layout (matches JS engine)
-let objectHeaderLayout = computeLayout "ObjectHeader" [
-    ("ShapeId", Prim Int64)
-]
-
-/// Compressed value (32-bit tagged pointer/smi)
-let compressedValueLayout = computeLayout "CompressedValue" [
-    ("Bits", Prim Int32)
-]
-
-/// Example: JS object with header + 4 slots
-let jsObjectLayout = computeLayout "JsObject" [
-    ("ShapeId", Prim Int64)
-    ("Slot0", Prim Int32)
-    ("Slot1", Prim Int32)
-    ("Slot2", Prim Int32)
-    ("Slot3", Prim Int32)
-]

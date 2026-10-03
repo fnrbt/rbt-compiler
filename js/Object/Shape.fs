@@ -410,14 +410,6 @@ let mutable registry = ShapeRegistry()
 /// Get the empty shape
 let empty() = registry.EmptyShape
 
-/// Transition to a new shape with an added property
-let addProperty (shape: Shape) (propertyName: string) : Shape =
-    registry.Transition(shape, propertyName)
-
-/// Look up property slot index in a shape
-let lookupSlot (shape: Shape) (propertyName: string) : int option =
-    registry.LookupSlot(shape, propertyName)
-
 /// Get the shape ID (for IC comparisons)
 let shapeId (shape: Shape) = shape.Id
 

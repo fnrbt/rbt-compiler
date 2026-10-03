@@ -589,25 +589,3 @@ let constructSSA (cfg: FunCFG) (dom: DomInfo) : SSACFG =
 // ============================================================================
 // Pretty printing
 // ============================================================================
-
-let prettyPhi (phi: Phi) : string =
-    let args = phi.Args |> Map.toList |> List.map (fun (bid, a) ->
-        sprintf "B%d: %s" bid (CfgIR.prettyAtom a)) |> String.concat ", "
-    sprintf "%s = phi(%s)" (Ident.toLabel phi.Result) args
-
-let prettySSABlock (b: SSABlock) : string =
-    let phis = b.Phis |> List.map (fun p -> "    " + prettyPhi p) |> String.concat "\n"
-    let stmts = b.Stmts |> List.map (fun s -> "    " + CfgIR.prettyStmt s) |> String.concat "\n"
-    let term = "    " + CfgIR.prettyTerm b.Term
-    let preds = sprintf "    ; preds: %s" (b.Preds |> List.map (sprintf "B%d") |> String.concat ", ")
-    let header = sprintf "  B%d:" b.Id
-    let parts = [header; preds]
-                @ (if phis <> "" then [phis] else [])
-                @ (if stmts <> "" then [stmts] else [])
-                @ [term]
-    String.concat "\n" parts
-
-let prettySSACFG (ssa: SSACFG) : string =
-    let blocks = ssa.Blocks |> Map.toList |> List.sortBy fst
-                 |> List.map (snd >> prettySSABlock) |> String.concat "\n\n"
-    sprintf "fun %s(%s) entry=B%d\n%s" (Ident.toLabel ssa.Name) (ssa.Params |> List.map Ident.toLabel |> String.concat ", ") ssa.Entry blocks

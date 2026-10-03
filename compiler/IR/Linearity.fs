@@ -1401,9 +1401,6 @@ let describeContinuationCapturesWithOrigins (name: Ident) (priorOrigins: Map<str
     tryFindClosureCaptureValues name prog
     |> Option.map (fun values -> describeCaptureValuesWithOrigins values priorOrigins)
 
-let describeContinuationCaptures (name: Ident) (prog: LProgram) : ContinuationCaptureInfo option =
-    describeContinuationCapturesWithOrigins name Map.empty prog
-
 let private leadingEnvBindings (e: LExpr) : (Ident * int) list =
     let rec loop acc = function
         | LLetEnvGet(var, env, slot, body) -> loop ((var, slot) :: acc) body
@@ -1878,61 +1875,6 @@ let private freshenBinders expr =
         | LRethrow depth -> LRethrow depth
         | LHalt value -> LHalt(substValue env value)
     go Map.empty Map.empty expr
-
-let private tryFindIdentWithOrigin targetOrigin expr =
-    let matches id =
-        match FrameState.tryGet id with
-        | Some origin when origin = targetOrigin -> Some id
-        | _ -> None
-    let rec go = function
-        | LLetVal(v, _, body)
-        | LLetPrim(v, _, _, body)
-        | LLetLoad(v, _, _, body)
-        | LLetAllocBox(v, _, body)
-        | LLetLoadBox(v, _, body)
-        | LLetJsPropGet(v, _, _, body)
-        | LLetJsPropGetDyn(v, _, _, body)
-        | LLetJsArrayGet(v, _, _, body)
-        | LLetJsNewArray(v, _, body)
-        | LLetJsNewObject(v, _, body)
-        | LLetFuncAddr(v, _, body)
-        | LLetICGet(v, _, _, _, body)
-        | LLetAwait(v, _, _, _, body)
-        | LCall(v, _, _, body)
-        | LCallIndirect(v, _, _, body)
-        | LJsCall(v, _, _, body)
-        | LJsCallIndirect(v, _, _, body)
-        | LJsClosureCall(v, _, _, body)
-        | LInternalClosureCall(v, _, _, body)
-        | LFSharpClosureCall(v, _, _, body) ->
-            matches v |> Option.orElseWith (fun () -> go body)
-        | LStore(_, _, _, body)
-        | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body)
-        | LLetEnvGet(_, _, _, body)
-        | LJsPropSet(_, _, _, body)
-        | LJsPropSetDyn(_, _, _, body)
-        | LJsArraySet(_, _, _, body)
-        | LPushCatch(_, body)
-        | LPopCatch body ->
-            go body
-        | LIfJsBool(_, thn, els)
-        | LIfRawBool(_, thn, els) ->
-            go thn |> Option.orElseWith (fun () -> go els)
-        | LTry(body, catches, catchAll) ->
-            go body
-            |> Option.orElseWith (fun () ->
-                catches
-                |> List.tryPick (fun (_, pars, handler) ->
-                    pars |> List.tryPick matches |> Option.orElseWith (fun () -> go handler)))
-            |> Option.orElseWith (fun () -> catchAll |> Option.bind go)
-        | LLetCont(name, pars, _, contBody, body) ->
-            matches name
-            |> Option.orElseWith (fun () -> pars |> List.tryPick matches)
-            |> Option.orElseWith (fun () -> go contBody)
-            |> Option.orElseWith (fun () -> go body)
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> None
-    go expr
 
 let private addVisibleFrameOrigin (visible: Map<FrameSlotOrigin, Ident>) (id: Ident) =
     match FrameState.tryGet id with

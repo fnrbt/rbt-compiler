@@ -380,14 +380,6 @@ let private bootstrapNumberConstant (_value: double) =
     // number allocation.
     int64 jsUndefined
 
-let private defineJitNoopBuiltinFunctionValue (jit: Js.Asm.Jit.JitCompiler) =
-    let stubAddr = Js.Runtime.BuiltinRegistry.getAddress "jit_noop_stub"
-    let codeAddr = Compile.compileJsBuiltinAdapter0 jit stubAddr
-    int64 (BridgeClass.createFunction codeAddr)
-
-let defineJitNoopFunctionValue (jit: Js.Asm.Jit.JitCompiler) =
-    defineJitNoopBuiltinFunctionValue jit
-
 let private defineObjectGetOwnPropertyDescriptorMethod
     (jit: Js.Asm.Jit.JitCompiler)
     (targetBits: int64)
@@ -395,33 +387,6 @@ let private defineObjectGetOwnPropertyDescriptorMethod
     let codeAddr = Compile.compileJsObjectGetOwnPropertyDescriptorMethodAdapter jit
     let methodBits = int64 (BridgeClass.createFunction codeAddr)
     defineProperty targetBits { Name = "getOwnPropertyDescriptor"; Value = methodBits; Flags = PropertyFlags.method_ }
-    methodBits
-
-let private defineObjectHasOwnMethod
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    =
-    let codeAddr = Compile.compileJsObjectHasOwnMethodAdapter jit
-    let methodBits = int64 (BridgeClass.createFunction codeAddr)
-    defineProperty targetBits { Name = "hasOwn"; Value = methodBits; Flags = PropertyFlags.method_ }
-    methodBits
-
-let private defineObjectHasOwnPropertyMethod
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    =
-    let codeAddr = Compile.compileJsObjectHasOwnPropertyMethodAdapter jit
-    let methodBits = int64 (BridgeClass.createFunction codeAddr)
-    defineProperty targetBits { Name = "hasOwnProperty"; Value = methodBits; Flags = PropertyFlags.method_ }
-    methodBits
-
-let private defineObjectFromEntriesMethod
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    =
-    let codeAddr = Compile.compileJsObjectFromEntriesMethodAdapter jit
-    let methodBits = int64 (BridgeClass.createFunction codeAddr)
-    defineProperty targetBits { Name = "fromEntries"; Value = methodBits; Flags = PropertyFlags.method_ }
     methodBits
 
 let private defineNativeMethodCode0 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
@@ -464,9 +429,6 @@ let private defineNativeFunctionCode2 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr
 let private defineNativeFunctionCode3 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
     Compile.compileJsBuiltinAdapter3 jit builtinAddr
 
-let private defineNativeFunctionCode5 (jit: Js.Asm.Jit.JitCompiler) (builtinAddr: int64) =
-    Compile.compileJsBuiltinAdapter5 jit builtinAddr
-
 let private builtinAddress (name: string) =
     Js.Runtime.BuiltinRegistry.getAddress name
 
@@ -484,9 +446,6 @@ let private defineBuiltinFunctionValue2 (jit: Js.Asm.Jit.JitCompiler) (builtinNa
 
 let private defineBuiltinFunctionValue3 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
     int64 (BridgeClass.createFunction (defineNativeFunctionCode3 jit (builtinAddress builtinName)))
-
-let private defineBuiltinFunctionValue5 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
-    int64 (BridgeClass.createFunction (defineNativeFunctionCode5 jit (builtinAddress builtinName)))
 
 let private defineBuiltinMethodValue0 (jit: Js.Asm.Jit.JitCompiler) (builtinName: string) =
     int64 (BridgeClass.createFunction (defineNativeMethodCode0 jit (builtinAddress builtinName)))
@@ -788,12 +747,6 @@ let private realizeClassDef (jit: Js.Asm.Jit.JitCompiler) (classDef: Js.Runtime.
     for memberDef in classDef.StaticMembers do
         realizeEntityMember jit ctorBits memberDef
     ctorBits, instanceProtoBits
-
-let defineObjectAssignMethod
-    (jit: Js.Asm.Jit.JitCompiler)
-    (targetBits: int64)
-    =
-    defineNativeBuiltinFoldMethodProperty1 jit targetBits "assign" PropertyFlags.method_ "js_object_assign"
 
 let private installJsonRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.JsonRuntimeRegistration.installGlobalsQuotation
@@ -1885,30 +1838,3 @@ let registerCorePrototypeOverrides () =
                 p.JsMethodCode("preventExtensions", compileObjectPreventExtensionsStaticAdapter)
                 p.NativeBuiltinFunction1("isExtensible", "js_object_is_extensible")
                 p.JsMethodCode("hasOwn", Compile.compileJsObjectHasOwnMethodAdapter)
-
-let installSmokeObjects (methodBits: int64 option) =
-    let extraProps =
-        match methodBits with
-        | Some bits -> [ { Name = "hasOwnNative"; Value = bits; Flags = PropertyFlags.method_ } ]
-        | None -> []
-    let proto =
-        definePrototypeRaw {
-            DebugName = Some "RuntimeDefinerProto"
-            Prototype = Some (readCtx64 (int ContextOffsets.ObjectProtoAddr))
-            SlotCapacity = Some 8
-            Properties =
-                [ { Name = "shared"; Value = int64 (mkSmi 41); Flags = PropertyFlags.method_ }
-                  { Name = "kind"; Value = stringValue "proto"; Flags = PropertyFlags.data } ]
-                @ extraProps
-        }
-    let obj =
-        defineObjectRaw {
-            DebugName = Some "RuntimeDefinerObj"
-            Prototype = Some proto
-            SlotCapacity = Some 8
-            Properties =
-                [ { Name = "own"; Value = int64 (mkSmi 7); Flags = PropertyFlags.data } ]
-        }
-    publishGlobal "runtimeDefinerProto" proto
-    publishGlobal "runtimeDefinerObj" obj
-    (proto, obj)

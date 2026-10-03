@@ -6,10 +6,6 @@ module Js.Runtime.Gc
 open System.Runtime.InteropServices
 open Js.Runtime.Context
 
-/// Forwarding pointer marker written into moved objects during minor collection.
-[<Literal>]
-let ForwardingMarker = 0x7FFFFFFF
-
 /// Card table backing storage for the future old-to-young write barrier.
 let mutable cardTableSize = 0
 let mutable cardTableBase = 0n

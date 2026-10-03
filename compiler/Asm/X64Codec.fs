@@ -119,46 +119,6 @@ let movMemDisp32Reg (dst: Reg) (disp: int32) (src: Reg) =
         writeInt32LE arr 3 disp
         arr
 
-/// MOV qword [r64+disp8], sign-extended imm32
-let movMemDisp8Imm32 (dst: Reg) (disp: int8) (imm: int32) =
-    if lo dst = 4 then
-        let arr = Array.zeroCreate<byte> 9
-        arr.[0] <- rex 1 0 0 (hi dst)
-        arr.[1] <- 0xC7uy
-        arr.[2] <- modrm 0b01 0 4
-        arr.[3] <- 0x24uy
-        arr.[4] <- byte disp
-        writeInt32LE arr 5 imm
-        arr
-    else
-        let arr = Array.zeroCreate<byte> 8
-        arr.[0] <- rex 1 0 0 (hi dst)
-        arr.[1] <- 0xC7uy
-        arr.[2] <- modrm 0b01 0 (lo dst)
-        arr.[3] <- byte disp
-        writeInt32LE arr 4 imm
-        arr
-
-/// MOV qword [r64+disp32], sign-extended imm32
-let movMemDisp32Imm32 (dst: Reg) (disp: int32) (imm: int32) =
-    if lo dst = 4 then
-        let arr = Array.zeroCreate<byte> 12
-        arr.[0] <- rex 1 0 0 (hi dst)
-        arr.[1] <- 0xC7uy
-        arr.[2] <- modrm 0b10 0 4
-        arr.[3] <- 0x24uy
-        writeInt32LE arr 4 disp
-        writeInt32LE arr 8 imm
-        arr
-    else
-        let arr = Array.zeroCreate<byte> 11
-        arr.[0] <- rex 1 0 0 (hi dst)
-        arr.[1] <- 0xC7uy
-        arr.[2] <- modrm 0b10 0 (lo dst)
-        writeInt32LE arr 3 disp
-        writeInt32LE arr 7 imm
-        arr
-
 /// MOV dword [r64+disp8], imm32
 let movMemDisp8Imm32_32 (dst: Reg) (disp: int8) (imm: int32) =
     let rexByte = 0x40uy ||| byte (hi dst)
@@ -367,11 +327,6 @@ let movMemReg16 (dst: Reg) (src: Reg) =
 // Memory operand with ADD
 // ============================================================================
 
-/// ADD r64, [r64+disp8]
-let addRegMemDisp8 (dst: Reg) (src: Reg) (disp: int8) =
-    [| 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy) ||| (if int src >= 8 then 0x01uy else 0uy)
-       0x03uy; 0x40uy + ((byte dst &&& 7uy) <<< 3) + (byte src &&& 7uy); byte disp |]
-
 /// ADD dword [r64+disp32], imm32.
 let addMemDisp32Imm32_32 (dst: Reg) (disp: int32) (imm: int32) =
     let r = optRex (enum 0) (enum 0) dst
@@ -490,14 +445,6 @@ let movMemSibDisp8Reg (baseReg: Reg) (index: Reg) (scale: int) (disp: int8) (src
        0x89uy; modrm 0b01 (lo src) 0b100
        byte ((s <<< 6) ||| ((lo index) <<< 3) ||| lo baseReg)
        byte disp |]
-
-/// MOVSXD r64, [r64+r64]  (sign-extend dword, SIB)
-let movsxdRegMemSib (dst: Reg) (baseReg: Reg) (index: Reg) =
-    [| 0x48uy ||| (if int dst >= 8 then 0x04uy else 0uy)
-               ||| (if int index >= 8 then 0x02uy else 0uy)
-               ||| (if int baseReg >= 8 then 0x01uy else 0uy)
-       0x63uy; 0x04uy + ((byte dst &&& 7uy) <<< 3)
-       ((byte index &&& 7uy) <<< 3) + (byte baseReg &&& 7uy) |]
 
 /// MOVSXD r64, [base + index*scale + disp8]
 let movsxdRegMemSibDisp8 (dst: Reg) (baseReg: Reg) (index: Reg) (scale: int) (disp: int8) =
@@ -668,10 +615,6 @@ let mulsdXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
 let divsdXmmXmm (dst: Xmm) (src: Xmm) : byte[] =
     [| 0xF2uy; 0x0Fuy; 0x5Euy; modrm 0b11 (int dst &&& 7) (int src &&& 7) |]
 
-/// MOVSD xmm1, xmm0 — Move between XMM regs (F2 0F 10 C8 = movsd xmm1, xmm0)
-let movsdXmm1Xmm0 () : byte[] =
-    [| 0xF2uy; 0x0Fuy; 0x10uy; 0xC8uy |]
-
 // ============================================================================
 // SSE single-precision (f32) instructions
 // ============================================================================
@@ -800,9 +743,6 @@ let rorRegCl32 (dst: Reg) = extOp32 0xD3uy 1 dst
 
 /// DIV r64 — Unsigned divide RDX:RAX by r64 (REX.W F7 /6)
 let divReg (divisor: Reg) = extOp 0xF7uy 6 divisor
-
-/// DIV r32 — Unsigned divide EDX:EAX by r32 (F7 /6)
-let divReg32 (divisor: Reg) = extOp32 0xF7uy 6 divisor
 
 /// IDIV r32 — Signed divide EDX:EAX by r32 (F7 /7, 32-bit)
 let idivReg32 (divisor: Reg) = extOp32 0xF7uy 7 divisor

@@ -139,20 +139,11 @@ let memBarrier () : unit = ()
 // Struct/Array markers
 // ============================================================================
 
-/// Get size of struct type (marker - for use in quotations)
-let structSize<'T when 'T : struct> () : int64 = 0L
-
-/// Get pointer to array element
-let arrayElem<'T when 'T : struct> (baseAddr: int64) (index: int64) : int64 = 0L
-
 /// Get pointer to struct field (resolved via reflection at compile time)
 let fieldPtr<'T, 'F when 'T : struct> (structAddr: int64) (fieldGetter: 'T -> 'F) : int64 = 0L
 
 /// Load struct field value (combines fieldPtr + load)
 let fieldGet<'T, 'F when 'T : struct> (structAddr: int64) (fieldGetter: 'T -> 'F) : int64 = 0L
-
-/// Store to struct field (combines fieldPtr + store)
-let fieldSet<'T, 'F when 'T : struct> (structAddr: int64) (fieldGetter: 'T -> 'F) (value: int64) : int64 = 0L
 
 /// Sign-extend 32-bit value to 64-bit
 let signExtend32 (value: int64) : int64 = 0L

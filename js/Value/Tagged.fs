@@ -76,15 +76,8 @@ let inline isFalse (v: int32) = int64 v = Tag.False
 /// Create a Smi from an int32 (shifts left by 3, sets tag = 001)
 let inline mkSmi (n: int32) : int32 = (n <<< 3) ||| int32 Tag.Smi
 
-/// Create a heap pointer value from a 32-bit offset (must be 8-byte aligned)
-let inline mkHeap (offset: int32) : int32 = offset  // Already has low 3 bits = 0
-
 /// Create a boolean value
 let inline mkBool (b: bool) : int32 = if b then int32 Tag.True else int32 Tag.False
-
-/// Create a well-known symbol immediate from an ID
-/// Encoding: (id << 3) | 0b110  e.g. Symbol.iterator = (1 << 3) | 6 = 14
-let inline mkSymbol (id: int32) : int32 = (id <<< 3) ||| int32 Tag.Symbol
 
 /// Extract symbol ID from a well-known symbol immediate
 let inline symbolId (v: int32) : int32 = v >>> 3
@@ -183,14 +176,6 @@ let inline readHeapTag (ptr: int64) : byte =
 /// Read heap object header tag byte from a 32-bit Val (converts to absolute)
 let inline readHeapTagVal (v: int32) : byte =
     Marshal.ReadByte(nativeint (heapAbsolute v))
-
-/// Read heap object header payload (upper 32 bits for length/shapeId/funcId)
-let inline readHeapPayload (ptr: int64) : int32 =
-    Marshal.ReadInt32(nativeint ptr + 4n)
-
-/// Read full 64-bit header
-let inline readHeader64 (ptr: int64) : int64 =
-    Marshal.ReadInt64(nativeint ptr)
 
 // ============================================================================
 // HeapNumber operations
@@ -305,23 +290,6 @@ let inline private makeJsValue (bits: int32) =
     v.Bits <- bits
     v
 
-/// Create Smi from int32
-let inline ofInt32 (n: int32) : JsValue =
-    makeJsValue (mkSmi n)
-
-/// Create value from double (allocates HeapNumber if needed)
-let ofDouble (d: float) : JsValue =
-    // Check if it's a small integer that fits in 29 bits
-    if d = Math.Floor(d) && d >= -268435456.0 && d <= 268435455.0 then
-        ofInt32 (int32 d)
-    else
-        // Need to allocate HeapNumber - return undefined for now
-        makeJsValue jsUndefined
-
-/// Create value from heap offset (32-bit)
-let inline ofHeapOffset (offset: int32) : JsValue =
-    makeJsValue (mkHeap offset)
-
 /// Create value from absolute pointer (converts to heap offset)
 let inline ofPointer (ptr: nativeint) : JsValue =
     makeJsValue (int32 (int64 ptr - int64 heapBase))
@@ -338,24 +306,11 @@ let inline True() = makeJsValue jsTrue
 /// False value
 let inline False() = makeJsValue jsFalse
 
-/// Create boolean value
-let inline ofBool (b: bool) = makeJsValue (mkBool b)
-
 /// Create value from object pointer
 let inline ofObject (ptr: nativeint) : JsValue = ofPointer ptr
 
 /// Create value from string pointer
 let inline ofString (ptr: nativeint) : JsValue = ofPointer ptr
-
-/// Create value from function pointer
-let inline ofFunction (ptr: nativeint) : JsValue = ofPointer ptr
-
-/// Create value from a function ID (for builtins)
-/// Function objects are heap objects with HeapTag.Function
-let ofFunctionId (funcId: int32) : JsValue =
-    // For now, just encode the function ID as a Smi
-    // TODO: Allocate proper function object on heap
-    makeJsValue (mkSmi funcId)
 
 // ============================================================================
 // JsValue extensions
@@ -381,27 +336,3 @@ type JsValue with
 // ============================================================================
 // Convenience overloads for JsValue
 // ============================================================================
-
-/// Convert JsValue to number (float64)
-let inline toNumberV (v: JsValue) : float = toNumber v.Bits
-
-/// Convert JsValue to boolean
-let inline toBoolV (v: JsValue) : bool = toBool v.Bits
-
-/// Convert JsValue to int32
-let inline toInt32V (v: JsValue) : int32 = toInt32 v.Bits
-
-/// Check if JsValue is a Smi
-let inline isSmiV (v: JsValue) : bool = isSmi v.Bits
-
-/// Check if JsValue is a heap pointer
-let inline isHeapV (v: JsValue) : bool = isHeap v.Bits
-
-/// Check if JsValue is null
-let inline isNullV (v: JsValue) : bool = isNull v.Bits
-
-/// Check if JsValue is undefined
-let inline isUndefinedV (v: JsValue) : bool = isUndefined v.Bits
-
-/// Check if JsValue is a boolean
-let inline isBoolV (v: JsValue) : bool = isBool v.Bits

@@ -313,14 +313,6 @@ let get() =
 let syncWithJitAllocPtr (jitAllocPtr: nativeint) =
     get().SyncWithJitAllocPtr(jitAllocPtr)
 
-/// Allocate an object
-let allocObject() =
-    get().AllocObject(8)
-
-/// Allocate an object as JsValue
-let allocObjectValue() =
-    get().AllocObjectValue(8)
-
 /// Allocate a string as JsValue
 let allocStringValue (s: string) =
     get().AllocStringValue(s)

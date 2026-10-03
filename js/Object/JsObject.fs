@@ -32,18 +32,11 @@ let propsArrayBytes (capacity: int) = PropsArrayDataOffset + capacity * SLOT_SIZ
 let alignedPropsArrayBytes (capacity: int) =
     (propsArrayBytes capacity + objectAllocationAlignmentMask) &&& ~~~objectAllocationAlignmentMask
 
-let reservedSlotCount = 0  // no in-object reserved slots in the new layout
-
 let objectSize (_publicSlotCount: int) = OBJECT_FIXED_SIZE
 let alignedObjectSize (_publicSlotCount: int) =
     (OBJECT_FIXED_SIZE + objectAllocationAlignmentMask) &&& ~~~objectAllocationAlignmentMask
-let objectSizeOverheadBeforeAlign = OBJECT_FIXED_SIZE + objectAllocationAlignmentMask
-
 let shapeIdAddress (objPtr: nativeint) =
     objPtr + nativeint shapeIdOffset
-
-let readShapeId (objPtr: nativeint) =
-    Marshal.ReadInt32(shapeIdAddress objPtr)
 
 let writeShapeId (objPtr: nativeint) (shapeId: int32) =
     Marshal.WriteInt32(shapeIdAddress objPtr, shapeId)
@@ -52,20 +45,13 @@ let writeShapeId (objPtr: nativeint) (shapeId: int32) =
 let propsRefAddress (objPtr: nativeint) = objPtr + nativeint 8
 let dynMapRefAddress (objPtr: nativeint) = objPtr + nativeint 12
 let hiddenRefAddress (objPtr: nativeint) = objPtr + nativeint 16
-let readPropsRef (objPtr: nativeint) = Marshal.ReadInt32(propsRefAddress objPtr)
 let writePropsRef (objPtr: nativeint) (v: int32) = Marshal.WriteInt32(propsRefAddress objPtr, v)
 
 // Props-array value-slot access (propsPtr = props-array base address).
 let propsSlotAddress (propsPtr: nativeint) (slotIndex: int) =
     propsPtr + nativeint (PropsArrayDataOffset + slotIndex * SLOT_SIZE)
-let readPropsSlot (propsPtr: nativeint) (slotIndex: int) =
-    Marshal.ReadInt32(propsSlotAddress propsPtr slotIndex)
 let writePropsSlot (propsPtr: nativeint) (slotIndex: int) (value: int32) =
     Marshal.WriteInt32(propsSlotAddress propsPtr slotIndex, value)
-let copyPropsSlots (srcProps: nativeint) (dstProps: nativeint) (count: int) =
-    for slot = 0 to count - 1 do
-        writePropsSlot dstProps slot (readPropsSlot srcProps slot)
-
 /// Initialize an object header (fixed 20-byte struct): tag=2, magic, gcSlotCount=4,
 /// empty shape, and null props/dynMap/hidden refs.
 let initObject (objPtr: nativeint) (_gcSlotCount: int) =

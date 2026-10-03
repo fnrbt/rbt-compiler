@@ -82,15 +82,6 @@ let private requiredEvalDepth (canonicalEvalStack: FrameSlotOrigin list) (pendin
       yield resume |> Option.map evalOriginDepth |> Option.defaultValue 0 ]
     |> List.max
 
-let updateOsrPointEvalDepth (id: int) (evalDepth: int) =
-    match osrPoints.TryGetValue id with
-    | true, info ->
-        let depth = requiredEvalDepth info.CanonicalEvalStack info.CanonicalPending info.CanonicalResume evalDepth
-        let controlDepth = max 2 info.CanonicalControlStack.Length
-        let info' = { info with EvalStackDepth = depth; FrameSlots = buildOsrFrameSlots info.Parameters info.Locals info.Captures depth info.CanonicalEvalStack controlDepth info.CanonicalControlStack }
-        osrPoints.[id] <- info'
-    | _ -> ()
-
 let private addAwaitResumeDescriptors (descriptors: AwaitResumeDescriptor list) =
     descriptors
     |> List.iter (fun descriptor ->
@@ -214,9 +205,6 @@ let registerOsrPoint (siteId: int) functionName functionIndex locals captures pa
             id info.FunctionName info.FunctionIndex info.Locals.Length info.Captures.Length info.EvalStackDepth info.IsAsyncFunction
             (String.concat "," info.Locals) (String.concat "," info.Captures) (String.concat "," info.Parameters)
     id
-
-let getOsrPointsSnapshot () : OsrPointInfo list =
-    osrPoints.Values |> Seq.toList |> List.sortBy (fun p -> p.Id)
 
 let tryGetOsrPointInfo (id: int) : OsrPointInfo option =
     match osrPoints.TryGetValue id with
