@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The F# language pack for the shared JIT backend (see ../Backend.fs).
+       A separate assembly on purpose: the JS engine (js/, app/) does not
+       reference it, so it cannot carry or run anything in here. -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="HighLangOptimize.fs" />
+    <Compile Include="FSharpLowIRPasses.fs" />
+    <Compile Include="FSharpLinearPasses.fs" />
+    <Compile Include="FSharpClosureBoxes.fs" />
+    <Compile Include="FSharpCodeGen.fs" />
+    <Compile Include="FSharpPack.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Compiler.fsproj" />
+  </ItemGroup>
+
+</Project>

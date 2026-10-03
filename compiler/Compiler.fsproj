@@ -14,7 +14,6 @@
     <Compile Include="IR\SemanticDomains.fs" />
     <Compile Include="IR\BuiltinMetadata.fs" />
     <Compile Include="IR\HighLang.fs" />
-    <Compile Include="IR\HighLangOptimize.fs" />
     <Compile Include="IR\HLUniquify.fs" />
     <Compile Include="IR\Core.fs" />
     <Compile Include="IR\CfgIR.fs" />
@@ -93,6 +92,10 @@
     <Compile Include="QuoteLang\BrowserMessageRuntime.fs" />
     <Compile Include="QuoteLang\BrowserTestRuntime.fs" />
     <Compile Include="NamedFunctions.fs" />
+
+    <!-- Backend configuration: the LanguagePack record and its install point -->
+    <Compile Include="Backend.fs" />
+    <!-- The F# language pack lives in its own assembly: FSharp\Compiler.FSharp.fsproj -->
   </ItemGroup>
 
   <ItemGroup>

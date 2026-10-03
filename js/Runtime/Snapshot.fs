@@ -153,11 +153,14 @@ let private sourceInputsToHash =
       "compiler/QuoteLang"
       "compiler/IR"
       "compiler/CodeGen/LowCodeGen.fs"
+      "compiler/Backend.fs"
       "compiler/QuoteLang"
       "compiler/Asm" ]
 
 let private enumerateSourceFiles (repoRoot: string) : string list =
-    [ for relPath in sourceInputsToHash do
+    // An installed backend language pack contributes its own sources: they shape
+    // the builtin bytes compiled under that pack (and nothing compiled without it).
+    [ for relPath in sourceInputsToHash @ (Js.IR.Backend.current()).SourceInputs do
         let p = Path.Combine(repoRoot, relPath)
         if File.Exists(p) then
             yield p

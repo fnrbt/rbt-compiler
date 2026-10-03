@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Runtime builtins for the F# front-end, plus the single `install` entry
+       point that also installs the F# language pack. A separate assembly on
+       purpose: the JS engine does not reference it. -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="FSharpRuntimeBuiltins.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Js.fsproj" />
+    <ProjectReference Include="..\..\compiler\Compiler.fsproj" />
+    <ProjectReference Include="..\..\compiler\FSharp\Compiler.FSharp.fsproj" />
+  </ItemGroup>
+
+</Project>
