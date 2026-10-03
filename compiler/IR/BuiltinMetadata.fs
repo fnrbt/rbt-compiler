@@ -916,6 +916,7 @@ let tryJavaScriptArrayBuiltinName =
         Some JsArrayReceiverOnly
     | "arr_push"
     | "array_spread_append"
+    | "iter_take"
     | "method_arr_push"
     | "method_arr_unshift"
     | "method_arr_indexOf"
@@ -1063,6 +1064,7 @@ let tryJavaScriptObjectBuiltinName =
         Some(JsObjectRootArgs [0])
     | "obj_set_prototype"
     | "obj_get_by_name"
+    | "baseline_named_get"
     | "obj_get_by_val"
     | "obj_get_accessor_setter"
     | "obj_get_prop_flags"

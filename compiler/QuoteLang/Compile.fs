@@ -2338,6 +2338,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (nameImp, _, env'') = compileExpr env' nameExpr
         (jsBuiltin "obj_get_by_name" [objImp; nameImp], TInt64, env'')
 
+    | Call(None, mi, [objExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getInvokingAccessors" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (nameImp, _, env'') = compileExpr env' nameExpr
+        (jsBuiltin "baseline_named_get" [objImp; nameImp], TInt64, env'')
+
     | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getByValue" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (keyImp, _, env'') = compileExpr env' keyExpr

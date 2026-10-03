@@ -13867,166 +13867,56 @@ let createJsArrayFromBuiltins
     (fnApplyAddr: int64)
     (methodArrPushAddr: int64)
     : Builtin list =
-    // The spread target and source/iterator must stay rooted across `next()`, which is
-    // arbitrary code. They used to sit in RuntimeScratchRoot4/5, which the property
-    // builtins (obj_set_accessor_setter and friends) also use as transient roots and
-    // zero afterwards: a `next()` that defines a property lost the spread its target.
-    // They have their own context heap slots now (GC roots like every
-    // RuntimeContextHeapSlot).
-    let spreadTargetRootOffset =
-        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.CoroutineLayout.ContextSlot.spreadTarget * 8L
-    let spreadSourceRootOffset =
-        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.CoroutineLayout.ContextSlot.spreadSource * 8L
+    // Spread, array destructuring and Array.from consume iterables through the
+    // iteration protocol in compiler/QuoteLang/ForOfRuntime.fs. Those functions are
+    // GC-mode QuoteLang code (their locals are roots) kept in runtime-context slots;
+    // the builtins here only forward to them. Locals of *these* builtins are not
+    // roots, and building the argument array can collect, so the heap arguments sit
+    // in context heap slots (GC roots like every RuntimeContextHeapSlot) across
+    // that one allocation and are cleared before the call - nothing that runs page
+    // code ever sees them occupied, so nested spreads cannot disturb each other.
+    let heapSlotOffset (slot: int64) = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L
+    let argRoot0Offset = heapSlotOffset Js.QuoteLang.CoroutineLayout.ContextSlot.protocolArg0
+    let argRoot1Offset = heapSlotOffset Js.QuoteLang.CoroutineLayout.ContextSlot.protocolArg1
+    let argRoot2Offset = heapSlotOffset Js.QuoteLang.CoroutineLayout.ContextSlot.protocolArg2
+    let spreadAppendFnOffset = heapSlotOffset Js.QuoteLang.CoroutineLayout.ContextSlot.spreadAppend
+    let iterTakeFnOffset = heapSlotOffset Js.QuoteLang.CoroutineLayout.ContextSlot.iterTake
+    let arrayFromFnOffset = heapSlotOffset Js.QuoteLang.CoroutineLayout.ContextSlot.arrayFrom
     defineBuiltins <@
-        let hasMapper (mapFn: int64) =
-            let mutable hasMapper = 1L
-            if mapFn = int64 jsUndefined then hasMapper <- 0L
-            if mapFn = int64 jsNull then hasMapper <- 0L
-            if mapFn = int64 jsFalse then hasMapper <- 0L
-            if mapFn = int64 (mkSmi 0) then hasMapper <- 0L
-            hasMapper
-
-        let decimalKey (idx: int64) =
-            let mutable temp1 = idx
-            let mutable digs = 1L
-            while temp1 >= 10L do
-                digs <- digs + 1L
-                temp1 <- temp1 / 10L
-            let s = Str.create digs
-            if idx = 0L then
-                Str.set s 0L 48L
-            else
-                let mutable temp2 = idx
-                let mutable pos = digs - 1L
-                while temp2 > 0L do
-                    Str.set s pos (temp2 % 10L + 48L)
-                    temp2 <- temp2 / 10L
-                    pos <- pos - 1L
-            int64 (Str.finish s)
-
-        let mapValue (mapFn: int64) (thisArg: int64) (value: int64) (idx: int64) =
+        /// Call the protocol function at `fnOffset` with (arg0, arg1).
+        let callProtocol2 (fnOffset: int64) (arg0: int64) (arg1: int64) =
+            let ctx = contextBase()
+            store64i (ctx + argRoot0Offset) arg0 |> ignore
+            store64i (ctx + argRoot1Offset) arg1 |> ignore
             let argsAbs = Arr.create 2L
-            Arr.set argsAbs 0L (int32 value)
-            Arr.set argsAbs 1L (mkSmi (int32 idx))
-            let argsVal = int64 (Arr.finish argsAbs)
-            callIndirect3 fnApplyAddr mapFn thisArg argsVal
-
-        let pushMappedOrValue (result: int64) (mapFn: int64) (thisArg: int64) (hasMapperV: int64) (value: int64) (idx: int64) =
-            if hasMapperV = 1L then
-                let mapped = mapValue mapFn thisArg value idx
-                callIndirect2 methodArrPushAddr result mapped |> ignore
-            else
-                callIndirect2 methodArrPushAddr result value |> ignore
+            Arr.set argsAbs 0L (int32 (load64i (ctx + argRoot0Offset)))
+            Arr.set argsAbs 1L (int32 (load64i (ctx + argRoot1Offset)))
+            let args = int64 (Arr.finish argsAbs)
+            store64i (ctx + argRoot0Offset) 0L |> ignore
+            store64i (ctx + argRoot1Offset) 0L |> ignore
+            callIndirect3 fnApplyAddr (load64i (ctx + fnOffset)) (int64 jsUndefined) args
 
         let array_spread_append (result: int64) (source: int64) =
-            let ctx = contextBase()
-            store64i (ctx + spreadTargetRootOffset) result |> ignore
-            store64i (ctx + spreadSourceRootOffset) source |> ignore
-            let mutable appendedFast = 0L
-            let sourceLive = load64i (ctx + spreadSourceRootOffset)
-            if (sourceLive &&& 7L) = 0L && sourceLive <> 0L then
-                let sourceAbs = Arr.open_ (int32 sourceLive)
-                if load8i sourceAbs = 4L then
-                    let len = Arr.length sourceAbs
-                    let mutable i = 0L
-                    while i < len do
-                        let value = int64 (Arr.get sourceAbs i)
-                        callIndirect2 methodArrPushAddr (load64i (ctx + spreadTargetRootOffset)) value |> ignore
-                        i <- i + 1L
-                    appendedFast <- 1L
-            let iteratorName = int64 (Str.literal "@@1")
-            let nextName = int64 (Str.literal "next")
-            let doneName = int64 (Str.literal "done")
-            let valueName = int64 (Str.literal "value")
-            let lengthName = int64 (Str.literal "length")
-            if appendedFast = 0L then
-                let iterFn = obj_get_by_name (load64i (ctx + spreadSourceRootOffset)) iteratorName
-                let mutable hasIter = 1L
-                if iterFn = int64 jsUndefined then hasIter <- 0L
-                if iterFn = int64 jsNull then hasIter <- 0L
-                if hasIter = 1L then
-                    // Locals of this builtin are not GC roots, and `next()` is arbitrary
-                    // code that can collect (a generator resume allocates a frame array
-                    // on every yield). The iterator is the only thing needed from here
-                    // on, so it takes over the source root slot and is re-read from it
-                    // after every call; calls pass no argument array (fn_apply treats a
-                    // non-heap argsArray as "no arguments").
-                    let noArgs = int64 jsUndefined
-                    let iter0 = callIndirect3 fnApplyAddr iterFn (load64i (ctx + spreadSourceRootOffset)) noArgs
-                    store64i (ctx + spreadSourceRootOffset) iter0 |> ignore
-                    let mutable done_ = 0L
-                    while done_ = 0L do
-                        // The property-name strings are heap values too: take them
-                        // afresh after each call instead of holding them across it.
-                        let nextFn = obj_get_by_name (load64i (ctx + spreadSourceRootOffset)) (int64 (Str.literal "next"))
-                        let step = callIndirect3 fnApplyAddr nextFn (load64i (ctx + spreadSourceRootOffset)) noArgs
-                        let isDone = obj_get_by_name step (int64 (Str.literal "done"))
-                        if isDone = int64 jsTrue then
-                            done_ <- 1L
-                        else
-                            let value = obj_get_by_name step (int64 (Str.literal "value"))
-                            callIndirect2 methodArrPushAddr (load64i (ctx + spreadTargetRootOffset)) value |> ignore
-                else
-                    let lenVal = obj_get_by_name (load64i (ctx + spreadSourceRootOffset)) lengthName
-                    let len =
-                        if (lenVal &&& 7L) = 1L then lenVal >>> 3
-                        else 0L
-                    let mutable j = 0L
-                    while j < len do
-                        let key = decimalKey j
-                        let value = obj_get_by_name (load64i (ctx + spreadSourceRootOffset)) key
-                        callIndirect2 methodArrPushAddr (load64i (ctx + spreadTargetRootOffset)) value |> ignore
-                        j <- j + 1L
-            let target = load64i (ctx + spreadTargetRootOffset)
-            store64i (ctx + spreadTargetRootOffset) 0L |> ignore
-            store64i (ctx + spreadSourceRootOffset) 0L |> ignore
-            target
+            callProtocol2 spreadAppendFnOffset result source
+
+        /// Array destructuring: `count` element positions (negative: rest element).
+        let iter_take (source: int64) (count: int64) =
+            callProtocol2 iterTakeFnOffset source count
 
         let js_array_from (_this: int64) (arr: int64) (mapFn: int64) (thisArg: int64) =
-            let iteratorName = int64 (Str.literal "@@1")
-            let nextName = int64 (Str.literal "next")
-            let doneName = int64 (Str.literal "done")
-            let valueName = int64 (Str.literal "value")
-            let lengthName = int64 (Str.literal "length")
-            let resultAbs = Arr.create 4L
-            Arr.setLength resultAbs 0L
-            let result = int64 (Arr.finish resultAbs)
-            let hasMapperV = hasMapper mapFn
-
-            let iterFn = obj_get_by_name arr iteratorName
-            let mutable hasIter = 1L
-            if iterFn = int64 jsUndefined then hasIter <- 0L
-            if iterFn = int64 jsNull then hasIter <- 0L
-            if hasIter = 1L then
-                let noArgsAbs = Arr.create 1L
-                Arr.setLength noArgsAbs 0L
-                let noArgs = int64 (Arr.finish noArgsAbs)
-                let iter = callIndirect3 fnApplyAddr iterFn arr noArgs
-                let mutable idx = 0L
-                let mutable done_ = 0L
-                while done_ = 0L do
-                    let nextFn = obj_get_by_name iter nextName
-                    let step = callIndirect3 fnApplyAddr nextFn iter noArgs
-                    let isDone = obj_get_by_name step doneName
-                    if isDone = int64 jsTrue then
-                        done_ <- 1L
-                    else
-                        let value = obj_get_by_name step valueName
-                        pushMappedOrValue result mapFn thisArg hasMapperV value idx
-                        idx <- idx + 1L
-            else
-                let lenVal = obj_get_by_name arr lengthName
-                let len =
-                    if (lenVal &&& 7L) = 1L then lenVal >>> 3
-                    else 0L
-                let mutable j = 0L
-                while j < len do
-                    let key = decimalKey j
-                    let value = obj_get_by_name arr key
-                    pushMappedOrValue result mapFn thisArg hasMapperV value j
-                    j <- j + 1L
-
-            result
+            let ctx = contextBase()
+            store64i (ctx + argRoot0Offset) arr |> ignore
+            store64i (ctx + argRoot1Offset) mapFn |> ignore
+            store64i (ctx + argRoot2Offset) thisArg |> ignore
+            let argsAbs = Arr.create 3L
+            Arr.set argsAbs 0L (int32 (load64i (ctx + argRoot0Offset)))
+            Arr.set argsAbs 1L (int32 (load64i (ctx + argRoot1Offset)))
+            Arr.set argsAbs 2L (int32 (load64i (ctx + argRoot2Offset)))
+            let args = int64 (Arr.finish argsAbs)
+            store64i (ctx + argRoot0Offset) 0L |> ignore
+            store64i (ctx + argRoot1Offset) 0L |> ignore
+            store64i (ctx + argRoot2Offset) 0L |> ignore
+            callIndirect3 fnApplyAddr (load64i (ctx + arrayFromFnOffset)) (int64 jsUndefined) args
 
         let js_array_from_static (arr: int64) (mapFn: int64) (thisArg: int64) =
             js_array_from (int64 jsUndefined) arr mapFn thisArg

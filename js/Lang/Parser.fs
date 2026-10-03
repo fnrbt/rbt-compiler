@@ -318,6 +318,14 @@ let private postfix state parseBase handlers =
 // Expression parsing
 // ============================================================================
 
+/// Array destructuring reads its elements through the iteration protocol:
+/// `iter_take(source, count)` is the builtin (reached by address, not through a
+/// binding page code can replace) that turns the source into something the pattern
+/// can index - see ForOfRuntime `iterTake`. `count` is the number of element
+/// positions, -1 for a pattern ending in a rest element.
+let private iterTakeExpr (source: Expr) (count: int) : Expr =
+    EBuiltinCall("iter_take", [source; ENumber(float count)])
+
 let rec private parsePrimary state =
     // Try arrow function first (handles x => and (x) => cases)
     match tryParseArrowFunction state with
@@ -845,6 +853,7 @@ and private parseCall state =
                         keyAwait || exprContainsAwait value)
                 | EArray items
                 | EComma items
+                | EBuiltinCall(_, items)
                 | ETemplateLiteral(_, items) ->
                     List.exists exprContainsAwait items
                 | ETernary(c, t, e) ->
@@ -940,6 +949,7 @@ and private parseCall state =
                 | EYield e -> EYield(rw e)
                 | EYieldStar e -> EYieldStar(rw e)
                 | EComma items -> EComma(List.map rw items)
+                | EBuiltinCall(name, items) -> EBuiltinCall(name, List.map rw items)
                 | _ -> expr
             and replaceStmtVar name replacement stmt =
                 let rw = replaceExprVar name replacement
@@ -1281,7 +1291,8 @@ and private parseNullCoalesce state = binaryOp state parseOr tryNullCoalesceOp
             | EArray items ->
                 ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
                 let nestedTmp = sprintf "destructAssignTmp%d" ParserThreadState.DestructTmpCounter
-                stmts.Add(SVar(nestedTmp, Some value))
+                let hasRest = items |> List.exists (function ESpread _ -> true | _ -> false)
+                stmts.Add(SVar(nestedTmp, Some (iterTakeExpr value (if hasRest then -1 else items.Length))))
                 let mutable index = 0
                 for item in items do
                     match item with
@@ -1409,7 +1420,12 @@ and private parseParametersWithDefaults state : string list * Stmt list =
                     // Parse the destructuring pattern and generate body prefix
                     let makeDecl name expr = SVar(name, Some expr)
                     let stmts = ResizeArray<Stmt>()
-                    desugarDestructRecursive state makeDecl (EVar syntheticName) stmts
+                    let arity = desugarDestructRecursive state makeDecl (EVar syntheticName) stmts
+                    // An array pattern takes its elements through the iteration
+                    // protocol. (A default for the whole parameter is inserted at
+                    // the front of `defaults` below, so it applies first.)
+                    arity |> Option.iter (fun count ->
+                        defaults.Add(SExpr(EAssign(EVar syntheticName, iterTakeExpr (EVar syntheticName) count))))
                     for s in stmts do defaults.Add(s)
                     // Check for default value: function f({x, y} = {})
                     if matchTok state TAssign then
@@ -1682,12 +1698,18 @@ and private emitDefault (makeDecl: string -> Expr -> Stmt) name accessExpr defau
 
 /// Recursively desugar a destructuring pattern, emitting decls into `stmts`.
 /// `tmpExpr` is the expression holding the current value being destructured.
-and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (tmpExpr: Expr) (stmts: ResizeArray<Stmt>) =
+///
+/// Returns `Some n` for an array pattern - n element positions, or -1 when it ends
+/// in a rest element - and `None` for an object pattern. The caller initialises the
+/// temp that `tmpExpr` names with `iterTakeExpr source n` for an array pattern, so
+/// the elements come from the source's iterator (see `iter_take`).
+and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (tmpExpr: Expr) (stmts: ResizeArray<Stmt>) : int option =
     match peek state with
     | TLBracket ->
         // Array destructuring pattern: [a, b, c] or [a, [b, c]] or [a = 1, ...rest]
         expect state TLBracket
         let mutable idx = 0
+        let mutable hasRest = false
         while not (check state TRBracket) && not (atEnd state) do
             if check state TDotDotDot then
                 // Rest element: ...rest
@@ -1696,6 +1718,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 | TIdent restName ->
                     // var rest = tmp.slice(N)
                     stmts.Add(makeDecl restName (ECall(EProperty(tmpExpr, "slice"), [ENumber(float idx)])))
+                    hasRest <- true
                 | _ -> failwith "Expected identifier after '...' in destructuring"
                 // rest must be last element
                 if not (check state TRBracket) then failwith "Rest element must be last"
@@ -1708,7 +1731,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 let nestedTmp = sprintf "destructTmp%d" ParserThreadState.DestructTmpCounter
                 let accessExpr = EIndex(tmpExpr, ENumber(float idx))
                 let insertIdx = stmts.Count
-                desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
+                let nestedArity = desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
                 let initExpr =
                     if check state TAssign then
                         advance state |> ignore
@@ -1716,6 +1739,10 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                         ETernary(EBinary(StrictNe, accessExpr, EUndefined), accessExpr, defaultExpr)
                     else
                         accessExpr
+                let initExpr =
+                    match nestedArity with
+                    | Some count -> iterTakeExpr initExpr count
+                    | None -> initExpr
                 stmts.Insert(insertIdx, makeDecl nestedTmp initExpr)
                 idx <- idx + 1
             else
@@ -1734,6 +1761,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 | _ -> failwith "Expected identifier in destructuring pattern"
             if not (check state TRBracket) then expect state TComma
         expect state TRBracket
+        Some (if hasRest then -1 else idx)
 
     | TLBrace ->
         // Object destructuring pattern: { x, y } or { x: a, y: b } or { x = 5 } or { x: {y} } or { x, ...rest }
@@ -1809,7 +1837,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                             let nestedTmp = sprintf "destructTmp%d" ParserThreadState.DestructTmpCounter
                             let accessExpr = EProperty(tmpExpr, name)
                             let insertIdx = stmts.Count  // position before nested stmts
-                            desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
+                            let nestedArity = desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
                             // Check for default value: { prop: {y} = defaultExpr }
                             let initExpr =
                                 if check state TAssign then
@@ -1818,6 +1846,10 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                                     ETernary(EBinary(StrictNe, accessExpr, EUndefined), accessExpr, defaultExpr)
                                 else
                                     accessExpr
+                            let initExpr =
+                                match nestedArity with
+                                | Some count -> iterTakeExpr initExpr count
+                                | None -> initExpr
                             stmts.Insert(insertIdx, makeDecl nestedTmp initExpr)
                         else
                             match tryConsumeIdent state with
@@ -1861,6 +1893,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 | None -> failwithf "Expected property name in destructuring pattern, got %A" (peek state)
             if not (check state TRBrace) then expect state TComma
         expect state TRBrace
+        None
 
     | _ -> failwith "Expected destructuring pattern"
 
@@ -1872,9 +1905,13 @@ and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Stmt
     let stmts = ResizeArray<Stmt>()
     // Parse the pattern (consumes [ ] or { })
     let patternStart = peek state
-    desugarDestructRecursive state makeDecl (EVar tmpName) stmts
+    let arity = desugarDestructRecursive state makeDecl (EVar tmpName) stmts
     expect state TAssign
     let initExpr = parseAssignment state
+    let initExpr =
+        match arity with
+        | Some count -> iterTakeExpr initExpr count
+        | None -> initExpr
     let tmpDecl = makeDecl tmpName initExpr
     SSeq(tmpDecl :: List.ofSeq stmts)
 
@@ -2069,23 +2106,16 @@ and private parseFor state =
             // Always use SVar for loop-internal destructuring temps (re-declared each iteration)
             let makeDecl nm expr = SVar(nm, Some expr)
             let stmts = ResizeArray<Stmt>()
-            desugarDestructRecursive state makeDecl (EVar valueTmp) stmts
+            let arity = desugarDestructRecursive state makeDecl (EVar valueTmp) stmts
+            // An array pattern takes its elements through the iteration protocol.
+            arity |> Option.iter (fun count -> stmts.Insert(0, SVar(valueTmp, Some (iterTakeExpr (EVar valueTmp) count))))
             expect state TOf
             let iterable = parseExpr state
             expect state TRParen
             let body = parseStmt state
-            let arrTmp = sprintf "forOfArrayTmp%d" n
-            let idxTmp = sprintf "forOfIndexTmp%d" n
-            SBlock [
-                SVar(arrTmp, Some (ECall(EVar "forOfIter", [iterable])))
-                SFor(
-                    Some (SVar(idxTmp, Some (ENumber 0.0))),
-                    Some (EBinary(Lt, EVar idxTmp, EProperty(EVar arrTmp, "length"))),
-                    Some (EAssign(EVar idxTmp, EBinary(Add, EVar idxTmp, ENumber 1.0))),
-                    SBlock ([
-                        SVar(valueTmp, Some (EIndex(EVar arrTmp, EVar idxTmp)))
-                    ] @ List.ofSeq stmts @ [body]))
-            ]
+            // A for-of over the iterable itself (lazy, closing); each value is bound
+            // to the temp and destructured at the top of the body.
+            SForOf(ForVar valueTmp, iterable, SBlock (List.ofSeq stmts @ [body]))
         | _ ->
         match tryConsumeIdent state with
         | Some name ->
@@ -2314,6 +2344,11 @@ and private parseClassBody state className =
     let mutable staticFields: (string * Expr) list = []
     let mutable instanceFields: (string * Expr) list = []
     let mutable computedMethods: (Expr * string list * Stmt list) list = []
+    // Generator methods (`*name() {}`, `static *name() {}`, `*[expr]() {}`): which of
+    // the entries above are generators.
+    let mutable generatorMethods: Set<string> = Set.empty
+    let mutable generatorStaticMethods: Set<string> = Set.empty
+    let mutable generatorComputedMethods: Set<int> = Set.empty
     // Private fields/methods: (privateSymbolId, initExpr)
     let mutable privateInstanceFields: (int * Expr) list = []
 
@@ -2322,6 +2357,12 @@ and private parseClassBody state className =
         if matchTok state TSemi then () else
         let isStatic = matchTok state TStatic
         let isAsync = matchTok state TAsync
+        let isGenerator = matchTok state TStar
+        // Async generator methods are stage S6; private generator methods are not
+        // wired up. Reject both rather than silently compiling something else.
+        if isGenerator && isAsync then failwith "async generator methods are not supported in class bodies"
+        if isGenerator && (match peek state with TPrivateIdent _ -> true | _ -> false) then
+            failwith "private generator methods are not supported in class bodies"
         // Handle computed method names: [expr]() { ... }
         if peek state = TLBracket then
             advance state |> ignore  // consume [
@@ -2329,6 +2370,7 @@ and private parseClassBody state className =
             expect state TRBracket
             let (parameters, defaultStmts) = parseParametersWithDefaults state
             let body = parseBlock state
+            if isGenerator then generatorComputedMethods <- Set.add computedMethods.Length generatorComputedMethods
             computedMethods <- computedMethods @ [(keyExpr, parameters, defaultStmts @ body)]
         else
         // Check for private field/method
@@ -2392,8 +2434,10 @@ and private parseClassBody state className =
                 constructorParams <- parameters'
                 constructorBody <- body'
             elif isStatic then
+                if isGenerator then generatorStaticMethods <- Set.add actualName generatorStaticMethods
                 staticMethods <- staticMethods @ [(actualName, false, false, isAsync, parameters', body')]
             else
+                if isGenerator && privateSymId.IsNone then generatorMethods <- Set.add actualName generatorMethods
                 match privateSymId with
                 | Some id ->
                     // Private method: emit as computed-key field initialized to function
@@ -2428,6 +2472,7 @@ and private parseClassBody state className =
         | EAwait e -> EAwait(rewriteThisExpr selfVar e)
         | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map (rewriteThisStmt selfVar) body)  // Arrow inherits this
         | EFunction _ | EAsyncFunction _ -> expr  // Don't recurse into nested functions
+        | EBuiltinCall(name, args) -> EBuiltinCall(name, List.map (rewriteThisExpr selfVar) args)
         | _ -> expr
 
     and rewriteThisStmt selfVar stmt =
@@ -2632,7 +2677,10 @@ and private parseClassBody state className =
 
         let regularStmts =
             regularMethods |> Seq.map (fun (name, isAsyncMethod, parameters, body') ->
-                let funcExpr = if isAsyncMethod then EAsyncFunction(None, parameters, body') else EFunction(None, parameters, body')
+                let funcExpr =
+                    if generatorMethods.Contains name then EGeneratorFunction(None, parameters, body')
+                    elif isAsyncMethod then EAsyncFunction(None, parameters, body')
+                    else EFunction(None, parameters, body')
                 SExpr(EAssign(
                     EProperty(EProperty(EVar className, "prototype"), name),
                     funcExpr
@@ -2661,11 +2709,12 @@ and private parseClassBody state className =
             ) |> Seq.toList
 
         let computedStmts =
-            computedMethods |> List.map (fun (keyExpr, parameters, body) ->
+            computedMethods |> List.mapi (fun index (keyExpr, parameters, body) ->
                 let body' = rewriteSuperInBody body
                 SExpr(EAssign(
                     EIndex(EProperty(EVar className, "prototype"), keyExpr),
-                    EFunction(None, parameters, body')
+                    (if generatorComputedMethods.Contains index then EGeneratorFunction(None, parameters, body')
+                     else EFunction(None, parameters, body'))
                 ))
             )
 
@@ -2678,7 +2727,10 @@ and private parseClassBody state className =
         state.StaticMethods <- Map.add className methodNames state.StaticMethods
     let staticStmts =
         staticMethods |> List.collect (fun (name, _, _, isAsyncMethod, parameters, body) ->
-            let declStmt = if isAsyncMethod then SAsyncFunction(className + "$" + name, parameters, body) else SFunction(className + "$" + name, parameters, body)
+            let declStmt =
+                if generatorStaticMethods.Contains name then SGeneratorFunction(className + "$" + name, parameters, body)
+                elif isAsyncMethod then SAsyncFunction(className + "$" + name, parameters, body)
+                else SFunction(className + "$" + name, parameters, body)
             [declStmt
              SExpr(EAssign(EProperty(EVar className, name), EVar(className + "$" + name)))]
         )

@@ -137,6 +137,30 @@ for %PromisePrototype% and %GeneratorPrototype%.
 
 S0 and S1 are independent. S6 may precede S5.
 
+### S3 as built
+
+- Intrinsics are GC-mode QuoteLang functions kept in runtime-context slots
+  (`CoroutineLayout.ContextSlot`) and called by slot, like the S2 ones - not raw
+  builtins reached with `getBuiltinAddr`: their locals have to be roots across `next()`.
+- `yield*`: `delegateBegin(iterable)` makes a delegate record (a rooted frame temp);
+  the site loops `delegateStep(record, activation)` -> status in the record: suspend
+  with the inner result (kind `kindYieldDelegate`, which the driver passes through
+  unwrapped and which resumes at the loop head without delivering), finish with the
+  expression value, or return through the S1 completion machinery.
+- `for...of`: `forofOpen` returns an array (indexed inline; tag, length and element are
+  re-read every iteration and a forwarding header is followed) or an iterator record
+  (an object, so the heap tag tells them apart). The loop is the protected region of an
+  S1 completion scope whose finally body is `forofClose`; a throw completion closes
+  under a handler of its own and discards what `return()` throws.
+- Spread, array destructuring and `Array.from` use the same record functions through
+  `spreadAppend` / `iterTake` / `arrayFrom`; the old builtins are trampolines.
+- Kept from the eager helper, against the spec: `for (x of null/undefined)` iterates
+  nothing, and an object with no @@iterator property is iterated as an array-like
+  (host collections rely on it). Destructuring takes its elements up front
+  (`iterTake(source, n)`) instead of interleaving `next()` with the bindings.
+- Known cost: `forofOpen` checks `Array.prototype[Symbol.iterator]` and
+  `%ArrayIteratorPrototype%.next` with two uncached property reads per loop entry.
+
 ## What it deletes (after S5/S7)
 
 Generator rewrite in `JsIRToHL.fs` (~200); forced-CPS check in `Compile.fs` (~90);

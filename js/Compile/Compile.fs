@@ -3655,14 +3655,16 @@ let private installBaselineAwaitResumeContinuations (jit: JitCompiler) (jsir0: J
 
 /// Generator features in a program, as far as tier routing cares:
 /// (contains a generator function or a yield, contains a `yield*`).
-/// Generators compile on baseline (docs/SUSPENSION-DESIGN.md stage S2: activation
-/// objects, suspend/resume in BaselineV4). `yield*` delegation is stage S3 and is
-/// still only known to the HL/CPS generator rewrite.
+/// Generators, `yield*` included, compile on baseline (docs/SUSPENSION-DESIGN.md
+/// stages S2/S3: activation objects, suspend/resume and delegation in BaselineV4).
+/// The second component no longer affects routing.
 let private programGeneratorFeatures (program: Js.Lang.Ast.Program) =
     let mutable sawGenerator = false
     let rec exprHasCpsOnlyFeature (expr: Js.Lang.Ast.Expr) =
         match expr with
-        | Js.Lang.Ast.EYieldStar _ -> true
+        | Js.Lang.Ast.EYieldStar _ ->
+            sawGenerator <- true
+            true
         | Js.Lang.Ast.EYield inner ->
             sawGenerator <- true
             exprHasCpsOnlyFeature inner
@@ -5082,15 +5084,14 @@ let private compileBaselineAstOrHl
     (program: Js.Lang.Ast.Program)
     : CompiledFuncWithHeap =
     // Routing. A script whose only suspendable functions are generators compiles on
-    // baseline. Two shapes keep the HL/CPS path they have always had:
-    //  - `yield*` anywhere (delegation is stage S3);
-    //  - generators together with async functions / await: the baseline await path
-    //    slices the program and recompiles the slice through the CPS pipeline, which
-    //    would see the generators through the old shape-matched rewrite. Until await
-    //    moves onto activations (stage S4) such a script is routed exactly as before.
-    let hasGenerator, hasYieldStar = programGeneratorFeatures program
-    if hasYieldStar || (hasGenerator && programContainsAwaitOrAsync program) then
-        eprintfn "[baseline-v4] bailout=cps-only %s" (if hasYieldStar then "yield*" else "generator+async")
+    // baseline, `yield*` included. One shape keeps the HL/CPS path it has always had:
+    // generators together with async functions / await. The baseline await path
+    // slices the program and recompiles the slice through the CPS pipeline, which
+    // would see the generators through the old shape-matched rewrite. Until await
+    // moves onto activations (stage S4) such a script is routed exactly as before.
+    let hasGenerator, _hasYieldStar = programGeneratorFeatures program
+    if hasGenerator && programContainsAwaitOrAsync program then
+        eprintfn "[baseline-v4] bailout=cps-only generator+async"
         compileAstViaHlPath allowGlobalConstFold true jit compileShapes program
     elif programContainsAwaitOrAsync program && not (baselineAwaitOsrScaffoldEnabled()) then
         eprintfn "[baseline-v4] desugar=async-promise-stub"

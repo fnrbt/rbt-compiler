@@ -122,6 +122,12 @@ module RuntimeContextSlot =
     let sourceBufferUpdateQueue = 17L
     let arrayIteratorFunction = 18L
     // 19..26: suspension intrinsics and spread roots, numbered in CoroutineLayout.ContextSlot.
+    /// %ArrayIteratorPrototype% and the `next` it was created with: array iteration is
+    /// unobservable (and for-of may index the array directly) only while
+    /// `Array.prototype[Symbol.iterator]` and this `next` are both the originals.
+    let arrayIteratorPrototype = 27L
+    let arrayIteratorNext = 28L
+    // 29..37: iteration protocol intrinsics, numbered in CoroutineLayout.ContextSlot.
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 let runtimeContextSet (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
@@ -150,6 +156,10 @@ let proxyTarget (_obj: Value) : Value = failwith "QuoteLang marker"
 let prototypeOf (_obj: Value) : Value = failwith "QuoteLang marker"
 let setPrototype (_obj: Value) (_prototype: Value) : Value = failwith "QuoteLang marker"
 let get (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
+/// Property read with the semantics of a JS `obj.name` read: runs an accessor's
+/// getter and a proxy's `get` trap (plain `get` answers an accessor property with the
+/// accessor marker). An exception thrown by the getter propagates.
+let getInvokingAccessors (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
 let getByValue (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 let getOwnPropertyDescriptor (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 let set (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
@@ -301,6 +311,7 @@ module HiddenSlot =
     let promiseDeferredReactionQueue = 123L
     let promiseReactionDrain = 124L
     // 136: generator activation, see CoroutineLayout.hiddenActivation.
+    // 137..139: iterator record, see CoroutineLayout.hiddenIter*.
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"
 let hiddenSet (_obj: Value) (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"

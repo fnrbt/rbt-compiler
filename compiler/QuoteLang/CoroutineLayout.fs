@@ -32,6 +32,9 @@ let stateCompleted = -2L
 
 let kindStart = 0L
 let kindYield = 1L
+/// Suspended inside a `yield*`: the value the activation suspended with is the inner
+/// iterator's result object and is handed to the caller as it is (not re-wrapped).
+let kindYieldDelegate = 2L
 
 let modeNext = 0L
 let modeThrow = 1L
@@ -49,10 +52,59 @@ module ContextSlot =
     /// coroInitFunction(fn) -> fn, called once on every generator function object
     let coroInitFunction = 23L
     let typeErrorPrototype = 24L
-    /// Roots of the eager spread consumer (`array_spread_append`) across the iterator's
-    /// `next()` calls: the array being built, and the source / its iterator.
-    let spreadTarget = 25L
-    let spreadSource = 26L
+    /// Transient roots of the builtins that forward to the iteration protocol
+    /// (`array_spread_append`, `iter_take`, `js_array_from`): their heap arguments,
+    /// across the one allocation that builds the argument array. Never occupied
+    /// while page code runs.
+    let protocolArg0 = 25L
+    let protocolArg1 = 26L
+    let protocolArg2 = 38L
+    /// Lazy iteration protocol (ForOfRuntime), stage S3. All are functions taking
+    /// `this` = undefined; emitted code calls them by slot.
+    /// forofOpen(iterable) -> the array itself (indexed fast path) or an iterator record
+    let forofOpen = 29L
+    /// forofNext(record, index) -> the next value, or the `forofDone` sentinel
+    let forofNext = 30L
+    /// forofClose(record, isThrowCompletion) -> undefined; calls the iterator's `return`
+    let forofClose = 31L
+    /// The sentinel `forofNext` returns when the iterator is exhausted. An object that
+    /// is never handed to page code, so no iterator can produce it.
+    let forofDone = 32L
+    /// delegateBegin(iterable) -> delegate record of a `yield*`
+    let delegateBegin = 33L
+    /// delegateStep(record, activation) -> inner result (status in the record)
+    let delegateStep = 34L
+    /// spreadAppend(target, source) -> target; the body of `array_spread_append`
+    let spreadAppend = 35L
+    /// iterTake(source, count) -> array-like to index; the body of `iter_take`
+    let iterTake = 36L
+    /// arrayFrom(source, mapper, thisArg) -> array; `Array.from` for everything that
+    /// is not a plain array copy
+    let arrayFrom = 37L
 
 /// Hidden slot of a generator object holding its activation.
 let hiddenActivation = 136L
+
+/// Iterator record of the lazy iteration protocol: an ordinary object (so emitted
+/// code can tell it from an array by its heap tag) with three hidden slots.
+let hiddenIterIterator = 137L
+let hiddenIterNext = 138L
+/// `true` while there is nothing to close: while `next()` runs, after exhaustion,
+/// after `next()` threw, after a close.
+let hiddenIterDone = 139L
+
+/// Delegate record of a `yield*`: a fixed-length JS array in a rooted frame temp.
+module Delegate =
+    let iterator = 0L
+    let nextMethod = 1L
+    /// Smi written by `delegateStep`, read by emitted code.
+    let status = 2L
+    /// false until the first step, which always delivers `next(undefined)`.
+    let started = 3L
+    let slotCount = 4L
+    /// The inner iterator produced a result that is not done: suspend with it.
+    let statusYield = 0L
+    /// The inner iterator finished: the returned value is the value of `yield*`.
+    let statusDone = 1L
+    /// A `return` request finished the inner iterator: return the value from here.
+    let statusReturn = 2L

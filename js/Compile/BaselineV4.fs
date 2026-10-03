@@ -2539,9 +2539,12 @@ let rec private exprValueStackSlots (expr: Expr) =
         max 1 (cumulativeMax 0 args)
     | EUnary(_, inner)
     | ETypeOf inner
-    | EAwait(_, inner)
-    | EYieldStar(_, inner) ->
+    | EAwait(_, inner) ->
         exprValueStackSlots inner
+    | EYieldStar(_, inner) ->
+        // delegateBegin(iterable) is a call with the operand as its argument;
+        // delegateStep(record, activation) and the suspend need 4 slots.
+        max 4 (2 + exprValueStackSlots inner)
     | EYield(_, inner) ->
         // The suspend passes (activation, site, operand) to the save builtin on the eval stack.
         3 + (inner |> Option.map exprValueStackSlots |> Option.defaultValue 1)
@@ -2593,9 +2596,12 @@ and private stmtValueStackSlots (stmt: Stmt) =
             let slots = max testSlots bodySlots
             if slots > caseMax then caseMax <- slots
         max (exprValueStackSlots expr) caseMax
-    | SLoop(_, init, cond, step, body) ->
+    | SLoop(kind, init, cond, step, body) ->
         let initSlots = init |> Option.map stmtValueStackSlots |> Option.defaultValue 1
         let condSlots = cond |> Option.map exprValueStackSlots |> Option.defaultValue 1
+        // for-of: forofOpen(source) is a call with the source as its argument;
+        // forofNext(record, index) / forofClose(record, flag) need 4 slots.
+        let condSlots = if kind = ForOf then max 4 (2 + condSlots) else condSlots
         let stepSlots = step |> Option.map exprValueStackSlots |> Option.defaultValue 1
         max initSlots (max condSlots (max stepSlots (stmtListValueStackSlots body)))
     | SFunctionDecl _
@@ -7701,6 +7707,7 @@ let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (i
     | "js_div_slow_runtime"
     | "js_mod_slow_runtime"
     | "array_spread_append"
+    | "iter_take"
     | "method_arr_push"
     | "arr_push" ->
         emitRootedRawBuiltinCall buf 16 2 builtinName
@@ -7788,6 +7795,7 @@ let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: stri
     | "js_div_slow_runtime"
     | "js_mod_slow_runtime"
     | "array_spread_append"
+    | "iter_take"
     | "method_arr_push"
     | "arr_push" ->
         emitRootedRawBuiltinCall buf 0 2 builtinName
@@ -10895,11 +10903,13 @@ and private emitSuspendStartSite (jit: JitCompiler) (emitter: ThreadedEmitter) (
     // activation never reach the body (the driver completes it without resuming).
     emitForceMinorGcForStress jit emitter
 
-/// A yield: the operand is on top of the eval stack. Save the frame (eval stack
-/// below the operand, env, rooted locals), leave the frame returning the operand,
-/// and - at the resume point - deliver the resume request as the value of the
-/// yield expression.
-and private emitSuspendYield (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) =
+/// Suspend with the operand on top of the eval stack: save the frame (eval stack
+/// below the operand, env, rooted locals), leave the frame returning the operand.
+/// What follows the call is the resume point: the stub restored the frame, the eval
+/// stack is what it was under the operand, the handler records are back. `isDelegate`
+/// marks the suspension as one of a `yield*`, whose operand the driver hands to the
+/// caller as it is.
+and private emitSuspendSave (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) (isDelegate: bool) =
     let siteIndex = suspend.Sites.Count
     let site = { Handlers = List.rev suspend.HandlerStack; ResumePos = -1 }
     suspend.Sites.Add site
@@ -10911,15 +10921,36 @@ and private emitSuspendYield (jit: JitCompiler) (emitter: ThreadedEmitter) (susp
     emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi siteIndex)))
     emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "coro_save_frame")
     emitPushRaxMemoryInline emitter
+    if isDelegate then
+        // coro_save_frame recorded an ordinary yield; a smi store needs no barrier.
+        emitLoadTempToRegInline emitter coroActTemp Reg.RCX
+        emitter.Buffer.Emit(X64.addRegReg Reg.RCX Reg.R14)
+        emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (uint32 (Js.Value.Tagged.mkSmi (int CoroLayout.kindYieldDelegate)))))
+        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.suspendKind) Reg.RDX)
     emitForceMinorGcForStress jit emitter
     emitPopActiveExceptionHandlersInline emitter
     emitter.ReturnPatches.Add(emitJumpInline emitter)
 
-    // Resume point: the stub restored the frame, the eval stack is what it was
-    // under the operand, the handler records are back.
     site.ResumePos <- emitter.Buffer.Position
     emitter.StackCacheDepth <- 0
     emitForceMinorGcForStress jit emitter
+
+/// Return from the suspendable function with the value on top of the eval stack,
+/// from inside an expression: whatever else the expression had on the eval stack is
+/// abandoned first. The same completion a `return` statement at this position
+/// produces, so enclosing finally blocks (and for-of closes) run.
+and private emitReturnTopValueAbandoningEvalStack (jit: JitCompiler) (emitter: ThreadedEmitter) =
+    emitFlushStackCache emitter
+    emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.R13 -8y)
+    emitter.Buffer.Emit(movRegMemDisp8 Reg.R13 Reg.RBP (int8 valueStackBaseDisp))
+    emitPushRaxMemoryInline emitter
+    emitReturnTopValue jit emitter
+    emitter.StackCacheDepth <- 0
+
+/// A yield: the operand is on top of the eval stack. Suspend with it and - at the
+/// resume point - deliver the resume request as the value of the yield expression.
+and private emitSuspendYield (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) =
+    emitSuspendSave jit emitter suspend false
     emitLoadTempToRegInline emitter coroActTemp Reg.RAX
     emitter.Buffer.Emit(X64.addRegReg Reg.RAX Reg.R14)
     emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RCX Reg.RAX (coroSlotDisp CoroLayout.resumeMode))
@@ -10937,15 +10968,58 @@ and private emitSuspendYield (jit: JitCompiler) (emitter: ThreadedEmitter) (susp
     emitThreadedCall emitter (getSemanticThrowWord jit)
     emitI32 emitter 0
     emitter.Buffer.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
-    // Return: the same completion a `return` statement at this position produces;
-    // whatever else the expression had on the eval stack is abandoned first.
+    // Return: the same completion a `return` statement at this position produces.
     patchRel32 emitter.Buffer returnPatch emitter.Buffer.Position
-    emitter.Buffer.Emit(movRegMemDisp8 Reg.RAX Reg.R13 -8y)
-    emitter.Buffer.Emit(movRegMemDisp8 Reg.R13 Reg.RBP (int8 valueStackBaseDisp))
-    emitPushRaxMemoryInline emitter
-    emitReturnTopValue jit emitter
-    emitter.StackCacheDepth <- 0
+    emitReturnTopValueAbandoningEvalStack jit emitter
     patchRel32 emitter.Buffer nextPatch emitter.Buffer.Position
+
+/// `yield* operand` (docs/SUSPENSION-DESIGN.md, stage S3); the operand is on top of
+/// the eval stack. `delegateBegin` turns it into a delegate record (a rooted frame
+/// temp, so it is in every saved frame). Then, until the inner iterator is done:
+/// `delegateStep` forwards the pending resume request (next / throw / return and its
+/// value, read from the activation) to the inner iterator and reports in the record
+/// what to do with the result -
+///   yield:  suspend with the inner result object; the resume request is not
+///           delivered here but forwarded by the next step (raw delivery);
+///   done:   the result's value is the value of the `yield*` expression;
+///   return: a `return` request finished the inner iterator: return that value
+///           from here, through the enclosing finally blocks.
+/// What forwarding means for each request is entirely the runtime's business.
+and private emitYieldDelegate (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) =
+    let recordTemp = sprintf "$b4$delegate%d" emitter.Buffer.Position
+    let argTemp = sprintf "$b4$delegateArg%d" emitter.Buffer.Position
+    emitStoreTopToTempInline emitter argTemp
+    emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.delegateBegin
+    emitPushUndefinedInline emitter
+    emitPushTempInline emitter argTemp
+    emitCallFromStackInline emitter 1 Plain (ELiteral LUndefined)
+    emitStoreTopToTempInline emitter recordTemp
+    emitFlushStackCache emitter
+    let loopPos = emitter.Buffer.Position
+    emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.delegateStep
+    emitPushUndefinedInline emitter
+    emitPushTempInline emitter recordTemp
+    emitPushTempInline emitter coroActTemp
+    emitCallFromStackInline emitter 2 Plain (ELiteral LUndefined)
+    emitFlushStackCache emitter
+    let emitLoadStatusToRcx () =
+        emitLoadTempToRegInline emitter recordTemp Reg.RCX
+        emitter.Buffer.Emit(X64.addRegReg Reg.RCX Reg.R14)
+        emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RCX Reg.RCX (coroSlotDisp CoroLayout.Delegate.status))
+    emitLoadStatusToRcx ()
+    emitter.Buffer.Emit(X64.cmpImm32 Reg.RCX (int32 (Js.Value.Tagged.mkSmi (int CoroLayout.Delegate.statusYield))))
+    emitter.Buffer.Emit(X64.jneRel32 0)
+    let finishedPatch = emitter.Buffer.Position - 4
+    emitSuspendSave jit emitter suspend true
+    let backPatch = emitJumpInline emitter
+    patchRel32FromAfterOperand emitter backPatch loopPos
+    patchRel32 emitter.Buffer finishedPatch emitter.Buffer.Position
+    emitter.StackCacheDepth <- 0
+    emitter.Buffer.Emit(X64.cmpImm32 Reg.RCX (int32 (Js.Value.Tagged.mkSmi (int CoroLayout.Delegate.statusReturn))))
+    emitter.Buffer.Emit(X64.jneRel32 0)
+    let donePatch = emitter.Buffer.Position - 4
+    emitReturnTopValueAbandoningEvalStack jit emitter
+    patchRel32 emitter.Buffer donePatch emitter.Buffer.Position
 
 and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) =
     match emitter.EmitStats with
@@ -11311,6 +11385,11 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         // Outside a suspendable function (which the parser does not produce) a
         // yield is just its operand, as before.
         emitter.Suspend |> Option.iter (emitSuspendYield jit emitter)
+    | EYieldStar(_, inner) ->
+        emitExpr jit emitter inner
+        // Outside a suspendable function (which the parser does not produce) there
+        // is nothing to delegate from; the operand is the value, like a bare yield.
+        emitter.Suspend |> Option.iter (emitYieldDelegate jit emitter)
     | ETypeOf inner ->
         emitTypeofOperandValue jit emitter inner
         emitThreadedCall emitter (getTypeofWord jit)
@@ -11329,6 +11408,274 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             emitTracePositionInlineDetail emitter 21L (Some(fun () -> sprintf "%A" expr))
         elif emitter.TraceSiteMarkers then
             emitExprSiteMarkerInline emitter 21L "ExprDone"
+
+/// After a finally body (or a for-of close): continue the completion recorded in
+/// `s`. Emitted outside the scope of `s`, so each re-issued exit passes through the
+/// next enclosing finally in turn. Every non-normal arm ends in a jump or a throw,
+/// so RAX still holds the kind on each fall-through.
+and private emitFinallyDispatch (jit: JitCompiler) (emitter: ThreadedEmitter) (s: FinallyScope) =
+    emitFlushStackCache emitter
+    emitLoadTempToRegInline emitter s.KindTemp Reg.RAX
+    let emitArm kind (emitBody: unit -> unit) =
+        emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkSmi kind)))
+        emitter.Buffer.Emit(X64.jneRel32 0)
+        let skipPatch = emitter.Buffer.Position - 4
+        emitBody ()
+        emitFlushStackCache emitter
+        patchRel32 emitter.Buffer skipPatch emitter.Buffer.Position
+    emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkSmi finallyKindNormal)))
+    emitter.Buffer.Emit(X64.jeRel32 0)
+    let normalPatch = emitter.Buffer.Position - 4
+    if s.HasReturn then
+        emitArm finallyKindReturn (fun () ->
+            emitPushTempInline emitter s.ValueTemp
+            emitReturnTopValue jit emitter)
+    s.JumpExits
+    |> Seq.iteri (fun index target ->
+        emitArm (finallyKindFirstJump + index) (fun () -> emitJumpToTargetInline emitter target))
+    // Whatever is left is the throw completion: rethrow to the enclosing handler.
+    emitPushTempInline emitter s.ValueTemp
+    emitThreadedCall emitter (getSemanticThrowWord jit)
+    emitI32 emitter 0
+    emitDropInline emitter
+    emitFlushStackCache emitter
+    patchRel32 emitter.Buffer normalPatch emitter.Buffer.Position
+
+/// `for (target of source) body` (docs/SUSPENSION-DESIGN.md, stage S3).
+///
+/// `forofOpen(source)` answers with either an array or an iterator record; the
+/// runtime alone decides which (an array whose iteration is unobservable comes back
+/// as itself). The emitted loop tells them apart by heap tag, never by anything
+/// about the source expression:
+///   - an array is indexed in place, with tag, length and element re-read on every
+///     iteration, so growing or shrinking the array inside the loop is seen (an
+///     array relocated by growing is followed through its forwarding header);
+///   - anything else - a record, a hole in an array - asks `forofNext(record,
+///     index)`, which returns the next value or the done sentinel.
+///
+/// Closing. The loop is the protected region of a completion scope (the S1 finally
+/// machinery) whose "finally body" is the close: `break`, `return`, a labeled
+/// `continue` to an outer loop and a throw all record their completion and arrive
+/// at one place, `forofClose` runs when the iterator was not exhausted, and the
+/// dispatch re-issues the completion outwards - through user finally blocks and
+/// enclosing for-of loops alike. A generator's injected return/throw is such a
+/// completion too. For a throw completion whatever `return()` does or throws is
+/// discarded and the original exception continues.
+///
+/// The record and the index are frame temps; in a suspendable function both are
+/// rooted and so are part of every saved frame.
+and private emitForOf
+    (jit: JitCompiler)
+    (emitter: ThreadedEmitter)
+    (init: Stmt option)
+    (targetName: string)
+    (source: Expr)
+    (body: Stmt list) =
+    let buf = emitter.Buffer
+    let suffix = buf.Position
+    let iterTemp = sprintf "$b4$iter%d" suffix
+    let idxTemp = sprintf "$b4$iterIdx%d" suffix
+    let sourceTemp = sprintf "$b4$forOfSource%d" suffix
+    let outerDepth = emitter.ActiveExceptionHandlers
+    // `break` leaves the protected region (depth outside the handler); `continue`
+    // stays inside it.
+    let loopCtrl: LoopControl =
+        { BreakTarget = makeJumpTarget emitter
+          ContinueTarget = { Patches = ResizeArray(); HandlerDepth = outerDepth + 1 } }
+    let restoreLabel = bindPendingLabel emitter loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
+
+    emitExpr jit emitter source
+    emitStoreTopToTempInline emitter sourceTemp
+    emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.forofOpen
+    emitPushUndefinedInline emitter
+    emitPushTempInline emitter sourceTemp
+    emitCallFromStackInline emitter 1 Plain (ELiteral LUndefined)
+    emitStoreTopToTempInline emitter iterTemp
+    emitFlushStackCache emitter
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
+    emitStoreRawToTempInline emitter idxTemp Reg.RAX
+
+    let outerFinallyStack = emitter.FinallyStack
+    let scope = makeFinallyScope emitter
+    let outerHandlerStack = emitter.Suspend |> Option.map (fun suspend -> suspend.HandlerStack)
+    let setLiveHandlers (live: HandlerRecordInfo list) =
+        match emitter.Suspend, outerHandlerStack with
+        | Some suspend, Some outer -> suspend.HandlerStack <- live @ outer
+        | _ -> ()
+    let handlerInfo = { RestoreStubPos = -1; TargetPos = -1 }
+    let restoreStubPatch, catchTargetPatch = emitPushExceptionHandlerInline emitter
+    emitter.ActiveExceptionHandlers <- outerDepth + 1
+    setLiveHandlers [ handlerInfo ]
+    emitter.FinallyStack <- scope :: outerFinallyStack
+    emitter.LoopStack <- loopCtrl :: emitter.LoopStack
+    emitter.BreakStack <- loopCtrl.BreakTarget :: emitter.BreakStack
+
+    // -- loop head: the next value onto the eval stack, or leave.
+    emitFlushStackCache emitter
+    let loopPos = buf.Position
+    emitTracePositionInline emitter 12L
+    emitFlushStackCache emitter
+    let iterDisp = localRootDisp emitter iterTemp
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.RBP iterDisp)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RSI 0)                 // header
+    buf.Emit(X64.movRegReg Reg.RDX Reg.RCX)
+    buf.Emit(andImm32 Reg.RDX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RDX (int32 Js.Value.Tagged.HeapTag.Array))
+    buf.Emit(X64.jeRel32 0)
+    let isArrayPatch = buf.Position - 4
+    // An array that outgrew its storage leaves a forwarding header (tag 7, new
+    // reference at +4) behind, and references to the old place stay valid. Follow it
+    // once and keep the new reference, so the loop indexes the live array.
+    buf.Emit(X64.cmpImm32 Reg.RDX 7)
+    buf.Emit(X64.jneRel32 0)
+    let notArrayPatch = buf.Position - 4
+    buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.RSI 4)
+    buf.Emit(movMemDisp32Reg Reg.RBP iterDisp Reg.RAX)
+    buf.Emit(X64.jmpRel32 0)
+    patchRel32 buf (buf.Position - 4) loopPos
+    patchRel32 buf isArrayPatch buf.Position
+    buf.Emit(X64.shrImm Reg.RCX 16)                               // small length, or the large sentinel
+    buf.Emit(X64.cmpImm32 Reg.RCX (int32 Js.QuoteLang.TypedPtr.Offsets.LargeArrayLengthSentinel))
+    buf.Emit(X64.jeRel32 0)
+    let largePatch = buf.Position - 4
+    buf.Emit(X64.addImm32 Reg.RSI (int32 Js.QuoteLang.TypedPtr.Offsets.ArrayData))
+    buf.Emit(X64.jmpRel32 0)
+    let haveLengthPatch = buf.Position - 4
+    patchRel32 buf largePatch buf.Position
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RSI (int32 Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength))
+    buf.Emit(X64.addImm32 Reg.RSI (int32 Js.QuoteLang.TypedPtr.Offsets.LargeArrayData))
+    patchRel32 buf haveLengthPatch buf.Position
+    // RCX = length, RSI = address of element 0.
+    emitLoadTempToRegInline emitter idxTemp Reg.RAX
+    buf.Emit(X64.sarImm Reg.RAX 3)
+    buf.Emit(X64.cmpRegReg Reg.RCX Reg.RAX)
+    buf.Emit(X64.jleRel32 0)
+    let arrayDonePatch = buf.Position - 4
+    buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.RSI Reg.RAX 4 0y)
+    buf.Emit(X64.cmpImm32 Reg.RAX 7)                              // hole
+    buf.Emit(X64.jeRel32 0)
+    let holePatch = buf.Position - 4
+    emitPushRaxMemoryInline emitter
+    buf.Emit(X64.jmpRel32 0)
+    let haveValuePatch = buf.Position - 4
+    // Not indexable inline: ask the runtime.
+    patchRel32 buf notArrayPatch buf.Position
+    patchRel32 buf holePatch buf.Position
+    emitter.StackCacheDepth <- 0
+    emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.forofNext
+    emitPushUndefinedInline emitter
+    emitPushTempInline emitter iterTemp
+    emitFlushStackCache emitter
+    emitLoadTempToRegInline emitter idxTemp Reg.RAX
+    emitPushRaxMemoryInline emitter
+    emitCallFromStackInline emitter 2 Plain (ELiteral LUndefined)
+    emitFlushStackCache emitter
+    buf.Emit(movReg32MemDisp8 Reg.RAX Reg.R13 -8y)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.R14 (runtimeContextSlotDisp CoroLayout.ContextSlot.forofDone))
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jneRel32 0)
+    let slowValuePatch = buf.Position - 4
+    buf.Emit(X64.subImm32 Reg.R13 8)
+    patchRel32 buf arrayDonePatch buf.Position
+    // Exhausted: a normal completion; nothing to close.
+    emitter.StackCacheDepth <- 0
+    emitEnterFinallyInline emitter scope finallyKindNormal
+    // The value is on the eval stack (in memory).
+    patchRel32 buf haveValuePatch buf.Position
+    patchRel32 buf slowValuePatch buf.Position
+    emitter.StackCacheDepth <- 0
+    emitLoadTempToRegInline emitter idxTemp Reg.RAX
+    buf.Emit(X64.addImm32 Reg.RAX 8)
+    emitStoreRawToTempInline emitter idxTemp Reg.RAX
+    emitStoreLocalAndDropInline jit emitter targetName
+
+    for stmt in body do emitStmt jit emitter stmt
+    let continuePos = buf.Position
+    patchJumpTarget emitter loopCtrl.ContinueTarget continuePos
+    emitTracePositionInline emitter 10L
+    if loopNeedsCapturedLexicalClone emitter init then
+        emitCloneEnvInline emitter
+    let backPatch = emitJumpInline emitter
+    patchRel32FromAfterOperand emitter backPatch loopPos
+    emitter.LoopStack <- List.tail emitter.LoopStack
+    emitter.BreakStack <- List.tail emitter.BreakStack
+    emitter.ActiveExceptionHandlers <- outerDepth
+    setLiveHandlers []
+    emitter.FinallyStack <- outerFinallyStack
+
+    // -- an exception left the loop: record the throw completion.
+    let restoreStubPos = buf.Position
+    patchRel32 buf restoreStubPatch restoreStubPos
+    handlerInfo.RestoreStubPos <- restoreStubPos
+    emitB4CatchRestoreStub buf
+    patchRel32 buf catchTargetPatch buf.Position
+    handlerInfo.TargetPos <- buf.Position
+    buf.Emit(X64.addImm32 Reg.RSP 64)
+    emitRspCheckSave buf
+    emitValueStackAtBaseCheck buf
+    emitter.StackCacheDepth <- 0
+    emitStoreTaggedRegToTempInline emitter scope.ValueTemp Reg.RAX
+    buf.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi finallyKindThrow)))
+    emitStoreTaggedRegToTempInline emitter scope.KindTemp Reg.RDX
+
+    // -- the close, entered by every completion of the loop.
+    emitFlushStackCache emitter
+    patchRel32Operands emitter (List.ofSeq scope.EntryPatches) buf.Position
+    emitValueStackAtBaseCheck buf
+    emitLoadTempToRegInline emitter scope.KindTemp Reg.RAX
+    buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkSmi finallyKindNormal)))
+    buf.Emit(X64.jeRel32 0)
+    let nothingToClosePatch = buf.Position - 4
+    // An array that is still in place has no iterator to close.
+    buf.Emit(mov32RegMemDisp32 Reg.RSI Reg.RBP iterDisp)
+    buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
+    buf.Emit(mov32RegMemDisp32 Reg.RCX Reg.RSI 0)
+    buf.Emit(andImm32 Reg.RCX 0xFF)
+    buf.Emit(X64.cmpImm32 Reg.RCX (int32 Js.Value.Tagged.HeapTag.Array))
+    buf.Emit(X64.jeRel32 0)
+    let arrayNoClosePatch = buf.Position - 4
+    let emitCloseCall (isThrow: bool) =
+        emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.forofClose
+        emitPushUndefinedInline emitter
+        emitPushTempInline emitter iterTemp
+        emitPushBits jit emitter (int64 (Js.Value.Tagged.mkBool isThrow))
+        emitCallFromStackInline emitter 2 Plain (ELiteral LUndefined)
+        emitDropInline emitter
+        emitFlushStackCache emitter
+    buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkSmi finallyKindThrow)))
+    buf.Emit(X64.jeRel32 0)
+    let throwClosePatch = buf.Position - 4
+    // break / return / continue-outer: an exception from `return()` replaces the
+    // completion and propagates from here, outside the loop's own handler.
+    emitCloseCall false
+    buf.Emit(X64.jmpRel32 0)
+    let closedPatch = buf.Position - 4
+    // throw: close under a handler of its own and discard whatever it throws.
+    patchRel32 buf throwClosePatch buf.Position
+    emitter.StackCacheDepth <- 0
+    let closeStubPatch, closeTargetPatch = emitPushExceptionHandlerInline emitter
+    emitter.ActiveExceptionHandlers <- outerDepth + 1
+    emitCloseCall true
+    emitPopExceptionHandlerInline emitter
+    emitter.ActiveExceptionHandlers <- outerDepth
+    buf.Emit(X64.jmpRel32 0)
+    let closedAfterThrowPatch = buf.Position - 4
+    patchRel32 buf closeStubPatch buf.Position
+    emitB4CatchRestoreStub buf
+    patchRel32 buf closeTargetPatch buf.Position
+    buf.Emit(X64.addImm32 Reg.RSP 64)
+    emitRspCheckSave buf
+    emitValueStackAtBaseCheck buf
+    patchRel32 buf closedPatch buf.Position
+    patchRel32 buf closedAfterThrowPatch buf.Position
+    patchRel32 buf nothingToClosePatch buf.Position
+    patchRel32 buf arrayNoClosePatch buf.Position
+    emitter.StackCacheDepth <- 0
+    emitFinallyDispatch jit emitter scope
+    let donePos = buf.Position
+    patchJumpTarget emitter loopCtrl.BreakTarget donePos
+    restoreLabel ()
 
 and private emitStmt (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: Stmt) =
     match emitter.EmitStats with
@@ -11393,7 +11740,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
         | None -> ()
         emitFlushStackCache emitter
         patchRel32FromAfterOperand emitter endPatch emitter.Buffer.Position
-    | SLoop((ForIn | ForOf) as kind, init, Some source, None, body) ->
+    | SLoop(ForIn, init, Some source, None, body) ->
         match forLoopTargetName init with
         | None ->
             emitUnsupported jit emitter
@@ -11406,15 +11753,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             let lenTemp = sprintf "$b4$iterLen%d" suffix
             let idxTemp = sprintf "$b4$iterIdx%d" suffix
             emitExpr jit emitter source
-            match kind with
-            | ForIn -> emitThreadedCall emitter (getForInKeysWord jit)
-            | ForOf ->
-                let sourceTemp = sprintf "$b4$forOfSource%d" suffix
-                emitStoreTopToTempInline emitter sourceTemp
-                emitGlobalBindingReadInline jit emitter "forOfIter"
-                emitPushTempInline emitter sourceTemp
-                emitCallNoThisFromStackInline emitter 1 Plain (EVar "forOfIter")
-            | _ -> failwith "unreachable"
+            emitThreadedCall emitter (getForInKeysWord jit)
             emitStoreTopToTempInline emitter iterTemp
             emitArrayLenSmiToTempInline emitter iterTemp lenTemp
             emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi 0)))
@@ -11448,6 +11787,13 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             emitter.LoopStack <- List.tail emitter.LoopStack
             emitter.BreakStack <- List.tail emitter.BreakStack
             restoreLabel ()
+    | SLoop(ForOf, init, Some source, None, body) ->
+        match forLoopTargetName init with
+        | None ->
+            emitUnsupported jit emitter
+            emitDropInline emitter
+        | Some targetName ->
+            emitForOf jit emitter init targetName source body
     | SLoop(kind, init, cond, step, body) ->
         let loopCtrl: LoopControl = { BreakTarget = makeJumpTarget emitter; ContinueTarget = makeJumpTarget emitter }
         let restoreLabel = bindPendingLabel emitter loopCtrl.BreakTarget (Some loopCtrl.ContinueTarget)
@@ -11581,34 +11927,7 @@ and private emitStmtBody (jit: JitCompiler) (emitter: ThreadedEmitter) (stmt: St
             patchRel32Operands emitter (List.ofSeq s.EntryPatches) emitter.Buffer.Position
             emitValueStackAtBaseCheck emitter.Buffer
             for stmt in finallyStmts do emitStmt jit emitter stmt
-            // Dispatch on the recorded completion. Every non-normal arm ends in a
-            // jump or a throw, so RAX still holds the kind on each fall-through.
-            emitFlushStackCache emitter
-            emitLoadTempToRegInline emitter s.KindTemp Reg.RAX
-            let emitArm kind (emitBody: unit -> unit) =
-                emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkSmi kind)))
-                emitter.Buffer.Emit(X64.jneRel32 0)
-                let skipPatch = emitter.Buffer.Position - 4
-                emitBody ()
-                emitFlushStackCache emitter
-                patchRel32 emitter.Buffer skipPatch emitter.Buffer.Position
-            emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkSmi finallyKindNormal)))
-            emitter.Buffer.Emit(X64.jeRel32 0)
-            let normalPatch = emitter.Buffer.Position - 4
-            if s.HasReturn then
-                emitArm finallyKindReturn (fun () ->
-                    emitPushTempInline emitter s.ValueTemp
-                    emitReturnTopValue jit emitter)
-            s.JumpExits
-            |> Seq.iteri (fun index target ->
-                emitArm (finallyKindFirstJump + index) (fun () -> emitJumpToTargetInline emitter target))
-            // Whatever is left is the throw completion: rethrow to the enclosing handler.
-            emitPushTempInline emitter s.ValueTemp
-            emitThreadedCall emitter (getSemanticThrowWord jit)
-            emitI32 emitter 0
-            emitDropInline emitter
-            emitFlushStackCache emitter
-            patchRel32 emitter.Buffer normalPatch emitter.Buffer.Position
+            emitFinallyDispatch jit emitter s
         | _ ->
             noExceptionPatch
             |> Option.iter (fun patch -> patchRel32FromAfterOperand emitter patch emitter.Buffer.Position)

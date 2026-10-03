@@ -48,6 +48,7 @@
     <Compile Include="QuoteLang\Float.fs" />
     <Compile Include="QuoteLang\DomRingLayout.fs" />
     <Compile Include="QuoteLang\JsHeap.fs" />
+    <Compile Include="QuoteLang\CoroutineLayout.fs" />
     <Compile Include="QuoteLang\DomRing.fs" />
     <Compile Include="QuoteLang\JsArgs.fs" />
     <Compile Include="QuoteLang\HostBuffer.fs" />
@@ -71,7 +72,6 @@
     <Compile Include="QuoteLang\CorePrototypeRuntime.fs" />
     <Compile Include="QuoteLang\FunctionRuntime.fs" />
     <Compile Include="QuoteLang\ForOfRuntime.fs" />
-    <Compile Include="QuoteLang\CoroutineLayout.fs" />
     <Compile Include="QuoteLang\CoroutineRuntime.fs" />
     <Compile Include="QuoteLang\NumberRuntime.fs" />
     <Compile Include="QuoteLang\IntlRuntime.fs" />
