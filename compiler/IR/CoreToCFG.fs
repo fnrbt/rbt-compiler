@@ -1425,11 +1425,9 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let result = convertTerm innerCtx renamedBody
             let _ = innerBb.Finish(THalt result)
             let blocks = innerBb.GetBlocks()
-            if Ident.toLabel uniqueName = "b$949" || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") (f.Params @ captures))) then
+            if blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") (f.Params @ captures)) then
                 eprintfn "[coretocfg-diag] site=lambdaLifted orig=%s name=%s params=%A captures=%A envget=%b"
                     (Ident.toLabel f.Name) (Ident.toLabel uniqueName) (f.Params |> List.map Ident.toLabel) (captures |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
-                if Ident.toLabel uniqueName = "b$949" then
-                    eprintfn "[coretocfg-diag] lambdaLifted-body=%A" renamedBody
                 dumpCoreTermEnvGetStmts "[coretocfg-diag] lambdaLifted-core-envget" renamedBody
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
@@ -1441,15 +1439,6 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             if captures.Length > 0 then
                 captureParamCounts.[Ident.toLabel uniqueName] <- captures.Length
 
-        // Diagnostic: log renames for key functions
-        if funs.Length > 100 then
-            for f in extractable do
-                let label = Ident.toLabel f.Name
-                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
-                    let rename = Map.tryFind f.Name lambdaLiftedRenames |> Option.map Ident.toLabel
-                    let ctxRename = Map.tryFind f.Name ctx.FuncRenames |> Option.map Ident.toLabel
-                    let unique = if ctx.UsedFuncNames.Contains(f.Name) then "COLLISION" else "ok"
-                    eprintfn "[CoreToCFG]   ext-pre-check %s: lambdaRename=%A ctxRename=%A usedNames=%s" label rename ctxRename unique
         // Compile extractable functions (no captures). Done AFTER lambda-lifting
         // so that extractable functions calling lambda-lifted siblings can see the
         // captures via mergedLambdaLifted.
@@ -1459,20 +1448,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             extractable |> List.fold (fun acc (f: C.FunDef) ->
                 let unique = uniqueFuncLabel ctx f.Name
                 if unique = f.Name then acc
-                else
-                    let label = Ident.toLabel f.Name
-                    let uniqLabel = Ident.toLabel unique
-                    if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
-                        eprintfn "[CoreToCFG]   RENAMED %s → %s" label uniqLabel
-                    Map.add f.Name unique acc) Map.empty
+                else Map.add f.Name unique acc) Map.empty
         let extractCtxRenames = Map.foldBack Map.add extractRenames ctx.FuncRenames
-        // Diagnostic: log final renames for extractable functions
-        if funs.Length > 100 then
-            for f in extractable do
-                let label = Ident.toLabel f.Name
-                if label = "Ta" || label = "wa" || label = "ma" || label = "va" || label = "ga" then
-                    let resolvedLabel = match Map.tryFind f.Name extractCtxRenames with Some n -> Ident.toLabel n | None -> label
-                    eprintfn "[CoreToCFG]   ext-final %s → resolved=%s" label resolvedLabel
         for f in extractable do
             let uniqueName = match Map.tryFind f.Name extractRenames with Some n -> n | None -> f.Name
             let innerBb = BlockBuilder(ctx.Gen)
@@ -1493,7 +1470,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
             let blocks = innerBb.GetBlocks()
-            if Ident.toLabel uniqueName = "b$949" || (Ident.toLabel uniqueName).StartsWith("gen_body_") || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+            if (Ident.toLabel uniqueName).StartsWith("gen_body_") || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
                 eprintfn "[coretocfg-diag] site=extractable name=%s params=%A envget=%b" (Ident.toLabel uniqueName) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
                 if (Ident.toLabel uniqueName).StartsWith("gen_body_") then
                     dumpCoreTermEnvGetStmts "[coretocfg-diag] extractable-core-envget" f.Body
@@ -1561,7 +1538,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
             let blocks = innerBb.GetBlocks()
-            if Ident.toLabel uniqueName = "b$949" || (blocksContainEnvGet blocks && not (hasEnvParam paramsWithEnv)) then
+            if blocksContainEnvGet blocks && not (hasEnvParam paramsWithEnv) then
                 eprintfn "[coretocfg-diag] site=capturableExtractable name=%s params=%A extraCaps=%A envget=%b" (Ident.toLabel uniqueName) (paramsWithEnv |> List.map Ident.toLabel) (extraCaps |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
@@ -1739,7 +1716,7 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
     let result = convertTerm ctx f.Body
     let _ = bb.Finish(THalt result)
     let blocks = bb.GetBlocks()
-    if Ident.toLabel f.Name = "b$949" || (Ident.toLabel f.Name).StartsWith("gen_body_") || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+    if (Ident.toLabel f.Name).StartsWith("gen_body_") || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
         eprintfn "[coretocfg-diag] site=convertFunction name=%s params=%A envget=%b" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
         if (Ident.toLabel f.Name).StartsWith("gen_body_") then
             dumpCoreTermEnvGetStmts "[coretocfg-diag] convertFunction-core-envget" f.Body

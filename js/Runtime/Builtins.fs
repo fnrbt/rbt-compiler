@@ -9360,14 +9360,6 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
                     store32i(ctxAddr + globalThisOffset) (int32 globalThis) |> ignore
                 globalThis
 
-            let debugSet (name: int64) (debugValue: int64) =
-                let globalThis = liveGlobalThis()
-                if globalThis <> 0L && (globalThis &&& 7L) = 0L then
-                    objSetNamedObjectProp globalThis name (int64 (mkSmi (int32 debugValue))) |> ignore
-
-            let debugBump (name: int64) =
-                debugSet name 1L
-
             let queueBrowserReactions (globalThis: int64) (handlers: int64) =
                 store64i handlersRoot handlers |> ignore
                 let emptyHandlersAbs = Arr.create 0L
@@ -9385,7 +9377,6 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
                     store64i queueRoot queue |> ignore
                 let lenSmi = arr_len_smi (load64i handlersRoot)
                 let len = if (lenSmi &&& 7L) = 1L then lenSmi >>> 3 else 0L
-                debugSet (int64 (Str.literal "__promiseDebugLowSettleHandlersLen")) len
                 let mutable i = 0L
                 while i < len do
                     let reaction = arr_get_index (load64i handlersRoot) i
@@ -9400,12 +9391,8 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
                     if drain <> int64 jsUndefined && drain <> 0L && (drain &&& 7L) = 0L then
                         store64i drainRoot drain |> ignore
                         enqueueClosure (load64i drainRoot)
-                        debugBump (int64 (Str.literal "__promiseDebugLowSettleDrainQueued"))
-                    else
-                        debugBump (int64 (Str.literal "__promiseDebugLowSettleDrainMissing"))
 
             let mutable settled = 0L
-            debugBump (int64 (Str.literal "__promiseDebugLowSettleAny"))
             let livePromise = load64i promiseRoot
             if (livePromise &&& 7L) = 0L && livePromise <> 0L then
                 let promiseHdr = heapPtr<JsObjectHeader> livePromise
@@ -9419,7 +9406,6 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
                     let storedState = int64 ((stateSlot .*-> fun slot -> slot.Value) |> deref)
                     let state = if (storedState &&& 7L) = 1L then storedState >>> 3 else storedState
                     if state = int64 Js.Runtime.Promise.StatePending then
-                        debugBump (int64 (Str.literal "__promiseDebugLowSettleRaw"))
                         let liveValue = load64i valueRoot
                         writeBarrier promiseHdr liveValue
                         (stateSlot .*-> fun slot -> slot.Value) *<- int32 rawState
@@ -9435,12 +9421,7 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
             if settled = 0L then
                 let livePromise = load64i promiseRoot
                 let hiddenState = hidden_slot_get livePromise promiseStateSlot
-                if (hiddenState &&& 7L) = 1L then
-                    debugSet (int64 (Str.literal "__promiseDebugLowSettleHiddenState")) (hiddenState >>> 3)
-                else
-                    debugBump (int64 (Str.literal "__promiseDebugLowSettleHiddenStateMissing"))
                 if (hiddenState &&& 7L) = 1L && (hiddenState >>> 3) = 0L then
-                    debugBump (int64 (Str.literal "__promiseDebugLowSettleHidden"))
                     hidden_slot_set livePromise promiseStateSlot (int64 (mkSmi (int32 browserState))) |> ignore
                     hidden_slot_set livePromise promiseValueSlot (load64i valueRoot) |> ignore
                     let handlers = hidden_slot_get livePromise promiseHandlersSlot
@@ -9448,12 +9429,7 @@ let createPromiseSettleAnyBuiltin (ctxAddr: int64) (builtinName: string) (rawSta
                         let globalThis = liveGlobalThis()
                         if globalThis <> 0L && (globalThis &&& 7L) = 0L then
                             queueBrowserReactions globalThis handlers
-                    else
-                        debugBump (int64 (Str.literal "__promiseDebugLowSettleHandlersMissing"))
                     settled <- 1L
-
-            if settled = 0L then
-                debugBump (int64 (Str.literal "__promiseDebugLowSettleMiss"))
 
             store64i promiseRoot 0L |> ignore
             store64i valueRoot 0L |> ignore
@@ -9470,7 +9446,6 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
     let promiseValueSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseValue
     let promiseHandlersSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseHandlers
     let promiseHandledSlot = Js.QuoteLang.JsHeap.HiddenSlot.promiseHandled
-    let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
     let promiseRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot0"))
     let contRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot1"))
     let handlersRootOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RuntimeScratchRoot2"))
@@ -9498,24 +9473,6 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
             store64i contRoot cont |> ignore
             store64i handlersRoot 0L |> ignore
             store64i reactionRoot 0L |> ignore
-            let liveGlobalThis () =
-                let mutable globalThis = int64 (load32i(ctxAddr + globalThisOffset))
-                if globalThis <> 0L && (globalThis &&& 7L) = 0L then
-                    let hb = QMarkers.heapBase()
-                    let mutable globalAbs = globalThis + hb
-                    let mutable globalTag = int64 (load32i globalAbs) &&& 0xFFL
-                    while globalTag = 7L do
-                        globalThis <- int64 (load32i(globalAbs + 4L))
-                        globalAbs <- globalThis + hb
-                        globalTag <- int64 (load32i globalAbs) &&& 0xFFL
-                    store32i(ctxAddr + globalThisOffset) (int32 globalThis) |> ignore
-                globalThis
-            let debugSet (name: int64) (value: int64) =
-                let globalThis = liveGlobalThis()
-                if globalThis <> 0L && (globalThis &&& 7L) = 0L then
-                    objSetNamedObjectProp globalThis name (int64 (mkSmi (int32 value))) |> ignore
-            let debugBump (name: int64) =
-                debugSet name 1L
             let enqueueContinuation (state: int64) (value: int64) =
                 let argsAbs = Arr.create 2L
                 Arr.set argsAbs 0L (mkSmi (int32 state))
@@ -9535,7 +9492,6 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                     Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
                     store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
             let mutable attached = 0L
-            debugBump (int64 (Str.literal "__promiseDebugLowSetContinuationAny"))
             if (livePromise &&& 7L) = 0L && livePromise <> 0L then
                 let promiseHdr = heapPtr<JsObjectHeader> livePromise
                 let packed = int64 (JsObject.packed promiseHdr)
@@ -9548,12 +9504,10 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                     let rawState = int64 ((stateSlot .*-> fun slot -> slot.Value) |> deref)
                     let state = if (rawState &&& 7L) = 1L then rawState >>> 3 else rawState
                     if state = int64 Js.Runtime.Promise.StatePending then
-                        debugBump (int64 (Str.literal "__promiseDebugLowFastPending"))
                         let contSlot = JsObject.slotPtr promiseHdr 2L
                         (contSlot .*-> fun slot -> slot.Value) *<- int32 cont
                         attached <- 1L
                     elif state = int64 Js.Runtime.Promise.StateResolved || state = int64 Js.Runtime.Promise.StateRejected then
-                        debugBump (int64 (Str.literal "__promiseDebugLowFastSettled"))
                         let valueSlot = JsObject.slotPtr promiseHdr 1L
                         let value = int64 ((valueSlot .*-> fun slot -> slot.Value) |> deref)
                         enqueueContinuation state value
@@ -9564,15 +9518,9 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                 let hiddenState = hidden_slot_get livePromise promiseStateSlot
                 if (hiddenState &&& 7L) = 1L then
                     let browserState = hiddenState >>> 3
-                    debugSet (int64 (Str.literal "__promiseDebugLowHiddenState")) browserState
                     if browserState = 0L then
-                        debugBump (int64 (Str.literal "__promiseDebugLowHiddenPending"))
                         let handlers = hidden_slot_get livePromise promiseHandlersSlot
                         if (handlers &&& 7L) = 0L && handlers <> 0L then
-                            debugBump (int64 (Str.literal "__promiseDebugLowHiddenHandlers"))
-                            let lenBefore = arr_len_smi handlers
-                            if (lenBefore &&& 7L) = 1L then
-                                debugSet (int64 (Str.literal "__promiseDebugLowHiddenHandlersLenBefore")) (lenBefore >>> 3)
                             store64i handlersRoot handlers |> ignore
                             let reaction = obj_create_default 0L
                             store64i reactionRoot reaction |> ignore
@@ -9581,15 +9529,9 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                             objSetNamedObjectProp (load64i reactionRoot) (int64 (Str.literal "child")) (int64 jsUndefined) |> ignore
                             objSetNamedObjectProp (load64i reactionRoot) (int64 (Str.literal "__awaitedPromise")) (load64i promiseRoot) |> ignore
                             method_arr_push (load64i handlersRoot) (load64i reactionRoot) |> ignore
-                            let lenAfter = arr_len_smi (load64i handlersRoot)
-                            if (lenAfter &&& 7L) = 1L then
-                                debugSet (int64 (Str.literal "__promiseDebugLowHiddenHandlersLenAfter")) (lenAfter >>> 3)
                             hidden_slot_set (load64i promiseRoot) promiseHandledSlot (int64 jsTrue) |> ignore
                             attached <- 1L
-                        else
-                            debugBump (int64 (Str.literal "__promiseDebugLowHiddenHandlersMissing"))
                     elif browserState = 1L || browserState = 2L then
-                        debugBump (int64 (Str.literal "__promiseDebugLowHiddenSettled"))
                         let resumeState =
                             if browserState = 1L then int64 Js.Runtime.Promise.StateResolved
                             else int64 Js.Runtime.Promise.StateRejected
@@ -9597,14 +9539,11 @@ let createPromiseSetContinuationAnyBuiltin (ctxAddr: int64) : Builtin =
                         hidden_slot_set livePromise promiseHandledSlot (int64 jsTrue) |> ignore
                         enqueueContinuation resumeState value
                         attached <- 1L
-                else
-                    debugBump (int64 (Str.literal "__promiseDebugLowHiddenStateMissing"))
             if attached = 0L then
                 // `await` always resumes asynchronously, even for plain values.
                 // Treat non-promise inputs as an already-fulfilled awaitable and
                 // queue the resume closure instead of letting callers continue
                 // inline.
-                debugBump (int64 (Str.literal "__promiseDebugLowAttachValue"))
                 enqueueContinuation (int64 Js.Runtime.Promise.StateResolved) (load64i promiseRoot)
                 attached <- 1L
             store64i promiseRoot 0L |> ignore

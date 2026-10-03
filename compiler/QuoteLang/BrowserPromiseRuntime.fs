@@ -109,28 +109,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and promiseHandled (promise: JsHeap.Value) =
             JsHeap.hiddenGet promise JsHeap.HiddenSlot.promiseHandled = JsHeap.bool true
 
-        and bumpDebugCounterKey (key: JsHeap.Name) =
-            let globalObj = ensureGlobalAliases()
-            let current = JsHeap.get globalObj key
-            let value = if JsHeap.kind current = JsHeap.ValueKind.number then JsHeap.intValue current else 0L
-            JsHeap.set globalObj key (JsHeap.int (value + 1L)) |> ignore
-            JsHeap.undefined()
-
-        and setDebugCounterKey (key: JsHeap.Name) (value: int64) =
-            JsHeap.set (ensureGlobalAliases()) key (JsHeap.int value) |> ignore
-            JsHeap.undefined()
-
-        and maxDebugCounterKey (key: JsHeap.Name) (value: int64) =
-            let globalObj = ensureGlobalAliases()
-            let currentValue = JsHeap.get globalObj key
-            let current = if JsHeap.kind currentValue = JsHeap.ValueKind.number then JsHeap.intValue currentValue else 0L
-            if value > current then
-                JsHeap.set globalObj key (JsHeap.int value) |> ignore
-            JsHeap.undefined()
-
-        and isDebugNumber (value: JsHeap.Value) (expected: int64) =
-            JsHeap.kind value = JsHeap.ValueKind.number && JsHeap.intValue value = expected
-
         and unhandledEventPreventDefault (thisArg: JsHeap.Value) =
             JsHeap.set thisArg (JsHeap.nameLiteral "defaultPrevented") (JsHeap.bool true) |> ignore
             JsHeap.undefined()
@@ -191,21 +169,10 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.undefined()
 
         and queueReaction (reaction: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
-            let isOsrReaction = isEngineContinuationReaction reaction
-            if isOsrReaction then
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueueOsr") |> ignore
-                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueueOsrState") state |> ignore
-            if state = 2L then
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueuedRejected") |> ignore
-                if isOsrReaction then
-                    bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueuedRejectedOsr") |> ignore
-            if state = 1L && isDebugNumber value 9L then
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugQueuedResolved9") |> ignore
             JsHeap.set reaction (JsHeap.nameLiteral "state") (JsHeap.int state) |> ignore
             JsHeap.set reaction (JsHeap.nameLiteral "value") value |> ignore
             let queued = reactionQueue()
             JsHeap.arrayPush queued reaction |> ignore
-            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugReactionQueueLenAfterPush") (JsHeap.arrayLength queued) |> ignore
             scheduleReactionDrain() |> ignore
             JsHeap.undefined()
 
@@ -214,59 +181,27 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let state = if JsHeap.kind stateValue = JsHeap.ValueKind.number then JsHeap.intValue stateValue else 0L
             let value = JsHeap.get reaction (JsHeap.nameLiteral "value")
             let child = JsHeap.get reaction (JsHeap.nameLiteral "child")
-            if state = 1L && isDebugNumber value 9L then
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunResolved9") |> ignore
             let handler =
                 if state = 1L then
                     JsHeap.get reaction (JsHeap.nameLiteral "onFulfilled")
                 else
                     JsHeap.get reaction (JsHeap.nameLiteral "onRejected")
             let isOsrReaction = isEngineContinuationReaction reaction
-            if isOsrReaction then
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsr") |> ignore
-                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsrState") state |> ignore
             if isFunction handler then
                 if isOsrReaction then
                     let awaited = JsHeap.get reaction (JsHeap.nameLiteral "__awaitedPromise")
-                    let debugResumeValue = if isPromise awaited then valueOf awaited else value
-                    if state = 2L then
-                        bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunRejectedOsr") |> ignore
-                        if isPromise awaited then
-                            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRejectedOsrAwaitedState") (stateOf awaited) |> ignore
-                            let awaitedValue = valueOf awaited
-                            if JsHeap.kind awaitedValue = JsHeap.ValueKind.number then
-                                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRejectedOsrAwaitedValue") (JsHeap.intValue awaitedValue) |> ignore
                     // Engine await-OSR continuations are installed as reactions
                     // with no child promise. The promise reaction itself is
                     // already the microtask job; pass the settled outcome so
                     // the resume closure does not have to rediscover it by
                     // polling a captured promise.
-                    let resumeState =
-                        if state = 1L then 0L
-                        elif state = 2L then 2L
-                        else 1L
-                    setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugOsrCallState") resumeState |> ignore
-                    if JsHeap.kind debugResumeValue = JsHeap.ValueKind.number then
-                        setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugOsrCallValue") (JsHeap.intValue debugResumeValue) |> ignore
                     let resumeStateForCall =
                         if state = 1L then 0L
                         elif state = 2L then 2L
                         else 1L
                     let resumeValueForCall = if isPromise awaited then valueOf awaited else value
-                    let resumed = JsHeap.call2 handler (JsHeap.undefined()) (JsHeap.int resumeStateForCall) resumeValueForCall
-                    if state = 2L then
-                        if isPromise resumed then
-                            let resumedState = stateOf resumed
-                            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRejectedOsrReturnState") resumedState |> ignore
-                            let resumedValue = valueOf resumed
-                            if JsHeap.kind resumedValue = JsHeap.ValueKind.number then
-                                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRejectedOsrReturnValue") (JsHeap.intValue resumedValue) |> ignore
-                        else
-                            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRejectedOsrReturnState") (0L - 1L) |> ignore
+                    JsHeap.call2 handler (JsHeap.undefined()) (JsHeap.int resumeStateForCall) resumeValueForCall |> ignore
                     if JsHeap.hasException() then
-                        bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugOsrException") |> ignore
-                        if state = 2L then
-                            bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRejectedOsrException") |> ignore
                         JsHeap.takeException() |> ignore
                 else
                     let mapped = JsHeap.call1Protected handler (JsHeap.undefined()) value
@@ -275,9 +210,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     else
                         resolvePromise child mapped |> ignore
             else
-                if isOsrReaction then
-                    bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugRunOsrNonFunction") |> ignore
-                else
+                if not isOsrReaction then
                     settlePromise child state value |> ignore
             JsHeap.undefined()
 
@@ -295,18 +228,14 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.arrayPush merged (JsHeap.arrayGetIndex pending k) |> ignore
                     k <- k + 1L
                 JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue merged |> ignore
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainOsrRequeueTail") |> ignore
-                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainOsrRequeueTailLen") (len - start) |> ignore
                 scheduleReactionDrain() |> ignore
             JsHeap.undefined()
 
         and drainPromiseReactions (_thisArg: JsHeap.Value) =
             let globalObj = ensureGlobalAliases()
-            bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainReactions") |> ignore
             if JsHeap.kind (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseReactionQueue) <> JsHeap.ValueKind.undefined then
                 let queue = reactionQueue()
                 let len = JsHeap.arrayLength queue
-                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainReactionsLastLen") len |> ignore
                 JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue (JsHeap.newArray 0L) |> ignore
                 let mutable i = 0L
                 while i < len do
@@ -326,23 +255,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let handlers = handlersOf promise
             JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseHandlers (JsHeap.newArray 0L) |> ignore
             let len = JsHeap.arrayLength handlers
-            bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlers") |> ignore
-            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersLastLen") len |> ignore
-            maxDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersMaxLen") len |> ignore
-            let mutable osrLen = 0L
-            let mutable countI = 0L
-            while countI < len do
-                let child = JsHeap.get (JsHeap.arrayGetIndex handlers countI) (JsHeap.nameLiteral "child")
-                if JsHeap.kind child = JsHeap.ValueKind.undefined then
-                    osrLen <- osrLen + 1L
-                countI <- countI + 1L
-            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersLastOsrLen") osrLen |> ignore
-            maxDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersMaxOsrLen") osrLen |> ignore
-            if osrLen > 0L then
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainHandlersOsr") |> ignore
-            if state = 2L then
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainRejected") |> ignore
-                setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugDrainRejectedLen") len |> ignore
             let mutable i = 0L
             while i < len do
                 queueReaction (JsHeap.arrayGetIndex handlers i) state value |> ignore
@@ -351,10 +263,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and settlePromise (promise: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
             if stateOf promise = 0L then
-                if state = 2L then
-                    bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugSettleRejected") |> ignore
-                if state = 1L && isDebugNumber value 9L then
-                    bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugSettleResolved9") |> ignore
                 JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseState (JsHeap.int state) |> ignore
                 JsHeap.hiddenSet promise JsHeap.HiddenSlot.promiseValue value |> ignore
                 drainHandlers promise |> ignore
@@ -509,18 +417,14 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             if isPromise value then value else makePromise 1L value
 
         and promiseSetContinuationAny (_thisArg: JsHeap.Value) (value: JsHeap.Value) (cont: JsHeap.Value) =
-            bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugSetContinuationAny") |> ignore
             let awaited = promiseResolve (JsHeap.undefined()) value
             let reaction = makeReaction cont cont (JsHeap.undefined())
             JsHeap.set reaction (JsHeap.nameLiteral "__awaitedPromise") awaited |> ignore
             markPromiseHandled awaited |> ignore
             let state = stateOf awaited
-            setDebugCounterKey (JsHeap.nameLiteral "__promiseDebugSetContinuationState") state |> ignore
             if state = 0L then
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugSetContinuationPending") |> ignore
                 JsHeap.arrayPush (handlersOf awaited) reaction |> ignore
             elif state = 1L || state = 2L then
-                bumpDebugCounterKey (JsHeap.nameLiteral "__promiseDebugSetContinuationSettled") |> ignore
                 queueReaction reaction state (valueOf awaited) |> ignore
             JsHeap.undefined()
 

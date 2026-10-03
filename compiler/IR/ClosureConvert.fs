@@ -1108,8 +1108,6 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
                 | None -> C.SStoreBox(C.EVar boxName, storeVal)
         | None -> C.SLet(v, rewriteExpr ctx e)
     | C.SSet(v, e) ->
-        if traceCC && Ident.name v = "b" && Map.containsKey v ctx.BoxedVars then
-            eprintfn "[CC-SSET-DBG] SSet(b) -> SStoreBox, boxName=%s, envVars=%b" (Ident.toLabel (Map.find v ctx.BoxedVars)) (Map.containsKey (Map.find v ctx.BoxedVars) ctx.EnvVars)
         let storeVal () = wrapBoxStoreVal v (rewriteExpr ctx e)
         match Map.tryFind v ctx.EnvVars with
         | Some slot -> C.SStoreBox(C.EEnvGet slot, storeVal ())
@@ -1120,8 +1118,6 @@ let private rewriteStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
                 | Some slot -> C.SStoreBox(C.EEnvGet slot, storeVal ())
                 | None -> C.SStoreBox(C.EVar boxName, storeVal ())
             | None ->
-                if traceCC && Ident.name v = "b" then
-                    eprintfn "[CC-SSET-DBG] SSet(b=%s) NOT boxed! isEscaping=%b currentFunc=%A envVars=%d boxedVars=%d" (Ident.toLabel v) ctx.IsEscaping ctx.CurrentFunc (Map.count ctx.EnvVars) (Map.count ctx.BoxedVars)
                 // Check if target is a closure variable (LetRec function name with closure).
                 // Without this, reads go through closure var but writes bypass it.
                 match Map.tryFind v ctx.ClosureVars with
@@ -1950,7 +1946,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     let allEscaping =
         if Set.isEmpty residualEnvPromoted then allEscaping
         else
-            if traceCC || (residualEnvPromoted |> Set.exists (fun n -> Ident.toLabel n = "b$949")) then
+            if traceCC then
                 eprintfn "[CC] Promoting due to residual env dependency: %s"
                     (residualEnvPromoted |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
             fixpoint (Set.union allEscaping residualEnvPromoted)
@@ -1972,7 +1968,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             |> List.choose (fun f -> if containsEnvGetTerm f.Body then Some f.Name else None)
             |> Set.ofList
         if not (Set.isEmpty residualEnvPromoted) then
-            if traceCC || (residualEnvPromoted |> Set.exists (fun n -> Ident.toLabel n = "b$949")) then
+            if traceCC then
                 eprintfn "[CC] Promoting non-escaping group due to residual env dependency: %s"
                     (residualEnvPromoted |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
             convertLetRecWithForced (Set.union forcedEscaping residualEnvPromoted) ctx funs body
@@ -1987,20 +1983,6 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         let closureFuns = funs |> List.filter (fun f -> Set.contains f.Name needsClosureConversion)
         let otherFuns = funs |> List.filter (fun f -> not (Set.contains f.Name needsClosureConversion))
         markCc "closure-classified" (sprintf "escaping=%d closure=%d other=%d" needsClosureConversion.Count closureFuns.Length otherFuns.Length)
-        let traceLetRecB949 =
-            funs |> List.exists (fun f -> Ident.toLabel f.Name = "b$949")
-        if traceLetRecB949 then
-            let show (xs: C.FunDef list) = xs |> List.map (fun f -> Ident.toLabel f.Name) |> String.concat ", "
-            eprintfn "[cc-b949] group=[%s] escaping=[%s] closureFuns=[%s] otherFuns=[%s]"
-                (funs |> List.map (fun f -> Ident.toLabel f.Name) |> String.concat ", ")
-                (needsClosureConversion |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
-                (show closureFuns) (show otherFuns)
-            match funs |> List.tryFind (fun f -> Ident.toLabel f.Name = "b$949") with
-            | Some f ->
-                let fv = Map.find f.Name freeVarsMap |> Set.toList |> List.map Ident.toLabel
-                eprintfn "[cc-b949] params=%A freeVars=%A outerEnvVars=%A" (f.Params |> List.map Ident.toLabel) fv (ctx.EnvVars |> Map.toList |> List.map (fst >> Ident.toLabel))
-            | None -> ()
-
         // Recompute free vars for closure-needing functions
         let closureFreeVars =
             needsClosureConversion |> Set.fold (fun acc name ->
@@ -2125,24 +2107,6 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                 SiblingClosureBoxSlots = Map.empty
         }
 
-        // Debug trace: when group contains 'qe' with 'b' as a free var
-        if traceCC then
-            let hasQe = funcNames |> Set.exists (fun n -> Ident.name n = "qe")
-            let hasBFree = closureFreeVars |> Set.exists (fun n -> Ident.name n = "b")
-            if hasQe && hasBFree then
-                eprintfn "[CC-QE-DBG] Group has qe+b. needsBoxing=%d newBoxedVars=%d ctx.BoxedVars=%d" (Set.count needsBoxing) (Map.count newBoxedVars) (Map.count ctx.BoxedVars)
-                eprintfn "[CC-QE-DBG] ctx.BoxedVars entries:"
-                for kv in ctx.BoxedVars |> Map.toList do
-                    eprintfn "  %s -> %s" (Ident.toLabel (fst kv)) (Ident.toLabel (snd kv))
-                eprintfn "[CC-QE-DBG] newBoxedVars entries:"
-                for kv in newBoxedVars |> Map.toList do
-                    eprintfn "  %s -> %s" (Ident.toLabel (fst kv)) (Ident.toLabel (snd kv))
-                eprintfn "[CC-QE-DBG] sharedCaptureList0 (%d entries):" sharedCaptureList0.Length
-                for i, v in sharedCaptureList0 |> List.mapi (fun i v -> (i, v)) do
-                    let isBoxed = Map.containsKey v allBoxedVars
-                    let boxName = if isBoxed then sprintf " -> %s" (Ident.toLabel (Map.find v allBoxedVars)) else ""
-                    eprintfn "  slot %d: %s%s" i (Ident.toLabel v) boxName
-
         // Context for function bodies
         let bodyCtx = {
             ctx with
@@ -2164,8 +2128,6 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     let funCtx =
                         { bodyCtx with EnvVars = Map.empty; BoxedVars = allBoxedVars; CurrentFunc = Some f.Name; IsEscaping = false; BoxAccum = System.Collections.Generic.Dictionary<_,_>(); ScopeMutations = Map.find f.Name funMutationsMap }
                     let body = rewriteTerm funCtx f.Body
-                    if Ident.toLabel f.Name = "b$949" then
-                        eprintfn "[cc-b949] rwOther freeVars=%A" (freeVarsTerm body |> Set.toList |> List.map Ident.toLabel)
                     { f with Body = body })
             match sw with | Some s -> timeRwOther <- timeRwOther + s.ElapsedMilliseconds | None -> ()
             res
@@ -2175,7 +2137,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             |> List.choose (fun f -> if containsEnvGetTerm f.Body then Some f.Name else None)
             |> Set.ofList
         if not (Set.isEmpty residualEnvPromoted) then
-            if traceCC || (residualEnvPromoted |> Set.exists (fun n -> Ident.toLabel n = "b$949")) then
+            if traceCC then
                 eprintfn "[CC] Promoting due to residual env dependency: %s"
                     (residualEnvPromoted |> Set.toList |> List.map Ident.toLabel |> String.concat ", ")
             convertLetRecWithForced (Set.union forcedEscaping residualEnvPromoted) ctx funs body
@@ -2372,9 +2334,6 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                         let bodyWithExtracts =
                             if boxExtractStmts.IsEmpty then rewrittenBody
                             else C.TSeq(boxExtractStmts, rewrittenBody)
-                        if Ident.toLabel f.Name = "b$949" then
-                            eprintfn "[cc-b949] rwClosure freeVars=%A paramsBefore=%A paramsAfter=%A"
-                                (freeVarsTerm bodyWithExtracts |> Set.toList |> List.map Ident.toLabel) (f.Params |> List.map Ident.toLabel) (newParams |> List.map Ident.toLabel)
                         finishRewrite "full" f.Body
                             { f with
                                 Params = newParams

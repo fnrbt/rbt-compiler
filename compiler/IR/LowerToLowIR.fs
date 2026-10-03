@@ -1894,44 +1894,7 @@ let lowerProgramWithOptimizationContract
         eprintfn "[lower] lowering main (%d nodes, %d lifted conts so far)..." mainSize liftedConts.Count
     let loweredMain = lower mainCtx prog.Main |> prependUninitInits mainCtx
 
-    // Diagnostic: scan ALL functions for calls to wa/Ta (including indirect)
     let allFuncs = loweredFunctions @ (liftedConts |> Seq.toList)
-    let mutable indirectCallerCount = 0
-    for func in allFuncs do
-        let callTargets = ResizeArray<string>()
-        let stack = System.Collections.Generic.Stack<Low.Expr>()
-        stack.Push(func.Body)
-        while stack.Count > 0 do
-            match stack.Pop() with
-            | Low.Call(_, fn, _, b) -> callTargets.Add(sprintf "Call(%s)" fn); stack.Push(b)
-            | Low.JsCall(_, fn, _, _, b) -> callTargets.Add(sprintf "JsCall(%s)" fn); stack.Push(b)
-            | Low.CallIndirect(_, _, _, b) -> callTargets.Add("CallIndirect"); stack.Push(b)
-            | Low.JsCallIndirect(_, _, _, _, b) -> callTargets.Add("JsCallIndirect"); stack.Push(b)
-            | Low.CallDirect(_, addr, _, b) -> callTargets.Add(sprintf "CallDirect(0x%X)" addr); stack.Push(b)
-            | Low.LetFuncAddr(_, fn, b) -> callTargets.Add(sprintf "FuncAddr(%s)" fn); stack.Push(b)
-            | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
-            | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b)
-            | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b) | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
-            | Low.LetJsPropGet(_, _, _, b) | Low.LetJsPropGetDyn(_, _, _, b) | Low.JsPropSet(_, _, _, b) | Low.JsPropSetDyn(_, _, _, b)
-            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b) | Low.LetJsNewArray(_, _, b)
-            | Low.LetFSharpPackedAggregate(_, _, _, b) | Low.LetJsNewObject(_, _, b)
-            | Low.LetICGet(_, _, _, _, b) | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) ->
-                stack.Push(b)
-            | Low.CaseJsBool(_, thn, els)
-            | Low.CaseRawBool(_, thn, els) -> stack.Push(thn); stack.Push(els)
-            | Low.MultiLabel blocks -> for (_, _, b) in blocks do stack.Push(b)
-            | Low.Loop(_, _, _, body, after) -> stack.Push(body); stack.Push(after)
-            | Low.PushCatchFrame(_, _, body, after) -> stack.Push(body); stack.Push(after)
-            | _ -> ()
-        // Print functions referencing wa/Ta OR having indirect calls with FuncAddr(wa)
-        let hasWaOrTa = callTargets |> Seq.exists (fun t -> t.Contains("(wa)") || t.Contains("(Ta)"))
-        let hasIndirect = callTargets |> Seq.exists (fun t -> t.Contains("Indirect"))
-        if hasWaOrTa then
-            eprintfn "[LowIR] func '%s' callTargets: %s" func.Name (callTargets |> Seq.toArray |> String.concat ", ")
-        if hasIndirect && (callTargets |> Seq.exists (fun t -> t.Contains("FuncAddr(wa)") || t.Contains("FuncAddr(Ta)"))) then
-            indirectCallerCount <- indirectCallerCount + 1
-            eprintfn "[LowIR-INDIRECT] func '%s' has indirect+FuncAddr: %s" func.Name (callTargets |> Seq.toArray |> String.concat ", ")
-    eprintfn "[LowIR] Total functions: %d, indirect callers of wa/Ta: %d" allFuncs.Length indirectCallerCount
     // Combine original functions with lifted continuations
     let program =
         { Low.Functions = allFuncs

@@ -2383,7 +2383,6 @@ let makeAwaitResumeMicrotaskProgram (prog0: LProgram) : LProgram =
     let pendingStateBits = 1L
     let rejectedStateBits = 2L
     let undefinedBits = Js.IR.Types.Tag.Undefined
-    let traceResumeArgs = System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_DEBUG_ARGS") = "1"
     let requiredCaptures = System.Collections.Generic.Dictionary<Ident, FrameSlotOrigin list>()
     let oneShotContinuationDefs = collectOneShotContinuationDefs prog
 
@@ -2423,25 +2422,6 @@ let makeAwaitResumeMicrotaskProgram (prog0: LProgram) : LProgram =
             LLetMakeClosure(v, f, captures, replaceClosureCaptures target captures body)
         | expr ->
             mapOsrChildren (replaceClosureCaptures target captures) expr
-
-    let traceAwaitResumeArgs reactionStateParam reactionValueParam body =
-        if not traceResumeArgs then
-            body
-        else
-            let globalObj = osrFreshName "osrAwaitDebugGlobal"
-            LLetPrim(
-                globalObj,
-                javaScriptBuiltin "load_global_this",
-                [],
-                LJsPropSet(
-                    LVar globalObj,
-                    "__promiseDebugCalleeState",
-                    LVar reactionStateParam,
-                    LJsPropSet(
-                        LVar globalObj,
-                        "__promiseDebugCalleeValue",
-                        LVar reactionValueParam,
-                        body)))
 
     let rejectOuterAsync asyncReject asyncPromise value =
         match asyncReject with
@@ -2642,7 +2622,6 @@ let makeAwaitResumeMicrotaskProgram (prog0: LProgram) : LProgram =
             let contBody' = inlineExternalOneShotContinuationApps oneShotContinuationDefs contBody'
             let contBody' = dropUnusedContinuations contBody'
             let contBody' = rewriteClosureCallsThroughFnApply contBody'
-            let contBody' = traceAwaitResumeArgs reactionStateParam reactionValueParam contBody'
             let captures0 = tryFindClosureCaptureValuesInExpr n body |> Option.defaultValue [] |> appendRequiredCaptures visible n
             let existingEnvParam =
                 match pars with
