@@ -779,8 +779,11 @@ let rec private collectShallowDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Se
 // ============================================================================
 
 type CtrlFrame =
-    | BlockFrame of breakTarget: BlockId * resultVar: Ident
-    | LoopFrame of loopHead: BlockId * breakTarget: BlockId * resultVar: Ident
+    // `tryDepth` is the number of enclosing try regions (ConvertCtx.TryStack length)
+    // at the frame: a jump to the frame from deeper inside pops the catch frames of
+    // the try regions it leaves.
+    | BlockFrame of breakTarget: BlockId * resultVar: Ident * tryDepth: int
+    | LoopFrame of loopHead: BlockId * breakTarget: BlockId * resultVar: Ident * tryDepth: int
 
 // ============================================================================
 // Try region tracking
@@ -812,6 +815,8 @@ type LetRecBinding = {
 type LetRecReturnInfo = {
     RetValVar: Ident
     DispatchBlock: BlockId
+    /// Try regions enclosing the inlined function body (not entered by it).
+    TryDepth: int
 }
 
 type ConvertCtx = {
@@ -1087,6 +1092,14 @@ let emitStmt (ctx: ConvertCtx) (s: C.Stmt) : unit =
         let vAtom = exprToAtom ctx v
         bb.Emit(SStoreBox(bAtom, vAtom))
 
+/// A jump (break / continue / return) that leaves try regions without throwing must
+/// unlink their catch frames first: one SPopCatch per region between the jump and its
+/// target. (A lexical throw pops its own region's frame at the throw site; a normal
+/// fall-through pops it at the end of the try body.)
+let private popCatchFramesDownTo (ctx: ConvertCtx) (targetTryDepth: int) =
+    for _ in 1 .. ctx.TryStack.Length - targetTryDepth do
+        ctx.Builder.Emit(SPopCatch)
+
 let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     let bb = ctx.Builder
     match t with
@@ -1155,7 +1168,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
     | C.TBlock(body) ->
         let breakTarget = bb.NewBlock()
         let resultVar = bb.FreshVar("block_r")
-        let frame = BlockFrame(breakTarget, resultVar)
+        let frame = BlockFrame(breakTarget, resultVar, ctx.TryStack.Length)
         let ctx' = { ctx with CtrlStack = frame :: ctx.CtrlStack }
         // Initialize result var before body (for SSA: ensures definition dominates use
         // even when body always exits via Break without carrying a value)
@@ -1169,7 +1182,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let loopHead = bb.NewBlock()
         let breakTarget = bb.NewBlock()
         let resultVar = bb.FreshVar("loop_r")
-        let frame = LoopFrame(loopHead, breakTarget, resultVar)
+        let frame = LoopFrame(loopHead, breakTarget, resultVar, ctx.TryStack.Length)
         // Initialize result var before loop (for SSA: ensures definition dominates use)
         bb.Emit(SLet([resultVar], EAtom AUndefined))
         // Jump to loop header
@@ -1188,13 +1201,14 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             AUndefined
         else
             let frame = ctx.CtrlStack.[depth]
-            let (target, resultVar) =
+            let (target, resultVar, tryDepth) =
                 match frame with
-                | BlockFrame(bt, rv) -> (bt, rv)
-                | LoopFrame(_, bt, rv) -> (bt, rv)
+                | BlockFrame(bt, rv, td) -> (bt, rv, td)
+                | LoopFrame(_, bt, rv, td) -> (bt, rv, td)
             if not values.IsEmpty then
                 let v = exprToAtom ctx (List.head values)
                 bb.Emit(SSet(resultVar, v))
+            popCatchFramesDownTo ctx tryDepth
             bb.FinishAndStartBlock(TGoto target, bb.NewBlock())
             AUndefined
 
@@ -1205,16 +1219,18 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             AUndefined
         else
             let frame = ctx.CtrlStack.[depth]
-            let loopHead = match frame with
-                           | LoopFrame(lh, _, _) -> lh
+            let loopHead, tryDepth =
+                           match frame with
+                           | LoopFrame(lh, _, _, td) -> lh, td
                            | BlockFrame _ ->
                                // Continue targeting a Block — search for nearest Loop instead (safety fallback)
                                let rec findLoop d =
-                                   if d >= ctx.CtrlStack.Length then bb.NewBlock()
+                                   if d >= ctx.CtrlStack.Length then bb.NewBlock(), ctx.TryStack.Length
                                    else match ctx.CtrlStack.[d] with
-                                        | LoopFrame(lh, _, _) -> lh
+                                        | LoopFrame(lh, _, _, td) -> lh, td
                                         | BlockFrame _ -> findLoop (d + 1)
                                findLoop (depth + 1)
+            popCatchFramesDownTo ctx tryDepth
             bb.FinishAndStartBlock(TGoto loopHead, bb.NewBlock())
             AUndefined
 
@@ -1225,9 +1241,11 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         | Some info ->
             // Inside LetRec function body: set return value and jump to dispatch
             bb.Emit(SSet(info.RetValVar, v))
+            popCatchFramesDownTo ctx info.TryDepth
             bb.FinishAndStartBlock(TGoto info.DispatchBlock, bb.NewBlock())
             AUndefined
         | None ->
+            popCatchFramesDownTo ctx 0
             bb.FinishAndStartBlock(TReturn v, bb.NewBlock())
             AUndefined
 
@@ -1591,7 +1609,7 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             // inline function parameters and enclosing function variables.
             for f in capturableInline do
                 let info = Map.find f.Name bindingMap
-                let bodyCtx = { innerCtx with LetRecReturn = Some { RetValVar = info.RetValVar; DispatchBlock = info.DispatchBlock } }
+                let bodyCtx = { innerCtx with LetRecReturn = Some { RetValVar = info.RetValVar; DispatchBlock = info.DispatchBlock; TryDepth = innerCtx.TryStack.Length } }
                 bb.FinishAndStartBlock(TGoto info.EntryBlock, info.EntryBlock)
                 // Rename both parameters and SLet-defined locals in the body
                 let paramRename = paramRenameMap.[f.Name]

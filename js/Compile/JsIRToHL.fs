@@ -4,6 +4,7 @@ open Js.Compile.JsIR
 open Js.IR.Ident
 module HL = Js.IR.HighLang
 module FrameState = Js.IR.FrameState
+module IterationSlots = Js.QuoteLang.CoroutineLayout.ContextSlot
 
 exception UnsupportedJsIrToHl of string
 
@@ -16,19 +17,47 @@ let private requireJavaScriptHighLang context expr =
 let private requireJavaScriptHighLangModule context (module': HL.Module) =
     { module' with Main = requireJavaScriptHighLang context module'.Main }
 
-type private LabelTarget = {
-    BreakDepth: int
-    ContinueDepth: int option
+/// A recorded completion of a protected region (`try ... finally`, or the body of a
+/// `for...of`): two mutable temps and the list of jumps that leave the region.
+/// Kind 0 is a normal completion, 1 a throw, 2 a return, 3+i the i-th recorded jump.
+type private CompletionScope = {
+    KindVar: Ident
+    ValueVar: Ident
+    /// Jump statements (`SBreak` / `SContinue`) that leave the region, in the order
+    /// first recorded. The dispatch after the finalizer re-issues each from outside.
+    Jumps: ResizeArray<Stmt>
+    mutable HasReturn: bool
 }
+
+/// One entry per HL.Block / HL.Loop enclosing the statement being lowered, innermost
+/// first. The position of a frame in the list IS the HL break depth that leaves it,
+/// so a break depth is never computed by hand.
+type private Frame =
+    /// `break` leaves this frame: an unlabeled one when `unlabeled` (loops, switch),
+    /// a labeled one when it names one of `labels`.
+    | BreakFrame of labels: string list * unlabeled: bool
+    /// `continue` leaves this frame: it wraps exactly one iteration's body.
+    | ContinueFrame of labels: string list
+    /// The block around the protected region of a completion scope. Every exit that
+    /// would cross it is recorded in the scope and becomes a break to this frame.
+    | GateFrame of CompletionScope
+
+/// A non-throwing way out of the current statement.
+type private Exit =
+    | ExitReturn of HL.Expr
+    | ExitJump of Stmt
 
 type private LowerCtx = {
     MutableLocals: Set<string>
     ScopeNames: Set<string>
     WithScopes: Ident list
-    AsyncPromise: Ident option
-    AsyncResolve: Ident option
-    AsyncReject: Ident option
-    Labels: Map<string, LabelTarget>
+    Frames: Frame list
+    /// Lexical names of the enclosing functions that are held in a heap cell (see
+    /// `capturedNames`): the binding is the cell, the value is its element 0.
+    CellNames: Set<string>
+    /// Lowering the body of a loop: a `let`/`const` declared here is a fresh binding
+    /// on every iteration.
+    InLoopBody: bool
 }
 
 type CompileOptions = {
@@ -45,10 +74,9 @@ let private emptyCtx = {
     MutableLocals = Set.empty
     ScopeNames = Set.empty
     WithScopes = []
-    AsyncPromise = None
-    AsyncResolve = None
-    AsyncReject = None
-    Labels = Map.empty
+    Frames = []
+    CellNames = Set.empty
+    InLoopBody = false
 }
 
 let private id name = src name
@@ -74,9 +102,32 @@ let private globalRead name = HL.JsPropGet(globalThis (), name)
 let private withHasName withObj name =
     builtin "js_in" [HL.Lit(HL.LString name); HL.Var withObj]
 
+/// Variables shared with a nested function live in a one-element heap cell.
+///
+/// The binding of such a name is immutable (it is the cell, made once where the name
+/// is bound), every function that mentions the name captures that same cell, and
+/// reads and writes go through element 0. A name no nested function mentions is a
+/// plain local. So no variable is ever both captured and assigned, and whether a
+/// closure sees a later assignment never depends on where the closure was created.
+let private cellSlot = HL.Const((0L <<< 3) ||| 1L)
+let private isCell (ctx: LowerCtx) name = Set.contains name ctx.CellNames
+let private newCell (value: HL.Expr) = HL.JsNewArray [value]
+
+/// Read / assign / bind a lexical name of the current scope chain.
+let private readLocal (ctx: LowerCtx) name =
+    if isCell ctx name then HL.JsPropGetDyn(HL.Var(id name), cellSlot)
+    else HL.Var(id name)
+
+let private writeLocal (ctx: LowerCtx) name (valueExpr: HL.Expr) =
+    if isCell ctx name then HL.JsPropSetDyn(HL.Var(id name), cellSlot, valueExpr)
+    else HL.Set(id name, valueExpr)
+
+let private bindLocal (ctx: LowerCtx) name (valueExpr: HL.Expr) (body: HL.Expr) =
+    HL.Let([id name], (if isCell ctx name then newCell valueExpr else valueExpr), body)
+
 let private lowerNameRead (ctx: LowerCtx) name =
     if isLexical ctx name then
-        HL.Var(id name)
+        readLocal ctx name
     else
         let rec loop = function
             | [] -> globalRead name
@@ -89,7 +140,7 @@ let private lowerNameRead (ctx: LowerCtx) name =
 
 let private lowerNameWriteValue (ctx: LowerCtx) name valueExpr =
     if isLexical ctx name then
-        HL.Set(id name, valueExpr)
+        writeLocal ctx name valueExpr
     else
         let rec loop = function
             | [] -> HL.JsPropSet(globalThis (), name, valueExpr)
@@ -100,50 +151,48 @@ let private lowerNameWriteValue (ctx: LowerCtx) name valueExpr =
                     loop rest)
         loop ctx.WithScopes
 
-let private enterBreakable (ctx: LowerCtx) =
-    let shift target = {
-        BreakDepth = target.BreakDepth + 1
-        ContinueDepth = target.ContinueDepth |> Option.map ((+) 1)
-    }
-    { ctx with Labels = ctx.Labels |> Map.map (fun _ target -> shift target) }
+let private completionNormal = 0
+let private completionThrow = 1
+let private completionReturn = 2
+let private completionJumpBase = 3
 
-let private bindLabel name target (ctx: LowerCtx) =
-    { ctx with Labels = Map.add name target ctx.Labels }
+/// Completion kinds are stored as small tagged integers, so the temp holding one is
+/// an ordinary JS value wherever it lives (register, box, closure).
+let private completionKindConst (kind: int) = HL.Const((int64 kind <<< 3) ||| 1L)
 
-let mutable private asyncCapabilityCounter = 0
+let private completionKindIs (scope: CompletionScope) (kind: int) =
+    HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq), [HL.Var scope.KindVar; completionKindConst kind])
 
-// A function this module *synthesizes* (the generator state machine's next/
-// return/throw/@@iterator helpers) is a NEW function, not the source function it
-// was rewritten out of, so it needs a FuncId of its own. FuncId is the function's
-// identity: `canonicalFunctionName` turns it into the HL binder ident of an
-// anonymous function, and two functions sharing one binder ident is a miscompile
-// — CoreUniquify re-freshens only *source* binders (generated idents are assumed
-// unique by construction), and ClosureConvert keys per-function state (capture
-// layout, self-reference replacement, its rewrite cache) by ident.
-//
-// Allocated past every id the front end stamped on this program, so identity
-// stays unique and deterministic across the rewrite. Same as the baseline's
-// async rewrite does for the functions it synthesizes.
-let mutable private nextSyntheticFuncId = ProgramFuncId
+/// The frame a jump statement targets: its index in `frames` (= HL break depth).
+let private jumpTargetIndex (frames: Frame list) (jump: Stmt) =
+    let find pred = frames |> List.tryFindIndex pred
+    match jump with
+    | SBreak None -> find (function BreakFrame(_, true) -> true | _ -> false)
+    | SBreak(Some label) -> find (function BreakFrame(labels, _) -> List.contains label labels | _ -> false)
+    | SContinue None -> find (function ContinueFrame _ -> true | _ -> false)
+    | SContinue(Some label) -> find (function ContinueFrame labels -> List.contains label labels | _ -> false)
+    | other -> failwithf "jumpTargetIndex: not a jump statement: %A" other
 
-let private seedSyntheticFuncIds (program: Program) =
-    let rec maxOfBody body =
-        Traversal.collectChildFunctions body
-        |> List.fold (fun acc fn -> max acc (max fn.FuncId (maxOfBody fn.Body))) ProgramFuncId
-    nextSyntheticFuncId <- maxOfBody program.Body
-
-let private freshSyntheticFuncId () =
-    nextSyntheticFuncId <- nextSyntheticFuncId + 1
-    nextSyntheticFuncId
+/// A value held in a runtime-context heap slot (the engine's internal intrinsics live
+/// there; nothing in a slot is reachable through a page-visible binding). The load is
+/// W32, as in QuoteLang's `runtimeContextGet`: the width is what makes the backend
+/// treat the result as a GC root (a W64 load is raw bits), and the slot holds the value
+/// zero-extended.
+let private runtimeContextSlotValue (slot: int64) =
+    HL.Load(
+        Js.IR.Types.W32,
+        HL.Op(
+            Js.IR.Types.IAdd Js.IR.Types.W64,
+            [ HL.CtxPtr
+              HL.Const(Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L) ]))
 
 let resetProcessLocalStateForTesting () =
-    asyncCapabilityCounter <- 0
     tmpCounter <- 0
-    nextSyntheticFuncId <- ProgramFuncId
 
-let private freshAsyncCapabilityIdent prefix =
-    let n = System.Threading.Interlocked.Increment(&asyncCapabilityCounter)
-    gen (sprintf "%s_%d" prefix n)
+/// Suspension (generators, async functions, await) exists on the baseline tier only;
+/// this front-end refuses a suspendable function instead of approximating one.
+let private unsupportedSuspension (what: string) =
+    unsupported "suspendable function on HL tier: unsupported (%s); suspension is baseline-only" what
 
 let private lowerLiteral = function
     | LUndefined -> HL.Lit HL.LUndefined
@@ -156,205 +205,71 @@ let private lowerLiteral = function
 
 let private callThisArg = globalThis ()
 
-type private GeneratorBranch =
-    | GeneratorYield of Expr
-    | GeneratorYieldStar of Expr
-    | GeneratorReturn of Expr
+/// Every name mentioned (read, assigned, declared) anywhere in `stmts`, nested
+/// function bodies included. Total over the JsIR: there is no wildcard arm, so a new
+/// node kind cannot be silently skipped.
+let private mentionedNames (stmts: Stmt list) : Set<string> =
+    let names = System.Collections.Generic.HashSet<string>()
+    let rec key = function
+        | Named _ | Private _ -> ()
+        | Computed e -> expr e
+    and expr (e: Expr) =
+        match e with
+        | ELiteral _ | EThis | EGlobalThis -> ()
+        | EVar name -> names.Add name |> ignore
+        | EObject props -> props |> List.iter (fun (k, v) -> key k; expr v)
+        | EArray items | ESequence items -> List.iter expr items
+        | EFunction fn -> func fn
+        | ERead(b, k, _) -> expr b; key k
+        | EWrite(b, k, v, _) -> expr b; key k; expr v
+        | EDelete(b, k) -> expr b; key k
+        | ECall(target, thisArg, args, _, _) -> expr target; Option.iter expr thisArg; List.iter expr args
+        | EBuiltinCall(_, args) -> List.iter expr args
+        | EAwait(_, inner) | EYieldStar(_, inner) | EUnary(_, inner) | ETypeOf inner -> expr inner
+        | EYield(_, inner) -> Option.iter expr inner
+        | EBinary(_, a, b) | EAssign(a, b) | EInstanceOf(a, b) | EIn(a, b) -> expr a; expr b
+        | EConditional(c, t, f) -> expr c; expr t; expr f
+    and func (fn: FuncDef) =
+        fn.Parameters |> List.iter (fun p -> names.Add p |> ignore)
+        fn.RestParameter |> Option.iter (fun p -> names.Add p |> ignore)
+        List.iter stmt fn.Body
+    and stmt (s: Stmt) =
+        match s with
+        | SExpr e | SThrow e | SExportDefault e -> expr e
+        | SBlock body | SLabel(_, body) -> List.iter stmt body
+        | SVarDecl decls ->
+            decls |> List.iter (fun d -> names.Add d.Name |> ignore; Option.iter expr d.Value)
+        | SFunctionDecl(name, fn) -> names.Add name |> ignore; func fn
+        | SReturn value -> Option.iter expr value
+        | SIf(cond, thn, els) -> expr cond; List.iter stmt thn; Option.iter (List.iter stmt) els
+        | SBreak _ | SContinue _ | SExportNamed _ -> ()
+        | STry(body, catchClause, finallyBody) ->
+            List.iter stmt body
+            catchClause |> Option.iter (fun c ->
+                c.Binding |> Option.iter (fun b -> names.Add b |> ignore)
+                List.iter stmt c.Body)
+            Option.iter (List.iter stmt) finallyBody
+        | SSwitch(test, cases) ->
+            expr test
+            cases |> List.iter (fun c -> Option.iter expr c.Test; List.iter stmt c.Body)
+        | SLoop(_, init, cond, step, body) ->
+            Option.iter stmt init; Option.iter expr cond; Option.iter expr step; List.iter stmt body
+        | SWith(scope, body) -> expr scope; List.iter stmt body
+    List.iter stmt stmts
+    Set.ofSeq names
 
-let private freshJsName prefix =
-    tmpCounter <- tmpCounter + 1
-    sprintf "__jsir_%s%d" prefix tmpCounter
+/// The names a function body shares with its nested functions: everything any
+/// function declared directly in `body` mentions, at any depth. Shadowing is
+/// ignored, which can only make a local a cell that did not need to be one.
+let private capturedNames (body: Stmt list) : Set<string> =
+    Traversal.collectChildFunctions body
+    |> List.fold (fun acc fn -> Set.union acc (mentionedNames [SExpr(EFunction fn)])) Set.empty
 
-let private jsUndefinedExpr = ELiteral LUndefined
-let private jsBoolExpr value = ELiteral(LBool value)
-let private jsNumExpr value = ELiteral(LNumber(float value))
-let private stateValueExpr stateName = ERead(EVar stateName, Named "value", false)
-let private strictEqExpr a b = EBinary(Js.Lang.Ast.BinOp.StrictEq, a, b)
-
-let private setStateStmt stateName value =
-    SExpr(EWrite(EVar stateName, Named "value", jsNumExpr value, true))
-
-let private assignNameStmt name value =
-    SExpr(EAssign(EVar name, value))
-
-let private iteratorResultExpr value doneValue =
-    EObject [
-        Named "value", value
-        Named "done", jsBoolExpr doneValue
-    ]
-
-let private returnIteratorResult value doneValue =
-    SReturn(Some(iteratorResultExpr value doneValue))
-
-let private callMethodExpr receiver name args =
-    ECall(ERead(receiver, Named name, false), Some receiver, args, CallKind.Method, false)
-
-let private ordinaryFunction (fn: FuncDef) parameters body =
-    {
-        // A lowering-internal helper of `fn` (generator state machine). It is a
-        // distinct function from `fn` and from its sibling helpers, so it gets a
-        // distinct FuncId: nothing downstream re-uniquifies these binders.
-        FuncId = freshSyntheticFuncId ()
-        Name = None
-        InferredName = None
-        SelfBinding = None
-        Kind = Ordinary
-        Parameters = parameters
-        RestParameter = None
-        Body = body
-        IsStrict = fn.IsStrict
-    }
-
-let private yieldValue = function
-    | Some value -> value
-    | None -> jsUndefinedExpr
-
-let private tryCollectSequentialGeneratorBranches body =
-    let branchOf = function
-        | SExpr(EYield(_, value)) -> Some(GeneratorYield(yieldValue value))
-        | SExpr(EYieldStar(_, value)) -> Some(GeneratorYieldStar value)
-        | SBlock [SExpr(EYield(_, value))] -> Some(GeneratorYield(yieldValue value))
-        | SBlock [SExpr(EYieldStar(_, value))] -> Some(GeneratorYieldStar value)
-        | SReturn value -> Some(GeneratorReturn(value |> Option.defaultValue jsUndefinedExpr))
-        | _ -> None
-    let rec loop acc = function
-        | [] -> Some(List.rev acc)
-        | stmt :: rest ->
-            match branchOf stmt with
-            | Some(GeneratorReturn _ as branch) -> Some(List.rev (branch :: acc))
-            | Some branch -> loop (branch :: acc) rest
-            | None -> None
-    loop [] body
-
-let private buildGeneratorNextBody stateName branches =
-    let doneState = 2147483647
-    let doneReturn = [ returnIteratorResult jsUndefinedExpr true ]
-    let rec build state branches =
-        match branches with
-        | [] -> doneReturn
-        | GeneratorYield value :: rest ->
-            let nextState = state + 1
-            [ SIf(
-                  strictEqExpr (stateValueExpr stateName) (jsNumExpr state),
-                  [ setStateStmt stateName nextState
-                    returnIteratorResult value false ],
-                  Some(build nextState rest)) ]
-        | GeneratorReturn value :: _ ->
-            [ SIf(
-                  strictEqExpr (stateValueExpr stateName) (jsNumExpr state),
-                  [ setStateStmt stateName doneState
-                    returnIteratorResult value true ],
-                  Some doneReturn) ]
-        | GeneratorYieldStar iterable :: rest ->
-            let initState = state
-            let activeState = state + 1
-            let nextState = state + 2
-            let delegateName = freshJsName "yieldStarIter"
-            let stepName = freshJsName "yieldStarStep"
-            [ SIf(
-                  strictEqExpr (stateValueExpr stateName) (jsNumExpr initState),
-                  [ assignNameStmt delegateName iterable
-                    setStateStmt stateName activeState ],
-                  None)
-              SIf(
-                  strictEqExpr (stateValueExpr stateName) (jsNumExpr activeState),
-                  [ SVarDecl [
-                        { Name = stepName
-                          Kind = Var
-                          Value = Some(callMethodExpr (EVar delegateName) "next" [])
-                          FrameOrigin = None }
-                    ]
-                    SIf(
-                        ERead(EVar stepName, Named "done", false),
-                        [ setStateStmt stateName nextState ],
-                        Some [ returnIteratorResult (ERead(EVar stepName, Named "value", false)) false ]) ],
-                  None) ]
-            @ build nextState rest
-    build 0 branches
-
-let private tryLowerGeneratorTryCatch (fn: FuncDef) stateName =
-    match fn.Body with
-    | [ STry([ SExpr(EYield(_, firstYield)) ], Some catchClause, None) ] ->
-        match catchClause.Binding, catchClause.Body with
-        | Some catchName, [ SExpr(EYield(_, catchYield)) ] ->
-            let throwName = freshJsName "genThrow"
-            let nextFn =
-                ordinaryFunction fn [] [
-                    SIf(
-                        strictEqExpr (stateValueExpr stateName) (jsNumExpr 0),
-                        [ setStateStmt stateName 1
-                          returnIteratorResult (yieldValue firstYield) false ],
-                        Some [ returnIteratorResult jsUndefinedExpr true ])
-                ]
-            let throwFn =
-                ordinaryFunction fn [throwName] [
-                    SIf(
-                        strictEqExpr (stateValueExpr stateName) (jsNumExpr 1),
-                        [ assignNameStmt catchName (EVar throwName)
-                          setStateStmt stateName 2
-                          returnIteratorResult (yieldValue catchYield) false ],
-                        Some [
-                            setStateStmt stateName 2147483647
-                            returnIteratorResult (EVar throwName) true
-                        ])
-                ]
-            Some(nextFn, throwFn, [ catchName ])
-        | _ ->
-            None
-    | _ ->
-        None
-
-let private rewriteGeneratorFunction (fn: FuncDef) =
-    let stateName = freshJsName "genState"
-    let returnName = freshJsName "genReturn"
-    let iteratorIdentityFn =
-        ordinaryFunction fn [] [ SReturn(Some EThis) ]
-    let returnFn =
-        ordinaryFunction fn [returnName] [
-            setStateStmt stateName 2147483647
-            returnIteratorResult (EVar returnName) true
-        ]
-    let nextFn, throwFn, extraVars =
-        match tryLowerGeneratorTryCatch fn stateName with
-        | Some(nextFn, throwFn, extraVars) ->
-            nextFn, throwFn, extraVars
-        | None ->
-            match tryCollectSequentialGeneratorBranches fn.Body with
-            | Some branches ->
-                let throwName = freshJsName "genThrow"
-                let nextFn = ordinaryFunction fn [] (buildGeneratorNextBody stateName branches)
-                let throwFn =
-                    ordinaryFunction fn [throwName] [
-                        setStateStmt stateName 2147483647
-                        returnIteratorResult (EVar throwName) true
-                    ]
-                nextFn, throwFn, []
-            | None ->
-                unsupported "unsupported generator body shape in JsIR->HL: name=%A bodyLen=%d" fn.Name fn.Body.Length
-    let stateDecl =
-        { Name = stateName
-          Kind = Var
-          Value = Some(EObject [ Named "value", jsNumExpr 0 ])
-          FrameOrigin = None }
-    let extraDecls =
-        extraVars
-        |> List.map (fun name ->
-            { Name = name
-              Kind = Var
-              Value = None
-              FrameOrigin = None })
-    let iterator =
-        EObject [
-            Named "next", EFunction nextFn
-            Named "return", EFunction returnFn
-            Named "throw", EFunction throwFn
-            Named "@@1", EFunction iteratorIdentityFn
-        ]
-    { fn with
-        Kind = Ordinary
-        Body =
-            [ SVarDecl (stateDecl :: extraDecls)
-              SReturn(Some iterator) ] }
+/// Function declarations directly in a function (or program) body are initialized
+/// before any other statement of that body runs.
+let private hoistFunctionDeclarations (body: Stmt list) =
+    let decls, others = body |> List.partition (function SFunctionDecl _ -> true | _ -> false)
+    decls @ others
 
 let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
     match expr with
@@ -398,19 +313,9 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
         lowerCall ctx target thisArg args kind
     | EBuiltinCall(name, args) ->
         builtin name (args |> List.map (lowerExpr ctx))
-    | EAwait(siteId, inner) ->
-        match ctx.AsyncPromise with
-        // The siteId stamped on the JsIR node IS the suspension point's identity.
-        // It rides the HL node down to the CPS frame-metadata boundary; nothing
-        // re-derives it from a name or a walk-order counter.
-        | Some asyncPromise ->
-            let site: HL.AwaitPoint = { AsyncPromise = asyncPromise; SiteId = siteId }
-            HL.Await(lowerExpr ctx inner, site)
-        | None -> unsupported "await outside async function reached JsIRToHL"
-    | EYield _ ->
-        unsupported "yield outside JsIR generator state-machine lowering"
-    | EYieldStar _ ->
-        unsupported "yield* outside JsIR generator state-machine lowering"
+    | EAwait _ -> unsupportedSuspension "await"
+    | EYield _ -> unsupportedSuspension "yield"
+    | EYieldStar _ -> unsupportedSuspension "yield*"
     | EUnary(op, inner) ->
         lowerUnary ctx op inner
     | EBinary(op, a, b) ->
@@ -472,6 +377,27 @@ and private lowerCall ctx target thisArg args kind =
                     [argsTmp],
                     HL.JsNewArray argExprs,
                     builtin "js_construct_apply" [HL.Var ctorTmp; HL.Var argsTmp; HL.Lit HL.LUndefined]))
+    | CallKind.Method, ERead(baseExpr, key, _), thisArg when thisArg.IsNone || thisArg = Some baseExpr ->
+        // `base.key(args)`: the receiver is evaluated ONCE, then the key, then the
+        // property is read from that receiver, then the arguments.
+        let thisId = fresh "thisArg"
+        let calleeId = fresh "callee"
+        let argsId = fresh "callArgs"
+        let calleeExpr =
+            match key with
+            | Named name -> HL.JsPropGet(HL.Var thisId, name)
+            | Computed keyExpr -> HL.JsPropGetDyn(HL.Var thisId, lowerExpr ctx keyExpr)
+            | Private pid -> HL.JsPropGetDyn(HL.Var thisId, HL.Lit(HL.LFloat(float pid)))
+        HL.Let(
+            [thisId],
+            lowerExpr ctx baseExpr,
+            HL.Let(
+                [calleeId],
+                calleeExpr,
+                HL.Let(
+                    [argsId],
+                    HL.JsNewArray argExprs,
+                    builtin "fn_apply" [HL.Var calleeId; HL.Var thisId; HL.Var argsId])))
     | _ ->
         let calleeId = fresh "callee"
         let thisId = fresh "thisArg"
@@ -528,10 +454,10 @@ and private lowerUnary ctx op inner =
             if isLexical ctx name then
                 HL.Let(
                     [oldVal],
-                    HL.Var(id name),
+                    readLocal ctx name,
                     HL.seqList (
                         computeNew @
-                        [ HL.Set(id name, HL.Var newVal)
+                        [ writeLocal ctx name (HL.Var newVal)
                           if isPre then HL.Var newVal else HL.Var oldVal ]))
             else
                 let objTmp = fresh "global"
@@ -631,28 +557,29 @@ and private lowerBinary ctx op a b =
     | Js.Lang.Ast.BinOp.Shl -> builtin "js_shl" [l; r]
     | Js.Lang.Ast.BinOp.Shr -> builtin "js_shr" [l; r]
     | Js.Lang.Ast.BinOp.UShr -> builtin "js_ushr" [l; r]
-    | Js.Lang.Ast.BinOp.And -> HL.JsOp(Js.IR.Types.JsAnd, [l; r])
-    | Js.Lang.Ast.BinOp.Or -> HL.JsOp(Js.IR.Types.JsOr, [l; r])
-    | Js.Lang.Ast.BinOp.NullCoalesce -> HL.JsOp(Js.IR.Types.JsNullCoalesce, [l; r])
+    // Short-circuit operators are control flow: the right operand is evaluated only
+    // when the left one does not decide the result.
+    | Js.Lang.Ast.BinOp.And ->
+        let leftId = fresh "andLeft"
+        HL.Let([leftId], l, HL.IfJsTruthy(HL.Var leftId, r, HL.Var leftId))
+    | Js.Lang.Ast.BinOp.Or ->
+        let leftId = fresh "orLeft"
+        HL.Let([leftId], l, HL.IfJsTruthy(HL.Var leftId, HL.Var leftId, r))
+    | Js.Lang.Ast.BinOp.NullCoalesce ->
+        let leftId = fresh "nullishLeft"
+        // `x == null` holds exactly for null and undefined.
+        HL.Let(
+            [leftId],
+            l,
+            HL.IfJsBool(HL.JsOp(Js.IR.Types.JsEq, [HL.Var leftId; HL.Lit HL.LNull]), r, HL.Var leftId))
     | Js.Lang.Ast.BinOp.In -> builtin "js_in" [l; r]
     | Js.Lang.Ast.BinOp.InstanceOf -> builtin "js_instanceof" [l; r]
 
 and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
-    let fn =
-        if fn.Kind = Generator then rewriteGeneratorFunction fn
-        else fn
-    let isAsync = fn.Kind = Async
-    let asyncCapability =
-        if isAsync then
-            let promiseId = freshAsyncCapabilityIdent "asyncPromise"
-            let resolveId = freshAsyncCapabilityIdent "asyncResolve"
-            let rejectId = freshAsyncCapabilityIdent "asyncReject"
-            FrameState.preseed promiseId FrameState.FrameAsyncPromise
-            FrameState.preseed resolveId FrameState.FrameAsyncResolve
-            FrameState.preseed rejectId FrameState.FrameAsyncReject
-            Some(promiseId, resolveId, rejectId)
-        else
-            None
+    match fn.Kind with
+    | Ordinary -> ()
+    | Async -> unsupportedSuspension (sprintf "async function %s" (Js.Compile.JsIRFrameState.canonicalFunctionName fn))
+    | Generator -> unsupportedSuspension (sprintf "generator function %s" (Js.Compile.JsIRFrameState.canonicalFunctionName fn))
     let localScope =
         collectDeclaredNames fn.Body
         |> Set.union ctx.ScopeNames
@@ -666,36 +593,51 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
             match fn.Name with
             | Some name -> Set.add name names
             | None -> names
+    // Names this function binds (parameters, declarations, catch parameters) that a
+    // nested function mentions are held in cells; names it binds hide outer cells.
+    let boundNames =
+        collectDeclaredNames fn.Body
+        |> Set.union (Set.ofList fn.Parameters)
+        |> fun names ->
+            match fn.RestParameter with
+            | Some rest -> Set.add rest names
+            | None -> names
+    let hiddenOuterNames =
+        boundNames
+        |> Set.add "this"
+        |> fun names ->
+            match fn.Name with
+            | Some name -> Set.add name names
+            | None -> names
+    let cellNames = Set.intersect boundNames (capturedNames fn.Body)
     let bodyCtx = {
         MutableLocals = collectMutableLocals fn.Body
         ScopeNames = localScope
-        AsyncPromise = asyncCapability |> Option.map (fun (promiseId, _, _) -> promiseId)
-        AsyncResolve = asyncCapability |> Option.map (fun (_, resolveId, _) -> resolveId)
-        AsyncReject = asyncCapability |> Option.map (fun (_, _, rejectId) -> rejectId)
-        Labels = Map.empty
+        // Break/continue targets and completion scopes never cross a function boundary.
+        Frames = []
+        CellNames = Set.union (Set.difference ctx.CellNames hiddenOuterNames) cellNames
+        InLoopBody = false
         WithScopes = ctx.WithScopes
     }
-    let bodyExpr0 = lowerStmtList bodyCtx fn.Body
+    // `var` and function declarations are function-scoped: every declared name is
+    // bound once at function entry (undefined), so a declaration nested in a block,
+    // loop or switch case is visible to everything after it and to every closure
+    // created before it. Declarations then assign. A parameter keeps its binding
+    // unless it is shared with a nested function, in which case it moves into a cell.
+    let parameterNames =
+        fn.Parameters @ (fn.RestParameter |> Option.toList)
+    let hoistedNames =
+        boundNames |> Set.filter (fun name -> name <> "this" && not (List.contains name parameterNames))
     let bodyExpr =
-        match asyncCapability with
-        | Some(asyncPromiseId, asyncResolveId, asyncRejectId) ->
-            let capId = fresh "asyncCap"
-            let promiseCtor = if isLexical bodyCtx "Promise" then HL.Var(id "Promise") else globalRead "Promise"
-            HL.Let(
-                [capId],
-                HL.JsCall(HL.JsPropGet(promiseCtor, "withResolvers"), [promiseCtor]),
-                HL.Let(
-                    [asyncPromiseId],
-                    HL.JsPropGet(HL.Var capId, "promise"),
-                    HL.Let(
-                        [asyncResolveId],
-                        HL.JsPropGet(HL.Var capId, "resolve"),
-                        HL.Let(
-                            [asyncRejectId],
-                            HL.JsPropGet(HL.Var capId, "reject"),
-                            bodyExpr0))))
-        | None ->
-            bodyExpr0
+        let body = lowerStmtList bodyCtx (hoistFunctionDeclarations fn.Body)
+        let withDeclarations =
+            Set.foldBack (fun name rest -> bindLocal bodyCtx name (HL.Lit HL.LUndefined) rest) hoistedNames body
+        List.foldBack
+            (fun name rest ->
+                if isCell bodyCtx name then HL.Let([id name], newCell (HL.Var(id name)), rest)
+                else rest)
+            parameterNames
+            withDeclarations
     let paramIds = (id "this") :: (fn.Parameters |> List.map id)
     let restId = fn.RestParameter |> Option.map id
     match fn.Name with
@@ -725,73 +667,141 @@ and private lowerStmtListWithFallthrough (ctx: LowerCtx) (fallthrough: HL.Expr) 
     |> List.fold (fun acc stmt -> lowerStmtInto ctx stmt acc) fallthrough
 
 and private lowerStmtList (ctx: LowerCtx) (stmts: Stmt list) =
-    lowerStmtListWithFallthrough ctx (lowerImplicitFallthrough ctx) stmts
+    lowerStmtListWithFallthrough ctx (HL.Lit HL.LUndefined) stmts
 
 and private lowerStmtListNested (ctx: LowerCtx) (stmts: Stmt list) =
     lowerStmtListWithFallthrough ctx (HL.Lit HL.LUndefined) stmts
 
-and private lowerImplicitFallthrough (ctx: LowerCtx) =
-    match ctx.AsyncPromise, ctx.AsyncResolve with
-    | Some asyncPromise, Some asyncResolve ->
-        HL.Seq(
-            HL.JsCall(HL.Var asyncResolve, [HL.Lit HL.LUndefined; HL.Lit HL.LUndefined]),
-            HL.Return [HL.Var asyncPromise])
-    | _ ->
-        HL.Lit HL.LUndefined
-
-and private lowerReturnValue (ctx: LowerCtx) (valueExpr: HL.Expr) =
+and private lowerReturnValue (valueExpr: HL.Expr) =
     let valueId = fresh "ret"
-    match ctx.AsyncPromise, ctx.AsyncResolve with
-    | Some asyncPromise, Some asyncResolve ->
-        HL.Let(
-            [valueId],
-            valueExpr,
-            HL.Seq(
-                HL.JsCall(HL.Var asyncResolve, [HL.Lit HL.LUndefined; HL.Var valueId]),
-                HL.Return [HL.Var asyncPromise]))
-    | _ ->
-        HL.Let([valueId], valueExpr, HL.Return([HL.Var valueId]))
+    HL.Let([valueId], valueExpr, HL.Return([HL.Var valueId]))
 
 and private lowerReturnExpr (ctx: LowerCtx) (expr: Expr) =
-    lowerReturnValue ctx (lowerExpr ctx expr)
+    lowerReturnValue (lowerExpr ctx expr)
 
-and private lowerReturnWithFinalizer (ctx: LowerCtx) (finalizer: HL.Expr) (value: Expr option) =
-    let valueId = fresh "ret_finally"
-    let valueExpr = value |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
-    HL.Let([valueId], valueExpr, HL.Seq(finalizer, lowerReturnValue ctx (HL.Var valueId)))
+/// Leave the current statement by `return` or by a jump (`break` / `continue`).
+///
+/// This is the ONLY place a return or a jump is emitted, and it decides from the frame
+/// list alone what the exit crosses. The frames an exit leaves are exactly those in
+/// front of its target (all of them for a return). If one of them is the gate of a
+/// completion scope, the exit is recorded in the innermost such scope and control
+/// breaks to that gate; the scope's dispatch (`lowerCompletionScope`) re-issues the
+/// exit from outside the gate through this same function, so it passes through each
+/// enclosing scope in turn, innermost first. Otherwise the exit is emitted directly.
+and private lowerExit (ctx: LowerCtx) (exit: Exit) : HL.Expr =
+    let targetIndex =
+        match exit with
+        | ExitReturn _ -> None
+        | ExitJump jump ->
+            match jumpTargetIndex ctx.Frames jump with
+            | Some index -> Some index
+            | None -> unsupported "jump without an enclosing target in JsIR->HL: %A" jump
+    let leaving =
+        match targetIndex with
+        | Some index -> List.take index ctx.Frames
+        | None -> ctx.Frames
+    let gate =
+        leaving
+        |> List.indexed
+        |> List.tryPick (fun (index, frame) ->
+            match frame with
+            | GateFrame scope -> Some(index, scope)
+            | _ -> None)
+    match gate, exit with
+    | Some(gateIndex, scope), ExitReturn value ->
+        scope.HasReturn <- true
+        let valueId = fresh "completionRet"
+        HL.Let(
+            [valueId],
+            value,
+            HL.seqList [
+                HL.Set(scope.ValueVar, HL.Var valueId)
+                HL.Set(scope.KindVar, completionKindConst completionReturn)
+                HL.Break(gateIndex, [])
+            ])
+    | Some(gateIndex, scope), ExitJump jump ->
+        let jumpIndex =
+            match scope.Jumps.IndexOf jump with
+            | -1 ->
+                scope.Jumps.Add jump
+                scope.Jumps.Count - 1
+            | known -> known
+        HL.seqList [
+            HL.Set(scope.KindVar, completionKindConst (completionJumpBase + jumpIndex))
+            HL.Break(gateIndex, [])
+        ]
+    | None, ExitReturn value ->
+        lowerReturnValue value
+    | None, ExitJump _ ->
+        HL.Break(Option.get targetIndex, [])
 
-and private lowerThrowWithFinalizer (ctx: LowerCtx) (finalizer: HL.Expr) (expr: Expr) =
-    let valueId = fresh "throw_finally"
-    HL.Let([valueId], lowerExpr ctx expr, HL.Seq(finalizer, HL.Throw(0, [HL.Var valueId])))
-
-and private lowerStmtListWithFinalizer (ctx: LowerCtx) (finalizer: HL.Expr) (finalizeThrows: bool) (fallthrough: HL.Expr) (stmts: Stmt list) =
-    let finalFallthrough = HL.Seq(finalizer, fallthrough)
-    stmts
-    |> List.rev
-    |> List.fold (fun acc stmt -> lowerStmtIntoWithFinalizer ctx finalizer finalizeThrows stmt acc) finalFallthrough
-
-and private lowerStmtIntoWithFinalizer (ctx: LowerCtx) (finalizer: HL.Expr) (finalizeThrows: bool) (stmt: Stmt) (rest: HL.Expr) =
-    match stmt with
-    | SReturn value ->
-        lowerReturnWithFinalizer ctx finalizer value
-    | SThrow expr when finalizeThrows ->
-        lowerThrowWithFinalizer ctx finalizer expr
-    | SBlock body ->
-        HL.Seq(lowerStmtListWithFinalizer ctx finalizer finalizeThrows (HL.Lit HL.LUndefined) body, rest)
-    | SIf(cond, thn, els) ->
-        let thnExpr = lowerStmtListWithFinalizer ctx finalizer finalizeThrows (HL.Lit HL.LUndefined) thn
-        let elsExpr = els |> Option.map (lowerStmtListWithFinalizer ctx finalizer finalizeThrows (HL.Lit HL.LUndefined)) |> Option.defaultValue (HL.Lit HL.LUndefined)
-        HL.Seq(HL.IfJsTruthy(lowerExpr ctx cond, thnExpr, elsExpr), rest)
-    | STry(body, catchClause, Some nestedFinally) ->
-        let nestedFinalizer = lowerStmtListNested ctx nestedFinally
-        let combinedFinalizer = HL.Seq(nestedFinalizer, finalizer)
-        let nestedTry = lowerTryStmt ctx body catchClause (Some nestedFinally) rest
-        HL.Try(nestedTry, [], Some(HL.Seq(combinedFinalizer, HL.Rethrow 0)))
-    | STry(body, catchClause, None) ->
-        let nestedTry = lowerTryStmt ctx body catchClause None rest
-        HL.Try(nestedTry, [], Some(HL.Seq(finalizer, HL.Rethrow 0)))
-    | other ->
-        lowerStmtInto ctx other rest
+/// A protected region followed by a finalizer that runs however the region is left.
+///
+///     let kind = normal, value = undefined
+///     block {                                   // the gate
+///         try { <protected region> }
+///         catch (e) { value = e; kind = throw }
+///     }
+///     <finalizer>                               // one copy
+///     dispatch on kind: throw value | return value | jump i | fall through
+///
+/// Completeness is structural, not by enumeration of statement kinds:
+///   - a normal completion falls out of the gate with kind = normal;
+///   - every throw inside the region - a `throw` statement, a runtime error, a callee -
+///     reaches the catch-all, which records it;
+///   - every other exit is emitted by `lowerExit`, which sees the gate frame on the
+///     frame list and records the exit instead of performing it.
+/// The finalizer and the dispatch are lowered in the context OUTSIDE the gate, so an
+/// exit performed by the finalizer itself simply never reaches the dispatch (it
+/// overrides the recorded completion), and the dispatch's re-issued exits go through
+/// the enclosing scopes' gates.
+and private lowerCompletionScope
+    (ctx: LowerCtx)
+    (protectedRegion: LowerCtx -> HL.Expr)
+    (finalizer: CompletionScope -> HL.Expr)
+    : HL.Expr =
+    let scope = {
+        KindVar = fresh "completionKind"
+        ValueVar = fresh "completionValue"
+        Jumps = ResizeArray()
+        HasReturn = false
+    }
+    let exnId = fresh "completionExn"
+    let region = protectedRegion { ctx with Frames = GateFrame scope :: ctx.Frames }
+    let gate =
+        HL.Block(
+            HL.Try(
+                region,
+                [ 0,
+                  [exnId],
+                  HL.seqList [
+                      HL.Set(scope.ValueVar, HL.Var exnId)
+                      HL.Set(scope.KindVar, completionKindConst completionThrow)
+                      HL.Lit HL.LUndefined
+                  ] ],
+                None))
+    let finalizerExpr = finalizer scope
+    // Built after the region was lowered: `scope.Jumps` / `HasReturn` are complete.
+    let dispatch =
+        let jumpArms =
+            scope.Jumps
+            |> Seq.mapi (fun index jump -> completionJumpBase + index, lowerExit ctx (ExitJump jump))
+            |> List.ofSeq
+        let returnArms =
+            if scope.HasReturn then [ completionReturn, lowerExit ctx (ExitReturn(HL.Var scope.ValueVar)) ]
+            else []
+        let arms = (completionThrow, HL.Throw(0, [HL.Var scope.ValueVar])) :: returnArms @ jumpArms
+        List.foldBack
+            (fun (kind, arm) rest -> HL.IfRawBool(completionKindIs scope kind, arm, rest))
+            arms
+            (HL.Lit HL.LUndefined)
+    HL.Let(
+        [scope.KindVar],
+        completionKindConst completionNormal,
+        HL.Let(
+            [scope.ValueVar],
+            HL.Lit HL.LUndefined,
+            HL.seqList [ gate; finalizerExpr; dispatch; HL.Lit HL.LUndefined ]))
 
 and private lowerTryStmt (ctx: LowerCtx) (body: Stmt list) (catchClause: CatchClause option) (finallyBody: Stmt list option) (rest: HL.Expr) =
     // A catch parameter is block-scoped (lexical) to the catch body, even at the
@@ -800,37 +810,33 @@ and private lowerTryStmt (ctx: LowerCtx) (body: Stmt list) (catchClause: CatchCl
     // adds catch bindings), but the top-level topScope does not, so a program-body
     // catch read of `e` fell through to globalRead → undefined. Add the binding to
     // ScopeNames for the catch body so `e` lowers to its lexical HL.Var.
-    let catchBodyCtx (c: CatchClause) =
+    let catchBodyCtx (regionCtx: LowerCtx) (c: CatchClause) =
         match c.Binding with
-        | Some b -> { ctx with ScopeNames = Set.add b ctx.ScopeNames }
-        | None -> ctx
+        | Some b -> { regionCtx with ScopeNames = Set.add b regionCtx.ScopeNames }
+        | None -> regionCtx
+    // The try block with its catch clause. With a finally this whole expression is the
+    // protected region: a throw from the catch body is not caught here (the handler
+    // runs outside this HL.Try), so it reaches the completion scope's catch-all.
+    let tryCatch (regionCtx: LowerCtx) =
+        match catchClause with
+        | None -> lowerStmtListNested regionCtx body
+        | Some c ->
+            let handlerCtx = catchBodyCtx regionCtx c
+            let ids, handler =
+                match c.Binding with
+                | Some b when isCell handlerCtx b ->
+                    // The catch parameter is shared with a nested function: a fresh
+                    // cell per entry to the handler.
+                    let exnId = fresh "caught"
+                    [exnId], bindLocal handlerCtx b (HL.Var exnId) (lowerStmtListNested handlerCtx c.Body)
+                | Some b -> [id b], lowerStmtListNested handlerCtx c.Body
+                | None -> [], lowerStmtListNested handlerCtx c.Body
+            HL.Try(lowerStmtListNested regionCtx body, [0, ids, handler], None)
     match finallyBody with
     | None ->
-        let catches =
-            catchClause
-            |> Option.map (fun c ->
-                let ids = c.Binding |> Option.map (fun b -> [id b]) |> Option.defaultValue []
-                [0, ids, lowerStmtListNested (catchBodyCtx c) c.Body])
-            |> Option.defaultValue []
-        HL.Seq(HL.Try(lowerStmtListNested ctx body, catches, None), rest)
+        HL.Seq(tryCatch ctx, rest)
     | Some finalStmts ->
-        let finalizer = lowerStmtListNested ctx finalStmts
-        let bodyExpr =
-            // Throws from the try body must reach catch first; uncaught/runtime
-            // throws are finalized by the catch-all below.
-            lowerStmtListWithFinalizer ctx finalizer false (HL.Lit HL.LUndefined) body
-        let catches =
-            catchClause
-            |> Option.map (fun c ->
-                let ids = c.Binding |> Option.map (fun b -> [id b]) |> Option.defaultValue []
-                let handler =
-                    // Once catch is running, its abrupt exits leave the whole
-                    // try/finally statement and must execute the finalizer.
-                    lowerStmtListWithFinalizer (catchBodyCtx c) finalizer true (HL.Lit HL.LUndefined) c.Body
-                [0, ids, handler])
-            |> Option.defaultValue []
-        let tryExpr = HL.Try(bodyExpr, catches, Some(HL.Seq(finalizer, HL.Rethrow 0)))
-        HL.Seq(tryExpr, rest)
+        HL.Seq(lowerCompletionScope ctx tryCatch (fun _ -> lowerStmtListNested ctx finalStmts), rest)
 
 and private lowerStmtListWithTopLevelReturn (ctx: LowerCtx) (stmts: Stmt list) =
     match List.rev stmts with
@@ -846,14 +852,19 @@ and private lowerStmtListWithTopLevelReturn (ctx: LowerCtx) (stmts: Stmt list) =
         // concatenating leaves every Let with an empty body and later reads unbound.
         restRev |> List.fold (fun rest stmt -> lowerStmtInto ctx stmt rest) lastExpr
 
-and private lowerLoopExpr (ctx: LowerCtx) (labelName: string option) kind init cond step body =
+/// Loops. Shape shared by every kind:
+///
+///     loop {                      // BreakFrame: `break` leaves the loop
+///         <test, or leave>
+///         block { <body> }        // ContinueFrame: `continue` leaves one iteration
+///         <update>
+///     }
+///
+/// so `continue` always reaches the update expression and the test.
+and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond step body =
     let one = HL.Const((1L <<< 3) ||| 1L)
-    let loopCtx =
-        let entered = enterBreakable ctx
-        match labelName with
-        | Some name -> bindLabel name { BreakDepth = 0; ContinueDepth = Some 0 } entered
-        | None -> entered
-    let bodyExpr = lowerStmtListNested loopCtx body
+    let bodyCtx = { ctx with Frames = ContinueFrame labels :: BreakFrame(labels, true) :: ctx.Frames; InLoopBody = true }
+    let iteration () = HL.Block(HL.Seq(lowerStmtListNested bodyCtx body, HL.Lit HL.LUndefined))
     // The init statement's bindings (e.g. SVarDecl Lets) must scope over the
     // loop condition/step/body, so the loop is lowered INTO the init statement's
     // continuation rather than sequenced after an init lowered against Undefined.
@@ -861,7 +872,7 @@ and private lowerLoopExpr (ctx: LowerCtx) (labelName: string option) kind init c
         match init with
         | Some stmt -> lowerStmtInto ctx stmt loopExpr
         | None -> loopExpr
-    let stepExpr = step |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
+    let stepExpr () = step |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
     let branchOnLoopCond thn els =
         match cond with
         | Some condAst -> HL.IfJsTruthy(lowerExpr ctx condAst, thn, els)
@@ -872,14 +883,14 @@ and private lowerLoopExpr (ctx: LowerCtx) (labelName: string option) kind init c
         withInit (
             HL.Loop(
                 branchOnLoopCond
-                    (HL.seqList [bodyExpr; stepExpr; HL.Continue 0])
+                    (HL.seqList [iteration (); stepExpr (); HL.Continue 0])
                     (HL.Break(0, []))))
     | IterationKind.DoWhile ->
         withInit (
             HL.Loop(
                 HL.seqList [
-                    bodyExpr
-                    branchOnLoopCond (HL.seqList [stepExpr; HL.Continue 0]) (HL.Break(0, []))
+                    iteration ()
+                    branchOnLoopCond (HL.seqList [stepExpr (); HL.Continue 0]) (HL.Break(0, []))
                 ]))
     | IterationKind.ForIn
     | IterationKind.ForOf ->
@@ -888,23 +899,20 @@ and private lowerLoopExpr (ctx: LowerCtx) (labelName: string option) kind init c
             | Some (SVarDecl [{ Name = name; Value = None }]) -> Some(EVar name), Some name
             | Some (SExpr target) -> Some target, None
             | _ -> None, None
-        match loopTargetOpt, cond with
-        | Some loopTarget, Some sourceExpr ->
+        // A declared loop variable is bound at function entry like any other `var`.
+        let declareLoopName (loopExpr: HL.Expr) = ignore declaredLoopNameOpt; loopExpr
+        match kind, loopTargetOpt, cond with
+        | IterationKind.ForIn, Some loopTarget, Some sourceExpr ->
+            // The enumerable keys (own, then inherited), snapshotted up front by the
+            // same runtime builtin the baseline tier calls.
             let itemsTmp = fresh "iterItems"
             let lenTmp = fresh "iterLen"
             let idxTmp = fresh "iterIdx"
             let valueTmp = fresh "iterValue"
-            let helperName =
-                match kind with
-                | IterationKind.ForIn -> "forInKeysIter"
-                | IterationKind.ForOf -> "forOfIter"
-                | _ -> failwith "unreachable"
-            let helperCall = HL.JsCall(HL.Var(id helperName), [lowerExpr ctx sourceExpr])
-            let loopValueExpr = HL.JsPropGetDyn(HL.Var itemsTmp, HL.Var idxTmp)
             let loopExpr =
                 HL.Let(
                     [itemsTmp],
-                    helperCall,
+                    builtin "obj_keys_enum_proto" [lowerExpr ctx sourceExpr],
                     HL.Let(
                         [lenTmp],
                         HL.JsPropGet(HL.Var itemsTmp, "length"),
@@ -918,18 +926,94 @@ and private lowerLoopExpr (ctx: LowerCtx) (labelName: string option) kind init c
                                     HL.IfJsBool(
                                         HL.JsOp(Js.IR.Types.JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
                                         HL.seqList [
-                                            HL.Set(valueTmp, loopValueExpr)
-                                            lowerAssignTargetValue ctx loopTarget (HL.Var valueTmp)
-                                            bodyExpr
+                                            HL.Set(valueTmp, HL.JsPropGetDyn(HL.Var itemsTmp, HL.Var idxTmp))
                                             HL.Set(idxTmp, HL.JsOp(Js.IR.Types.JsAdd, [HL.Var idxTmp; one]))
+                                            lowerAssignTargetValue ctx loopTarget (HL.Var valueTmp)
+                                            iteration ()
                                             HL.Continue 0
                                         ],
                                         HL.Break(0, [])))))))
-            match declaredLoopNameOpt with
-            | Some name -> HL.Let([id name], HL.Lit HL.LUndefined, loopExpr)
-            | None -> loopExpr
+            declareLoopName loopExpr
+        | IterationKind.ForOf, Some loopTarget, Some sourceExpr ->
+            lowerForOf ctx labels loopTarget sourceExpr body |> declareLoopName
         | _ ->
             unsupported "loops are not yet supported in JsIR->HL: kind=%A init=%A cond=%A step=%A bodyLen=%d" kind init cond step body.Length
+
+/// `for (target of source) body`, on the runtime's lazy iteration protocol - the same
+/// three intrinsics the baseline tier calls (compiler/QuoteLang/ForOfRuntime.fs),
+/// read from their runtime-context slots:
+///
+///     record = forofOpen(source)            // an array, or an iterator record
+///     block {                               // BreakFrame: where `break` lands
+///         completion scope {
+///             loop {
+///                 value = forofNext(record, index)
+///                 if value is the done sentinel: leave normally
+///                 index++; target = value
+///                 block { body }            // ContinueFrame
+///             }
+///         } finalizer {
+///             if the completion is not normal: forofClose(record, isThrow)
+///         }
+///     }
+///
+/// The loop is the protected region of a completion scope whose finalizer is the
+/// iterator close, so closing on `break`, `return`, an outer `continue` and a throw
+/// is the same mechanism as `finally` and composes with it. Exhaustion is the only
+/// normal completion and does not close. For a throw completion whatever `return()`
+/// does or throws is discarded and the original exception continues.
+and private lowerForOf (ctx: LowerCtx) (labels: string list) (loopTarget: Expr) (sourceExpr: Expr) (body: Stmt list) =
+    let one = HL.Const((1L <<< 3) ||| 1L)
+    let recordTmp = fresh "forofRecord"
+    let idxTmp = fresh "forofIdx"
+    let valueTmp = fresh "forofValue"
+    let doneTmp = fresh "forofDone"
+    let intrinsic slot args =
+        builtin "fn_apply" [runtimeContextSlotValue slot; HL.Lit HL.LUndefined; HL.JsNewArray args]
+    let outerCtx = { ctx with Frames = BreakFrame(labels, true) :: ctx.Frames }
+    let protectedLoop (regionCtx: LowerCtx) =
+        // HL.Loop is a frame of its own that no JS statement targets by itself: the
+        // loop is left through the gate (exhaustion) or through the outer BreakFrame.
+        let loopCtx = { regionCtx with Frames = BreakFrame([], false) :: regionCtx.Frames }
+        let bodyCtx = { loopCtx with Frames = ContinueFrame labels :: loopCtx.Frames; InLoopBody = true }
+        HL.Loop(
+            HL.seqList [
+                HL.Set(valueTmp, intrinsic IterationSlots.forofNext [HL.Var recordTmp; HL.Var idxTmp])
+                HL.IfJsBool(
+                    HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var valueTmp; HL.Var doneTmp]),
+                    // Exhausted: leave the gate with the completion still normal.
+                    HL.Break(1, []),
+                    HL.Lit HL.LUndefined)
+                HL.Set(idxTmp, HL.JsOp(Js.IR.Types.JsAdd, [HL.Var idxTmp; one]))
+                lowerAssignTargetValue loopCtx loopTarget (HL.Var valueTmp)
+                HL.Block(HL.Seq(lowerStmtListNested bodyCtx body, HL.Lit HL.LUndefined))
+                HL.Continue 0
+            ])
+    let close (scope: CompletionScope) =
+        let closeExn = fresh "forofCloseExn"
+        HL.IfRawBool(
+            completionKindIs scope completionNormal,
+            HL.Lit HL.LUndefined,
+            HL.IfRawBool(
+                completionKindIs scope completionThrow,
+                HL.Try(
+                    HL.Seq(intrinsic IterationSlots.forofClose [HL.Var recordTmp; HL.Lit(HL.LInt Js.Value.Tagged.Tag.True)], HL.Lit HL.LUndefined),
+                    [0, [closeExn], HL.Lit HL.LUndefined],
+                    None),
+                HL.Seq(intrinsic IterationSlots.forofClose [HL.Var recordTmp; HL.Lit(HL.LInt Js.Value.Tagged.Tag.False)], HL.Lit HL.LUndefined)))
+    HL.Let(
+        [recordTmp],
+        intrinsic IterationSlots.forofOpen [lowerExpr ctx sourceExpr],
+        HL.Let(
+            [idxTmp],
+            HL.Const((0L <<< 3) ||| 1L),
+            HL.Let(
+                [valueTmp],
+                HL.Lit HL.LUndefined,
+                HL.Let(
+                    [doneTmp],
+                    runtimeContextSlotValue IterationSlots.forofDone,
+                    HL.Block(HL.Seq(lowerCompletionScope outerCtx protectedLoop close, HL.Lit HL.LUndefined))))))
 
 and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
     match stmt with
@@ -948,46 +1032,47 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
         |> List.fold (fun body decl ->
             let valueExpr = decl.Value |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
             if isLexical ctx decl.Name then
+                // The binding itself was made at function entry (see lowerFuncDef).
                 FrameState.preseed (id decl.Name) (decl.FrameOrigin |> Option.defaultValue (FrameState.FrameLocal decl.Name))
-                HL.Let([id decl.Name], valueExpr, body)
+                match decl.Value, decl.Kind with
+                | None, Var -> body
+                | _, (Let | Const) when ctx.InLoopBody && isCell ctx decl.Name ->
+                    // A block-scoped binding shared with a closure, declared in a loop
+                    // body: each iteration's closures get their own cell.
+                    bindLocal ctx decl.Name valueExpr body
+                | _ -> HL.Seq(writeLocal ctx decl.Name valueExpr, body)
             else
                 HL.Seq(HL.JsPropSet(globalThis (), decl.Name, valueExpr), body)) rest
     | SFunctionDecl(name, fn) ->
         if isLexical ctx name then
             FrameState.preseed (id name) (FrameState.FrameLocal name)
-            HL.Let([id name], lowerFuncDef ctx fn, rest)
+            HL.Seq(writeLocal ctx name (lowerFuncDef ctx fn), rest)
         else
             HL.Seq(HL.JsPropSet(globalThis (), name, lowerFuncDef ctx fn), rest)
     | SReturn value ->
-        match value with
-        | Some expr -> lowerReturnExpr ctx expr
-        | None -> lowerReturnValue ctx (HL.Lit HL.LUndefined)
+        let valueExpr = value |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
+        lowerExit ctx (ExitReturn valueExpr)
     | SThrow expr ->
         HL.Throw(0, [lowerExpr ctx expr])
     | SIf(cond, thn, els) ->
         HL.Seq(HL.IfJsTruthy(lowerExpr ctx cond, lowerStmtListNested ctx thn, els |> Option.map (lowerStmtListNested ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)), rest)
-    | SBreak None ->
-        HL.Seq(HL.Break(0, []), rest)
-    | SBreak(Some label) ->
-        match ctx.Labels |> Map.tryFind label with
-        | Some target -> HL.Seq(HL.Break(target.BreakDepth, []), rest)
-        | None -> unsupported "unknown labeled break target in JsIR->HL: %s" label
-    | SContinue None ->
-        HL.Seq(HL.Continue 0, rest)
-    | SContinue(Some label) ->
-        match ctx.Labels |> Map.tryFind label |> Option.bind (fun target -> target.ContinueDepth) with
-        | Some depth -> HL.Seq(HL.Continue depth, rest)
-        | None -> unsupported "unknown labeled continue target in JsIR->HL: %s" label
-    | SLabel(name, [SLoop(kind, init, cond, step, body)]) ->
-        let labelCtx =
-            enterBreakable ctx
-            |> bindLabel name { BreakDepth = 0; ContinueDepth = None }
-        HL.Seq(HL.Block(lowerLoopExpr labelCtx (Some name) kind init cond step body), rest)
-    | SLabel(name, body) ->
-        let labelCtx =
-            enterBreakable ctx
-            |> bindLabel name { BreakDepth = 0; ContinueDepth = None }
-        HL.Seq(HL.Block(lowerStmtListNested labelCtx body), rest)
+    | SBreak _
+    | SContinue _ ->
+        HL.Seq(lowerExit ctx (ExitJump stmt), rest)
+    | SLabel _ ->
+        // `a: b: for (...)`: every label in front of a loop names that loop, for
+        // `break` and `continue` alike. A label on anything else names a block that
+        // only a labeled `break` leaves.
+        let rec peel labels = function
+            | SLabel(name, [inner]) -> peel (name :: labels) inner
+            | SLabel(name, body) -> name :: labels, SBlock body
+            | other -> labels, other
+        match peel [] stmt with
+        | labels, SLoop(kind, init, cond, step, body) ->
+            HL.Seq(lowerLoopExpr ctx labels kind init cond step body, rest)
+        | labels, labeled ->
+            let labelCtx = { ctx with Frames = BreakFrame(labels, false) :: ctx.Frames }
+            HL.Seq(HL.Block(HL.Seq(lowerStmtInto labelCtx labeled (HL.Lit HL.LUndefined), HL.Lit HL.LUndefined)), rest)
     | STry(body, catchClause, finallyBody) ->
         lowerTryStmt ctx body catchClause finallyBody rest
     | SSwitch(expr, cases) ->
@@ -1019,10 +1104,10 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
                     HL.Lit HL.LUndefined) ]
             | None -> []
         let bodyExec =
-            let switchCtx = enterBreakable ctx
+            let switchCtx = { ctx with Frames = BreakFrame([], true) :: ctx.Frames }
             cases
             |> List.mapi (fun i case ->
-                let caseBody = case.Body |> List.map (fun stmt -> lowerStmtInto switchCtx stmt (HL.Lit HL.LUndefined)) |> HL.seqList
+                let caseBody = HL.Seq(lowerStmtListNested switchCtx case.Body, HL.Lit HL.LUndefined)
                 [ HL.IfRawBool(
                     HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Le), [HL.Var matchIdx; HL.Const(int64 i <<< 1 ||| 1L)]),
                     caseBody,
@@ -1038,7 +1123,7 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
                     HL.Block(HL.seqList (idxChecks @ defaultFallback @ bodyExec))))
         HL.Seq(switchExpr, rest)
     | SLoop(kind, init, cond, step, body) ->
-        HL.Seq(lowerLoopExpr ctx None kind init cond step body, rest)
+        HL.Seq(lowerLoopExpr ctx [] kind init cond step body, rest)
     | SWith(scopeExpr, body) ->
         let withObj = fresh "withObj"
         let withCtx = { ctx with WithScopes = withObj :: ctx.WithScopes }
@@ -1184,7 +1269,6 @@ and private collectDeclaredNames (stmts: Stmt list) =
 
 let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.Module =
     tmpCounter <- 0
-    seedSyntheticFuncIds program
     // JsIR name reads are already lowered as live globalThis property reads
     // unless the name is lexical. There is no managed-global constant map
     // here, so AllowGlobalConstFold has no equivalent site.
@@ -1201,8 +1285,11 @@ let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.
         emptyCtx with
             MutableLocals = collectMutableLocals program.Body
             ScopeNames = topScope
+            // Program-scope declarations are globals; the only lexical names here are
+            // catch parameters, shared with a nested function exactly like a local.
+            CellNames = Set.remove "this" (Set.remove "globalThis" (capturedNames program.Body))
     }
-    let mainBody = lowerStmtListWithTopLevelReturn ctx program.Body
+    let mainBody = lowerStmtListWithTopLevelReturn ctx (hoistFunctionDeclarations program.Body)
     { HL.Main =
         HL.Let([id "globalThis"], globalThis (),
             HL.Let([id "this"], globalThis (), mainBody)) }
