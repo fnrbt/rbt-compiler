@@ -388,9 +388,9 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()
     Js.Runtime.Context.initConsoleOutput()
     Js.Runtime.Context.initRegexScratch()
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBaseAddr) (int64 Rbt.Unicode.UcdJit.baseAddr)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdCoreOff) (int64 Rbt.Unicode.UcdJit.coreOffset)
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.UcdBprpOff) (int64 Rbt.Unicode.UcdJit.bprpOffset)
     Js.Runtime.Roots.publishNativeRootTableToContext()
 
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.

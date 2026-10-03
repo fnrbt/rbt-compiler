@@ -10474,9 +10474,9 @@ let initHeapState () =
     Js.Runtime.Context.initConsoleOutput()
     Js.Runtime.Context.initRegexScratch()
     // Pin UCD trie data and store pointer in context for JIT regex unicode support
-    writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
-    writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
-    writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
+    writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Rbt.Unicode.UcdJit.baseAddr)
+    writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Rbt.Unicode.UcdJit.coreOffset)
+    writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Rbt.Unicode.UcdJit.bprpOffset)
     writeCtx64 (int ContextOffsets.RangeErrorValue) 0L
     Js.Runtime.Roots.publishNativeRootTableToContext()
 
@@ -10506,9 +10506,9 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     Js.Runtime.Gc.initGcFields heapBase heap.SpaceSize (heap.OldGenBase()) (heap.OldGenEnd())
     Js.Runtime.Context.initConsoleOutput()
     Js.Runtime.Context.initRegexScratch()
-    writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Unicode.UcdJit.baseAddr)
-    writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Unicode.UcdJit.coreOffset)
-    writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Unicode.UcdJit.bprpOffset)
+    writeCtx64 (int ContextOffsets.UcdBaseAddr) (int64 Rbt.Unicode.UcdJit.baseAddr)
+    writeCtx64 (int ContextOffsets.UcdCoreOff) (int64 Rbt.Unicode.UcdJit.coreOffset)
+    writeCtx64 (int ContextOffsets.UcdBprpOff) (int64 Rbt.Unicode.UcdJit.bprpOffset)
     writeCtx64 (int ContextOffsets.RangeErrorValue) 0L
     Js.Runtime.Roots.publishNativeRootTableToContext()
 
