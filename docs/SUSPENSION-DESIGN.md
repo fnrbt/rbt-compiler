@@ -1,0 +1,172 @@
+# Unified suspension: one baseline-native mechanism for await / yield / yield*
+
+Status: design, 2026-10-03. Owner decision: replace the await-OSR machinery
+(slice + recompile through CPS + frame-origin classification) and the
+shape-matched generator rewrite with ONE suspend/resume mechanism in the baseline
+tier. Derived from a read-only study of the code; nothing here has been built yet.
+Line numbers are `js/Compile/BaselineV4.fs` at commit dc7caec4 unless a file is named.
+This supersedes `docs/OSR-CANONICAL-CONTRACT.md` once stage S5 lands.
+
+## Why
+
+- Await today: on emitting an await site, the installer slices the whole program's
+  JsIR syntactically, recompiles the slice through the CPS pipeline, and has baseline
+  build a closure by classifying each CPS capture as one of 21 `FrameSlotOrigin`
+  kinds. ~6.5-7k live lines; none of its enumerations is provably complete; four of
+  the seven July fixes were "one more shape" repairs.
+- Generators today: only a flat list of `yield` statements and one exact try/catch
+  shape compile (`JsIRToHL.fs` ~212-333). Anything else fails the whole script. Sent
+  values are ignored.
+- Also wrong today, and blocking: baseline `finally` only runs for a `return` that is
+  a direct child of the `try` body (11237-11251) - nested `return`, `break`,
+  `continue` and a throw inside `catch` skip it. `for...of` is eager (materialises an
+  array via `forOfIter`, 11157-11193), so infinite generators hang and `break` never
+  calls `return()`. No async generators or `for await` exist at any layer.
+
+## Ground truth: the BaselineV4 frame
+
+- Registers: R12 alloc pointer, R13 value-stack pointer, R14 context/heap base.
+  Prologue `push rbp; mov rbp,rsp; push r12-r15; sub rsp,frameBytes` (10484-10493).
+- Caller-pushed: `[rbp+16]` this, `[rbp+24]` argc, `[rbp+32]` callee closure,
+  `[rbp+40+8i]` arg i. Fixed slots: `[rbp-40]` env, `[rbp-48]` value-stack base,
+  `[rbp-56]`/`[rbp-64]` local-root table pointer and count.
+- Locals/temps: 8-byte slots by name (`localDisp`); rooted slots recorded by
+  `localRootDisp`, table patched at end of compile. Unrooted: `$b4$callerFt` and the
+  for-in/of index/length temps (smis).
+- Eval stack: starts at post-reserve RSP, grows upward; TOS/NOS may be cached in
+  RAX/RDX. Words are RSP-neutral.
+- Captured mutables are not boxes: each activation has one env object with a parent link.
+- Handlers: a 64-byte record on the native stack below the value-stack base, linked
+  through `ctx.ExceptionHandlerChain` (9910-9930). Depth tracked statically in
+  `ActiveExceptionHandlers`; jumps pop to the target's depth.
+- GC: no stack maps. Every call-out pushes a root frame holding the live eval slots,
+  env and each local-root slot, linked via `ctx.GcRootSpillBase`, and copies them back
+  afterwards (1131-1269). All values are 32-bit.
+- Code addresses: functions are addressed by FuncTable index; lazy bodies are stubs
+  that compile on first call and patch the slot. A resume point can be a FuncTable
+  index plus a per-function site index - no raw address on the heap.
+
+## The mechanism
+
+A suspendable function is any `FuncDef` with `Kind <> Ordinary`. It compiles to one
+code blob with two FuncTable entries.
+
+- Normal entry: existing prologue and parameter binding, then suspension site 0, then
+  return `coro_start(act, kind)`. The body never runs in this frame.
+- Resume entry: entered by an ordinary `fn_apply(act.resumeFn, act.thisVal, [act])`.
+  Same prologue minus parameter binding / `this` substitution; bounds-checks
+  `act.state` and jumps through a rip-relative table to the per-site resume stub.
+
+Activation object (internal, never page-reachable, an ordinary traced heap object;
+slot indices in one layout module shared by BaselineV4 and the runtime):
+
+| Field | Meaning |
+|---|---|
+| `resumeFn` | function object over the resume FuncTable index |
+| `thisVal` | `[rbp+16]` |
+| `state` | `k >= 0` suspended at site k (0 = suspendedStart), `-1` executing, `-2` completed |
+| `suspendKind` | Start, Yield, YieldDelegate, Await |
+| `frame` | fresh array per suspend: `[evalCount, eval..., env, localRoot...]` |
+| `resumeMode`, `resumeValue` | Next / Throw / Return and the payload |
+| driver slots | promise, delegate iterator, async-generator queue |
+
+Suspend at site k: flush the stack cache, pop the operand; call the generic
+`b4_save_frame` word, which copies exactly what `emitPushValueStackRootFrame` copies
+(the save set IS the GC root set, so no per-site metadata); pop active handlers; return
+the operand through the normal epilogue.
+
+Resume stub k: reset R13; re-push one handler record per enclosing `try`, outermost
+first; call `b4_restore_frame`; deliver - Next pushes `resumeValue`; Throw pushes it
+and calls the throw word (so the re-pushed chain runs catch/finally); Return emits the
+same return-completion code as `SReturn` at that position. Mid-expression operands
+(`f(a, await b, c)`, `x + (yield y)`) are just eval slots, saved and restored verbatim.
+
+Completion: `return v` just returns v. The resume entry sets `state = -1`; if it is
+still `-1` when the protected call returns, the driver marks the activation completed.
+The compiler emits no async- or generator-specific completion code.
+
+Required baseline changes: completion-record `finally` (one emitted copy of each
+finally body, `kind`/`value` temps, post-finally dispatch; the catch body protected by
+a handler targeting the same finally); force `materializeRestParameter` in suspendable
+functions; root the for-in/of index/length temps.
+
+Invariants (assert them):
+- I1: at every `STry` emit and statement boundary, R13 = `[rbp-48]`.
+- I2: at suspend, `StackCacheDepth = 0` and RSP = base - 64 * `ActiveExceptionHandlers`.
+- I3: in a suspendable function every `Locals` entry except `$b4$callerFt` is rooted.
+- I4: resume entry sees `0 <= state < siteCount`, else trap.
+- I5: after restore, `(R13 - base)/8 = frame[0]`, handler chain head lies in this frame.
+- I6: `RestFrameReadNames` is empty for suspendable functions.
+- I7: an activation is only ever entered by the runtime driver.
+
+## Semantics on top (runtime only)
+
+New `compiler/QuoteLang/CoroutineRuntime.fs`. Intrinsics are registered by address
+and called via `getBuiltinAddr`, never through page-visible globals; add context slots
+for %PromisePrototype% and %GeneratorPrototype%.
+
+- `coro_resume(act, mode, value)`: TypeError if `state = -1`; writes mode/value;
+  protected call of `resumeFn`; on exception marks completed and rethrows.
+- Generators: `coro_start` creates the generator object and stores `act` in a hidden
+  slot. `next(v)` / `return(v)` / `throw(e)` per spec state machine; the value sent to
+  the first `next` is dropped.
+- `yield*`: `coro_delegate_begin` (internal @@iterator lookup) and
+  `coro_delegate_step` forwarding next/throw/return; the site suspends as
+  YieldDelegate with raw delivery.
+- Async functions: `coro_start` makes the promise from the internal prototype slot and
+  calls `async_step`. `async_step` resumes; on exception rejects; if suspended with
+  kind Await, subscribes `act` to PromiseResolve(operand) through the existing reaction
+  path; if completed, resolves.
+- Async generators: `FuncKind.AsyncGenerator`; spec request queue in the runtime.
+- `for...of`: intrinsics `forof_open` / `forof_next` / `forof_close`; keep the indexed
+  loop when `open` returns an array, otherwise iterate lazily with close on abrupt exit.
+- `for await`: JsIR desugar over `forawait_open` plus `EAwait`.
+
+## Stages (each leaves the tree green and is one commit)
+
+| Stage | What | Proof |
+|---|---|---|
+| S0 | `--suspend-conformance-test` gate, ~120 cases, with expected-fail marking (an xfail that unexpectedly passes fails the gate); cases that would hang are skipped | gate runs; engine untouched |
+| S1 | Completion-record `finally` in baseline | S0 finally cases flip; all other gates unchanged |
+| S2 | Activation object + generators (`yield`, next/return/throw); route generator scripts to baseline; invariants I1-I6 | S0 generator cases, again under forced GC and stack check |
+| S3 | `yield*` and lazy `for...of` | S0 delegation / for-of cases |
+| S4 | Await on activations behind `JS_SUSPEND=activation|osr` (default osr); differential runs | activation passes everything osr passes |
+| S5 | Flip default; delete slicer, installer, origin propagation, Linearity await-resume passes, old gates (~6-7k lines) | full `--test` at baseline; FCS sweep 0 WRONG |
+| S6 | Async generators and `for await` | new S0 cases |
+| S7 | Delete the dead yield (and, per Q1, await) vocabulary from the IRs | all gates |
+
+S0 and S1 are independent. S6 may precede S5.
+
+## What it deletes (after S5/S7)
+
+Generator rewrite in `JsIRToHL.fs` (~200); forced-CPS check in `Compile.fs` (~90);
+slicer and installer `Compile.fs` 3728-4343 (~615); syntax scaffold and promise-stub
+desugar (~665); baseline OSR glue (~370); `BaselineOsr.fs` and `JsIRFrameState.fs`
+(~1,030); JsIR slicing helpers (~150); settle/continuation builtins (~350);
+Linearity await-resume and repair passes (~1,700-2,300); origin propagation through
+`FrameState.fs` / CpsEmit / SSA / CoreToCFG / ClosureConvert (~500); Linearity/OSR unit
+tests and the two await-OSR gates (~2,000); the yield vocabulary (~60 match arms); and
+conditionally the await vocabulary (~300-400).
+
+Runtime builtins need no CPS await: the "prelude" is F# quotations with no await or
+yield. The only remaining client of CPS await is JS compiled by the HL tier when
+baseline is off.
+
+## Open questions
+
+- Q1. Route every script containing a suspendable function to baseline regardless of
+  tier selection? (Recommended; it lets the CPS await vocabulary be deleted.) First
+  confirm which tier the `--jsruntime-test` helper uses.
+- Q2. Write barrier: baseline env-slot stores have none. Plan is a fresh frame array
+  per suspend plus one store through the existing `arr_set` builtin; must be confirmed
+  against the collector.
+- Q3. Async functions pay a save/restore at entry even if they never await. Accept for
+  uniformity; optimise only if measured.
+- Q4. Await always takes a microtask turn, even for settled promises (spec-correct).
+  Tests encoding synchronous continuation get fixed, not accommodated.
+- Q5. Await of non-engine thenables: `promiseResolve` only recognises engine promises;
+  fix in S4.
+- Q6. Deep `yield*` chains use native stack proportional to depth per `next()`. Accept.
+- Q7. Baseline appears to have no `arguments` object; if one is added it must be
+  materialised at site 0 like rest.
+- Q8. Top-level await and modules are out of scope.
