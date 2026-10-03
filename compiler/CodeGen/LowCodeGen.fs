@@ -88,6 +88,9 @@ type private GcStackMap = {
     SlotCount: int
     BitmapWords: uint64 array
     RootSlotCount: int
+    /// The function reads its caller-pushed JS argument area (`LetJsArgsBase`), so
+    /// every root frame it pushes is preceded by an argument-area frame.
+    ArgsArea: bool
 }
 
 type private ExprReferenceComparer() =
@@ -132,6 +135,16 @@ type AllocCtx = {
     IsMainEntry: bool
     /// Track which caller-saved registers have been allocated (avoids O(n) scan of VRegLoc)
     AllocatedCallerSaved: System.Collections.Generic.HashSet<Reg>
+    /// The function reads the caller-pushed JS argument area at run time
+    /// (`LetJsArgsBase`: variadic runtime functions). Its declared parameters are
+    /// copied into rooted vregs by the prologue like everyone's, but the rest of the
+    /// area is re-read from the stack whenever the body asks, so the area itself has
+    /// to be a GC root for as long as the function can reach a safepoint: every root
+    /// frame this function pushes is preceded by an argument-area frame, which the
+    /// collector updates in place. The invariant on both tiers: the caller pushes
+    /// copies and keeps nothing alive for the callee; a callee roots whatever it
+    /// reads after its first safepoint in its own frame.
+    JsArgsAreaRoot: bool
     mutable GcStackMapCount: int
     mutable GcStackMapRootSlots: int
     mutable GcStackMapBitmapWords: int
@@ -1074,7 +1087,8 @@ let private buildGcStackMap (ctx: AllocCtx) (liveRoots: VReg array) =
           BaseOffset = 0
           SlotCount = 0
           BitmapWords = [||]
-          RootSlotCount = 0 }
+          RootSlotCount = 0
+          ArgsArea = ctx.JsArgsAreaRoot }
     else
         let baseOffset = rootOffsets |> Array.max
         let minOffset = rootOffsets |> Array.min
@@ -1097,7 +1111,8 @@ let private buildGcStackMap (ctx: AllocCtx) (liveRoots: VReg array) =
           BaseOffset = baseOffset
           SlotCount = slotCount
           BitmapWords = bitmapWords
-          RootSlotCount = rootOffsets.Length }
+          RootSlotCount = rootOffsets.Length
+          ArgsArea = ctx.JsArgsAreaRoot }
 
 let private formatRootMapDetails (ctx: AllocCtx) (liveRoots: VReg array) =
     let fmtLoc = function
@@ -1118,9 +1133,20 @@ let private formatRootMapDetails (ctx: AllocCtx) (liveRoots: VReg array) =
 
 let private gcBitmapFrameHeaderBytes = 48
 
-let private gcBitmapFrameBytes (map: GcStackMap) =
+/// Argument-area root frame: `[0] prev  [8] -2  [16] framePtr  [24] argument count`.
+/// It tells the collector that the JS frame at `framePtr` re-reads what its caller
+/// pushed - `this` at Frame.thisSlot and `argument count` values from
+/// Frame.argSlot 0 upwards - and has it update those slots in place (gc_collect_minor,
+/// root-frame kind -2). 32 bytes, so it does not change stack alignment.
+let private gcArgsAreaFrameBytes = 32
+
+let private gcBitmapOnlyFrameBytes (map: GcStackMap) =
     if map.RootSlotCount = 0 then 0
     else gcBitmapFrameHeaderBytes + map.BitmapWords.Length * 8
+
+/// Bytes of root frames pushed at a safepoint with this map.
+let private gcBitmapFrameBytes (map: GcStackMap) =
+    gcBitmapOnlyFrameBytes map + (if map.ArgsArea then gcArgsAreaFrameBytes else 0)
 
 let private storeRootHomes (map: GcStackMap) =
     map.RootHomes
@@ -1145,12 +1171,31 @@ let private reloadRootHomes (map: GcStackMap) =
     |> Array.toList
     |> seqList
 
+let private pushGcArgsAreaRootFrame : S =
+    seqList [
+        Frame.loadArgCount Reg.RDX
+        Instr(X64.push Reg.RDX)
+        Instr(X64.push framePtr)
+        pushImm64Best -2L
+        loadContextField Reg.RDX Context.GcRootSpillBase
+        Instr(X64.push Reg.RDX)
+        Instr(X64.movRegReg Reg.RDX Reg.RSP)
+        storeContextField Context.GcRootSpillBase Reg.RDX
+    ]
+
+let private popGcArgsAreaRootFrame : S =
+    seqList [
+        Instr(movRegMem Reg.RDX Reg.RSP)
+        storeContextField Context.GcRootSpillBase Reg.RDX
+        Instr(X64.addImmBest Reg.RSP gcArgsAreaFrameBytes)
+    ]
+
 let private pushGcBitmapRootFrame (map: GcStackMap) =
-    let frameBytes = gcBitmapFrameBytes map
-    if frameBytes = 0 then
-        Nil
-    else
-        seqList [
+    let frameBytes = gcBitmapOnlyFrameBytes map
+    seqList [
+        // The argument-area frame goes first (deeper), the bitmap frame links to it.
+        if map.ArgsArea then yield pushGcArgsAreaRootFrame
+        if frameBytes <> 0 then
             // Build the exact-root bitmap frame with pushes in reverse layout
             // order. The GC still sees the same 64-bit fields at [rsp+offset],
             // but hot safepoint code avoids a large sub+store header sequence.
@@ -1167,20 +1212,20 @@ let private pushGcBitmapRootFrame (map: GcStackMap) =
             yield storeContextField Context.GcRootSpillBase Reg.RDX
             // Bitmap frames carry their root count in the frame header sentinel.
             // Keep GcRootSpillCount as legacy/baseline compatibility state.
-        ]
+    ]
 
 let private popGcBitmapRootFrame (map: GcStackMap) =
-    let frameBytes = gcBitmapFrameBytes map
-    if frameBytes = 0 then
-        Nil
-    else
-        seqList [
-            Instr(movRegMem Reg.RDX Reg.RSP)
-            storeContextField Context.GcRootSpillBase Reg.RDX
-            Instr(X64.addImmBest Reg.RSP frameBytes)
-            Instr(X64.xorRegReg Reg.RDX Reg.RDX)
-            storeContextField Context.GcRootSpillCount Reg.RDX
-        ]
+    let frameBytes = gcBitmapOnlyFrameBytes map
+    seqList [
+        if frameBytes <> 0 then
+            yield Instr(movRegMem Reg.RDX Reg.RSP)
+            yield storeContextField Context.GcRootSpillBase Reg.RDX
+            yield Instr(X64.addImmBest Reg.RSP frameBytes)
+        if map.ArgsArea then yield popGcArgsAreaRootFrame
+        if frameBytes <> 0 || map.ArgsArea then
+            yield Instr(X64.xorRegReg Reg.RDX Reg.RDX)
+            yield storeContextField Context.GcRootSpillCount Reg.RDX
+    ]
 
 let private consumeAllocSafepointStackMap (ctx: AllocCtx) (kind: string) =
     let liveRoots =
@@ -1879,6 +1924,36 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
     | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
         Set.empty
 
+/// True if the body reads the caller-pushed JS argument area (see AllocCtx.JsArgsAreaRoot).
+let private exprReadsJsArgsArea (expr: Expr) : bool =
+    let mutable found = false
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    while not found && work.Count > 0 do
+        match work.Pop() with
+        | LetJsArgsBase _ -> found <- true
+        | Label(_, body) -> work.Push body
+        | MultiLabel blocks -> for (_, _, body) in blocks do work.Push body
+        | CaseJsBool(_, thn, els)
+        | CaseRawBool(_, thn, els) -> work.Push thn; work.Push els
+        | Loop(_, _, _, body, after) -> work.Push body; work.Push after
+        | PushCatchFrame(_, _, body, afterBody) -> work.Push body; work.Push afterBody
+        | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
+        | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
+        | LetAllocPtr(_, b) | SetAllocPtr(_, b)
+        | LetJsArgCount(_, b)
+        | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
+        | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
+        | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
+        | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
+        | LetJsNewObject(_, _, b)
+        | LetICGet(_, _, _, _, b)
+        | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
+        | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
+        | PushCatch(_, b) | PopCatch(b) | LetFuncAddr(_, _, b) -> work.Push b
+        | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ -> ()
+    found
+
 let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
     let counts = System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal)
     let add name =
@@ -2345,7 +2420,7 @@ let private tryBuildCallRootFrame (ctx: AllocCtx) (maySafepoint: bool) (kind: st
                 currentCompileFuncName
                 kind
                 (formatRootMapDetails ctx liveRoots)
-        if map.RootSlotCount = 0 then None else Some map
+        if map.RootSlotCount = 0 && not map.ArgsArea then None else Some map
     else
         None
 
@@ -8478,6 +8553,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         InitialStackOffset = initialStackOffset
         ExnChainSlot = exnChainSlot
         IsMainEntry = false
+        JsArgsAreaRoot = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
@@ -8732,6 +8808,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 InitialStackOffset = initialStackOffset
                 ExnChainSlot = exnChainSlot
                 IsMainEntry = false
+                JsArgsAreaRoot = not (usesDirectCallAbi jsCallConvention func) && exprReadsJsArgsArea func.Body
                 AllocatedCallerSaved = System.Collections.Generic.HashSet()
                 GcStackMapCount = 0
                 GcStackMapRootSlots = 0
@@ -8810,6 +8887,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         InitialStackOffset = mainInitialStackOffset2
         ExnChainSlot = mainExnChainSlot2
         IsMainEntry = true
+        JsArgsAreaRoot = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
@@ -10757,6 +10835,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             InitialStackOffset = initialStackOffset
             ExnChainSlot = exnChainSlot
             IsMainEntry = false
+            JsArgsAreaRoot = not (usesDirectRegCallAbi directRegCallAbiFunctions func) && not (usesDirectCallAbi jsCallConvention func) && exprReadsJsArgsArea func.Body
             AllocatedCallerSaved = System.Collections.Generic.HashSet()
             GcStackMapCount = 0
             GcStackMapRootSlots = 0
@@ -10896,6 +10975,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         InitialStackOffset = mainInitialStackOffset
         ExnChainSlot = mainExnChainSlot
         IsMainEntry = true
+        JsArgsAreaRoot = false
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0

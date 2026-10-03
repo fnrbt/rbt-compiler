@@ -2543,7 +2543,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             HL.Let(
                 [argsBaseId],
                 jsBuiltin "js_args_base" [],
-                HL.Load(W64, HL.Op(IAdd W64, [HL.Var argsBaseId; byteOffset])))
+                // An argument is a JS value: W32, so the local it is bound to is a
+                // GC root (a W64 load is raw bits to the backend). The slot is read
+                // from the caller-pushed area each time; that area is kept current
+                // by the argument-area root frame the backend pushes at every
+                // safepoint of a function that uses js_args_base.
+                HL.Load(W32, HL.Op(IAdd W64, [HL.Var argsBaseId; byteOffset])))
         (HL.Let(
             [argcId],
             jsBuiltin "js_arg_count" [],

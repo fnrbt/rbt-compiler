@@ -459,6 +459,59 @@ let private builtinPerfEnabledAddr = builtinPerfAddr builtinPerfEnabledSlot
 /// Monotone minor-GC count (slot 163, incremented at gc_collect_minor entry).
 let gcMinorCount () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (163 * 8))
 
+// ---------------------------------------------------------------------------
+// General GC stress knob: JS_GC_STRESS=<bytes> (slot 167).
+//
+// The collector is a moving one - every collection relocates every live young
+// object - so a heap reference that is in no root set is a latent bug that only
+// shows when a collection happens to fall inside the window in which it is held.
+// With the default 512 MB nursery that is once per half gigabyte of allocation.
+// This knob shrinks the window between collections instead of changing any
+// allocation site: after each collection (and at each entry into JIT code) the
+// allocation limit `AllocEnd` is set to `AllocPtr + bytes - 1` instead of the end
+// of the semispace, so every allocation check - inline bump allocations on both
+// tiers, `allocPtr()` in runtime builtins, the baseline call words - takes its
+// slow path once `bytes` bytes have been allocated since the last collection.
+//
+//   JS_GC_STRESS=1      collect at every allocation check (slow: ms per collection)
+//   JS_GC_STRESS=4096   collect every 4 KB of allocation (suite-sized runs)
+//   unset / 0           off; AllocEnd is the end of the semispace
+//
+// The value is read once at startup and lives in a fixed slot the collector reads
+// at run time, so it works with any runtime snapshot. Different values move the
+// collections to different allocation sites; a sweep over a few values (1, 64,
+// 4096, a prime) is the cheap way to cover the sites of a given script.
+// An allocation site that cannot collect (no slow path) shows up under this knob
+// as a wrong result, not as a crash, which is the point.
+let gcStressIntervalSlot = 167
+do
+    match System.Environment.GetEnvironmentVariable("JS_GC_STRESS") with
+    | null | "" -> ()
+    | raw ->
+        match System.Int64.TryParse raw with
+        | true, bytes when bytes > 0L ->
+            Marshal.WriteInt64(builtinPerfBuf + nativeint (gcStressIntervalSlot * 8), bytes)
+        | true, 0L -> ()
+        | _ -> failwithf "Invalid JS_GC_STRESS value: %s (expected a byte count >= 0)" raw
+
+/// Bytes of allocation between forced collections; 0 when JS_GC_STRESS is off.
+let gcStressInterval () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcStressIntervalSlot * 8))
+
+/// Set the stress interval at run time (tests that need a collection inside a
+/// specific window without the environment variable). Takes effect at the next
+/// entry into JIT code and at every collection after that. Returns the old value.
+let setGcStressInterval (bytes: int64) : int64 =
+    let previous = gcStressInterval ()
+    Marshal.WriteInt64(builtinPerfBuf + nativeint (gcStressIntervalSlot * 8), max 0L bytes)
+    previous
+
+/// The allocation limit for a nursery whose bump pointer is `allocPtr` and whose
+/// semispace ends at `spaceEnd`: the end of the space, or the stress limit.
+let youngAllocLimit (allocPtr: nativeint) (spaceEnd: nativeint) : nativeint =
+    let stress = gcStressInterval ()
+    if stress > 0L && int64 allocPtr + stress - 1L < int64 spaceEnd then nativeint (int64 allocPtr + stress - 1L)
+    else spaceEnd
+
 // Stub-cache kill switch (slot 164): JS_STUB_CACHE_OFF=1 makes objStubProbe an
 // unconditional miss. Set once at module init; works with any snapshot because
 // the quotation reads the slot at runtime.
@@ -2718,6 +2771,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let domDropCap = Js.QuoteLang.DomRingLayout.DropRingCapacity
     let domDropWriteAddr = Js.QuoteLang.DomRingLayout.dropWriteAddr
     let gcCountAddr = builtinPerfAddr gcMinorCountSlot
+    let gcStressAddr = builtinPerfAddr gcStressIntervalSlot
     let quot = <@
         fun (_currentRbp: int64) (_currentRsp: int64) ->
             store64i gcCountAddr (load64i gcCountAddr + 1L) |> ignore
@@ -3089,6 +3143,17 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             mask <- mask <<< 1
                             bit <- bit + 1L
                         wi <- wi + 1L
+                elif rootCount = -2L then
+                    // Argument-area frame (LowCodeGen pushGcArgsAreaRootFrame, the
+                    // builtin adapters): the JS frame at frameRbp re-reads what its
+                    // caller pushed, so `this` and the arguments are updated in place.
+                    let frameRbp = load64i (rootFrame + 16L)
+                    let argCount = load64i (rootFrame + 24L)
+                    rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (frameRbp + 16L)
+                    let mutable ai = 0L
+                    while ai < argCount do
+                        rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (frameRbp + 32L + ai * 8L)
+                        ai <- ai + 1L
                 else
                     let mutable gri = 0L
                     while gri < rootCount do
@@ -3205,6 +3270,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let freePtr = load64i freePtrAddr
             store64i freePtrAddr freePtr |> ignore
             store64i (ctxAddr + allocPtrOffset) freePtr |> ignore
+            // JS_GC_STRESS: the next collection is `stress` bytes of allocation away.
+            let stress = load64i gcStressAddr
+            if stress > 0L && freePtr + stress - 1L < youngToEnd then
+                store64i (ctxAddr + allocEndOffset) (freePtr + stress - 1L) |> ignore
             freePtr - youngToBase
     @>
     defineBuiltin "gc_collect_minor" quot.Raw

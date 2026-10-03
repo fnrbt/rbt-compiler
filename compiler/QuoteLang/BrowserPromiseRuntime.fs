@@ -601,12 +601,18 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 let mutable i = 0L
                 while i < len do
-                    let index = i
-                    let item = JsHeap.arrayGetIndex values index
+                    // The closures below capture the element index. A captured variable
+                    // lives in a closure environment slot, which the collector traces, so
+                    // it must hold a JS value: a raw int64 such as 32 is indistinguishable
+                    // from a compressed heap reference and was rewritten to the address the
+                    // object at heap offset 32 moved to (the element then landed at index
+                    // 2320). Capture the tagged number; untag where it is used.
+                    let indexValue = JsHeap.int i
+                    let item = JsHeap.arrayGetIndex values i
                     if isPromise item then
                         let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
                             if not (controllerDone controller) then
-                                JsHeap.arraySet (controllerValues controller) index value |> ignore
+                                JsHeap.arraySet (controllerValues controller) (JsHeap.intValue indexValue) value |> ignore
                                 decrementRemaining controller |> ignore
                                 resolveControllerIfDone controller |> ignore
                             JsHeap.undefined()
@@ -618,7 +624,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                             (JsHeap.functionValue onRejected (JsHeap.nameLiteral "Promise.all.reject"))
                         |> ignore
                     else
-                        JsHeap.arraySet out index item |> ignore
+                        JsHeap.arraySet out i item |> ignore
                         decrementRemaining controller |> ignore
                     i <- i + 1L
                 resolveControllerIfDone controller |> ignore
@@ -661,14 +667,20 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 let mutable i = 0L
                 while i < len do
-                    let index = i
-                    let item = JsHeap.arrayGetIndex values index
+                    // The closures below capture the element index. A captured variable
+                    // lives in a closure environment slot, which the collector traces, so
+                    // it must hold a JS value: a raw int64 such as 32 is indistinguishable
+                    // from a compressed heap reference and was rewritten to the address the
+                    // object at heap offset 32 moved to (the element then landed at index
+                    // 2320). Capture the tagged number; untag where it is used.
+                    let indexValue = JsHeap.int i
+                    let item = JsHeap.arrayGetIndex values i
                     if isPromise item then
                         let onFulfilled (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
                             if not (controllerDone controller) then
                                 let settled =
                                     makeSettledResult (JsHeap.stringLiteral "fulfilled") (JsHeap.nameLiteral "value") value
-                                JsHeap.arraySet (controllerValues controller) index settled |> ignore
+                                JsHeap.arraySet (controllerValues controller) (JsHeap.intValue indexValue) settled |> ignore
                                 decrementRemaining controller |> ignore
                                 resolveControllerIfDone controller |> ignore
                             JsHeap.undefined()
@@ -676,7 +688,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                             if not (controllerDone controller) then
                                 let settled =
                                     makeSettledResult (JsHeap.stringLiteral "rejected") (JsHeap.nameLiteral "reason") reason
-                                JsHeap.arraySet (controllerValues controller) index settled |> ignore
+                                JsHeap.arraySet (controllerValues controller) (JsHeap.intValue indexValue) settled |> ignore
                                 decrementRemaining controller |> ignore
                                 resolveControllerIfDone controller |> ignore
                             JsHeap.undefined()
@@ -689,7 +701,7 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                         if not (controllerDone controller) then
                             let settled =
                                 makeSettledResult (JsHeap.stringLiteral "fulfilled") (JsHeap.nameLiteral "value") item
-                            JsHeap.arraySet (controllerValues controller) index settled |> ignore
+                            JsHeap.arraySet (controllerValues controller) (JsHeap.intValue indexValue) settled |> ignore
                             decrementRemaining controller |> ignore
                             resolveControllerIfDone controller |> ignore
                     i <- i + 1L

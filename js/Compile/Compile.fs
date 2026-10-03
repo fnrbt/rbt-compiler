@@ -8820,7 +8820,8 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     let heap = Js.Runtime.Heap.get()
     Js.Value.Tagged.initHeapBase heap.HeapBase
     writeCtx(int ContextOffsets.AllocPtr) (heap.FreePtr())
-    writeCtx(int ContextOffsets.AllocEnd) (heap.FromSpaceBase() + nativeint heap.SpaceSize)
+    writeCtx(int ContextOffsets.AllocEnd)
+        (Js.Runtime.Builtins.youngAllocLimit (heap.FreePtr()) (heap.FromSpaceBase() + nativeint heap.SpaceSize))
     writeCtx(int ContextOffsets.HeapBase) heap.HeapBase
 
     // Reset EntryRBP so the JIT entry prologue sets it to the CURRENT RBP.
