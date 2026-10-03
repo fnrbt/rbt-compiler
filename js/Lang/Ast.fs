@@ -62,6 +62,7 @@ and Expr =
     // Async/await
     | EAwait of Expr                     // await expr
     | EAsyncFunction of string option * string list * Stmt list  // async function name(params) { body }
+    | EAsyncArrowFunction of string list * Stmt list  // async (params) => { body } — `this` is the enclosing scope's
     // Generators
     | EYield of Expr                     // yield expr
     | EYieldStar of Expr                 // yield* expr
@@ -205,7 +206,8 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         Set.difference bodyVars (Set.ofList cleanParams)  // no "arguments" exclusion for arrows
     | EAwait expr -> exprFreeVars expr
-    | EAsyncFunction(_, parameters, body) ->
+    | EAsyncFunction(_, parameters, body)
+    | EAsyncArrowFunction(parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         Set.difference bodyVars (Set.ofList ("arguments" :: cleanParams))
@@ -344,6 +346,7 @@ let rec private rewriteExpr (expr: Expr) : Expr =
     | EFunction(name, parms, body) -> EFunction(name, parms, body |> List.map rewriteStmt)
     | EArrowFunction(parms, body) -> EArrowFunction(parms, body |> List.map rewriteStmt)
     | EAsyncFunction(name, parms, body) -> EAsyncFunction(name, parms, body |> List.map rewriteStmt)
+    | EAsyncArrowFunction(parms, body) -> EAsyncArrowFunction(parms, body |> List.map rewriteStmt)
     | EGeneratorFunction(name, parms, body) -> EGeneratorFunction(name, parms, body |> List.map rewriteStmt)
     | EAwait e -> EAwait(rewriteExpr e)
     | EYield e -> EYield(rewriteExpr e)
@@ -489,6 +492,10 @@ let desugarWithBody (withVarName: string) (enclosingScope: Set<string>) (body: S
             let innerExcl = match name with Some n -> Set.add n innerExcl | None -> innerExcl
             let innerExcl = Set.union innerExcl (collectBodyDeclared body)
             EAsyncFunction(name, parms, body |> List.map (rStmt innerExcl))
+        | EAsyncArrowFunction(parms, body) ->
+            let innerExcl = Set.union excluded (collectParamNames parms)
+            let innerExcl = Set.union innerExcl (collectBodyDeclared body)
+            EAsyncArrowFunction(parms, body |> List.map (rStmt innerExcl))
         | EGeneratorFunction(name, parms, body) ->
             let innerExcl = Set.union excluded (collectParamNames parms)
             let innerExcl = match name with Some n -> Set.add n innerExcl | None -> innerExcl

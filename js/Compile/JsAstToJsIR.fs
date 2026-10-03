@@ -134,6 +134,12 @@ let private prependSyntheticVarDecls (synthetics: ResizeArray<string>) body =
             |> Seq.toList
         JIR.SVarDecl decls :: body
 
+/// An async arrow takes `this` from the enclosing scope, like any arrow. The
+/// await-OSR path has always compiled it as an ordinary anonymous async function
+/// (own `this`); it keeps doing so until it is deleted (stage S5), so that nothing
+/// about the JsIR it slices changes. On activations the arrow is an arrow.
+let private asyncArrowsAreLexical () = JIR.suspendOnActivations ()
+
 let rec private arrowBodyUsesThisInExpr (expr: AST.Expr) =
     match expr with
     | AST.EThis -> true
@@ -150,6 +156,8 @@ let rec private arrowBodyUsesThisInExpr (expr: AST.Expr) =
     | AST.EGeneratorFunction _ -> false
     | AST.EArrowFunction(_, body) ->
         body |> List.exists arrowBodyUsesThisInStmt
+    | AST.EAsyncArrowFunction(_, body) ->
+        asyncArrowsAreLexical () && body |> List.exists arrowBodyUsesThisInStmt
     | AST.EBinary(_, a, b)
     | AST.EAssign(a, b)
     | AST.ECompoundAssign(_, a, b)
@@ -251,6 +259,8 @@ let rec private exprNeedsArrowThisCapture (expr: AST.Expr) =
     match expr with
     | AST.EArrowFunction(_, body) ->
         body |> List.exists arrowBodyUsesThisInStmt
+    | AST.EAsyncArrowFunction(_, body) ->
+        asyncArrowsAreLexical () && body |> List.exists arrowBodyUsesThisInStmt
     | AST.EFunction _
     | AST.EAsyncFunction _
     | AST.EGeneratorFunction _ -> false
@@ -657,6 +667,8 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
         JIR.EAwait(freshSiteId(), lowered)
     | AST.EAsyncFunction(name, parameters, body) ->
         JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Async false name name parameters body)
+    | AST.EAsyncArrowFunction(parameters, body) ->
+        JIR.EFunction(lowerFuncDef scope JIR.FuncKind.Async (asyncArrowsAreLexical ()) None None parameters body)
     | AST.EYield inner ->
         let lowered = lowerExpr scope inner
         JIR.EYield(freshSiteId(), Some lowered)

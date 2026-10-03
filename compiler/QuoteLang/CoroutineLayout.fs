@@ -35,6 +35,9 @@ let kindYield = 1L
 /// Suspended inside a `yield*`: the value the activation suspended with is the inner
 /// iterator's result object and is handed to the caller as it is (not re-wrapped).
 let kindYieldDelegate = 2L
+/// Suspended at an `await` of an async function (stage S4): the value the activation
+/// suspended with is the awaited operand; the driver subscribes the activation to it.
+let kindAwait = 3L
 
 let modeNext = 0L
 let modeThrow = 1L
@@ -81,6 +84,22 @@ module ContextSlot =
     /// arrayFrom(source, mapper, thisArg) -> array; `Array.from` for everything that
     /// is not a plain array copy
     let arrayFrom = 37L
+    /// Async functions on activations (stage S4). %PromisePrototype% and %Promise%:
+    /// the intrinsics, whatever the page has done to the global `Promise` binding.
+    let promisePrototype = 39L
+    let promiseConstructor = 40L
+    /// asyncStart(activation) -> result promise; runs the body to its first await
+    let asyncStart = 41L
+    /// asyncStep(activation, mode, value) -> undefined; called by a promise reaction job
+    let asyncStep = 42L
+    /// promiseNew() -> pending promise with the intrinsic prototype
+    let promiseNew = 43L
+    /// promiseSettle(promise, isReject, value) -> undefined; the spec's resolve
+    /// function (thenables adopted through a job) or reject
+    let promiseSettle = 44L
+    /// promiseAwait(value, activation) -> undefined; PromiseResolve(%Promise%, value)
+    /// then a reaction that calls asyncStep(activation, Next | Throw, settled value)
+    let promiseAwait = 45L
 
 /// Hidden slot of a generator object holding its activation.
 let hiddenActivation = 136L

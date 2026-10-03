@@ -542,8 +542,22 @@ and private parseObjectLiteral state =
                         let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
                         let col = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Column else -1
                         failwithf "Expected property name, got %A at line %d col %d" tok pos col
+                if name = "async" && (match peek state with TIdent _ | TString _ | TLBracket -> true | _ -> false) then
+                    // Async method shorthand: { async m() { ... } } or { async [expr]() { ... } }.
+                    // Anonymous like the ordinary method shorthand; the property key names it.
+                    let key =
+                        match advance state with
+                        | TIdent n | TString n -> PropName n
+                        | _ ->
+                            let keyExpr = parseAssignment state
+                            expect state TRBracket
+                            PropExpr keyExpr
+                    let (parameters, defaultStmts) = parseParametersWithDefaults state
+                    let body = parseBlock state
+                    let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+                    (key, EAsyncFunction(None, parameters', body'))
                 // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
-                if (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then
+                elif (name = "get" || name = "set") && (match peek state with TIdent _ -> true | _ -> false) then
                     let propName = match advance state with TIdent n -> n | _ -> ""
                     let propKey = if name = "get" then PropGetter propName else PropSetter propName
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
@@ -606,8 +620,7 @@ and private parseAsyncFunctionExpr state =
         // Try parsing as async arrow function
         match tryParseArrowFunction state with
         | Some(EArrowFunction(parms, body)) ->
-            // Wrap as async function (reuse EAsyncFunction with no name)
-            EAsyncFunction(None, parms, body)
+            EAsyncArrowFunction(parms, body)
         | _ ->
             failwith "Expected function or arrow after async"
     else
@@ -615,7 +628,8 @@ and private parseAsyncFunctionExpr state =
     let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> failwith "unreachable") | _ -> None
     let (parameters, defaultStmts) = parseParametersWithDefaults state
     let body = parseBlock state
-    EAsyncFunction(name, parameters, defaultStmts @ body)
+    let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+    EAsyncFunction(name, parameters', body')
 
 /// Try to parse arrow function: (params) => body or ident => body
 and private tryParseArrowFunction state =
@@ -826,6 +840,7 @@ and private parseCall state =
                 | EAwait _ -> true
                 | EFunction _
                 | EAsyncFunction _
+                | EAsyncArrowFunction _
                 | EGeneratorFunction _ -> false
                 | EArrowFunction(_, body) -> stmtsContainAwait body
                 | EBinary(_, l, r)
@@ -924,6 +939,7 @@ and private parseCall state =
                 | EVar n when n = name -> replacement
                 | EFunction _
                 | EAsyncFunction _
+                | EAsyncArrowFunction _
                 | EGeneratorFunction _ -> expr
                 | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map (replaceStmtVar name replacement) body)
                 | EBinary(op, l, r) -> EBinary(op, rw l, rw r)
@@ -2028,7 +2044,8 @@ and private parseAsyncFunctionDecl state =
     | Some name ->
         let (parameters, defaultStmts) = parseParametersWithDefaults state
         let body = parseBlock state
-        SAsyncFunction(name, parameters, defaultStmts @ body)
+        let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+        SAsyncFunction(name, parameters', body')
     | None -> failwith "Expected function name"
 
 and private parseIf state =
@@ -2471,7 +2488,7 @@ and private parseClassBody state className =
         | ESpread e -> ESpread(rewriteThisExpr selfVar e)
         | EAwait e -> EAwait(rewriteThisExpr selfVar e)
         | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map (rewriteThisStmt selfVar) body)  // Arrow inherits this
-        | EFunction _ | EAsyncFunction _ -> expr  // Don't recurse into nested functions
+        | EFunction _ | EAsyncFunction _ | EAsyncArrowFunction _ -> expr  // Don't recurse into nested functions
         | EBuiltinCall(name, args) -> EBuiltinCall(name, List.map (rewriteThisExpr selfVar) args)
         | _ -> expr
 

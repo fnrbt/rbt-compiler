@@ -152,6 +152,11 @@ type private SuspendState = {
     Sites: ResizeArray<SuspendSite>
     /// Handler records live at the current emit position, innermost first.
     mutable HandlerStack: HandlerRecordInfo list
+    /// An async function on activations (stage S4): the start site hands the
+    /// activation to the async driver (`asyncStart`), which settles a promise,
+    /// instead of the generator driver. Completion is the same for both: the driver
+    /// calls the resume entry protected.
+    IsAsync: bool
 }
 
 type private ThreadedEmitter = {
@@ -2538,9 +2543,11 @@ let rec private exprValueStackSlots (expr: Expr) =
     | EBuiltinCall(_, args) ->
         max 1 (cumulativeMax 0 args)
     | EUnary(_, inner)
-    | ETypeOf inner
-    | EAwait(_, inner) ->
+    | ETypeOf inner ->
         exprValueStackSlots inner
+    | EAwait(_, inner) ->
+        // As for a yield: the suspend passes (activation, site, operand) to the save builtin.
+        3 + exprValueStackSlots inner
     | EYieldStar(_, inner) ->
         // delegateBegin(iterable) is a call with the operand as its argument;
         // delegateStep(record, activation) and the suspend need 4 slots.
@@ -6767,6 +6774,15 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
 
+    // RequireObjectCoercible: `undefined[key]` / `null[key]` throw a TypeError, as the
+    // named read words do. (They used to read as undefined here.)
+    buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jeRel32 0)
+    let jeUndefinedReceiverPatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsNull))
+    buf.Emit(X64.jeRel32 0)
+    let jeNullReceiverPatch = buf.Position - 4
+
     let genericGetPatches = System.Collections.Generic.List<int>()
     let jumpGenericGetIfNotEqual () =
         buf.Emit(X64.jneRel32 0)
@@ -6812,6 +6828,29 @@ let private compilePropertyReadWord (jit: JitCompiler) =
 
     let getDonePos = buf.Position
     patchRel32 buf namedGetDonePatch getDonePos
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    // --- TypeError path for undefined / null receivers. ---
+    let throwPos = buf.Position
+    patchRel32 buf jeUndefinedReceiverPatch throwPos
+    patchRel32 buf jeNullReceiverPatch throwPos
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
+    buf.Emit(X64.movImm64 Reg.RCX 6UL)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RDI)
+    buf.Emit(X64.push Reg.RDI)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.IR.LowCodeGen.getTypeErrorThrow())))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -10221,6 +10260,9 @@ let private coroFunctionTemp = "$b4$coro_fn"
 let private suspendGcStressLazy =
     lazy (System.Environment.GetEnvironmentVariable("JS_B4_SUSPEND_GC_STRESS") = "1")
 
+/// JS_SUSPEND=activation|osr: see `Js.Compile.JsIR.suspendOnActivations`.
+let suspendOnActivations () = Js.Compile.JsIR.suspendOnActivations ()
+
 let private runtimeContextSlotDisp (slot: int64) =
     int32 (Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L - int64 contextSize)
 
@@ -10492,9 +10534,10 @@ and private compileFunctionBodyIntoSlot
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
     // A generator is suspendable: one code blob, a normal entry and a resume entry
     // (its own FuncTable slot), a frame that can be saved into an activation.
+    let asyncOnActivation = fn.Kind = Async && suspendOnActivations ()
     let suspend =
-        if fn.Kind = Generator then
-            Some { ResumeFuncIdx = Js.Runtime.FuncTable.allocSlot(); Sites = ResizeArray(); HandlerStack = [] }
+        if fn.Kind = Generator || asyncOnActivation then
+            Some { ResumeFuncIdx = Js.Runtime.FuncTable.allocSlot(); Sites = ResizeArray(); HandlerStack = []; IsAsync = asyncOnActivation }
         else
             None
     // The start site and the generator-function wiring use a few eval slots themselves.
@@ -10520,7 +10563,9 @@ and private compileFunctionBodyIntoSlot
         SnapshotLocals = declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
         SnapshotCaptures = referenceOrderedCaptureNames layout fn.Body
         RestFrameReadNames = restFrameReadNames
-        IsAsyncFunction = fn.Kind = Async
+        // The promise-capability prologue and the resolve-on-return belong to the
+        // await-OSR path; on activations the runtime driver owns the promise.
+        IsAsyncFunction = fn.Kind = Async && not asyncOnActivation
         Suspend = suspend
         OnFunctionCompiled = onFunctionCompiled
         ShapeRegistry = shapeRegistry
@@ -10854,7 +10899,8 @@ and private emitSuspendStartSite (jit: JitCompiler) (emitter: ThreadedEmitter) (
     emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi 0)))
     emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
     emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "coro_save_frame")
-    emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.coroStart
+    emitPushRuntimeContextSlotInline emitter
+        (if suspend.IsAsync then CoroLayout.ContextSlot.asyncStart else CoroLayout.ContextSlot.coroStart)
     emitPushUndefinedInline emitter
     emitPushTempInline emitter coroActTemp
     emitCallFromStackInline emitter 1 Plain (ELiteral LUndefined)
@@ -10873,7 +10919,7 @@ and private emitSuspendStartSite (jit: JitCompiler) (emitter: ThreadedEmitter) (
 /// stack is what it was under the operand, the handler records are back. `isDelegate`
 /// marks the suspension as one of a `yield*`, whose operand the driver hands to the
 /// caller as it is.
-and private emitSuspendSave (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) (isDelegate: bool) =
+and private emitSuspendSave (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) (kind: int64) =
     let siteIndex = suspend.Sites.Count
     let site = { Handlers = List.rev suspend.HandlerStack; ResumePos = -1 }
     suspend.Sites.Add site
@@ -10885,11 +10931,11 @@ and private emitSuspendSave (jit: JitCompiler) (emitter: ThreadedEmitter) (suspe
     emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi siteIndex)))
     emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "coro_save_frame")
     emitPushRaxMemoryInline emitter
-    if isDelegate then
+    if kind <> CoroLayout.kindYield then
         // coro_save_frame recorded an ordinary yield; a smi store needs no barrier.
         emitLoadTempToRegInline emitter coroActTemp Reg.RCX
         emitter.Buffer.Emit(X64.addRegReg Reg.RCX Reg.R14)
-        emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (uint32 (Js.Value.Tagged.mkSmi (int CoroLayout.kindYieldDelegate)))))
+        emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (uint32 (Js.Value.Tagged.mkSmi (int kind)))))
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.suspendKind) Reg.RDX)
     emitForceMinorGcForStress jit emitter
     emitPopActiveExceptionHandlersInline emitter
@@ -10913,8 +10959,11 @@ and private emitReturnTopValueAbandoningEvalStack (jit: JitCompiler) (emitter: T
 
 /// A yield: the operand is on top of the eval stack. Suspend with it and - at the
 /// resume point - deliver the resume request as the value of the yield expression.
-and private emitSuspendYield (jit: JitCompiler) (emitter: ThreadedEmitter) (suspend: SuspendState) =
-    emitSuspendSave jit emitter suspend false
+/// An `await` in an async function on activations is the same site with kind
+/// `kindAwait`: the driver subscribes the activation to the operand and a reaction
+/// job delivers Next (the settled value) or Throw (the rejection reason) here.
+and private emitSuspendYield (jit: JitCompiler) (emitter: ThreadedEmitter) (kind: int64) (suspend: SuspendState) =
+    emitSuspendSave jit emitter suspend kind
     emitLoadTempToRegInline emitter coroActTemp Reg.RAX
     emitter.Buffer.Emit(X64.addRegReg Reg.RAX Reg.R14)
     emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RCX Reg.RAX (coroSlotDisp CoroLayout.resumeMode))
@@ -10975,7 +11024,7 @@ and private emitYieldDelegate (jit: JitCompiler) (emitter: ThreadedEmitter) (sus
     emitter.Buffer.Emit(X64.cmpImm32 Reg.RCX (int32 (Js.Value.Tagged.mkSmi (int CoroLayout.Delegate.statusYield))))
     emitter.Buffer.Emit(X64.jneRel32 0)
     let finishedPatch = emitter.Buffer.Position - 4
-    emitSuspendSave jit emitter suspend true
+    emitSuspendSave jit emitter suspend CoroLayout.kindYieldDelegate
     let backPatch = emitJumpInline emitter
     patchRel32FromAfterOperand emitter backPatch loopPos
     patchRel32 emitter.Buffer finishedPatch emitter.Buffer.Position
@@ -11048,7 +11097,15 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
                 emitDropInline emitter
             emitExpr jit emitter last
     | EThis ->
-        emitPushThisInline emitter
+        match emitter.Suspend with
+        | Some _ ->
+            // The caller-pushed `this` at [rbp+16] is not a GC root, and a resumed
+            // frame got it from the driver's call: after a collection in this frame
+            // it can point at the object's old location. The rooted temp captured at
+            // the normal entry is saved and restored with the frame and is current.
+            emitPushTempInline emitter coroThisTemp
+        | None ->
+            emitPushThisInline emitter
     | EGlobalThis ->
         emitPushGlobalThisInline emitter
     | EObject props ->
@@ -11342,14 +11399,19 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         emitThreadedCall emitter (getSemanticWriteWord jit)
         emitI32 emitter 0
     | EAwait(siteId, inner) ->
-        emitAwaitOsrInline jit emitter siteId inner
+        match emitter.Suspend with
+        | Some suspend when suspend.IsAsync ->
+            emitExpr jit emitter inner
+            emitSuspendYield jit emitter CoroLayout.kindAwait suspend
+        | _ ->
+            emitAwaitOsrInline jit emitter siteId inner
     | EYield(_, operand) ->
         match operand with
         | Some inner -> emitExpr jit emitter inner
         | None -> emitPushUndefinedInline emitter
         // Outside a suspendable function (which the parser does not produce) a
         // yield is just its operand, as before.
-        emitter.Suspend |> Option.iter (emitSuspendYield jit emitter)
+        emitter.Suspend |> Option.iter (emitSuspendYield jit emitter CoroLayout.kindYield)
     | EYieldStar(_, inner) ->
         emitExpr jit emitter inner
         // Outside a suspendable function (which the parser does not produce) there

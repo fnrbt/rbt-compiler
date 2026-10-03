@@ -10,6 +10,7 @@ module HostTimer = Js.QuoteLang.HostTimer
 module JsClass = Js.QuoteLang.JsClass
 module JsHeap = Js.QuoteLang.JsHeap
 module JsObjectDef = Js.QuoteLang.JsObjectDef
+module Layout = Js.QuoteLang.CoroutineLayout
 
 type PromiseBrand = PromiseBrand
 type PromiseReactionBrand = PromiseReactionBrand
@@ -86,10 +87,18 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let state = stateOf value
             state = 0L || state = 1L || state = 2L
 
+        /// %PromisePrototype%: the intrinsic kept in a runtime-context slot by the
+        /// installer below. The page-visible `Promise` binding is not consulted, so a
+        /// page that shadows or replaces `Promise` still gets real promises from
+        /// async functions and from the engine's own promise-returning operations.
         and promisePrototypeValue () =
-            let ctor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Promise")
-            let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
-            if usable prototype then prototype else JsHeap.null_()
+            let intrinsic = JsHeap.runtimeContextGet Layout.ContextSlot.promisePrototype
+            if usable intrinsic then
+                intrinsic
+            else
+                let ctor = JsHeap.get (ensureGlobalAliases()) (JsHeap.nameLiteral "Promise")
+                let prototype = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+                if usable prototype then prototype else JsHeap.null_()
 
         and initPromise (target: JsHeap.Value) (state: int64) (value: JsHeap.Value) =
             JsHeap.hiddenSet target JsHeap.HiddenSlot.promiseState (JsHeap.int state) |> ignore
@@ -176,7 +185,62 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             scheduleReactionDrain() |> ignore
             JsHeap.undefined()
 
+        /// A queue entry whose `child` is null is an engine job (stage S4), not a
+        /// `then` reaction: the continuation of an `await`, or the job that calls a
+        /// thenable's `then`. They take their turn in the same FIFO queue.
         and runReaction (reaction: JsHeap.Value) =
+            if JsHeap.kind (JsHeap.get reaction (JsHeap.nameLiteral "child")) = JsHeap.ValueKind.null_ then
+                runEngineJob reaction
+            else
+                runPlainReaction reaction
+
+        and runEngineJob (reaction: JsHeap.Value) =
+            let stateValue = JsHeap.get reaction (JsHeap.nameLiteral "state")
+            let state = if JsHeap.kind stateValue = JsHeap.ValueKind.number then JsHeap.intValue stateValue else 0L
+            let act = JsHeap.get reaction (JsHeap.nameLiteral "activation")
+            if JsHeap.kind act = JsHeap.ValueKind.array then
+                // The awaited promise settled: resume the async function with the
+                // value (Next) or raise the reason at the await (Throw).
+                let mode = if state = 2L then Layout.modeThrow else Layout.modeNext
+                JsHeap.call3
+                    (JsHeap.runtimeContextGet Layout.ContextSlot.asyncStep)
+                    (JsHeap.undefined())
+                    act
+                    (JsHeap.int mode)
+                    (JsHeap.get reaction (JsHeap.nameLiteral "value"))
+                |> ignore
+            else
+                // NewPromiseResolveThenableJob: thenable.then(resolve, reject) with a
+                // fresh pair of resolving functions of which only the first call counts.
+                let target = JsHeap.get reaction (JsHeap.nameLiteral "target")
+                let thenable = JsHeap.get reaction (JsHeap.nameLiteral "thenable")
+                let thenFn = JsHeap.get reaction (JsHeap.nameLiteral "thenFn")
+                let flag = JsHeap.newArray 1L
+                JsHeap.arraySet flag 0L (JsHeap.bool false) |> ignore
+                let resolveCallback (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+                    if JsHeap.arrayGetIndex flag 0L = JsHeap.bool false then
+                        JsHeap.arraySet flag 0L (JsHeap.bool true) |> ignore
+                        resolvePromiseSpec target value |> ignore
+                    JsHeap.undefined()
+                let rejectCallback (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
+                    if JsHeap.arrayGetIndex flag 0L = JsHeap.bool false then
+                        JsHeap.arraySet flag 0L (JsHeap.bool true) |> ignore
+                        rejectPromise target reason |> ignore
+                    JsHeap.undefined()
+                JsHeap.call2Protected
+                    thenFn
+                    thenable
+                    (JsHeap.functionValue resolveCallback (JsHeap.nameLiteral "Promise.thenableJob.resolve"))
+                    (JsHeap.functionValue rejectCallback (JsHeap.nameLiteral "Promise.thenableJob.reject"))
+                |> ignore
+                if JsHeap.hasException() then
+                    let reason = JsHeap.takeException()
+                    if JsHeap.arrayGetIndex flag 0L = JsHeap.bool false then
+                        JsHeap.arraySet flag 0L (JsHeap.bool true) |> ignore
+                        rejectPromise target reason |> ignore
+            JsHeap.undefined()
+
+        and runPlainReaction (reaction: JsHeap.Value) =
             let stateValue = JsHeap.get reaction (JsHeap.nameLiteral "state")
             let state = if JsHeap.kind stateValue = JsHeap.ValueKind.number then JsHeap.intValue stateValue else 0L
             let value = JsHeap.get reaction (JsHeap.nameLiteral "value")
@@ -285,17 +349,85 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 settlePromise target 1L source
 
+        /// Every resolution goes through the spec's resolve function. An engine
+        /// promise used to be adopted directly here (in the same turn when it was
+        /// already settled); it is a thenable like any other, adopted by a job that
+        /// calls its `then`, which is what makes `resolve(promise)`, a `then`
+        /// callback returning a promise and `return promise` in an async function
+        /// take the turns they take everywhere else.
         and resolvePromise (promise: JsHeap.Value) (value: JsHeap.Value) =
-            if isPromise value then
-                let otherState = stateOf value
-                if otherState = 0L then
-                    adoptPromise value promise
-                elif otherState = 1L then
-                    settlePromise promise 1L (valueOf value)
-                else
-                    settlePromise promise 2L (valueOf value)
-            else
+            resolvePromiseSpec promise value
+
+        and isObjectLike (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_ || kind = JsHeap.ValueKind.array
+
+        /// The spec's promise resolve function for any value, engine promises
+        /// included: an object with a callable `then` is adopted by a job that calls
+        /// that `then` (one turn later), anything else fulfills.
+        and resolvePromiseSpec (promise: JsHeap.Value) (value: JsHeap.Value) =
+            if stateOf promise <> 0L then
+                promise
+            elif not (isObjectLike value) then
                 settlePromise promise 1L value
+            elif value = promise then
+                let error =
+                    JsHeap.newObjectWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype)
+                JsHeap.defineOwnData
+                    error
+                    (JsHeap.nameLiteral "message")
+                    (JsHeap.stringLiteral "Chaining cycle detected for promise")
+                |> ignore
+                settlePromise promise 2L error
+            else
+                let thenFn = JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "then")
+                if isFunction thenFn then
+                    let job = makeReaction (JsHeap.undefined()) (JsHeap.undefined()) (JsHeap.null_())
+                    JsHeap.set job (JsHeap.nameLiteral "target") promise |> ignore
+                    JsHeap.set job (JsHeap.nameLiteral "thenable") value |> ignore
+                    JsHeap.set job (JsHeap.nameLiteral "thenFn") thenFn |> ignore
+                    queueReaction job 1L (JsHeap.undefined()) |> ignore
+                    promise
+                else
+                    settlePromise promise 1L value
+
+        /// PromiseResolve(%Promise%, value): an engine promise made by the intrinsic
+        /// constructor is returned as it is; anything else gets a new promise
+        /// resolved with it (so a thenable's `then` is called from a job).
+        and promiseResolveIntrinsic (value: JsHeap.Value) =
+            if isPromise value
+               && JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "constructor")
+                  = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
+                value
+            else
+                let promise = makePromise 0L (JsHeap.undefined())
+                resolvePromiseSpec promise value |> ignore
+                promise
+
+        and promiseNewIntrinsic (_thisArg: JsHeap.Value) =
+            makePromise 0L (JsHeap.undefined())
+
+        and promiseSettleIntrinsic (_thisArg: JsHeap.Value) (promise: JsHeap.Value) (isReject: JsHeap.Value) (value: JsHeap.Value) =
+            if isReject = JsHeap.bool true then
+                rejectPromise promise value |> ignore
+            else
+                resolvePromiseSpec promise value |> ignore
+            JsHeap.undefined()
+
+        /// Await(value) for an async function suspended on an activation: the
+        /// PerformPromiseThen of the spec, with the activation in place of the two
+        /// closures. Never calls the page-visible `then` of an engine promise.
+        and promiseAwaitIntrinsic (_thisArg: JsHeap.Value) (value: JsHeap.Value) (act: JsHeap.Value) =
+            let awaited = promiseResolveIntrinsic value
+            let reaction = makeReaction (JsHeap.undefined()) (JsHeap.undefined()) (JsHeap.null_())
+            JsHeap.set reaction (JsHeap.nameLiteral "activation") act |> ignore
+            markPromiseHandled awaited |> ignore
+            let state = stateOf awaited
+            if state = 0L then
+                JsHeap.arrayPush (handlersOf awaited) reaction |> ignore
+            else
+                queueReaction reaction state (valueOf awaited) |> ignore
+            JsHeap.undefined()
 
         and makeReaction (onFulfilled: JsHeap.Value) (onRejected: JsHeap.Value) (child: JsHeap.Value) =
             JsObjectDef.defineDefault<PromiseReactionBrand> [
@@ -414,7 +546,15 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             |> JsObjectDef.value
 
         and promiseResolve (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            if isPromise value then value else makePromise 1L value
+            if isPromise value then
+                value
+            elif isObjectLike value then
+                // A thenable is adopted (its `then` is called from a job).
+                let promise = makePromise 0L (JsHeap.undefined())
+                resolvePromiseSpec promise value |> ignore
+                promise
+            else
+                makePromise 1L value
 
         and promiseSetContinuationAny (_thisArg: JsHeap.Value) (value: JsHeap.Value) (cont: JsHeap.Value) =
             let awaited = promiseResolve (JsHeap.undefined()) value
@@ -646,7 +786,17 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 promiseFinally
             |> JsClass.prototypeValue
 
-        promisePrototype |> ignore
+        JsHeap.runtimeContextSet Layout.ContextSlot.promisePrototype promisePrototype |> ignore
+        JsHeap.runtimeContextSet Layout.ContextSlot.promiseConstructor (JsClass.classConstructor promiseClass) |> ignore
+        JsHeap.runtimeContextSet
+            Layout.ContextSlot.promiseNew
+            (JsHeap.functionValue promiseNewIntrinsic (JsHeap.nameLiteral "promiseNew")) |> ignore
+        JsHeap.runtimeContextSet
+            Layout.ContextSlot.promiseSettle
+            (JsHeap.functionValue promiseSettleIntrinsic (JsHeap.nameLiteral "promiseSettle")) |> ignore
+        JsHeap.runtimeContextSet
+            Layout.ContextSlot.promiseAwait
+            (JsHeap.functionValue promiseAwaitIntrinsic (JsHeap.nameLiteral "promiseAwait")) |> ignore
         JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionDrain (reactionDrainCallback()) |> ignore
         publish (JsHeap.nameLiteral "Promise") (JsClass.classConstructor promiseClass) |> ignore
         publish

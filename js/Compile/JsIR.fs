@@ -149,6 +149,19 @@ let [<Literal>] ProgramFuncId = 0
 /// NamedEvaluation name inferred from its binding context. A *named* function
 /// expression keeps its own name, so `Name` wins. THE one place both tiers ask
 /// what a function is called at runtime — never re-derive this elsewhere.
+/// JS_SUSPEND=activation|osr (docs/SUSPENSION-DESIGN.md, stage S4): which mechanism
+/// `await` in an async function compiles to. `activation`: the async function is a
+/// suspendable function of the baseline tier, like a generator, driven by
+/// CoroutineRuntime `asyncStep`. `osr`: the await-OSR path (slice, recompile through
+/// CPS, frame origins), which stays in the tree until stage S5. Read at every
+/// compile, so a test can switch it.
+let suspendOnActivationsDefault = true
+let suspendOnActivations () =
+    match System.Environment.GetEnvironmentVariable("JS_SUSPEND") with
+    | "activation" -> true
+    | "osr" -> false
+    | _ -> suspendOnActivationsDefault
+
 let jsVisibleName (fn: FuncDef) : string option =
     match fn.Name with
     | Some _ as declared -> declared

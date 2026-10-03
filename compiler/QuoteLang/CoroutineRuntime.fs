@@ -283,6 +283,58 @@ let coroutineGlobalsQuotation : Expr<JsHeap.Value> =
             define fn (JsHeap.nameLiteral "prototype") prototype |> ignore
             fn
 
+        /// Stage S4. Settle the result promise of an async function whose body has
+        /// finished. The promise stays in the driver slot (it is what `asyncStart`
+        /// returns); everything else the activation keeps alive is dropped.
+        and asyncFinish (act: JsHeap.Value) (isReject: bool) (value: JsHeap.Value) =
+            actSet act Layout.state (JsHeap.int Layout.stateCompleted) |> ignore
+            actSet act Layout.frame (JsHeap.undefined()) |> ignore
+            actSet act Layout.resumeValue (JsHeap.undefined()) |> ignore
+            JsHeap.call3
+                (JsHeap.runtimeContextGet Layout.ContextSlot.promiseSettle)
+                (JsHeap.undefined())
+                (actGet act Layout.driver)
+                (JsHeap.bool isReject)
+                value
+
+        /// async_step: resume the activation of an async function and act on how the
+        /// body left the frame. Same form as the generator driver (`resume`): the
+        /// call is protected and the resume entry marks the activation executing.
+        ///   exception pending - the body threw: reject the result promise with it;
+        ///   still executing   - the body returned: resolve the result promise with
+        ///                       the returned value (a returned promise is adopted);
+        ///   suspended         - at an `await`: the returned value is the operand.
+        ///                       Subscribe the activation to it; a reaction job calls
+        ///                       this function again with Next or Throw.
+        /// `mode` is a tagged smi (it comes from the promise runtime as a JS value).
+        and asyncStep (_thisArg: JsHeap.Value) (act: JsHeap.Value) (mode: JsHeap.Value) (value: JsHeap.Value) =
+            actSet act Layout.resumeMode mode |> ignore
+            actSet act Layout.resumeValue value |> ignore
+            let result = JsHeap.call1Protected (actGet act Layout.resumeFn) (actGet act Layout.thisVal) act
+            if JsHeap.hasException() then
+                asyncFinish act true (JsHeap.takeException())
+            elif stateOf act = Layout.stateExecuting then
+                asyncFinish act false result
+            else
+                actSet act Layout.resumeValue (JsHeap.undefined()) |> ignore
+                JsHeap.call2
+                    (JsHeap.runtimeContextGet Layout.ContextSlot.promiseAwait)
+                    (JsHeap.undefined())
+                    result
+                    act
+
+        /// Normal entry of an async function, after the frame is saved at site 0:
+        /// make the result promise from the intrinsic %PromisePrototype% (never the
+        /// page-visible `Promise` binding), run the body to its first await, return
+        /// the promise. A throw before the first await rejects it.
+        and asyncStart (_thisArg: JsHeap.Value) (act: JsHeap.Value) =
+            actSet act Layout.driver
+                (JsHeap.call0 (JsHeap.runtimeContextGet Layout.ContextSlot.promiseNew) (JsHeap.undefined()))
+            |> ignore
+            asyncStep (JsHeap.undefined()) act (JsHeap.int Layout.modeNext) (JsHeap.undefined()) |> ignore
+            // Re-read: the body ran (and may have collected) since the promise was made.
+            actGet act Layout.driver
+
         let globalObj = JsHeap.globalThis()
         let typeErrorCtor = JsHeap.get globalObj (JsHeap.nameLiteral "TypeError")
         JsHeap.runtimeContextSet
@@ -327,5 +379,11 @@ let coroutineGlobalsQuotation : Expr<JsHeap.Value> =
         JsHeap.runtimeContextSet
             Layout.ContextSlot.coroInitFunction
             (JsHeap.functionValue coroInitFunction (JsHeap.nameLiteral "coroInitFunction")) |> ignore
+        JsHeap.runtimeContextSet
+            Layout.ContextSlot.asyncStart
+            (JsHeap.functionValue asyncStart (JsHeap.nameLiteral "asyncStart")) |> ignore
+        JsHeap.runtimeContextSet
+            Layout.ContextSlot.asyncStep
+            (JsHeap.functionValue asyncStep (JsHeap.nameLiteral "asyncStep")) |> ignore
         JsHeap.undefined()
     @>

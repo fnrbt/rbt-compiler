@@ -3671,7 +3671,8 @@ let private programGeneratorFeatures (program: Js.Lang.Ast.Program) =
         | Js.Lang.Ast.EGeneratorFunction(_, _, body) ->
             sawGenerator <- true
             List.exists stmtHasCpsOnlyFeature body
-        | Js.Lang.Ast.EAsyncFunction(_, _, body) ->
+        | Js.Lang.Ast.EAsyncFunction(_, _, body)
+        | Js.Lang.Ast.EAsyncArrowFunction(_, body) ->
             List.exists stmtHasCpsOnlyFeature body
         | Js.Lang.Ast.EBinary(_, a, b)
         | Js.Lang.Ast.EAssign(a, b)
@@ -3761,7 +3762,8 @@ let private programContainsAwaitOrAsync (program: Js.Lang.Ast.Program) =
     let rec exprHasAwaitOrAsync (expr: Js.Lang.Ast.Expr) =
         match expr with
         | Js.Lang.Ast.EAwait _
-        | Js.Lang.Ast.EAsyncFunction _ -> true
+        | Js.Lang.Ast.EAsyncFunction _
+        | Js.Lang.Ast.EAsyncArrowFunction _ -> true
         | Js.Lang.Ast.EBinary(_, a, b)
         | Js.Lang.Ast.EAssign(a, b)
         | Js.Lang.Ast.ECompoundAssign(_, a, b)
@@ -4442,6 +4444,8 @@ let private desugarAsyncFunctionsToPromiseStubsForBaseline (program: Js.Lang.Ast
         | Js.Lang.Ast.EAwait _ -> Js.Lang.Ast.EUndefined
         | Js.Lang.Ast.EAsyncFunction(name, parameters, _) ->
             Js.Lang.Ast.EFunction(name, parameters, asyncStubBody())
+        | Js.Lang.Ast.EAsyncArrowFunction(parameters, _) ->
+            Js.Lang.Ast.EFunction(None, parameters, asyncStubBody())
         | Js.Lang.Ast.EBinary(op, a, b) -> Js.Lang.Ast.EBinary(op, rewriteExpr a, rewriteExpr b)
         | Js.Lang.Ast.EAssign(a, b) -> Js.Lang.Ast.EAssign(rewriteExpr a, rewriteExpr b)
         | Js.Lang.Ast.ECompoundAssign(op, a, b) -> Js.Lang.Ast.ECompoundAssign(op, rewriteExpr a, rewriteExpr b)
@@ -4971,8 +4975,12 @@ let private compileBaselineV4
                 Js.Compile.BaselineOsr.clearOsrPoints()
                 lazyCompilations <- lazyCompilations + 1
                 lazyJit <- Some jit)
+        // JS_SUSPEND=activation: async functions are suspendable functions of the
+        // baseline tier itself; none of the await-OSR preparation (site seeding,
+        // slicing + CPS recompile of resume continuations, syntax scaffold) runs.
         let hasAwaitOrAsync, awaitScanTicks =
-            measureCompileTicks profileEnabled (fun () -> programContainsAwaitOrAsync program)
+            measureCompileTicks profileEnabled (fun () ->
+                not (Js.Compile.BaselineV4.suspendOnActivations ()) && programContainsAwaitOrAsync program)
         let jsir0, jsirTicks =
             measureCompileTicks profileEnabled (fun () -> Js.Compile.JsAstToJsIR.compileProgram program)
         let osrSeedTicks =
@@ -5090,7 +5098,11 @@ let private compileBaselineAstOrHl
     // would see the generators through the old shape-matched rewrite. Until await
     // moves onto activations (stage S4) such a script is routed exactly as before.
     let hasGenerator, _hasYieldStar = programGeneratorFeatures program
-    if hasGenerator && programContainsAwaitOrAsync program then
+    if Js.Compile.BaselineV4.suspendOnActivations () then
+        // Stage S4: await suspends on an activation like yield does, so every
+        // script - generators and async functions mixed included - is baseline's.
+        compileBaselineV4 jit compileShapes deferFunctionBodies program
+    elif hasGenerator && programContainsAwaitOrAsync program then
         eprintfn "[baseline-v4] bailout=cps-only generator+async"
         compileAstViaHlPath allowGlobalConstFold true jit compileShapes program
     elif programContainsAwaitOrAsync program && not (baselineAwaitOsrScaffoldEnabled()) then

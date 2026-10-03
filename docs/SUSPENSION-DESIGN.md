@@ -161,6 +161,53 @@ S0 and S1 are independent. S6 may precede S5.
 - Known cost: `forofOpen` checks `Array.prototype[Symbol.iterator]` and
   `%ArrayIteratorPrototype%.next` with two uncached property reads per loop entry.
 
+### S4 as built
+
+- Switch: `JS_SUSPEND=activation|osr`, read at every compile
+  (`Js.Compile.JsIR.suspendOnActivations`); the default is `activation` (parity with
+  osr on every observable result was reached). With `activation` an `Async` function is a
+  suspendable function exactly like a generator (two entries, site 0, saved frame);
+  `compileBaselineV4` skips all await-OSR preparation and `compileBaselineAstOrHl`
+  sends every script to baseline, generators mixed with async included.
+- `await` is a suspension site with `suspendKind = kindAwait`; delivery of Next /
+  Throw is the code a `yield` uses. The start site calls `asyncStart` instead of
+  `coroStart` (chosen from `FuncKind`).
+- Completion is the design's and the generator driver's: `asyncStep` calls the resume
+  entry through a protected call; a pending exception rejects the result promise, a
+  return (state still executing) resolves it. The body has no implicit outermost
+  handler and the compiler emits no async-specific completion code.
+- Driver (`CoroutineRuntime`): `asyncStart` (promise in the `driver` slot, first
+  step, returns the promise), `asyncStep`, `asyncFinish`. Promise side
+  (`BrowserPromiseRuntime`): `promiseNew` / `promiseSettle` / `promiseAwait` in
+  context slots 43-45, %PromisePrototype% and %Promise% in 39-40. A queue entry with
+  `child = null` is an engine job: an await continuation (calls `asyncStep`) or a
+  NewPromiseResolveThenableJob. Both run in FIFO order with ordinary reactions.
+- Promise resolution is the spec's for every caller now: `resolvePromise` no longer
+  short-cuts engine promises (settled ones used to be adopted in the same turn), and
+  any object with a callable `then` is adopted by a job. `Promise.resolve(thenable)`
+  adopts. `makePromise` takes its prototype from the context slot, not from
+  `globalThis.Promise`. These changes apply in both modes.
+- `this` in a suspendable function is read from the rooted `$b4$coro_this` temp, not
+  from `[rbp+16]`: the caller-pushed copy is not a GC root and went stale when the
+  receiver moved during a collection inside the frame (generators had the same bug).
+- A computed read on `undefined` / `null` (`u[k]`, key not a string literal) returned
+  undefined in baseline code; it throws a TypeError now, like the named read. Code
+  after an `await` used to run in the CPS recompile, which threw - on activations it
+  is ordinary baseline code, so the gap became visible. Computed *writes* on a
+  nullish receiver still do not throw.
+- Front end: `async m(){}` and `async [k](){}` in object literals; `arguments` in async functions (same
+  rest-parameter rewrite as ordinary functions); a separate AST node for async
+  arrows, lowered as an arrow (lexical `this`) on activations only - the OSR path
+  keeps compiling it as an anonymous async function until it is deleted.
+- The 15 tests in `--jsruntime-test` / `--await-osr-lazy-test` that asserted await-OSR
+  internals (descriptor and materialisation counts, slice sizes, frame origins) now
+  assert what their scripts compute, so they exercise the activation path (the
+  slicer tests became deferred-body await tests); one duplicate was deleted. Under
+  `JS_SUSPEND=osr` four of them fail - the old path computes those results wrongly.
+- Not done: top-level await still takes the old synchronous-peek fallback; a `then`
+  getter that throws is not caught by the resolve function; `arguments` inside an
+  async arrow is not the enclosing function's.
+
 ## What it deletes (after S5/S7)
 
 Generator rewrite in `JsIRToHL.fs` (~200); forced-CPS check in `Compile.fs` (~90);
