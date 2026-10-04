@@ -16,7 +16,8 @@
 ///   magic         : 8 bytes  = "BLV4SNAP"
 ///   version       : u32      = 11
 ///   created_unix  : i64      = unix epoch seconds (for staleness checks)
-///   source_hash   : 32 bytes = SHA-256 over key source files; if the loader
+///   source_hash   : 32 bytes = SHA-256 over the MVIDs of the assemblies in the
+///                              application directory and key source files; if the loader
 ///                              recomputes a different hash, the snapshot is
 ///                              treated as stale and ignored
 ///
@@ -81,7 +82,7 @@ open System.Text
 let private MAGIC = "BLV4SNAP"
 
 [<Literal>]
-let private VERSION = 12u
+let private VERSION = 13u
 
 type RuntimeThunkEntry =
     { Label: string
@@ -168,9 +169,51 @@ let private enumerateSourceFiles (repoRoot: string) : string list =
             yield! Directory.GetFiles(p, "*.fs", SearchOption.AllDirectories)
                    |> Array.sort ]
 
+/// The build identity of the running engine: the module version id of every
+/// managed assembly in the application directory (name-sorted). The compiler
+/// writes a new MVID whenever an assembly's content changes, so a rebuild of
+/// the engine, the compiler, the assembler, the app or a language pack gives a
+/// different identity even when the hashed source files are the same as at
+/// save time (sources edited, a snapshot written by the OLD binary under the
+/// NEW source hash, then the build: the source hash alone accepted that
+/// snapshot). A file that is not a managed assembly contributes its bytes.
+let private binaryIdentity () : byte[] =
+    use ms = new MemoryStream()
+    let baseDir = AppContext.BaseDirectory
+    let files =
+        if Directory.Exists baseDir then
+            Directory.GetFiles(baseDir, "*.dll", SearchOption.TopDirectoryOnly)
+            |> Array.sortWith (fun a b -> String.CompareOrdinal(Path.GetFileName a, Path.GetFileName b))
+        else [||]
+    for path in files do
+        let nameBytes = Encoding.UTF8.GetBytes(Path.GetFileName path)
+        ms.Write(nameBytes, 0, nameBytes.Length)
+        let id =
+            try
+                use fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite ||| FileShare.Delete)
+                use pe = new System.Reflection.PortableExecutable.PEReader(fs)
+                if pe.HasMetadata then
+                    let md = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe)
+                    md.GetGuid(md.GetModuleDefinition().Mvid).ToByteArray()
+                else
+                    fs.Position <- 0L
+                    use sha = SHA256.Create()
+                    sha.ComputeHash(fs)
+            with _ ->
+                try
+                    use sha = SHA256.Create()
+                    sha.ComputeHash(File.ReadAllBytes path)
+                with _ -> [| 0uy |]
+        ms.Write(id, 0, id.Length)
+    ms.ToArray()
+
+/// The snapshot key: SHA-256 over the engine's build identity (above) and the
+/// snapshot-relevant source files. Either changing invalidates the snapshot.
 let private computeSourceHash (repoRoot: string) : byte[] =
     use sha = SHA256.Create()
     use ms = new MemoryStream()
+    let binId = binaryIdentity ()
+    ms.Write(binId, 0, binId.Length)
     // Include the file path in the hash so that adding/removing a file
     // from a hashed directory causes a fresh hash even if total bytes
     // happen to match.
@@ -712,7 +755,7 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
         if allowStaleSnapshotForFastIteration () then
             eprintfn "[snapshot] WARNING: loading stale snapshot because JS_SNAPSHOT_ALLOW_STALE=1"
         else
-            failwith "Snapshot stale: source files changed since save (sha256 mismatch)"
+            failwith "Snapshot stale: engine binaries or source files changed since save (sha256 mismatch)"
     // JIT segments — map each saved segment at a fresh executable base, then
     // relocate embedded absolute JIT addresses through the saved relocation
     // table. The saved exec base remains only the coordinate system for
