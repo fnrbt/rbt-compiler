@@ -129,22 +129,6 @@ type SemanticBuiltinRef = SemanticDomains.SemanticBuiltinRef
 // Expressions
 // ============================================================================
 
-/// A JS suspension point, carried by HighLang `Await` and threaded unchanged
-/// through Core (`TAwait`) and CfgIR (`SAwait`) into the CPS frame-metadata
-/// boundary. `SiteId` is the id stamped on the JsIR `EAwait` node by
-/// `JsAstToJsIR` — the single construction point. Nothing downstream re-derives
-/// it from a debug name, a walk-order counter, or a reference-keyed side table.
-///
-/// Front-ends without JS suspension points (the F#/FCS front-end) never build an
-/// `Await`, so they owe no site id; there is no sentinel and no default.
-type AwaitPoint = {
-    /// The async function's own promise, returned to the caller if the awaited
-    /// value is still pending.
-    AsyncPromise: Ident
-    /// Identity of the JsIR `EAwait` node this await came from.
-    SiteId: int
-}
-
 type Expr =
     // Values
     | Lit of Literal
@@ -212,16 +196,9 @@ type Expr =
     | Try of body:Expr
            * catches:(int * Ident list * Expr) list    // (tag, bindings, handler)
            * catchAll:Expr option
-    | Rethrow of depth:int                              // depth into catch stack
 
     // JS-specific constructs (for JS compiler)
     | ICGet of obj:Expr * propHash:int64 * icDataAddr:int64  // inline cache get
-
-    // Async/await
-    | Await of promise:Expr * site:AwaitPoint          // await promise at an identified JsIR suspension site
-
-    // Generators
-    | Yield of value:Expr * generatorState:Ident       // yield value; generatorState is the generator's state variable
 
 // ============================================================================
 // Module structure
@@ -500,8 +477,7 @@ let exprNodeSemanticDomain = function
     | Continue _
     | Return _
     | Throw _
-    | Try _
-    | Rethrow _ -> SourceNeutralSemantics
+    | Try _ -> SourceNeutralSemantics
     | RuntimeCall _ -> RuntimeSemantics
     | JsCall _ -> JavaScriptSemantics
     | WasmCall _ -> WasmSemantics
@@ -529,9 +505,7 @@ let exprNodeSemanticDomain = function
     | JsArraySet _
     | JsNewArray _
     | JsNewObject _
-    | ICGet _
-    | Await _
-    | Yield _ -> JavaScriptSemantics
+    | ICGet _ -> JavaScriptSemantics
 
     | SemanticBuiltin(builtin, _) -> builtin.Domain
 
@@ -599,7 +573,7 @@ let coreBoundarySemanticValidationOptions = {
 
 let rec private semanticChildren (expr: Expr) : (string * Expr) list =
     match expr with
-    | Lit _ | Var _ | Continue _ | Rethrow _ -> []
+    | Lit _ | Var _ | Continue _ -> []
     | Let(_, value, body) -> ["value", value; "body", body]
     | Set(_, value) -> ["value", value]
     | LetRec(bindings, body) ->
@@ -649,8 +623,6 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
         match catchAll with
         | Some handler -> ("body", body) :: catchChildren @ ["catchAll", handler]
         | None -> ("body", body) :: catchChildren
-    | Await(promise, _) -> ["promise", promise]
-    | Yield(value, _) -> ["value", value]
 
 let collectSemanticDomains (expr: Expr) =
     let rec loop acc expr =
@@ -699,10 +671,7 @@ let semanticNodeName = function
     | Intrinsic(intrinsic, _) -> sprintf "Intrinsic(%A)" intrinsic
     | Throw(tag, _) -> sprintf "Throw(%d)" tag
     | Try _ -> "Try"
-    | Rethrow _ -> "Rethrow"
     | ICGet(_, prop, _) -> sprintf "ICGet(%A)" prop
-    | Await _ -> "Await"
-    | Yield _ -> "Yield"
 
 let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
     let appendPath parent child =
@@ -901,14 +870,8 @@ let rec prettyPrint (expr: Expr) : string =
             sprintf "catch #%d (%s) -> %s" tag (bindings |> List.map Ident.toLabel |> String.concat ", ") (prettyPrint handler))
         let catchAllStr = catchAll |> Option.map (fun h -> sprintf "catch_all -> %s" (prettyPrint h)) |> Option.defaultValue ""
         sprintf "try {\n  %s\n} %s %s" (indent (prettyPrint body)) (String.concat " " catchStr) catchAllStr
-    | Rethrow d ->
-        sprintf "rethrow %d" d
     | ICGet(obj, propHash, icDataAddr) ->
         sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyPrint obj) propHash icDataAddr
-    | Await(promise, site) ->
-        sprintf "await %s (asyncPromise=%s, site=%d)" (prettyPrint promise) (Ident.toLabel site.AsyncPromise) site.SiteId
-    | Yield(value, genState) ->
-        sprintf "yield %s (genState=%s)" (prettyPrint value) (Ident.toLabel genState)
 
 // ============================================================================
 // Analysis: find modified variables
@@ -961,10 +924,7 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
         let catchMods = catches |> List.map (fun (_, _, h) -> modifiedVars h) |> Set.unionMany
         let catchAllMods = catchAll |> Option.map modifiedVars |> Option.defaultValue Set.empty
         Set.unionMany [bodyMods; catchMods; catchAllMods]
-    | Rethrow _ -> Set.empty
     | ICGet(obj, _, _) -> modifiedVars obj
-    | Await(promise, _) -> modifiedVars promise
-    | Yield(value, _) -> modifiedVars value
 
 /// Find all free variables in an expression (referenced but not locally bound).
 /// Iterative to stay stack-safe on deeply nested JS-generated HL trees.
@@ -1063,10 +1023,5 @@ let freeVars (expr: Expr) : Set<Ident> =
             match catchAll with
             | Some h -> work.Push(h, bound)
             | None -> ()
-        | Rethrow _ -> ()
-        | Await(promise, _) ->
-            work.Push(promise, bound)
-        | Yield(value, _) ->
-            work.Push(value, bound)
 
     free

@@ -16,7 +16,6 @@ open Js.IR.SemanticDomains
 /// Lambda/continuation classification
 type LambdaKind =
     | OneShot      // Administrative: join points, loops - stack/inline
-    | AwaitResume  // Await continuation: OneShot semantics, but lifted to function for saving
     | Escaping     // User lambdas: stored, returned - needs heap closure
 
 /// CPS values (atomic)
@@ -38,11 +37,6 @@ let cpsPrimSemanticDomain = function
     | CpsJsOp _ -> JavaScriptSemantics
     | CpsBuiltin _ -> UnknownSemantics
     | CpsSemanticBuiltin builtin -> builtin.Domain
-
-let cpsPrimBuiltinName = function
-    | CpsBuiltin name -> Some name
-    | CpsSemanticBuiltin builtin -> Some builtin.Name
-    | _ -> None
 
 let primSemanticDomainMismatches context prim =
     SemanticDomains.semanticDomainMismatchErrors
@@ -118,9 +112,6 @@ type CpsExpr =
     | CpsThrow of tag: int * payload: CpsValue list
     | CpsRethrow of depth: int
 
-    // Note: CpsAwait no longer exists - await is expanded to control flow at CPS level
-    // using builtins: __promise_get_state, __promise_get_value, __promise_set_continuation
-
     // Mutually recursive local functions
     | CpsLetRec of CpsFunDef list * CpsExpr
 
@@ -164,7 +155,7 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%slet %s = %s(%s)\n%s" indent (Ident.toLabel x) primStr argsStr (prettyExpr indent body)
     | CpsLetCont(name, params, kind, contBody, body) ->
-        let kindStr = match kind with OneShot -> "oneshot" | AwaitResume -> "await-resume" | Escaping -> "escaping"
+        let kindStr = match kind with OneShot -> "oneshot" | Escaping -> "escaping"
         let paramsStr = params |> List.map Ident.toLabel |> String.concat ", "
         sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr (Ident.toLabel name) paramsStr (prettyExpr i contBody) indent (prettyExpr indent body)
     | CpsAppCont(cont, args) ->
@@ -246,9 +237,3 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
     | CpsAppFSharpClosure(clo, args, k) ->
         sprintf "%sfsharp_closure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
     | _ -> sprintf "%s<unhandled>" indent
-
-let prettyProgram (p: CpsProgram) : string =
-    let funcs = p.Functions |> List.map (fun f ->
-        sprintf "fun %s(%s) =\n%s" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr "  " f.Body))
-    let main = sprintf "main =\n%s" (prettyExpr "  " p.Main)
-    String.concat "\n\n" (funcs @ [main])

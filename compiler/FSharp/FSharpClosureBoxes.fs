@@ -130,7 +130,6 @@ let rec private collectRawFloatTerm
             for f in funs do work.Push f.Body
             work.Push body
         | C.TTry(body, _, handler) -> work.Push handler; work.Push body
-        | C.TAwait(e, _, _, k) | C.TYield(e, _, _, k) -> collectRawFloatExpr seeds e; work.Push k
 
 /// Compute the set of variables that hold raw f64 bits, closing seeds over pure copies.
 let private analyzeRawFloatVars (t: C.Term) : Set<C.Var> =

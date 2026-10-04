@@ -199,7 +199,7 @@ S0 and S1 are independent. S6 may precede S5.
   rest-parameter rewrite as ordinary functions); a separate AST node for async
   arrows, lowered as an arrow (lexical `this`) on activations only - the OSR path
   keeps compiling it as an anonymous async function until it is deleted.
-- The 15 tests in `--jsruntime-test` / `--await-osr-lazy-test` that asserted await-OSR
+- The 15 tests in `--jsruntime-test` / `--await-osr-lazy-test` (since S5a: `--await-deferred-body-test`) that asserted await-OSR
   internals (descriptor and materialisation counts, slice sizes, frame origins) now
   assert what their scripts compute, so they exercise the activation path (the
   slicer tests became deferred-body await tests); one duplicate was deleted. Under
@@ -207,6 +207,83 @@ S0 and S1 are independent. S6 may precede S5.
 - Not done: top-level await still takes the old synchronous-peek fallback; a `then`
   getter that throws is not caught by the resolve function; `arguments` inside an
   async arrow is not the enclosing function's.
+
+### S5a as built
+
+Stage S5 is split: S5a deleted the old await machinery on the baseline, front-end
+and runtime side; S5b deletes what that leaves unreferenced in the optimizing-tier
+IR pipeline (`compiler/IR/`, `js/Compile/JsIRToHL.fs`).
+
+- Gone: the `JS_SUSPEND` switch (one mechanism, no mode), every
+  `JS_BASELINE_AWAIT_OSR_*` flag, the installer and slicer, the syntax scaffold, the
+  promise-stub desugar, tier routing by program shape (every script is baseline's),
+  `BaselineOsr.fs`, the frame-state walk of `JsIRFrameState.fs`, the JsIR slicing
+  helpers, baseline's resume-closure builder and frame-origin loader, the async
+  capability prologue, the 2- and 4-argument builtin-call words, the builtins
+  `promise_resolve_any` / `promise_reject_any` / `linearity_closure_create_env` /
+  `baseline_osr_snapshot*` / `baseline_osr_enter_snapshot`, `Promise.__setContinuationAny`
+  and `adoptPromise`. Async arrows are always lexical.
+- Kept until S5b (deleted there), because the optimizing tier's `LLetAwait` lowering
+  (`compiler/IR/LowerToLowIR.fs`) still emits a call to it: the builtin
+  `promise_set_continuation_any`, and with it the reaction shape it creates (`child`
+  undefined) and the code in `BrowserPromiseRuntime` that runs such a reaction
+  (`isEngineContinuationReaction`, the continuation branch of `runPlainReaction`,
+  `requeueReactionTailBeforePending`). That tier is only reached for JS with
+  `JS_DIRECT_OPTIMIZING=1` or `JS_JSIR_HL_FRONTEND=1`, and an `await` there does not
+  complete on master either (the microtask loop hits its iteration cap).
+- Kept until S5b: `JsIRFrameState.canonicalFunctionName` (used by `JsIRToHL.fs`; now
+  in `JsIR.fs`) and `formatOrigin` (used by the optimizing tier's await-resume dump).
+- Top-level await is unchanged: `emitTopLevelAwaitSyncPeekInline` in `BaselineV4.fs`
+  peeks the operand with `promise_get_state_any` / `promise_get_value_any`; a pending
+  operand ends the script. A real implementation compiles the program body as a
+  suspendable function (Q8).
+- Tests: `--await-osr-lazy-test` is `--await-deferred-body-test`, `--await-osr-scaffold-test`
+  is `--await-behaviour-test`. The Linearity await-resume and JsIR frame-state unit
+  tests are deleted. 64 behavioural await tests in `--jsruntime-test` that were gated
+  behind the retired scaffold flags (and so never ran) run unconditionally now. The
+  conformance gate has no per-mode marks.
+
+### S5b as built
+
+The optimizing-tier side. `JsIRToHL` no longer emits a suspension node (a suspendable
+function on that tier is rejected), so everything below HighLang that only suspension
+used is gone. What S5a kept "for S5b" went with it.
+
+- Node kinds deleted, with every match arm in the pipeline, the F# pack
+  (`compiler/FSharp/`), the F# experiment and `test-cps`: `HL.Await`, `HL.Yield`,
+  `HL.Rethrow`, `HL.AwaitPoint`, Core `TAwait` / `TYield`, CfgIR `SAwait` / `SYield`,
+  the `AwaitResume` continuation kind (CPS and linear), `LLetAwait`, and
+  `LFunDef.IsJsEntry`. None had a producer left: JsIRToHL, QuoteLang and the F#
+  front-ends only ever matched them.
+- `Linearity.fs`: the await-resume microtask program, box-capture rewrite, resume
+  program builder, resume-info collection, frame-origin propagation, capture
+  descriptions, catch-handler hoisting, stale-pop and leak repairs, and the helper
+  families only they reached (3333 -> ~890 lines).
+- `LowerToLowIR.fs`: the `LLetAwait` lowering and the JS-entry ABI machinery that only
+  await-resume continuations used (`JsEntryFuncs`, `collectJsEntryFunctions`).
+- `HLToCore.fs`: `hasSuspension` and the suspension-only sequencing path
+  (`appendSequencedTail`).
+- Frame origins: `compiler/IR/FrameState.fs` and `js/Compile/JsIRFrameState.fs` are
+  deleted, with the origin tracking in `CpsEmit`, `SSA`, `CoreUniquify`, `HLToCore`,
+  `ClosureConvert`, `CoreToCFG`, `Linearity` and `VarInit.FrameOrigin`. The one thing
+  that table still decided was "is this parameter the closure environment"
+  (`FrameEnv`); every such parameter is also named `env` / `env_*` / `env$*`, which the
+  same four checks already accepted, so the checks are by name only now. This is not
+  proved by the compiler: it was measured (a temporary probe logged any parameter the
+  tag accepted and the name did not - none over the runtime, the 437 HL-tier cases,
+  `test-cps` and the 75-row F# sweep) and the compiled runtime is byte-identical
+  (same `codeHash`) before and after the pipeline deletions.
+- Runtime: `promise_set_continuation_any`, the `child = undefined` reaction path in
+  `BrowserPromiseRuntime` (`isEngineContinuationReaction`, the continuation branch of
+  `runPlainReaction`, `requeueReactionTailBeforePending`), the raw-promise builtins
+  `promise_create` ... `promise_reject`, the generator builtins `gen_create` /
+  `gen_save_cont` / `gen_set_done` / `gen_check_throw`, the eager `forOfIter` global,
+  and their metadata arms.
+- Kept: `CpsRethrow` / `LRethrow` (not on the list; `HL.Rethrow` was their only source,
+  so they are dead too); the multi-catch `get_exn_tag` path in `HLToCore.fs` (no
+  producer builds such a `Try` and no `get_exn_tag` builtin exists, but removing the
+  arm needs a replacement, not a deletion); the raw-promise branches inside
+  `promise_get_state_any` / `promise_get_value_any`, which top-level await still calls.
 
 ## What it deletes (after S5/S7)
 

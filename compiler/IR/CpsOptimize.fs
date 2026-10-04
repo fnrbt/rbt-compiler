@@ -631,7 +631,6 @@ let private collectContinuationFacts (program: CpsProgram) =
         defs.[name] <- { Kind = kind; Params = pars; Body = contBody }
         match kind with
         | OneShot -> ()
-        | AwaitResume
         | Escaping -> unsafe.Add name |> ignore
 
     let addDirectCall name =

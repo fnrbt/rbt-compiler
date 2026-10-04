@@ -11,11 +11,8 @@ open Js.IR.Linearity
 open Js.IR.Ident
 
 let private isEnvParam (p: Ident) =
-    match FrameState.tryGet p with
-    | Some FrameState.FrameEnv -> true
-    | _ ->
-        let name = Ident.name p
-        name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
+    let name = Ident.name p
+    name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
 module Low = Js.IR.LowIR
 
 let private smi (n: int64) =
@@ -139,7 +136,7 @@ type LowerCtx = {
     LoopConts: System.Collections.Generic.Dictionary<Ident, string * Low.VReg list>
     /// Reverse lookup: Ident.toLabel string -> (label name, param vregs) for catch pushes
     LoopContsByLabel: System.Collections.Generic.Dictionary<string, string * Low.VReg list>
-    /// Lifted continuations (AwaitResume/Escaping) that become functions
+    /// Lifted continuations (Escaping) that become functions
     /// These will be added to the program's function list
     LiftedConts: ResizeArray<Low.FunDef>
     /// Closure-converted continuations: these have a closure value bound
@@ -166,12 +163,6 @@ type LowerCtx = {
     /// Functions that can use the cheaper internal direct-call ABI even when the
     /// enclosing module uses JS-call convention at public/closure boundaries.
     DirectCallFuncs: System.Collections.Generic.HashSet<Ident>
-    /// Functions entered from JavaScript through the generic call path
-    /// (`fn_apply`): await-resume continuations, which the promise reaction
-    /// drain invokes as ordinary JS functions. They must be defined AND called
-    /// with the JsCall ABI even though they take an env and no `this` — the
-    /// shape that otherwise selects the compact direct-call ABI.
-    JsEntryFuncs: System.Collections.Generic.HashSet<Ident>
     /// When true, current function has env param (closure-converted).
     /// js_arg_count/js_args_base must adjust to exclude the env slot.
     mutable HasEnvParam: bool
@@ -249,7 +240,6 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     | LLetICGet(_, _, _, _, body) -> containsAppCont contName body
     | LPushCatch(_, body) -> containsAppCont contName body
     | LPopCatch body -> containsAppCont contName body
-    | LLetAwait(_, _, _, _, resumeBody) -> containsAppCont contName resumeBody
     | LLetCont(_, _, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
     | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) -> containsAppCont contName thn || containsAppCont contName els
@@ -286,7 +276,6 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
     | LInternalClosureCall(_, _, _, body)
     | LFSharpClosureCall(_, _, _, body) ->
         countAppCont contName body
-    | LLetAwait(_, _, _, _, resumeBody) -> countAppCont contName resumeBody
     | LLetCont(_, _, _, contBody, body) ->
         countAppCont contName contBody + countAppCont contName body
     | LIfJsBool(_, thn, els)
@@ -317,7 +306,6 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
     | LInternalClosureCall(_, _, _, body)
     | LFSharpClosureCall(_, _, _, body) ->
         countAppContInCurrentContinuation contName body
-    | LLetAwait(_, _, _, _, resumeBody) -> countAppContInCurrentContinuation contName resumeBody
     | LLetCont(_, _, _, _nestedContBody, body) ->
         countAppContInCurrentContinuation contName body
     | LIfJsBool(_, thn, els)
@@ -353,7 +341,6 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
         | LInternalClosureCall(_, _, _, body)
         | LFSharpClosureCall(_, _, _, body)
         | LPopCatch body -> scan body
-        | LLetAwait(_, _, _, _, resumeBody) -> scan resumeBody
         | LLetCont(_, _, _, contBody, body) -> scan contBody; scan body
         | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> scan thn; scan els
@@ -402,7 +389,6 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LFSharpClosureCall(_, _, _, body)
         | LPushCatch(_, body)
         | LPopCatch body -> scan body
-        | LLetAwait(_, _, _, _, resumeBody) -> scan resumeBody
         | LIfJsBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> scan thn; scan els
         | LTry(body, catches, catchAll) ->
@@ -464,17 +450,15 @@ let lowerValues (ctx: LowerCtx) (vs: LValue list) : Low.Atom list =
 /// RequireObjectCoercible for a property read (`obj.p`, `obj[k]`, `obj.#p`).
 /// Per spec a read on a null/undefined receiver throws a TypeError; the baseline
 /// read words already do, but the HL/CPS lowering fed every read to a plain get
-/// that returns `undefined`, so the tiers disagreed and a null-deref inside a
-/// try/catch across an await was swallowed. This wraps the ordinary get with the
+/// that returns `undefined`, so the tiers disagreed. This wraps the ordinary get with the
 /// coercible check: when `objAtom` is null (tag 2) or undefined (tag 3) it loads
 /// the pre-built context TypeError singleton (null vs undefined chosen by tag)
 /// and throws it via ThrowWithUnwind — the same singleton the baseline throws —
 /// so the surrounding handler observes a catchable TypeError. Otherwise it runs
 /// `getThenBody`, the caller's real get bound to the result vreg and threaded to
 /// the continuation. No new runtime builtin is introduced (only obj_get_by_val /
-/// the IC, both already present in every compile path and snapshot), so this
-/// lowers in the main compile, the await-OSR descriptor recompile, and the
-/// scaffold paths alike. Optional (`?.`) chains are desugared to an explicit
+/// the IC, both already present in every compile path and snapshot). Optional
+/// (`?.`) chains are desugared to an explicit
 /// nullish guard before the read reaches here, so they never throw.
 ///
 /// The six scratch vregs are allocated eagerly (call time, matching the other
@@ -577,8 +561,6 @@ let private containsEnvGetL (expr: LExpr) : bool =
         | LInternalClosureCall(_, _, _, body)
         | LFSharpClosureCall(_, _, _, body) ->
             work.Push(body)
-        | LLetAwait(_, _, _, _, resumeBody) ->
-            work.Push(resumeBody)
         | LLetCont(_, _, _, contBody, body) ->
             work.Push(body)
             work.Push(contBody)
@@ -618,8 +600,7 @@ let private collectAddressTakenFunctions (prog: LProgram) =
         | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
         | LJsClosureCall(_, _, _, body)
         | LInternalClosureCall(_, _, _, body)
-        | LFSharpClosureCall(_, _, _, body)
-        | LLetAwait(_, _, _, _, body) ->
+        | LFSharpClosureCall(_, _, _, body) ->
             walk body
         | LLetCont(_, _, _, contBody, body) ->
             walk contBody
@@ -666,8 +647,7 @@ let private collectDirectCallArgCounts (prog: LProgram) =
         | LJsCallIndirect(_, _, _, body)
         | LJsClosureCall(_, _, _, body)
         | LInternalClosureCall(_, _, _, body)
-        | LFSharpClosureCall(_, _, _, body)
-        | LLetAwait(_, _, _, _, body) ->
+        | LFSharpClosureCall(_, _, _, body) ->
             walk body
         | LLetCont(_, _, _, contBody, body) ->
             walk contBody
@@ -707,8 +687,7 @@ let private containsJsArgumentsBuiltin (expr: LExpr) =
             | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
             | LJsClosureCall(_, _, _, body)
             | LInternalClosureCall(_, _, _, body)
-            | LFSharpClosureCall(_, _, _, body)
-            | LLetAwait(_, _, _, _, body) ->
+            | LFSharpClosureCall(_, _, _, body) ->
                 walk body
             | LLetCont(_, _, _, contBody, body) ->
                 walk contBody
@@ -724,62 +703,6 @@ let private containsJsArgumentsBuiltin (expr: LExpr) =
             | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
     walk expr
     found
-
-/// Functions entered from JavaScript through the generic call path (`fn_apply`).
-///
-/// Await-resume continuations are exactly that: `LLetAwait` lowers to
-/// `fn_apply(resumeClosure, undefined, [state; value])` when the awaited promise
-/// has already settled, and when it settles later the promise reaction drain
-/// calls the very same closure as an ordinary JS function. Both entries use the
-/// JsCall ABI ([RBP+16]=this, [RBP+24]=argCount, [RBP+32...]=env then args).
-///
-/// Their `env && not this` parameter shape would otherwise select the compact
-/// direct-call ABI (params at [RBP+16+i*8]), and the resumed frame would read
-/// every parameter from the wrong stack slot: env <- this, state <- argCount,
-/// value <- the closure itself.
-///
-/// Identity comes from the IR, never from a name: the `AwaitResume`
-/// continuation kind, plus `IsJsEntry` on the functions those continuations were
-/// lifted into (`Linearity.liftAwaitResumeConts`).
-let private collectJsEntryFunctions (prog: LProgram) =
-    let result = System.Collections.Generic.HashSet<Ident>()
-    for f in prog.Functions do
-        if f.IsJsEntry then result.Add f.Name |> ignore
-    let rec walk e =
-        match e with
-        | LLetVal(_, _, body) | LLetPrim(_, _, _, body)
-        | LLetLoad(_, _, _, body) | LStore(_, _, _, body)
-        | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
-        | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
-        | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
-        | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
-        | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
-        | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
-        | LPushCatch(_, body) | LPopCatch body
-        | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
-        | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
-        | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body)
-        | LFSharpClosureCall(_, _, _, body)
-        | LLetAwait(_, _, _, _, body) ->
-            walk body
-        | LLetCont(name, _, kind, contBody, body) ->
-            if kind = Linearity.AwaitResume then result.Add name |> ignore
-            walk contBody
-            walk body
-        | LIfJsBool(_, thn, els)
-        | LIfRawBool(_, thn, els) ->
-            walk thn
-            walk els
-        | LTry(body, catches, catchAll) ->
-            walk body
-            catches |> List.iter (fun (_, _, h) -> walk h)
-            catchAll |> Option.iter walk
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
-    prog.Functions |> List.iter (fun f -> walk f.Body)
-    walk prog.Main
-    result
 
 /// The env identifier of a scope with parameters `pars`: the env parameter is
 /// the first parameter, or the second when a `this` parameter precedes it.
@@ -849,7 +772,7 @@ let private computeEnvSlotClosureTargets (prog: LProgram) =
                     walk body
                 | LLetCont(name, pars, kind, contBody, body) ->
                     match kind with
-                    | Linearity.AwaitResume | Linearity.Escaping ->
+                    | Linearity.Escaping ->
                         // Lifted into its own function with its own env.
                         walkNested (envParamOf pars |> Option.map (fun envId -> envId, name)) contBody
                     | _ -> walk contBody
@@ -867,8 +790,7 @@ let private computeEnvSlotClosureTargets (prog: LProgram) =
                 | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
                 | LJsClosureCall(_, _, _, body)
                 | LInternalClosureCall(_, _, _, body)
-                | LFSharpClosureCall(_, _, _, body)
-                | LLetAwait(_, _, _, _, body) ->
+                | LFSharpClosureCall(_, _, _, body) ->
                     walk body
                 | LIfJsBool(_, thn, els)
                 | LIfRawBool(_, thn, els) ->
@@ -1230,9 +1152,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     // receiver must still throw (never probe the IC with a non-object).
                     let coercible = coercibleReadWrapper ctx objAtom
                     frames.Add(fun b -> coercible (Low.LetICGet(vreg, objAtom, propHash, icDataAddr, b))); cur <- body
-                | LLetAwait _ ->
-                    clearLinearPrimCse cse
-                    keepGoing <- false
                 | LCall(var, func, args, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
@@ -1247,8 +1166,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         | true, value -> value
                         | false, _ -> false
                     let directCallAbi =
-                        not (ctx.JsEntryFuncs.Contains func)
-                        && (ctx.DirectCallFuncs.Contains(func)
+                        (ctx.DirectCallFuncs.Contains(func)
                             || (calleeHasEnv && not calleeHasThis))
                     if directCallAbi then
                         frames.Add(fun b -> Low.Call(vreg, funcLabel, argAtoms, b))
@@ -1332,21 +1250,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let entryAddrReg = fresh ctx
                     let funcPtrReg = fresh ctx
                     let funcTableBase = funcTableBaseAddr
-                    // A JS-entry target (await-resume continuation) is compiled
-                    // with the JsCall ABI, so an internal call to it must use the
-                    // JsCall ABI too.
-                    let targetIsJsEntry =
-                        match closure with
-                        | LVar closureId ->
-                            match ctx.ClosureFuncVars.TryGetValue closureId with
-                            | true, funcName -> ctx.JsEntryFuncs.Contains funcName
-                            | false, _ -> false
-                        | LConst _ -> false
                     let callBody b =
-                        if targetIsJsEntry then
-                            Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, Low.Lit Tag.Undefined, closureAtom :: argAtoms, b)
-                        else
-                            Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)
+                        Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)
                     frames.Add(fun b ->
                         Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
                             Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
@@ -1400,9 +1305,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, thisArg, restArgs, b)
                             | [] ->
                                 Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, Low.Lit Tag.Undefined, [], b)
-                        | Some funcName, false, true when ctx.JsEntryFuncs.Contains funcName ->
-                            // JS-entry target: defined with the JsCall ABI.
-                            Low.JsCallIndirect(vreg, Low.Vreg funcPtrReg, Low.Lit Tag.Undefined, closureAtom :: argAtoms, b)
                         | _, false, true ->
                             Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)
                         | _, false, false ->
@@ -1466,7 +1368,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         push ctx contBody (fun lowContBody ->
                             push ctx body (fun lowBody ->
                                 deliver itemCont (applyFrames (Low.MultiLabel([("__body_" + nameLabel, [], lowBody); (labelName, paramVregs, lowContBody)])) frames)))
-                | Linearity.AwaitResume | Linearity.Escaping ->
+                | Linearity.Escaping ->
                     let contHasEnvParam =
                         match pars with
                         | first :: _ -> isEnvParam first
@@ -1494,7 +1396,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             | Some envId, (true, slots) -> Some(envId, slots)
                             | _ -> None
                         DirectCallFuncs = ctx.DirectCallFuncs
-                        JsEntryFuncs = ctx.JsEntryFuncs
                         HasEnvParam = contHasEnvParam
                         CaptureParamCount = 0
                         UninitVRegs = ResizeArray<Low.VReg>()
@@ -1518,72 +1419,14 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             EnvParam = contHasEnvParam
                             // An Escaping continuation is applied by lowered code
                             // (LAppCont -> CallIndirect), which uses the direct-call
-                            // ABI. An AwaitResume continuation is entered from JS
-                            // through fn_apply, so it must use the JsCall ABI.
-                            DirectCallAbi = (kind <> Linearity.AwaitResume)
+                            // ABI.
+                            DirectCallAbi = true
                             Body = prependUninitInits contCtx lowContBody
                         }
                         ctx.LiftedConts.Add(contFun)
                         ctx.ClosureConts.[name] <- max 0 contUserParamCount
                         ctx.PendingConts.[name] <- (pars, contBody)
                         push ctx body (fun lowBody -> deliver itemCont (applyFrames lowBody frames)))
-            | LLetAwait(_var, promise, asyncPromise, resumeCont, _resumeBody) ->
-                let promiseAtom = lowerValue ctx promise
-                let promiseReg = fresh ctx
-                let asyncPromiseReg =
-                    match ctx.Vars.TryGetValue(asyncPromise) with
-                    | true, reg -> reg
-                    | false, _ ->
-                        let reg = fresh ctx
-                        ctx.Vars.[asyncPromise] <- reg
-                        reg
-                let resumeClosureAtom = lowerValue ctx (LVar resumeCont)
-                let attachResultReg = fresh ctx
-                let attachMissStateReg = fresh ctx
-                let attachMissValueReg = fresh ctx
-                let attachMissStateShiftedReg = fresh ctx
-                let attachMissStateTaggedReg = fresh ctx
-                let attachMissArgsReg = fresh ctx
-                let attachMissCallResultReg = fresh ctx
-                let continueWith stateReg valueReg stateShiftedReg stateTaggedReg argsReg callResultReg =
-                    Low.LetPrim(
-                        stateShiftedReg,
-                        Low.LowOp(IShl W64),
-                        [Low.Vreg stateReg; Low.Lit 3L],
-                        Low.LetPrim(
-                            stateTaggedReg,
-                            Low.LowOp(IOr W64),
-                            [Low.Vreg stateShiftedReg; Low.Lit 1L],
-                            Low.LetJsNewArray(
-                                argsReg,
-                                [Low.Vreg stateTaggedReg; Low.Vreg valueReg],
-                                Low.LetPrim(
-                                    callResultReg,
-                                    Low.javaScriptLowBuiltin "fn_apply",
-                                    [resumeClosureAtom; Low.Lit Js.IR.Types.Tag.Undefined; Low.Vreg argsReg],
-                                    Low.Return(Low.Vreg asyncPromiseReg)))))
-                let continueAfterAttachMiss =
-                    Low.LetPrim(
-                        attachMissStateReg,
-                        Low.javaScriptLowBuiltin "promise_get_state_any",
-                        [Low.Vreg promiseReg],
-                        Low.LetPrim(
-                            attachMissValueReg,
-                            Low.javaScriptLowBuiltin "promise_get_value_any",
-                            [Low.Vreg promiseReg],
-                            continueWith attachMissStateReg attachMissValueReg attachMissStateShiftedReg attachMissStateTaggedReg attachMissArgsReg attachMissCallResultReg))
-                let suspendAwait =
-                    Low.LetPrim(
-                        attachResultReg,
-                        Low.javaScriptLowBuiltin "promise_set_continuation_any",
-                        [Low.Vreg promiseReg; resumeClosureAtom],
-                        Low.CaseRawBool(
-                            Low.Vreg attachResultReg,
-                            Low.Return(Low.Vreg asyncPromiseReg),
-                            continueAfterAttachMiss))
-                let low =
-                    Low.LetAtom(promiseReg, promiseAtom, suspendAwait)
-                deliver itemCont (applyFrames low frames)
             | LAppCont(cont, args) ->
                 match ctx.LoopConts.TryGetValue(cont) with
                 | true, (labelName, paramVregs) ->
@@ -1600,14 +1443,8 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                         let entryAddrReg = fresh ctx
                         let funcPtrReg = fresh ctx
                         let funcTableBase = funcTableBaseAddr
-                        // A JS-entry continuation (await-resume) is compiled with
-                        // the JsCall ABI; applying it from lowered code must use
-                        // that ABI too.
                         let callBody =
-                            if ctx.JsEntryFuncs.Contains cont then
-                                Low.JsCallIndirect(resultReg, Low.Vreg funcPtrReg, Low.Lit Tag.Undefined, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg))
-                            else
-                                Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg))
+                            Low.CallIndirect(resultReg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, Low.Return(Low.Vreg resultReg))
                         let low =
                             Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
                                 Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
@@ -1718,16 +1555,6 @@ let lowerProgramWithOptimizationContract
     let directCallFuncs =
         if jsCallConvention then computeDirectCallAbiCandidates prog
         else System.Collections.Generic.HashSet<Ident>()
-    // Await-resume continuations are entered from JS: `LLetAwait` lowers to
-    // `fn_apply(resumeClosure, ...)` for an already-settled promise, and the
-    // promise reaction drain calls the very same closure as a JS function when
-    // the promise settles later. Both entries use the JsCall ABI, so the
-    // continuation must be defined (and internally called) with that ABI — the
-    // `env && not this` shape would otherwise select the direct-call ABI and
-    // every parameter would be read from the wrong stack slot. Identity comes
-    // from the IR: the AwaitResume continuation kind, and `IsJsEntry` on the
-    // functions those continuations were lifted into. No names, no walk order.
-    let jsEntryFuncs = collectJsEntryFunctions prog
     envSlotClosureTargets <- computeEnvSlotClosureTargets prog
     let explicitFunctionNames = System.Collections.Generic.Dictionary<string, string>()
     for (funcLabel, jsName) in preseedFunctionNames do
@@ -1785,7 +1612,6 @@ let lowerProgramWithOptimizationContract
                     | _ -> None
                 else None
             DirectCallFuncs = directCallFuncs
-            JsEntryFuncs = jsEntryFuncs
             HasEnvParam = false
             CaptureParamCount = 0
             UninitVRegs = ResizeArray<Low.VReg>()
@@ -1812,8 +1638,7 @@ let lowerProgramWithOptimizationContract
         preRegisterHandlerConts ctx f.Body
         let body = lower ctx f.Body
         let directCallAbi =
-            not (jsEntryFuncs.Contains f.Name)
-            && (directCallFuncs.Contains(f.Name)
+            (directCallFuncs.Contains(f.Name)
                 || (hasEnvParam && not hasThisParam))
         { Low.Name = fNameLabel
           Low.Params = List.length f.Params
@@ -1837,7 +1662,6 @@ let lowerProgramWithOptimizationContract
         ClosureFuncVars = System.Collections.Generic.Dictionary<Ident, Ident>()
         EnvSlotClosureTargets = None
         DirectCallFuncs = directCallFuncs
-        JsEntryFuncs = jsEntryFuncs
         HasEnvParam = false
         CaptureParamCount = 0
         UninitVRegs = ResizeArray<Low.VReg>()

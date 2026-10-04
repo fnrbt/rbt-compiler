@@ -208,7 +208,6 @@ let private coreGlobalSyncNames =
       "jsInOp"
       "objDeleteByNameOp"
       "objDeleteByKeyOp"
-      "forOfIter"
       "forInKeysIter"
       "typeErrorNullObj"
       "typeErrorUndefinedObj" ]
@@ -519,12 +518,9 @@ let resetEngineForTesting () =
     Js.Runtime.NameSymbols.resetForCurrentWorld()
     Js.Object.Shape.registry <- Js.Object.Shape.ShapeRegistry()
     Js.Runtime.FuncTable.reset()
-    Js.IR.FrameState.clear()
-    Js.IR.FrameState.clearSeededMetadata()
     Js.IR.LowerToLowIR.resetProcessLocalStateForTesting()
     Js.Compile.JsAstToJsIR.resetProcessLocalStateForTesting()
     Js.Compile.JsIRToHL.resetProcessLocalStateForTesting()
-    Js.Compile.BaselineOsr.resetProcessLocalStateForTesting()
     Js.Runtime.BuiltinRegistry.resetForTesting()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()
     // The global read stub cache keys on (shapeId, validity-cell idx); a fresh

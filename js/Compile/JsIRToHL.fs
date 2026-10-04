@@ -3,7 +3,6 @@ module Js.Compile.JsIRToHL
 open Js.Compile.JsIR
 open Js.IR.Ident
 module HL = Js.IR.HighLang
-module FrameState = Js.IR.FrameState
 module IterationSlots = Js.QuoteLang.CoroutineLayout.ContextSlot
 
 exception UnsupportedJsIrToHl of string
@@ -578,8 +577,8 @@ and private lowerBinary ctx op a b =
 and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
     match fn.Kind with
     | Ordinary -> ()
-    | Async -> unsupportedSuspension (sprintf "async function %s" (Js.Compile.JsIRFrameState.canonicalFunctionName fn))
-    | Generator -> unsupportedSuspension (sprintf "generator function %s" (Js.Compile.JsIRFrameState.canonicalFunctionName fn))
+    | Async -> unsupportedSuspension (sprintf "async function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
+    | Generator -> unsupportedSuspension (sprintf "generator function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
     let localScope =
         collectDeclaredNames fn.Body
         |> Set.union ctx.ScopeNames
@@ -658,7 +657,7 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
         // undefined for declarations too under JS_JSIR_HL_FRONTEND=1). Giving the
         // CPS tier working names is a separate fix, below HL, and when it lands the
         // inferred name is already on the FuncDef node waiting for it.
-        let anonName = gen (Js.Compile.JsIRFrameState.canonicalFunctionName fn)
+        let anonName = gen (Js.Compile.JsIR.canonicalFunctionName fn)
         HL.LetRec([anonName, paramIds, restId, bodyExpr], HL.Var anonName)
 
 and private lowerStmtListWithFallthrough (ctx: LowerCtx) (fallthrough: HL.Expr) (stmts: Stmt list) =
@@ -1033,7 +1032,6 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
             let valueExpr = decl.Value |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
             if isLexical ctx decl.Name then
                 // The binding itself was made at function entry (see lowerFuncDef).
-                FrameState.preseed (id decl.Name) (decl.FrameOrigin |> Option.defaultValue (FrameState.FrameLocal decl.Name))
                 match decl.Value, decl.Kind with
                 | None, Var -> body
                 | _, (Let | Const) when ctx.InLoopBody && isCell ctx decl.Name ->
@@ -1045,7 +1043,6 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
                 HL.Seq(HL.JsPropSet(globalThis (), decl.Name, valueExpr), body)) rest
     | SFunctionDecl(name, fn) ->
         if isLexical ctx name then
-            FrameState.preseed (id name) (FrameState.FrameLocal name)
             HL.Seq(writeLocal ctx name (lowerFuncDef ctx fn), rest)
         else
             HL.Seq(HL.JsPropSet(globalThis (), name, lowerFuncDef ctx fn), rest)

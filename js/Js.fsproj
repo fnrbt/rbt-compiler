@@ -51,9 +51,7 @@
     <!-- Compile: JS AST → HighLang -->
     <Compile Include="Compile\ModuleLoader.fs" />
     <Compile Include="Compile\JsIR.fs" />
-    <Compile Include="Compile\JsIRFrameState.fs" />
     <Compile Include="Compile\JsAstToJsIR.fs" />
-    <Compile Include="Compile\BaselineOsr.fs" />
     <Compile Include="Compile\JsIRToHL.fs" />
     <Compile Include="Compile\IcSlots.fs" />
     <Compile Include="Compile\HlIcSeed.fs" />

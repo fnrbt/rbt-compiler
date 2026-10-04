@@ -6,7 +6,6 @@ open Js.IR.CfgIR
 open Js.IR.CFG
 open Js.IR.Dominators
 open Js.IR.Ident
-module FrameState = Js.IR.FrameState
 
 let private legacyBuiltinError pass name =
     failwithf "%s requires explicit SSemanticBuiltin nodes; found legacy builtin '%s'" pass name
@@ -88,8 +87,6 @@ let private stmtUseVars = function
     | SJsClosureCall(_, addr, args)
     | SInternalClosureCall(_, addr, args)
     | SFSharpClosureCall(_, addr, args) -> Set.union (atomVars addr) (atomsVars args)
-    | SAwait(_, promise, site, _) -> Set.add site.AsyncPromise (atomVars promise)
-    | SYield(_, value, genState) -> Set.add genState (atomVars value)
     | SPushCatch _
     | SPopCatch -> Set.empty
 
@@ -112,9 +109,7 @@ let private stmtDefVars = function
     | SInternalClosureCall(r, _, _)
     | SFSharpClosureCall(r, _, _)
     | SSemanticBuiltin(r, _, _)
-    | SIntrinsic(r, _, _)
-    | SAwait(r, _, _, _)
-    | SYield(r, _, _) -> Set.singleton r
+    | SIntrinsic(r, _, _) -> Set.singleton r
     | SBuiltin(_, name, _) ->
         legacyBuiltinError "SSA.stmtDefVars" name
     | SStore _
@@ -210,9 +205,6 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
     let freshSSA (v: Var) =
         counter <- counter + 1
         let n = Ident.gen (Ident.name v + "_phi" + string counter)
-        match FrameState.tryGet v with
-        | Some _ -> FrameState.copy n v
-        | None -> ()
         n
 
     // Collect all variables that have definitions (SLet or SSet)
@@ -229,7 +221,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
                     | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
                     | SJsClosureCall(r, _, _)
                     | SInternalClosureCall(r, _, _) | SFSharpClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
-                    | SIntrinsic(r, _, _) | SAwait(r, _, _, _) | SYield(r, _, _) -> [(r, [bid])]
+                    | SIntrinsic(r, _, _) -> [(r, [bid])]
                     | SBuiltin(_, name, _) ->
                         legacyBuiltinError "SSA.defBlocks" name
                     | _ -> []))
@@ -277,10 +269,6 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
     let freshSSA (v: Var) =
         counter <- counter + 1
         let n = Ident.gen (Ident.name v + "_" + string counter)
-        if Ident.isSource v then
-            FrameState.set n (FrameState.FrameLocal(Ident.name v))
-        else
-            FrameState.copy n v
         n
 
     // Per-variable stack of current SSA name
@@ -403,19 +391,6 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             let n = freshSSA r
             pushVar r n
             SIntrinsic(n, intr, args'), [n]
-        | SAwait(r, p, site, rejectedHandler) ->
-            let p' = renameAtom p
-            // SSA renames the asyncPromise binding; the JsIR SiteId is identity and never changes.
-            let site' = { site with AsyncPromise = currentName site.AsyncPromise }
-            let n = freshSSA r
-            pushVar r n
-            SAwait(n, p', site', rejectedHandler), [n]
-        | SYield(r, v, gs) ->
-            let v' = renameAtom v
-            let gs' = currentName gs
-            let n = freshSSA r
-            pushVar r n
-            SYield(n, v', gs'), [n]
         | SPushCatch(hb) -> SPushCatch(hb), []
         | SPopCatch -> SPopCatch, []
 
@@ -464,7 +439,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
             | SJsClosureCall(r, _, _)
             | SInternalClosureCall(r, _, _) | SFSharpClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
-            | SIntrinsic(r, _, _) | SAwait(r, _, _, _) | SYield(r, _, _) -> [r]
+            | SIntrinsic(r, _, _) -> [r]
             | SBuiltin(_, name, _) ->
                 legacyBuiltinError "SSA.stmtDefs" name
             | _ -> [])

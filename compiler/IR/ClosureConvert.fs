@@ -17,7 +17,6 @@ open Js.IR.Types
 open Js.IR.Ident
 
 module C = Js.IR.Core
-module FrameState = Js.IR.FrameState
 
 let private legacyBuiltinError pass name =
     failwithf "%s requires explicit ESemanticBuiltin nodes; found legacy builtin '%s'" pass name
@@ -178,8 +177,6 @@ let rec private containsEnvGetTerm (t: C.Term) : bool =
     | C.TLetRec(funs, body) ->
         (funs |> List.exists (fun f -> containsEnvGetTerm f.Body)) || containsEnvGetTerm body
     | C.TTry(body, _, handler) -> containsEnvGetTerm body || containsEnvGetTerm handler
-    | C.TAwait(e, _, _, k) | C.TYield(e, _, _, k) ->
-        containsEnvGetExpr e || containsEnvGetTerm k
 
 let private containsNestedLetRecTerm (t: C.Term) : bool =
     let work = System.Collections.Generic.Stack<C.Term>()
@@ -205,8 +202,6 @@ let private containsNestedLetRecTerm (t: C.Term) : bool =
         | C.TTry(body, _, handler) ->
             work.Push(handler)
             work.Push(body)
-        | C.TAwait(_, _, _, k) | C.TYield(_, _, _, k) ->
-            work.Push(k)
     found
 
 let private termNodeCount (t: C.Term) : int =
@@ -233,8 +228,6 @@ let private termNodeCount (t: C.Term) : int =
         | C.TTry(body, _, handler) ->
             work.Push(handler)
             work.Push(body)
-        | C.TAwait(_, _, _, k) | C.TYield(_, _, _, k) ->
-            work.Push(k)
     count
 
 let private freeVarsStmt (s: C.Stmt) : Set<C.Var> * Set<C.Var> =
@@ -320,9 +313,7 @@ let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
                     Set.union acc fv) Set.empty
             Set.union (Set.difference bodyFree funcNameIdents) (Set.difference funsFree bodyDefined)
         | C.TTry(body, exnVar, handler) ->
-            Set.union (freeVarsTerm body) (Set.remove exnVar (freeVarsTerm handler))
-        | C.TAwait(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (freeVarsTerm k))
-        | C.TYield(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (freeVarsTerm k)))
+            Set.union (freeVarsTerm body) (Set.remove exnVar (freeVarsTerm handler)))
 
 let rec private shallowFreeVarsTerm (t: C.Term) : Set<C.Var> =
     match t with
@@ -364,8 +355,6 @@ let rec private shallowFreeVarsTerm (t: C.Term) : Set<C.Var> =
         Set.difference (shallowFreeVarsTerm body) funcNameIdents
     | C.TTry(body, exnVar, handler) ->
         Set.union (shallowFreeVarsTerm body) (Set.remove exnVar (shallowFreeVarsTerm handler))
-    | C.TAwait(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (shallowFreeVarsTerm k))
-    | C.TYield(e, _, r, k) -> Set.union (freeVarsExpr e) (Set.remove r (shallowFreeVarsTerm k))
 
 /// Compute free variables for each function in a TLetRec group.
 /// Do not filter out compiler-generated names here: closure conversion can
@@ -405,8 +394,6 @@ let rec private mutatedVarsTerm (t: C.Term) : Set<C.Var> =
             Set.union acc (Set.difference (mutatedVarsTerm f.Body) localBound)) Set.empty
         Set.union funMuts (mutatedVarsTerm body)
     | C.TTry(body, _, handler) -> Set.union (mutatedVarsTerm body) (mutatedVarsTerm handler)
-    | C.TAwait(_, _, _, k) -> mutatedVarsTerm k
-    | C.TYield(_, _, _, k) -> mutatedVarsTerm k
 
 // ============================================================================
 // Escape analysis: which TLetRec functions are used as values?
@@ -481,8 +468,6 @@ let rec private escapingAddrsTerm (t: C.Term) : Set<Ident> =
         let fe = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty
         Set.union fe (escapingAddrsTerm body)
     | C.TTry(body, _, handler) -> Set.union (escapingAddrsTerm body) (escapingAddrsTerm handler)
-    | C.TAwait(e, _, _, k) -> Set.union (escapingAddrsExpr e) (escapingAddrsTerm k)
-    | C.TYield(e, _, _, k) -> Set.union (escapingAddrsExpr e) (escapingAddrsTerm k)
 
 // ============================================================================
 // Non-tail direct call collection
@@ -558,8 +543,6 @@ let rec private nonTailCallAddrsTerm (t: C.Term) : Set<Ident> =
         let fe = funs |> List.fold (fun acc f -> Set.union acc (nonTailCallAddrsTerm f.Body)) Set.empty
         Set.union fe (nonTailCallAddrsTerm body)
     | C.TTry(body, _, handler) -> Set.union (nonTailCallAddrsTerm body) (nonTailCallAddrsTerm handler)
-    | C.TAwait(e, _, _, k) -> Set.union (nonTailCallAddrsExpr e) (nonTailCallAddrsTerm k)
-    | C.TYield(e, _, _, k) -> Set.union (nonTailCallAddrsExpr e) (nonTailCallAddrsTerm k)
 
 // ============================================================================
 // Nested function body EFuncAddr collection
@@ -612,8 +595,6 @@ let rec private allFuncAddrsTerm (t: C.Term) : Set<Ident> =
         let fe = funs |> List.fold (fun acc f -> Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
         Set.union fe (allFuncAddrsTerm body)
     | C.TTry(body, _, handler) -> Set.union (allFuncAddrsTerm body) (allFuncAddrsTerm handler)
-    | C.TAwait(e, _, _, k) -> Set.union (allFuncAddrsExpr e) (allFuncAddrsTerm k)
-    | C.TYield(e, _, _, k) -> Set.union (allFuncAddrsExpr e) (allFuncAddrsTerm k)
 
 /// Collect EFuncAddr names that appear inside nested function definition bodies.
 /// Functions in nested TLetRec groups may be compiled as separate functions by
@@ -690,7 +671,6 @@ let private resolveForCapture (ctx: RewriteCtx) (v: C.Var) : C.Expr =
         | None -> C.EVar v
 
 let private envIdent : C.Var = Ident.gen "env"
-do FrameState.set envIdent FrameState.FrameEnv
 
 let private isThisParam (p: Ident) =
     let name = Ident.name p
@@ -809,9 +789,6 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
                 | C.TTry(body, _, handler) ->
                     validateTerm boxedSet boxNameSet body
                     validateTerm boxedSet boxNameSet handler
-                | C.TAwait(e, _, _, k) | C.TYield(e, _, _, k) ->
-                    validateExpr boxedSet false e
-                    validateTerm boxedSet boxNameSet k
             with ex ->
                 failwithf "%s\nwhile validating term `%s`" ex.Message (C.prettyTerm "" t)
         validateTerm boxedSet0 boxNameSet0 t
@@ -1165,8 +1142,6 @@ let rec private preSibTerm (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (t: C.Term) 
     | C.TLetRec(funs, body) ->
         C.TLetRec(funs |> List.map (fun f -> { f with Body = rt f.Body }), rt body)
     | C.TTry(body, exn, handler) -> C.TTry(rt body, exn, rt handler)
-    | C.TAwait(e, ap, r, k) -> C.TAwait(re e, ap, r, rt k)
-    | C.TYield(e, gs, r, k) -> C.TYield(re e, gs, r, rt k)
 
 let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     match t with
@@ -1411,54 +1386,6 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     else rewriteExpr ctx (C.EVar origVar)
                 C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
             C.TSeq(boxStmts, C.TTry(body2, exnVar, handler'))
-    | C.TAwait(e, ap, r, k) ->
-        let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
-        let k1 = rewriteTerm ctx k
-        let newBoxEntries =
-            [ for kv in ctx.BoxAccum do
-                if not (savedKeys.Contains kv.Key) then
-                    yield (kv.Key, kv.Value) ]
-        if newBoxEntries.IsEmpty then
-            C.TAwait(rewriteExpr ctx e, ap, r, k1)
-        else
-            let updatedBoxed =
-                newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
-            let updatedCtx = { ctx with BoxedVars = updatedBoxed }
-            let k2 = rewriteTerm updatedCtx k
-            let contDefined = definedVarsTerm k
-            let boxStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
-                let initExpr =
-                    if Set.contains origVar contDefined then C.EUndefined
-                    else rewriteExpr ctx (C.EVar origVar)
-                C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
-            let k' =
-                if boxStmts.IsEmpty then k2
-                else C.TSeq(boxStmts, k2)
-            C.TAwait(rewriteExpr updatedCtx e, ap, r, k')
-    | C.TYield(e, gs, r, k) ->
-        let savedKeys = System.Collections.Generic.HashSet<_>(ctx.BoxAccum.Keys)
-        let k1 = rewriteTerm ctx k
-        let newBoxEntries =
-            [ for kv in ctx.BoxAccum do
-                if not (savedKeys.Contains kv.Key) then
-                    yield (kv.Key, kv.Value) ]
-        if newBoxEntries.IsEmpty then
-            C.TYield(rewriteExpr ctx e, gs, r, k1)
-        else
-            let updatedBoxed =
-                newBoxEntries |> List.fold (fun acc (k, v) -> Map.add k v acc) ctx.BoxedVars
-            let updatedCtx = { ctx with BoxedVars = updatedBoxed }
-            let k2 = rewriteTerm updatedCtx k
-            let contDefined = definedVarsTerm k
-            let boxStmts = newBoxEntries |> List.map (fun (origVar, boxName) ->
-                let initExpr =
-                    if Set.contains origVar contDefined then C.EUndefined
-                    else rewriteExpr ctx (C.EVar origVar)
-                C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
-            let k' =
-                if boxStmts.IsEmpty then k2
-                else C.TSeq(boxStmts, k2)
-            C.TYield(rewriteExpr updatedCtx e, gs, r, k')
     | C.TLetRec(funs, body) ->
         let selfRefBindings, preReplaceMap =
             let m = ctx.ClosureVars
@@ -1933,7 +1860,6 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         let newBoxedVars =
             needsBoxing |> Set.fold (fun acc v ->
                 let boxName = gen.Fresh(Ident.name v + "_box")
-                FrameState.set boxName (FrameState.FrameBox(Ident.toLabel boxName, FrameState.getOrUnknown v))
                 // Record in BoxAccum so sibling TLetRec groups (via TSeqTerm) see this boxing
                 ctx.BoxAccum.[v] <- boxName
                 // Record globally so the end-of-convert validation covers vars boxed
@@ -2186,8 +2112,6 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                             let nestedBody' = preSibTerm funCtx preReplaceMap nestedBody
                             C.TSeq([C.SLet(selfRef, C.EVar envIdent)], convertLetRec funCtx nestedFuns' nestedBody')
                         | C.TTry(body, exn, handler) -> C.TTry(rewriteFastTerm body, exn, rewriteFastTerm handler)
-                        | C.TAwait(e, ap, r, k) -> C.TAwait(rewriteFastExpr e, ap, r, rewriteFastTerm k)
-                        | C.TYield(e, gs, r, k) -> C.TYield(rewriteFastExpr e, gs, r, rewriteFastTerm k)
                     if simpleCacheable then
                         let cacheKey = struct (f.Name, captureList)
                         match simpleEscapingSingletonCache.TryGetValue(cacheKey) with

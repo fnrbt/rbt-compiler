@@ -195,8 +195,6 @@ let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
         let tfn = sfn.ElapsedMilliseconds
         if tfn > 100L then
             eprintfn "[cps-func] '%s' compiled in %dms (blocks=%d)" (Ident.toLabel f.Name) tfn (List.length f.Blocks)
-        if System.Environment.GetEnvironmentVariable("JS_CPS_DIAG_GEN_BODY") = "1" && (Ident.toLabel f.Name).StartsWith("gen_body_") then
-            eprintfn "[cps-diag] fun=%s\n%s" (Ident.toLabel f.Name) (CpsConvert.prettyProgram { Functions = [result]; Main = CpsConvert.CpsHalt (CpsConvert.CpsConst 0L) })
         result)
     let t4 = sw.ElapsedMilliseconds
 

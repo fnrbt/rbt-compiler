@@ -8,7 +8,6 @@ open Js.IR.Types
 open Js.IR.CfgIR
 open Js.IR.Ident
 open Js.IR.SemanticDomains
-module FrameState = Js.IR.FrameState
 
 let private traceCoreToCfgFunc () =
     System.Environment.GetEnvironmentVariable("JS_TRACE_CORETOCFG_FUNC")
@@ -42,11 +41,8 @@ let private isThisParam (p: Ident) =
     || name.StartsWith("arrowThis")
 
 let private isEnvParam (p: Ident) =
-    match FrameState.tryGet p with
-    | Some FrameState.FrameEnv -> true
-    | _ ->
-        let name = Ident.name p
-        name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
+    let name = Ident.name p
+    name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
 
 let private hasEnvParam (ps: Ident list) =
     match ps with
@@ -59,7 +55,6 @@ let private ensureEnvParam (ps: Ident list) =
         ps
     else
         let env = Ident.gen "env"
-        FrameState.set env FrameState.FrameEnv
         match ps with
         | first :: rest when isThisParam first -> first :: env :: rest
         | _ -> env :: ps
@@ -170,8 +165,6 @@ let rec private definedVarsTerm (t: C.Term) : Set<Ident> =
     | C.TBlock body | C.TLoop body -> definedVarsTerm body
     | C.TLetRec(_, body) -> definedVarsTerm body
     | C.TTry(body, _, handler) -> Set.union (definedVarsTerm body) (definedVarsTerm handler)
-    | C.TAwait(_, _, rv, cont) -> Set.add rv (definedVarsTerm cont)
-    | C.TYield(_, _, rv, cont) -> Set.add rv (definedVarsTerm cont)
     | _ -> Set.empty
 
 /// Variables defined on every normal path through a term. This is deliberately
@@ -197,8 +190,6 @@ let rec private definitelyDefinedVarsTerm (t: C.Term) : Set<Ident> =
     | C.TLetRec(_, body) -> definitelyDefinedVarsTerm body
     | C.TTry(body, _, handler) ->
         Set.intersect (definitelyDefinedVarsTerm body) (definitelyDefinedVarsTerm handler)
-    | C.TAwait(_, _, rv, cont) -> Set.add rv (definitelyDefinedVarsTerm cont)
-    | C.TYield(_, _, rv, cont) -> Set.add rv (definitelyDefinedVarsTerm cont)
     | _ -> Set.empty
 
 /// Collect free variables in a Core.Term (variables used but not bound locally)
@@ -247,12 +238,6 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
     | C.TThrow(_, payload) ->
         payload |> List.fold (fun a e -> Set.union a (freeVarsExpr e Set.empty)) Set.empty
         |> Set.filter (fun v -> not (Set.contains v bound))
-    | C.TAwait(e, _, rv, cont) ->
-        let eFree = freeVarsExpr e Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
-        Set.union eFree (freeVarsTerm cont (Set.add rv bound))
-    | C.TYield(e, _, rv, cont) ->
-        let eFree = freeVarsExpr e Set.empty |> Set.filter (fun v -> not (Set.contains v bound))
-        Set.union eFree (freeVarsTerm cont (Set.add rv bound))
 
 /// Collect all EFuncAddr name references in a Core.Expr
 let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
@@ -299,8 +284,6 @@ let rec private collectFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> 
     | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
         vs |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
-    | C.TAwait(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
-    | C.TYield(e, _, _, k) -> collectFuncAddrsTerm k (collectFuncAddrsExpr e acc)
 
 let rec private collectShallowFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
     match t with
@@ -317,8 +300,6 @@ let rec private collectShallowFuncAddrsTerm (t: C.Term) (acc: Set<Ident>) : Set<
     | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
         vs |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectFuncAddrsExpr e a) acc
-    | C.TAwait(e, _, _, k) -> collectShallowFuncAddrsTerm k (collectFuncAddrsExpr e acc)
-    | C.TYield(e, _, _, k) -> collectShallowFuncAddrsTerm k (collectFuncAddrsExpr e acc)
 
 /// Compute free variables of a Core.FunDef (vars used in body but not in params).
 let private funDefFreeVars (funs: C.FunDef list) (outerLambdaLifted: Map<Ident, LambdaLiftedInfo>) : Map<Ident, Set<Ident>> =
@@ -391,8 +372,6 @@ let rec private collectSLetVarsTerm (t: C.Term) : Set<Ident> =
         collectSLetVarsTerm body
     | C.TTry(body, exnVar, handler) ->
         Set.add exnVar (Set.union (collectSLetVarsTerm body) (collectSLetVarsTerm handler))
-    | C.TAwait(_, _, rv, cont) | C.TYield(_, _, rv, cont) ->
-        Set.add rv (collectSLetVarsTerm cont)
 
 /// Rename variables in a Core.Expr according to a renaming map
 let rec private renameExpr (m: Map<Ident, Ident>) (e: C.Expr) : C.Expr =
@@ -459,8 +438,6 @@ let rec private renameTerm (m: Map<Ident, Ident>) (t: C.Term) : C.Term =
         C.TLetRec(funs', rt body)
     | C.TTry(body, exnVar, handler) -> C.TTry(rt body, rv exnVar, renameTerm (Map.add exnVar (rv exnVar) m) handler)
     | C.TThrow(tag, payload) -> C.TThrow(tag, List.map re payload)
-    | C.TAwait(e, ap, rv2, cont) -> C.TAwait(re e, ap, rv rv2, renameTerm (Map.add rv2 (rv rv2) m) cont)
-    | C.TYield(e, gs, rv2, cont) -> C.TYield(re e, gs, rv rv2, renameTerm (Map.add rv2 (rv rv2) m) cont)
 
 /// Prefix all locally-defined variables in a function body to avoid name collisions
 /// when multiple inline dispatch bodies share the same CFG.
@@ -516,8 +493,6 @@ let rec private maxEnvGetTerm (t: C.Term) : int =
     | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
         vs |> List.fold (fun a e -> max a (maxEnvGetExpr e)) -1
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> max a (maxEnvGetExpr e)) -1
-    | C.TAwait(e, _, _, k) -> max (maxEnvGetExpr e) (maxEnvGetTerm k)
-    | C.TYield(e, _, _, k) -> max (maxEnvGetExpr e) (maxEnvGetTerm k)
 
 /// Find the max EMakeClosure capture count for any function in the given names set.
 /// This gives the shared env size from ClosureConvert.
@@ -631,7 +606,6 @@ let private dumpCoreTermEnvGetStmts (prefix: string) (t: C.Term) =
             for f in funs do loop f.Body
             loop body
         | C.TTry(body, _, handler) -> loop body; loop handler
-        | C.TAwait(_, _, _, cont) | C.TYield(_, _, _, cont) -> loop cont
     loop t
 
 /// Collect all EMakeClosure target names in a Core.Expr
@@ -680,8 +654,6 @@ let rec private collectClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) : Set<Id
     | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
         vs |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
-    | C.TAwait(e, _, _, k) -> collectClosureTargetsTerm k (collectClosureTargetsExpr e acc)
-    | C.TYield(e, _, _, k) -> collectClosureTargetsTerm k (collectClosureTargetsExpr e acc)
 
 let rec private collectShallowClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
     match t with
@@ -698,8 +670,6 @@ let rec private collectShallowClosureTargetsTerm (t: C.Term) (acc: Set<Ident>) :
     | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
         vs |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectClosureTargetsExpr e a) acc
-    | C.TAwait(e, _, _, k) -> collectShallowClosureTargetsTerm k (collectClosureTargetsExpr e acc)
-    | C.TYield(e, _, _, k) -> collectShallowClosureTargetsTerm k (collectClosureTargetsExpr e acc)
 
 /// Collect direct label calls that use an explicit function address.
 let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
@@ -748,8 +718,6 @@ let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident
     | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
         vs |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
-    | C.TAwait(e, _, _, k) -> collectDirectCallsTerm k (collectDirectCallsExpr e acc)
-    | C.TYield(e, _, _, k) -> collectDirectCallsTerm k (collectDirectCallsExpr e acc)
 
 /// Like collectDirectCallsTerm but does NOT recurse into nested LetRec function
 /// bodies. Those functions get compiled separately and can't reach inline
@@ -771,8 +739,6 @@ let rec private collectShallowDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Se
     | C.TReturn vs | C.TBreak(_, vs) | C.TContinue(_, vs) ->
         vs |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
     | C.TThrow(_, ps) -> ps |> List.fold (fun a e -> collectDirectCallsExpr e a) acc
-    | C.TAwait(e, _, _, k) -> collectShallowDirectCallsTerm k (collectDirectCallsExpr e acc)
-    | C.TYield(e, _, _, k) -> collectShallowDirectCallsTerm k (collectDirectCallsExpr e acc)
 
 // ============================================================================
 // Control frame stack for Block/Loop
@@ -1488,12 +1454,8 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
             let blocks = innerBb.GetBlocks()
-            if (Ident.toLabel uniqueName).StartsWith("gen_body_") || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+            if (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
                 eprintfn "[coretocfg-diag] site=extractable name=%s params=%A envget=%b" (Ident.toLabel uniqueName) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
-                if (Ident.toLabel uniqueName).StartsWith("gen_body_") then
-                    dumpCoreTermEnvGetStmts "[coretocfg-diag] extractable-core-envget" f.Body
-                    eprintfn "[coretocfg-diag] extractable-core-term:\n%s" (C.prettyTerm "  " f.Body)
-                    eprintfn "[coretocfg-diag] extractable-core-raw=%A" f.Body
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
                 Params = f.Params
@@ -1700,16 +1662,6 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             bb.FinishAndStartBlock(TThrow(tag, payloadAtoms), bb.NewBlock())
             AUndefined
 
-    | C.TAwait(promise, asyncPromise, resultVar, cont) ->
-        let p = exprToAtom ctx promise
-        let rejectedHandler = ctx.TryStack |> List.tryHead |> Option.map (fun t -> t.HandlerBlock)
-        bb.Emit(SAwait(resultVar, p, asyncPromise, rejectedHandler))
-        convertTerm ctx cont
-
-    | C.TYield(value, genState, resultVar, cont) ->
-        let v = exprToAtom ctx value
-        bb.Emit(SYield(resultVar, v, genState))
-        convertTerm ctx cont
 
 // ============================================================================
 // Entry points
@@ -1734,12 +1686,8 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
     let result = convertTerm ctx f.Body
     let _ = bb.Finish(THalt result)
     let blocks = bb.GetBlocks()
-    if (Ident.toLabel f.Name).StartsWith("gen_body_") || (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+    if (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
         eprintfn "[coretocfg-diag] site=convertFunction name=%s params=%A envget=%b" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
-        if (Ident.toLabel f.Name).StartsWith("gen_body_") then
-            dumpCoreTermEnvGetStmts "[coretocfg-diag] convertFunction-core-envget" f.Body
-            eprintfn "[coretocfg-diag] convertFunction-core-term:\n%s" (C.prettyTerm "  " f.Body)
-            eprintfn "[coretocfg-diag] convertFunction-core-raw=%A" f.Body
     { Name = f.Name
       Params = f.Params
       Blocks = blocks

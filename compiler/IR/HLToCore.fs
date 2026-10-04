@@ -51,7 +51,6 @@ type FreshGen() =
         let fresh =
             if Ident.isSource name then
                 let fresh = this.FreshSourceLike name
-                Js.IR.FrameState.copy fresh name
                 fresh
             else
                 name
@@ -126,39 +125,13 @@ let rec isSimple (e: HL.Expr) : bool =
 let rec hasControlFlow (e: HL.Expr) : bool =
     match e with
     | HL.IfJsBool _ | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
-    | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
-    | HL.Await _ | HL.Yield _ | HL.Lambda _ -> true
+    | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _
+    | HL.Lambda _ -> true
     | HL.Seq(e1, e2) -> hasControlFlow e1 || hasControlFlow e2
     | HL.Let(_, rhs, body) -> hasControlFlow rhs || hasControlFlow body
     | HL.Set(_, value) -> hasControlFlow value
     | HL.FSharpFieldGet(_, receiver, slot) -> hasControlFlow receiver || hasControlFlow slot
     | HL.FSharpFieldSet(_, receiver, slot, value) -> hasControlFlow receiver || hasControlFlow slot || hasControlFlow value
-    | _ -> false
-
-let rec private hasSuspension (e: HL.Expr) : bool =
-    match e with
-    | HL.Await _
-    | HL.Yield _ -> true
-    | HL.Seq(e1, e2) -> hasSuspension e1 || hasSuspension e2
-    | HL.Let(_, rhs, body) -> hasSuspension rhs || hasSuspension body
-    | HL.Set(_, value) -> hasSuspension value
-    | HL.FSharpFieldGet(_, receiver, slot) -> hasSuspension receiver || hasSuspension slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> hasSuspension receiver || hasSuspension slot || hasSuspension value
-    | HL.IfJsBool(cond, thn, els)
-    | HL.IfFSharpBool(cond, thn, els)
-    | HL.IfRawBool(cond, thn, els)
-    | HL.IfJsTruthy(cond, thn, els) -> hasSuspension cond || hasSuspension thn || hasSuspension els
-    | HL.Block body
-    | HL.Loop body -> hasSuspension body
-    | HL.LetRec(_, body) ->
-        // Suspensions inside nested function bodies do not suspend the current
-        // expression/statement sequence. Only the LetRec body participates in
-        // the enclosing control flow.
-        hasSuspension body
-    | HL.Try(body, catches, catchAll) ->
-        hasSuspension body
-        || (catches |> List.exists (fun (_, _, h) -> hasSuspension h))
-        || (catchAll |> Option.exists hasSuspension)
     | _ -> false
 
 /// Replace all THalt(x) in a term with cont(x).
@@ -174,17 +147,10 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
     | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(cond, replaceHalt cont thn, replaceHalt cont els)
     | C.TLetRec(funs, body) -> C.TLetRec(funs, replaceHalt cont body)
     | C.TTry(body, exn, handler) -> C.TTry(replaceHalt cont body, exn, replaceHalt cont handler)
-    | C.TAwait(e, ap, r, k) -> C.TAwait(e, ap, r, replaceHalt cont k)
-    | C.TYield(e, gs, r, k) -> C.TYield(e, gs, r, replaceHalt cont k)
     // Self-contained scopes — sequence with TSeqTerm
     | C.TBlock _ | C.TLoop _ -> C.TSeqTerm(term, cont C.EUndefined)
     // These are terminal — don't touch them
     | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> term
-
-let private coreExprIsDiscardable = function
-    | C.ELit _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _
-    | C.EString _ | C.EFloat _ -> true
-    | _ -> false
 
 let private jsTruthyAsBoolValue (cond: HL.Expr) =
     HL.javaScriptBuiltin "js_not" [HL.javaScriptBuiltin "js_not" [cond]]
@@ -351,21 +317,6 @@ let private fsharpOpToCore op args =
     | _ ->
         failwithf "Unsupported HighLang FSharpOp lowering: %A with %d args" op args.Length
 
-let rec private appendSequencedTail (t1: C.Term) (t2: C.Term) : C.Term =
-    match t1 with
-    | C.TSeq(stmts, term) -> C.TSeq(stmts, appendSequencedTail term t2)
-    | C.TSeqTerm(a, b) -> C.TSeqTerm(a, appendSequencedTail b t2)
-    | C.THalt expr ->
-        if coreExprIsDiscardable expr then t2
-        else C.TSeq([C.SDo expr], t2)
-    | C.TIfJsBool(cond, thn, els) -> C.TIfJsBool(cond, appendSequencedTail thn t2, appendSequencedTail els t2)
-    | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(cond, appendSequencedTail thn t2, appendSequencedTail els t2)
-    | C.TLetRec(funs, body) -> C.TLetRec(funs, appendSequencedTail body t2)
-    | C.TTry(body, exn, handler) -> C.TTry(appendSequencedTail body t2, exn, appendSequencedTail handler t2)
-    | C.TAwait(e, ap, r, k) -> C.TAwait(e, ap, r, appendSequencedTail k t2)
-    | C.TYield(e, gs, r, k) -> C.TYield(e, gs, r, appendSequencedTail k t2)
-    | _ -> C.TSeqTerm(t1, t2)
-
 let private collectSeq (e: HL.Expr) : HL.Expr list * HL.Expr =
     let rec loop acc cur =
         match cur with
@@ -424,81 +375,21 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let obj', binds = liftArg gen obj
         wrapBinds binds (HL.ICGet(obj', h, ic))
     | HL.RuntimeCall(func, args) ->
-        if hasSuspension func || (args |> List.exists hasSuspension) then
-            let bindOperand prefix expr =
-                let lifted = liftCF gen expr
-                let tmp = gen.Fresh(prefix)
-                HL.Var tmp, [(tmp, lifted)]
-            let func', funcBinds =
-                match func with
-                | HL.Var name when gen.KnownFunctions.Contains name -> func, []
-                | _ -> bindOperand "_runtime_call" func
-            let args', argBinds =
-                args
-                |> List.mapi (fun i arg -> bindOperand (sprintf "_arg%d" i) arg)
-                |> List.unzip
-            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.RuntimeCall(func', args'))
-        else
-            let func', b0 = liftArg gen func
-            let args', b1 = liftArgs gen args
-            wrapBinds (b0 @ b1) (HL.RuntimeCall(func', args'))
+        let func', b0 = liftArg gen func
+        let args', b1 = liftArgs gen args
+        wrapBinds (b0 @ b1) (HL.RuntimeCall(func', args'))
     | HL.JsCall(func, args) ->
-        if hasSuspension func || (args |> List.exists hasSuspension) then
-            let bindOperand prefix expr =
-                let lifted = liftCF gen expr
-                let tmp = gen.Fresh(prefix)
-                HL.Var tmp, [(tmp, lifted)]
-            let func', funcBinds =
-                match func with
-                | HL.Var name when gen.KnownFunctions.Contains name -> func, []
-                | _ -> bindOperand "_js_call" func
-            let args', argBinds =
-                args
-                |> List.mapi (fun i arg -> bindOperand (sprintf "_arg%d" i) arg)
-                |> List.unzip
-            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.JsCall(func', args'))
-        else
-            let func', b0 = liftArg gen func
-            let args', b1 = liftArgs gen args
-            wrapBinds (b0 @ b1) (HL.JsCall(func', args'))
+        let func', b0 = liftArg gen func
+        let args', b1 = liftArgs gen args
+        wrapBinds (b0 @ b1) (HL.JsCall(func', args'))
     | HL.FSharpCall(func, args) ->
-        if hasSuspension func || (args |> List.exists hasSuspension) then
-            let bindOperand prefix expr =
-                let lifted = liftCF gen expr
-                let tmp = gen.Fresh(prefix)
-                HL.Var tmp, [(tmp, lifted)]
-            let func', funcBinds =
-                match func with
-                | HL.Var name when gen.KnownFunctions.Contains name -> func, []
-                | _ -> bindOperand "_fsharp_call" func
-            let args', argBinds =
-                args
-                |> List.mapi (fun i arg -> bindOperand (sprintf "_arg%d" i) arg)
-                |> List.unzip
-            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.FSharpCall(func', args'))
-        else
-            let func', b0 = liftArg gen func
-            let args', b1 = liftArgs gen args
-            wrapBinds (b0 @ b1) (HL.FSharpCall(func', args'))
+        let func', b0 = liftArg gen func
+        let args', b1 = liftArgs gen args
+        wrapBinds (b0 @ b1) (HL.FSharpCall(func', args'))
     | HL.WasmCall(func, args) ->
-        if hasSuspension func || (args |> List.exists hasSuspension) then
-            let bindOperand prefix expr =
-                let lifted = liftCF gen expr
-                let tmp = gen.Fresh(prefix)
-                HL.Var tmp, [(tmp, lifted)]
-            let func', funcBinds =
-                match func with
-                | HL.Var name when gen.KnownFunctions.Contains name -> func, []
-                | _ -> bindOperand "_wasm_call" func
-            let args', argBinds =
-                args
-                |> List.mapi (fun i arg -> bindOperand (sprintf "_arg%d" i) arg)
-                |> List.unzip
-            wrapBinds (funcBinds @ (argBinds |> List.collect id)) (HL.WasmCall(func', args'))
-        else
-            let func', b0 = liftArg gen func
-            let args', b1 = liftArgs gen args
-            wrapBinds (b0 @ b1) (HL.WasmCall(func', args'))
+        let func', b0 = liftArg gen func
+        let args', b1 = liftArgs gen args
+        wrapBinds (b0 @ b1) (HL.WasmCall(func', args'))
     | HL.SemanticBuiltin(builtin, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.SemanticBuiltin(builtin, args'))
@@ -574,13 +465,6 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let catches' = catches |> List.map (fun (t, bs, h) -> (t, bs, liftCF gen h))
         let catchAll' = catchAll |> Option.map (liftCF gen)
         HL.Try(body', catches', catchAll')
-    | HL.Rethrow _ -> e
-    | HL.Await(p, site) ->
-        let p', binds = liftArg gen p
-        wrapBinds binds (HL.Await(p', site))
-    | HL.Yield(v, gs) ->
-        let v', binds = liftArg gen v
-        wrapBinds binds (HL.Yield(v', gs))
     | HL.Lambda _ -> e
 
 /// Lift a single arg: if it has control flow, bind to a temp var
@@ -744,8 +628,7 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     // This arises when control-flow HL expressions are nested in non-tail positions.
     | HL.Let _ | HL.Set _ | HL.Seq _
     | HL.IfJsBool _ | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
-    | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
-    | HL.Await _ | HL.Yield _ ->
+    | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ ->
         failwithf "Control flow in value position: %A (should be handled by convertTerm)" (e.GetType().Name)
 
     | HL.Lambda _ -> failwith "Lambda should be closure-converted before HLToCore"
@@ -881,16 +764,12 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
         let result =
             match cur with
             | HL.Seq(e1, e2) when hasControlFlow e1 ->
-                if hasSuspension e1 then
-                    let t1 = convertTerm gen e1
-                    appendSequencedTail t1 (convertTerm gen e2)
-                else
-                    let t1 = convertTerm gen e1
-                    let t1' = replaceHalt (fun e ->
-                        match e with
-                        | C.ELit _ | C.EVar _ | C.EUndefined -> C.THalt C.EUndefined
-                        | _ -> wrapStmts [C.SDo e] (C.THalt C.EUndefined)) t1
-                    C.TSeqTerm(t1', convertTerm gen e2)
+                let t1 = convertTerm gen e1
+                let t1' = replaceHalt (fun e ->
+                    match e with
+                    | C.ELit _ | C.EVar _ | C.EUndefined -> C.THalt C.EUndefined
+                    | _ -> wrapStmts [C.SDo e] (C.THalt C.EUndefined)) t1
+                C.TSeqTerm(t1', convertTerm gen e2)
             | HL.Seq(e1, e2) ->
                 C.TSeqTerm(convertTerm gen e1, convertTerm gen e2)
             | _ ->
@@ -960,7 +839,6 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
     | HL.Try(body, catches, catchAll) ->
         convertTry gen body catches catchAll
 
-    | HL.Rethrow(depth) -> C.TThrow(-1, [C.ELit(int64 depth)])
 
     | HL.Store(w, ptr, value) ->
         let s1, p = exprOf gen ptr
@@ -984,18 +862,6 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
         let s3, v = exprOf gen value
         wrapStmts (s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]) (C.THalt v)
 
-    | HL.Await(promise, site) ->
-        let ss, promE = exprOf gen promise
-        let tmp = gen.Fresh("awaited")
-        // The suspension site travels with the node: its JsIR SiteId is carried
-        // through untouched, only the asyncPromise binding is renamed.
-        let site' = { site with AsyncPromise = gen.Lookup site.AsyncPromise }
-        wrapStmts ss (C.TAwait(promE, site', tmp, C.THalt(C.EVar tmp)))
-
-    | HL.Yield(value, genState) ->
-        let ss, valE = exprOf gen value
-        let tmp = gen.Fresh("yielded")
-        wrapStmts ss (C.TYield(valE, gen.Lookup genState, tmp, C.THalt(C.EVar tmp)))
 
     | HL.Lambda _ -> failwith "Lambda should be closure-converted before HLToCore"
 
@@ -1068,16 +934,12 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
         let result =
             match cur with
             | HL.Seq(e1, e2) when hasControlFlow e1 ->
-                if hasSuspension e1 then
-                    let t1 = convertTerm gen e1
-                    appendSequencedTail t1 (convertTermLoop gen e2)
-                else
-                    let t1 = convertTerm gen e1
-                    let t1' = replaceHalt (fun e ->
-                        match e with
-                        | C.ELit _ | C.EVar _ | C.EUndefined -> C.THalt C.EUndefined
-                        | _ -> wrapStmts [C.SDo e] (C.THalt C.EUndefined)) t1
-                    C.TSeqTerm(t1', convertTermLoop gen e2)
+                let t1 = convertTerm gen e1
+                let t1' = replaceHalt (fun e ->
+                    match e with
+                    | C.ELit _ | C.EVar _ | C.EUndefined -> C.THalt C.EUndefined
+                    | _ -> wrapStmts [C.SDo e] (C.THalt C.EUndefined)) t1
+                C.TSeqTerm(t1', convertTermLoop gen e2)
             | HL.Seq(e1, e2) ->
                 C.TSeqTerm(convertTerm gen e1, convertTermLoop gen e2)
             | _ ->
@@ -1125,8 +987,8 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
     // Control flow: these don't fall through, so delegate to convertTerm
     | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _
     | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _ | HL.Return _
-    | HL.LetRec _ | HL.Throw _ | HL.Try _ | HL.Rethrow _
-    | HL.Await _ | HL.Yield _ | HL.Lambda _ ->
+    | HL.LetRec _ | HL.Throw _ | HL.Try _
+    | HL.Lambda _ ->
         convertTerm gen e
 
 /// Convert HL Try/Catch to Core TTry
@@ -1147,9 +1009,6 @@ and convertTry (gen: FreshGen) (body: HL.Expr)
     // Collect all catch binding variable names — we pre-define them before the try
     // so they dominate all paths (including post-letrec-call continuations in finally lowering)
     let allBindVars = catches' |> List.collect (fun (_, binds, _) -> binds)
-    for bind in allBindVars do
-        if Ident.isSource bind then
-            Js.IR.FrameState.set bind (Js.IR.FrameState.FrameLocal(Ident.name bind))
     let handlerTerm =
         match catches', catchAll' with
         | [(_, binds, handler)], None ->

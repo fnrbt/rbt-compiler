@@ -3,7 +3,6 @@
 module Js.IR.CoreUniquify
 
 open Js.IR.Ident
-module FrameState = Js.IR.FrameState
 
 module C = Js.IR.Core
 
@@ -35,7 +34,6 @@ let private bindFresh (gen: FreshGen) (env: Env) (oldId: Ident) : Ident * Env =
     let fresh =
         if Ident.isSource oldId then gen.FreshSourceLike oldId
         else oldId
-    if fresh <> oldId then FrameState.copy fresh oldId
     fresh, push env oldId fresh
 
 let rec private maxNsExpr (e: C.Expr) : int =
@@ -86,10 +84,6 @@ let rec private maxNsTerm (t: C.Term) : int =
     | C.TTry(body, exn, handler) ->
         max (Ident.ns exn) (max (maxNsTerm body) (maxNsTerm handler))
     | C.THalt e -> maxNsExpr e
-    | C.TAwait(e, site, r, k) ->
-        max (maxNsExpr e) (max (Ident.ns site.AsyncPromise) (max (Ident.ns r) (maxNsTerm k)))
-    | C.TYield(e, gs, r, k) ->
-        max (maxNsExpr e) (max (Ident.ns gs) (max (Ident.ns r) (maxNsTerm k)))
 
 let rec private rewriteExpr (gen: FreshGen) (env: Env) (e: C.Expr) : C.Expr =
     match e with
@@ -182,12 +176,6 @@ let rec private rewriteTerm (gen: FreshGen) (env: Env) (t: C.Term) : C.Term =
         C.TTry(rewriteTerm gen env body, exn', rewriteTerm gen envHandler handler)
     | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map (rewriteExpr gen env))
     | C.THalt e -> C.THalt(rewriteExpr gen env e)
-    | C.TAwait(e, site, r, k) ->
-        let r', envK = bindFresh gen env r
-        C.TAwait(rewriteExpr gen env e, { site with AsyncPromise = lookup env site.AsyncPromise }, r', rewriteTerm gen envK k)
-    | C.TYield(e, gs, r, k) ->
-        let r', envK = bindFresh gen env r
-        C.TYield(rewriteExpr gen env e, lookup env gs, r', rewriteTerm gen envK k)
 
 let convert (m: C.Module) : C.Module =
     let gen = FreshGen(maxNsTerm m.Main + 1)

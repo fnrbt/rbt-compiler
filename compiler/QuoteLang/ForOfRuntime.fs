@@ -13,9 +13,6 @@
 /// Whether an array may be indexed directly instead of going through its iterator
 /// is decided here, at run time: only while `Array.prototype[Symbol.iterator]` and
 /// `%ArrayIteratorPrototype%.next` are both the functions the engine installed.
-///
-/// `forOfIter` (eager, published on the global object) is what the HL/CPS tier's
-/// `for...of` lowering still calls; the baseline tier no longer uses it.
 module Js.QuoteLang.ForOfRuntime
 
 open Microsoft.FSharp.Quotations
@@ -88,35 +85,6 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.arrayPush result (itemAt value i) |> ignore
                 i <- i + 1L
             result
-
-        and iteratorToArray (iterable: JsHeap.Value) (iteratorFn: JsHeap.Value) =
-            let iterator = JsHeap.call0 iteratorFn iterable
-            let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
-            let result = JsHeap.newArray 0L
-            if isFunction nextFn then
-                let mutable doneIter = false
-                while not doneIter do
-                    let step = JsHeap.call0 nextFn iterator
-                    let doneValue = JsHeap.get step (JsHeap.nameLiteral "done")
-                    if truthy doneValue then
-                        doneIter <- true
-                    else
-                        JsHeap.arrayPush result (JsHeap.get step (JsHeap.nameLiteral "value")) |> ignore
-            result
-
-        and forOfIter (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
-            if isUndefinedOrNull iterable then
-                JsHeap.newArray 0L
-            elif isArray iterable then
-                iterable
-            elif isString iterable then
-                stringToArray iterable
-            else
-                let iteratorFn = JsHeap.get iterable (JsHeap.nameLiteral "@@1")
-                if isFunction iteratorFn then
-                    iteratorToArray iterable iteratorFn
-                else
-                    arrayLikeToArray iterable
 
         and isObjectLike (value: JsHeap.Value) =
             let kind = JsHeap.kind value
@@ -363,17 +331,6 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
                     index <- index + 1L
             result
 
-        and define (obj: JsHeap.Value) (name: JsHeap.Name) (value: JsHeap.Value) =
-            JsHeap.set obj name value |> ignore
-            JsHeap.defineOwnData obj name value |> ignore
-            value
-
-        and publish (name: JsHeap.Name) (value: JsHeap.Value) =
-            let globalObj = JsHeap.globalThis()
-            JsHeap.setGlobal name value |> ignore
-            define globalObj name value |> ignore
-            value
-
         JsHeap.runtimeContextSet Layout.ContextSlot.forofDone (JsHeap.newObject()) |> ignore
         JsHeap.runtimeContextSet
             Layout.ContextSlot.forofOpen
@@ -392,9 +349,5 @@ let forOfGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.functionValue iterTake (JsHeap.nameLiteral "iterTake")) |> ignore
         JsHeap.runtimeContextSet
             Layout.ContextSlot.arrayFrom
-            (JsHeap.functionValue arrayFrom (JsHeap.nameLiteral "arrayFrom")) |> ignore
-
-        publish
-            (JsHeap.nameLiteral "forOfIter")
-            (JsHeap.functionValue forOfIter (JsHeap.nameLiteral "forOfIter"))
+            (JsHeap.functionValue arrayFrom (JsHeap.nameLiteral "arrayFrom"))
     @>

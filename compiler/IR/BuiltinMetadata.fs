@@ -100,9 +100,7 @@ type JavaScriptFunctionBuiltin =
     | JsFunctionApply
 
 type JavaScriptPromiseBuiltin =
-    | JsPromiseNoRootArgs
     | JsPromiseReceiverOnly
-    | JsPromiseReceiverAndValue
 
 type JavaScriptRegexBuiltin =
     | JsRegexNoRootArgs
@@ -1002,21 +1000,9 @@ let isJavaScriptFunctionBuiltinName name =
 
 let tryJavaScriptPromiseBuiltinName =
     function
-    | "promise_create" ->
-        Some JsPromiseNoRootArgs
-    | "promise_get_state"
-    | "promise_get_value"
-    | "promise_get_continuation"
     | "promise_get_state_any"
     | "promise_get_value_any" ->
         Some JsPromiseReceiverOnly
-    | "promise_set_continuation"
-    | "promise_resolve"
-    | "promise_reject"
-    | "promise_set_continuation_any"
-    | "promise_resolve_any"
-    | "promise_reject_any" ->
-        Some JsPromiseReceiverAndValue
     | _ ->
         None
 
@@ -1521,12 +1507,8 @@ let builtinRootArgMask (name: string) (argCount: int) =
             Some(all())
         | None ->
             match tryJavaScriptPromiseBuiltinName name with
-            | Some JsPromiseNoRootArgs ->
-                Some(none())
             | Some JsPromiseReceiverOnly ->
                 Some(only [0])
-            | Some JsPromiseReceiverAndValue ->
-                Some(only [0; 1])
             | None ->
                 match tryJavaScriptRegexBuiltinName name with
                 | Some JsRegexNoRootArgs ->
@@ -1769,9 +1751,6 @@ let semanticDomain (name: string) =
     | "get_exn_payload"
     | "store_exn_value"
     | "load_exn_value"
-    | "await"
-    | "gen_check_throw"
-    | "gen_save_cont"
     | "microtask_checkpoint"
     | "microtask_enqueue"
     | "runtime_scratch_root0"

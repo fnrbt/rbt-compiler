@@ -9,7 +9,6 @@ open Js.IR.CfgIR
 open Js.IR.SSA
 open Js.IR.Dominators
 open Js.IR.CpsConvert
-open Js.IR.FrameState
 open Js.IR.SemanticDomains
 
 // ============================================================================
@@ -64,138 +63,6 @@ let private atomToRawBoolValue (a: Atom) : CpsValue =
 let private atomsToValues (atoms: Atom list) : CpsValue list =
     atoms |> List.map atomToValue
 
-let private originOfAtom = function
-    | AVar v -> FrameState.getOrUnknown v
-    | AInt n -> FrameConst n
-    | AFloat f ->
-        match floatToSmiConst f with
-        | Some bits -> FrameConst bits
-        | None -> FrameConst (allocPermanentNumber f)
-    | ABool b -> FrameConst(if b then Tag.True else Tag.False)
-    | ANull -> FrameConst Tag.Null
-    | AUndefined -> FrameConst Tag.Undefined
-    | AString _ -> FrameUnknown "literal"
-
-let private bindUnknown (v: Ident) =
-    match FrameState.tryGet v with
-    | Some _ -> ()
-    | None ->
-        if Ident.isSource v then FrameState.set v (FrameLocal(Ident.name v))
-        else FrameState.set v (FrameUnknown(Ident.toLabel v))
-
-let private bindCallResult (v: Ident) =
-    match FrameState.tryGet v with
-    | Some _ -> ()
-    | None ->
-        if Ident.isSource v then
-            FrameState.set v (FrameLocal(Ident.name v))
-        else
-            match FrameState.tryTakeJsResultOriginKind ResultCall with
-            | Some origin -> FrameState.set v origin
-            | None -> FrameState.set v (FrameUnknown(Ident.toLabel v))
-
-let private evalCounter = System.Threading.ThreadLocal<int>(fun () -> 0)
-
-let private resetEvalOrigins () =
-    evalCounter.Value <- 0
-
-let private freshEvalOrigin () =
-    let i = evalCounter.Value
-    evalCounter.Value <- i + 1
-    FrameResult i
-
-let private bindCopy (dst: Ident) (src: Atom) =
-    FrameState.set dst (originOfAtom src)
-
-let private bindExprOrigin (dst: Ident) (expr: Expr) =
-    let bind () =
-        if Ident.isSource dst then
-            FrameState.set dst (FrameLocal(Ident.name dst))
-        else
-            let jsResultOrFresh kind =
-                match FrameState.tryTakeJsResultOriginKind kind with
-                | Some origin -> origin
-                | None -> freshEvalOrigin()
-            match expr with
-            | EAtom a -> bindCopy dst a
-            | EEnvGet slot -> FrameState.set dst (FrameEnvSlot slot)
-            | EMakeClosure(fn, caps) -> FrameState.set dst (FrameClosure(Ident.toLabel fn, caps |> List.map originOfAtom))
-            | EFuncAddr fn -> FrameState.set dst (FrameLocal(Ident.name fn))
-            | EJsPropGet(obj, prop) ->
-                match FrameState.tryTakeJsResultOriginKind ResultPropGet with
-                | Some origin -> FrameState.set dst origin
-                | None ->
-                    match originOfAtom obj with
-                    | FrameGlobalThis
-                    | FrameEnvSlot 1 -> FrameState.set dst (FrameLocal prop)
-                    | baseOrigin -> FrameState.set dst (FrameProperty(baseOrigin, prop))
-            | EJsPropGetDyn _ -> FrameState.set dst (jsResultOrFresh ResultPropGetDyn)
-            | EJsArrayGet _ -> FrameState.set dst (jsResultOrFresh ResultArrayGet)
-            | EJsNewArray _ -> FrameState.set dst (jsResultOrFresh ResultNewArray)
-            | EJsNewObject _ -> FrameState.set dst (jsResultOrFresh ResultNewObject)
-            | EAllocBox initial -> FrameState.set dst (FrameBox(Ident.toLabel dst, originOfAtom initial))
-            | EOp _
-            | EJsOp _
-            | ELoad _
-            | EICGet _
-            | ELoadBox _ -> FrameState.set dst (freshEvalOrigin())
-    let canReplaceEval =
-        match expr with
-        | EAtom _
-        | EJsPropGet _ -> true
-        | _ -> false
-    match FrameState.tryGet dst with
-    | Some (FrameResult _) when canReplaceEval -> bind ()
-    | Some _ -> ()
-    | None -> bind ()
-
-let rec private originEq a b =
-    match a, b with
-    | FrameThis, FrameThis -> true
-    | FrameArg a, FrameArg b -> a = b
-    | FrameLocal a, FrameLocal b -> a = b
-    | FrameCapture a, FrameCapture b -> a = b
-    | FrameEval a, FrameEval b -> a = b
-    | FrameResult a, FrameResult b -> a = b
-    | FrameControl a, FrameControl b -> a = b
-    | FrameCatch a, FrameCatch b -> a = b
-    | FrameCompletionKind a, FrameCompletionKind b -> a = b
-    | FrameCompletionValue a, FrameCompletionValue b -> originEq a b
-    | FrameConst a, FrameConst b -> a = b
-    | FrameGlobalThis, FrameGlobalThis -> true
-    | FrameEnv, FrameEnv -> true
-    | FrameEnvSlot a, FrameEnvSlot b -> a = b
-    | FrameAsyncPromise, FrameAsyncPromise -> true
-    | FrameAsyncResolve, FrameAsyncResolve -> true
-    | FrameAsyncReject, FrameAsyncReject -> true
-    | FrameClosure(a, ac), FrameClosure(b, bc) -> a = b && List.length ac = List.length bc && List.forall2 originEq ac bc
-    | FrameBox(an, a), FrameBox(bn, b) -> an = bn && originEq a b
-    | FrameProperty(ab, an), FrameProperty(bb, bn) -> an = bn && originEq ab bb
-    | FrameUnknown a, FrameUnknown b -> a = b
-    | _ -> false
-
-let private mergePhiOrigin (fallbackVar: Ident) (args: Map<BlockId, Atom>) =
-    let fallbackOrigin =
-        match FrameState.tryGet fallbackVar with
-        | Some (FrameUnknown _) | None -> None
-        | Some origin -> Some origin
-    match fallbackOrigin with
-    | Some origin -> origin
-    | None ->
-    if Ident.isSource fallbackVar then FrameLocal(Ident.name fallbackVar)
-    else
-        let origins = args |> Seq.map (fun kv -> originOfAtom kv.Value) |> Seq.toList
-        match origins with
-        | first :: rest when rest |> List.forall (originEq first) -> first
-        | _ ->
-            // Loop/header phis often include an initial undefined placeholder for
-            // values that are only meaningful after the first iteration. If all
-            // non-undefined incoming values agree on a semantic origin, keep it.
-            let meaningful = origins |> List.filter (fun o -> not (originEq o (FrameConst Tag.Undefined)))
-            match meaningful with
-            | first :: rest when rest |> List.forall (originEq first) -> first
-            | _ -> FrameUnknown(Ident.toLabel fallbackVar)
-
 // ============================================================================
 // Block naming
 // ============================================================================
@@ -216,18 +83,6 @@ let private findLoopHeaders (ssa: SSACFG) (dom: DomInfo) : Set<BlockId> =
                 headers <- Set.add bid headers
     headers
 
-/// The suspension sites this function body contains, by the ids their JsIR nodes
-/// carry. This is how the CPS tier names the function's frame-metadata scope: the
-/// owning JsIR FuncId is derived from these ids, never from `ssa.Name`.
-let private awaitSiteIds (ssa: SSACFG) =
-    ssa.Blocks
-    |> Seq.collect (fun (KeyValue(_, block)) ->
-        block.Stmts |> Seq.choose (function SAwait(_, _, site, _) -> Some site.SiteId | _ -> None))
-    |> List.ofSeq
-
-// Module-level counter for yield continuation names (must be unique across calls)
-let private yieldGen = CpsGen()
-
 // ============================================================================
 // Statement → CpsExpr (thread body as continuation)
 // ============================================================================
@@ -240,7 +95,6 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
     match s with
     | SLet(vars, expr) ->
         let v = if vars.IsEmpty then Ident.gen "_unused" else List.head vars
-        bindExprOrigin v expr
         let contBody = body
         match expr with
         | EAtom a ->
@@ -308,31 +162,24 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         let k = callGen.Fresh("K_stmt")
         CpsLetCont(k, [], OneShot, body, CpsStoreBox(atomToValue b, atomToValue v, CpsAppCont(k, [])))
     | SCall(r, f, args) ->
-        bindCallResult r
         let k = callGen.Fresh("K_call")
         CpsLetCont(k, [r], OneShot, body, CpsAppFun(f, atomsToValues args, k))
     | SCallIndirect(r, addr, args) ->
-        bindCallResult r
         let k = callGen.Fresh("K_calli")
         CpsLetCont(k, [r], OneShot, body, CpsAppFunIndirect(atomToValue addr, atomsToValues args, k))
     | SJsCall(r, f, args) ->
-        bindCallResult r
         let k = callGen.Fresh("K_js_call")
         CpsLetCont(k, [r], OneShot, body, CpsAppJsFun(f, atomsToValues args, k))
     | SJsCallIndirect(r, addr, args) ->
-        bindCallResult r
         let k = callGen.Fresh("K_js_calli")
         CpsLetCont(k, [r], OneShot, body, CpsAppJsFunIndirect(atomToValue addr, atomsToValues args, k))
     | SJsClosureCall(r, clo, args) ->
-        bindCallResult r
         let k = callGen.Fresh("K_js_clo")
         CpsLetCont(k, [r], OneShot, body, CpsAppJsClosure(atomToValue clo, atomsToValues args, k))
     | SInternalClosureCall(r, clo, args) ->
-        bindCallResult r
         let k = callGen.Fresh("K_clo")
         CpsLetCont(k, [r], OneShot, body, CpsAppInternalClosure(atomToValue clo, atomsToValues args, k))
     | SFSharpClosureCall(r, clo, args) ->
-        bindCallResult r
         let k = callGen.Fresh("K_fsharp_clo")
         CpsLetCont(k, [r], OneShot, body, CpsAppFSharpClosure(atomToValue clo, atomsToValues args, k))
     | SBuiltin(_, name, _) ->
@@ -341,63 +188,11 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
             name
     | SSemanticBuiltin(r, builtin, args) ->
         CfgIR.requireStmtSemanticDomain "CpsEmit.emitStmt" s |> ignore
-        if builtin.Name = "load_global_this" then FrameState.set r FrameGlobalThis else bindUnknown r
         CpsLetPrim(r, CpsSemanticBuiltin builtin, atomsToValues args, body)
-    | SIntrinsic(r, intr, args) -> bindUnknown r; CpsLetPrim(r, CpsIntrinsic intr, atomsToValues args, body)
+    | SIntrinsic(r, intr, args) -> CpsLetPrim(r, CpsIntrinsic intr, atomsToValues args, body)
     | SSet _ ->
         // Should not exist after SSA — SSet is converted to SLet during rename
         failwith "SSet should not exist after SSA construction"
-    | SAwait(r, p, site, rejectedHandler) ->
-        let ap = site.AsyncPromise
-        FrameState.set ap FrameAsyncPromise
-        let controlStack =
-            // The safepoint is named by the id the JsIR node stamped on this await
-            // and carried down here. Nothing is counted, popped, or matched by name.
-            match FrameState.tryAwaitSafepointForSite site.SiteId with
-            | Some sp ->
-                match p with
-                | AVar pv -> FrameState.set pv sp.Pending
-                | _ -> ()
-                FrameState.set r sp.ResumeValue
-                FrameState.setAwaitEvalStack r sp.EvalStack
-                FrameState.setAwaitControlStack r sp.ControlStack
-                FrameState.setAwaitSite r sp.SiteId sp.Ordinal
-                sp.ControlStack
-            | None ->
-                FrameState.set r (FrameEval 0)
-                []
-        let nearestCatchControl =
-            controlStack
-            |> List.rev
-            |> List.tryPick (function FrameCatch _ as origin -> Some origin | _ -> None)
-        match rejectedHandler, nearestCatchControl with
-        | Some handlerBlock, Some controlOrigin ->
-            FrameState.setAwaitRejectedControlTarget r controlOrigin (contName handlerBlock)
-        | Some handlerBlock, None ->
-            FrameState.setAwaitRejectedContinuation r (contName handlerBlock)
-        | None, _ -> ()
-        let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [r], AwaitResume, body, CpsLetPrim(r, CpsSemanticBuiltin(HighLang.semanticBuiltinRef RuntimeSemantics "await"), [atomToValue p; CpsVar ap], CpsAppCont(k, [CpsVar r])))
-    | SYield(r, v, genState) ->
-        // Yield: save continuation to generator state, halt with yielded value
-        // The rest of the code (body) becomes the resume continuation
-        let kResume = yieldGen.Fresh("K_yield")
-        // After yield resumes, check throwPending: if not undefined, return it
-        // (full exception handling via CpsThrow requires CpsTry support in the pipeline;
-        // for now, the thrown value is returned directly and gen_throw handles it)
-        let throwVal = yieldGen.Fresh("_throwVal")
-        let isThrow = yieldGen.Fresh("_isThrow")
-        let throwCheckBody =
-            CpsLetPrim(throwVal, CpsSemanticBuiltin(HighLang.semanticBuiltinRef RuntimeSemantics "gen_check_throw"), [CpsVar genState],
-                CpsLetPrim(isThrow, CpsOp (ICmp(W64, Ne)), [CpsVar throwVal; CpsConst 3L],
-                    CpsIfRawBool(CpsVar isThrow,
-                        CpsHalt(CpsVar throwVal),
-                        body)))
-        CpsLetCont(kResume, [r], AwaitResume,
-            throwCheckBody,
-            CpsLetPrim(Ident.gen "_ysc", CpsSemanticBuiltin(HighLang.semanticBuiltinRef RuntimeSemantics "gen_save_cont"),
-                [CpsVar genState; CpsVar kResume],
-                CpsHalt(atomToValue v)))
     | SPushCatch(handlerBlock) ->
         let k = callGen.Fresh("K_stmt")
         CpsLetCont(k, [], OneShot, body, CpsPushCatch(contName handlerBlock, CpsAppCont(k, [])))
@@ -531,7 +326,7 @@ let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
     targets
 
 /// Compute the set of continuations that must become Escaping.
-/// A cont must escape if referenced via AppCont from inside a lifted body (AwaitResume/Escaping).
+/// A cont must escape if referenced via AppCont from inside a lifted body (Escaping).
 /// Computed transitively via fixed-point.
 let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident list>) : Set<Ident> =
     let mutable mustEscape = Set.empty
@@ -539,7 +334,7 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
     while changed do
         changed <- false
         for KeyValue(name, (kind, contBody, _)) in defs do
-            if kind = AwaitResume || kind = Escaping || Set.contains name mustEscape then
+            if kind = Escaping || Set.contains name mustEscape then
                 let localDefs : Set<Ident> =
                     let mutable local = Set.empty
                     let wl = System.Collections.Generic.Stack<CpsExpr>()
@@ -733,16 +528,12 @@ let private sortDomChildren (ssa: SSACFG) (dom: DomInfo) (children: BlockId list
 /// Read off CPS from an SSA CFG by walking the dominator tree.
 /// Each block becomes a CpsLetCont; children in the dom tree are nested.
 let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
-    resetEvalOrigins()
-    FrameState.enterFunctionFrameMetadataScope (awaitSiteIds ssa)
     let loopHeaders = findLoopHeaders ssa dom
 
     /// Emit block B as a CpsLetCont, with its dom-tree children nested inside.
     let rec emitBlock (bid: BlockId) (inBody: CpsExpr) : CpsExpr =
         let block = Map.find bid ssa.Blocks
         let kName = contName bid
-        for p in block.Phis do
-            FrameState.set p.Result (mergePhiOrigin p.Var p.Args)
         let phiParams = block.Phis |> List.map (fun p -> p.Result)
         let kind = if Set.contains bid loopHeaders then OneShot else OneShot
 
@@ -756,36 +547,6 @@ let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
         let blockBody = emitStmts block.Stmts childrenBody
 
         CpsLetCont(kName, phiParams, kind, blockBody, inBody)
-
-    let isThisParam (p: Ident) =
-        let name = Ident.name p
-        name = "this"
-        || name = "thisArg"
-        || name = "_thisArg"
-        || name = "thisValue"
-        || name = "_thisValue"
-        || name.StartsWith("thisArg_")
-        || name.StartsWith("_thisArg_")
-        || name.StartsWith("arrowThis")
-
-    let isEnvParam (p: Ident) =
-        match FrameState.tryGet p with
-        | Some FrameEnv -> true
-        | _ ->
-            let name = Ident.name p
-            name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
-
-    let firstParamUsesThisSlot =
-        match ssa.Params with
-        | _ :: second :: _ when isEnvParam second -> true
-        | first :: _ -> isThisParam first
-        | [] -> false
-
-    for i, p in ssa.Params |> List.indexed do
-        if i = 0 && firstParamUsesThisSlot then
-            FrameState.set p FrameThis
-        else
-            FrameState.set p (FrameLocal(Ident.name p))
 
     // The entry block is special: its body is the function body.
     let entryBlock = Map.find ssa.Entry ssa.Blocks
@@ -804,15 +565,11 @@ let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
 
 /// Read off CPS for main code (no function wrapper)
 let emitMain (ssa: SSACFG) (dom: DomInfo) : CpsExpr =
-    resetEvalOrigins()
-    FrameState.enterFunctionFrameMetadataScope (awaitSiteIds ssa)
     let loopHeaders = findLoopHeaders ssa dom
 
     let rec emitBlock (bid: BlockId) (inBody: CpsExpr) : CpsExpr =
         let block = Map.find bid ssa.Blocks
         let kName = contName bid
-        for p in block.Phis do
-            FrameState.set p.Result (mergePhiOrigin p.Var p.Args)
         let phiParams = block.Phis |> List.map (fun p -> p.Result)
         let kind = if Set.contains bid loopHeaders then OneShot else OneShot
 

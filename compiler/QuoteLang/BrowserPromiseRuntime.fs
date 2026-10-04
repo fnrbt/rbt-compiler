@@ -60,9 +60,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue queue |> ignore
                 queue
 
-        and isEngineContinuationReaction (reaction: JsHeap.Value) =
-            JsHeap.kind (JsHeap.get reaction (JsHeap.nameLiteral "child")) = JsHeap.ValueKind.undefined
-
         and unhandledQueue () =
             let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseUnhandledQueue
             if usable existing then
@@ -250,49 +247,14 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.get reaction (JsHeap.nameLiteral "onFulfilled")
                 else
                     JsHeap.get reaction (JsHeap.nameLiteral "onRejected")
-            let isOsrReaction = isEngineContinuationReaction reaction
             if isFunction handler then
-                if isOsrReaction then
-                    let awaited = JsHeap.get reaction (JsHeap.nameLiteral "__awaitedPromise")
-                    // Engine await-OSR continuations are installed as reactions
-                    // with no child promise. The promise reaction itself is
-                    // already the microtask job; pass the settled outcome so
-                    // the resume closure does not have to rediscover it by
-                    // polling a captured promise.
-                    let resumeStateForCall =
-                        if state = 1L then 0L
-                        elif state = 2L then 2L
-                        else 1L
-                    let resumeValueForCall = if isPromise awaited then valueOf awaited else value
-                    JsHeap.call2 handler (JsHeap.undefined()) (JsHeap.int resumeStateForCall) resumeValueForCall |> ignore
-                    if JsHeap.hasException() then
-                        JsHeap.takeException() |> ignore
+                let mapped = JsHeap.call1Protected handler (JsHeap.undefined()) value
+                if JsHeap.hasException() then
+                    rejectPromise child (JsHeap.takeException()) |> ignore
                 else
-                    let mapped = JsHeap.call1Protected handler (JsHeap.undefined()) value
-                    if JsHeap.hasException() then
-                        rejectPromise child (JsHeap.takeException()) |> ignore
-                    else
-                        resolvePromise child mapped |> ignore
+                    resolvePromise child mapped |> ignore
             else
-                if not isOsrReaction then
-                    settlePromise child state value |> ignore
-            JsHeap.undefined()
-
-        and requeueReactionTailBeforePending (globalObj: JsHeap.Value) (queue: JsHeap.Value) (start: int64) (len: int64) =
-            if start < len then
-                let pending = reactionQueue()
-                let pendingLen = JsHeap.arrayLength pending
-                let merged = JsHeap.newArray 0L
-                let mutable j = start
-                while j < len do
-                    JsHeap.arrayPush merged (JsHeap.arrayGetIndex queue j) |> ignore
-                    j <- j + 1L
-                let mutable k = 0L
-                while k < pendingLen do
-                    JsHeap.arrayPush merged (JsHeap.arrayGetIndex pending k) |> ignore
-                    k <- k + 1L
-                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseReactionQueue merged |> ignore
-                scheduleReactionDrain() |> ignore
+                settlePromise child state value |> ignore
             JsHeap.undefined()
 
         and drainPromiseReactions (_thisArg: JsHeap.Value) =
@@ -304,13 +266,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 let mutable i = 0L
                 while i < len do
                     let reaction = JsHeap.arrayGetIndex queue i
-                    if isEngineContinuationReaction reaction then
-                        requeueReactionTailBeforePending globalObj queue (i + 1L) len |> ignore
-                        runReaction reaction |> ignore
-                        i <- len
-                    else
-                        runReaction reaction |> ignore
-                        i <- i + 1L
+                    runReaction reaction |> ignore
+                    i <- i + 1L
             JsHeap.undefined()
 
         and drainHandlers (promise: JsHeap.Value) =
@@ -336,18 +293,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
 
         and rejectPromise (promise: JsHeap.Value) (reason: JsHeap.Value) =
             settlePromise promise 2L reason
-
-        and adoptPromise (source: JsHeap.Value) (target: JsHeap.Value) =
-            let reaction = makeReaction (JsHeap.undefined()) (JsHeap.undefined()) target
-            let state = stateOf source
-            if state = 0L then
-                JsHeap.arrayPush (handlersOf source) reaction |> ignore
-                target
-            elif state = 1L || state = 2L then
-                queueReaction reaction state (valueOf source) |> ignore
-                target
-            else
-                settlePromise target 1L source
 
         /// Every resolution goes through the spec's resolve function. An engine
         /// promise used to be adopted directly here (in the same turn when it was
@@ -555,18 +500,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 promise
             else
                 makePromise 1L value
-
-        and promiseSetContinuationAny (_thisArg: JsHeap.Value) (value: JsHeap.Value) (cont: JsHeap.Value) =
-            let awaited = promiseResolve (JsHeap.undefined()) value
-            let reaction = makeReaction cont cont (JsHeap.undefined())
-            JsHeap.set reaction (JsHeap.nameLiteral "__awaitedPromise") awaited |> ignore
-            markPromiseHandled awaited |> ignore
-            let state = stateOf awaited
-            if state = 0L then
-                JsHeap.arrayPush (handlersOf awaited) reaction |> ignore
-            elif state = 1L || state = 2L then
-                queueReaction reaction state (valueOf awaited) |> ignore
-            JsHeap.undefined()
 
         and promiseReject (_thisArg: JsHeap.Value) (reason: JsHeap.Value) =
             let promise = makePromise 0L (JsHeap.undefined())
@@ -776,10 +709,6 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "withResolvers")
                 (JsHeap.nameLiteral "Promise.withResolvers")
                 promiseWithResolvers
-            |> JsClass.defineNamedStaticMethod
-                (JsHeap.nameLiteral "__setContinuationAny")
-                (JsHeap.nameLiteral "Promise.__setContinuationAny")
-                promiseSetContinuationAny
 
         let promisePrototype =
             promiseClass

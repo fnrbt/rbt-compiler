@@ -70,8 +70,7 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
         match expr with
         | HL.Lit _
         | HL.Var _
-        | HL.Continue _
-        | HL.Rethrow _ ->
+        | HL.Continue _ ->
             expr
         | HL.Let(names, value, body) ->
             match names, value with
@@ -162,10 +161,6 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             HL.Try(go allowRewrite inLoop body, catches', Option.map (go allowRewrite inLoop) catchAll)
         | HL.ICGet(obj, propHash, icDataAddr) ->
             HL.ICGet(go allowRewrite inLoop obj, propHash, icDataAddr)
-        | HL.Await(promise, asyncPromise) ->
-            HL.Await(go allowRewrite inLoop promise, asyncPromise)
-        | HL.Yield(value, generatorState) ->
-            HL.Yield(go allowRewrite inLoop value, generatorState)
     { module' with Main = go true false module'.Main }
 
 let resetProcessLocalStateForTesting () =

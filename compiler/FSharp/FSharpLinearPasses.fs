@@ -157,11 +157,6 @@ let rec private exprMentionsAliases aliases expr =
             || exprMentionsAliases aliases body
         | LPopCatch body ->
             exprMentionsAliases aliases body
-        | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
-            valueUsesAny aliases promise
-            || Set.contains asyncPromise aliases
-            || Set.contains resumeCont aliases
-            || exprMentionsAliases (Set.remove var aliases) resumeBody
         | LLetCont(name, pars, _, contBody, body) ->
             let aliasesForCont =
                 pars
@@ -361,9 +356,6 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             | LPopCatch body ->
                 let body', stats = optExpr body
                 LPopCatch body', stats
-            | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
-                let resumeBody', stats = optExpr resumeBody
-                LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody'), stats
             | LLetCont(name, pars, kind, contBody, body) ->
                 let contBody', contStats = optExpr contBody
                 let body', bodyStats = optExpr body
@@ -496,9 +488,6 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 | LPushCatch _
                 | LPopCatch _ ->
                     None
-                | LLetAwait(var, promise, asyncPromise, resumeCont, resumeBody) ->
-                    if Set.contains var aliases || valueUsesAny aliases promise || Set.contains asyncPromise aliases || Set.contains resumeCont aliases || exprMentionsAliases aliases resumeBody then None
-                    else Some plan
                 | LCall(var, func, args, body) ->
                     if Set.contains var aliases || Set.contains func aliases || valuesUseAny aliases args then None
                     else tryAnalyzeFreshAggregate aliases elems plan body

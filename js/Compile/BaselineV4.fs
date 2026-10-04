@@ -170,9 +170,7 @@ type private ThreadedEmitter = {
     Parameters: string list
     /// Canonical frame slot order, in JsIR declaration order (never name-sorted).
     SnapshotLocals: string list
-    SnapshotCaptures: string list
     RestFrameReadNames: Set<string>
-    IsAsyncFunction: bool
     /// Some for a suspendable function (a generator): its frame can be saved into an
     /// activation and restored through the resume entry.
     Suspend: SuspendState option
@@ -858,9 +856,7 @@ let mutable private wordDropAddr = 0L
 let mutable private wordDropPushUndefinedAddr = 0L
 let mutable private wordResultAddr = 0L
 let mutable private wordBuiltinCall1RaxAddr = 0L
-let mutable private wordBuiltinCall2RdiRsiAddr = 0L
 let mutable private wordBuiltinCall3RdiRsiRdxAddr = 0L
-let mutable private wordBuiltinCall4RdiRsiRdxRcxAddr = 0L
 let mutable private wordUnsupportedAddr = 0L
 let mutable private wordJumpAddr = 0L
 let mutable private wordJumpIfFalseAddr = 0L
@@ -2792,9 +2788,7 @@ let resetProcessLocalCachesForTesting () =
     wordDropPushUndefinedAddr <- 0L
     wordResultAddr <- 0L
     wordBuiltinCall1RaxAddr <- 0L
-    wordBuiltinCall2RdiRsiAddr <- 0L
     wordBuiltinCall3RdiRsiRdxAddr <- 0L
-    wordBuiltinCall4RdiRsiRdxRcxAddr <- 0L
     wordUnsupportedAddr <- 0L
     wordJumpAddr <- 0L
     wordJumpIfFalseAddr <- 0L
@@ -2842,9 +2836,6 @@ let resetProcessLocalCachesForTesting () =
     wordForceMinorGcAddr <- 0L
     wordRestoreSuspendFrameAddr <- 0L
     wordObjectGetOwnPropertyDescriptorAddr <- 0L
-
-let builtinCall4WordAddressForTesting () =
-    wordBuiltinCall4RdiRsiRdxRcxAddr
 
 let private getBuiltinAddr (name: string) =
     match builtinAddrCache.TryGetValue name with
@@ -3671,43 +3662,6 @@ let private compileBuiltinCall1RaxWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileBuiltinCall1RaxWord" buf
 
-let private compileBuiltinCall2RdiRsiWord (jit: JitCompiler) =
-    let buf = CodeBuffer()
-    buf.Emit(X64.pop Reg.R10)
-    buf.Emit(X64.push Reg.R15)
-    buf.Emit(movRegMem Reg.R15 Reg.R10)
-    buf.Emit(X64.addImm32 Reg.R10 8)
-    buf.Emit(X64.push Reg.R10)
-    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDI)
-    buf.Emit(movMemDisp8Reg Reg.R13 8y Reg.RSI)
-    buf.Emit(X64.addImm32 Reg.R13 16)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitPushValueStackRootFrame buf 0
-    buf.Emit(X64.subImm32 Reg.R13 16)
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
-    // SysV alignment pad: prologue does (pop r10; push r15; push r10) = net -8;
-    // then 3 pushes (r13, rsi, rdi) = -24, total -32 mod 16 = 0.  For pre-CALL
-    // to be 0 mod 16 from word entry at 8 mod 16, we need total shift 8 mod 16
-    // (i.e. -40).  Insert -8 pad before the pushes; args remain at the top of
-    // stack so the callee still reads them at `[rbp + 16 + i*8]`.
-    buf.Emit(X64.subImm32 Reg.RSP 8)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCallReg buf Reg.R15
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 16)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
-    emitPopValueStackRootFrame buf
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.pop Reg.R10)
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.push Reg.R10)
-    buf.Emit(X64.ret())
-    writePerfMappedBuffer jit "b4_compileBuiltinCall2RdiRsiWord" buf
-
 let private compileBuiltinCall3RdiRsiRdxWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     buf.Emit(X64.pop Reg.R10)
@@ -3741,59 +3695,13 @@ let private compileBuiltinCall3RdiRsiRdxWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileBuiltinCall3RdiRsiRdxWord" buf
 
-let private compileBuiltinCall4RdiRsiRdxRcxWord (jit: JitCompiler) =
-    let buf = CodeBuffer()
-    buf.Emit(X64.pop Reg.R10)
-    buf.Emit(X64.push Reg.R15)
-    buf.Emit(movRegMem Reg.R15 Reg.R10)
-    buf.Emit(X64.addImm32 Reg.R10 8)
-    buf.Emit(X64.push Reg.R10)
-    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDI)
-    buf.Emit(movMemDisp8Reg Reg.R13 8y Reg.RSI)
-    buf.Emit(movMemDisp8Reg Reg.R13 16y Reg.RDX)
-    buf.Emit(movMemDisp8Reg Reg.R13 24y Reg.RCX)
-    buf.Emit(X64.addImm32 Reg.R13 32)
-    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitPushValueStackRootFrame buf 0
-    buf.Emit(X64.subImm32 Reg.R13 32)
-    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
-    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
-    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.R13 24y)
-    buf.Emit(X64.subImm32 Reg.RSP 8)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RCX)
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCallReg buf Reg.R15
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 32)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
-    emitPopValueStackRootFrame buf
-    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
-    buf.Emit(X64.pop Reg.R10)
-    buf.Emit(X64.pop Reg.R15)
-    buf.Emit(X64.push Reg.R10)
-    buf.Emit(X64.ret())
-    writePerfMappedBuffer jit "b4_compileBuiltinCall4RdiRsiRdxRcxWord" buf
-
 let private getBuiltinCall1RaxWord jit =
     if wordBuiltinCall1RaxAddr = 0L then wordBuiltinCall1RaxAddr <- compileBuiltinCall1RaxWord jit
     wordBuiltinCall1RaxAddr
 
-let private getBuiltinCall2RdiRsiWord jit =
-    if wordBuiltinCall2RdiRsiAddr = 0L then wordBuiltinCall2RdiRsiAddr <- compileBuiltinCall2RdiRsiWord jit
-    wordBuiltinCall2RdiRsiAddr
-
 let private getBuiltinCall3RdiRsiRdxWord jit =
     if wordBuiltinCall3RdiRsiRdxAddr = 0L then wordBuiltinCall3RdiRsiRdxAddr <- compileBuiltinCall3RdiRsiRdxWord jit
     wordBuiltinCall3RdiRsiRdxAddr
-
-let private getBuiltinCall4RdiRsiRdxRcxWord jit =
-    if wordBuiltinCall4RdiRsiRdxRcxAddr = 0L then wordBuiltinCall4RdiRsiRdxRcxAddr <- compileBuiltinCall4RdiRsiRdxRcxWord jit
-    wordBuiltinCall4RdiRsiRdxRcxAddr
 
 /// Run a minor collection from inside a threaded word. Everything the frame owns -
 /// the eval stack up to R13 + `consumedBytes`, env and the rooted locals - is in
@@ -3932,16 +3840,8 @@ let private emitBuiltinCall1Rax (emitter: ThreadedEmitter) (addr: int64) =
     emitThreadedCall emitter (getBuiltinCall1RaxWord emitter.Jit)
     emitI64 emitter addr
 
-let private emitBuiltinCall2RdiRsi (emitter: ThreadedEmitter) (addr: int64) =
-    emitThreadedCall emitter (getBuiltinCall2RdiRsiWord emitter.Jit)
-    emitI64 emitter addr
-
 let private emitBuiltinCall3RdiRsiRdx (emitter: ThreadedEmitter) (addr: int64) =
     emitThreadedCall emitter (getBuiltinCall3RdiRsiRdxWord emitter.Jit)
-    emitI64 emitter addr
-
-let private emitBuiltinCall4RdiRsiRdxRcx (emitter: ThreadedEmitter) (addr: int64) =
-    emitThreadedCall emitter (getBuiltinCall4RdiRsiRdxRcxWord emitter.Jit)
     emitI64 emitter addr
 
 let private stableNameId (name: string) =
@@ -9338,25 +9238,6 @@ let private emitLoadEnvToRDX emitter depth =
         emitBuiltinCall1Rax emitter (getBuiltinAddr "normalize_heap_value")
         emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
 
-let private emitLoadBindingToRax emitter name =
-    emitFlushStackCache emitter
-    match bindingRef emitter name with
-    | StackLocal ->
-        let disp = localRootDisp emitter name
-        emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.RBP disp)
-    | LocalEnv slot ->
-        emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RDX Reg.RBP envFrameDisp)
-        emitter.Buffer.Emit(X64.addRegReg Reg.RDX Reg.R14)
-        emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.RDX (8 + slot * 4))
-        emitBuiltinCall1Rax emitter (getBuiltinAddr "normalize_heap_value")
-    | ParentEnv(depth, slot) ->
-        emitLoadEnvToRDX emitter depth
-        emitter.Buffer.Emit(X64.addRegReg Reg.RDX Reg.R14)
-        emitter.Buffer.Emit(movRegMemDisp32 Reg.RAX Reg.RDX (8 + slot * 4))
-        emitBuiltinCall1Rax emitter (getBuiltinAddr "normalize_heap_value")
-    | Global ->
-        emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
-
 /// Canonical frame slot order for a function's locals: JsIR declaration order
 /// (self binding, parameters, rest, then bindings as declared). Both tiers agree
 /// because the IR — not an alphabetical sort of names — defines the order.
@@ -9376,115 +9257,6 @@ let private declarationOrderedLocalNames (layout: FunctionLayout) (selfBinding: 
     // still gets a slot rather than silently vanishing from the frame.
     for name in layout.Locals do add name
     List.ofSeq ordered
-
-/// Canonical frame slot order for a function's captures: first-reference order in
-/// the function's own JsIR body, which is the same order the layout resolves
-/// parent-env bindings in.
-let private referenceOrderedCaptureNames (layout: FunctionLayout) (body: Stmt list) =
-    let seen = newNameHashSet()
-    let ordered = ResizeArray<string>()
-    let add name =
-        match layout.Bindings.TryGetValue name with
-        | true, ParentEnv _ -> if seen.Add name then ordered.Add name
-        | _ -> ()
-    for stmt in body do
-        for name in stmtRefs stmt do add name
-    for KeyValue(name, _) in layout.Bindings do add name
-    List.ofSeq ordered
-
-let private emitLoadFrameOriginToRdx (emitter: ThreadedEmitter) origin =
-    let rec load origin =
-        match origin with
-        | Js.IR.FrameState.FrameConst bits ->
-            emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 bits))
-        | Js.IR.FrameState.FrameCompletionKind kind ->
-            emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (Js.Value.Tagged.mkSmi (Js.IR.FrameState.completionKindCode kind))))
-        | Js.IR.FrameState.FrameCompletionValue valueOrigin ->
-            load valueOrigin
-        | Js.IR.FrameState.FrameThis ->
-            emitLoadCurrentThisInline emitter
-            emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-        | Js.IR.FrameState.FrameGlobalThis ->
-            emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.R14 globalThisDisp)
-            emitBuiltinCall1Rax emitter (getBuiltinAddr "normalize_heap_value")
-            emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-        | Js.IR.FrameState.FrameArg idx ->
-            match emitter.Parameters |> List.tryItem idx with
-            | Some name ->
-                emitLoadBindingToRax emitter name
-                emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-            | None ->
-                emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-        | Js.IR.FrameState.FrameLocal name ->
-            match bindingRef emitter name with
-            | Global ->
-                emitThreadedCall emitter (getGlobalBindingReadWord emitter.Jit)
-                emitI32 emitter (getNameSymbol name)
-                emitter.Buffer.Emit(X64.subImm32 Reg.R13 8)
-                emitter.Buffer.Emit(movRegMemDisp8 Reg.RDX Reg.R13 0y)
-            | _ ->
-                emitLoadBindingToRax emitter name
-                emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-        | Js.IR.FrameState.FrameCapture idx ->
-            match emitter.SnapshotCaptures |> List.tryItem idx with
-            | Some name ->
-                emitLoadBindingToRax emitter name
-                emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-            | None ->
-                emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-        | Js.IR.FrameState.FrameEval idx ->
-            emitFlushStackCache emitter
-            if idx >= 0 && idx < emitter.ValueStackSlots then
-                emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.RSP (idx * 8))
-            else
-                emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-        | Js.IR.FrameState.FrameEnv ->
-            emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.RBP envFrameDisp)
-        | Js.IR.FrameState.FrameEnvSlot slot ->
-            emitLoadEnvToRDX emitter 0
-            emitter.Buffer.Emit(X64.addRegReg Reg.RDX Reg.R14)
-            emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.RDX (8 + slot * 4))
-            emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-            emitBuiltinCall1Rax emitter (getBuiltinAddr "normalize_heap_value")
-            emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-        | Js.IR.FrameState.FrameProperty(baseOrigin, name) ->
-            load baseOrigin
-            emitter.Buffer.Emit(X64.movRegReg Reg.RDI Reg.RDX)
-            emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (propertyKeyBits (Named name))))
-            emitBuiltinCall2RdiRsi emitter (getBuiltinAddr "obj_get_by_val")
-            emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-        | Js.IR.FrameState.FrameBox(_, storageOrigin) ->
-            let emitEnvSlotBoxAlias depth slot =
-                emitLoadEnvToRDX emitter depth
-                emitter.Buffer.Emit(X64.addImm32 Reg.RDX (8 + slot * 4))
-                emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R12)
-                emitter.Buffer.Emit(subRegReg Reg.RAX Reg.R14)
-                emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 Js.IR.LowerToLowIR.BoxLayout.AliasHeader))
-                emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 (int Js.IR.LowerToLowIR.BoxLayout.HeaderOffset) Reg.RCX)
-                emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 (int Js.IR.LowerToLowIR.BoxLayout.AliasTargetOffset) Reg.RDX)
-                emitter.Buffer.Emit(X64.addImm32 Reg.R12 (int Js.IR.LowerToLowIR.BoxLayout.AliasSize))
-                emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-                emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-            match storageOrigin with
-            | Js.IR.FrameState.FrameLocal name ->
-                match bindingRef emitter name with
-                | LocalEnv slot -> emitEnvSlotBoxAlias 0 slot
-                | ParentEnv(depth, slot) -> emitEnvSlotBoxAlias depth slot
-                | StackLocal
-                | Global -> emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-            | Js.IR.FrameState.FrameEnvSlot slot ->
-                emitEnvSlotBoxAlias 0 slot
-            | _ ->
-                emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-        | Js.IR.FrameState.FrameAsyncPromise ->
-            emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.RBP (localDisp emitter "$b4$async_promise"))
-        | Js.IR.FrameState.FrameAsyncResolve ->
-            emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.RBP (localDisp emitter "$b4$async_resolve"))
-        | Js.IR.FrameState.FrameAsyncReject ->
-            emitter.Buffer.Emit(movRegMemDisp32 Reg.RDX Reg.RBP (localDisp emitter "$b4$async_reject"))
-        | _ ->
-            emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-    load origin
 
 let private emitStoreRaxToBinding emitter name =
     match bindingRef emitter name with
@@ -9651,12 +9423,6 @@ let private emitPushFunctionObjectInline emitter funcIdx nameBits =
     emitThreadedCall emitter (getFunctionObjectWord emitter.Jit)
     emitI32 emitter (int32 funcIdxSmiBits)
     emitI32 emitter (int32 nameBits)
-
-let private asyncCapabilityTemp = "$b4$async_capability"
-let private asyncPromiseTemp = "$b4$async_promise"
-let private asyncResolveTemp = "$b4$async_resolve"
-let private asyncRejectTemp = "$b4$async_reject"
-let private asyncReturnValueTemp = "$b4$async_return_value"
 
 let private emitStoreLocalInline emitter name =
     match bindingRef emitter name with
@@ -10171,149 +9937,6 @@ let private loopNeedsCapturedLexicalClone emitter init =
     | Some stmt -> capturedLexicalDeclNames emitter stmt |> Seq.isEmpty |> not
     | None -> false
 
-let private emitAllocArrayToTemp emitter tempName length =
-    emitFlushStackCache emitter
-    let arraySize = align8 (8 + length * 4)
-    let arrayHeader = int32 (0x4204L ||| (int64 length <<< 16))
-    emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.R12)
-    emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 arrayHeader))
-    emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RAX)
-    emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Value.Tagged.mkSmi length)))
-    emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RAX)
-    for i = 0 to length - 1 do
-        emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX (8 + i * 4) Reg.RAX)
-    emitter.Buffer.Emit(X64.addImm32 Reg.R12 arraySize)
-    emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.RDX)
-    emitter.Buffer.Emit(subRegReg Reg.RAX Reg.R14)
-    emitStoreRaxToTempInline emitter tempName
-
-let private emitArraySetFromRdx emitter arrayTemp index =
-    emitLoadTempToRegInline emitter arrayTemp Reg.RDI
-    emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 (Js.Value.Tagged.mkSmi index)))
-    emitBuiltinCall3RdiRsiRdx emitter (getBuiltinAddr "arr_set")
-
-let private emitBuildAwaitResumeClosure emitter (pointInfo: Js.Compile.BaselineOsr.OsrPointInfo) awaitedTemp closureTemp =
-    match pointInfo.AwaitResume with
-    | None ->
-        emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-        emitStoreRaxToTempInline emitter closureTemp
-    | Some desc ->
-        let capturesTemp = "$b4$osr_resume_captures"
-        let linearityFtIndices = lazy (Js.IR.LowerToLowIR.getLinearityFuncTableIndices())
-        let rec canonicalFrameOrigin seen origin =
-            match origin with
-            | Js.IR.FrameState.FrameEval idx when not (Set.contains idx seen) ->
-                match pointInfo.CanonicalEvalStack |> List.tryItem idx with
-                | Some (Js.IR.FrameState.FrameResult _) ->
-                    origin
-                | Some canonical when canonical <> origin ->
-                    canonicalFrameOrigin (Set.add idx seen) canonical
-                | _ -> origin
-            | Js.IR.FrameState.FrameCompletionValue valueOrigin ->
-                Js.IR.FrameState.FrameCompletionValue(canonicalFrameOrigin seen valueOrigin)
-            | Js.IR.FrameState.FrameClosure(name, captures) ->
-                Js.IR.FrameState.FrameClosure(name, captures |> List.map (canonicalFrameOrigin seen))
-            | Js.IR.FrameState.FrameBox(name, initialOrigin) ->
-                Js.IR.FrameState.FrameBox(name, canonicalFrameOrigin seen initialOrigin)
-            | Js.IR.FrameState.FrameProperty(baseOrigin, name) ->
-                Js.IR.FrameState.FrameProperty(canonicalFrameOrigin seen baseOrigin, name)
-            | _ -> origin
-        let rec emitLoadResumeOriginToRdx depth origin =
-            let origin = canonicalFrameOrigin Set.empty origin
-            match origin with
-            | Js.IR.FrameState.FrameClosure(name, captures) ->
-                match Map.tryFind name linearityFtIndices.Value with
-                | Some ftIdx ->
-                    let nestedCapsTemp = sprintf "$b4$osr_resume_nested_caps_%d" depth
-                    emitAllocArrayToTemp emitter nestedCapsTemp captures.Length
-                    for capIdx, captureOrigin in List.indexed captures do
-                        emitLoadResumeOriginToRdx (depth + 1) captureOrigin
-                        emitArraySetFromRdx emitter nestedCapsTemp capIdx
-                    let funcIdxSmi = Js.Value.Tagged.mkSmi ftIdx
-                    let callMetaPayload = 1L
-                    let callMeta = ((-(callMetaPayload + 1L)) <<< 3) ||| 1L
-                    emitter.Buffer.Emit(X64.movImm64 Reg.RDI (uint64 funcIdxSmi))
-                    emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 Js.Value.Tagged.jsUndefined))
-                    emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 callMeta))
-                    emitLoadTempToRegInline emitter nestedCapsTemp Reg.RCX
-                    emitBuiltinCall4RdiRsiRdxRcx emitter (getBuiltinAddr "linearity_closure_create_env")
-                    emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.RAX)
-                | None ->
-                    emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-            | _ ->
-                emitLoadFrameOriginToRdx emitter origin
-        emitAllocArrayToTemp emitter capturesTemp desc.CaptureOrigins.Length
-        for i, origin in List.indexed desc.CaptureOrigins do
-            let canonicalOrigin = canonicalFrameOrigin Set.empty origin
-            let isAwaitedPromiseCapture =
-                match desc.AwaitPendingOrigin with
-                | Some pending when pending = origin || pending = canonicalOrigin -> true
-                | _ ->
-                    match pointInfo.CanonicalPending with
-                    | Some pending when pending = origin || pending = canonicalOrigin -> true
-                    | _ -> false
-            if isAwaitedPromiseCapture then
-                emitLoadTempToRegInline emitter awaitedTemp Reg.RDX
-            elif origin = Js.IR.FrameState.FrameEnv
-                 && desc.EnclosingEnvCaptureCount.IsSome
-                 && emitter.Layout.EnvSlots.Count = 0 then
-                let envCapsTemp = "$b4$osr_resume_env_caps"
-                let envTemp = "$b4$osr_resume_env"
-                let envCaptureCount = desc.EnclosingEnvCaptureCount.Value
-                let envCaptureOrigins = desc.EnclosingEnvCaptureOrigins |> Option.defaultValue []
-                let requestedSlots =
-                    desc.EnclosingEnvResumeSlots
-                    |> Option.map Set.ofList
-                let envSlotToFrameCapture =
-                    match desc.EnclosingEnvResumeSlots with
-                    | Some slots when not (List.isEmpty slots) ->
-                        slots
-                        |> List.map (fun envSlot -> envSlot, envSlot)
-                        |> Map.ofList
-                    | _ ->
-                        [ 0 .. envCaptureCount - 1 ]
-                        |> List.map (fun idx -> idx, idx)
-                        |> Map.ofList
-                emitAllocArrayToTemp emitter envCapsTemp envCaptureCount
-                for envIdx in 0 .. envCaptureCount - 1 do
-                    let shouldPopulate =
-                        requestedSlots
-                        |> Option.map (Set.contains envIdx)
-                        |> Option.defaultValue true
-                    if not shouldPopulate then
-                        emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-                    else
-                        match envCaptureOrigins |> List.tryItem envIdx with
-                        | Some origin -> emitLoadResumeOriginToRdx 0 origin
-                        | None ->
-                            match Map.tryFind envIdx envSlotToFrameCapture with
-                            | Some frameCaptureIdx ->
-                                emitLoadFrameOriginToRdx emitter (Js.IR.FrameState.FrameCapture frameCaptureIdx)
-                            | None ->
-                                emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-                    emitArraySetFromRdx emitter envCapsTemp envIdx
-                emitter.Buffer.Emit(X64.movImm64 Reg.RDI (uint64 Js.Value.Tagged.jsUndefined))
-                emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 Js.Value.Tagged.jsUndefined))
-                emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 Js.Value.Tagged.jsUndefined))
-                emitLoadTempToRegInline emitter envCapsTemp Reg.RCX
-                emitBuiltinCall4RdiRsiRdxRcx emitter (getBuiltinAddr "linearity_closure_create_env")
-                emitStoreRaxToTempInline emitter envTemp
-                emitLoadTempToRegInline emitter envTemp Reg.RDX
-            else
-                emitLoadResumeOriginToRdx 0 canonicalOrigin
-            emitArraySetFromRdx emitter capturesTemp i
-        let funcIdxSmi = Js.Value.Tagged.mkSmi desc.ContinuationFuncTableIndex
-        let callMetaPayload = (int64 desc.ContinuationUserParamCount <<< 1) ||| (if desc.HasEnvParam then 1L else 0L)
-        let callMeta = ((-(callMetaPayload + 1L)) <<< 3) ||| 1L
-        emitter.Buffer.Emit(X64.movImm64 Reg.RDI (uint64 funcIdxSmi))
-        emitter.Buffer.Emit(X64.movImm64 Reg.RSI (uint64 Js.Value.Tagged.jsUndefined))
-        emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 callMeta))
-        emitLoadTempToRegInline emitter capturesTemp Reg.RCX
-        emitBuiltinCall4RdiRsiRdxRcx emitter (getBuiltinAddr "linearity_closure_create_env")
-        emitStoreRaxToTempInline emitter closureTemp
-
 // ---------------------------------------------------------------------------
 // Suspension (docs/SUSPENSION-DESIGN.md, stage S2)
 // ---------------------------------------------------------------------------
@@ -10334,9 +9957,6 @@ let private coroFunctionTemp = "$b4$coro_fn"
 /// is restored, before the resume request is delivered).
 let private suspendGcStressLazy =
     lazy (System.Environment.GetEnvironmentVariable("JS_B4_SUSPEND_GC_STRESS") = "1")
-
-/// JS_SUSPEND=activation|osr: see `Js.Compile.JsIR.suspendOnActivations`.
-let suspendOnActivations () = Js.Compile.JsIR.suspendOnActivations ()
 
 let private runtimeContextSlotDisp (slot: int64) =
     int32 (Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L - int64 contextSize)
@@ -10470,83 +10090,48 @@ let private emitSuspendTail
         buf.Emit(BitConverter.GetBytes(int32 (stubPos - tablePos)))
     resumeEntryPos
 
-/// `siteId` is the identity stamped on the JsIR EAwait node. The OSR point is
-/// registered under that id and takes its frame layout from that id's canonical
-/// safepoint — the baseline never re-derives which await this is.
-let rec private emitAwaitOsrInline jit emitter siteId awaited =
-    let osrPointId =
-        Js.Compile.BaselineOsr.registerOsrPoint
-            siteId
-            emitter.FunctionName
-            emitter.FunctionIndex
-            emitter.SnapshotLocals
-            emitter.SnapshotCaptures
-            emitter.Parameters
-            0
-            emitter.IsAsyncFunction
+/// `await` outside an async function. In practice this is top-level await: the
+/// program body is not a suspendable function (no activation, no resume entry), so
+/// it cannot suspend. Synchronous peek instead: a fulfilled operand yields its value,
+/// a rejected one throws its reason, and a pending one ends the script there,
+/// returning undefined - the rest of the script never runs. A proper implementation
+/// compiles the program body as a suspendable function driven like an async function
+/// (docs/SUSPENSION-DESIGN.md, Q8).
+let rec private emitTopLevelAwaitSyncPeekInline jit emitter awaited =
     let awaitedTemp = "$b4$awaited"
-    let resumeClosureTemp = "$b4$osr_resume_closure"
-    let pointInfo = Js.Compile.BaselineOsr.tryGetOsrPointInfo osrPointId
     emitExpr jit emitter awaited
     emitStoreTopToTempInline emitter awaitedTemp
 
-    let emitLegacyAwaitFallback () =
-        emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
-        emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_state_any")
-        emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StateResolved)
-        emitter.Buffer.Emit(X64.jeRel32 0)
-        let resolvedPatch = emitter.Buffer.Position - 4
-        emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StatePending)
-        emitter.Buffer.Emit(X64.jeRel32 0)
-        let pendingPatch = emitter.Buffer.Position - 4
+    emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
+    emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_state_any")
+    emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StateResolved)
+    emitter.Buffer.Emit(X64.jeRel32 0)
+    let resolvedPatch = emitter.Buffer.Position - 4
+    emitter.Buffer.Emit(X64.cmpImm32 Reg.RAX Js.Runtime.Promise.StatePending)
+    emitter.Buffer.Emit(X64.jeRel32 0)
+    let pendingPatch = emitter.Buffer.Position - 4
 
-        emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
-        emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_value_any")
-        emitPushRaxInline emitter
-        emitThreadedCall emitter (getSemanticThrowWord jit)
-        let throwDonePatch = emitJumpInline emitter
+    emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
+    emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_value_any")
+    emitPushRaxInline emitter
+    emitThreadedCall emitter (getSemanticThrowWord jit)
+    let throwDonePatch = emitJumpInline emitter
 
-        let resolvedPos = emitter.Buffer.Position
-        patchRel32 emitter.Buffer resolvedPatch resolvedPos
-        emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
-        emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_value_any")
-        emitPushRaxInline emitter
-        let resolvedDonePatch = emitJumpInline emitter
+    let resolvedPos = emitter.Buffer.Position
+    patchRel32 emitter.Buffer resolvedPatch resolvedPos
+    emitLoadTempToRegInline emitter awaitedTemp Reg.RAX
+    emitBuiltinCall1Rax emitter (getBuiltinAddr "promise_get_value_any")
+    emitPushRaxInline emitter
+    let resolvedDonePatch = emitJumpInline emitter
 
-        let pendingPos = emitter.Buffer.Position
-        patchRel32 emitter.Buffer pendingPatch pendingPos
-        if emitter.IsAsyncFunction then
-            match pointInfo with
-            | Some info when info.AwaitResume.IsSome ->
-                emitBuildAwaitResumeClosure emitter info awaitedTemp resumeClosureTemp
-                emitLoadTempToRegInline emitter awaitedTemp Reg.RDI
-                emitLoadTempToRegInline emitter resumeClosureTemp Reg.RSI
-                emitBuiltinCall2RdiRsi emitter (getBuiltinAddr "promise_set_continuation_any")
-            | _ -> ()
-            emitLoadTempToRegInline emitter asyncPromiseTemp Reg.RAX
-            emitPopActiveExceptionHandlersInline emitter
-        else
-            emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
-        emitReturnRaxWithEpilogue emitter
+    let pendingPos = emitter.Buffer.Position
+    patchRel32 emitter.Buffer pendingPatch pendingPos
+    emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    emitReturnRaxWithEpilogue emitter
 
-        let donePos = emitter.Buffer.Position
-        patchRel32FromAfterOperand emitter throwDonePatch donePos
-        patchRel32FromAfterOperand emitter resolvedDonePatch donePos
-
-    if emitter.IsAsyncFunction then
-        match pointInfo with
-        | Some info when info.AwaitResume.IsSome ->
-            emitBuildAwaitResumeClosure emitter info awaitedTemp resumeClosureTemp
-            emitLoadTempToRegInline emitter awaitedTemp Reg.RDI
-            emitLoadTempToRegInline emitter resumeClosureTemp Reg.RSI
-            emitBuiltinCall2RdiRsi emitter (getBuiltinAddr "promise_set_continuation_any")
-            emitLoadTempToRegInline emitter asyncPromiseTemp Reg.RAX
-            emitPopActiveExceptionHandlersInline emitter
-            emitReturnRaxWithEpilogue emitter
-        | _ ->
-            emitLegacyAwaitFallback ()
-    else
-        emitLegacyAwaitFallback ()
+    let donePos = emitter.Buffer.Position
+    patchRel32FromAfterOperand emitter throwDonePatch donePos
+    patchRel32FromAfterOperand emitter resolvedDonePatch donePos
 
 and private childLayoutForFunction (emitter: ThreadedEmitter) (fn: FuncDef) fallbackIndex =
     match emitter.Layout.ChildByFunction.TryGetValue fn with
@@ -10609,10 +10194,9 @@ and private compileFunctionBodyIntoSlot
     let valueStackSlots, _ = measureTicks profileEnabled (fun () -> stmtListValueStackSlots fn.Body)
     // A generator is suspendable: one code blob, a normal entry and a resume entry
     // (its own FuncTable slot), a frame that can be saved into an activation.
-    let asyncOnActivation = fn.Kind = Async && suspendOnActivations ()
     let suspend =
-        if fn.Kind = Generator || asyncOnActivation then
-            Some { ResumeFuncIdx = Js.Runtime.FuncTable.allocSlot(); Sites = ResizeArray(); HandlerStack = []; IsAsync = asyncOnActivation }
+        if fn.Kind = Generator || fn.Kind = Async then
+            Some { ResumeFuncIdx = Js.Runtime.FuncTable.allocSlot(); Sites = ResizeArray(); HandlerStack = []; IsAsync = (fn.Kind = Async) }
         else
             None
     // The start site and the generator-function wiring use a few eval slots themselves.
@@ -10632,15 +10216,11 @@ and private compileFunctionBodyIntoSlot
         Patches = ResizeArray()
         Locals = System.Collections.Generic.Dictionary<string, int32>()
         Layout = layout
-        FunctionName = Js.Compile.JsIRFrameState.canonicalFunctionName fn
+        FunctionName = Js.Compile.JsIR.canonicalFunctionName fn
         FunctionIndex = Some funcIdx
         Parameters = fn.Parameters
         SnapshotLocals = declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
-        SnapshotCaptures = referenceOrderedCaptureNames layout fn.Body
         RestFrameReadNames = restFrameReadNames
-        // The promise-capability prologue and the resolve-on-return belong to the
-        // await-OSR path; on activations the runtime driver owns the promise.
-        IsAsyncFunction = fn.Kind = Async && not asyncOnActivation
         Suspend = suspend
         OnFunctionCompiled = onFunctionCompiled
         ShapeRegistry = shapeRegistry
@@ -10771,8 +10351,6 @@ and private compileFunctionBodyIntoSlot
     else
         emitRestFrameCopyJump emitter
 
-    emitAsyncCapabilityPrologue jit emitter
-
     let hoistedDecls =
         if emitter.Layout.Children.Length = 0 then [] else hoistedFunctionDecls fn.Body
     if not (List.isEmpty hoistedDecls) then
@@ -10797,8 +10375,6 @@ and private compileFunctionBodyIntoSlot
     for stmt in fn.Body do
         emitStmt jit emitter stmt
     emitPushUndefinedInline emitter
-    if emitter.IsAsyncFunction then
-        emitResolveAsyncWithTopValue jit emitter
     emitFlushStackCache emitter
     let epiloguePos = emitter.Buffer.Position
     for patch in emitter.ReturnPatches do
@@ -10915,36 +10491,6 @@ and private emitFunctionExpressionObject (jit: JitCompiler) (emitter: ThreadedEm
     emitter.NextChildIndex <- emitter.NextChildIndex + 1
     emitFunctionObjectWithLayout jit emitter fn childLayout activationLazy
 
-and private emitAsyncCapabilityPrologue (jit: JitCompiler) (emitter: ThreadedEmitter) =
-    if emitter.IsAsyncFunction then
-        let promiseCtor = EVar "Promise"
-        let withResolvers =
-            ECall(
-                ERead(promiseCtor, Named "withResolvers", false),
-                Some promiseCtor,
-                [],
-                Method,
-                false)
-        emitExpr jit emitter withResolvers
-        emitStoreTopToTempInline emitter asyncCapabilityTemp
-        let storeCapabilityProp propName tempName =
-            emitPushTempInline emitter asyncCapabilityTemp
-            emitThreadedCall emitter (getSemanticNamedReadWord jit)
-            emitI32 emitter (getNameSymbol propName)
-            emitStoreTopToTempInline emitter tempName
-        storeCapabilityProp "promise" asyncPromiseTemp
-        storeCapabilityProp "resolve" asyncResolveTemp
-        storeCapabilityProp "reject" asyncRejectTemp
-
-and private emitResolveAsyncWithTopValue (jit: JitCompiler) (emitter: ThreadedEmitter) =
-    emitStoreTopToTempInline emitter asyncReturnValueTemp
-    emitPushTempInline emitter asyncResolveTemp
-    emitPushUndefinedInline emitter
-    emitPushTempInline emitter asyncReturnValueTemp
-    emitCallFromStackInline emitter 1 Plain (EVar "$b4$async_resolve")
-    emitDropInline emitter
-    emitPushTempInline emitter asyncPromiseTemp
-
 /// Return the value on top of the eval stack. Inside a try..finally the return is
 /// a recorded completion (the value moves to a rooted temp, so it survives whatever
 /// the finally body allocates or calls) and the finally dispatch calls this again
@@ -10956,8 +10502,6 @@ and private emitReturnTopValue (jit: JitCompiler) (emitter: ThreadedEmitter) =
         scope.HasReturn <- true
         emitEnterFinallyInline emitter scope finallyKindReturn
     | [] ->
-        if emitter.IsAsyncFunction then
-            emitResolveAsyncWithTopValue jit emitter
         emitPopActiveExceptionHandlersInline emitter
         emitter.ReturnPatches.Add(emitJumpInline emitter)
 
@@ -11479,13 +11023,13 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
         emitExpr jit emitter value
         emitThreadedCall emitter (getSemanticWriteWord jit)
         emitI32 emitter 0
-    | EAwait(siteId, inner) ->
+    | EAwait(_, inner) ->
         match emitter.Suspend with
         | Some suspend when suspend.IsAsync ->
             emitExpr jit emitter inner
             emitSuspendYield jit emitter CoroLayout.kindAwait suspend
         | _ ->
-            emitAwaitOsrInline jit emitter siteId inner
+            emitTopLevelAwaitSyncPeekInline jit emitter inner
     | EYield(_, operand) ->
         match operand with
         | Some inner -> emitExpr jit emitter inner
@@ -12153,13 +11697,11 @@ let compileProgramWithOptions
         Patches = ResizeArray()
         Locals = System.Collections.Generic.Dictionary<string, int32>()
         Layout = layout
-        FunctionName = Js.Compile.JsIRFrameState.ScriptFunctionName
+        FunctionName = Js.Compile.JsIR.ScriptFunctionName
         FunctionIndex = None
         Parameters = []
         SnapshotLocals = declarationOrderedLocalNames layout None [] None program.Body
-        SnapshotCaptures = referenceOrderedCaptureNames layout program.Body
         RestFrameReadNames = Set.empty
-        IsAsyncFunction = false
         Suspend = None
         OnFunctionCompiled = options.OnFunctionCompiled
         ShapeRegistry = options.ShapeRegistry

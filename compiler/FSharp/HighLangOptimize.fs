@@ -207,10 +207,7 @@ and private computeFreeVars expr =
             |> List.fold (fun acc (_, names, handler) ->
                 Set.union acc (Set.difference (freeVars handler) (Set.ofList names))) Set.empty
         Set.unionMany [freeVars body; catchVars; catchAll |> Option.map freeVars |> Option.defaultValue Set.empty]
-    | HL.Rethrow _ -> Set.empty
     | HL.ICGet(obj, _, _) -> freeVars obj
-    | HL.Await(promise, site) -> Set.add site.AsyncPromise (freeVars promise)
-    | HL.Yield(value, generatorState) -> Set.add generatorState (freeVars value)
 
 let rec private isPure expr =
     match expr with
@@ -234,7 +231,7 @@ let private removeMany (names: Ident.Ident list) (subst: Map<Ident.Ident, 'T>) =
 let rec private nodeCount expr =
     let many xs = xs |> List.sumBy nodeCount
     match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> 1
+    | HL.Lit _ | HL.Var _ | HL.Continue _ -> 1
     | HL.Let(_, value, body) -> 1 + nodeCount value + nodeCount body
     | HL.Set(_, value) -> 1 + nodeCount value
     | HL.LetRec(bindings, body) ->
@@ -275,8 +272,6 @@ let rec private nodeCount expr =
         + (catches |> List.sumBy (fun (_, _, h) -> nodeCount h))
         + (catchAll |> Option.map nodeCount |> Option.defaultValue 0)
     | HL.ICGet(obj, _, _) -> 1 + nodeCount obj
-    | HL.Await(promise, _) -> 1 + nodeCount promise
-    | HL.Yield(value, _) -> 1 + nodeCount value
 
 let rec private hasHeavyControl expr =
     match expr with
@@ -286,9 +281,6 @@ let rec private hasHeavyControl expr =
     | HL.Lambda _
     | HL.Throw _
     | HL.Try _
-    | HL.Rethrow _
-    | HL.Await _
-    | HL.Yield _
     | HL.Return _
     | HL.Break _
     | HL.Continue _ -> true
@@ -327,7 +319,7 @@ let rec private modifiedVars expr =
     let many xs =
         xs |> List.fold (fun acc e -> Set.union acc (modifiedVars e)) Set.empty
     match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> Set.empty
+    | HL.Lit _ | HL.Var _ | HL.Continue _ -> Set.empty
     | HL.Let(_, value, body) -> Set.union (modifiedVars value) (modifiedVars body)
     | HL.Set(name, value) -> Set.add name (modifiedVars value)
     | HL.LetRec(bindings, body) ->
@@ -369,14 +361,12 @@ let rec private modifiedVars expr =
             catchAll |> Option.map modifiedVars |> Option.defaultValue Set.empty
         ]
     | HL.ICGet(obj, _, _) -> modifiedVars obj
-    | HL.Await(promise, site) -> Set.add site.AsyncPromise (modifiedVars promise)
-    | HL.Yield(value, generatorState) -> Set.add generatorState (modifiedVars value)
 
 let rec private boundVars expr =
     let many xs =
         xs |> List.fold (fun acc e -> Set.union acc (boundVars e)) Set.empty
     match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> Set.empty
+    | HL.Lit _ | HL.Var _ | HL.Continue _ -> Set.empty
     | HL.Let(names, value, body) ->
         Set.unionMany [Set.ofList names; boundVars value; boundVars body]
     | HL.Set(_, value) -> boundVars value
@@ -436,8 +426,6 @@ let rec private boundVars expr =
             catchAll |> Option.map boundVars |> Option.defaultValue Set.empty
         ]
     | HL.ICGet(obj, _, _) -> boundVars obj
-    | HL.Await(promise, _) -> boundVars promise
-    | HL.Yield(value, _) -> boundVars value
 
 let private isSimpleInlineArg =
     function
@@ -457,7 +445,7 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
     else
         let go = substitute subst
         match expr with
-        | HL.Lit _ | HL.Continue _ | HL.Rethrow _ -> expr
+        | HL.Lit _ | HL.Continue _ -> expr
         | HL.Var v ->
             Map.tryFind v subst |> Option.defaultValue expr
         | HL.Let(names, value, body) ->
@@ -518,8 +506,6 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
                     tag, names, substitute (removeMany names subst) handler)
             HL.Try(go body, catches', Option.map go catchAll)
         | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
-        | HL.Await(promise, site) -> HL.Await(go promise, site)
-        | HL.Yield(value, generatorState) -> HL.Yield(go value, generatorState)
 
 let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.Expr>) (expr: HL.Expr) : HL.Expr =
     let go = inlineCalls candidates
@@ -578,7 +564,7 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
                 HL.WasmCall(HL.Var name, args')
         | _ ->
             HL.WasmCall(HL.Var name, args')
-    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> expr
+    | HL.Lit _ | HL.Var _ | HL.Continue _ -> expr
     | HL.Let(names, value, body) -> HL.Let(names, go value, go body)
     | HL.Set(name, value) -> HL.Set(name, go value)
     | HL.LetRec(bindings, body) ->
@@ -620,8 +606,6 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
     | HL.Try(body, catches, catchAll) ->
         HL.Try(go body, catches |> List.map (fun (tag, names, handler) -> tag, names, go handler), Option.map go catchAll)
     | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
-    | HL.Await(promise, site) -> HL.Await(go promise, site)
-    | HL.Yield(value, generatorState) -> HL.Yield(go value, generatorState)
 
 let private pruneUnreferencedLetRec bindings body =
     let names = bindings |> List.map (fun (name, _, _, _) -> name) |> Set.ofList
@@ -664,7 +648,7 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
             HL.SemanticBuiltin(builtin, args)
 
     match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> expr
+    | HL.Lit _ | HL.Var _ | HL.Continue _ -> expr
     | HL.Let([alias], HL.Var value, body)
         when value = lowered
              && not (Set.contains alias (modifiedVars body)) ->
@@ -736,8 +720,6 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
                 tag, names, if List.contains lowered names then handler else go handler)
         HL.Try(go body, catches', Option.map go catchAll)
     | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
-    | HL.Await(promise, site) -> HL.Await(go promise, site)
-    | HL.Yield(value, generatorState) -> HL.Yield(go value, generatorState)
 
 let private traceTiming () =
     match Environment.GetEnvironmentVariable("JS_HL_OPT_TIMING") with
@@ -755,7 +737,7 @@ let private maxOptimizePasses () =
 let rec private optimizeExprPass expr =
     let go = optimizeExprPass
     match expr with
-    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> expr
+    | HL.Lit _ | HL.Var _ | HL.Continue _ -> expr
     | HL.Let(names, value, body) ->
         let value' = go value
         let body' = go body
@@ -934,8 +916,6 @@ let rec private optimizeExprPass expr =
     | HL.Try(body, catches, catchAll) ->
         HL.Try(go body, catches |> List.map (fun (tag, names, handler) -> tag, names, go handler), Option.map go catchAll)
     | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
-    | HL.Await(promise, site) -> HL.Await(go promise, site)
-    | HL.Yield(value, generatorState) -> HL.Yield(go value, generatorState)
 
 let optimizeExpr expr =
     expr

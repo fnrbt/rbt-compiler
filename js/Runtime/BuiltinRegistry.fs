@@ -234,7 +234,7 @@ let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
         | HL.SemanticBuiltin(builtin, args) when builtin.Domain = RuntimeSemantics && Set.contains builtin.Name names ->
             HL.RuntimeCall(HL.Var (Js.IR.Ident.gen builtin.Name), List.map rw args)
         | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map rw args)
-        | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> e
+        | HL.Lit _ | HL.Var _ | HL.Continue _ -> e
         | HL.Let(ns, v, b) -> HL.Let(ns, rw v, rw b)
         | HL.Set(n, v) -> HL.Set(n, rw v)
         | HL.LetRec(bs, b) -> HL.LetRec(bs |> List.map (fun (n, ps, rest, b) -> (n, ps, rest, rw b)), rw b)
@@ -271,8 +271,6 @@ let rewriteBuiltinCallsPublic (names: Set<string>) (expr: HL.Expr) : HL.Expr =
         | HL.Throw(t, ps) -> HL.Throw(t, List.map rw ps)
         | HL.Try(b, cs, ca) -> HL.Try(rw b, cs |> List.map (fun (t, bs, h) -> (t, bs, rw h)), ca |> Option.map rw)
         | HL.ICGet(o, h, a) -> HL.ICGet(rw o, h, a)
-        | HL.Await(p, ap) -> HL.Await(rw p, ap)
-        | HL.Yield(v, gs) -> HL.Yield(rw v, gs)
     rw expr
 
 /// Rewrite builtin references to sibling functions while compiling a builtin batch.
@@ -285,7 +283,7 @@ let rewriteBatchBuiltinReferencesPublic (names: Set<string>) (expr: HL.Expr) : H
         | HL.SemanticBuiltin(builtin, args) when Set.contains builtin.Name names ->
             HL.RuntimeCall(HL.Var (Js.IR.Ident.gen builtin.Name), List.map rw args)
         | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map rw args)
-        | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> e
+        | HL.Lit _ | HL.Var _ | HL.Continue _ -> e
         | HL.Let(ns, v, b) -> HL.Let(ns, rw v, rw b)
         | HL.Set(n, v) -> HL.Set(n, rw v)
         | HL.LetRec(bs, b) -> HL.LetRec(bs |> List.map (fun (n, ps, rest, b) -> (n, ps, rest, rw b)), rw b)
@@ -322,8 +320,6 @@ let rewriteBatchBuiltinReferencesPublic (names: Set<string>) (expr: HL.Expr) : H
         | HL.Throw(t, ps) -> HL.Throw(t, List.map rw ps)
         | HL.Try(b, cs, ca) -> HL.Try(rw b, cs |> List.map (fun (t, bs, h) -> (t, bs, rw h)), ca |> Option.map rw)
         | HL.ICGet(o, h, a) -> HL.ICGet(rw o, h, a)
-        | HL.Await(p, ap) -> HL.Await(rw p, ap)
-        | HL.Yield(v, gs) -> HL.Yield(rw v, gs)
     rw expr
 
 let private rewriteBatchBuiltinReferences (names: Set<string>) (expr: HL.Expr) : HL.Expr =
@@ -630,176 +626,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         printfn "Compiling builtins..."
 
-        // =========================================================================
-        // Promise builtins
-        // =========================================================================
-
-        // Promise layout (uniform header + raw slots):
-        // [header:4][shapeId:4][state][value][continuation][children][onFulfilled][onRejected][marker] = 40 bytes
-        define "promise_create" <@ fun (unitVar0: int32) ->
-            let baseAddr = allocPtr()
-            allocPtrSet (baseAddr + PromiseSize) |> ignore
-            store32i baseAddr (int32 PromiseHeaderVal) |> ignore   // header: tag=2(Object), slotCount=8
-            store32i (baseAddr + 4L) 0 |> ignore                  // shapeId = 0
-            store32i (baseAddr + PromiseStateOffset) StatePending |> ignore
-            store32i (baseAddr + PromiseValueOffset) 0 |> ignore
-            store32i (baseAddr + PromiseContinuationOffset) 0 |> ignore
-            store32i (baseAddr + PromiseChildrenOffset) 3 |> ignore
-            store32i (baseAddr + PromiseOnFulfilledOffset) 3 |> ignore
-            store32i (baseAddr + PromiseOnRejectedOffset) 3 |> ignore
-            store32i (baseAddr + PromiseMarkerOffset) PromiseMarkerVal |> ignore
-            toOffset baseAddr  // return offset from heap base
-        @>
-
-        define "closure_companion" <@ fun (fn: Val) ->
-            let tag = fn &&& 7
-            if tag = 0 && fn <> 0 then
-                let mutable absFn = toAbsolute fn
-                let mutable heapTag = load8i absFn
-                while heapTag = 7L do
-                    absFn <- toAbsolute (load32i (absFn + 4L))
-                    heapTag <- load8i absFn
-                if heapTag = 3L then load32i (absFn + 8L) else 3
-            else
-                3
-        @>
-
-        define "promise_get_state" <@ fun (promise: Val) ->
-            let tag = promise &&& 7
-            if tag = 0 && promise <> 0 then
-                let mutable absP = toAbsolute promise
-                let mutable heapTag = load8i absP
-                while heapTag = 7L do
-                    absP <- toAbsolute (load32i (absP + 4L))
-                    heapTag <- load8i absP
-                let slotCount = int64 (load32i absP >>> 16)
-                if heapTag = 2L && slotCount >= 8L && load32i (absP + PromiseMarkerOffset) = PromiseMarkerVal then
-                    let state = load32i (absP + PromiseStateOffset)
-                    if (state &&& 7) = 1 then state >>> 3 else state
-                else
-                    StateResolved
-            else
-                StateResolved
-        @>
-
-        define "promise_get_value" <@ fun (promise: Val) ->
-            let tag = promise &&& 7
-            if tag = 0 && promise <> 0 then
-                let mutable absP = toAbsolute promise
-                let mutable heapTag = load8i absP
-                while heapTag = 7L do
-                    absP <- toAbsolute (load32i (absP + 4L))
-                    heapTag <- load8i absP
-                let slotCount = int64 (load32i absP >>> 16)
-                if heapTag = 2L && slotCount >= 8L && load32i (absP + PromiseMarkerOffset) = PromiseMarkerVal then
-                    load32i (absP + PromiseValueOffset)
-                else
-                    int32 promise
-            else
-                int32 promise
-        @>
-
-        define "promise_set_continuation" <@ fun (promise: Val) (cont: int32) ->
-            let tag = promise &&& 7
-            if tag = 0 && promise <> 0 then
-                let mutable absP = toAbsolute promise
-                let mutable heapTag = load8i absP
-                while heapTag = 7L do
-                    absP <- toAbsolute (load32i (absP + 4L))
-                    heapTag <- load8i absP
-                let slotCount = int64 (load32i absP >>> 16)
-                if heapTag = 2L && slotCount >= 8L && load32i (absP + PromiseMarkerOffset) = PromiseMarkerVal then
-                    store32i (absP + PromiseContinuationOffset) cont |> ignore
-            0
-        @>
-
-        define "promise_get_continuation" <@ fun (promise: Val) ->
-            let tag = promise &&& 7
-            if tag = 0 && promise <> 0 then
-                let mutable absP = toAbsolute promise
-                let mutable heapTag = load8i absP
-                while heapTag = 7L do
-                    absP <- toAbsolute (load32i (absP + 4L))
-                    heapTag <- load8i absP
-                let slotCount = int64 (load32i absP >>> 16)
-                if heapTag = 2L && slotCount >= 8L && load32i (absP + PromiseMarkerOffset) = PromiseMarkerVal then
-                    load32i (absP + PromiseContinuationOffset)
-                else 0
-            else 0
-        @>
-
-        // Promise.resolve: set state to resolved, store value
-        define "promise_resolve" <@ fun (promise: Val) (value: Val) ->
-            let tag = promise &&& 7
-            if tag = 0 && promise <> 0 then
-                let mutable absP = toAbsolute promise
-                let mutable heapTag = load8i absP
-                while heapTag = 7L do
-                    absP <- toAbsolute (load32i (absP + 4L))
-                    heapTag <- load8i absP
-                let slotCount = int64 (load32i absP >>> 16)
-                if heapTag = 2L && slotCount >= 8L && load32i (absP + PromiseMarkerOffset) = PromiseMarkerVal then
-                    store32i (absP + PromiseStateOffset) StateResolved |> ignore
-                    store32i (absP + PromiseValueOffset) value |> ignore
-                    let cont = load32i (absP + PromiseContinuationOffset)
-                    if cont <> 0 then
-                        store32i (absP + PromiseContinuationOffset) 0 |> ignore
-                        let args = Arr.create 2L
-                        Arr.set args 0L (mkSmi 0)
-                        Arr.set args 1L value
-                        let argsArray = Arr.finish args
-                        let nodeAbs = Arr.create NodeSlots.Count
-                        Arr.set nodeAbs NodeSlots.Callback cont
-                        Arr.set nodeAbs NodeSlots.Args argsArray
-                        Arr.set nodeAbs NodeSlots.Next 0
-                        let node = Arr.finish nodeAbs
-                        let ctx = contextBase()
-                        let tailNode = load64i (ctx + QueueOffsets.Tail)
-                        if tailNode = 0L then
-                            store64i (ctx + QueueOffsets.Head) (int64 node) |> ignore
-                            store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
-                        else
-                            Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
-                            store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
-            3  // undefined
-        @>
-
-        // Promise.reject: set state to rejected, store reason
-        define "promise_reject" <@ fun (promise: Val) (reason: Val) ->
-            let tag = promise &&& 7
-            if tag = 0 && promise <> 0 then
-                let mutable absP = toAbsolute promise
-                let mutable heapTag = load8i absP
-                while heapTag = 7L do
-                    absP <- toAbsolute (load32i (absP + 4L))
-                    heapTag <- load8i absP
-                let slotCount = int64 (load32i absP >>> 16)
-                if heapTag = 2L && slotCount >= 8L && load32i (absP + PromiseMarkerOffset) = PromiseMarkerVal then
-                    store32i (absP + PromiseStateOffset) StateRejected |> ignore
-                    store32i (absP + PromiseValueOffset) reason |> ignore
-                    let cont = load32i (absP + PromiseContinuationOffset)
-                    if cont <> 0 then
-                        store32i (absP + PromiseContinuationOffset) 0 |> ignore
-                        let args = Arr.create 2L
-                        Arr.set args 0L (mkSmi 2)
-                        Arr.set args 1L reason
-                        let argsArray = Arr.finish args
-                        let nodeAbs = Arr.create NodeSlots.Count
-                        Arr.set nodeAbs NodeSlots.Callback cont
-                        Arr.set nodeAbs NodeSlots.Args argsArray
-                        Arr.set nodeAbs NodeSlots.Next 0
-                        let node = Arr.finish nodeAbs
-                        let ctx = contextBase()
-                        let tailNode = load64i (ctx + QueueOffsets.Tail)
-                        if tailNode = 0L then
-                            store64i (ctx + QueueOffsets.Head) (int64 node) |> ignore
-                            store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
-                        else
-                            Arr.set (Arr.open_ (int32 tailNode)) NodeSlots.Next node
-                            store64i (ctx + QueueOffsets.Tail) (int64 node) |> ignore
-            3  // undefined
-        @>
-
         // Bridge-private fetch response factory slot. The function value is
         // installed by QuoteLang bootstrap and read by the temporary fetch
         // compatibility surface without publishing an internal global name.
@@ -912,8 +738,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             3  // undefined
         @>
 
-        // Enqueue a closure with a two-element args array. Used for await OSR
-        // resume continuations so each resume is its own native microtask job.
         // =========================================================================
         // Strict equality builtin (reference equality only for now)
         // =========================================================================
@@ -6673,53 +6497,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // =========================================================================
-        // Generator builtins
-        // =========================================================================
-
-        // Allocate generator state: [header:4][shapeId:4][status:4][continuation:4][exception:4] = 24 bytes
-        // status: Smi(0)=active, Smi(1)=done
-        // continuation: 32-bit heap-relative closure offset (0 = none)
-        // exception: JS value (undefined normally, error value when .throw() called)
-        define "gen_create" <@ fun (_: int32) ->
-            let p = allocPtr()
-            allocPtrSet (p + 24L) |> ignore
-            store32i p (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore  // header: tag=2, magic=0x42, slotCount=4
-            store32i (p + 4L) 2 |> ignore              // shapeId = empty shape (2)
-            store32i (p + 8L) 1 |> ignore              // status = Smi(0) = active
-            store32i (p + 12L) 0 |> ignore             // continuation = 0 (no cont)
-            store32i (p + 16L) 3 |> ignore             // exception = undefined
-            toOffset p
-        @>
-
-        // Save continuation closure to generator state
-        // cont is already heap-relative (Linearity closures use heap-relative offsets)
-        define "gen_save_cont" <@ fun (genState: int32) (cont: int32) ->
-            let p = toAbsolute genState
-            store32i (p + 8L) 1 |> ignore              // status = Smi(0) = active
-            store32i (p + 12L) cont |> ignore            // continuation = heap-relative closure offset
-            0
-        @>
-
-        // Mark generator as done
-        define "gen_set_done" <@ fun (genState: int32) ->
-            let p = toAbsolute genState
-            store32i (p + 8L) 9 |> ignore              // status = Smi(1) = done
-            store32i (p + 12L) 0 |> ignore             // clear continuation
-            0
-        @>
-
-        // Check throwPending: if not undefined (3), clear and return the error; else return undefined
-        define "gen_check_throw" <@ fun (genState: int32) ->
-            let p = toAbsolute genState
-            let throwVal = load32i (p + 16L)             // throwPending at offset 16
-            if throwVal <> 3 then                        // 3 = undefined tag
-                store32i (p + 16L) 3 |> ignore           // clear throwPending
-                throwVal
-            else
-                3                                        // return undefined
-        @>
-
-        // =========================================================================
         // Suspension (docs/SUSPENSION-DESIGN.md): save the frame of a baseline
         // activation. Called from BaselineV4 through the 3-argument builtin-call
         // word, which pushes the three arguments on the eval stack and then the
@@ -8108,40 +7885,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let mutable i = 0L
             while i < capCount do
                 store32i (objAddr + 16L + i * 4L) (load32i (liveCaps + 8L + i * 4L)) |> ignore
-                i <- i + 1L
-            allocPtrSet objEnd |> ignore
-            toOffset objAddr
-        @>
-
-        // linearity_closure_create_env: allocate a Linearity/CPS closure with
-        // the modern call-metadata slot. Captures begin at offset 20.
-        // Header magic 0x43 tells fn_apply that offset 16 is metadata, not cap0.
-        define "linearity_closure_create_env" <@ fun (funcIdxSmi: Val) (nameVal: Val) (callMetaVal: Val) (capsArr: Val) ->
-            store64i (contextBase() + plainCtxValueOff) (int64 capsArr) |> ignore
-            let caps = Arr.open_ (int32 (load64i (contextBase() + plainCtxValueOff)))
-            let capCount = Arr.length caps
-            let slotCount = 4L + capCount
-            let objAddr0 = allocPtr()
-            let rawEnd0 = objAddr0 + 20L + capCount * 4L
-            let objEnd0 = (rawEnd0 + 7L) &&& -8L
-            let allocEnd0 = load64i(contextBase() + allocEndOffset)
-            let objAddr =
-                if objEnd0 > allocEnd0 then
-                    allocPtrSet objEnd0 |> ignore
-                    allocPtr()
-                else
-                    objAddr0
-            let rawEnd = objAddr + 20L + capCount * 4L
-            let objEnd = (rawEnd + 7L) &&& -8L
-            store32i objAddr (int32 (3L ||| (0x43L <<< 8) ||| (slotCount <<< 16))) |> ignore
-            store32i (objAddr + 4L) (int32 funcIdxSmi) |> ignore
-            store32i (objAddr + 8L) 3 |> ignore
-            store32i (objAddr + 12L) (int32 nameVal) |> ignore
-            store32i (objAddr + 16L) (int32 callMetaVal) |> ignore
-            let liveCaps = Arr.open_ (int32 (load64i (contextBase() + plainCtxValueOff)))
-            let mutable i = 0L
-            while i < capCount do
-                store32i (objAddr + 20L + i * 4L) (load32i (liveCaps + 8L + i * 4L)) |> ignore
                 i <- i + 1L
             allocPtrSet objEnd |> ignore
             toOffset objAddr
@@ -10140,65 +9883,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 mkSmi (int32 result)
             else
                 Num.create (FloatI.fromInt result)
-        @>
-
-        // =========================================================================
-        // Baseline OSR snapshot scaffolding
-        // =========================================================================
-        define "baseline_osr_snapshot2" <@ fun (osrPoint: Val) (awaited: Val) ->
-            let a = Arr.create 2L
-            store32i (a + 4L) (mkSmi 2) |> ignore
-            Arr.set a 0L osrPoint
-            Arr.set a 1L awaited
-            Arr.finish a
-        @>
-
-        define "baseline_osr_snapshot5" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) ->
-            let a = Arr.create 5L
-            store32i (a + 4L) (mkSmi 5) |> ignore
-            Arr.set a 0L osrPoint
-            Arr.set a 1L awaited
-            Arr.set a 2L thisVal
-            Arr.set a 3L argcSmi
-            Arr.set a 4L localsArr
-            Arr.finish a
-        @>
-
-        define "baseline_osr_snapshot6" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) (ftIdxSmi: Val) ->
-            let a = Arr.create 6L
-            store32i (a + 4L) (mkSmi 6) |> ignore
-            Arr.set a 0L osrPoint
-            Arr.set a 1L awaited
-            Arr.set a 2L thisVal
-            Arr.set a 3L argcSmi
-            Arr.set a 4L localsArr
-            Arr.set a 5L ftIdxSmi
-            Arr.finish a
-        @>
-
-        define "baseline_osr_snapshot7" <@ fun (osrPoint: Val) (awaited: Val) (thisVal: Val) (argcSmi: Val) (localsArr: Val) (ftIdxSmi: Val) (argsArr: Val) ->
-            let a = Arr.create 12L
-            store32i (a + 4L) (mkSmi 12) |> ignore
-            Arr.set a 0L osrPoint
-            Arr.set a 1L awaited
-            Arr.set a 2L thisVal
-            Arr.set a 3L argcSmi
-            Arr.set a 4L localsArr
-            Arr.set a 5L ftIdxSmi
-            Arr.set a 6L argsArr
-            Arr.set a 7L 3
-            Arr.set a 8L 3
-            Arr.set a 9L 3
-            Arr.set a 10L 3
-            Arr.set a 11L 3
-            Arr.finish a
-        @>
-
-        define "baseline_osr_enter_snapshot" <@ fun (snapshot: Val) ->
-            // Placeholder OSR runtime hook. Returning the snapshot keeps it live
-            // across the call and gives baseline a concrete call site to replace with
-            // CPS continuation dispatch.
-            snapshot
         @>
 
         // =========================================================================
