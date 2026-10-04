@@ -1443,7 +1443,7 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                     objectGetOwnPropertyDescriptorFn
                     Js.Runtime.JsEntityDef.PropertyAttrs.method_
                 Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertySymbols" "js_object_get_own_property_symbols"
-                Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertyNames" "obj_keys_enum"
+                Js.Runtime.JsEntityDef.methodBuiltin1 "getOwnPropertyNames" "obj_keys"
                 Js.Runtime.JsEntityDef.methodBuiltin1 "getPrototypeOf" "js_object_get_prototype_static"
                 Js.Runtime.JsEntityDef.methodBuiltin2 "setPrototypeOf" "js_object_set_prototype_static"
                 Js.Runtime.JsEntityDef.methodBuiltin2 "create" "js_object_create_static_native"
@@ -1723,7 +1723,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     ignore (defineBuiltinFunctionProperty3 jit reflectObj "set" PropertyFlags.method_ "reflect_set")
     ignore (defineBuiltinFunctionProperty2 jit reflectObj "has" PropertyFlags.method_ "reflect_has")
     ignore (defineBuiltinFunctionProperty2 jit reflectObj "deleteProperty" PropertyFlags.method_ "reflect_delete_property")
-    ignore (defineBuiltinFunctionProperty1 jit reflectObj "ownKeys" PropertyFlags.method_ "obj_keys_enum")
+    // Every own string key, enumerable or not (symbol keys are not included yet).
+    ignore (defineBuiltinFunctionProperty1 jit reflectObj "ownKeys" PropertyFlags.method_ "obj_keys")
     ignore (defineBuiltinFunctionProperty3 jit reflectObj "apply" PropertyFlags.method_ "fn_apply")
     ignore (defineBuiltinFunctionProperty3 jit reflectObj "construct" PropertyFlags.method_ "reflect_construct")
     ignore (defineBuiltinFunctionProperty1 jit reflectObj "getPrototypeOf" PropertyFlags.method_ "js_object_get_prototype_static")

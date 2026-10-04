@@ -8,17 +8,15 @@ open System.Diagnostics
 type ParserState = {
     Tokens: TokenInfo array
     mutable Pos: int
-    /// Tracks static methods: className -> Set<methodName>
-    mutable StaticMethods: Map<string, Set<string>>
     /// Original input for regex re-lexing
     OriginalInput: string
 }
 
 let create (tokens: TokenInfo list) =
-    { Tokens = Array.ofList tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = "" }
+    { Tokens = Array.ofList tokens; Pos = 0; OriginalInput = "" }
 
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
-    { Tokens = tokens; Pos = 0; StaticMethods = Map.empty; OriginalInput = input }
+    { Tokens = tokens; Pos = 0; OriginalInput = input }
 
 [<AbstractClass; Sealed>]
 type private ParserThreadState =
@@ -542,16 +540,21 @@ and private parseObjectLiteral state =
                         let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
                         let col = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Column else -1
                         failwithf "Expected property name, got %A at line %d col %d" tok pos col
-                if name = "async" && (match peek state with TIdent _ | TString _ | TLBracket -> true | _ -> false) then
+                // `async` followed by anything but `:` `,` `(` `}` starts an async method; its
+                // name may be any property name, reserved words included ({ async delete() {} }).
+                if name = "async" && (match peek state with TColon | TComma | TLParen | TRBrace | TAssign -> false | _ -> true) then
                     // Async method shorthand: { async m() { ... } } or { async [expr]() { ... } }.
                     // Anonymous like the ordinary method shorthand; the property key names it.
                     let key =
-                        match advance state with
-                        | TIdent n | TString n -> PropName n
-                        | _ ->
+                        match peek state with
+                        | TIdent n | TString n -> advance state |> ignore; PropName n
+                        | TNumber n -> advance state |> ignore; PropName (string n)
+                        | TLBracket ->
+                            advance state |> ignore
                             let keyExpr = parseAssignment state
                             expect state TRBracket
                             PropExpr keyExpr
+                        | _ -> PropName (consumeSpecifierName state)
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
                     let body = parseBlock state
                     let (parameters', body') = injectArguments parameters (defaultStmts @ body)
@@ -804,14 +807,7 @@ and private parseCall state =
                     // NOTE: "get" and "set" lex as TIdent, handled above by TIdent n
                     | _ -> None
                 match propOpt with
-                | Some prop ->
-                    match expr with
-                    | EVar className ->
-                        match Map.tryFind className state.StaticMethods with
-                        | Some methods when Set.contains prop methods ->
-                            expr <- EVar(className + "$" + prop)
-                        | _ -> expr <- EProperty(expr, prop)
-                    | _ -> expr <- EProperty(expr, prop)
+                | Some prop -> expr <- EProperty(expr, prop)
                 | None -> failwith "Expected property name after '.'"
         | TQuestionDot ->
             advance state |> ignore
@@ -1421,6 +1417,22 @@ and private parseParametersWithDefaults state : string list * Stmt list =
             let items = sepByUntil state TRParen TComma (fun state ->
                 if peek state = TDotDotDot then
                     advance state |> ignore  // consume ...
+                    if peek state = TLBrace || peek state = TLBracket then
+                        // Rest element with a pattern: function f(...[a, b]) / f(...{length}).
+                        // The rest array gets a synthetic name and is destructured at the
+                        // top of the body, like a destructured ordinary parameter.
+                        paramCounter <- paramCounter + 1
+                        let syntheticName = sprintf "restPatternTmp%d" paramCounter
+                        let restName = "..." + syntheticName
+                        names.Add(restName)
+                        let makeDecl name expr = SVar(name, Some expr)
+                        let stmts = ResizeArray<Stmt>()
+                        let arity = desugarDestructRecursive state makeDecl (EVar syntheticName) stmts
+                        arity |> Option.iter (fun count ->
+                            defaults.Add(SExpr(EAssign(EVar syntheticName, iterTakeExpr (EVar syntheticName) count))))
+                        for s in stmts do defaults.Add(s)
+                        restName
+                    else
                     match advance state with
                     | TIdent p ->
                         let restName = "..." + p
@@ -2287,16 +2299,30 @@ and private parseTryCatch state =
         if peek state = TCatch then
             advance state |> ignore
             // Optional catch binding: catch { ... } without (e)
+            // A destructured catch parameter - catch ({message}) / catch ([a, b]) - binds
+            // the exception to a synthetic name and destructures it at the top of the block.
+            let patternStmts = ResizeArray<Stmt>()
             let ev =
                 if peek state = TLBrace then
                     "unusedErrTmp"
                 else
                     bracketed state TLParen TRParen (fun state ->
+                        if peek state = TLBrace || peek state = TLBracket then
+                            ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
+                            let syntheticName = sprintf "catchParamTmp%d" ParserThreadState.DestructTmpCounter
+                            let makeDecl name expr = SLet(name, Some expr)
+                            let stmts = ResizeArray<Stmt>()
+                            let arity = desugarDestructRecursive state makeDecl (EVar syntheticName) stmts
+                            arity |> Option.iter (fun count ->
+                                patternStmts.Add(SExpr(EAssign(EVar syntheticName, iterTakeExpr (EVar syntheticName) count))))
+                            for s in stmts do patternStmts.Add(s)
+                            syntheticName
+                        else
                         match advance state with
                         | TIdent name -> name
                         | _ -> failwith "Expected exception variable name"
                     )
-            ev, parseBlock state
+            ev, (List.ofSeq patternStmts @ parseBlock state)
         else
             "", []  // empty string = no catch clause at all
     let finallyBody =
@@ -2452,7 +2478,7 @@ and private parseClassBody state className =
                 constructorBody <- body'
             elif isStatic then
                 if isGenerator then generatorStaticMethods <- Set.add actualName generatorStaticMethods
-                staticMethods <- staticMethods @ [(actualName, false, false, isAsync, parameters', body')]
+                staticMethods <- staticMethods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
             else
                 if isGenerator && privateSymId.IsNone then generatorMethods <- Set.add actualName generatorMethods
                 match privateSymId with
@@ -2606,13 +2632,16 @@ and private parseClassBody state className =
     let fullBody = instanceFieldInits @ privateFieldInits @ constructorBody'
 
     // Rewrite super references in method bodies for child classes
-    let rewriteSuperInBody body =
+    // `super.x` in an instance method reads the parent's prototype; in a static method it
+    // reads the parent constructor itself.
+    let rewriteSuperInBodyWith (inStatic: bool) body =
         match parentClass with
         | Some parent ->
+            let superHome = if inStatic then parent else EProperty(parent, "prototype")
             let rec rewriteSuperExpr expr =
                 match expr with
                 | ECall(EProperty(EVar "super", method), args) ->
-                    let target = EProperty(EProperty(parent, "prototype"), method)
+                    let target = EProperty(superHome, method)
                     match List.rev args with
                     | ESpread spreadArg :: revPrefix ->
                         let prefix = List.rev revPrefix |> List.map rewriteSuperExpr
@@ -2624,7 +2653,7 @@ and private parseClassBody state className =
                     | _ ->
                         ECall(EProperty(target, "call"), EThis :: List.map rewriteSuperExpr args)
                 | EProperty(EVar "super", prop) ->
-                    EProperty(EProperty(parent, "prototype"), prop)
+                    EProperty(superHome, prop)
                 | ENew(ctor, args) -> ENew(rewriteSuperExpr ctor, List.map rewriteSuperExpr args)
                 | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
                 | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
@@ -2675,82 +2704,80 @@ and private parseClassBody state className =
                 | _ -> stmt
             List.map rewriteSuperStmt body
         | None -> body
+    let rewriteSuperInBody body = rewriteSuperInBodyWith false body
 
-    // Prototype method assignments: ClassName.prototype.method = function(...) { ... }
-    // Getters/setters use Object.defineProperty for proper accessor semantics
-    let protoMethodStmts =
+    // Members are DEFINED, not assigned: methods are non-enumerable data properties and
+    // accessors are accessor properties, on the prototype (instance members) or on the
+    // constructor itself (static members). `Object.defineProperty` is how this parser
+    // already installed instance accessors.
+    let defineMember (target: Expr) (key: Expr) (descriptorProps: (PropKey * Expr) list) =
+        SExpr(ECall(EProperty(EVar "Object", "defineProperty"), [target; key; EObject descriptorProps]))
+    let defineMethod (target: Expr) (key: Expr) (funcExpr: Expr) =
+        defineMember target key
+            [ (PropName "value", funcExpr)
+              (PropName "writable", EBool true)
+              (PropName "configurable", EBool true) ]
+    /// One defineProperty per accessor name, carrying the getter and/or the setter.
+    let accessorDefinitions (target: Expr) (inStatic: bool) (members: (string * bool * bool * bool * string list * Stmt list) list) =
         let accessorMap = System.Collections.Generic.Dictionary<string, Stmt list option * (string list * Stmt list) option>()
-        let regularMethods = System.Collections.Generic.List<string * bool * string list * Stmt list>()
-        for (name, isGetter, isSetter, isAsyncMethod, parameters, body) in methods do
-            let body' = rewriteSuperInBody body
-            if isGetter then
-                let prev = if accessorMap.ContainsKey(name) then accessorMap.[name] else (None, None)
-                accessorMap.[name] <- (Some body', snd prev)
-            elif isSetter then
-                let prev = if accessorMap.ContainsKey(name) then accessorMap.[name] else (None, None)
-                accessorMap.[name] <- (fst prev, Some(parameters, body'))
-            else
-                regularMethods.Add((name, isAsyncMethod, parameters, body'))
+        let order = System.Collections.Generic.List<string>()
+        for (name, isGetter, isSetter, _, parameters, body) in members do
+            if isGetter || isSetter then
+                let body' = rewriteSuperInBodyWith inStatic body
+                let prev =
+                    if accessorMap.ContainsKey(name) then accessorMap.[name]
+                    else
+                        order.Add name
+                        (None, None)
+                if isGetter then accessorMap.[name] <- (Some body', snd prev)
+                else accessorMap.[name] <- (fst prev, Some(parameters, body'))
+        [ for name in order do
+            let (getterBody, setterData) = accessorMap.[name]
+            let descriptorProps =
+                [ match getterBody with
+                  | Some gb -> yield (PropName "get", EFunction(None, [], gb))
+                  | None -> ()
+                  match setterData with
+                  | Some(sp, sb) -> yield (PropName "set", EFunction(None, sp, sb))
+                  | None -> ()
+                  yield (PropName "configurable", EBool true) ]
+            yield defineMember target (EString name) descriptorProps ]
 
+    let protoTarget = EProperty(EVar className, "prototype")
+    let protoMethodStmts =
         let regularStmts =
-            regularMethods |> Seq.map (fun (name, isAsyncMethod, parameters, body') ->
-                let funcExpr =
-                    if generatorMethods.Contains name then EGeneratorFunction(None, parameters, body')
-                    elif isAsyncMethod then EAsyncFunction(None, parameters, body')
-                    else EFunction(None, parameters, body')
-                SExpr(EAssign(
-                    EProperty(EProperty(EVar className, "prototype"), name),
-                    funcExpr
-                ))
-            ) |> Seq.toList
+            [ for (name, isGetter, isSetter, isAsyncMethod, parameters, body) in methods do
+                if not isGetter && not isSetter then
+                    let body' = rewriteSuperInBody body
+                    let funcExpr =
+                        if generatorMethods.Contains name then EGeneratorFunction(None, parameters, body')
+                        elif isAsyncMethod then EAsyncFunction(None, parameters, body')
+                        else EFunction(None, parameters, body')
+                    yield defineMethod protoTarget (EString name) funcExpr ]
 
-        let accessorStmts =
-            accessorMap |> Seq.collect (fun kv ->
-                let name = kv.Key
-                let (getterBody, setterData) = kv.Value
-                let mutable descriptorProps = []
-                match getterBody with
-                | Some gb ->
-                    descriptorProps <- descriptorProps @ [(PropName "get", EFunction(None, [], gb))]
-                | None -> ()
-                match setterData with
-                | Some(sp, sb) ->
-                    descriptorProps <- descriptorProps @ [(PropName "set", EFunction(None, sp, sb))]
-                | None -> ()
-                descriptorProps <- descriptorProps @ [(PropName "configurable", EBool true)]
-                let defineCall = SExpr(ECall(
-                    EProperty(EVar "Object", "defineProperty"),
-                    [EProperty(EVar className, "prototype"); EString name; EObject descriptorProps]
-                ))
-                [defineCall]
-            ) |> Seq.toList
+        let accessorStmts = accessorDefinitions protoTarget false methods
 
         let computedStmts =
             computedMethods |> List.mapi (fun index (keyExpr, parameters, body) ->
                 let body' = rewriteSuperInBody body
-                SExpr(EAssign(
-                    EIndex(EProperty(EVar className, "prototype"), keyExpr),
+                defineMethod protoTarget keyExpr
                     (if generatorComputedMethods.Contains index then EGeneratorFunction(None, parameters, body')
-                     else EFunction(None, parameters, body'))
-                ))
-            )
+                     else EFunction(None, parameters, body')))
 
         regularStmts @ accessorStmts @ computedStmts
 
-    // Static methods: emit as standalone functions ClassName$methodName
-    // Register for property access rewriting
-    if not staticMethods.IsEmpty then
-        let methodNames = staticMethods |> List.map (fun (n, _, _, _, _, _) -> n) |> Set.ofList
-        state.StaticMethods <- Map.add className methodNames state.StaticMethods
+    // Static members live on the constructor. `this` inside one is the constructor it
+    // was called on, and a subclass finds them through its [[Prototype]] (set below).
     let staticStmts =
-        staticMethods |> List.collect (fun (name, _, _, isAsyncMethod, parameters, body) ->
-            let declStmt =
-                if generatorStaticMethods.Contains name then SGeneratorFunction(className + "$" + name, parameters, body)
-                elif isAsyncMethod then SAsyncFunction(className + "$" + name, parameters, body)
-                else SFunction(className + "$" + name, parameters, body)
-            [declStmt
-             SExpr(EAssign(EProperty(EVar className, name), EVar(className + "$" + name)))]
-        )
+        [ for (name, isGetter, isSetter, isAsyncMethod, parameters, body) in staticMethods do
+            if not isGetter && not isSetter then
+                let body' = rewriteSuperInBodyWith true body
+                let funcExpr =
+                    if generatorStaticMethods.Contains name then EGeneratorFunction(None, parameters, body')
+                    elif isAsyncMethod then EAsyncFunction(None, parameters, body')
+                    else EFunction(None, parameters, body')
+                yield defineMethod (EVar className) (EString name) funcExpr ]
+        @ accessorDefinitions (EVar className) true staticMethods
 
     // Set up prototype chain for inheritance
     let inheritStmts =
@@ -2759,21 +2786,11 @@ and private parseClassBody state className =
             // Object.setPrototypeOf(B.prototype, A.prototype)
             // This ensures: (new B()) instanceof A === true
             // while preserving the function object's existing prototype object.
-            let protoChain =
-                [SExpr(ECall(
-                    EProperty(EVar "Object", "setPrototypeOf"),
-                    [EProperty(EVar className, "prototype"); EProperty(parent, "prototype")]))]
-            // Copy parent's static methods onto child class
-            let parentStaticCopies =
-                match parentClassName with
-                | Some parentName ->
-                    match Map.tryFind parentName state.StaticMethods with
-                    | Some methods ->
-                        methods |> Set.toList |> List.map (fun m ->
-                            SExpr(EAssign(EProperty(EVar className, m), EVar(parentName + "$" + m))))
-                    | None -> []
-                | None -> []
-            protoChain @ parentStaticCopies
+            // Object.setPrototypeOf(B, A): static members are inherited.
+            [ SExpr(ECall(
+                EProperty(EVar "Object", "setPrototypeOf"),
+                [EProperty(EVar className, "prototype"); EProperty(parent, "prototype")]))
+              SExpr(ECall(EProperty(EVar "Object", "setPrototypeOf"), [EVar className; parent])) ]
         | None -> []
 
     // Static field initializers: ClassName.field = value

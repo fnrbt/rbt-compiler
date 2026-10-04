@@ -146,6 +146,11 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
                 symbolKeyFor
 
         let symbolCtor = JsClass.classConstructor symbolClass
+        // The well-known symbols are constants of Symbol: not writable, enumerable or configurable.
+        JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "iterator") 0L |> ignore
+        JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "toPrimitive") 0L |> ignore
+        JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "toStringTag") 0L |> ignore
+        JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "hasInstance") 0L |> ignore
         let symbolProto = JsClass.prototypeValue (JsClass.classPrototype symbolClass)
 
         JsHeap.defineOwnData symbolProto (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Symbol") |> ignore

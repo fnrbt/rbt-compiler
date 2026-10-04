@@ -428,6 +428,15 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
         and toJSON (thisArg: JsHeap.Value) =
             toISOString thisArg
 
+        /// Date.prototype[Symbol.toPrimitive]: a Date converts to its string unless a
+        /// number is asked for (so `date + 1` concatenates and `date - 1` subtracts).
+        and dateToPrimitive (thisArg: JsHeap.Value) (hint: JsHeap.Value) =
+            if JsHeap.kind hint = JsHeap.ValueKind.string
+               && JsHeap.strictEquals hint (JsHeap.stringLiteral "number") = JsHeap.bool true then
+                getTime thisArg
+            else
+                toString thisArg
+
         and setTime (thisArg: JsHeap.Value) (arg0: JsHeap.Value) =
             let next = intFromNumberOr 0L arg0
             setDateMs thisArg next |> ignore
@@ -462,6 +471,7 @@ let dateGlobalsQuotation : Expr<JsHeap.Value> =
                 (objectPrototype())
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "getTime") (JsHeap.nameLiteral "Date.prototype.getTime") getTime
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "valueOf") (JsHeap.nameLiteral "Date.prototype.valueOf") getTime
+            |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "@@2") (JsHeap.nameLiteral "[Symbol.toPrimitive]") dateToPrimitive
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "getFullYear") (JsHeap.nameLiteral "Date.prototype.getFullYear") getFullYear
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "getMonth") (JsHeap.nameLiteral "Date.prototype.getMonth") getMonth
             |> JsClass.defineNamedClassMethod (JsHeap.nameLiteral "getDate") (JsHeap.nameLiteral "Date.prototype.getDate") getDate

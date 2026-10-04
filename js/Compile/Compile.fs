@@ -6913,31 +6913,26 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createEventPreventDefaultBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createObjDefineOwnDataByNameBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createJsValueKindBuiltin()) 1 |> ignore
-    let toStringAddr = Js.Runtime.BuiltinRegistry.getAddress "to_string"
-    compileSingleBuiltin jit (createJsStringConstructorBuiltin toStringAddr) 2 |> ignore
     let jsNotAddr = Js.Runtime.BuiltinRegistry.getAddress "js_not"
     compileSingleBuiltin jit (createJsBooleanConstructorBuiltin jsNotAddr) 1 |> ignore
     compileSingleBuiltin jit (createJsStringLengthValueBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsStringCharCodeAtBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createJsArrayLengthValueBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsArrayGetIndexBuiltin()) 2 |> ignore
-    compileSingleBuiltin jit (createJsObjectOwnValueByKeyBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createJsTypeofBuiltin()) 1 |> ignore
     let objSetPropAddr = compileObjSetProp jit ctxAddr
-    compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr objGetByNameAddr objSetPropAddr) 2 |> ignore
     // Compile Object enumeration/assign builtins as one shared batch
     let enumerationBuiltins = createJsObjectEnumerationBuiltins ctxAddr objGetByNameAddr objSetPropAddr
     compileBatchBuiltins jit [
         for b in enumerationBuiltins do
             yield (b, List.length b.Parameters)
     ]
-    compileSingleBuiltin jit (createObjKeysBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createObjKeysEnumBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createObjKeysEnumProtoBuiltin()) 1 |> ignore
-    compileSingleBuiltin jit (createJsObjectAssignBuiltin ctxAddr objSetPropAddr) 2 |> ignore
-    compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createObjSymbolKeysBuiltin ctxAddr) 1 |> ignore
+    // obj_keys / obj_keys_enum / obj_symbol_keys / obj_keys_enum_proto: one group over a
+    // shared core (the single place that decides own-key order).
+    compileBatchBuiltins jit [
+        for b in createObjOwnKeysBuiltins ctxAddr do
+            yield (b, List.length b.Parameters)
+    ]
     let objGetPropFlagsAddr = compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2
     let descriptorBuiltins =
         createJsObjectDescriptorBuiltins ctxAddr objGetByNameAddr objSetPropAddr objSetPropFlagsAddr objGetPropFlagsAddr
@@ -6973,6 +6968,13 @@ let initializeIC (jit: JitCompiler) =
     ]
     let invokeAccessorGetterAddr = compileInvokeAccessorGetter jit
     let invokeAccessorSetterAddr = compileInvokeAccessorSetter jit
+    // The value-reading enumeration builtins run getters, so they are compiled once the
+    // accessor trampoline exists. They read their keys through obj_keys_enum.
+    compileSingleBuiltin jit (createJsObjectOwnValueByKeyBuiltin ctxAddr invokeAccessorGetterAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjAssignBuiltin ctxAddr invokeAccessorGetterAddr objSetPropAddr) 2 |> ignore
+    compileSingleBuiltin jit (createJsObjectAssignBuiltin ctxAddr objSetPropAddr invokeAccessorGetterAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjValuesBuiltin ctxAddr invokeAccessorGetterAddr) 1 |> ignore
+    compileSingleBuiltin jit (createObjEntriesBuiltin ctxAddr invokeAccessorGetterAddr) 1 |> ignore
     let proxyPrepareGetCallAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_prepare_get_call"
     let proxyPrepareSetCallAddr = Js.Runtime.BuiltinRegistry.getAddress "proxy_prepare_set_call"
     compileBatchBuiltins jit [
@@ -6987,17 +6989,16 @@ let initializeIC (jit: JitCompiler) =
     // Compile to_primitive_number (walks prototype chain, returns valueOf closure or 0)
     let toPrimNumAddr = compileSingleBuiltin jit (createToPrimitiveNumberBuiltin ctxAddr) 1
     Js.IR.LowCodeGen.setToPrimNum toPrimNumAddr
-    let toNumberAddr = Js.Runtime.BuiltinRegistry.getAddress "to_number"
-    compileSingleBuiltin jit (createJsToNumberRuntimeBuiltin fnApplyAddr toNumberAddr) 1 |> ignore
-    let jsAddSlowAddr = Js.Runtime.BuiltinRegistry.getAddress "js_add_slow"
-    compileSingleBuiltin jit (createJsAddSlowRuntimeBuiltin fnApplyAddr jsAddSlowAddr) 2 |> ignore
-    for runtimeName, slowName in
-        [ "js_sub_slow_runtime", "js_sub_slow"
-          "js_mul_slow_runtime", "js_mul_slow"
-          "js_div_slow_runtime", "js_div_slow"
-          "js_mod_slow_runtime", "js_mod_slow" ] do
-        let slowAddr = Js.Runtime.BuiltinRegistry.getAddress slowName
-        compileSingleBuiltin jit (createJsNumericSlowRuntimeBuiltin runtimeName fnApplyAddr slowAddr) 2 |> ignore
+    // ToPrimitive and the operators / conversions that need it: one group, which
+    // re-registers the primitive builtins' names with coercing versions (see
+    // createCoercionBuiltins). Compiled once fn_apply exists.
+    compileBatchBuiltins jit [
+        for b in createCoercionBuiltins fnApplyAddr Js.Runtime.BuiltinRegistry.getAddress do
+            yield (b, List.length b.Parameters)
+    ]
+    // String(x) is ToString(x): compiled after the group so it reaches the coercing to_string.
+    let toStringAddr = Js.Runtime.BuiltinRegistry.getAddress "to_string"
+    compileSingleBuiltin jit (createJsStringConstructorBuiltin toStringAddr) 2 |> ignore
 
 // ============================================================================
 // Demo

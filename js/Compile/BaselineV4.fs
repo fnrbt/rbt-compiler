@@ -4849,13 +4849,20 @@ let private compileNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jmpRel32 0)
     icMissPatches.Add(buf.Position - 4)
 
+    // A deleted property leaves the hole marker (7) in its slot while the object keeps
+    // its shape, so a shape hit can land on a hole: that is a miss, and the slow path
+    // decides (absent, or found further up the chain). The value is loaded through R11
+    // so RAX (symbol index) and RDI (receiver) stay intact for the slow path.
     let emitOwnShapeEntryHit entry =
         buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset entry))
-        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
-        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 8)
+        buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
         buf.Emit(X64.subImm32 Reg.RDX 4)
-        buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
-        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+        buf.Emit(movReg32MemSib Reg.R11 Reg.R11 Reg.RDX)
+        buf.Emit(X64.cmpImm32 Reg.R11 7)
+        buf.Emit(X64.jeRel32 0)
+        icMissPatches.Add(buf.Position - 4)
+        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.R11)
         buf.Emit(X64.addImm32 Reg.R13 8)
         buf.Emit(X64.ret())
 
@@ -5502,12 +5509,17 @@ let private compileMethodNamedReadICWord (jit: JitCompiler) =
     buf.Emit(X64.jmpRel32 0)
     icMissPatches.Add(buf.Position - 4)
 
+    // A hole (7) in the slot is a deleted property: a miss (see compileNamedReadICWord).
     let emitOwnShapeEntryHit entry =
         buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R9 (entryByteOffset entry))
-        buf.Emit(mov32RegMemDisp32 Reg.RAX Reg.R8 8)
-        buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
+        buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 8)
+        buf.Emit(X64.addRegReg Reg.R11 Reg.R14)
         buf.Emit(X64.subImm32 Reg.RDX 4)
-        buf.Emit(movReg32MemSib Reg.RAX Reg.RAX Reg.RDX)
+        buf.Emit(movReg32MemSib Reg.R11 Reg.R11 Reg.RDX)
+        buf.Emit(X64.cmpImm32 Reg.R11 7)
+        buf.Emit(X64.jeRel32 0)
+        icMissPatches.Add(buf.Position - 4)
+        buf.Emit(X64.movRegReg Reg.RAX Reg.R11)
         emitResultWithReceiver ()
 
     let dynMapContinueSearchPos entry =
@@ -6865,6 +6877,15 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
 
+    // RequireObjectCoercible: `undefined[key] = v` / `null[key] = v` throw a TypeError,
+    // as the computed read and the named write do. (The write used to be dropped.)
+    buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jeRel32 0)
+    let jeUndefinedReceiverPatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsNull))
+    buf.Emit(X64.jeRel32 0)
+    let jeNullReceiverPatch = buf.Position - 4
+
     // --- Inline array-element-write fast path. ---
     let slowPatches = System.Collections.Generic.List<int>()
     let slowPatch () =
@@ -7032,6 +7053,29 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     emitRootedRawBuiltinCall buf 24 3 "obj_set_by_val"
     buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 16y)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    // --- TypeError path for undefined / null receivers (as in compilePropertyReadWord). ---
+    let throwPos = buf.Position
+    patchRel32 buf jeUndefinedReceiverPatch throwPos
+    patchRel32 buf jeNullReceiverPatch throwPos
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
+    buf.Emit(X64.movImm64 Reg.RCX 6UL)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RDI)
+    buf.Emit(X64.push Reg.RDI)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.IR.LowCodeGen.getTypeErrorThrow())))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())

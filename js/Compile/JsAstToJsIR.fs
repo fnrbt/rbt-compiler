@@ -764,8 +764,10 @@ and private lowerPropKey (scope: LowerScope) (key: AST.PropKey) : JIR.PropertyKe
     | AST.PropSpread -> unsupported "object spread property is not yet supported in JsIR lowering"
 
 and private lowerTemplateLiteral (scope: LowerScope) (strings: string list) (exprs: AST.Expr list) : JIR.Expr =
+    // A substitution is converted with ToString (hint "string": toString before valueOf),
+    // which `"" + x` is not (that is ToPrimitive with hint "default").
     let lowerSubstitution expr =
-        JIR.EBinary(AST.BinOp.Add, JIR.ELiteral(JIR.LString ""), lowerExpr scope expr)
+        JIR.EBuiltinCall("to_string", [lowerExpr scope expr])
     let parts =
         [
             for i in 0 .. strings.Length - 1 do

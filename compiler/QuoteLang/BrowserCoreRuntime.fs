@@ -40,6 +40,13 @@ let coreGlobalsQuotation : Expr<JsHeap.Value> =
             JsHeap.defineOwnData obj name value |> ignore
             value
 
+        /// A constant of a built-in (Number.MAX_VALUE, Math.PI): not writable, not
+        /// enumerable, not configurable. `key` is the same name as a string value.
+        and defineConstant (obj: JsHeap.Value) (name: JsHeap.Name) (key: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.defineOwnData obj name value |> ignore
+            JsHeap.setOwnPropertyFlagsByValue obj key 0L |> ignore
+            value
+
         and publish (name: JsHeap.Name) (value: JsHeap.Value) =
             let globalObj = JsHeap.globalThis()
             JsHeap.setGlobal name value |> ignore
@@ -168,25 +175,25 @@ let coreGlobalsQuotation : Expr<JsHeap.Value> =
 
         let numberCtor = numberFn
         if usable numberCtor then
-            define numberCtor (JsHeap.nameLiteral "NaN") nan |> ignore
-            define numberCtor (JsHeap.nameLiteral "POSITIVE_INFINITY") positiveInfinity |> ignore
-            define numberCtor (JsHeap.nameLiteral "NEGATIVE_INFINITY") negativeInfinity |> ignore
-            define numberCtor (JsHeap.nameLiteral "MAX_VALUE") (JsHeap.numberFromFloat64Bits 9218868437227405311L) |> ignore
-            define numberCtor (JsHeap.nameLiteral "MIN_VALUE") (JsHeap.numberFromFloat64Bits 1L) |> ignore
-            define numberCtor (JsHeap.nameLiteral "MAX_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits 4845873199050653695L) |> ignore
-            define numberCtor (JsHeap.nameLiteral "MIN_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits -4377498837804122113L) |> ignore
-            define numberCtor (JsHeap.nameLiteral "EPSILON") (JsHeap.numberFromFloat64Bits 4372995238176751616L) |> ignore
+            defineConstant numberCtor (JsHeap.nameLiteral "NaN") (JsHeap.stringLiteral "NaN") nan |> ignore
+            defineConstant numberCtor (JsHeap.nameLiteral "POSITIVE_INFINITY") (JsHeap.stringLiteral "POSITIVE_INFINITY") positiveInfinity |> ignore
+            defineConstant numberCtor (JsHeap.nameLiteral "NEGATIVE_INFINITY") (JsHeap.stringLiteral "NEGATIVE_INFINITY") negativeInfinity |> ignore
+            defineConstant numberCtor (JsHeap.nameLiteral "MAX_VALUE") (JsHeap.stringLiteral "MAX_VALUE") (JsHeap.numberFromFloat64Bits 9218868437227405311L) |> ignore
+            defineConstant numberCtor (JsHeap.nameLiteral "MIN_VALUE") (JsHeap.stringLiteral "MIN_VALUE") (JsHeap.numberFromFloat64Bits 1L) |> ignore
+            defineConstant numberCtor (JsHeap.nameLiteral "MAX_SAFE_INTEGER") (JsHeap.stringLiteral "MAX_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits 4845873199050653695L) |> ignore
+            defineConstant numberCtor (JsHeap.nameLiteral "MIN_SAFE_INTEGER") (JsHeap.stringLiteral "MIN_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits -4377498837804122113L) |> ignore
+            defineConstant numberCtor (JsHeap.nameLiteral "EPSILON") (JsHeap.stringLiteral "EPSILON") (JsHeap.numberFromFloat64Bits 4372995238176751616L) |> ignore
 
         let mathObj = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Math")
         if usable mathObj then
-            define mathObj (JsHeap.nameLiteral "PI") (JsHeap.numberFromFloat64Bits 4614256656552045848L) |> ignore
-            define mathObj (JsHeap.nameLiteral "E") (JsHeap.numberFromFloat64Bits 4613303445314885481L) |> ignore
-            define mathObj (JsHeap.nameLiteral "LN2") (JsHeap.numberFromFloat64Bits 4604418534313441775L) |> ignore
-            define mathObj (JsHeap.nameLiteral "LN10") (JsHeap.numberFromFloat64Bits 4612367379483415830L) |> ignore
-            define mathObj (JsHeap.nameLiteral "LOG2E") (JsHeap.numberFromFloat64Bits 4609176140021203710L) |> ignore
-            define mathObj (JsHeap.nameLiteral "LOG10E") (JsHeap.numberFromFloat64Bits 4601495173785380109L) |> ignore
-            define mathObj (JsHeap.nameLiteral "SQRT2") (JsHeap.numberFromFloat64Bits 4609047870845172685L) |> ignore
-            define mathObj (JsHeap.nameLiteral "SQRT1_2") (JsHeap.numberFromFloat64Bits 4604544271217802189L) |> ignore
+            defineConstant mathObj (JsHeap.nameLiteral "PI") (JsHeap.stringLiteral "PI") (JsHeap.numberFromFloat64Bits 4614256656552045848L) |> ignore
+            defineConstant mathObj (JsHeap.nameLiteral "E") (JsHeap.stringLiteral "E") (JsHeap.numberFromFloat64Bits 4613303445314885481L) |> ignore
+            defineConstant mathObj (JsHeap.nameLiteral "LN2") (JsHeap.stringLiteral "LN2") (JsHeap.numberFromFloat64Bits 4604418534313441775L) |> ignore
+            defineConstant mathObj (JsHeap.nameLiteral "LN10") (JsHeap.stringLiteral "LN10") (JsHeap.numberFromFloat64Bits 4612367379483415830L) |> ignore
+            defineConstant mathObj (JsHeap.nameLiteral "LOG2E") (JsHeap.stringLiteral "LOG2E") (JsHeap.numberFromFloat64Bits 4609176140021203710L) |> ignore
+            defineConstant mathObj (JsHeap.nameLiteral "LOG10E") (JsHeap.stringLiteral "LOG10E") (JsHeap.numberFromFloat64Bits 4601495173785380109L) |> ignore
+            defineConstant mathObj (JsHeap.nameLiteral "SQRT2") (JsHeap.stringLiteral "SQRT2") (JsHeap.numberFromFloat64Bits 4609047870845172685L) |> ignore
+            defineConstant mathObj (JsHeap.nameLiteral "SQRT1_2") (JsHeap.stringLiteral "SQRT1_2") (JsHeap.numberFromFloat64Bits 4604544271217802189L) |> ignore
 
         publish (JsHeap.nameLiteral "NaN") nan |> ignore
         publish (JsHeap.nameLiteral "Infinity") positiveInfinity |> ignore

@@ -635,6 +635,10 @@ let private jsNumberFloat64BitsExpr (value: HL.Expr) =
             HL.Intrinsic(FloatFromInt, [decodeSmiExpr numberRef]),
             HL.IfRawBool(isHeap, heapBits, nanBits)))
 
+/// writable / enumerable / configurable are RAW bools (0 / 1), as F# `true` / `false`
+/// compile. They must not be converted to JS booleans first: a tagged `false` is non-zero,
+/// which made every attribute passed to JsObjectDef.defineProperty / defineAccessor /
+/// property come out true.
 let private dataPropertyFlagsExpr writable enumerable configurable =
     let flag bit cond = HL.IfRawBool(cond, intLit bit, intLit 0L)
     HL.Op(
@@ -1038,9 +1042,9 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                             objectRef
                             nameRef
                             valueRef
-                            (boolValueExpr writableImp)
-                            (boolValueExpr enumerableImp)
-                            (boolValueExpr configurableImp)))
+                            writableImp
+                            enumerableImp
+                            configurableImp))
             (action, env''''')
 
         | Call(None, mi, [nameExpr; valueExpr]) when isModuleCall "JsObjectDef" mi && mi.Name = "frozen" ->
@@ -3673,9 +3677,9 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                             objectRef
                             nameRef
                             valueRef
-                            (boolValueExpr writableImp)
-                            (boolValueExpr enumerableImp)
-                            (boolValueExpr configurableImp),
+                            writableImp
+                            enumerableImp
+                            configurableImp,
                         objectRef)))
         (bindExpr "__js_object_def" objectImp body, TInt64, env'''''')
 
@@ -3737,8 +3741,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                     nameImp
                     getterImp
                     setterImp
-                    (boolValueExpr enumerableImp)
-                    (boolValueExpr configurableImp)
+                    enumerableImp
+                    configurableImp
                     true
                     true,
                 objectRef)
@@ -3758,8 +3762,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                     nameImp
                     getterImp
                     (HL.Lit HL.LUndefined)
-                    (boolValueExpr enumerableImp)
-                    (boolValueExpr configurableImp)
+                    enumerableImp
+                    configurableImp
                     true
                     false,
                 objectRef)
@@ -3779,8 +3783,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                     nameImp
                     (HL.Lit HL.LUndefined)
                     setterImp
-                    (boolValueExpr enumerableImp)
-                    (boolValueExpr configurableImp)
+                    enumerableImp
+                    configurableImp
                     false
                     true,
                 objectRef)

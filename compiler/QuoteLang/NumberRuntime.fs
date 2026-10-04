@@ -293,16 +293,16 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 false
                 false
                 false
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "NaN") (JsHeap.numberFromFloat64Bits 9221120237041090560L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "POSITIVE_INFINITY") (JsHeap.numberFromFloat64Bits 9218868437227405312L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "NEGATIVE_INFINITY") (JsHeap.numberFromFloat64Bits -4503599627370496L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "MAX_VALUE") (JsHeap.numberFromFloat64Bits 9218868437227405311L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "MIN_VALUE") (JsHeap.numberFromFloat64Bits 1L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "MAX_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits 4845873199050653695L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "MIN_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits -4377498837804122113L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "EPSILON") (JsHeap.numberFromFloat64Bits 4372995238176751616L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "parseFloat") parseFloatFn
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "parseInt") parseIntFn
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "NaN") (JsHeap.numberFromFloat64Bits 9221120237041090560L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "POSITIVE_INFINITY") (JsHeap.numberFromFloat64Bits 9218868437227405312L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "NEGATIVE_INFINITY") (JsHeap.numberFromFloat64Bits -4503599627370496L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "MAX_VALUE") (JsHeap.numberFromFloat64Bits 9218868437227405311L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "MIN_VALUE") (JsHeap.numberFromFloat64Bits 1L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "MAX_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits 4845873199050653695L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "MIN_SAFE_INTEGER") (JsHeap.numberFromFloat64Bits -4377498837804122113L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "EPSILON") (JsHeap.numberFromFloat64Bits 4372995238176751616L)
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "parseFloat") parseFloatFn true false true
+            |> JsObjectDef.defineProperty (JsHeap.nameLiteral "parseInt") parseIntFn true false true
             |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "isNaN")
                 (JsHeap.nameLiteral "Number.isNaN")

@@ -403,9 +403,38 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             JsHeap.bool found
 
+        /// True when ToString of the value cannot run user code (it is not an object).
+        and isPrimitiveForJoin (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind <> JsHeap.ValueKind.object
+            && kind <> JsHeap.ValueKind.array
+            && kind <> JsHeap.ValueKind.function_
+            && kind <> JsHeap.ValueKind.other
+
         and arrayJoin (thisArg: JsHeap.Value) (separator: JsHeap.Value) =
             if JsHeap.kind thisArg = JsHeap.ValueKind.array then
-                JsHeap.arrayJoinFast thisArg separator
+                // The fast join stringifies primitives only. An object element is converted
+                // with ToString first (its toString / valueOf run), then the strings are
+                // joined the fast way.
+                let len = JsHeap.arrayLength thisArg
+                let mutable allPrimitive = true
+                let mutable scan = 0L
+                while scan < len && allPrimitive do
+                    if not (isPrimitiveForJoin (JsHeap.arrayGet thisArg scan)) then allPrimitive <- false
+                    scan <- scan + 1L
+                if allPrimitive then
+                    JsHeap.arrayJoinFast thisArg separator
+                else
+                    let strings = JsHeap.newArray 0L
+                    let mutable i = 0L
+                    while i < len do
+                        let item = itemAt thisArg i
+                        if isUndefinedOrNull item then
+                            JsHeap.arrayPush strings (JsHeap.stringLiteral "") |> ignore
+                        else
+                            JsHeap.arrayPush strings (JsHeap.toString item) |> ignore
+                        i <- i + 1L
+                    JsHeap.arrayJoinFast strings separator
             else
                 let sep =
                     if separator = JsHeap.undefined() then
@@ -423,6 +452,13 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                         out <- JsHeap.concat out (JsHeap.toString item)
                     i <- i + 1L
                 out
+
+        /// Array.prototype.toString: `this.join()` when `join` is callable, else the
+        /// Object.prototype.toString answer.
+        and arrayToString (thisArg: JsHeap.Value) =
+            let joinFn = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "join")
+            if isFunction joinFn then JsHeap.call0 joinFn thisArg
+            else JsHeap.objectToStringTag thisArg
 
         and arrayFill (thisArg: JsHeap.Value) (value: JsHeap.Value) (startArg: JsHeap.Value) (endArg: JsHeap.Value) =
             let len = lengthOf thisArg
@@ -802,6 +838,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             let arrayIteratorNextFn = JsHeap.functionValue arrayIteratorNext (JsHeap.nameLiteral "next")
             JsHeap.set arrayIteratorProto (JsHeap.nameLiteral "next") arrayIteratorNextFn |> ignore
             JsHeap.defineOwnData arrayIteratorProto (JsHeap.nameLiteral "next") arrayIteratorNextFn |> ignore
+            // A method: writable and configurable, not enumerable.
+            JsHeap.setOwnPropertyFlagsByValue arrayIteratorProto (JsHeap.stringLiteral "next") 5L |> ignore
             let arrayIteratorSelfFn = JsHeap.functionValue iteratorIdentity (JsHeap.nameLiteral "[Symbol.iterator]")
             JsHeap.set arrayIteratorProto (JsHeap.nameLiteral "@@1") arrayIteratorSelfFn |> ignore
             JsHeap.defineOwnData arrayIteratorProto (JsHeap.nameLiteral "@@1") arrayIteratorSelfFn |> ignore
@@ -866,6 +904,10 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "join")
                     (JsHeap.nameLiteral "Array.prototype.join")
                     arrayJoin
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "toString")
+                    (JsHeap.nameLiteral "Array.prototype.toString")
+                    arrayToString
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "fill")
                     (JsHeap.nameLiteral "Array.prototype.fill")

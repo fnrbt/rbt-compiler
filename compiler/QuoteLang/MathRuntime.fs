@@ -198,14 +198,14 @@ let mathGlobalsQuotation : Expr<JsHeap.Value> =
         let globalObj = JsHeap.globalThis()
         let mathObj =
             JsObjectDef.createDefault<MathBrand>()
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "PI") (numberFromBits 4614256656552045848L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "E") (numberFromBits 4613303445314885481L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "LN2") (numberFromBits 4604418534313441775L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "LN10") (numberFromBits 4612367379483415830L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "LOG2E") (numberFromBits 4609176140021203710L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "LOG10E") (numberFromBits 4601495173785380109L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "SQRT2") (numberFromBits 4609047870845172685L)
-            |> JsObjectDef.defineData (JsHeap.nameLiteral "SQRT1_2") (numberFromBits 4604544271217802189L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "PI") (numberFromBits 4614256656552045848L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "E") (numberFromBits 4613303445314885481L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "LN2") (numberFromBits 4604418534313441775L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "LN10") (numberFromBits 4612367379483415830L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "LOG2E") (numberFromBits 4609176140021203710L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "LOG10E") (numberFromBits 4601495173785380109L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "SQRT2") (numberFromBits 4609047870845172685L)
+            |> JsObjectDef.defineFrozen (JsHeap.nameLiteral "SQRT1_2") (numberFromBits 4604544271217802189L)
             |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "abs") (JsHeap.nameLiteral "Math.abs") mathAbs
             |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "floor") (JsHeap.nameLiteral "Math.floor") mathFloor
             |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "ceil") (JsHeap.nameLiteral "Math.ceil") mathCeil
