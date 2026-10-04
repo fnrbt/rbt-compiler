@@ -2823,6 +2823,12 @@ let contextRootSlotNames : string list =
 do
     Js.IR.LowCodeGen.declareContextRootSlots
         (contextRootSlotNames |> List.map (fun name -> int64 (Marshal.OffsetOf<RuntimeContext>(name))))
+    // The generic heap slots (QuoteLang's JsHeap.runtimeContextGet / Set): the collector
+    // scans all of them. One of them is where QuoteLang local functions mark their
+    // reference parameters (RuntimeContextLayout.ReferenceParameterMarkSlot).
+    Js.IR.LowCodeGen.declareContextRootSlots
+        [ for i in 0L .. Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotCount - 1L ->
+            Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + i * 8L ]
 
 /// `mprotect(addr, len, prot)` issued from JIT code (hand-assembled in
 /// Js.Compile.Compile, registered before the collector is compiled). Only called

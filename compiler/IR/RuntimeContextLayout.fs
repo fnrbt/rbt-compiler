@@ -95,3 +95,9 @@ let RuntimeContextHeapSlotsBase = 912L
 
 [<Literal>]
 let RuntimeContextHeapSlotCount = 64L
+
+/// The generic heap slot QuoteLang functions store their reference-typed parameters
+/// into at entry (QuoteLang/Compile.fs, "Reference parameters of local functions").
+/// Nothing reads it; the store is what tells the backend the value is a reference.
+[<Literal>]
+let ReferenceParameterMarkSlot = 63L

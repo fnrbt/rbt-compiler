@@ -640,6 +640,18 @@ let private fsharpAggregateRootMask (ctorName: string) (fieldCount: int) =
     else
         (1L <<< fieldCount) - 1L
 
+/// Which constructor operands of a packed aggregate are JS values / references: the
+/// fields the collector traces (the constructor's root mask). The others are raw
+/// slots - an int, a char, half a float - and an operand stored there is not a JS
+/// value: it must not become a GC root because of the store. `raise (ParseFailure(i,
+/// "five"))` made the loop counter `i` a root of the whole function, and the first
+/// collection that found i = 56 "forwarded" it (heap offset 56 is an object).
+let private fsharpAggregateOperandRoots (ctorName: string) (operandCount: int) : bool array =
+    if LowIR.isFSharpByteArrayConstructorName ctorName then Array.create operandCount false
+    else
+        let mask = fsharpAggregateRootMask ctorName operandCount
+        Array.init operandCount (fun i -> mask = fsharpAggregateAllRootMask || i >= 32 || ((mask >>> i) &&& 1L) <> 0L)
+
 let private directCompareBranchEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_DIRECT_COMPARE_BRANCH") with
     | "0" | "false" | "FALSE" -> false
@@ -1334,6 +1346,18 @@ let private catchSavedRegsRootBitmap (ctx: AllocCtx) : uint64 =
                 | None -> ()
             | _ -> ()
         | Stack _ -> ()
+    if shouldTraceGcRoots () then
+        eprintfn "[gc-root-trace] func=%s kind=try-saved-regs bitmap=0x%X regs=%s"
+            currentCompileFuncName bits
+            (ctx.VRegLoc
+             |> Seq.choose (fun kv ->
+                match kv.Value with
+                | InReg reg ->
+                    Some (sprintf "v%d:%A:root=%b:raw=%b" kv.Key reg
+                            (match ctx.RootKinds.TryGetValue kv.Key with | true, r -> r | _ -> false)
+                            (ctx.RawIntegerVRegs.Contains kv.Key))
+                | Stack _ -> None)
+             |> String.concat " ")
     bits
 
 /// Save the allocatable registers and link the root frame that covers them.
@@ -1701,6 +1725,8 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
     let primitiveRootArgMask (prim: Primop) (argCount: int) =
         let none () = Array.create argCount false
         match prim with
+        | LowBuiltin name when LowIR.isFSharpAggregateAllocationConstructorName name ->
+            fsharpAggregateOperandRoots name argCount
         | LowBuiltin name ->
             let mask = BuiltinMetadata.builtinRootArgMask name argCount
             match externalBuiltinParamRoots.TryGetValue name with
@@ -1837,9 +1863,12 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
             | LetICGet(v, _, _, _, body) ->
                 let changed = assign v true
                 scan body || changed
-            | LetJsNewArray(v, elems, body)
-            | LetFSharpPackedAggregate(v, _, elems, body) ->
+            | LetJsNewArray(v, elems, body) ->
                 let argsChanged = markAtomsRoot elems
+                let changed = assign v true
+                scan body || changed || argsChanged
+            | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
+                let argsChanged = markAtomsRequiredByMask (fsharpAggregateOperandRoots ctorName elems.Length) elems
                 let changed = assign v true
                 scan body || changed || argsChanged
             | LetJsNewObject(v, props, body) ->
@@ -3686,12 +3715,16 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
             defined.Add v |> ignore
             (match normalizeSemanticPrimop prim, args with
              | LowOp (IAdd W64), [x; y] -> resolver.DefineSum(v, x, y)
+             | LowBuiltin "CtxPtr", [] when runtimeContextAddress <> 0L -> resolver.DefineLit(v, runtimeContextAddress)
              | _ -> resolver.Define v)
             match normalizeSemanticPrimop prim with
             | LowOp op -> prims.Add((v, op, args))
             | LowBuiltin "HeapBase" -> heapBase.Add v |> ignore
             | LowBuiltin ("AllocBytes" | "AllocPtrSet" | "MemCopy" | "AllocPtr" | "gc_addr_to_ref" | "heap_ref_from_abs_ptr") -> ()
             | LowBuiltin "gc_ref_to_addr" -> (match args with r :: _ -> mark r | [] -> ())
+            | LowBuiltin name when LowIR.isFSharpAggregateAllocationConstructorName name ->
+                let roots = fsharpAggregateOperandRoots name args.Length
+                args |> List.iteri (fun i a -> if roots.[i] then mark a)
             | _ -> markAll args
             work.Push b
         | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetJsArgCount(v, b) | LetJsArgsBase(v, b) -> defined.Add v |> ignore; work.Push b
@@ -3713,7 +3746,12 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
         | LetJsPropGetDyn(v, o, k, b) | LetJsArrayGet(v, o, k, b) -> defined.Add v |> ignore; mark o; mark k; work.Push b
         | JsPropSet(o, _, value, b) -> mark o; mark value; work.Push b
         | JsPropSetDyn(o, k, value, b) | JsArraySet(o, k, value, b) -> mark o; mark k; mark value; work.Push b
-        | LetJsNewArray(v, elems, b) | LetFSharpPackedAggregate(v, _, elems, b) -> defined.Add v |> ignore; markAll elems; work.Push b
+        | LetJsNewArray(v, elems, b) -> defined.Add v |> ignore; markAll elems; work.Push b
+        | LetFSharpPackedAggregate(v, ctorName, elems, b) ->
+            defined.Add v |> ignore
+            let roots = fsharpAggregateOperandRoots ctorName elems.Length
+            elems |> List.iteri (fun i a -> if roots.[i] then mark a)
+            work.Push b
         | LetJsNewObject(v, props, b) -> defined.Add v |> ignore; (for (_, a) in props do mark a); work.Push b
         | Label(_, b) | PushCatch(_, b) | PopCatch b -> work.Push b
         | CaseJsBool(c, t, e) -> mark c; work.Push t; work.Push e
@@ -3887,6 +3925,8 @@ let private analyseRawHeapAddresses (paramClasses: AddrClass option array) (expr
             let prim = normalizeSemanticPrimop prim
             (match prim, args with
              | LowOp (IAdd W64), [x; y] -> resolver.DefineSum(v, x, y)
+             // QuoteLang code names the context through the CtxPtr primitive.
+             | LowBuiltin "CtxPtr", [] when runtimeContextAddress <> 0L -> resolver.DefineLit(v, runtimeContextAddress)
              | _ -> resolver.Define v)
             addDef v (Some prim) args; countPlain v; work.Push b
         | LetAllocPtr(v, b) -> addDef v (Some (LowBuiltin "AllocPtr")) []; countPlain v; work.Push b
@@ -4037,6 +4077,8 @@ let private analyseRawHeapAddresses (paramClasses: AddrClass option array) (expr
     // next captured-variable access went through the environment's old copy
     // (BrowserNetworkRuntime.chainToTextAndRelease: `flushChunk` lost `out`, and a
     // 164 KB response body parsed as an object with no `streamingData`).
+    // JS_GC_HEAPNODE_REFS=0 switches the rule off for comparison.
+    if System.Environment.GetEnvironmentVariable "JS_GC_HEAPNODE_REFS" = "0" then heapDerefs.Clear()
     for r in heapDerefs do
         if not (arithmetic.Contains r) && not (heapBase.Contains r) && not (cls.ContainsKey r) then
             knownRefs.Add r |> ignore
@@ -4267,6 +4309,16 @@ let private rematerializeAddressesInBody
             | LowIR.Return a -> line "return %s" (atom a)
             | Label(name, b) -> line "label %s" name; dump indent b
             | SetAllocPtr(a, b) -> line "setallocptr %s" (atom a); dump indent b
+            | PushCatch(handler, b) -> line "pushcatch %s" handler; dump indent b
+            | PopCatch b -> line "popcatch"; dump indent b
+            | PushCatchFrame(_, handler, b, after) ->
+                line "try (handler %s)" handler; dump (indent + "  ") b
+                line "after try"; dump indent after
+            | JsCall(v, name, thisArg, args, b) -> line "v%d = jscall %s(this=%s; %s)" v name (atom thisArg) (atoms args); dump indent b
+            | JsCallIndirect(v, addr, thisArg, args, b) -> line "v%d = jscallindirect %s(this=%s; %s)" v (atom addr) (atom thisArg) (atoms args); dump indent b
+            | LetFuncAddr(v, name, b) -> line "v%d = funcaddr %s" v name; dump indent b
+            | Throw(label, value) -> line "throw %s -> %s" (atom value) label
+            | ThrowWithUnwind(_, value) -> line "throw-unwind %s" (atom value)
             | other ->
                 let text = sprintf "%A" other
                 line "%s" (text.Substring(0, min text.Length 160).Replace("\n", " "))

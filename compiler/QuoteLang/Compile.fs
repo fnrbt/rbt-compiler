@@ -594,6 +594,45 @@ let private ctxAddrExpr (offset: int64) =
 let private loadCtx64Expr (offset: int64) =
     HL.Load(W64, ctxAddrExpr offset)
 
+// ---------------------------------------------------------------------------
+// Reference parameters of local functions
+//
+// A local function (`let f a b = ...` inside a runtime module) is lambda-lifted
+// into a direct-call function. The backend has no types: the parameters of a
+// JS-callable function are GC roots by convention, those of a direct-call function
+// only when the body uses them as references (dereferences them, hands them to a
+// builtin that requires one). A JsHeap.Value parameter that the function merely
+// passes on to other local functions - called through their closures, so the
+// callee is unknown to the backend - showed no such use, stayed in its register
+// across every call, and was stale after the first collection inside one of them
+// (ThinDomRuntime.customElementUpgradeActiveRoots: `registry` after the first
+// customElementUpgradeAll; --dom-fixture-test crashed under JS_GC_STRESS). A raw
+// int64 / bool parameter must NOT be a root (an index that equals an object's heap
+// offset would be "forwarded"), so the default cannot simply be flipped.
+// The front-end knows the types. Every parameter of a local function whose F#
+// type is a JS value is stored, at function entry, into a context slot the
+// collector scans. A 64-bit store into a context root slot is a JS-value use to
+// the backend (LowCodeGen, references by use), which makes the parameter a root
+// of the function. The slot is never read.
+// ---------------------------------------------------------------------------
+let private isReferenceParameterType (ty: System.Type) =
+    ty = typeof<Js.QuoteLang.JsHeap.Value>
+    || ty = typeof<Js.QuoteLang.JsHeap.Name>
+    || FSharpType.IsFunction ty
+    || (ty.IsGenericType
+        && (ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.JsClass.Class<_>>
+            || ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.JsClass.Prototype<_>>))
+
+let private markReferenceParameters (parameters: (Var * _) list) (body: HL.Expr) : HL.Expr =
+    let slotAddr () =
+        ctxAddrExpr (Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+                     + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L)
+    List.foldBack
+        (fun (v: Var, id) acc ->
+            if isReferenceParameterType v.Type then HL.Seq(HL.Store(W64, slotAddr (), HL.Var id), acc) else acc)
+        parameters
+        body
+
 module private HiddenShapeContext =
     let TransitionBucketsBase = Js.IR.RuntimeContextLayout.HiddenShapeTransitionBucketsBase
     let TransitionCount = Js.IR.RuntimeContextLayout.HiddenShapeTransitionCount
@@ -5224,6 +5263,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let paramType = typeToTracked var.Type
         let env', paramId = bindVar env var paramType
         let (bodyImp, _, _) = compileExpr env' body
+        let bodyImp = markReferenceParameters [ (var, paramId) ] bodyImp
         (HL.Lambda(HL.Params.plain [paramId], None, bodyImp), TInt64, env)
 
     // Application: f x (collect all args for nested applications)
@@ -5289,6 +5329,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let (params_, funcBody) = extractLambda [] expr
             let envForBody, hlParams = bindFunctionParams envWithFunctions var params_
             let (bodyImp, _, _) = compileExpr envForBody funcBody
+            // A JS-callable function's parameters are roots by convention.
+            let bodyImp =
+                if jsCallableFunctions.Value.Contains var then bodyImp
+                else markReferenceParameters (params_ |> List.map (fun p -> p, identForVar envForBody p)) bodyImp
             (Map.find var functionIds, hlParams, None, bodyImp))
         let (mainImp, mainType, _) = compileExpr envWithFunctions body
         (HL.LetRec(hlBindings, mainImp), mainType, env)
