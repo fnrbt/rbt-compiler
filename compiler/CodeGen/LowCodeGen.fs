@@ -145,6 +145,9 @@ type AllocCtx = {
     /// copies and keeps nothing alive for the callee; a callee roots whatever it
     /// reads after its first safepoint in its own frame.
     JsArgsAreaRoot: bool
+    /// Vregs that are never used as a JS value (computeRawIntegerVRegs): never roots,
+    /// whatever their definition looks like.
+    RawIntegerVRegs: System.Collections.Generic.HashSet<VReg>
     mutable GcStackMapCount: int
     mutable GcStackMapRootSlots: int
     mutable GcStackMapBitmapWords: int
@@ -1069,7 +1072,7 @@ let private buildGcStackMap (ctx: AllocCtx) (liveRoots: VReg array) =
         liveRoots
         |> Array.choose (fun vr ->
             match ctx.RootKinds.TryGetValue(vr), ctx.VRegLoc.TryGetValue(vr) with
-            | (true, true), (true, loc) ->
+            | (true, true), (true, loc) when not (ctx.RawIntegerVRegs.Contains vr) ->
                 let home =
                     match loc with
                     | Stack offset -> offset
@@ -3050,9 +3053,20 @@ let private computeSafepointRoots
             | Call(v, _, args, _)
             | CallDirect(v, _, args, _) ->
                 let (bodyFree, safepoints) = popResult ()
+                // Offered to the callback for the raw-pointer lint; the stack-map
+                // callbacks do not claim these nodes (their maps come from
+                // currentRootVRegs at the call).
+                let safepoints =
+                    match recordSafepoint node bodyFree with
+                    | Some roots -> roots :: safepoints
+                    | None -> safepoints
                 results.Push(Set.union (atomsUse args) (Set.remove v bodyFree), safepoints)
             | CallIndirect(v, addr, args, _) ->
                 let (bodyFree, safepoints) = popResult ()
+                let safepoints =
+                    match recordSafepoint node bodyFree with
+                    | Some roots -> roots :: safepoints
+                    | None -> safepoints
                 results.Push(Set.unionMany [atomUses addr; atomsUse args; Set.remove v bodyFree], safepoints)
             | JsCall(v, _, thisArg, args, _)
                 ->
@@ -3161,8 +3175,8 @@ let private computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr)
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
-            | LetPrim(v, LowBuiltin "AllocPtr", [], _) ->
-                Some (Set.remove v bodyFree |> Set.toArray)
+            | LetPrim(v, LowBuiltin "AllocPtr", args, _) ->
+                Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetPrim(v, LowBuiltin "AllocBytes", args, _) ->
                 Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetAllocPtr(v, _) -> Some (Set.remove v bodyFree |> Set.toArray)
@@ -3210,6 +3224,8 @@ let private lowBuiltinIsInlineOnlyCodegen name args =
     | "MemCopy", [_; _; _]
     | "heap_ref_from_abs_ptr", [_]
     | "heap_abs_from_ref", [_]
+    | "gc_addr_to_ref", [_]
+    | "gc_ref_to_addr", [_; _]
     | "store_exn_value", [_]
     | "js_string_length_value", [_]
     | "js_string_char_code_at", [_; _]
@@ -3253,6 +3269,595 @@ let computeCallSafepointRoots (builtins: BuiltinRegistry) (expr: Expr) : VReg ar
 let computeCallSafepointRootsForTesting (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
     computeCallSafepointRoots builtins expr
 
+// ---------------------------------------------------------------------------
+// Raw heap addresses across safepoints
+//
+// The collector moves every live object and updates only what is in a root set:
+// JS values (heap references), see RootKinds. An absolute heap address computed by
+// a function - `heap_abs_from_ref` (Arr.open_, Str.open_), heap base + reference,
+// the allocation pointer, or arithmetic on one of those - is raw bits to the
+// collector. Runtime builtins are written with such addresses in locals, and
+// nothing in the source says where a collection can happen (`allocPtr()`,
+// `Arr.create`, `Str.create`, any call of another builtin), so an address held
+// across one silently kept pointing at the object's pre-collection copy.
+//
+// Two things here:
+//
+// 1. `rematerializeAddressesAcrossSafepoints` makes it hold by construction. For
+//    every safepoint and every raw address live across it, the address is turned
+//    into something the collector understands before the safepoint and rebuilt
+//    after it:
+//      object start `a`:    r = a - heapBase (a heap reference, hence a root)
+//                           <safepoint>
+//                           a = r + heapBase
+//      interior `d` of `b`: off = d - b ; <b as above> ; d = b + off
+//    The same vreg is rebound, so uses reached through a loop back-edge see the
+//    updated value too.
+// 2. The lint (JS_GC_RAWPTR_LINT=1 reports, =error rejects) runs after that and
+//    lists what is left: an address whose base object is not known statically.
+//
+// Classification (flow-insensitive; a vreg takes the join of its definitions):
+//   object start := heap_abs_from_ref x | AllocPtr | AllocBytes n | HeapBase + non-literal
+//   interior(b)  := address +/- non-address | address & negative literal
+//   copies and join parameters take the class of what flows in; a callee
+//   parameter takes the class of the arguments passed (interior -> base unknown)
+//   address - address, address - HeapBase -> not an address
+//
+// What this does NOT cover (still conventions of the runtime source):
+//   - an address stored to memory (a context slot, the stack) and loaded back;
+//   - an object that is still being built when the safepoint is reached: the
+//     address is carried over correctly, but the collector copies the object as
+//     it is, so every reference field must already hold a valid JS value, and the
+//     allocation pointer must already be past it;
+//   - arithmetic the classification does not recognise as address arithmetic.
+// ---------------------------------------------------------------------------
+
+/// `gc_addr_to_ref a`: the heap reference of the object at address `a` if the
+/// object is allocated (a < allocation pointer), else 0 (not a reference). An
+/// address at or past the allocation pointer is an allocation in progress or the
+/// frontier itself: there is no object there for the collector to move.
+let private gcAddrToRefBuiltin = "gc_addr_to_ref"
+/// `gc_ref_to_addr r a`: the address for reference `r`, or `a` unchanged when r = 0.
+let private gcRefToAddrBuiltin = "gc_ref_to_addr"
+
+type private AddrClass =
+    | AddrObject                 // points at an object header
+    | AddrFresh                  // the allocation pointer as read: an object that may still be under construction
+    | AddrInterior of VReg       // base object vreg + offset
+    | AddrUnknownBase            // an address, base object not known
+
+type RawHeapPointerFinding = {
+    Function: string
+    Safepoint: string
+    Live: (VReg * string) list
+}
+
+let private rawPtrLintMode =
+    lazy (
+        match System.Environment.GetEnvironmentVariable "JS_GC_RAWPTR_LINT" with
+        | null | "" | "0" -> 0
+        | "error" -> 2
+        | _ -> 1)
+
+/// JS_GC_REMAT=0 switches the rematerialization off (to demonstrate what it fixes).
+let private addressRematEnabled =
+    lazy (
+        match System.Environment.GetEnvironmentVariable "JS_GC_REMAT" with
+        | "0" -> false
+        | _ -> true)
+
+let private addrClassName = function
+    | AddrObject -> "object"
+    | AddrFresh -> "fresh"
+    | AddrInterior b -> sprintf "interior of v%d" b
+    | AddrUnknownBase -> "interior, base unknown"
+
+type private AddrAnalysis = {
+    Classes: System.Collections.Generic.Dictionary<VReg, AddrClass>
+    /// (callee, parameter index, class of the argument) for every Call with an address argument
+    CallArgs: (string * int * AddrClass) list
+}
+
+let private analyseRawHeapAddresses (paramClasses: AddrClass option array) (expr: Expr) : AddrAnalysis =
+    let defs = System.Collections.Generic.List<VReg * Primop option * Atom list>()
+    let plainDefCount = System.Collections.Generic.Dictionary<VReg, int>()
+    let addDef v prim args =
+        defs.Add((v, prim, args))
+    let countPlain v =
+        plainDefCount.[v] <- (match plainDefCount.TryGetValue v with | true, n -> n + 1 | _ -> 1)
+    let labelParams = System.Collections.Generic.Dictionary<string, VReg list>(System.StringComparer.Ordinal)
+    let gotoArgs = System.Collections.Generic.List<string * Atom list>()
+    let calls = System.Collections.Generic.List<string * Atom list>()
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    while work.Count > 0 do
+        match work.Pop() with
+        | LetAtom(v, a, b) -> addDef v None [a]; countPlain v; work.Push b
+        | LetPrim(v, prim, args, b) -> addDef v (Some (normalizeSemanticPrimop prim)) args; countPlain v; work.Push b
+        | LetAllocPtr(v, b) -> addDef v (Some (LowBuiltin "AllocPtr")) []; countPlain v; work.Push b
+        | LetPtrAdd(v, ptr, off, b) -> addDef v (Some (LowOp (IAdd W64))) [ptr; off]; countPlain v; work.Push b
+        | Call(v, name, args, b) -> calls.Add((name, args)); countPlain v; work.Push b
+        | LetLoad(v, _, _, b) | LetHeapLoad(v, _, _, _, b) | LetICGet(v, _, _, _, b)
+        | LetFuncAddr(v, _, b) | LetJsArgCount(v, b) | LetJsArgsBase(v, b)
+        | LetJsPropGet(v, _, _, b) | LetJsPropGetDyn(v, _, _, b) | LetJsArrayGet(v, _, _, b)
+        | LetJsNewArray(v, _, b) | LetFSharpPackedAggregate(v, _, _, b) | LetJsNewObject(v, _, b)
+        | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b)
+        | JsCall(v, _, _, _, b) | JsCallIndirect(v, _, _, _, b) -> countPlain v; work.Push b
+        | Label(_, b) | SetAllocPtr(_, b) | Store(_, _, _, b) | HeapStore(_, _, _, _, b)
+        | PushCatch(_, b) | PopCatch b
+        | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b) | JsArraySet(_, _, _, b) -> work.Push b
+        | CaseJsBool(_, t, e) | CaseRawBool(_, t, e) -> work.Push t; work.Push e
+        | MultiLabel blocks ->
+            for (name, pars, body) in blocks do
+                labelParams.[name] <- pars
+                work.Push body
+        | Loop(loopVars, inits, _, body, after) ->
+            for (v, a) in List.zip (List.truncate inits.Length loopVars) (List.truncate loopVars.Length inits) do
+                addDef v None [a]
+            work.Push body; work.Push after
+        | PushCatchFrame(_, _, body, after) -> work.Push body; work.Push after
+        | GotoArgs(name, args) -> gotoArgs.Add((name, args))
+        | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Throw _ | ThrowWithUnwind _ -> ()
+    for (name, args) in gotoArgs do
+        match labelParams.TryGetValue name with
+        | true, pars ->
+            for (v, a) in List.zip (List.truncate args.Length pars) (List.truncate pars.Length args) do
+                addDef v None [a]
+        | false, _ -> ()
+    let heapBase = System.Collections.Generic.HashSet<VReg>()
+    // Results of integer arithmetic: `heapBase + (ref + 8)` is an address, but not
+    // of an object header.
+    let arithmetic = System.Collections.Generic.HashSet<VReg>()
+    for (v, prim, _) in defs do
+        match prim with
+        | Some (LowBuiltin "HeapBase") -> heapBase.Add v |> ignore
+        | Some (LowOp (IAdd _ | ISub _ | IMul _ | IShl _)) -> arithmetic.Add v |> ignore
+        | _ -> ()
+    let isArithmetic = function Vreg v -> arithmetic.Contains v | Lit _ -> false
+    let cls = System.Collections.Generic.Dictionary<VReg, AddrClass>()
+    for i = 0 to paramClasses.Length - 1 do
+        match paramClasses.[i] with
+        | Some c -> cls.[i] <- c
+        | None -> ()
+    let isAddr = function Vreg v -> cls.ContainsKey v | Lit _ -> false
+    let isBase = function Vreg v -> heapBase.Contains v | Lit _ -> false
+    let isLit = function Lit _ -> true | Vreg _ -> false
+    // A base must keep one value from the point the interior address is computed
+    // to the safepoint: bound once, or a join parameter.
+    let stableBase v =
+        match plainDefCount.TryGetValue v with
+        | true, n -> n <= 1
+        | _ -> true
+    let derive a =
+        match a with
+        | Vreg v ->
+            match cls.[v] with
+            | AddrObject | AddrFresh -> if stableBase v then AddrInterior v else AddrUnknownBase
+            | other -> other
+        | Lit _ -> AddrUnknownBase
+    let join (a: AddrClass) (b: AddrClass) =
+        match a, b with
+        | _ when a = b -> a
+        | (AddrObject | AddrFresh), (AddrObject | AddrFresh) -> AddrFresh
+        | _ -> AddrUnknownBase
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for (v, prim, args) in defs do
+            let computed =
+                match prim, args with
+                | Some (LowBuiltin ("heap_abs_from_ref" | "AllocBytes")), _ -> Some AddrObject
+                | Some (LowBuiltin "AllocPtr"), _ -> Some AddrFresh
+                | Some (LowOp (IAdd W64)), [a; b] ->
+                    if isAddr a && not (isAddr b) then Some (derive a)
+                    elif isAddr b && not (isAddr a) then Some (derive b)
+                    elif isBase a && not (isLit b) && not (isBase b) then Some (if isArithmetic b then AddrUnknownBase else AddrObject)
+                    elif isBase b && not (isLit a) && not (isBase a) then Some (if isArithmetic a then AddrUnknownBase else AddrObject)
+                    else None
+                | Some (LowOp (ISub W64)), [a; b] ->
+                    if isAddr a && not (isAddr b) && not (isBase b) then Some (derive a) else None
+                | Some (LowOp (IAnd W64)), [a; Lit m] when m < 0L -> if isAddr a then Some (derive a) else None
+                | Some (LowOp (IAnd W64)), [Lit m; a] when m < 0L -> if isAddr a then Some (derive a) else None
+                | None, [a] -> (match a with Vreg r when cls.ContainsKey r -> Some cls.[r] | _ -> None)
+                | _ -> None
+            match computed with
+            | Some c ->
+                // An interior address is never its own base (loop pointers: p = p + 4).
+                let c = match c with AddrInterior b when b = v -> (match cls.TryGetValue v with | true, old -> old | _ -> c) | _ -> c
+                match cls.TryGetValue v with
+                | true, old ->
+                    let merged = join old c
+                    if merged <> old then
+                        cls.[v] <- merged
+                        changed <- true
+                | false, _ ->
+                    cls.[v] <- c
+                    changed <- true
+            | None -> ()
+    let callArgs =
+        [ for (name, args) in calls do
+            for (i, a) in List.indexed args do
+                match a with
+                | Vreg v when cls.ContainsKey v ->
+                    yield (name, i, (match cls.[v] with AddrObject -> AddrObject | AddrFresh -> AddrFresh | _ -> AddrUnknownBase))
+                | _ -> () ]
+    { Classes = cls; CallArgs = callArgs }
+
+/// True if `node` is a point where the collector can run, as far as this function
+/// can tell. `v` is the vreg the node binds.
+let private safepointOfNode (builtins: BuiltinRegistry) (functionMaySafepoints: Map<string, bool>) (node: Expr) : (VReg * string) option =
+    match node with
+    | LetPrim(v, prim, args, _) ->
+        match normalizeSemanticPrimop prim with
+        | LowBuiltin ("AllocPtr" | "AllocBytes" as name) -> Some (v, name)
+        | LowBuiltin name when isFSharpAggregateAllocationConstructor name || lowBuiltinEmitsCallSafepoint builtins name args ->
+            Some (v, "call " + name)
+        | LowJsOp op -> Some (v, sprintf "jsop %A" op)
+        | _ -> None
+    | LetAllocPtr(v, _) -> Some (v, "AllocPtr")
+    | LetJsNewArray(v, _, _) | LetFSharpPackedAggregate(v, _, _, _) -> Some (v, "new-array")
+    | Call(v, name, _, _) ->
+        if Map.tryFind name functionMaySafepoints |> Option.defaultValue true then Some (v, "call-fn " + name) else None
+    | CallDirect(v, _, _, _) -> Some (v, "call-direct")
+    | CallIndirect(v, _, _, _) -> Some (v, "call-indirect")
+    | JsCall(v, name, _, _, _) -> Some (v, "jscall " + name)
+    | JsCallIndirect(v, _, _, _, _) -> Some (v, "jscall-indirect")
+    | LetICGet(v, _, _, _, _) -> Some (v, "ic-get")
+    | LetJsPropGet(v, _, _, _) | LetJsPropGetDyn(v, _, _, _) -> Some (v, "prop-get")
+    | _ -> None
+
+/// For every safepoint node of `body` (by reference): the raw addresses live after it.
+let private addressesLiveAcrossSafepoints
+    (builtins: BuiltinRegistry)
+    (functionMaySafepoints: Map<string, bool>)
+    labelLiveIns
+    (classes: System.Collections.Generic.Dictionary<VReg, AddrClass>)
+    (body: Expr)
+    : System.Collections.Generic.List<Expr * string * VReg list> =
+    let found = System.Collections.Generic.List<Expr * string * VReg list>()
+    if classes.Count > 0 then
+        computeSafepointRoots
+            (fun node bodyFree ->
+                match safepointOfNode builtins functionMaySafepoints node with
+                | Some (v, kind) ->
+                    let live = Set.remove v bodyFree |> Set.filter classes.ContainsKey |> Set.toList
+                    if not live.IsEmpty then found.Add((node, kind, live))
+                | None -> ()
+                None)
+            labelLiveIns
+            body
+        |> ignore
+    found
+
+/// Findings of the raw-heap-pointer lint, accumulated per process (tests read them).
+let rawHeapPointerFindings = System.Collections.Generic.List<RawHeapPointerFinding>()
+
+/// Rewrite `body` so that no raw heap address is live across a safepoint (see the
+/// comment block above). Returns the body unchanged when there is nothing to do.
+let private rematerializeAddressesInBody
+    (builtins: BuiltinRegistry)
+    (functionMaySafepoints: Map<string, bool>)
+    (funcName: string)
+    (paramCount: int)
+    (paramClasses: AddrClass option array)
+    (body: Expr)
+    : Expr =
+    let analysis = analyseRawHeapAddresses paramClasses body
+    let classes = analysis.Classes
+    if classes.Count = 0 then body
+    else
+        let labelLiveIns = computeLabelLiveIns body
+        let sites = addressesLiveAcrossSafepoints builtins functionMaySafepoints labelLiveIns classes body
+        if sites.Count = 0 then body
+        else
+            let bySite = System.Collections.Generic.Dictionary<Expr, string * VReg list>(HashIdentity.Reference)
+            for (node, kind, live) in sites do bySite.[node] <- (kind, live)
+            let mutable nextVReg =
+                let counts = computeVRegBindCounts body
+                let mutable m = paramCount - 1
+                for kv in counts do if kv.Key > m then m <- kv.Key
+                for kv in classes do if kv.Key > m then m <- kv.Key
+                m + 1
+            let fresh () =
+                let v = nextVReg
+                nextVReg <- nextVReg + 1
+                v
+            /// (code before the safepoint, code after it) as wrappers.
+            let plan (kind: string) (live: VReg list) : (Expr -> Expr) * (Expr -> Expr) * VReg list =
+                let objects = System.Collections.Generic.List<VReg>()
+                let interiors = System.Collections.Generic.List<VReg * VReg>()
+                let unknown = System.Collections.Generic.List<VReg>()
+                for v in live do
+                    match classes.[v] with
+                    | AddrObject | AddrFresh -> if not (objects.Contains v) then objects.Add v
+                    | AddrInterior b ->
+                        interiors.Add((v, b))
+                        if not (objects.Contains b) then objects.Add b
+                    | AddrUnknownBase -> unknown.Add v
+                if unknown.Count > 0 then
+                    let f =
+                        { Function = funcName
+                          Safepoint = kind
+                          Live = unknown |> Seq.map (fun v -> v, addrClassName classes.[v]) |> List.ofSeq }
+                    rawHeapPointerFindings.Add f
+                    if rawPtrLintMode.Value <> 0 then
+                        eprintfn "[gc-rawptr-lint] func=%s safepoint=%s live=%s"
+                            f.Function f.Safepoint
+                            (f.Live |> List.map (fun (v, how) -> sprintf "v%d(%s)" v how) |> String.concat ",")
+                    if rawPtrLintMode.Value = 2 then
+                        failwithf "raw heap address with no known base object is live across a safepoint (%s) in %s" kind funcName
+                let offs = interiors |> Seq.map (fun (d, b) -> d, b, fresh ()) |> List.ofSeq
+                let refs = objects |> Seq.map (fun o -> o, fresh ()) |> List.ofSeq
+                let before (rest: Expr) =
+                    let withRefs =
+                        List.foldBack (fun (o, r) acc -> LetPrim(r, LowBuiltin gcAddrToRefBuiltin, [Vreg o], acc)) refs rest
+                    List.foldBack (fun (d, b, off) acc -> LetPrim(off, LowOp (ISub W64), [Vreg d; Vreg b], acc)) offs withRefs
+                let after (rest: Expr) =
+                    let withInteriors =
+                        List.foldBack (fun (d, b, off) acc -> LetPrim(d, LowOp (IAdd W64), [Vreg b; Vreg off], acc)) offs rest
+                    List.foldBack (fun (o, r) acc -> LetPrim(o, LowBuiltin gcRefToAddrBuiltin, [Vreg r; Vreg o], acc)) refs withInteriors
+                before, after, (objects |> Seq.filter (fun o -> classes.[o] = AddrFresh) |> List.ofSeq)
+            let rec rewrite (expr: Expr) : Expr =
+                let frames = System.Collections.Generic.Stack<Expr -> Expr>()
+                let mutable cur = expr
+                let mutable result = Unchecked.defaultof<Expr>
+                let mutable finished = false
+                /// A linear node: `rebuild` puts a new body under it.
+                let linear (node: Expr) (b: Expr) (rebuild: Expr -> Expr) =
+                    match bySite.TryGetValue node with
+                    | true, (kind, live) ->
+                        let (before, after, freshObjects) = plan kind live
+                        // A read of the allocation pointer does not collect while one
+                        // of these is an allocation in progress (genPrimop "AllocPtr").
+                        let rebuild =
+                            match node with
+                            | LetAllocPtr(v, _) | LetPrim(v, LowBuiltin "AllocPtr", [], _) when not freshObjects.IsEmpty ->
+                                fun b' -> LetPrim(v, LowBuiltin "AllocPtr", freshObjects |> List.map Vreg, b')
+                            | _ -> rebuild
+                        frames.Push(fun b' -> before (rebuild (after b')))
+                    | false, _ -> frames.Push rebuild
+                    cur <- b
+                while not finished do
+                    let node = cur
+                    match node with
+                    | LetAtom(v, a, b) -> linear node b (fun b' -> LetAtom(v, a, b'))
+                    | LetPrim(v, p, args, b) -> linear node b (fun b' -> LetPrim(v, p, args, b'))
+                    | Label(n, b) -> linear node b (fun b' -> Label(n, b'))
+                    | Call(v, f, args, b) -> linear node b (fun b' -> Call(v, f, args, b'))
+                    | CallIndirect(v, addr, args, b) -> linear node b (fun b' -> CallIndirect(v, addr, args, b'))
+                    | CallDirect(v, addr, args, b) -> linear node b (fun b' -> CallDirect(v, addr, args, b'))
+                    | JsCall(v, f, t, args, b) -> linear node b (fun b' -> JsCall(v, f, t, args, b'))
+                    | JsCallIndirect(v, addr, t, args, b) -> linear node b (fun b' -> JsCallIndirect(v, addr, t, args, b'))
+                    | LetAllocPtr(v, b) -> linear node b (fun b' -> LetAllocPtr(v, b'))
+                    | SetAllocPtr(a, b) -> linear node b (fun b' -> SetAllocPtr(a, b'))
+                    | LetLoad(v, w, ptr, b) -> linear node b (fun b' -> LetLoad(v, w, ptr, b'))
+                    | Store(w, ptr, value, b) -> linear node b (fun b' -> Store(w, ptr, value, b'))
+                    | LetPtrAdd(v, ptr, off, b) -> linear node b (fun b' -> LetPtrAdd(v, ptr, off, b'))
+                    | LetHeapLoad(v, w, ptr, off, b) -> linear node b (fun b' -> LetHeapLoad(v, w, ptr, off, b'))
+                    | HeapStore(w, ptr, off, value, b) -> linear node b (fun b' -> HeapStore(w, ptr, off, value, b'))
+                    | LetICGet(v, o, h, ic, b) -> linear node b (fun b' -> LetICGet(v, o, h, ic, b'))
+                    | LetFuncAddr(v, f, b) -> linear node b (fun b' -> LetFuncAddr(v, f, b'))
+                    | LetJsArgCount(v, b) -> linear node b (fun b' -> LetJsArgCount(v, b'))
+                    | LetJsArgsBase(v, b) -> linear node b (fun b' -> LetJsArgsBase(v, b'))
+                    | PushCatch(h, b) -> linear node b (fun b' -> PushCatch(h, b'))
+                    | PopCatch b -> linear node b (fun b' -> PopCatch b')
+                    | LetJsPropGet(v, o, prop, b) -> linear node b (fun b' -> LetJsPropGet(v, o, prop, b'))
+                    | LetJsPropGetDyn(v, o, k, b) -> linear node b (fun b' -> LetJsPropGetDyn(v, o, k, b'))
+                    | JsPropSet(o, prop, value, b) -> linear node b (fun b' -> JsPropSet(o, prop, value, b'))
+                    | JsPropSetDyn(o, k, value, b) -> linear node b (fun b' -> JsPropSetDyn(o, k, value, b'))
+                    | LetJsArrayGet(v, a, i, b) -> linear node b (fun b' -> LetJsArrayGet(v, a, i, b'))
+                    | JsArraySet(a, i, value, b) -> linear node b (fun b' -> JsArraySet(a, i, value, b'))
+                    | LetJsNewArray(v, elems, b) -> linear node b (fun b' -> LetJsNewArray(v, elems, b'))
+                    | LetFSharpPackedAggregate(v, c, elems, b) -> linear node b (fun b' -> LetFSharpPackedAggregate(v, c, elems, b'))
+                    | LetJsNewObject(v, props, b) -> linear node b (fun b' -> LetJsNewObject(v, props, b'))
+                    | CaseJsBool(c, t, e) ->
+                        let t' = rewrite t
+                        frames.Push(fun e' -> CaseJsBool(c, t', e'))
+                        cur <- e
+                    | CaseRawBool(c, t, e) ->
+                        let t' = rewrite t
+                        frames.Push(fun e' -> CaseRawBool(c, t', e'))
+                        cur <- e
+                    | MultiLabel blocks ->
+                        result <- MultiLabel(blocks |> List.map (fun (n, pars, b) -> (n, pars, rewrite b)))
+                        finished <- true
+                    | Loop(vars, inits, cond, b, after) ->
+                        let b' = rewrite b
+                        frames.Push(fun after' -> Loop(vars, inits, cond, b', after'))
+                        cur <- after
+                    | PushCatchFrame(ctxAddr, h, b, after) ->
+                        let b' = rewrite b
+                        frames.Push(fun after' -> PushCatchFrame(ctxAddr, h, b', after'))
+                        cur <- after
+                    | Js.IR.LowIR.Return _ | Js.IR.LowIR.Goto _ | Js.IR.LowIR.GotoArgs _ | Throw _ | ThrowWithUnwind _ ->
+                        result <- node
+                        finished <- true
+                while frames.Count > 0 do
+                    result <- frames.Pop() result
+                result
+            rewrite body
+
+// ---------------------------------------------------------------------------
+// Raw integers are not roots
+//
+// A vreg is classified as a GC root by how it is defined: a W32 load is one,
+// because a JS value in the heap is 32 bits wide. But runtime code loads plenty of
+// 32-bit things that are not JS values - an array's length word, a header, a
+// capacity - and the classification cannot tell them apart. Such an integer, live
+// across a safepoint, sat in the stack map; when it happened to equal the heap
+// offset of an object (a length of 32 is the reference 32) the collector
+// "forwarded" it, and the loop bound came back as an address.
+//
+// The uses decide it. A vreg is a raw integer if no use treats it as a JS value:
+// it is only multiplied, shifted, compared for order, used as a load address, or
+// flows (copy, join, add/sub/and/or) into vregs of which the same is true.
+// A JS-value use is anything else: an argument of a call or of a runtime builtin,
+// a value stored to memory, the base of a heap access, an operand of `+ heapBase`,
+// an equality comparison with another vreg, a return or throw value.
+// ---------------------------------------------------------------------------
+
+let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Collections.Generic.HashSet<VReg> =
+    let jsUsed = System.Collections.Generic.HashSet<VReg>()
+    let defined = System.Collections.Generic.HashSet<VReg>()
+    // flowsTo.[a] = vregs whose value is derived from a in a way that keeps "is a JS value" open
+    let flowsTo = System.Collections.Generic.Dictionary<VReg, System.Collections.Generic.List<VReg>>()
+    let heapBase = System.Collections.Generic.HashSet<VReg>()
+    let mark = function Vreg v -> jsUsed.Add v |> ignore | Lit _ -> ()
+    let markAll (atoms: Atom list) = for a in atoms do mark a
+    let flow (src: Atom) (dst: VReg) =
+        match src with
+        | Vreg v ->
+            match flowsTo.TryGetValue v with
+            | true, list -> list.Add dst
+            | false, _ ->
+                let list = System.Collections.Generic.List<VReg>()
+                list.Add dst
+                flowsTo.[v] <- list
+        | Lit _ -> ()
+    // Parameters arrive from a caller that treats them as it likes.
+    for i = 0 to paramCount - 1 do jsUsed.Add i |> ignore
+    let prims = System.Collections.Generic.List<VReg * Op * Atom list>()
+    let work = System.Collections.Generic.Stack<Expr>()
+    work.Push expr
+    while work.Count > 0 do
+        match work.Pop() with
+        | LetAtom(v, a, b) -> defined.Add v |> ignore; flow a v; work.Push b
+        | LetPrim(v, prim, args, b) ->
+            defined.Add v |> ignore
+            match normalizeSemanticPrimop prim with
+            | LowOp op -> prims.Add((v, op, args))
+            | LowBuiltin "HeapBase" -> heapBase.Add v |> ignore
+            | LowBuiltin ("AllocBytes" | "AllocPtrSet" | "MemCopy" | "AllocPtr" | "gc_addr_to_ref" | "heap_ref_from_abs_ptr") -> ()
+            | LowBuiltin "gc_ref_to_addr" -> (match args with r :: _ -> mark r | [] -> ())
+            | _ -> markAll args
+            work.Push b
+        | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetJsArgCount(v, b) | LetJsArgsBase(v, b) -> defined.Add v |> ignore; work.Push b
+        | SetAllocPtr(_, b) -> work.Push b
+        | LetLoad(v, _, _, b) -> defined.Add v |> ignore; work.Push b
+        | Store(w, _, value, b) -> (if w = W32 then mark value); work.Push b
+        | LetPtrAdd(v, _, _, b) -> defined.Add v |> ignore; work.Push b
+        | LetHeapLoad(v, _, ptr, _, b) -> defined.Add v |> ignore; mark ptr; work.Push b
+        | HeapStore(w, ptr, _, value, b) -> mark ptr; (if w = W32 then mark value); work.Push b
+        | LetICGet(v, o, _, _, b) -> defined.Add v |> ignore; mark o; work.Push b
+        | Call(v, _, args, b) | CallDirect(v, _, args, b) -> defined.Add v |> ignore; markAll args; work.Push b
+        | CallIndirect(v, addr, args, b) -> defined.Add v |> ignore; mark addr; markAll args; work.Push b
+        | JsCall(v, _, t, args, b) -> defined.Add v |> ignore; mark t; markAll args; work.Push b
+        | JsCallIndirect(v, addr, t, args, b) -> defined.Add v |> ignore; mark addr; mark t; markAll args; work.Push b
+        | LetJsPropGet(v, o, _, b) -> defined.Add v |> ignore; mark o; work.Push b
+        | LetJsPropGetDyn(v, o, k, b) | LetJsArrayGet(v, o, k, b) -> defined.Add v |> ignore; mark o; mark k; work.Push b
+        | JsPropSet(o, _, value, b) -> mark o; mark value; work.Push b
+        | JsPropSetDyn(o, k, value, b) | JsArraySet(o, k, value, b) -> mark o; mark k; mark value; work.Push b
+        | LetJsNewArray(v, elems, b) | LetFSharpPackedAggregate(v, _, elems, b) -> defined.Add v |> ignore; markAll elems; work.Push b
+        | LetJsNewObject(v, props, b) -> defined.Add v |> ignore; (for (_, a) in props do mark a); work.Push b
+        | Label(_, b) | PushCatch(_, b) | PopCatch b -> work.Push b
+        | CaseJsBool(c, t, e) -> mark c; work.Push t; work.Push e
+        | CaseRawBool(_, t, e) -> work.Push t; work.Push e
+        | MultiLabel blocks ->
+            for (_, pars, body) in blocks do
+                // A join parameter fed through GotoArgs that is still in this form:
+                // unknown sources, keep it a JS value.
+                for p in pars do defined.Add p |> ignore
+                work.Push body
+        | Loop(vars, inits, _, body, after) ->
+            for (v, a) in List.zip (List.truncate inits.Length vars) (List.truncate vars.Length inits) do
+                defined.Add v |> ignore
+                flow a v
+            work.Push body; work.Push after
+        | PushCatchFrame(ctxAddr, _, body, after) -> mark ctxAddr; work.Push body; work.Push after
+        | GotoArgs(_, args) -> markAll args
+        | Js.IR.LowIR.Return a -> mark a
+        | Throw(_, value) -> mark value
+        | ThrowWithUnwind(ctxAddr, value) -> mark ctxAddr; mark value
+        | Js.IR.LowIR.Goto _ -> ()
+    for (v, op, args) in prims do
+        match op, args with
+        | (IMul _ | IDiv _ | IDivU _ | IRem _ | IRemU _ | IShl _ | IShr _ | IShrU _), _ -> ()
+        | (ICmp(_, (Lt | Le | Gt | Ge)) | ICmpU(_, (Lt | Le | Gt | Ge))), _ -> ()
+        | (ICmp(_, (Eq | Ne)) | ICmpU(_, (Eq | Ne))), [Vreg a; Vreg b] ->
+            // Identity of two values: both must be current.
+            jsUsed.Add a |> ignore
+            jsUsed.Add b |> ignore
+        | (ICmp _ | ICmpU _), _ -> ()
+        | IAdd _, [a; b] when (match a with Vreg x -> heapBase.Contains x | _ -> false) -> mark b
+        | IAdd _, [a; b] when (match b with Vreg x -> heapBase.Contains x | _ -> false) -> mark a
+        // The result of these cannot be a reference to the operand's object, so the
+        // operand's fate does not depend on the result: adding a literal that is not
+        // a multiple of 8 (a reference has tag bits 000), masking out a field, or-ing
+        // in tag bits.
+        | (IAdd _ | ISub _), ([Vreg _; Lit k] | [Lit k; Vreg _]) when k % 8L <> 0L -> ()
+        | IAnd _, ([Vreg _; Lit m] | [Lit m; Vreg _]) when m >= 0L && m <> 0xFFFFFFFFL -> ()
+        | (IOr _ | IXor _), ([Vreg _; Lit k] | [Lit k; Vreg _]) when k &&& 7L <> 0L -> ()
+        | (IAdd _ | ISub _ | IAnd _ | IOr _ | IXor _), _ -> for a in args do flow a v
+    let queue = System.Collections.Generic.Stack<VReg>()
+    // Propagate backwards: a source of a JS-used vreg is JS-used.
+    let sourcesOf = System.Collections.Generic.Dictionary<VReg, System.Collections.Generic.List<VReg>>()
+    for kv in flowsTo do
+        for dst in kv.Value do
+            match sourcesOf.TryGetValue dst with
+            | true, list -> list.Add kv.Key
+            | false, _ ->
+                let list = System.Collections.Generic.List<VReg>()
+                list.Add kv.Key
+                sourcesOf.[dst] <- list
+    for v in jsUsed do queue.Push v
+    while queue.Count > 0 do
+        let v = queue.Pop()
+        match sourcesOf.TryGetValue v with
+        | true, sources ->
+            for src in sources do
+                if jsUsed.Add src then queue.Push src
+        | false, _ -> ()
+    let raw = System.Collections.Generic.HashSet<VReg>()
+    // JS_GC_RAWINT=0 switches the refinement off (to demonstrate what it fixes).
+    if System.Environment.GetEnvironmentVariable "JS_GC_RAWINT" <> "0" then
+        for v in defined do
+            if not (jsUsed.Contains v) then raw.Add v |> ignore
+    raw
+
+/// Whole-program driver: parameter classes are propagated from call sites, then
+/// each function body (and main) is rewritten.
+let private rematerializeAddressesAcrossSafepoints (builtins: BuiltinRegistry) (functionMaySafepoints: Map<string, bool>) (prog: Program) : Program =
+    if not addressRematEnabled.Value then prog
+    else
+        let funcs = prog.Functions |> List.toArray
+        let paramClasses = System.Collections.Generic.Dictionary<string, AddrClass option array>(System.StringComparer.Ordinal)
+        for f in funcs do paramClasses.[f.Name] <- Array.create f.Params None
+        let mutable changed = true
+        let mutable rounds = 0
+        // Only functions that are passed an address need more than the first round.
+        let mutable pending = funcs |> Array.map (fun f -> f.Name) |> Set.ofArray
+        while changed && rounds < 8 do
+            changed <- false
+            rounds <- rounds + 1
+            let mutable next = Set.empty
+            for f in funcs do
+                if Set.contains f.Name pending then
+                    let analysis = analyseRawHeapAddresses paramClasses.[f.Name] f.Body
+                    for (callee, index, c) in analysis.CallArgs do
+                        match paramClasses.TryGetValue callee with
+                        | true, mask when index < mask.Length ->
+                            let merged =
+                                match mask.[index] with
+                                | None -> Some c
+                                | Some old ->
+                                    Some (
+                                        match old, c with
+                                        | _ when old = c -> old
+                                        | (AddrObject | AddrFresh), (AddrObject | AddrFresh) -> AddrFresh
+                                        | _ -> AddrUnknownBase)
+                            if merged <> mask.[index] then
+                                mask.[index] <- merged
+                                next <- Set.add callee next
+                                changed <- true
+                        | _ -> ()
+            pending <- next
+        { prog with
+            Functions =
+                prog.Functions
+                |> List.map (fun f ->
+                    { f with Body = rematerializeAddressesInBody builtins functionMaySafepoints f.Name f.Params paramClasses.[f.Name] f.Body })
+            Main = rematerializeAddressesInBody builtins functionMaySafepoints "<main>" 0 [||] prog.Main }
+
 let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Program) : Map<string, bool> =
     let functionsByName =
         prog.Functions
@@ -3290,6 +3895,10 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
             exprMaySafepoint known body
         | LetPrim(_, LowBuiltin name, args, body) ->
             name = "AllocPtr"
+            // AllocBytes collects when the nursery has no room, exactly like AllocPtr
+            // (genPrimop "alloc-bytes"). It was missing here, so a helper whose only
+            // safepoint was an Arr.create / Str.create was called without a root frame.
+            || name = "AllocBytes"
             || lowBuiltinEmitsCallSafepoint builtins name args
             || isFSharpAggregateAllocationConstructor name
             || (match tryPackInlineBuiltin name with Some entry -> entry.Allocates | None -> false)
@@ -5210,9 +5819,21 @@ let rec private genPrimopWithCallerSaved
     // Allocation pointer operations (R12 is alloc ptr)
     | LowBuiltin("AllocBytes"), [byteLen] ->
         let allocatedCallerSaved = defaultArg callerSavedRegs allocatableRegs
+        // The block is zero-filled: its only user is Arr.create, whose header
+        // announces the full element count at once, so an array that is still being
+        // filled when the collector runs must already hold valid JS values (0 is
+        // "not a reference") rather than whatever the semispace held two
+        // collections ago.
         let allocateFromCurrent =
             seqList [
                 loadAtomTo ctx byteLen Reg.RDX
+                Instr(X64.push Reg.RDI)
+                Instr(X64.movRegReg Reg.RDI allocPtrReg)
+                Instr(X64.movRegReg Reg.RCX Reg.RDX)
+                Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                Instr([| 0xFCuy |])          // cld
+                Instr([| 0xF3uy; 0xAAuy |])  // rep stosb
+                Instr(X64.pop Reg.RDI)
                 Instr(X64.movRegReg Reg.RAX allocPtrReg)
                 Instr(X64.addRegReg allocPtrReg Reg.RDX)
                 Context.syncAllocPtr
@@ -5258,8 +5879,15 @@ let rec private genPrimopWithCallerSaved
         else
             allocateFromCurrent
 
-    | LowBuiltin("AllocPtr"), [] ->
-        // GC pre-check: if R12 >= AllocEnd, collect before allocating
+    | LowBuiltin("AllocPtr"), guards ->
+        // GC pre-check: if R12 >= AllocEnd, collect before allocating.
+        //
+        // `guards` (rematerializeAddressesAcrossSafepoints) are the object addresses
+        // live across this read. One that is at or past the allocation pointer is an
+        // allocation still in progress - `let p = allocPtr()` followed, before the
+        // bump that commits it, by another `allocPtr()` - and a collection now would
+        // lose it (nothing refers to it and it is not inside the allocated part of
+        // the space). The read then returns the pointer without collecting.
         if gcTrampolineAddr <> 0L then
             gcCheckCount <- gcCheckCount + 1
             let stackMap = consumeAllocSafepointStackMap ctx "alloc-ptr"
@@ -5267,11 +5895,22 @@ let rec private genPrimopWithCallerSaved
             let saves =
                 [ Instr(X64.push Reg.RBX) ] @
                 (allocatableRegs |> List.map (fun r -> Instr(X64.push r)))
+            let guardLabels = guards |> List.map (fun _ -> freshGuardLabel "gc_guard")
+            let firstTrigLabel = match guardLabels with first :: _ -> first | [] -> "gc_trig"
+            let guardBlocks =
+                List.zip guards guardLabels
+                |> List.mapi (fun i (guard, label) ->
+                    let next = if i + 1 < guardLabels.Length then guardLabels.[i + 1] else "gc_trig"
+                    (label, seqList [
+                        loadAtomTo ctx guard Reg.RAX
+                        Br(Cond.CLess(Reg.RAX, allocPtrReg), next, "gc_ok")
+                    ]))
             seqList [
                 loadContextField Reg.RCX Context.AllocEnd  // AllocEnd at ctx offset 8
                 LabelBlock [
-                    ("gc_c", Br(Cond.CLess(allocPtrReg, Reg.RCX), "gc_ok", "gc_trig"))
-                    ("gc_trig", seqList [
+                    yield ("gc_c", Br(Cond.CLess(allocPtrReg, Reg.RCX), "gc_ok", firstTrigLabel))
+                    yield! guardBlocks
+                    yield ("gc_trig", seqList [
                         Context.syncAllocPtr  // Write R12 to ctx.AllocPtr so GC sees real frontier
                         yield! saves
                         storeGcSiteDiagnostic ctx "alloc-ptr" 0 stackMap
@@ -5291,7 +5930,7 @@ let rec private genPrimopWithCallerSaved
                         Context.reloadAllocPtr  // Reload R12 after GC
                         Goto "gc_ok"
                     ])
-                    ("gc_ok", Nil)
+                    yield ("gc_ok", Nil)
                 ]
                 Instr(X64.movRegReg Reg.RAX allocPtrReg)
             ]
@@ -5299,10 +5938,27 @@ let rec private genPrimopWithCallerSaved
             Instr(X64.movRegReg Reg.RAX allocPtrReg)
 
     | LowBuiltin("AllocPtrSet"), [newValue] ->
-        seqList [
-            loadAtomTo ctx newValue Reg.RAX
-            Instr(X64.movRegReg allocPtrReg Reg.RAX)
-            Context.syncAllocPtr
+        // The allocation pointer only moves forward. Every use is "the end of the
+        // object I just built" (object address + size). That is the frontier as long
+        // as the object is the last one allocated; once a collection has moved the
+        // object it sits in the middle of the copied objects, and setting the
+        // pointer to its end would hand the memory after it - live objects - to the
+        // next allocation. A value behind the frontier is therefore ignored.
+        let p = freshGuardLabel "alloc_set"
+        let entry = p + "_entry"
+        let forward = p + "_forward"
+        let doneLabel = p + "_done"
+        LabelBlock [
+            (entry, seqList [
+                loadAtomTo ctx newValue Reg.RAX
+                Br(Cond.CLess(Reg.RAX, allocPtrReg), doneLabel, forward)
+            ])
+            (forward, seqList [
+                Instr(X64.movRegReg allocPtrReg Reg.RAX)
+                Context.syncAllocPtr
+                Goto doneLabel
+            ])
+            (doneLabel, Nil)
         ]
 
     // Heap base address (R14 register)
@@ -5341,6 +5997,52 @@ let rec private genPrimopWithCallerSaved
         seqList [
             loadAtomTo ctx ptr Reg.RAX
             Instr(subRegReg Reg.RAX heapBaseReg)
+        ]
+
+    | LowBuiltin("gc_addr_to_ref"), [addr] ->
+        // rax = addr < allocPtr ? addr - heapBase : 0
+        let p = freshGuardLabel "gc_a2r"
+        let entry = p + "_entry"
+        let allocated = p + "_allocated"
+        let notAllocated = p + "_frontier"
+        let doneLabel = p + "_done"
+        LabelBlock [
+            (entry, seqList [
+                loadAtomTo ctx addr Reg.RAX
+                Br(Cond.CLess(Reg.RAX, allocPtrReg), allocated, notAllocated)
+            ])
+            (allocated, seqList [
+                Instr(subRegReg Reg.RAX heapBaseReg)
+                Goto doneLabel
+            ])
+            (notAllocated, seqList [
+                Instr(X64.xorRegReg Reg.RAX Reg.RAX)
+                Goto doneLabel
+            ])
+            (doneLabel, Nil)
+        ]
+
+    | LowBuiltin("gc_ref_to_addr"), [ref; addr] ->
+        // rax = ref <> 0 ? ref + heapBase : addr
+        let p = freshGuardLabel "gc_r2a"
+        let entry = p + "_entry"
+        let moved = p + "_ref"
+        let kept = p + "_keep"
+        let doneLabel = p + "_done"
+        LabelBlock [
+            (entry, seqList [
+                loadAtomTo ctx ref Reg.RAX
+                Br(Cond.CZero Reg.RAX, kept, moved)
+            ])
+            (moved, seqList [
+                Instr(X64.addRegReg Reg.RAX heapBaseReg)
+                Goto doneLabel
+            ])
+            (kept, seqList [
+                loadAtomTo ctx addr Reg.RAX
+                Goto doneLabel
+            ])
+            (doneLabel, Nil)
         ]
 
     | LowBuiltin("heap_abs_from_ref"), [ref] ->
@@ -8554,6 +9256,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         ExnChainSlot = exnChainSlot
         IsMainEntry = false
         JsArgsAreaRoot = false
+        RawIntegerVRegs = computeRawIntegerVRegs func.Params func.Body
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
@@ -8711,10 +9414,12 @@ let private directRegCallAbiFunctionsForProgram (prog: Program) =
 
 /// Compile a program with function definitions
 let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] =
+    let prog = LowIR.normalizeSemanticBuiltinProgram prog
+    // Before join arguments become assignments: the address classification wants
+    // join parameters as parameters.
     let prog =
-        prog
+        rematerializeAddressesAcrossSafepoints builtins (inferFunctionMaySafepoints builtins prog) prog
         |> LowIR.lowerProgramGotoArgsToAssignments
-        |> LowIR.normalizeSemanticBuiltinProgram
     let functionRootInfo = inferFunctionRootInfo prog jsCallConvention
     let functionMaySafepoints = inferFunctionMaySafepoints builtins prog
     // Collect internal function labels referenced by calls/func-addr so we can
@@ -8809,6 +9514,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 ExnChainSlot = exnChainSlot
                 IsMainEntry = false
                 JsArgsAreaRoot = not (usesDirectCallAbi jsCallConvention func) && exprReadsJsArgsArea func.Body
+                RawIntegerVRegs = computeRawIntegerVRegs func.Params func.Body
                 AllocatedCallerSaved = System.Collections.Generic.HashSet()
                 GcStackMapCount = 0
                 GcStackMapRootSlots = 0
@@ -8888,6 +9594,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         ExnChainSlot = mainExnChainSlot2
         IsMainEntry = true
         JsArgsAreaRoot = false
+        RawIntegerVRegs = computeRawIntegerVRegs 0 prog.Main
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0
@@ -10726,10 +11433,12 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
 
 let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegistry) (prog: Program) (jsCallConvention: bool) : byte[] * AddrPatch list * Map<string, int> =
     let swTotal = System.Diagnostics.Stopwatch.StartNew()
+    let prog = LowIR.normalizeSemanticBuiltinProgram prog
+    // Before join arguments become assignments: the address classification wants
+    // join parameters as parameters.
     let prog =
-        prog
+        rematerializeAddressesAcrossSafepoints builtins (inferFunctionMaySafepoints builtins prog) prog
         |> LowIR.lowerProgramGotoArgsToAssignments
-        |> LowIR.normalizeSemanticBuiltinProgram
     let functionRootInfo = inferFunctionRootInfo prog jsCallConvention
     let functionMaySafepoints = inferFunctionMaySafepoints builtins prog
     let traceCodegenFuncs =
@@ -10836,6 +11545,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             ExnChainSlot = exnChainSlot
             IsMainEntry = false
             JsArgsAreaRoot = not (usesDirectRegCallAbi directRegCallAbiFunctions func) && not (usesDirectCallAbi jsCallConvention func) && exprReadsJsArgsArea func.Body
+            RawIntegerVRegs = computeRawIntegerVRegs func.Params func.Body
             AllocatedCallerSaved = System.Collections.Generic.HashSet()
             GcStackMapCount = 0
             GcStackMapRootSlots = 0
@@ -10976,6 +11686,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         ExnChainSlot = mainExnChainSlot
         IsMainEntry = true
         JsArgsAreaRoot = false
+        RawIntegerVRegs = computeRawIntegerVRegs 0 prog.Main
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         GcStackMapCount = 0
         GcStackMapRootSlots = 0

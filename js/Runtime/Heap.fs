@@ -298,7 +298,15 @@ let init (size: int) =
     Tagged.initHeapBase heap.HeapBase
 
 /// Initialize with default size
-let initDefault() = init DEFAULT_HEAP_SIZE
+let initDefault() =
+    // JS_HEAP_SIZE_MB applies to every way the heap comes into being (the engine
+    // start-up path and the test-reset path both end here or pass the same value).
+    match System.Environment.GetEnvironmentVariable "JS_HEAP_SIZE_MB" with
+    | null | "" -> init DEFAULT_HEAP_SIZE
+    | raw ->
+        match System.Int32.TryParse raw with
+        | true, mb when mb > 0 -> init (mb * 1024 * 1024)
+        | _ -> failwithf "Invalid JS_HEAP_SIZE_MB value: %s" raw
 
 /// Get global heap
 let get() =

@@ -494,6 +494,29 @@ do
         | true, 0L -> ()
         | _ -> failwithf "Invalid JS_GC_STRESS value: %s (expected a byte count >= 0)" raw
 
+// From-space poisoning: JS_GC_POISON=1 (slot 168).
+//
+// After a collection nothing may point into the evacuated semispace. A pointer that
+// was not updated still "works" for a while - the old copy's bytes are intact apart
+// from the forwarding marker, until the space is reused two collections later - so
+// such a bug shows up late, somewhere else, or never in a test. With this flag the
+// collector overwrites the evacuated part of from-space with 0xFFFFFFF8 words as
+// its last step: read as a heap reference that is an address 4 GB above the heap
+// base (unmapped), read as a header it is no known tag, so the first use of a
+// stale pointer faults or fails at once, in the code that holds it.
+// Use it together with JS_GC_STRESS; the standing gate (CLAUDE.md) does.
+let gcPoisonFlagSlot = 168
+do
+    match System.Environment.GetEnvironmentVariable("JS_GC_POISON") with
+    | "1" -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), 1L)
+    | _ -> ()
+
+/// Turn from-space poisoning on or off at run time (tests). Returns the old setting.
+let setGcPoison (enabled: bool) : bool =
+    let previous = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8)) <> 0L
+    Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), (if enabled then 1L else 0L))
+    previous
+
 /// Bytes of allocation between forced collections; 0 when JS_GC_STRESS is off.
 let gcStressInterval () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcStressIntervalSlot * 8))
 
@@ -2772,6 +2795,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let domDropWriteAddr = Js.QuoteLang.DomRingLayout.dropWriteAddr
     let gcCountAddr = builtinPerfAddr gcMinorCountSlot
     let gcStressAddr = builtinPerfAddr gcStressIntervalSlot
+    let gcPoisonAddr = builtinPerfAddr gcPoisonFlagSlot
     let quot = <@
         fun (_currentRbp: int64) (_currentRsp: int64) ->
             store64i gcCountAddr (load64i gcCountAddr + 1L) |> ignore
@@ -2789,6 +2813,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let dirtyCardMin = load64i (ctxAddr + dirtyCardMinOffset)
             let dirtyCardMax = load64i (ctxAddr + dirtyCardMaxOffset)
             let freePtrAddr = ctxAddr + allocPtrOffset
+            // The mutator's frontier in the space being evacuated (JS_GC_POISON).
+            let fromSpaceUsedEnd = load64i freePtrAddr
             store64i freePtrAddr (youngToBase + 8L) |> ignore
             store64i (ctxAddr + youngFromBaseOffset) youngToBase |> ignore
             store64i (ctxAddr + youngToBaseOffset) youngFromBase |> ignore
@@ -2874,7 +2900,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 else 0L
                             if newAbsPtr = 0L then oldVal
                             else
+                                // Eight bytes at a time (object sizes are 8-aligned; the
+                                // byte loop handles a size that is not).
                                 let mutable i = 0L
+                                while i + 8L <= objSize do
+                                    store64i (newAbsPtr + i) (load64i (absPtr + i)) |> ignore
+                                    i <- i + 8L
                                 while i < objSize do
                                     store8i (newAbsPtr + i) (load8i (absPtr + i)) |> ignore
                                     i <- i + 1L
@@ -3270,6 +3301,13 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let freePtr = load64i freePtrAddr
             store64i freePtrAddr freePtr |> ignore
             store64i (ctxAddr + allocPtrOffset) freePtr |> ignore
+            // JS_GC_POISON: nothing may refer to the evacuated space any more.
+            if load64i gcPoisonAddr <> 0L then
+                let poisonEnd = if fromSpaceUsedEnd < youngFromEnd then fromSpaceUsedEnd else youngFromEnd
+                let mutable poisonAt = youngFromBase + 8L
+                while poisonAt + 8L <= poisonEnd do
+                    store64i poisonAt 0xFFFFFFF8FFFFFFF8L |> ignore
+                    poisonAt <- poisonAt + 8L
             // JS_GC_STRESS: the next collection is `stress` bytes of allocation away.
             let stress = load64i gcStressAddr
             if stress > 0L && freePtr + stress - 1L < youngToEnd then

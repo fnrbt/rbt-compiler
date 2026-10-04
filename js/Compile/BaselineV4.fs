@@ -2933,6 +2933,29 @@ let private emitRootedRawBuiltinCall (buf: CodeBuffer) consumedBytes argCount bu
     if preserveFourthArg then
         buf.Emit(X64.pop Reg.R15)
 
+/// Does a call of this runtime builtin have to run under a root frame?
+///
+/// A builtin can collect unless the registry says otherwise (BuiltinCallEffect:
+/// NoSafepoint is what a builtin defined in the no-GC mode gets, and QuoteLang
+/// rejects allocation in that mode). When it collects, everything this frame owns
+/// - eval stack, env, rooted locals - moves, so the call must publish them.
+/// The builtin words used to root only a hand-kept list of names
+/// (the arithmetic slow paths and the push words); `a ** b`, `x >>> 0`, `a < b`
+/// with a valueOf, and every `EBuiltinCall` ran unrooted.
+///
+/// The three names below are the hot operator helpers, kept raw: they compare or
+/// test their operands and return an immediate or a canonical string - no
+/// allocation, no call-out.
+let private builtinCallNeedsRootFrame (name: string) =
+    match name with
+    | "js_not"
+    | "strictEqual"
+    | "js_typeof" -> false
+    | _ ->
+        match Js.Runtime.BuiltinRegistry.tryGet name with
+        | Some b -> b.Mode <> Some Js.QuoteLang.Compile.LowLevelNoGc
+        | None -> true
+
 let private emitInvokeAccessorGetterIfNeeded (buf: CodeBuffer) consumedBytes =
     buf.Emit(X64.cmpImm32 Reg.RAX 0x7)
     buf.Emit(X64.jneRel32 0)
@@ -6553,17 +6576,8 @@ let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(X64.movImm64 Reg.RDX 7UL)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    // SysV alignment pad before 4-push pattern; see compileNamedReadICWord.
-    buf.Emit(X64.subImm32 Reg.RSP 8)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf "obj_set_by_val"
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 24)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
+    // obj_set_by_val can collect (dynamic-map and shape changes): root the frame.
+    emitRootedRawBuiltinCall buf 16 3 "obj_set_by_val"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsTrue))
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -6750,13 +6764,8 @@ let private compilePropertyReadWord (jit: JitCompiler) =
     let genericGetPos = buf.Position
     for p in genericGetPatches do patchRel32 buf p genericGetPos
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf "obj_get_by_val"
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 16)
-    buf.Emit(X64.pop Reg.R13)
+    // obj_get_by_val can collect (a character string, a number-to-string key): root the frame.
+    emitRootedRawBuiltinCall buf 16 2 "obj_get_by_val"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitInvokeAccessorGetterIfNeeded buf 16
 
@@ -6831,13 +6840,8 @@ let private compileMethodValueReadWord (jit: JitCompiler) =
     let genericMethodGetPos = buf.Position
     for p in genericMethodGetPatches do patchRel32 buf p genericMethodGetPos
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf "obj_get_by_val"
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 16)
-    buf.Emit(X64.pop Reg.R13)
+    // obj_get_by_val can collect (a character string, a number-to-string key): root the frame.
+    emitRootedRawBuiltinCall buf 0 2 "obj_get_by_val"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     emitInvokeAccessorGetterIfNeeded buf 0
 
@@ -7022,17 +7026,11 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     let genericSetPos = buf.Position
     for p in genericSetPatches do patchRel32 buf p genericSetPos
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.subImm32 Reg.RSP 8)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RDX)
-    buf.Emit(X64.push Reg.RSI)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf "obj_set_by_val"
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(movRegMemDisp8 Reg.RAX Reg.RSP 16y)
-    buf.Emit(X64.addImm32 Reg.RSP 24)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
+    // obj_set_by_val can collect (array growth, a new property): root the frame.
+    // The expression's value is the assigned value, read back from its eval-stack
+    // slot (a root, so current) rather than from the pushed argument.
+    emitRootedRawBuiltinCall buf 24 3 "obj_set_by_val"
+    buf.Emit(movRegMemDisp8 Reg.RAX Reg.R13 16y)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -7625,10 +7623,9 @@ let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    match builtinName with
-    | "to_number_runtime" ->
+    if builtinCallNeedsRootFrame builtinName then
         emitRootedRawBuiltinCall buf 8 1 builtinName
-    | _ ->
+    else
         buf.Emit(X64.subImm32 Reg.RSP 8)
         buf.Emit(X64.push Reg.R13)
         buf.Emit(X64.push Reg.RDI)
@@ -7646,10 +7643,13 @@ let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
 let private compileNullaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     let buf = CodeBuffer()
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.push Reg.R13)
-    emitRawCall buf builtinName
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.pop Reg.R13)
+    if builtinCallNeedsRootFrame builtinName then
+        emitRootedRawBuiltinCall buf 0 0 builtinName
+    else
+        buf.Emit(X64.push Reg.R13)
+        emitRawCall buf builtinName
+        buf.Emit(X64.truncate32 Reg.RAX)
+        buf.Emit(X64.pop Reg.R13)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -7666,17 +7666,9 @@ let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (i
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    match builtinName with
-    | "js_sub_slow_runtime"
-    | "js_mul_slow_runtime"
-    | "js_div_slow_runtime"
-    | "js_mod_slow_runtime"
-    | "array_spread_append"
-    | "iter_take"
-    | "method_arr_push"
-    | "arr_push" ->
+    if builtinCallNeedsRootFrame builtinName then
         emitRootedRawBuiltinCall buf 16 2 builtinName
-    | _ ->
+    else
         buf.Emit(X64.push Reg.R13)
         buf.Emit(X64.push Reg.RSI)
         buf.Emit(X64.push Reg.RDI)
@@ -7706,10 +7698,9 @@ let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: strin
     else
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    match builtinName with
-    | "to_number_runtime" ->
+    if builtinCallNeedsRootFrame builtinName then
         emitRootedRawBuiltinCall buf 0 1 builtinName
-    | _ ->
+    else
         buf.Emit(X64.subImm32 Reg.RSP 8)
         buf.Emit(X64.push Reg.R13)
         buf.Emit(X64.push Reg.RDI)
@@ -7754,17 +7745,9 @@ let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: stri
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -16y)
 
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    match builtinName with
-    | "js_sub_slow_runtime"
-    | "js_mul_slow_runtime"
-    | "js_div_slow_runtime"
-    | "js_mod_slow_runtime"
-    | "array_spread_append"
-    | "iter_take"
-    | "method_arr_push"
-    | "arr_push" ->
+    if builtinCallNeedsRootFrame builtinName then
         emitRootedRawBuiltinCall buf 0 2 builtinName
-    | _ ->
+    else
         buf.Emit(X64.push Reg.R13)
         buf.Emit(X64.push Reg.RSI)
         buf.Emit(X64.push Reg.RDI)
@@ -7915,14 +7898,8 @@ let private compilePushNumberWord (jit: JitCompiler) =
     buf.Emit(X64.addImm32 Reg.R10 8)
     buf.Emit(X64.push Reg.R10)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    buf.Emit(X64.subImm32 Reg.RSP 8)
-    buf.Emit(X64.push Reg.R13)
-    buf.Emit(X64.push Reg.RDI)
-    emitRawCall buf "num_from_f64_bits"
-    buf.Emit(X64.truncate32 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
-    buf.Emit(X64.pop Reg.R13)
-    buf.Emit(X64.addImm32 Reg.RSP 8)
+    // num_from_f64_bits allocates a heap number, so it can collect: root the frame.
+    emitRootedRawBuiltinCall buf 0 1 "num_from_f64_bits"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -8340,13 +8317,9 @@ let private compileBinaryBuiltinWordWithFastPath
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    match builtinName with
-    | "js_sub_slow_runtime"
-    | "js_mul_slow_runtime"
-    | "js_div_slow_runtime"
-    | "js_mod_slow_runtime" ->
+    if builtinCallNeedsRootFrame builtinName then
         emitRootedRawBuiltinCall buf 16 2 builtinName
-    | _ ->
+    else
         buf.Emit(X64.push Reg.R13)
         buf.Emit(X64.push Reg.RSI)
         buf.Emit(X64.push Reg.RDI)
@@ -8413,13 +8386,9 @@ let private compileBinaryBuiltinCachedWordWithFastPath
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -16y)
         buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 -8y)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
-    match builtinName with
-    | "js_sub_slow_runtime"
-    | "js_mul_slow_runtime"
-    | "js_div_slow_runtime"
-    | "js_mod_slow_runtime" ->
+    if builtinCallNeedsRootFrame builtinName then
         emitRootedRawBuiltinCall buf 0 2 builtinName
-    | _ ->
+    else
         buf.Emit(X64.push Reg.R13)
         buf.Emit(X64.push Reg.RSI)
         buf.Emit(X64.push Reg.RDI)

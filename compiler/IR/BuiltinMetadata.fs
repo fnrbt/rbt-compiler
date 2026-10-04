@@ -1461,7 +1461,8 @@ let builtinRootArgMask (name: string) (argCount: int) =
 
     let tryKnownMask () =
         match name with
-        | "heap_abs_from_ref" ->
+        | "heap_abs_from_ref"
+        | "gc_ref_to_addr" ->
             Some(only [0])
         | "allocNumber"
         | "allocString"
@@ -1633,6 +1634,9 @@ let builtinRootArgMask (name: string) (argCount: int) =
 let resultRootKind (name: string) =
     match name with
     | "heap_ref_from_abs_ptr" -> ResultIsRoot
+    // The reference half of an address carried across a safepoint
+    // (LowCodeGen rematerializeAddressesAcrossSafepoints).
+    | "gc_addr_to_ref" -> ResultIsRoot
     | "dom_weak_get" -> ResultIsRoot
 
     // Builtins in this group return raw integers, Smis, tags, lengths,
@@ -1644,6 +1648,7 @@ let resultRootKind (name: string) =
     | "HeapBase"
     | "CtxPtr"
     | "MemCopy"
+    | "gc_ref_to_addr"
     | "heap_abs_from_ref" -> ResultIsNonRoot
     | _ when Set.contains name knownNonRootDomResultBuiltinNames -> ResultIsNonRoot
     | _ when isFSharpStaticStringPairSetContainsName name -> ResultIsNonRoot
