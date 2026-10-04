@@ -287,7 +287,26 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 finish <- finish - 1L
             sliceByLength str 0L finish
 
+        /// startsWith / endsWith / includes reject a search value for which IsRegExp is
+        /// true (`@@match` decides when it is defined, otherwise being a RegExp does).
+        /// A string argument - the usual case - is answered by the one kind test.
+        and rejectRegExpSearch (search: JsHeap.Value) (message: JsHeap.Value) =
+            let kind = JsHeap.kind search
+            let regex = isRegex search
+            if regex || kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_ || kind = JsHeap.ValueKind.array then
+                let matchSymbol = intrinsic JsHeap.IteratorIntrinsic.matchSymbol
+                let matcher =
+                    if isUndefined matchSymbol then JsHeap.undefined() else JsHeap.getByValue search matchSymbol
+                if (if isUndefined matcher then regex else truthy matcher) then
+                    JsHeap.throwValue (typeError message)
+                else
+                    JsHeap.undefined()
+            else
+                JsHeap.undefined()
+
         and stringStartsWith (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (positionArg: JsHeap.Value) =
+            if JsHeap.kind searchArg <> JsHeap.ValueKind.string then
+                rejectRegExpSearch searchArg (JsHeap.stringLiteral "First argument to String.prototype.startsWith must not be a regular expression") |> ignore
             let str = stringOf thisArg
             let needle = stringOf searchArg
             let len = JsHeap.stringLength str
@@ -296,6 +315,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.bool (start + needleLen <= len && equalAt str needle start)
 
         and stringEndsWith (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (lengthArg: JsHeap.Value) =
+            if JsHeap.kind searchArg <> JsHeap.ValueKind.string then
+                rejectRegExpSearch searchArg (JsHeap.stringLiteral "First argument to String.prototype.endsWith must not be a regular expression") |> ignore
             let str = stringOf thisArg
             let needle = stringOf searchArg
             let len = JsHeap.stringLength str
@@ -305,6 +326,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.bool (start >= 0L && equalAt str needle start)
 
         and stringIncludes (thisArg: JsHeap.Value) (searchArg: JsHeap.Value) (positionArg: JsHeap.Value) =
+            if JsHeap.kind searchArg <> JsHeap.ValueKind.string then
+                rejectRegExpSearch searchArg (JsHeap.stringLiteral "First argument to String.prototype.includes must not be a regular expression") |> ignore
             let str = stringOf thisArg
             let needle = stringOf searchArg
             let len = JsHeap.stringLength str

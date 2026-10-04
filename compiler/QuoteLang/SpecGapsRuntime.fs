@@ -411,10 +411,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
         let matchSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "match")
         let speciesSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "species")
         let spreadableSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "isConcatSpreadable")
-        let originalStartsWith = JsHeap.get stringProto (JsHeap.nameLiteral "startsWith")
-        let originalEndsWith = JsHeap.get stringProto (JsHeap.nameLiteral "endsWith")
-        let originalIncludes = JsHeap.get stringProto (JsHeap.nameLiteral "includes")
-        let originalConcat = JsHeap.get arrayProto (JsHeap.nameLiteral "concat")
         let originalArrayFrom = JsHeap.get arrayCtor (JsHeap.nameLiteral "from")
         let originalAssign = JsHeap.get objectCtor (JsHeap.nameLiteral "assign")
         let originalPropertyIsEnumerable =
@@ -435,37 +431,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 let isNaN = (bits &&& expMask) = expMask && (bits &&& 4503599627370495L) <> 0L
                 (bits &&& 9223372036854775807L) <> 0L && not isNaN
             else true
-
-        /// IsRegExp: `@@match` decides when it is defined, otherwise being a RegExp does.
-        and isRegExpArgument (value: JsHeap.Value) =
-            let regex = JsHeap.isRegex value = JsHeap.bool true
-            if regex || isObjectLike value then
-                let matcher = JsHeap.getByValue value matchSymbol
-                if isUndefined matcher then regex else truthyValue matcher
-            else
-                false
-
-        and rejectRegExp (search: JsHeap.Value) (message: JsHeap.Value) =
-            // A string argument (the usual case) is never a RegExp.
-            if JsHeap.kind search <> JsHeap.ValueKind.string && isRegExpArgument search then
-                JsHeap.throwValue (typeError message)
-            else
-                JsHeap.undefined()
-
-        and stringStartsWith (thisArg: JsHeap.Value) (search: JsHeap.Value) (position: JsHeap.Value) =
-            rejectRegExp search (JsHeap.stringLiteral "First argument to String.prototype.startsWith must not be a regular expression") |> ignore
-            if JsArgs.count (JsArgs.current()) > 1L then JsHeap.call2 originalStartsWith thisArg search position
-            else JsHeap.call1 originalStartsWith thisArg search
-
-        and stringEndsWith (thisArg: JsHeap.Value) (search: JsHeap.Value) (position: JsHeap.Value) =
-            rejectRegExp search (JsHeap.stringLiteral "First argument to String.prototype.endsWith must not be a regular expression") |> ignore
-            if JsArgs.count (JsArgs.current()) > 1L && not (isUndefined position) then JsHeap.call2 originalEndsWith thisArg search position
-            else JsHeap.call1 originalEndsWith thisArg search
-
-        and stringIncludes (thisArg: JsHeap.Value) (search: JsHeap.Value) (position: JsHeap.Value) =
-            rejectRegExp search (JsHeap.stringLiteral "First argument to String.prototype.includes must not be a regular expression") |> ignore
-            if JsArgs.count (JsArgs.current()) > 1L then JsHeap.call2 originalIncludes thisArg search position
-            else JsHeap.call1 originalIncludes thisArg search
 
         /// `new C(length)` through Reflect.construct.
         and constructWithLength (ctor: JsHeap.Value) (length: int64) =
@@ -494,10 +459,6 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 result
 
         // ---- Array.prototype.concat: @@isConcatSpreadable and @@species ----
-
-        /// An argument with its own idea of spreadability (the property is defined).
-        and hasSpreadableOverride (value: JsHeap.Value) =
-            isObjectLike value && not (isUndefined (JsHeap.getByValue value spreadableSymbol))
 
         and isConcatSpreadable (value: JsHeap.Value) =
             if isObjectLike value then
@@ -547,42 +508,22 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 JsHeap.setByValue target (JsHeap.int next) item |> ignore
                 next + 1L
 
+        /// The generic Array.prototype.concat (IsConcatSpreadable, ArraySpeciesCreate):
+        /// what the native in ArrayRuntime calls when its fast test declines.
         and arrayConcat (thisArg: JsHeap.Value) (_first: JsHeap.Value) =
             let args = JsArgs.current()
             let count = JsArgs.count args
-            // The native handles an Array receiver whose species is Array and arguments
-            // that leave spreadability to their type.
-            let mutable plain =
-                JsHeap.kind thisArg = JsHeap.ValueKind.array
-                && JsHeap.get thisArg (JsHeap.nameLiteral "constructor") = arrayCtor
-                && not (hasSpreadableOverride thisArg)
-            let mutable i = 0L
-            while plain && i < count do
-                if hasSpreadableOverride (JsArgs.at args i) then
-                    plain <- false
-                i <- i + 1L
-            if plain then
-                if count = 0L then JsHeap.call0 originalConcat thisArg
-                elif count = 1L then JsHeap.call1 originalConcat thisArg (JsArgs.at args 0L)
-                elif count = 2L then JsHeap.call2 originalConcat thisArg (JsArgs.at args 0L) (JsArgs.at args 1L)
-                else
-                    let list = JsHeap.newArray 0L
-                    let mutable j = 0L
-                    while j < count do
-                        JsHeap.arrayPush list (JsArgs.at args j) |> ignore
-                        j <- j + 1L
-                    JsHeap.call originalConcat thisArg list
-            else
-                let source = requireObjectCoercible thisArg
-                let target = concatTarget source
-                let mutable next = concatAppend target 0L source
-                let mutable j = 0L
-                while j < count do
-                    next <- concatAppend target next (JsArgs.at args j)
-                    j <- j + 1L
-                if JsHeap.kind target <> JsHeap.ValueKind.array then
-                    JsHeap.set target (JsHeap.nameLiteral "length") (JsHeap.int next) |> ignore
-                target
+            let source = requireObjectCoercible thisArg
+            let target = concatTarget source
+            let mutable next = concatAppend target 0L source
+            let mutable j = 0L
+            while j < count do
+                next <- concatAppend target next (JsArgs.at args j)
+                j <- j + 1L
+            // Trailing holes of the last operand, and a target that is not an array.
+            if JsHeap.kind target <> JsHeap.ValueKind.array || JsHeap.arrayLength target <> next then
+                JsHeap.set target (JsHeap.nameLiteral "length") (JsHeap.int next) |> ignore
+            target
 
         // ---- Object.assign: symbol keys, and enumerability checked when a key is copied ----
 
@@ -593,10 +534,15 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                 JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot convert undefined or null to object"))
             else
                 let receiver = if isObjectLike target then target else JsHeap.call1 objectCtor (JsHeap.undefined()) target
+                let targetPlain = JsHeap.objectAssignTargetPlainFast receiver
                 let mutable i = 1L
                 while i < count do
                     let source = JsArgs.at args i
-                    if isObjectLike source then
+                    // The usual pair - ordinary objects, nothing that runs page code,
+                    // no symbol key - is the native copy (a few loads decide).
+                    if targetPlain && JsHeap.objectAssignSourcePlainFast source then
+                        JsHeap.objectAssignNative receiver source |> ignore
+                    elif isObjectLike source then
                         let keys = JsHeap.ownEnumerableStringKeys source
                         let keyCount = JsHeap.arrayLength keys
                         let mutable k = 0L
@@ -800,24 +746,22 @@ let specGapsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
                 out
 
-        if JsHeap.kind originalStartsWith = JsHeap.ValueKind.function_ then
-            defineMethodByValue stringProto (JsHeap.nameLiteral "startsWith") (JsHeap.stringLiteral "startsWith")
-                (JsHeap.functionValue stringStartsWith (JsHeap.nameLiteral "startsWith"))
-        if JsHeap.kind originalEndsWith = JsHeap.ValueKind.function_ then
-            defineMethodByValue stringProto (JsHeap.nameLiteral "endsWith") (JsHeap.stringLiteral "endsWith")
-                (JsHeap.functionValue stringEndsWith (JsHeap.nameLiteral "endsWith"))
-        if JsHeap.kind originalIncludes = JsHeap.ValueKind.function_ then
-            defineMethodByValue stringProto (JsHeap.nameLiteral "includes") (JsHeap.stringLiteral "includes")
-                (JsHeap.functionValue stringIncludes (JsHeap.nameLiteral "includes"))
         if JsHeap.kind originalReflectConstruct = JsHeap.ValueKind.function_ then
             defineMethodByValue arrayCtor (JsHeap.nameLiteral "of") (JsHeap.stringLiteral "of")
                 (JsHeap.functionValue arrayOf (JsHeap.nameLiteral "of"))
             if isObjectLike mapProto then
                 defineMethodByValue mapCtor (JsHeap.nameLiteral "groupBy") (JsHeap.stringLiteral "groupBy")
                     (JsHeap.functionValue mapGroupBy (JsHeap.nameLiteral "groupBy"))
-            if JsHeap.kind originalConcat = JsHeap.ValueKind.function_ then
-                defineMethodByValue arrayProto (JsHeap.nameLiteral "concat") (JsHeap.stringLiteral "concat")
-                    (JsHeap.functionValue arrayConcat (JsHeap.nameLiteral "concat"))
+            // Array.prototype.concat stays the native (ArrayRuntime); what its fast test
+            // declines comes here. The symbols and the Array constructor it and the
+            // string search methods compare against are published the same way.
+            let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            if JsHeap.kind intrinsics = JsHeap.ValueKind.array then
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.matchSymbol matchSymbol |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.isConcatSpreadableSymbol spreadableSymbol |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.arrayConstructor arrayCtor |> ignore
+                JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.concatGeneric
+                    (JsHeap.functionValue arrayConcat (JsHeap.nameLiteral "concat")) |> ignore
         if JsHeap.kind originalAssign = JsHeap.ValueKind.function_ then
             defineMethodByValue objectCtor (JsHeap.nameLiteral "assign") (JsHeap.stringLiteral "assign")
                 (JsHeap.functionValue objectAssign (JsHeap.nameLiteral "assign"))

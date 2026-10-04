@@ -629,16 +629,44 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             setLength thisArg (len - deleteCount + insertCount)
             removed
 
+        /// Array.prototype.concat. The copy below is the whole of it when every operand
+        /// is either a primitive or an array that certainly spreads and certainly selects
+        /// the Array constructor (`JsHeap.arrayConcatPristineFast`: a few loads, no
+        /// lookup). Anything else - an object or function operand, an array with
+        /// expando properties, a prototype that mentions @@isConcatSpreadable, a replaced
+        /// `Array.prototype.constructor` - goes to the generic algorithm
+        /// (IsConcatSpreadable and ArraySpeciesCreate), which another runtime module
+        /// registers as IteratorIntrinsic.concatGeneric.
         and arrayConcat (thisArg: JsHeap.Value) =
             let args = JsArgs.current()
             let argc = JsArgs.count args
-            let result = JsHeap.newArray 0L
-            appendConcatArrayOrValue result thisArg |> ignore
-            let mutable i = 0L
-            while i < argc do
-                appendConcatArrayOrValue result (JsArgs.at args i) |> ignore
-                i <- i + 1L
-            result
+            let mutable plain = JsHeap.arrayConcatPristineFast thisArg
+            let mutable p = 0L
+            while plain && p < argc do
+                let arg = JsArgs.at args p
+                let kind = JsHeap.kind arg
+                if kind = JsHeap.ValueKind.array then
+                    if not (JsHeap.arrayConcatPristineFast arg) then plain <- false
+                elif kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_ then
+                    plain <- false
+                p <- p + 1L
+            let generic =
+                if plain then JsHeap.undefined() else intrinsic JsHeap.IteratorIntrinsic.concatGeneric
+            if JsHeap.kind generic = JsHeap.ValueKind.function_ then
+                let list = JsHeap.newArray 0L
+                let mutable j = 0L
+                while j < argc do
+                    JsHeap.arrayPush list (JsArgs.at args j) |> ignore
+                    j <- j + 1L
+                JsHeap.call generic thisArg list
+            else
+                let result = JsHeap.newArray 0L
+                appendConcatArrayOrValue result thisArg |> ignore
+                let mutable i = 0L
+                while i < argc do
+                    appendConcatArrayOrValue result (JsArgs.at args i) |> ignore
+                    i <- i + 1L
+                result
 
         and arrayReduce (thisArg: JsHeap.Value) (callback: JsHeap.Value) (initialValue: JsHeap.Value) =
             let len = lengthOf thisArg

@@ -2702,6 +2702,25 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (valueImp, _, env') = compileExpr env valueExpr
         (HL.RuntimeCall(HL.Load(W64, intLit Js.QuoteLang.JsHeap.arrayIterPristineCellAddress), [valueImp]), TInt64, env')
 
+    // The same for `array_concat_pristine` (JsHeap.arrayConcatPristineCellAddress).
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayConcatPristineFast" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.RuntimeCall(HL.Load(W64, intLit Js.QuoteLang.JsHeap.arrayConcatPristineCellAddress), [valueImp]), TInt64, env')
+
+    // The same for `obj_assign_target_plain` / `obj_assign_source_plain`.
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "objectAssignTargetPlainFast" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.RuntimeCall(HL.Load(W64, intLit Js.QuoteLang.JsHeap.objectAssignTargetPlainCellAddress), [valueImp]), TInt64, env')
+
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "objectAssignSourcePlainFast" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.RuntimeCall(HL.Load(W64, intLit Js.QuoteLang.JsHeap.objectAssignSourcePlainCellAddress), [valueImp]), TInt64, env')
+
+    | Call(None, mi, [targetExpr; sourceExpr]) when isModuleCall "JsHeap" mi && mi.Name = "objectAssignNative" ->
+        let (targetImp, _, envA) = compileExpr env targetExpr
+        let (sourceImp, _, envB) = compileExpr envA sourceExpr
+        (jsBuiltin "js_object_assign" [targetImp; sourceImp], TInt64, envB)
+
     // An indirect call through a fixed native cell (after JsHeap.fnMetaCellAddress) to `fn_meta_set`.
     | Call(None, mi, [tripleExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionMetaSet" ->
         let (tripleImp, _, envA) = compileExpr env tripleExpr

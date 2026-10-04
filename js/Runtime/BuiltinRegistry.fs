@@ -135,13 +135,25 @@ let regexCompileTraceFailedCountAddr = regexCompileTraceCounterAddr regexCompile
 /// (shapeId, slotIndex) for Array.prototype's @@iterator and for
 /// %ArrayIteratorPrototype%'s `next`.
 let private arrayIterPristineBuf =
-    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.arrayIterPristineCellAddress (8 * 8)
+    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.arrayIterPristineCellAddress (16 * 8)
 let private arrayIterPristineCacheAddr = int64 arrayIterPristineBuf + 8L
+/// Cell 5: code address of `array_concat_pristine`; cells 6..9 its inline cache:
+/// (Array.prototype shape id, slot of its `constructor` or -1), (Object.prototype shape
+/// id, 1 when it has no property keyed by Symbol.isConcatSpreadable).
+let private arrayConcatPristineCacheAddr = int64 arrayIterPristineBuf + 48L
+/// Cells 10 and 14: code addresses of `obj_assign_target_plain` and
+/// `obj_assign_source_plain`; cells 11..13 their inline cache: the shape ids last found
+/// plain for a target, a source and Object.prototype.
+let private objectAssignPlainCacheAddr = int64 arrayIterPristineBuf + 88L
 
 /// Forget the cached shapes. Shape ids are only meaningful within one world: they
 /// restart after an engine reset and each tab has its own shape table.
 let resetArrayIterPristineCache () =
     for cell in 1 .. 4 do
+        Marshal.WriteInt64(arrayIterPristineBuf + nativeint (cell * 8), -1L)
+    for cell in 6 .. 9 do
+        Marshal.WriteInt64(arrayIterPristineBuf + nativeint (cell * 8), -1L)
+    for cell in 11 .. 13 do
         Marshal.WriteInt64(arrayIterPristineBuf + nativeint (cell * 8), -1L)
 
 do resetArrayIterPristineCache()
@@ -8539,6 +8551,245 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             result
         @>
 
+        // array_concat_pristine: 1 when Array.prototype.concat can treat `value` as a plain
+        // array without looking anything up: (a) a tag-4 array with no expando companion
+        // (no own `constructor`, no own @@isConcatSpreadable; an array's prototype is
+        // always Array.prototype), (b) Array.prototype has an own shape DATA property
+        // `constructor` holding the engine's Array and no property keyed by
+        // Symbol.isConcatSpreadable, (c) nor has Object.prototype, which is still what
+        // Array.prototype inherits from. A property keyed by a heap symbol is either a
+        // shape property named "@@s<id>" or an entry of the object's dynamic map: a
+        // prototype with a dynamic map answers 0, and the shape properties are scanned
+        // once per shape id (inline cache; a define / delete / attribute change gives
+        // another shape id). 0 = "do not know": the caller takes the generic path.
+        let concatCacheAddr = arrayConcatPristineCacheAddr
+        let concatConstructorHash = hashPropertyName "constructor"
+        let concatIntrinsicsOffset = pristineHeapSlot Js.QuoteLang.JsHeap.RuntimeContextSlot.iteratorIntrinsics
+        let concatSpreadableIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.isConcatSpreadableSymbol
+        let concatArrayCtorIndex = Js.QuoteLang.JsHeap.IteratorIntrinsic.arrayConstructor
+        define "array_concat_pristine" <@ fun (value: Val) ->
+            // The raw SlotIndex word of the own shape property with this name hash, or -1.
+            let shapeProperty (shapeId: int64) (nameHash: int64) =
+                let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                let mutable blk = descAddr
+                let mutable bj = 0L
+                let mutable pi = 0L
+                let mutable found = -1L
+                while pi < propCount do
+                    if bj >= maxPB2 then
+                        blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                        bj <- 0L
+                    let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                    if load64i(pd + descNameHashOffset2) = nameHash then
+                        found <- (int64 (load32i(pd + descSlotIndexOffset2))) &&& 0xFFFFFFFFL
+                        pi <- propCount
+                    else
+                        bj <- bj + 1L
+                        pi <- pi + 1L
+                found
+            let mutable result = 0L
+            if (value &&& 7) = 0 && value <> 0 then
+                let mutable absArr = toAbsolute value
+                let mutable arrTag = load8i absArr
+                while arrTag = 7L do
+                    absArr <- toAbsolute (load32i(absArr + 4L))
+                    arrTag <- load8i absArr
+                if arrTag = 4L then
+                    let packed = int64 (load32i absArr)
+                    let companion =
+                        if ((packed >>> 16) &&& 0xFFFFL) = 0xFFFFL then int64 (load32i(absArr + largeArrayMapRefOffset))
+                        else int64 (load32i(absArr + 4L))
+                    if companion = 0L || (companion &&& 7L) <> 0L then
+                        let ctx = contextBase()
+                        let arrayProto = int32 (load64i(ctx + arrayProtoOffset2))
+                        let objectProto = int32 (load64i(ctx + objectProtoOffset2))
+                        let intrinsics = int32 (load64i(ctx + concatIntrinsicsOffset))
+                        if (arrayProto &&& 7) = 0 && arrayProto <> 0 && (objectProto &&& 7) = 0 && objectProto <> 0
+                           && (intrinsics &&& 7) = 0 && intrinsics <> 0 then
+                            let absAP = toAbsolute arrayProto
+                            let absOP = toAbsolute objectProto
+                            let absIntr = toAbsolute intrinsics
+                            if load8i absAP = 2L && load8i absOP = 2L && load8i absIntr = 4L
+                               && Arr.length absIntr > concatArrayCtorIndex then
+                                let apHdr = JsObject.header absAP
+                                let opHdr = JsObject.header absOP
+                                let apMap = int64 ((JsObject.dynMapSlot apHdr .*-> fun s -> s.Value) |> deref)
+                                let opMap = int64 ((JsObject.dynMapSlot opHdr .*-> fun s -> s.Value) |> deref)
+                                if apMap = 0L && opMap = 0L then
+                                    let apShape = int64 (load32i(absAP + 4L))
+                                    let opShape = int64 (load32i(absOP + 4L))
+                                    if load64i concatCacheAddr <> apShape || load64i (concatCacheAddr + 16L) <> opShape then
+                                        // The name hash of "@@s<id>" for Symbol.isConcatSpreadable
+                                        // (no such symbol yet: nothing can be keyed by it).
+                                        let symbol = Arr.get absIntr concatSpreadableIndex
+                                        let mutable keyHash = 0L
+                                        let mutable haveKey = 0L
+                                        if (symbol &&& 7) = 0 && symbol <> 0 && load8i (toAbsolute symbol) = 5L then
+                                            let id = (int64 (load32i (toAbsolute (load32i (toAbsolute symbol + 8L)) + 64L))) >>> 3
+                                            let mutable h = ~~~0x340d631b7bdddcdaL
+                                            h <- (h ^^^ 0x40L) * 0x100000001b3L
+                                            h <- (h ^^^ 0x40L) * 0x100000001b3L
+                                            h <- (h ^^^ 0x73L) * 0x100000001b3L
+                                            let mutable div = 1L
+                                            while id / div >= 10L do
+                                                div <- div * 10L
+                                            while div > 0L do
+                                                h <- (h ^^^ ((id / div) % 10L + 48L)) * 0x100000001b3L
+                                                div <- div / 10L
+                                            keyHash <- h
+                                            haveKey <- 1L
+                                        let apSpread = if haveKey <> 0L then shapeProperty apShape keyHash else -1L
+                                        let opSpread = if haveKey <> 0L then shapeProperty opShape keyHash else -1L
+                                        let ctorRaw = shapeProperty apShape concatConstructorHash
+                                        // Accessor properties (flag bits 0x18) are never pristine.
+                                        let ctorSlot =
+                                            if apSpread < 0L && ctorRaw >= 0L && ((ctorRaw >>> 16) &&& 0x18L) = 0L then ctorRaw &&& 0xFFFFL
+                                            else -1L
+                                        store64i concatCacheAddr apShape |> ignore
+                                        store64i (concatCacheAddr + 8L) ctorSlot |> ignore
+                                        store64i (concatCacheAddr + 16L) opShape |> ignore
+                                        store64i (concatCacheAddr + 24L) (if opSpread < 0L then 1L else 0L) |> ignore
+                                    let ctorSlot = load64i (concatCacheAddr + 8L)
+                                    if ctorSlot >= 0L && load64i (concatCacheAddr + 24L) = 1L then
+                                        let expected = Arr.get absIntr concatArrayCtorIndex
+                                        let apProps = int64 (JsObject.propsRef apHdr)
+                                        if expected <> 0 && (expected &&& 7) = 0 && apProps <> 0L && (apProps &&& 7L) = 0L then
+                                            let current = ((JsObject.slotPtr apHdr ctorSlot) .*-> fun s -> s.Value) |> deref
+                                            // Array.prototype still inherits from Object.prototype
+                                            // (slot 0 when the shape has a prototype slot).
+                                            let shapeTableBase = load64i(ctx + shapeTableOffset2)
+                                            let apFlags = int64 (load32i(shapeTableBase + (apShape >>> 8) * shapeDescSize2 + flagsFieldOffset2))
+                                            let apProto =
+                                                if (apFlags &&& 1L) <> 0L then ((JsObject.slotPtr apHdr 0L) .*-> fun s -> s.Value) |> deref
+                                                else 0
+                                            if current = expected && (apProto = 0 || apProto = objectProto) then result <- 1L
+            result
+        @>
+
+        // obj_assign_target_plain(target) and obj_assign_source_plain(source): both 1 when
+        // copying the source's own enumerable string-keyed properties with plain stores
+        // (`js_object_assign`) is exactly Object.assign for the pair. The source: an
+        // ordinary object without a dynamic map (computed keys, among them heap-symbol
+        // keys, live there) whose shape has no accessor and no symbol-named ("@@...")
+        // property - so reading it runs no page code and there is no symbol key to copy.
+        // The target: an ordinary object without an accessor in its shape or a flagged
+        // entry in its dynamic map, whose prototype is Object.prototype (or none), and
+        // Object.prototype has no accessor but `__proto__` and no dynamic map - so
+        // storing into it runs no page code, and nothing can change the source while it
+        // is being copied. Each shape is scanned once (three one-entry caches keyed by
+        // shape id). 0 = "do not know". (Two one-argument builtins: runtime quotations
+        // reach them through fixed cells.)
+        let assignCacheAddr = objectAssignPlainCacheAddr
+        let assignProtoNameHash = hashPropertyName "__proto__"
+        let dynMapFlagsOffset = Js.QuoteLang.TypedPtr.Offsets.DynMapFlags
+        define "obj_assign_target_plain" <@ fun (target: Val) ->
+            // mode 0: no accessor; 2: no accessor but __proto__.
+            let shapeIsPlain (shapeId: int64) (mode: int64) =
+                let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                let mutable blk = descAddr
+                let mutable bj = 0L
+                let mutable pi = 0L
+                let mutable ok = 1L
+                while pi < propCount && ok = 1L do
+                    if bj >= maxPB2 then
+                        blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                        bj <- 0L
+                    let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                    let rawSlot = int64 (load32i(pd + descSlotIndexOffset2))
+                    if ((rawSlot >>> 16) &&& 0x18L) <> 0L then
+                        if mode <> 2L || load64i(pd + descNameHashOffset2) <> assignProtoNameHash then ok <- 0L
+                    bj <- bj + 1L
+                    pi <- pi + 1L
+                ok
+            let mutable result = 0L
+            if (target &&& 7) = 0 && target <> 0 then
+                let mutable absT = toAbsolute target
+                while load8i absT = 7L do
+                    absT <- toAbsolute (load32i(absT + 4L))
+                let ctx = contextBase()
+                let objectProto = int32 (load64i(ctx + objectProtoOffset2))
+                if ((int64 (load32i absT)) &&& 0xFFFFL) = 0x4202L
+                   && (objectProto &&& 7) = 0 && objectProto <> 0 && load8i (toAbsolute objectProto) = 2L then
+                    let absOP = toAbsolute objectProto
+                    let tHdr = JsObject.header absT
+                    let opHdr = JsObject.header absOP
+                    let opMap = int64 ((JsObject.dynMapSlot opHdr .*-> fun s -> s.Value) |> deref)
+                    let tMap = int64 ((JsObject.dynMapSlot tHdr .*-> fun s -> s.Value) |> deref)
+                    let tMapPlain =
+                        if tMap = 0L then 1L
+                        elif (tMap &&& 7L) <> 0L then 0L
+                        elif load32i (tMap + heapBase() + dynMapFlagsOffset) = 0 then 1L
+                        else 0L
+                    if opMap = 0L && tMapPlain = 1L then
+                        let tShape = int64 (load32i(absT + 4L))
+                        let opShape = int64 (load32i(absOP + 4L))
+                        let mutable ok = 1L
+                        if load64i assignCacheAddr <> tShape then
+                            if shapeIsPlain tShape 0L = 1L then store64i assignCacheAddr tShape |> ignore
+                            else ok <- 0L
+                        if ok = 1L && load64i (assignCacheAddr + 16L) <> opShape then
+                            if shapeIsPlain opShape 2L = 1L then store64i (assignCacheAddr + 16L) opShape |> ignore
+                            else ok <- 0L
+                        if ok = 1L then
+                            // The target's prototype: slot 0 when its shape has a prototype slot.
+                            let shapeTableBase = load64i(ctx + shapeTableOffset2)
+                            let tFlags = int64 (load32i(shapeTableBase + (tShape >>> 8) * shapeDescSize2 + flagsFieldOffset2))
+                            let tProps = int64 (JsObject.propsRef tHdr)
+                            let tProto =
+                                if (tFlags &&& 1L) <> 0L && tProps <> 0L && (tProps &&& 7L) = 0L then
+                                    ((JsObject.slotPtr tHdr 0L) .*-> fun s -> s.Value) |> deref
+                                else 0
+                            if tProto = 0 || tProto = objectProto then result <- 1L
+            result
+        @>
+
+        define "obj_assign_source_plain" <@ fun (source: Val) ->
+            let mutable result = 0L
+            if (source &&& 7) = 0 && source <> 0 then
+                let mutable absS = toAbsolute source
+                while load8i absS = 7L do
+                    absS <- toAbsolute (load32i(absS + 4L))
+                if ((int64 (load32i absS)) &&& 0xFFFFL) = 0x4202L then
+                    let sHdr = JsObject.header absS
+                    let sMap = int64 ((JsObject.dynMapSlot sHdr .*-> fun s -> s.Value) |> deref)
+                    if sMap = 0L then
+                        let sShape = int64 (load32i(absS + 4L))
+                        if load64i (assignCacheAddr + 8L) = sShape then result <- 1L
+                        else
+                            // No accessor and no "@@" name among the shape's properties.
+                            let shapeTableBase = load64i(contextBase() + shapeTableOffset2)
+                            let descAddr = shapeTableBase + (sShape >>> 8) * shapeDescSize2
+                            let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                            let mutable blk = descAddr
+                            let mutable bj = 0L
+                            let mutable pi = 0L
+                            let mutable ok = 1L
+                            while pi < propCount && ok = 1L do
+                                if bj >= maxPB2 then
+                                    blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                                    bj <- 0L
+                                let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                                let rawSlot = int64 (load32i(pd + descSlotIndexOffset2))
+                                if ((rawSlot >>> 16) &&& 0x18L) <> 0L then ok <- 0L
+                                else
+                                    let nameStr = load32i(pd + descNameStrOffset2)
+                                    if nameStr = 0 || (nameStr &&& 7) <> 0 then ok <- 0L
+                                    else
+                                        let name = toAbsolute nameStr
+                                        if load8i name <> 1L then ok <- 0L
+                                        elif Str.length name >= 2L && Str.get name 0L = 0x40L && Str.get name 1L = 0x40L then ok <- 0L
+                                bj <- bj + 1L
+                                pi <- pi + 1L
+                            if ok = 1L then
+                                store64i (assignCacheAddr + 8L) sShape |> ignore
+                                result <- 1L
+            result
+        @>
+
         // fn_meta(fn, which, key): the intrinsic `name` / `length` / source text of a
         // function object, i.e. what the function has before page code redefines the
         // property on its companion (callers look at the companion first).
@@ -10408,6 +10659,9 @@ let getAddress (name: string) : int64 =
 /// buffer is process-local and runtime quotations call the builtin through the cell.
 let publishArrayIterPristine () =
     Marshal.WriteInt64(arrayIterPristineBuf, getAddress "array_iter_pristine")
+    Marshal.WriteInt64(arrayIterPristineBuf + 40n, getAddress "array_concat_pristine")
+    Marshal.WriteInt64(arrayIterPristineBuf + 80n, getAddress "obj_assign_target_plain")
+    Marshal.WriteInt64(arrayIterPristineBuf + 112n, getAddress "obj_assign_source_plain")
     resetArrayIterPristineCache ()
     Marshal.WriteInt64(fnMetaCellBuf, getAddress "fn_meta")
     Marshal.WriteInt64(fnMetaCellBuf + 8n, getAddress "fn_meta_set")

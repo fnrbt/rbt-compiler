@@ -182,7 +182,18 @@ module IteratorIntrinsic =
     let setIteratorNext = 13L
     let setIteratorStep = 14L
     let arrayIteratorStep = 15L
-    let count = 16L
+    /// Symbol.match and Symbol.isConcatSpreadable (heap symbols; undefined until the
+    /// module that creates them has run).
+    let matchSymbol = 16L
+    let isConcatSpreadableSymbol = 17L
+    /// The Array constructor as installed (what `Array.prototype.constructor` holds
+    /// while nobody replaced it).
+    let arrayConstructor = 18L
+    /// Array.prototype.concat for the cases its fast path declines (a receiver or
+    /// argument with @@isConcatSpreadable in reach, a species constructor): a function
+    /// called with the same receiver and arguments.
+    let concatGeneric = 19L
+    let count = 20L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
@@ -190,6 +201,16 @@ let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 /// snapshot): cell 0 holds the code address of the `array_iter_pristine` builtin, the
 /// cells after it its inline cache. Allocated and published by BuiltinRegistry.
 let arrayIterPristineCellAddress = 0x50010E000000L
+
+/// The cell at + 40 of that buffer holds the code address of `array_concat_pristine`,
+/// the cells after it its inline cache.
+let arrayConcatPristineCellAddress = arrayIterPristineCellAddress + 40L
+
+/// The cells at + 80 and + 112 hold the code addresses of `obj_assign_target_plain` and
+/// `obj_assign_source_plain`, the three cells between them their inline cache (shape
+/// ids last found plain: target, source, Object.prototype).
+let objectAssignTargetPlainCellAddress = arrayIterPristineCellAddress + 80L
+let objectAssignSourcePlainCellAddress = arrayIterPristineCellAddress + 112L
 
 /// Fixed native address of the cell holding the code address of the `fn_meta` builtin
 /// (BuiltinRegistry): a function's intrinsic `name`, `length` and source text. Other
@@ -243,6 +264,23 @@ let functionMetaSet (_triple: Value) : Value = failwith "QuoteLang marker"
 /// holding the engine's function and `%ArrayIteratorPrototype%.next` likewise. False
 /// means "do not know": the caller runs the generic check. Never allocates.
 let arrayIterationPristineFast (_value: Value) : bool = failwith "QuoteLang marker"
+/// True when `value` is an array that Array.prototype.concat certainly spreads and that
+/// certainly selects the Array constructor: no expando companion (so no own
+/// `constructor` or @@isConcatSpreadable), `Array.prototype.constructor` still the
+/// engine's Array, and neither Array.prototype nor Object.prototype has a property keyed
+/// by Symbol.isConcatSpreadable. False means "do not know". Never allocates.
+let arrayConcatPristineFast (_value: Value) : bool = failwith "QuoteLang marker"
+/// Both true: the native own-enumerable-string-keys copy is exactly Object.assign for
+/// this (target, source) pair. The source is an ordinary object with no computed-key
+/// map (where symbol keys live), no accessor and no symbol-named shape property; storing
+/// into the target cannot run page code (an ordinary object with no accessor, whose
+/// prototype is Object.prototype or none, and Object.prototype has no accessor but
+/// `__proto__`). False means "do not know". Neither allocates. (Builtins
+/// `obj_assign_target_plain` / `obj_assign_source_plain`, through fixed cells.)
+let objectAssignTargetPlainFast (_target: Value) : bool = failwith "QuoteLang marker"
+let objectAssignSourcePlainFast (_source: Value) : bool = failwith "QuoteLang marker"
+/// The native copy itself (builtin `js_object_assign`): returns the target.
+let objectAssignNative (_target: Value) (_source: Value) : Value = failwith "QuoteLang marker"
 let runtimeContextSet (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
 
 let call (_fn: Value) (_thisArg: Value) (_argsArray: Value) : Value = failwith "QuoteLang marker"
