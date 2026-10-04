@@ -698,6 +698,67 @@ let initNativeShapeTransitionTable () =
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionEntryCapacity), int64 NativeShapeTransitionEntryCapacity)
     Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.ShapeTransitionCount), 0L)
 
+/// One process-wide native table as part of a runtime image: the used entries and
+/// the non-empty bucket heads as (bucket index, head) pairs.
+type NativeTableImage =
+    { Count: int64
+      Entries: byte[]
+      BucketHeads: int64[] }
+
+/// The native tables heap objects refer to by index: hidden shapes (an object's
+/// hidden storage holds a hidden-shape id), hidden-shape transitions, shape
+/// transitions, dyn-props and the accessor-setter overflow. They live outside the JS
+/// heap, so a runtime image that restores heap bytes must restore them with it: a
+/// cloned world whose tables start empty reads no hidden slot of any image object
+/// (ids at or above the count are "unknown"), and once the page has created as many
+/// hidden shapes of its own, those objects answer with the page's layouts.
+let private nativeSideTables () =
+    [| int ContextOffsets.HiddenShapeCount, nativeHiddenShapeEntries, NativeHiddenShapeEntrySize, 0n, 0
+       int ContextOffsets.HiddenShapeTransitionCount,
+       nativeHiddenShapeEntries + nativeint (int64 NativeHiddenShapeEntryCapacity * int64 NativeHiddenShapeEntrySize),
+       NativeHiddenShapeTransitionEntrySize, nativeHiddenShapeTransitionBuckets, NativeHiddenShapeTransitionBucketCapacity
+       int ContextOffsets.ShapeTransitionCount, nativeShapeTransitionEntries, NativeShapeTransitionEntrySize,
+       nativeShapeTransitionBuckets, NativeShapeTransitionBucketCapacity
+       int ContextOffsets.DynPropCount, nativeDynPropEntries, NativeDynamicPropEntrySize,
+       nativeDynPropBuckets, NativeDynamicPropBucketCapacity
+       int ContextOffsets.AccessorSetterOverflowCount, nativeAccessorSetterOverflowEntries, NativeAccessorSetterOverflowEntrySize,
+       nativeAccessorSetterOverflowBuckets, NativeAccessorSetterOverflowBucketCapacity |]
+
+let captureNativeSideTables () : NativeTableImage[] =
+    nativeSideTables ()
+    |> Array.map (fun (countOffset, entries, entrySize, buckets, bucketCapacity) ->
+        let count = Marshal.ReadInt64(contextPtr + nativeint countOffset)
+        let bytes = Array.zeroCreate<byte> (int (count * int64 entrySize))
+        if bytes.Length > 0 then Marshal.Copy(entries, bytes, 0, bytes.Length)
+        let heads = System.Collections.Generic.List<int64>()
+        // An empty table has no bucket heads (the hidden-shape table's count starts at
+        // 1 for the empty shape and has no buckets at all).
+        if count > 0L && buckets <> 0n then
+            for bucket in 0 .. bucketCapacity - 1 do
+                let head = Marshal.ReadInt64(buckets + nativeint (bucket * 8))
+                if head <> 0L then
+                    heads.Add(int64 bucket)
+                    heads.Add head
+        { Count = count; Entries = bytes; BucketHeads = heads.ToArray() })
+
+/// Restore what `captureNativeSideTables` saved. Call after the init functions,
+/// which empty the buckets and reset the counts.
+let restoreNativeSideTables (tables: NativeTableImage[]) =
+    let layout = nativeSideTables ()
+    if tables.Length <> layout.Length then
+        failwithf "runtime image has %d native tables, this build has %d" tables.Length layout.Length
+    for i in 0 .. layout.Length - 1 do
+        let (countOffset, entries, _, buckets, bucketCapacity) = layout.[i]
+        let table = tables.[i]
+        if table.Entries.Length > 0 then Marshal.Copy(table.Entries, 0, entries, table.Entries.Length)
+        let mutable h = 0
+        while h + 1 < table.BucketHeads.Length do
+            let bucket = table.BucketHeads.[h]
+            if bucket < 0L || bucket >= int64 bucketCapacity then failwithf "runtime image: bucket %d out of range in native table %d" bucket i
+            Marshal.WriteInt64(buckets + nativeint (bucket * 8L), table.BucketHeads.[h + 1])
+            h <- h + 2
+        Marshal.WriteInt64(contextPtr + nativeint countOffset, table.Count)
+
 // Validity cell array for proto IC caching (growable)
 // Cell 0 (byte offset 0) is always 0 (sentinel for "no cell")
 // Real cells start at byte offset 4

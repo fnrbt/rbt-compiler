@@ -325,6 +325,16 @@ let private captureRuntimeImageFromCurrentWorld () =
         Marshal.Copy(imagePermanentBytesBase, imagePermanentBytes, 0, imagePermanentBytesLen)
     let imageContextBytes = Array.zeroCreate<byte> Js.Runtime.Context.ContextSize
     Marshal.Copy(Js.Runtime.Context.contextPtr, imageContextBytes, 0, imageContextBytes.Length)
+    if System.Environment.GetEnvironmentVariable "JS_RUNTIME_IMAGE_STATS" = "1" then
+        let c (off: int64) = Js.Runtime.Context.readCtx64 (int off)
+        eprintfn "[runtime-image] capture: heap=%d bytes shapes=%d hidden-shapes=%d hidden-transitions=%d shape-transitions=%d dyn-props=%d accessor-overflow=%d native-roots=%d"
+            imageHeapBytesLen imageShapeCount
+            (c Js.Runtime.Context.ContextOffsets.HiddenShapeCount)
+            (c Js.Runtime.Context.ContextOffsets.HiddenShapeTransitionCount)
+            (c Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
+            (c Js.Runtime.Context.ContextOffsets.DynPropCount)
+            (c Js.Runtime.Context.ContextOffsets.AccessorSetterOverflowCount)
+            (c Js.Runtime.Context.ContextOffsets.NativeRootCount)
     let imageShapeBytesLen = int (imageShapeCount * int64 Js.Runtime.Context.ShapeDescriptorSize)
     let imageShapeBytes = Array.zeroCreate<byte> imageShapeBytesLen
     if imageShapeBytesLen > 0 then
@@ -344,7 +354,8 @@ let private captureRuntimeImageFromCurrentWorld () =
           PermanentBytesOffset = imagePermanentBytesOffset
           PermanentBytes = imagePermanentBytes
           ShapeBytes = imageShapeBytes
-          ValidityBytes = imageValidityBytes }
+          ValidityBytes = imageValidityBytes
+          NativeTables = Js.Runtime.Context.captureNativeSideTables () }
 
 let private syncCoreGlobalsToGlobalThis () =
     // Global publication is owned by runtime/QuoteLang installers writing
@@ -403,6 +414,10 @@ let private cloneRuntimeImage () =
         Js.Runtime.Context.initNativeShapeTransitionTable()
         Js.Runtime.Builtins.resetNamedShapeFanoutTable()
         rebindRuntimeImageContextFields image
+        // The image's heap objects hold hidden-shape ids, and its shapes have recorded
+        // transitions: the native tables are part of the image. After the rebind,
+        // which initializes (empties) the tables once more.
+        Js.Runtime.Context.restoreNativeSideTables image.NativeTables
         Js.Runtime.Heap.get().MakeAccessibleForTrapMode()
         if image.HeapBytes.Length > 0 then
             let heapBase = Js.Value.Tagged.heapBase + nativeint image.HeapBytesOffset
@@ -431,6 +446,15 @@ let private cloneRuntimeImage () =
 
 let newWorldFromRuntimeImage () =
     cloneRuntimeImage ()
+
+/// Entry counts of the native side tables (hidden shapes, hidden-shape transitions,
+/// shape transitions, dyn-props, accessor-setter overflow): in the runtime image and
+/// in the current world. A world fresh from the image must have the image's.
+let nativeTableCountsForTesting () : string =
+    let world = Js.Runtime.Context.captureNativeSideTables () |> Array.map (fun t -> string t.Count) |> String.concat ","
+    match runtimeImage with
+    | Some image -> sprintf "image=%s world=%s" (image.NativeTables |> Array.map (fun t -> string t.Count) |> String.concat ",") world
+    | None -> sprintf "image=none world=%s" world
 
 let resetForNavigation () =
     newWorldFromRuntimeImage ()

@@ -7224,6 +7224,15 @@ let initHeapState () =
     writeCtx(int ContextOffsets.AllocEnd) (nurseryAllocLimit (heap.FromSpaceBase()) (int64 heap.SpaceSize))
     writeCtx(int ContextOffsets.HeapBase) heapBase
     writeCtx64 (int ContextOffsets.ShapeTableBase) shapeTableBase
+    // A world that is initialized again (resetEngineForTesting) reuses the shape
+    // table from index 0. The collector treats the name of EVERY descriptor slot of
+    // every block below ShapeCount as a root, not only the first PropCount, so a
+    // block must not keep the descriptors of the shape that had its index in the
+    // previous world: their names are heap offsets of that world, and the collector
+    // would "copy" whatever lies at those offsets now and write a forwarding marker
+    // into the middle of a live object. Rewinding ShapeCount always clears the
+    // abandoned blocks (here, cloneRuntimeImage and JsTabContext.ResetForNavigation).
+    clearShapeTableRange 0L (readCtx64 (int ContextOffsets.ShapeCount))
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
     clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()

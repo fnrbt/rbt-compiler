@@ -529,6 +529,12 @@ let private writeRuntimeImage (w: BinaryWriter) (image: Js.Runtime.RuntimeImageD
     writeByteArray w image.PermanentBytes
     writeByteArray w image.ShapeBytes
     writeByteArray w image.ValidityBytes
+    writeU32 w (uint32 image.NativeTables.Length)
+    for table in image.NativeTables do
+        writeI64 w table.Count
+        writeByteArray w table.Entries
+        writeU32 w (uint32 table.BucketHeads.Length)
+        for v in table.BucketHeads do writeI64 w v
 
 let private writeFuncTableSnapshot (w: BinaryWriter) (image: Js.Runtime.FuncTable.Snapshot) =
     writeI32 w image.Count
@@ -657,7 +663,13 @@ let private readRuntimeImage (r: BinaryReader) : Js.Runtime.RuntimeImageData.Ima
       PermanentBytesOffset = readI64 r
       PermanentBytes = readByteArray r
       ShapeBytes = readByteArray r
-      ValidityBytes = readByteArray r }
+      ValidityBytes = readByteArray r
+      NativeTables =
+        Array.init (int (readU32 r)) (fun _ ->
+            let count = readI64 r
+            let entries = readByteArray r
+            let heads = Array.init (int (readU32 r)) (fun _ -> readI64 r)
+            { Js.Runtime.Context.NativeTableImage.Count = count; Entries = entries; BucketHeads = heads }) }
 
 let private readFuncTableSnapshot (r: BinaryReader) : Js.Runtime.FuncTable.Snapshot =
     { Count = int (readI32 r)
