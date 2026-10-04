@@ -920,6 +920,115 @@ let rec private optimizeExprPass expr =
         HL.Try(go body, catches |> List.map (fun (tag, names, handler) -> tag, names, go handler), Option.map go catchAll)
     | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
 
+// ============================================================================
+// Evaluation order of operands
+//
+// F# evaluates the operands of an operator, the arguments of a call and the
+// fields of a constructor left to right. The HighLang -> Core conversion keeps
+// that order only among operands of the same kind: an operand that needs
+// statements (a `let`, an assignment, a sequence, anything with control flow)
+// has those statements emitted BEFORE the node, while an operand that is an
+// expression (a call, a field load) is evaluated AT the node - so in
+//
+//     (int (r.U16()) <<< 8) ||| (let b = data.[p] in p <- p + 1; b)
+//
+// the right operand's read-and-advance ran before the left operand's call, and
+// a big-endian reader assembled its bytes in the wrong order. The second shape
+// is what inlining a small method into an operand position produces.
+//
+// This pass restores the order: wherever an operand needs statements, every
+// operand to its left that is not a literal (or a variable nothing to its right
+// assigns) is bound to a temporary first, in order.
+// ============================================================================
+
+let mutable private orderCounter = 0
+
+let private orderTemp () =
+    orderCounter <- orderCounter + 1
+    Ident.src (sprintf "__ordered_operand_%d" orderCounter)
+
+/// Does converting this operand emit statements ahead of the node it belongs to?
+let private operandNeedsStatements (operand: HL.Expr) = not (HLToCore.isSimple operand)
+
+/// Bind, in order, the operands that must be evaluated before a later operand's statements.
+/// Returns the operands to use at the node and a wrapper for the node.
+let private sequenceOperands (operands: HL.Expr list) : HL.Expr list * (HL.Expr -> HL.Expr) =
+    match operands |> List.tryFindIndexBack operandNeedsStatements with
+    | None
+    | Some 0 -> operands, id
+    | Some last ->
+        let binds = ResizeArray<Ident.Ident * HL.Expr>()
+        let operands' =
+            operands
+            |> List.mapi (fun index operand ->
+                if index >= last then operand
+                else
+                    match operand with
+                    | HL.Lit _ -> operand
+                    | HL.Var v
+                        when operands
+                             |> List.skip (index + 1)
+                             |> List.truncate (last - index)
+                             |> List.forall (fun o -> not (Set.contains v (modifiedVars o))) ->
+                        operand
+                    | _ ->
+                        let temp = orderTemp ()
+                        binds.Add(temp, operand)
+                        HL.Var temp)
+        operands', (fun node -> Seq.foldBack (fun (temp, value) acc -> HL.Let([temp], value, acc)) binds node)
+
+let rec private orderOperands (expr: HL.Expr) : HL.Expr =
+    let go = orderOperands
+    let node (operands: HL.Expr list) (rebuild: HL.Expr list -> HL.Expr) =
+        let operands', wrap = sequenceOperands (List.map go operands)
+        wrap (rebuild operands')
+    match expr with
+    | HL.Lit _ | HL.Var _ | HL.Continue _ -> expr
+    | HL.Let(names, value, body) -> HL.Let(names, go value, go body)
+    | HL.Set(name, value) -> HL.Set(name, go value)
+    | HL.LetRec(bindings, body) ->
+        HL.LetRec(bindings |> List.map (fun (name, ps, rest, fnBody) -> name, ps, rest, go fnBody), go body)
+    | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
+    | HL.Seq(a, b) -> HL.Seq(go a, go b)
+    | HL.IfJsBool(cond, thn, els) -> HL.IfJsBool(go cond, go thn, go els)
+    | HL.IfFSharpBool(cond, thn, els) -> HL.IfFSharpBool(go cond, go thn, go els)
+    | HL.IfRawBool(cond, thn, els) -> HL.IfRawBool(go cond, go thn, go els)
+    | HL.IfJsTruthy(cond, thn, els) -> HL.IfJsTruthy(go cond, go thn, go els)
+    | HL.Block body -> HL.Block(go body)
+    | HL.Loop body -> HL.Loop(go body)
+    | HL.Break(depth, values) -> node values (fun values' -> HL.Break(depth, values'))
+    | HL.Return values -> node values HL.Return
+    | HL.Op(op, args) -> node args (fun args' -> HL.Op(op, args'))
+    | HL.FSharpOp(op, args) -> node args (fun args' -> HL.FSharpOp(op, args'))
+    | HL.JsOp(op, args) -> node args (fun args' -> HL.JsOp(op, args'))
+    | HL.FSharpFieldGet(op, receiver, slot) ->
+        node [ receiver; slot ] (function [ r; s ] -> HL.FSharpFieldGet(op, r, s) | _ -> expr)
+    | HL.FSharpFieldSet(op, receiver, slot, value) ->
+        node [ receiver; slot; value ] (function [ r; s; v ] -> HL.FSharpFieldSet(op, r, s, v) | _ -> expr)
+    | HL.Load(w, ptr) -> HL.Load(w, go ptr)
+    | HL.Store(w, ptr, value) -> node [ ptr; value ] (function [ p; v ] -> HL.Store(w, p, v) | _ -> expr)
+    | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
+    | HL.JsPropSet(obj, prop, value) -> node [ obj; value ] (function [ o; v ] -> HL.JsPropSet(o, prop, v) | _ -> expr)
+    | HL.JsPropGetDyn(obj, key) -> node [ obj; key ] (function [ o; k ] -> HL.JsPropGetDyn(o, k) | _ -> expr)
+    | HL.JsPropSetDyn(obj, key, value) ->
+        node [ obj; key; value ] (function [ o; k; v ] -> HL.JsPropSetDyn(o, k, v) | _ -> expr)
+    | HL.JsArrayGet(arr, idx) -> node [ arr; idx ] (function [ a; i ] -> HL.JsArrayGet(a, i) | _ -> expr)
+    | HL.JsArraySet(arr, idx, value) ->
+        node [ arr; idx; value ] (function [ a; i; v ] -> HL.JsArraySet(a, i, v) | _ -> expr)
+    | HL.JsNewArray elems -> node elems HL.JsNewArray
+    | HL.JsNewObject props ->
+        node (props |> List.map snd) (fun values -> HL.JsNewObject(List.map2 (fun (key, _) value -> key, value) props values))
+    | HL.RuntimeCall(func, args) -> node (func :: args) (function f :: rest -> HL.RuntimeCall(f, rest) | [] -> expr)
+    | HL.JsCall(func, args) -> node (func :: args) (function f :: rest -> HL.JsCall(f, rest) | [] -> expr)
+    | HL.FSharpCall(func, args) -> node (func :: args) (function f :: rest -> HL.FSharpCall(f, rest) | [] -> expr)
+    | HL.WasmCall(func, args) -> node (func :: args) (function f :: rest -> HL.WasmCall(f, rest) | [] -> expr)
+    | HL.SemanticBuiltin(builtin, args) -> node args (fun args' -> HL.SemanticBuiltin(builtin, args'))
+    | HL.Intrinsic(intrinsic, args) -> node args (fun args' -> HL.Intrinsic(intrinsic, args'))
+    | HL.Throw(tag, payload) -> node payload (fun payload' -> HL.Throw(tag, payload'))
+    | HL.Try(body, catches, catchAll) ->
+        HL.Try(go body, catches |> List.map (fun (tag, names, handler) -> tag, names, go handler), Option.map go catchAll)
+    | HL.ICGet(obj, propHash, icDataAddr) -> HL.ICGet(go obj, propHash, icDataAddr)
+
 let optimizeExpr expr =
     expr
     |> requireOptimizerSemantics "HighLangOptimize input"
@@ -948,4 +1057,6 @@ let optimizeModule (m: HL.Module) : HL.Module =
                     swCompare.ElapsedMilliseconds
                     (not unchanged)
             if unchanged then next else fixedPoint (remaining - 1) next
-    { Main = fixedPoint maxPasses m.Main }
+    // Operand order is restored once, on the optimizer's final output: inlining is what moves a
+    // statement-shaped body into an operand position.
+    { Main = orderOperands (fixedPoint maxPasses m.Main) }
