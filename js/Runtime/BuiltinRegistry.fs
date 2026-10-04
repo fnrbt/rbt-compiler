@@ -1372,7 +1372,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         // Collision or nursery-end growth: relocate array through Arr.create.
                         store64i (contextBase() + plainCtxValueOff) (int64 value) |> ignore
                         let newLen = i + 1L
-                        let newCap = if newLen < 4L then 8L else newLen * 2L
+                        // This branch fills the new array through small-layout offsets, so
+                        // its capacity must stay below the large-layout sentinel: Arr.create
+                        // builds the large layout from 65,535 slots up, and doubling did ask
+                        // for that from 32,768 elements on (the first element then overwrote
+                        // the capacity field - the collector sized the array by a string
+                        // reference). newLen itself is below the sentinel here.
+                        let newCap = if newLen < 4L then 8L elif newLen * 2L >= 0xFFFFL then 0xFFFEL else newLen * 2L
                         let newArr = Arr.create newCap
                         // Arr.create can trigger GC, so reopen the old array from its tagged
                         // root before reading or forwarding old contents.
@@ -1458,7 +1464,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let cap = if storedCap > len then storedCap else len
                     let withinReservedCapacity = newLen <= cap
                     if (writePos < cur && not withinReservedCapacity) || aligned > allocEnd then
-                        let newCap = if newLen < 4L then 8L else newLen * 2L
+                        // Small-layout offsets below, as in arr_set: stay under the sentinel.
+                        let newCap = if newLen < 4L then 8L elif newLen * 2L >= 0xFFFFL && newLen < 0xFFFFL then 0xFFFEL else newLen * 2L
                         let newArr = Arr.create newCap
                         let oldArr = Arr.open_ arr
                         let valueNow = int32 (load64i (ctx + ctxValueOff))

@@ -14,9 +14,11 @@ type MathBrand = MathBrand
 
 let mathGlobalsQuotation : Expr<JsHeap.Value> =
     <@
-        let nanBits = 9221120237041090560L
-        let posInfBits = 9218868437227405312L
-        let negInfBits = -4503599627370496L
+        // Functions, not values: a let-bound int64 captured by the escaping Math closures
+        // would live in a traced environment slot (QuoteLang raw-capture rule).
+        let nanBits () = 9221120237041090560L
+        let posInfBits () = 9218868437227405312L
+        let negInfBits () = -4503599627370496L
 
         let rec isNaNBits (bits: int64) =
             let expMask = 9218868437227405312L
@@ -125,7 +127,7 @@ let mathGlobalsQuotation : Expr<JsHeap.Value> =
 
         and mathTrunc (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
             let bits = JsHeap.float64Bits value
-            if isNaNBits bits || bits = posInfBits || bits = negInfBits then
+            if isNaNBits bits || bits = (posInfBits ()) || bits = (negInfBits ()) then
                 numberFromBits bits
             else
                 numberFromBits (Float.fromInt (Float.toInt bits))
@@ -147,7 +149,7 @@ let mathGlobalsQuotation : Expr<JsHeap.Value> =
             let args = JsArgs.current()
             let argc = JsArgs.count args
             if argc = 0L then
-                numberFromBits negInfBits
+                numberFromBits (negInfBits ())
             else
                 let mutable i = 0L
                 let mutable result = JsHeap.float64Bits (JsArgs.at args 0L)
@@ -160,13 +162,13 @@ let mathGlobalsQuotation : Expr<JsHeap.Value> =
                     elif not sawNaN && Float.cmp bits result > 0L then
                         result <- bits
                     i <- i + 1L
-                if sawNaN then numberFromBits nanBits else numberFromBits result
+                if sawNaN then numberFromBits (nanBits ()) else numberFromBits result
 
         and mathMin (thisArg: JsHeap.Value) =
             let args = JsArgs.current()
             let argc = JsArgs.count args
             if argc = 0L then
-                numberFromBits posInfBits
+                numberFromBits (posInfBits ())
             else
                 let mutable i = 0L
                 let mutable result = JsHeap.float64Bits (JsArgs.at args 0L)
@@ -179,7 +181,7 @@ let mathGlobalsQuotation : Expr<JsHeap.Value> =
                     elif not sawNaN && Float.cmp bits result < 0L then
                         result <- bits
                     i <- i + 1L
-                if sawNaN then numberFromBits nanBits else numberFromBits result
+                if sawNaN then numberFromBits (nanBits ()) else numberFromBits result
 
         and mathRandom (_thisArg: JsHeap.Value) =
             JsHeap.mathRandom()

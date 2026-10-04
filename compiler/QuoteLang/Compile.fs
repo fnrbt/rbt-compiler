@@ -946,6 +946,9 @@ let private resultType (w: Width) : TrackedType =
     match w with W32 -> TInt32 | _ -> TInt64
 
 /// Map F# System.Type to TrackedType
+/// Set below (Raw captures): checks an anonymous function compiled as a closure value.
+let mutable private anonymousClosureRawCaptureCheck : Expr -> unit = fun _ -> ()
+
 let private typeToTracked (ty: System.Type) : TrackedType =
     if ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.TypedPtr.Ptr<_>> then
         let elemType = ty.GetGenericArguments().[0]
@@ -4619,10 +4622,27 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (lenImp, _, env') = compileExpr env lenExpr
         let v = "__str_alloc"
         // header = tag(1) | (len << 8)
-        let header = jsStringHeaderExpr lenImp
-        (HL.Let([Ident.gen v], runtimeBuiltin "AllocPtr" [],
-            HL.Seq(HL.Store(W32, HL.Var (Ident.gen v), header),
-                HL.Var (Ident.gen v))), TInt64, env')
+        let lenVar = Ident.gen "__str_len"
+        let lenRef = HL.Var lenVar
+        let header = jsStringHeaderExpr lenRef
+        // A string is written at the allocation pointer with no size check; the
+        // nursery reserve (Context.nurseryReserveBytes, 64 KB) covers that for a
+        // short one. A long one is allocated with its size (AllocBytes: checked
+        // against the nursery, twice), so it cannot run past the semispace.
+        // Str.finish commits the same end address either way.
+        let bytes =
+            HL.Op(IAnd W64,
+                [HL.Op(IAdd W64, [HL.Op(IShl W64, [lenRef; HL.Lit (HL.LInt 1L)]); HL.Lit (HL.LInt 11L)])
+                 HL.Lit (HL.LInt -8L)])
+        let alloc =
+            HL.IfRawBool(
+                HL.Op(ICmp(W64, Lt), [lenRef; HL.Lit (HL.LInt 16384L)]),
+                runtimeBuiltin "AllocPtr" [],
+                runtimeBuiltin "AllocBytes" [bytes])
+        (HL.Let([lenVar], lenImp,
+            HL.Let([Ident.gen v], alloc,
+                HL.Seq(HL.Store(W32, HL.Var (Ident.gen v), header),
+                    HL.Var (Ident.gen v)))), TInt64, env')
 
     // Str.finish: int64 → int64 (read len from uniform header, align(4+len*2), bump alloc, return offset)
     | Call(None, mi, [sExpr]) when mi.Name = "finish" && mi.DeclaringType.Name = "Str" ->
@@ -4709,13 +4729,31 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [HL.Var (Ident.gen v); aligned])]
         let offset = HL.Op(ISub W64, [HL.Var (Ident.gen v); runtimeBuiltin "HeapBase" []])
         // header = tag(1) | (len << 8)
-        let header = jsStringHeaderExpr lenImp
-        (HL.Let([Ident.gen v], runtimeBuiltin "AllocPtr" [],
-            HL.Seq(HL.Store(W32, HL.Var (Ident.gen v), header),
-                HL.Let([Ident.gen iVar], HL.Lit (HL.LInt 0L),
-                    HL.Let([Ident.gen endVar], lenImp,
-                        HL.Seq(HL.Loop(loopBody),
-                            HL.Seq(bump, offset)))))), TInt64, e3)
+        // Allocated like Str.create: a short string is written at the allocation
+        // pointer inside the nursery reserve; a long one is allocated with its size
+        // (AllocBytes, checked against the nursery twice). It used to be written at
+        // the allocation pointer whatever its length, so `s.toString()` / a substring
+        // of more than 64 KB taken when the nursery was nearly full ran past the end
+        // of the semispace.
+        let lenVar = Ident.gen "__sub_alloc_len"
+        let lenRef = HL.Var lenVar
+        let header = jsStringHeaderExpr lenRef
+        let bytes =
+            HL.Op(IAnd W64,
+                [HL.Op(IAdd W64, [HL.Op(IShl W64, [lenRef; HL.Lit (HL.LInt 1L)]); HL.Lit (HL.LInt 11L)])
+                 HL.Lit (HL.LInt -8L)])
+        let alloc =
+            HL.IfRawBool(
+                HL.Op(ICmp(W64, Lt), [lenRef; HL.Lit (HL.LInt 16384L)]),
+                runtimeBuiltin "AllocPtr" [],
+                runtimeBuiltin "AllocBytes" [bytes])
+        (HL.Let([lenVar], lenImp,
+            HL.Let([Ident.gen v], alloc,
+                HL.Seq(HL.Store(W32, HL.Var (Ident.gen v), header),
+                    HL.Let([Ident.gen iVar], HL.Lit (HL.LInt 0L),
+                        HL.Let([Ident.gen endVar], lenRef,
+                            HL.Seq(HL.Loop(loopBody),
+                                HL.Seq(bump, offset))))))), TInt64, e3)
 
     // Str.find: int64 → int64 → int64 → int64 (find substring, return index or -1)
     | Call(None, mi, [sExpr; searchExpr; fromExpr])
@@ -5182,6 +5220,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
 
     // Lambda: fun x -> body
     | Lambda(var, body) ->
+        anonymousClosureRawCaptureCheck expr
         let paramType = typeToTracked var.Type
         let env', paramId = bindVar env var paramType
         let (bodyImp, _, _) = compileExpr env' body
@@ -5697,6 +5736,125 @@ let rec private extractLambdaParams (expr: Expr) : Var list * Expr =
         (param :: moreParams, innerBody)
     | body -> ([], body)
 
+// ---------------------------------------------------------------------------
+// Raw captures
+//
+// A variable captured by a closure lives in the closure's environment, and the
+// collector traces every environment slot as a JS value. A raw int64 / bool / float
+// there is indistinguishable from a compressed heap reference: index 32 is the
+// object at heap offset 32, and the collector rewrites it to wherever that object
+// moved (Promise.all's element index, 4fdb5886). The front-end knows the F# type of
+// every variable, so a closure that ESCAPES (is used as a value, not only called)
+// and captures a variable whose type is not a JS value is rejected here, naming
+// the variable and the closure. Capture a tagged value instead (JsHeap.int /
+// JsHeap.bool) and untag it inside. A closure that is only called captures through
+// the same analysis only when an escaping closure calls it.
+// QL_RAW_CAPTURE_REPORT=1 lists every finding instead of failing at the first.
+// ---------------------------------------------------------------------------
+let rawCaptureFindings = System.Collections.Generic.List<string>()
+
+let private isTracedCaptureType (ty: System.Type) =
+    ty = typeof<Js.QuoteLang.JsHeap.Value>
+    || ty = typeof<Js.QuoteLang.JsHeap.Name>
+    || ty = typeof<unit>
+    || FSharpType.IsFunction ty
+    // JsClass.Class / JsClass.Prototype: typed handles of a JS value.
+    || (ty.IsGenericType
+        && (ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.JsClass.Class<_>>
+            || ty.GetGenericTypeDefinition() = typedefof<Js.QuoteLang.JsClass.Prototype<_>>))
+
+let rec private quotationFreeVars (expr: Expr) : Set<Var> =
+    match expr with
+    | ShapeVar v -> Set.singleton v
+    | ShapeLambda(param, body) -> Set.remove param (quotationFreeVars body)
+    | Let(v, value, body) -> Set.union (quotationFreeVars value) (Set.remove v (quotationFreeVars body))
+    | LetRecursive(bindings, body) ->
+        let names = bindings |> List.map fst |> Set.ofList
+        let inner = bindings |> List.map (snd >> quotationFreeVars) |> Set.unionMany
+        Set.difference (Set.union inner (quotationFreeVars body)) names
+    | ShapeCombination(_, args) -> args |> List.map quotationFreeVars |> Set.unionMany
+
+/// True when `f` is used as a value somewhere in `expr` (anything but the head of an application).
+let rec private usedAsValue (f: Var) (expr: Expr) : bool =
+    match expr with
+    | Application(_, _) ->
+        let rec split acc e = match e with Application(h, a) -> split (a :: acc) h | h -> h, acc
+        let head, args = split [] expr
+        (match head with Var v when v = f -> false | h -> usedAsValue f h) || (args |> List.exists (usedAsValue f))
+    | ShapeVar v -> v = f
+    | ShapeLambda(_, body) -> usedAsValue f body
+    | ShapeCombination(_, args) -> args |> List.exists (usedAsValue f)
+
+let private checkRawCaptures (unitName: string) (expr: Expr) : unit =
+    let report (closureName: string) (v: Var) =
+        let text =
+            sprintf "QuoteLang raw capture in '%s': escaping closure '%s' captures '%s' : %s, which is not a JS value. A captured variable lives in a traced environment slot; capture a JsHeap.Value (JsHeap.int / JsHeap.bool) and untag it inside the closure."
+                unitName closureName v.Name v.Type.Name
+        if System.Environment.GetEnvironmentVariable "QL_RAW_CAPTURE_REPORT" = "1" then
+            rawCaptureFindings.Add text
+            eprintfn "[ql-raw-capture] %s" text
+        else failwith text
+    /// Raw captures of the local functions in scope (transitive).
+    let known = System.Collections.Generic.Dictionary<Var, Set<Var>>()
+    let rec splitLambda acc e = match e with Lambda(p, b) -> splitLambda (p :: acc) b | b -> List.rev acc, b
+    let rawOf (own: Set<Var>) (body: Expr) : Set<Var> =
+        quotationFreeVars body
+        |> Set.filter (fun v -> not (own.Contains v))
+        |> Seq.collect (fun v ->
+            match known.TryGetValue v with
+            | true, caps -> Set.toSeq caps
+            | false, _ -> if isTracedCaptureType v.Type then Seq.empty else Seq.singleton v)
+        |> Set.ofSeq
+    let rec walk (e: Expr) : unit =
+        match e with
+        | Let(f, (Lambda(_, _) as lam), body) -> group [ (f, lam) ] body
+        | LetRecursive(bindings, body) when bindings |> List.forall (fun (_, b) -> match b with Lambda _ -> true | _ -> false) ->
+            group bindings body
+        // An anonymous function that is compiled as a value is checked where it is
+        // compiled (compileExpr, Lambda): most Lambda nodes of a quotation are field
+        // selectors and pipeline plumbing that never become closures.
+        | ShapeLambda(_, body) -> walk body
+        | ShapeCombination(_, args) -> List.iter walk args
+        | ShapeVar _ -> ()
+    and group (bindings: (Var * Expr) list) (body: Expr) : unit =
+        let names = bindings |> List.map fst |> Set.ofList
+        let parts = bindings |> List.map (fun (f, lam) -> let pars, b = splitLambda [] lam in f, pars, b)
+        for (f, _, _) in parts do known.[f] <- Set.empty
+        let mutable changed = true
+        while changed do
+            changed <- false
+            for (f, pars, b) in parts do
+                let caps = rawOf (Set.union names (Set.ofList pars)) b
+                             |> Set.union (names |> Seq.collect (fun g -> if (quotationFreeVars b).Contains g then Set.toSeq known.[g] else Seq.empty) |> Set.ofSeq)
+                             |> Set.filter (fun v -> not (List.contains v pars))
+                if caps <> known.[f] then
+                    known.[f] <- caps
+                    changed <- true
+        for (f, _, _) in parts do
+            if not known.[f].IsEmpty then
+                let escapes = usedAsValue f body || (parts |> List.exists (fun (_, _, b) -> usedAsValue f b))
+                if escapes then for v in known.[f] do report f.Name v
+        for (_, _, b) in parts do walk b
+        walk body
+    // The outermost lambdas are the compiled function's own parameters.
+    let _, top = splitLambda [] expr
+    walk top
+
+do
+    anonymousClosureRawCaptureCheck <- fun (lambda: Expr) ->
+        let rec splitLambda acc e = match e with Lambda(p, b) -> splitLambda (p :: acc) b | b -> List.rev acc, b
+        let pars, body = splitLambda [] lambda
+        let own = Set.ofList pars
+        for v in quotationFreeVars body do
+            if not (own.Contains v) && not (isTracedCaptureType v.Type) then
+                let text =
+                    sprintf "QuoteLang raw capture: anonymous closure (fun %s -> ...) captures '%s' : %s, which is not a JS value. A captured variable lives in a traced environment slot; capture a JsHeap.Value (JsHeap.int / JsHeap.bool) and untag it inside the closure."
+                        (pars |> List.map (fun p -> p.Name) |> String.concat " ") v.Name v.Type.Name
+                if System.Environment.GetEnvironmentVariable "QL_RAW_CAPTURE_REPORT" = "1" then
+                    rawCaptureFindings.Add text
+                    eprintfn "[ql-raw-capture] %s" text
+                else failwith text
+
 /// Conservative free-variable analysis for restricted local helper lowering.
 /// This only needs to support the subset used by builtin quotations.
 let rec private helperFreeVars (expr: Expr) : Set<Var> =
@@ -5747,6 +5905,7 @@ let private compileTypedQuotationWithOptionsNamed (name: string) (options: Compi
     withOptions options (fun () ->
         let profile = qlangCompileProfileEnabled()
         let sw = System.Diagnostics.Stopwatch.StartNew()
+        checkRawCaptures name expr
         let lowered = lowerRestrictedLocalHelpers expr
         let tLower = sw.ElapsedMilliseconds
         let (result, _, _) = withJsCallableFunctions name lowered (fun () -> compileExpr emptyTypeEnv lowered)
@@ -5764,6 +5923,7 @@ let private compileStmtWithCtxWithOptionsNamed (name: string) (options: CompileO
     withOptions options (fun () ->
         let profile = qlangCompileProfileEnabled()
         let sw = System.Diagnostics.Stopwatch.StartNew()
+        checkRawCaptures name expr
         let result = withJsCallableFunctions name expr (fun () -> compileStmtWithCtx ctx expr)
         let tCompile = sw.ElapsedMilliseconds
         if profile then

@@ -284,6 +284,26 @@ type RuntimeContext =
     val mutable AccessorSetterOverflowCount: int64 // [896:8] used entry count
     val mutable CurrentBaselineSite: int64 // [904:8] opt-in baseline statement-site marker
 /// Field offset constants (for use in quotations without struct ops)
+/// The nursery reserve: the allocation limit `AllocEnd` is this many bytes below
+/// the real end of the active semispace (never above it).
+///
+/// Most allocation sites check "is the allocation pointer below the limit?" and
+/// then allocate a small object without comparing its size with anything; some
+/// (the hand-written bump allocations in runtime builtins) do not check at all
+/// and rely on the next checked one. With a reserve larger than any such object,
+/// none of them can write past the end of the semispace: the pointer is below the
+/// limit when they start, and the collector guarantees the same after every
+/// collection (it stops the process when less than the reserve is free: the heap
+/// is exhausted). Allocations whose size is not bounded by the reserve - arrays,
+/// strings, argument lists - compare their size with the limit and, after
+/// collecting, with the real end.
+let nurseryReserveBytes (spaceSize: int64) : int64 =
+    if spaceSize >= 8L * 65536L then 65536L else spaceSize / 8L
+
+/// The allocation limit of a semispace `[spaceBase, spaceBase + spaceSize)`.
+let nurseryAllocLimit (spaceBase: nativeint) (spaceSize: int64) : nativeint =
+    nativeint (int64 spaceBase + spaceSize - nurseryReserveBytes spaceSize)
+
 module ContextOffsets =
     let AllocPtr = 0L
     let AllocEnd = 8L

@@ -290,7 +290,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 170
+let private builtinPerfSlotCount = 171
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -515,6 +515,15 @@ let gcPoisonFlagSlot = 168
 do
     match System.Environment.GetEnvironmentVariable("JS_GC_POISON") with
     | "1" -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), 1L)
+    // Trap mode: instead of overwriting the evacuated semispace the collector makes
+    // it inaccessible (mprotect PROT_NONE) until it becomes to-space again, so the
+    // first READ OR WRITE through a pointer the collector did not update faults at
+    // the instruction that holds it, instead of yielding garbage that surfaces later
+    // as a wrong value. Linux only (the collector issues the system call itself,
+    // `gc_protect_range`). With JS_GC_FAULT_LIB=<libgcfault.so> (tools/gcfault) the
+    // fault is reported with its instruction pointer and frame chain; tools/gc-trap.sh
+    // wraps both and maps the addresses to JIT symbols.
+    | "2" -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), 2L)
     | _ -> ()
 
 /// Turn from-space poisoning on or off at run time (tests). Returns the old setting.
@@ -522,6 +531,13 @@ let setGcPoison (enabled: bool) : bool =
     let previous = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8)) <> 0L
     Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPoisonFlagSlot * 8), (if enabled then 1L else 0L))
     previous
+
+/// The object the collector could not copy when it reported the heap exhausted
+/// (absolute address, slot 170; 0 when the report is not about one object). An
+/// object whose header announces more than a semispace is a corrupted header, not
+/// a full heap, and the report says which one.
+let gcExhaustedObjectSlot = 170
+let gcExhaustedObject () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcExhaustedObjectSlot * 8))
 
 /// Bytes of allocation between forced collections; 0 when JS_GC_STRESS is off.
 let gcStressInterval () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcStressIntervalSlot * 8))
@@ -2704,6 +2720,88 @@ let createStringHashValueBuiltin () : Builtin =
 /// Exact generational minor collection.
 /// Live young objects are promoted into old-gen; the next young from-space starts empty.
 /// Parameters: stackTop, stackBottom.
+// ---------------------------------------------------------------------------
+// Reference parameters of the int64-style builtins
+//
+// These builtins take and return int64: nothing in a signature says which
+// parameter is a JS value. The backend works it out from the body - a parameter
+// that is dereferenced (`p + heapBase`), stored into an object, or passed to a
+// callee that needs a root, is a GC root (LowCodeGen "references by use"). A
+// parameter that is ONLY passed on - through `callIndirectN`, or to a builtin that
+// is compiled after this one - gives the backend nothing to go on, and was held
+// across collecting calls unrooted: `baseline_named_set` returned its `value`
+// argument after obj_set_prop had moved it.
+//
+// Those are declared here: (function name, parameter indexes). The list was made
+// from the lint (JS_GC_RAWPTR_LINT=1 JS_SNAPSHOT_AUTO=0 prints one
+// `[gc-unrooted-lint]` line per safepoint with a live parameter of unknown kind);
+// the parameters it still reports after this list are integers, hashes and
+// addresses (audited 2026-10-04). A new builtin that passes a reference through
+// shows up there.
+let referenceParameterDeclarations : (string * int list) list =
+    [ "baseline_named_get", [ 0; 1 ]            // receiver, nameStr
+      "baseline_named_set", [ 0; 1; 2 ]         // receiver, nameStr, value (returned)
+      "objGetShapeChain", [ 2; 3 ]              // receiver, nameStr
+      "objSetNamedObjectPropNewShape", [ 0; 1; 2 ]
+      "objSetNamedObjectPropStructNewShape", [ 0; 1; 2 ]
+      "objSetNamedObjectPropProtoSetter", [ 0; 1; 2 ]
+      "obj_assign", [ 0; 1 ]                    // target, source
+      "obj_keys_enum_proto", [ 0 ]              // obj
+      "js_dataview_get_uint8", [ 0; 1 ]
+      "js_dataview_get_int8", [ 0; 1 ]
+      "js_dataview_get_int16", [ 0; 1; 2 ]      // thisArg, offsetValue, littleEndian (any JS value)
+      "js_dataview_get_uint16", [ 0; 1; 2 ]
+      "js_dataview_get_int32", [ 0; 1; 2 ]
+      "js_dataview_get_uint32", [ 0; 1; 2 ]
+      "js_dataview_get_float32", [ 0; 1; 2 ]
+      "js_dataview_get_float64", [ 0; 1; 2 ]
+      "js_dataview_set_uint8", [ 0; 1; 2 ]
+      "js_dataview_set_int8", [ 0; 1; 2 ]
+      "js_dataview_set_int16", [ 0; 1; 2; 3 ]
+      "js_dataview_set_uint16", [ 0; 1; 2; 3 ]
+      "js_dataview_set_int32", [ 0; 1; 2; 3 ]
+      "js_dataview_set_uint32", [ 0; 1; 2; 3 ]
+      "js_dataview_set_float32", [ 0; 1; 2; 3 ]
+      "js_dataview_set_float64", [ 0; 1; 2; 3 ] ]
+do
+    for (name, indexes) in referenceParameterDeclarations do
+        Js.IR.LowCodeGen.declareBuiltinReferenceParams name indexes
+
+/// Context fields that hold a JS value: every field createGcCollectBuiltin scans as
+/// a root (keep the two lists together). The backend roots a 64-bit load of one.
+let contextRootSlotNames : string list =
+    [ "MicrotaskQueueHead"; "MicrotaskQueueTail"
+      "FunctionProtoAddr"; "StringProtoAddr"; "NumberProtoAddr"; "BooleanProtoAddr"; "ArrayProtoAddr"
+      "TypeErrorNullValue"; "TypeErrorUndefinedValue"; "NumToStrFuncPtr" (* = RangeErrorValue *); "ObjectProtoAddr"; "RegExpProtoAddr"; "SymbolProtoAddr"
+      "AccessorGetterFn"; "AccessorThisObj"; "AccessorSetterFn"; "AccessorSetterThisObj"; "AccessorSetterValue"
+      "ProxyTarget"; "ProxyPropKey"; "ProxyReceiver"
+      "RuntimeScratchRoot0"; "RuntimeScratchRoot1"; "RuntimeScratchRoot2"; "RuntimeScratchRoot3"
+      "RuntimeScratchRoot4"; "RuntimeScratchRoot5"; "RuntimeScratchRoot6"
+      "TypedArraySetFn"; "TypedArraySubarrayFn"; "TypedArraySliceFn"
+      "FetchResponseFactory"; "FetchCompleteHandler"; "WsDispatchHandler"
+      "DomNodeForHandleFunction"; "DomHostHandleOfFunction"; "DomScriptDidLoadHandler"
+      "TimerRunForFunction"; "WebRtcDispatchHandler"; "ExceptionValue"
+      "BridgeSymbolScriptStarted"; "BridgeSymbolCeUp"; "BridgeSymbolHostHandle"; "BridgeSymbolAttrStore"
+      "SymbolIteratorValue"; "SymbolToPrimitiveValue"; "SymbolToStringTagValue"; "SymbolHasInstanceValue" ]
+do
+    Js.IR.LowCodeGen.declareContextRootSlots
+        (contextRootSlotNames |> List.map (fun name -> int64 (Marshal.OffsetOf<RuntimeContext>(name))))
+
+/// `mprotect(addr, len, prot)` issued from JIT code (hand-assembled in
+/// Js.Compile.Compile, registered before the collector is compiled). Only called
+/// in the trap mode of JS_GC_POISON.
+let gc_protect_range (addr: int64) (len: int64) (prot: int64) : int64 = builtinStub "gc_protect_range"
+/// The heap is exhausted: prints why and ends the process (a managed callback,
+/// Js.Compile.Compile.registerHeapExhaustedCallback). Never returns.
+///   1 = the live data does not fit in a semispace (found during a collection)
+///   2 = an allocation does not fit in the nursery even right after a collection
+///   3 = an unchecked allocation (AllocPtrSet) has already written past the semispace
+///   4 = the live data fits, but leaves less than the nursery reserve free
+let gc_heap_exhausted (reason: int64) : int64 = builtinStub "gc_heap_exhausted"
+let registerGcCollectMarkers () =
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_protect_range @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_heap_exhausted @>)
+
 let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let allocPtrOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AllocPtr"))
     let allocEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AllocEnd"))
@@ -2737,6 +2835,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let accessorGetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorGetterFn"))
     let accessorThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorThisObj"))
     let regexpProtoOffset = int64 (Marshal.OffsetOf<RuntimeContext>("RegExpProtoAddr"))
+    // The pre-built RangeError (ContextOffsets.RangeErrorValue; the field keeps its
+    // retired name). It was in no root list: after the first collection
+    // js_throw_range_error threw whatever had been copied over the old object.
+    let rangeErrorValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("NumToStrFuncPtr"))
     let accessorSetterFnOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterFn"))
     let accessorSetterThisObjOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterThisObj"))
     let accessorSetterValueOffset = int64 (Marshal.OffsetOf<RuntimeContext>("AccessorSetterValue"))
@@ -2810,6 +2912,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcCountAddr = builtinPerfAddr gcMinorCountSlot
     let gcStressAddr = builtinPerfAddr gcStressIntervalSlot
     let gcPoisonAddr = builtinPerfAddr gcPoisonFlagSlot
+    let gcExhaustedObjectAddr = builtinPerfAddr gcExhaustedObjectSlot
     let quot = <@
         fun (_currentRbp: int64) (_currentRsp: int64) ->
             store64i gcCountAddr (load64i gcCountAddr + 1L) |> ignore
@@ -2827,6 +2930,14 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let dirtyCardMin = load64i (ctxAddr + dirtyCardMinOffset)
             let dirtyCardMax = load64i (ctxAddr + dirtyCardMaxOffset)
             let freePtrAddr = ctxAddr + allocPtrOffset
+            // JS_GC_POISON=2: the space about to be copied into was made inaccessible
+            // at the end of the previous collection. (A builtin call writes the
+            // allocation-pointer register to the context first, like any call from
+            // runtime code; here the two are still equal, so this must come before
+            // the free pointer is moved to to-space.)
+            if load64i gcPoisonAddr = 2L then
+                let unprotectFrom = (youngToBase + 4095L) &&& ~~~4095L
+                gc_protect_range unprotectFrom ((youngToEnd &&& ~~~4095L) - unprotectFrom) 3L |> ignore
             // The mutator's frontier in the space being evacuated (JS_GC_POISON).
             let fromSpaceUsedEnd = load64i freePtrAddr
             store64i freePtrAddr (youngToBase + 8L) |> ignore
@@ -2912,7 +3023,13 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 if canPromote then oldDest
                                 elif canCopyYoung then youngDest
                                 else 0L
-                            if newAbsPtr = 0L then oldVal
+                            if newAbsPtr = 0L then
+                                // To-space is full: the live data does not fit. There
+                                // is no way to go on (the object would stay behind
+                                // in the space the next collection overwrites).
+                                store64i gcExhaustedObjectAddr absPtr |> ignore
+                                gc_heap_exhausted 1L |> ignore
+                                oldVal
                             else
                                 // Eight bytes at a time (object sizes are 8-aligned; the
                                 // byte loop handles a size that is not).
@@ -3087,6 +3204,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
                 scratchIdx <- scratchIdx + 1L
 
+            rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + rangeErrorValueOffset)
             rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySetFnOffset)
             rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySubarrayFnOffset)
             rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySliceFnOffset)
@@ -3304,27 +3422,48 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 clearEntry (payload .*-> fun p -> p.Entry3)
                 ici <- ici + 1L
 
-            let mutable clearCard = 0L
-            let clearCardCount = ((oldGenEnd - heapBase) + 511L) >>> 9
-            while clearCard < clearCardCount do
-                store8i (cardTableBase + clearCard) 0L |> ignore
-                clearCard <- clearCard + 1L
+            // Only the dirty range: every write barrier that marks a card also widens
+            // [DirtyCardMin, DirtyCardMax], so no card outside it is set. (Clearing the
+            // whole table cost one store per 512 bytes of heap RESERVATION - two million
+            // per collection for the default heap - whatever the live set was.)
+            if dirtyCardMin >= 0L && dirtyCardMax >= dirtyCardMin then
+                let clearCardCount = ((oldGenEnd - heapBase) + 511L) >>> 9
+                let clearCardEnd = if dirtyCardMax + 1L < clearCardCount then dirtyCardMax + 1L else clearCardCount
+                let mutable clearCard = dirtyCardMin
+                while clearCard < clearCardEnd do
+                    store8i (cardTableBase + clearCard) 0L |> ignore
+                    clearCard <- clearCard + 1L
             store64i (ctxAddr + dirtyCardMinOffset) -1L |> ignore
             store64i (ctxAddr + dirtyCardMaxOffset) -1L |> ignore
 
             let freePtr = load64i freePtrAddr
+            // JS_GC_POISON: nothing may refer to the evacuated space any more.
+            let gcPoisonMode = load64i gcPoisonAddr
+            if gcPoisonMode = 2L then
+                // Trap mode: the whole evacuated semispace (whole pages inside it).
+                // The call overwrites the context's allocation pointer with the
+                // stale register (see above); it is stored again right below.
+                let protectFrom = (youngFromBase + 4095L) &&& ~~~4095L
+                gc_protect_range protectFrom ((youngFromEnd &&& ~~~4095L) - protectFrom) 0L |> ignore
             store64i freePtrAddr freePtr |> ignore
             store64i (ctxAddr + allocPtrOffset) freePtr |> ignore
-            // JS_GC_POISON: nothing may refer to the evacuated space any more.
-            if load64i gcPoisonAddr <> 0L then
+            if gcPoisonMode = 1L then
                 let poisonEnd = if fromSpaceUsedEnd < youngFromEnd then fromSpaceUsedEnd else youngFromEnd
                 let mutable poisonAt = youngFromBase + 8L
                 while poisonAt + 8L <= poisonEnd do
                     store64i poisonAt 0xFFFFFFF8FFFFFFF8L |> ignore
                     poisonAt <- poisonAt + 8L
+            // The allocation limit is the nursery reserve below the end of the space
+            // (Context.nurseryReserveBytes). Less than the reserve free right after a
+            // collection means the heap is exhausted: the next allocation check would
+            // collect again, for ever.
+            let reserve = if youngSize >= 8L * 65536L then 65536L else youngSize / 8L
+            let allocLimit = youngToEnd - reserve
+            if freePtr >= allocLimit then gc_heap_exhausted 4L |> ignore
+            store64i (ctxAddr + allocEndOffset) allocLimit |> ignore
             // JS_GC_STRESS: the next collection is `stress` bytes of allocation away.
             let stress = load64i gcStressAddr
-            if stress > 0L && freePtr + stress - 1L < youngToEnd then
+            if stress > 0L && freePtr + stress - 1L < allocLimit then
                 store64i (ctxAddr + allocEndOffset) (freePtr + stress - 1L) |> ignore
             freePtr - youngToBase
     @>
@@ -9210,7 +9349,6 @@ let createHiddenSlotGetIcBuiltin (ctxAddr: int64) : Builtin =
     defineLowLevelBuiltin "hidden_slot_get_ic" quot.Raw
 
 let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
-    let _ = ctxAddr
     let quot = <@
         fun (obj: int64) (slotId: int64) (value: int64) ->
             let normalizeHeapBits (bits: int64) =
@@ -9372,6 +9510,32 @@ let createHiddenSlotSetBuiltin (ctxAddr: int64) : Builtin =
                     let mutable denseIndex = hiddenShapeSlotIndex shapeId slotId
                     if denseIndex < 0L then
                         let slotCount = hiddenShapeSlotCount shapeId
+                        // The storage grows like any object's property array (it does not
+                        // collect, and the storage object itself does not move). It used to
+                        // stop at its initial 16 slots: the 17th hidden slot of an object -
+                        // its 17th setter - was dropped here and landed in the process-wide
+                        // accessor overflow table.
+                        let curCap = JsObject.publicSlotCapacity storageHdr
+                        if slotCount >= curCap then
+                            let hb = QMarkers.heapBase()
+                            let oldPropsAbs = int64 (JsObject.propsRef storageHdr) + hb
+                            let newCap = curCap * 2L + 16L
+                            let newPropsBytes = (4L + newCap * 4L + 7L) &&& ~~~7L
+                            // No call has been made since this builtin was entered or since
+                            // obj_create returned, so the context's allocation pointer is the
+                            // current one.
+                            let newPropsAbs = load64i ctxAddr
+                            store32i newPropsAbs (int32 (8L ||| (0x42L <<< 8) ||| (newCap <<< 16))) |> ignore
+                            let mutable gi = 0L
+                            while gi < curCap do
+                                store32i (newPropsAbs + 4L + gi * 4L) (load32i (oldPropsAbs + 4L + gi * 4L)) |> ignore
+                                gi <- gi + 1L
+                            while gi < newCap do
+                                store32i (newPropsAbs + 4L + gi * 4L) 0 |> ignore
+                                gi <- gi + 1L
+                            QMarkers.allocPtrSet (newPropsAbs + newPropsBytes) |> ignore
+                            writeBarrier storageHdr (newPropsAbs - hb)
+                            JsObject.propsRefPtr storageHdr *<- int32 (newPropsAbs - hb)
                         if slotCount < JsObject.publicSlotCapacity storageHdr then
                             let childShapeId = hiddenShapeTransition shapeId slotId
                             if childShapeId <> 0L then
@@ -10529,10 +10693,27 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                 let arrAbs = Arr.open_ (int32 objBits)
                 let oldHeader = int64 (load32i arrAbs)
                 // Large array (length-field sentinel): length is the 32-bit field @+4.
-                if ((oldHeader >>> 16) &&& 0xFFFFL) = 0xFFFFL then
-                    store32i (arrAbs + 4L) (int32 newLen) |> ignore
+                let lengthIsLarge = ((oldHeader >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                let curLen =
+                    if lengthIsLarge then int64 (load32i (arrAbs + 4L)) &&& 0x7FFFFFFFL
+                    else (oldHeader >>> 16) &&& 0xFFFFL
+                // The same rules as the named store (obj_set_prop). This copy used to
+                // write the length field alone, for growth too: the header then announced
+                // elements past the allocation (and, in the small layout, 16 bits of the
+                // length), and the collector, which sizes an array by its header, copied
+                // and scanned whatever followed it. It is the store the optimizing tier
+                // uses for `a.length = n`.
+                if newLen < 0L then
+                    js_throw_range_error () |> ignore
+                elif newLen <= curLen then
+                    if lengthIsLarge then
+                        store32i (arrAbs + 4L) (int32 newLen) |> ignore
+                    else
+                        store32i arrAbs (int32 ((oldHeader &&& 0xFFFFL) ||| (newLen <<< 16))) |> ignore
+                elif (newValue &&& 7L) <> 1L || newLen * 4L > load64i (ctxAddr + Js.Runtime.Context.ContextOffsets.YoungSize) / 4L then
+                    js_throw_range_error () |> ignore
                 else
-                    store32i arrAbs (int32 ((oldHeader &&& 0xFFFFL) ||| (newLen <<< 16))) |> ignore
+                    arr_set objBits (((newLen - 1L) <<< 3) ||| 1L) 7L |> ignore
                 newValue
             let setArrayNamedProperty (objBits: int64) (nameBits: int64) (newValue: int64) =
                 let mutable arrAbs = toAbsolute (int32 objBits)

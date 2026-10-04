@@ -790,6 +790,8 @@ let private contextSize = Js.Runtime.Context.ContextSize
 let private globalThisDisp = int32 (Js.Runtime.Context.ContextOffsets.GlobalThis - int64 contextSize)
 let private allocPtrDisp = int32 (Js.Runtime.Context.ContextOffsets.AllocPtr - int64 contextSize)
 let private allocEndDisp = int32 (Js.Runtime.Context.ContextOffsets.AllocEnd - int64 contextSize)
+let private youngFromBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.YoungFromBase - int64 contextSize)
+let private youngSizeDisp = int32 (Js.Runtime.Context.ContextOffsets.YoungSize - int64 contextSize)
 let private exceptionValueDisp = int32 (Js.Runtime.Context.ContextOffsets.ExceptionValue - int64 contextSize)
 let private propertyLookupFoundDisp = int32 (Js.Runtime.Context.ContextOffsets.PropertyLookupFound - int64 contextSize)
 let private entryRBPDisp = int32 (Js.Runtime.Context.ContextOffsets.EntryRBP - int64 contextSize)
@@ -904,6 +906,8 @@ let mutable private wordAddAddr = 0L
 let mutable private wordTypeofAddr = 0L
 let mutable private wordPushNumberAddr = 0L
 let mutable private wordForceMinorGcAddr = 0L
+let mutable private wordCollectForInlineAllocationAddr = 0L
+let mutable private wordCollectForProgramAllocationAddr = 0L
 let mutable private wordRestoreSuspendFrameAddr = 0L
 let mutable private wordObjectGetOwnPropertyDescriptorAddr = 0L
 
@@ -2845,6 +2849,8 @@ let resetProcessLocalCachesForTesting () =
     wordTypeofAddr <- 0L
     wordPushNumberAddr <- 0L
     wordForceMinorGcAddr <- 0L
+    wordCollectForInlineAllocationAddr <- 0L
+    wordCollectForProgramAllocationAddr <- 0L
     wordRestoreSuspendFrameAddr <- 0L
     wordObjectGetOwnPropertyDescriptorAddr <- 0L
 
@@ -3792,6 +3798,76 @@ let private emitWordAllocationSlowPath (buf: CodeBuffer) (preserve: Reg list) =
     for reg in List.rev saved do buf.Emit(X64.pop reg)
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
 
+/// Limit check of a word's fixed-size inline bump allocation: falls through with
+/// room for `size` bytes at R12, collecting first if the nursery has none
+/// (emitWordAllocationSlowPath). Must run before the word loads anything from the
+/// heap into a register. Clobbers RAX, RCX and, on the slow path, every scratch
+/// register that is not in `preserve`.
+let private emitWordAllocationLimitCheck (buf: CodeBuffer) (size: int) (preserve: Reg list) =
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
+    buf.Emit(X64.addImm32 Reg.RAX size)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 allocEndDisp)
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jleRel32 0)
+    let roomPatch = buf.Position - 4
+    emitWordAllocationSlowPath buf preserve
+    patchRel32 buf roomPatch buf.Position
+
+/// The collection behind an INLINE bump allocation in a function body (env object,
+/// per-iteration env copy, rest array): `call` this word when the allocation does
+/// not fit, then allocate at R12. The function's prologue has run as far as
+/// emitInitializeRootMetadata, so env, the rooted locals and `this` are roots; but
+/// at function entry the parameters are still only in the caller-pushed argument
+/// area, which no root table covers. An argument-area root frame (kind -2:
+/// `[prev][-2][frame pointer][argument count]`, the collector updates `this` and
+/// the slots from [rbp+32] in place) is pushed around the collection, so the
+/// prologue reads current values afterwards. Clobbers the scratch registers.
+///
+/// `jsFrame` = false is the word for the top-level program frame, which was entered
+/// from managed code: it has no argument area (and no arguments), so only the
+/// frame's own roots are published.
+let private compileCollectForInlineAllocationWord (jit: JitCompiler) (jsFrame: bool) =
+    let buf = CodeBuffer()
+    if jsFrame then
+        buf.Emit(movRegMemDisp8 Reg.RAX Reg.RBP 24y)               // argument count (callee slot + arguments)
+        buf.Emit(X64.push Reg.RAX)
+        buf.Emit(X64.push Reg.RBP)
+        buf.Emit(X64.movImm64 Reg.RAX (uint64 -2L))
+        buf.Emit(X64.push Reg.RAX)
+        buf.Emit(movRegMemDisp32 Reg.RAX Reg.R14 gcRootSpillBaseDisp)
+        buf.Emit(X64.push Reg.RAX)
+        buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.RSP)
+        // Four pushes: RSP is 8 mod 16 again, as emitCollectFromWord expects.
+    emitCollectFromWord buf 0
+    if jsFrame then
+        buf.Emit(movRegMem Reg.RAX Reg.RSP)
+        buf.Emit(movMemDisp32Reg Reg.R14 gcRootSpillBaseDisp Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.RSP 32)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.ret())
+    writePerfMappedBuffer jit (if jsFrame then "b4_compileCollectForInlineAllocationWord" else "b4_compileCollectForProgramAllocationWord") buf
+
+/// The second check of an inline allocation whose size is not bounded (an array
+/// literal, an argument list, a rest array): after the collection of the slow path,
+/// `sizeReg + extraBytes` bytes at R12 must end inside the semispace - its real
+/// end, not the allocation limit, which may be the stress limit. If they do not,
+/// the heap is exhausted (gc_heap_exhausted does not return). Clobbers RAX, RCX, RDX.
+let private emitAllocationHardLimitCheck (buf: CodeBuffer) (sizeReg: Reg) (extraBytes: int) =
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
+    buf.Emit(X64.addRegReg Reg.RAX sizeReg)
+    if extraBytes <> 0 then buf.Emit(X64.addImm32 Reg.RAX extraBytes)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 youngFromBaseDisp)
+    buf.Emit(movRegMemDisp32 Reg.RDX Reg.R14 youngSizeDisp)
+    buf.Emit(X64.addRegReg Reg.RCX Reg.RDX)                    // rcx = end of the semispace
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jleRel32 0)
+    let fitsPatch = buf.Position - 4
+    buf.Emit(X64.movImm64 Reg.RAX 2UL)
+    buf.Emit(X64.push Reg.RAX)
+    buf.Emit(X64.push Reg.RAX)
+    emitRawCall buf "gc_heap_exhausted"
+    patchRel32 buf fitsPatch buf.Position
+
 let private compileForceMinorGcWord (jit: JitCompiler) =
     let buf = CodeBuffer()
     emitCollectFromWord buf 0
@@ -4173,6 +4249,7 @@ let private compileFunctionObjectWord (jit: JitCompiler) =
     let slotCount = 4
     let objectSize = 24
     let headerBits = int64 Js.Value.Tagged.HeapTag.Function ||| (0x42L <<< 8) ||| (int64 slotCount <<< 16)
+    emitWordAllocationLimitCheck buf objectSize []
     buf.Emit(X64.pop Reg.R10)
     buf.Emit(mov32RegMemDisp32 Reg.R15 Reg.R10 0)
     buf.Emit(mov32RegMemDisp32 Reg.RDX Reg.R10 4)
@@ -7108,6 +7185,7 @@ let private compileCreateObjectWord (jit: JitCompiler) =
     let objectHeader = 2L ||| (0x42L <<< 8) ||| (4L <<< 16)
     let propsHeader = 8L ||| (0x42L <<< 8) ||| (int64 cap <<< 16)
     let protoBaseShapeId = int64 Js.Object.Shape.registry.ProtoBaseShape.Id
+    emitWordAllocationLimitCheck buf totalSize []
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
     buf.Emit(subRegReg Reg.RAX Reg.R14)                          // RAX = objOff
@@ -7169,6 +7247,7 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     // No room: collect (the elements are on the eval stack, hence roots), then
     // allocate from the new allocation pointer.
     emitWordAllocationSlowPath buf [ Reg.R8; Reg.R9; Reg.R15 ]
+    emitAllocationHardLimitCheck buf Reg.R15 0
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
 
     let inlinePos = buf.Position
@@ -7268,6 +7347,7 @@ let private compileCallFromStackWord (jit: JitCompiler) =
     // No room for the argument array: collect (callee, receiver and arguments are
     // on the eval stack, hence roots), then allocate from the new allocation pointer.
     emitWordAllocationSlowPath buf [ Reg.R8; Reg.R9; Reg.R11 ]
+    emitAllocationHardLimitCheck buf Reg.R9 0
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
 
     let inlinePos = buf.Position
@@ -7376,6 +7456,7 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     // No room for the argument array: collect (callee, receiver and arguments are
     // on the eval stack, hence roots), then allocate from the new allocation pointer.
     emitWordAllocationSlowPath buf [ Reg.R8; Reg.R9; Reg.R11 ]
+    emitAllocationHardLimitCheck buf Reg.R9 0
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
 
     let inlinePos = buf.Position
@@ -7469,6 +7550,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     // No room for the argument array: collect (callee, receiver and arguments are
     // on the eval stack, hence roots), then allocate from the new allocation pointer.
     emitWordAllocationSlowPath buf [ Reg.R8; Reg.R9; Reg.R11 ]
+    emitAllocationHardLimitCheck buf Reg.R9 0
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
 
     let inlinePos = buf.Position
@@ -7538,6 +7620,19 @@ let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     buf.Emit(X64.shlImm Reg.R11 2)
     buf.Emit(X64.addImm32 Reg.R11 11)
     buf.Emit(andImm32 Reg.R11 -8)
+
+    // Room for the object (24) and its props array (R11)? The property values are
+    // on the eval stack, hence roots; R8 (static shape record) and R9 are not heap values.
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R11)
+    buf.Emit(X64.addImm32 Reg.RAX 24)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 allocEndDisp)
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jleRel32 0)
+    let literalRoomPatch = buf.Position - 4
+    emitWordAllocationSlowPath buf [ Reg.R8; Reg.R9; Reg.R11 ]
+    emitAllocationHardLimitCheck buf Reg.R11 24
+    patchRel32 buf literalRoomPatch buf.Position
 
     buf.Emit(X64.movRegReg Reg.RDX Reg.R12)
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
@@ -8934,6 +9029,31 @@ let private getForceMinorGcWord jit =
     if wordForceMinorGcAddr = 0L then wordForceMinorGcAddr <- compileForceMinorGcWord jit
     wordForceMinorGcAddr
 
+/// The collection word for an inline allocation in `emitter`'s frame: a function
+/// frame has a caller-pushed argument area, the top-level program frame has none.
+let private getCollectForInlineAllocationWord (emitter: ThreadedEmitter) =
+    if emitter.FunctionIndex.IsSome then
+        if wordCollectForInlineAllocationAddr = 0L then
+            wordCollectForInlineAllocationAddr <- compileCollectForInlineAllocationWord emitter.Jit true
+        wordCollectForInlineAllocationAddr
+    else
+        if wordCollectForProgramAllocationAddr = 0L then
+            wordCollectForProgramAllocationAddr <- compileCollectForInlineAllocationWord emitter.Jit false
+        wordCollectForProgramAllocationAddr
+
+/// Limit check of an inline bump allocation in a function body whose size is a
+/// compile-time constant. No register is live across it.
+let private emitInlineAllocationLimitCheck (emitter: ThreadedEmitter) (size: int) =
+    let buf = emitter.Buffer
+    buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
+    buf.Emit(X64.addImm32 Reg.RAX size)
+    buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 allocEndDisp)
+    buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    buf.Emit(X64.jleRel32 0)
+    let roomPatch = buf.Position - 4
+    emitThreadedCallUnchecked emitter (getCollectForInlineAllocationWord emitter)
+    patchRel32 buf roomPatch buf.Position
+
 let private getRestoreSuspendFrameWord jit =
     if wordRestoreSuspendFrameAddr = 0L then wordRestoreSuspendFrameAddr <- compileRestoreSuspendFrameWord jit
     wordRestoreSuspendFrameAddr
@@ -9549,6 +9669,7 @@ let private emitAllocateEnvInline emitter =
     if slotCount > 0 then
         let objectSlots = 1 + slotCount
         let objectSize = align8 (8 + slotCount * 4)
+        emitInlineAllocationLimitCheck emitter objectSize
         emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R12)
         emitter.Buffer.Emit(subRegReg Reg.RAX Reg.R14)
         emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 (b4EnvHeaderBits objectSlots)))
@@ -9567,6 +9688,7 @@ let private emitCloneEnvInline emitter =
     if slotCount > 0 then
         let objectSlots = 1 + slotCount
         let objectSize = align8 (8 + slotCount * 4)
+        emitInlineAllocationLimitCheck emitter objectSize
         emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP envFrameDisp)
         emitBuiltinCall1Rax emitter (getBuiltinAddr "normalize_heap_value")
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RBP envFrameDisp Reg.RAX)
@@ -9591,6 +9713,30 @@ let private emitInitializeRestParameterInline emitter fixedArgCount restName =
     emitter.Buffer.Emit(X64.xorRegReg Reg.R9 Reg.R9)
     emitter.Buffer.Emit(X64.cmpRegReg Reg.R8 Reg.R9)
     emitter.Buffer.Emit(X64.cmovl Reg.R8 Reg.R9)
+
+    // Room for the rest array (8 + 4 * count, rounded up)? The arguments it copies
+    // are still in the caller-pushed area; the collection word covers that area.
+    emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R8)
+    emitter.Buffer.Emit(X64.shlImm Reg.RAX 2)
+    emitter.Buffer.Emit(X64.addImm32 Reg.RAX 15)
+    emitter.Buffer.Emit(andImm32 Reg.RAX -8)
+    emitter.Buffer.Emit(X64.addRegReg Reg.RAX Reg.R12)
+    emitter.Buffer.Emit(movRegMemDisp32 Reg.RCX Reg.R14 allocEndDisp)
+    emitter.Buffer.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
+    emitter.Buffer.Emit(X64.jleRel32 0)
+    let restRoomPatch = emitter.Buffer.Position - 4
+    emitter.Buffer.Emit(X64.push Reg.R8)
+    emitter.Buffer.Emit(X64.subImm32 Reg.RSP 8)
+    emitter.Buffer.Emit(X64.movImm64 Reg.RAX (uint64 (getCollectForInlineAllocationWord emitter)))
+    emitter.Buffer.Emit(X64.callReg Reg.RAX)
+    emitter.Buffer.Emit(X64.addImm32 Reg.RSP 8)
+    emitter.Buffer.Emit(X64.pop Reg.R8)
+    emitter.Buffer.Emit(X64.movRegReg Reg.R9 Reg.R8)
+    emitter.Buffer.Emit(X64.shlImm Reg.R9 2)
+    emitter.Buffer.Emit(X64.addImm32 Reg.R9 15)
+    emitter.Buffer.Emit(andImm32 Reg.R9 -8)
+    emitAllocationHardLimitCheck emitter.Buffer Reg.R9 0
+    patchRel32 emitter.Buffer restRoomPatch emitter.Buffer.Position
 
     emitter.Buffer.Emit(X64.movRegReg Reg.RDX Reg.R12)
     emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R8)
@@ -9995,9 +10141,10 @@ module CoroLayout = Js.QuoteLang.CoroutineLayout
 /// The activation of the running frame. A rooted frame temp, so every saved frame
 /// carries it and a resumed frame gets it back with the rest of the locals.
 let private coroActTemp = "$b4$coro_act"
-/// `this` and the callee, captured at the top of the normal entry: the caller-pushed
-/// copies at [rbp+16] / [rbp+32] are not GC roots, these temps are.
-let private coroThisTemp = "$b4$coro_this"
+/// The callee, captured at the top of the normal entry: the caller-pushed copy at
+/// [rbp+32] is not a GC root, this temp is. (`this` needs no temp: [rbp+16] is in the
+/// root table of every function that reads it, and a resumed frame is called with
+/// the activation's `this` - coroCreate stores it, generator / async resume pass it.)
 let private coroCalleeTemp = "$b4$coro_callee"
 let private coroFunctionTemp = "$b4$coro_fn"
 
@@ -10362,9 +10509,7 @@ and private compileFunctionBodyIntoSlot
         patchRel32FromAfterOperand emitter keepThisPatch emitter.Buffer.Position
 
     if suspend.IsSome then
-        // Nothing has allocated yet: the caller-pushed `this` and callee are current.
-        emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP 16)
-        emitStoreRaxToTempInline emitter coroThisTemp
+        // Nothing has allocated yet: the caller-pushed callee is current.
         emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RAX Reg.RBP 32)
         emitStoreRaxToTempInline emitter coroCalleeTemp
 
@@ -10563,7 +10708,7 @@ and private emitSuspendStartSite (jit: JitCompiler) (emitter: ThreadedEmitter) (
     suspend.Sites.Add site
     emitPushRuntimeContextSlotInline emitter CoroLayout.ContextSlot.coroCreate
     emitPushUndefinedInline emitter
-    emitPushTempInline emitter coroThisTemp
+    emitPushThisInline emitter
     emitPushTempInline emitter coroCalleeTemp
     emitPushFunctionObjectInline emitter suspend.ResumeFuncIdx (int64 Js.Value.Tagged.jsUndefined)
     emitCallFromStackInline emitter 3 Plain (ELiteral LUndefined)
@@ -10771,15 +10916,7 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
                 emitDropInline emitter
             emitExpr jit emitter last
     | EThis ->
-        match emitter.Suspend with
-        | Some _ ->
-            // The caller-pushed `this` at [rbp+16] is not a GC root, and a resumed
-            // frame got it from the driver's call: after a collection in this frame
-            // it can point at the object's old location. The rooted temp captured at
-            // the normal entry is saved and restored with the frame and is current.
-            emitPushTempInline emitter coroThisTemp
-        | None ->
-            emitPushThisInline emitter
+        emitPushThisInline emitter
     | EGlobalThis ->
         emitPushGlobalThisInline emitter
     | EIntrinsic intrinsic ->
@@ -12036,6 +12173,11 @@ let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: Re
         buf.Emit(X64.push Reg.R13)
         buf.Emit(X64.push Reg.R14)
         buf.Emit(X64.push Reg.R15)
+        // The compile callback is a call that can collect (and it allocates): the
+        // allocation pointer goes to the context before it and is read back after
+        // it. Restoring the saved R12 instead left the first-called function
+        // allocating at the pre-collection address, in the evacuated semispace.
+        buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
         buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
         buf.Emit([| 0x41uy; 0x89uy; modrm 0b11 (Reg.low3 Reg.RDI) (Reg.low3 Reg.R15) |])
         buf.Emit(X64.movRegReg Reg.RAX Reg.RSP)
@@ -12052,6 +12194,7 @@ let private compileBaselineV4LazyStubs (jit: JitCompiler) (deferrableIndices: Re
         buf.Emit(X64.pop Reg.R14)
         buf.Emit(X64.pop Reg.R13)
         buf.Emit(X64.pop Reg.R12)
+        buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
         buf.Emit(X64.pop Reg.RBP)
         buf.Emit(X64.pop Reg.RBX)
         buf.Emit(X64.shlImm Reg.RAX 3)

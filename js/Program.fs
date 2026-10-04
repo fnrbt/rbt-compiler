@@ -359,7 +359,7 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
         if youngFromBase = heap.FromSpaceBase() then heap.ToSpaceBase()
         else heap.FromSpaceBase()
     Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) imageAllocPtr
-    Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocEnd) (youngFromBase + nativeint heap.SpaceSize)
+    Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocEnd) (Js.Runtime.Context.nurseryAllocLimit youngFromBase (int64 heap.SpaceSize))
     Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.HeapBase) heap.HeapBase
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungFromBase) (int64 youngFromBase)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungToBase) (int64 youngToBase)
@@ -403,6 +403,7 @@ let private cloneRuntimeImage () =
         Js.Runtime.Context.initNativeShapeTransitionTable()
         Js.Runtime.Builtins.resetNamedShapeFanoutTable()
         rebindRuntimeImageContextFields image
+        Js.Runtime.Heap.get().MakeAccessibleForTrapMode()
         if image.HeapBytes.Length > 0 then
             let heapBase = Js.Value.Tagged.heapBase + nativeint image.HeapBytesOffset
             Marshal.Copy(image.HeapBytes, 0, heapBase, image.HeapBytes.Length)
@@ -614,6 +615,10 @@ let ensureJitInitialized() =
         // land at the same offsets as at save time).
         if snapshotLoaded.IsNone then
             Js.Compile.Compile.initializeGC(jit)
+            // Before the builtin batch as well: a sized allocation that still does not
+            // fit after a collection throws the RangeError (LowCodeGen, AllocBytes), and
+            // the batch can only call a thrower that is registered when it is compiled.
+            Js.Compile.Compile.initRangeErrorThrow jit
         if not useLoadedRuntimeExtension then
             Js.Runtime.SpecBuiltins.initTypeofStrings (Js.Runtime.Heap.get())
         if snapshotLoaded.IsNone && not useLoadedRuntimeExtension then
@@ -636,7 +641,6 @@ let ensureJitInitialized() =
         // Snapshot has typeErrorThrow + ic_slow_get baked in.
         if snapshotLoaded.IsNone then
             Js.Compile.Compile.initTypeErrorThrow jit
-            Js.Compile.Compile.initRangeErrorThrow jit
             // Initialize IC slow path (needed for dynamic property access)
             Js.QuoteLang.Compile.runOnCompilerStack "initialize-ic" (fun () ->
                 Js.Compile.Compile.initializeIC jit)
@@ -658,6 +662,9 @@ let ensureJitInitialized() =
         // explicitly so runWithHeapNamed and browser event-loop checkpoints can
         // drain QueueMicrotask/Promise/MessageChannel callbacks after reset.
         Js.Compile.Compile.initEventLoopBoundary jit
+        // Likewise the heap-exhausted report: the snapshot's stub calls a delegate
+        // of the process that wrote it.
+        if snapshotLoaded.IsSome then Js.Compile.Compile.registerHeapExhaustedCallback jit
         // Browser DOM runtime owns DOM globals/prototypes; raw `bridge_*`
         // managed callbacks are no longer installed by runtime startup.
         // Date and Unicode globals are installed by JIT-owned runtime code.

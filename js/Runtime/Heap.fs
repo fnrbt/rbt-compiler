@@ -34,6 +34,9 @@ let CONTEXT_SIZE = Js.Runtime.Context.ContextSize
 [<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
 extern nativeint private mmapHeap(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
 
+[<DllImport("libc", EntryPoint = "mprotect", SetLastError = true)>]
+extern int private mprotectHeap(nativeint addr, unativeint length, int prot)
+
 let private allocFixedHeap (preferredBase: nativeint) (size: int) : nativeint =
     let pageSize = 4096
     let padded = ((size + pageSize - 1) / pageSize) * pageSize
@@ -47,6 +50,23 @@ let private allocFixedHeap (preferredBase: nativeint) (size: int) : nativeint =
     else
         p
 
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private GcFaultInstall = delegate of uint64 * uint64 * uint64 * uint64 -> int
+
+/// JS_GC_FAULT_LIB=<path to libgcfault.so> (tools/gcfault): report a fault inside
+/// the JS heap - under JS_GC_POISON=2, an access through a pointer the collector
+/// did not update - with its instruction pointer and frame chain before the
+/// process dies. Development aid; nothing is loaded when the variable is unset.
+let private installGcFaultReporter (ctx: nativeint) (heapLo: nativeint) (heapHi: nativeint) =
+    match Environment.GetEnvironmentVariable "JS_GC_FAULT_LIB" with
+    | null | "" -> ()
+    | path ->
+        try
+            let lib = NativeLibrary.Load path
+            let install = Marshal.GetDelegateForFunctionPointer<GcFaultInstall>(NativeLibrary.GetExport(lib, "gcfault_install"))
+            if install.Invoke(uint64 heapLo, uint64 heapHi, uint64 ctx, 0UL) <> 0 then eprintfn "[gcfault] sigaction failed"
+        with ex -> eprintfn "[gcfault] cannot load %s: %s" path ex.Message
+
 type Heap(size: int) =
     // Permanent space for property name strings (never collected)
     let permSize = max 32768 (size / 10)
@@ -57,6 +77,7 @@ type Heap(size: int) =
     do for i in 0..CONTEXT_SIZE-1 do Marshal.WriteByte(rawMemory + nativeint i, 0uy)
     // Heap memory starts after context
     let memory = rawMemory + nativeint CONTEXT_SIZE
+    do installGcFaultReporter rawMemory memory (memory + nativeint size)
     // Baseline YouTube bring-up still runs mostly collection-free. Use the
     // configured heap as two large semispaces instead of reserving old-gen
     // space that is not useful until GC promotion is fully hardened.
@@ -77,6 +98,15 @@ type Heap(size: int) =
 
     /// Raw allocation base (context prefix + heap)
     member _.MemoryBase = rawMemory
+
+    /// JS_GC_POISON=2 (trap mode): the collector leaves the evacuated semispace
+    /// inaccessible. Managed code that rewrites the heap wholesale (restoring the
+    /// runtime image on an engine reset) must make it writable again first.
+    member _.MakeAccessibleForTrapMode() =
+        if Environment.GetEnvironmentVariable "JS_GC_POISON" = "2" then
+            let first = (int64 memory + 4095L) &&& ~~~4095L
+            let last = (int64 memory + int64 size) &&& ~~~4095L
+            mprotectHeap (nativeint first, unativeint (last - first), 3) |> ignore
 
     /// Context address (start of context prefix, immediately before heap)
     member _.ContextBase = rawMemory
