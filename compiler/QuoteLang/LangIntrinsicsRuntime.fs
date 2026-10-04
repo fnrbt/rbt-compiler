@@ -1,0 +1,271 @@
+/// Intrinsics behind language constructs.
+///
+/// The front end (js/Lang/Parser.fs, js/Compile/JsAstToJsIR.fs) implements classes,
+/// spread, rest, object-literal accessors and tagged templates by calling the
+/// functions in this module. They are stored in runtime-context slots (`Slot`) and
+/// reached by slot, never through a page-visible binding: a page that shadows
+/// `Object`, patches `Object.defineProperty` or replaces `Function.prototype.call`
+/// cannot observe or break a class definition.
+///
+/// Nothing here re-implements a public builtin. Property definition goes through
+/// `JsHeap.defineProperty`, the entry `Object.defineProperty` itself uses;
+/// prototype links through `JsHeap.setPrototype` (`Object.setPrototypeOf`).
+///
+/// GC: this is GC-mode QuoteLang, every local of type `JsHeap.Value` is a root.
+module Js.QuoteLang.LangIntrinsicsRuntime
+
+open Microsoft.FSharp.Quotations
+module JsHeap = Js.QuoteLang.JsHeap
+module Layout = Js.QuoteLang.CoroutineLayout
+
+/// Runtime-context heap slots (JsHeap.RuntimeContextSlot numbering; 0..45 are taken,
+/// see JsHeap.RuntimeContextSlot and CoroutineLayout.ContextSlot). Roots of the
+/// collector, not reachable from page code. All are functions taking `this` = undefined.
+module Slot =
+    /// classInherit(ctor, parent) -> undefined; `class C extends parent`
+    let classInherit = 46L
+    /// classDefineMembers(ctor, members) -> undefined; `members` is a flat array of
+    /// (kind, key, a, b) groups, see `MemberKind`.
+    let classDefineMembers = 47L
+    /// defineAccessor(obj, key, getter, setter) -> obj; object-literal `get` / `set`
+    let defineAccessor = 48L
+    /// defineData(obj, key, value) -> obj; a computed object-literal member that
+    /// follows a spread or an accessor
+    let defineData = 49L
+    /// templateObject(cooked, raw) -> cooked, carrying `raw`
+    let templateObject = 50L
+    /// arrayRest(source, start) -> a new array of source[start..]
+    let arrayRest = 51L
+    /// arrayAppend(target, items) -> target; `items` is an array the compiler built,
+    /// copied by index (no iterator is consulted)
+    let arrayAppend = 52L
+    /// classCallCheck(self, ctor) -> undefined; TypeError unless `self` was created
+    /// for `ctor` (a class constructor invoked without `new`)
+    let classCallCheck = 53L
+    /// derivedConstructorCheck(superCalled) -> undefined; ReferenceError when a
+    /// derived constructor finishes without having called `super(...)`
+    let derivedConstructorCheck = 54L
+    /// %ReferenceError.prototype%
+    let referenceErrorPrototype = 55L
+
+/// `kind` of a class member group: bit 0 = static, bit 1 = accessor.
+/// A method group is (kind, key, function, undefined); an accessor group is
+/// (kind, key, getter or undefined, setter or undefined).
+module MemberKind =
+    let method_ = 0
+    let staticMethod = 1
+    let accessor = 2
+    let staticAccessor = 3
+    let groupSize = 4
+
+let langIntrinsicsQuotation : Expr<JsHeap.Value> =
+    <@
+        let rec isUndefinedOrNull (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
+
+        and isUndefined (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.undefined
+
+        and isPrimitive (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.undefined
+            || kind = JsHeap.ValueKind.null_
+            || kind = JsHeap.ValueKind.false_
+            || kind = JsHeap.ValueKind.true_
+            || kind = JsHeap.ValueKind.number
+            || kind = JsHeap.ValueKind.string
+
+        and errorWithPrototype (prototype: JsHeap.Value) (message: JsHeap.Value) =
+            let error = JsHeap.newObjectWithPrototype prototype
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            error
+
+        and typeError (message: JsHeap.Value) =
+            errorWithPrototype (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype) message
+
+        and intOrZero (value: JsHeap.Value) =
+            if JsHeap.kind value = JsHeap.ValueKind.number then JsHeap.intValue value else 0L
+
+        and lengthOf (value: JsHeap.Value) =
+            let length = intOrZero (JsHeap.get value (JsHeap.nameLiteral "length"))
+            if length > 0L then length else 0L
+
+        and arrayElement (array: JsHeap.Value) (index: int64) =
+            if JsHeap.arrayHasIndex array index then JsHeap.arrayGetIndex array index
+            else JsHeap.getByValue array (JsHeap.int index)
+
+        /// The descriptor objects built here have no prototype, so nothing a page
+        /// puts on Object.prototype (`get`, `value`, `writable`...) can leak into one.
+        and newDescriptor () =
+            JsHeap.newObjectWithPrototype (JsHeap.null_())
+
+        /// The descriptor of a method: writable, configurable, not enumerable. One
+        /// object serves a whole class body; only its `value` changes per member.
+        and newMethodDescriptor () =
+            let descriptor = newDescriptor ()
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") (JsHeap.undefined()) |> ignore
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool true) |> ignore
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool false) |> ignore
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+            descriptor
+
+        /// An accessor: configurable; whichever of getter / setter is given. The
+        /// other half of an accessor already on the target is kept (that is what
+        /// defineProperty does with a descriptor that names only one of them).
+        and defineAccessorOn (target: JsHeap.Value) (key: JsHeap.Value) (getter: JsHeap.Value) (setter: JsHeap.Value) (enumerable: bool) =
+            let descriptor = newDescriptor ()
+            if not (isUndefined getter) then
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "get") getter |> ignore
+            if not (isUndefined setter) then
+                JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "set") setter |> ignore
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool enumerable) |> ignore
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+            JsHeap.defineProperty target key descriptor
+
+        /// ClassDefinitionEvaluation, the heritage part: `parent` is null (the
+        /// prototype object gets a null [[Prototype]]) or a constructor (its
+        /// `prototype` becomes the [[Prototype]] of the class's prototype object and
+        /// the constructor itself the [[Prototype]] of the class).
+        and classInherit (_thisArg: JsHeap.Value) (ctor: JsHeap.Value) (parent: JsHeap.Value) =
+            let prototype = JsHeap.getInvokingAccessors ctor (JsHeap.nameLiteral "prototype")
+            if JsHeap.kind parent = JsHeap.ValueKind.null_ then
+                JsHeap.setPrototype prototype (JsHeap.null_()) |> ignore
+                JsHeap.undefined()
+            elif isPrimitive parent then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class extends value is not a constructor or null"))
+            else
+                let parentPrototype = JsHeap.getInvokingAccessors parent (JsHeap.nameLiteral "prototype")
+                if isPrimitive parentPrototype && JsHeap.kind parentPrototype <> JsHeap.ValueKind.null_ then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class extends value does not have valid prototype property"))
+                else
+                    JsHeap.setPrototype prototype parentPrototype |> ignore
+                    JsHeap.setPrototype ctor parent |> ignore
+                    JsHeap.undefined()
+
+        /// Every method and accessor of a class body, in one call.
+        and classDefineMembers (_thisArg: JsHeap.Value) (ctor: JsHeap.Value) (members: JsHeap.Value) =
+            let prototype = JsHeap.getInvokingAccessors ctor (JsHeap.nameLiteral "prototype")
+            let count = JsHeap.arrayLength members
+            let methodDescriptor = newMethodDescriptor ()
+            let mutable i = 0L
+            while i < count do
+                let kind = JsHeap.intValue (JsHeap.arrayGetIndex members i)
+                let key = JsHeap.arrayGetIndex members (i + 1L)
+                let first = JsHeap.arrayGetIndex members (i + 2L)
+                let second = JsHeap.arrayGetIndex members (i + 3L)
+                let target = if (kind &&& 1L) <> 0L then ctor else prototype
+                if (kind &&& 2L) <> 0L then
+                    defineAccessorOn target key first second false |> ignore
+                else
+                    JsHeap.defineOwnData methodDescriptor (JsHeap.nameLiteral "value") first |> ignore
+                    JsHeap.defineProperty target key methodDescriptor |> ignore
+                i <- i + 4L
+            JsHeap.undefined()
+
+        and defineAccessor (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (getter: JsHeap.Value) (setter: JsHeap.Value) =
+            defineAccessorOn target key getter setter true |> ignore
+            target
+
+        and defineData (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) =
+            let descriptor = newDescriptor ()
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "value") value |> ignore
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "writable") (JsHeap.bool true) |> ignore
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "enumerable") (JsHeap.bool true) |> ignore
+            JsHeap.defineOwnData descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+            JsHeap.defineProperty target key descriptor |> ignore
+            target
+
+        and templateObject (_thisArg: JsHeap.Value) (cooked: JsHeap.Value) (raw: JsHeap.Value) =
+            JsHeap.set cooked (JsHeap.nameLiteral "raw") raw |> ignore
+            cooked
+
+        /// The rest element of an array pattern. `source` is what `iter_take` handed
+        /// the pattern: an array, or a value it left alone (a string, an array-like).
+        and arrayRest (_thisArg: JsHeap.Value) (source: JsHeap.Value) (start: JsHeap.Value) =
+            let result = JsHeap.newArray 0L
+            let mutable i = intOrZero start
+            let kind = JsHeap.kind source
+            if kind = JsHeap.ValueKind.array then
+                let len = JsHeap.arrayLength source
+                while i < len do
+                    JsHeap.arrayPush result (arrayElement source i) |> ignore
+                    i <- i + 1L
+            elif kind = JsHeap.ValueKind.string then
+                let len = JsHeap.stringLength source
+                while i < len do
+                    JsHeap.arrayPush result (JsHeap.stringSlice source i 1L) |> ignore
+                    i <- i + 1L
+            elif not (isUndefinedOrNull source) then
+                let len = lengthOf source
+                while i < len do
+                    JsHeap.arrayPush result (JsHeap.getByValue source (JsHeap.int i)) |> ignore
+                    i <- i + 1L
+            result
+
+        and arrayAppend (_thisArg: JsHeap.Value) (target: JsHeap.Value) (items: JsHeap.Value) =
+            let len = JsHeap.arrayLength items
+            let mutable i = 0L
+            while i < len do
+                JsHeap.arrayPush target (JsHeap.arrayGetIndex items i) |> ignore
+                i <- i + 1L
+            target
+
+        /// OrdinaryHasInstance(ctor, self), without consulting @@hasInstance: is
+        /// `ctor.prototype` on the prototype chain of `self`?
+        and createdFor (self: JsHeap.Value) (ctor: JsHeap.Value) =
+            if isPrimitive self then
+                false
+            else
+                let prototype = JsHeap.getInvokingAccessors ctor (JsHeap.nameLiteral "prototype")
+                let mutable current = JsHeap.prototypeOf self
+                let mutable found = false
+                let mutable guard = 0L
+                while not found && not (isPrimitive current) && guard < 10000L do
+                    if current = prototype then found <- true
+                    else
+                        current <- JsHeap.prototypeOf current
+                        guard <- guard + 1L
+                found
+
+        and classCallCheck (_thisArg: JsHeap.Value) (self: JsHeap.Value) (ctor: JsHeap.Value) =
+            if createdFor self ctor then
+                JsHeap.undefined()
+            else
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Class constructor cannot be invoked without 'new'"))
+
+        and derivedConstructorCheck (_thisArg: JsHeap.Value) (superCalled: JsHeap.Value) =
+            if superCalled = JsHeap.bool true then
+                JsHeap.undefined()
+            else
+                JsHeap.throwValue
+                    (errorWithPrototype
+                        (JsHeap.runtimeContextGet Slot.referenceErrorPrototype)
+                        (JsHeap.stringLiteral "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"))
+
+        // %ReferenceError.prototype%: read from the global object here, while the
+        // runtime is being installed and no page code has run.
+        let referenceErrorCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "ReferenceError")
+        JsHeap.runtimeContextSet
+            Slot.referenceErrorPrototype
+            (JsHeap.get referenceErrorCtor (JsHeap.nameLiteral "prototype"))
+        |> ignore
+        JsHeap.runtimeContextSet Slot.classInherit
+            (JsHeap.functionValue classInherit (JsHeap.nameLiteral "classInherit")) |> ignore
+        JsHeap.runtimeContextSet Slot.classDefineMembers
+            (JsHeap.functionValue classDefineMembers (JsHeap.nameLiteral "classDefineMembers")) |> ignore
+        JsHeap.runtimeContextSet Slot.defineAccessor
+            (JsHeap.functionValue defineAccessor (JsHeap.nameLiteral "defineAccessor")) |> ignore
+        JsHeap.runtimeContextSet Slot.defineData
+            (JsHeap.functionValue defineData (JsHeap.nameLiteral "defineData")) |> ignore
+        JsHeap.runtimeContextSet Slot.templateObject
+            (JsHeap.functionValue templateObject (JsHeap.nameLiteral "templateObject")) |> ignore
+        JsHeap.runtimeContextSet Slot.arrayRest
+            (JsHeap.functionValue arrayRest (JsHeap.nameLiteral "arrayRest")) |> ignore
+        JsHeap.runtimeContextSet Slot.arrayAppend
+            (JsHeap.functionValue arrayAppend (JsHeap.nameLiteral "arrayAppend")) |> ignore
+        JsHeap.runtimeContextSet Slot.classCallCheck
+            (JsHeap.functionValue classCallCheck (JsHeap.nameLiteral "classCallCheck")) |> ignore
+        JsHeap.runtimeContextSet Slot.derivedConstructorCheck
+            (JsHeap.functionValue derivedConstructorCheck (JsHeap.nameLiteral "derivedConstructorCheck"))
+    @>

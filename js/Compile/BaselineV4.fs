@@ -309,6 +309,7 @@ let private builtinAddrCache = System.Collections.Generic.Dictionary<string, int
 let private binaryWordAddrCache = System.Collections.Generic.Dictionary<string * bool * bool, int64>()
 let private unaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private nullaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
+let private ternaryWordAddrCache = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
 let private binaryCachedWordAddrCache = System.Collections.Generic.Dictionary<string * bool * bool * int, int64>()
 let private unaryCachedWordAddrCache = System.Collections.Generic.Dictionary<string * int, int64>()
 let private typeofCompareWordAddrCache = System.Collections.Generic.Dictionary<int * bool * int, int64>()
@@ -670,6 +671,7 @@ let private exprEmitNodeKind expr =
     | EVar _ -> "expr.var"
     | EThis -> "expr.this"
     | EGlobalThis -> "expr.globalThis"
+    | EIntrinsic _ -> "expr.intrinsic"
     | EObject _ -> "expr.object"
     | EArray _ -> "expr.array"
     | EFunction fn ->
@@ -1427,6 +1429,7 @@ let rec private exprRefs (expr: Expr) =
         | ELiteral _
         | EThis
         | EGlobalThis
+        | EIntrinsic _
         | EYield(_, None) -> ()
     }
 
@@ -1636,6 +1639,7 @@ let private computeRestFrameReadNames (fn: FuncDef) =
             | ELiteral _
             | EThis
             | EGlobalThis
+            | EIntrinsic _
             | EYield(_, None) -> false
 
         let rec validateExpr expr =
@@ -1680,6 +1684,7 @@ let private computeRestFrameReadNames (fn: FuncDef) =
                 | ELiteral _
                 | EThis
                 | EGlobalThis
+                | EIntrinsic _
                 | EYield(_, None) -> true
 
         let validateDecl decl =
@@ -1799,6 +1804,7 @@ let rec private addExprChildRefs (refs: ResizeArray<FunctionChildRef>) (expr: Ex
     | EVar _
     | EThis
     | EGlobalThis
+    | EIntrinsic _
     | EYield(_, None) -> ()
 
 and private addStmtChildRefs (refs: ResizeArray<FunctionChildRef>) (stmt: Stmt) =
@@ -1942,6 +1948,7 @@ let rec private collectEscapingFunctionRefsExpr (acc: Set<string>) (expr: Expr) 
     | ELiteral _
     | EThis
     | EGlobalThis
+    | EIntrinsic _
     | EYield(_, None) ->
         acc
 
@@ -2044,6 +2051,7 @@ let rec private exprHasChildFunction (expr: Expr) =
     | EVar _
     | EThis
     | EGlobalThis
+    | EIntrinsic _
     | EYield(_, None) -> false
 
 let rec private stmtHasChildFunction (stmt: Stmt) =
@@ -2172,6 +2180,7 @@ let rec private collectLayoutExprInfo
     | ELiteral _
     | EThis
     | EGlobalThis
+    | EIntrinsic _
     | EYield(_, None) -> ()
 
 and private collectLayoutStmtInfo
@@ -2489,6 +2498,7 @@ let rec private exprValueStackSlots (expr: Expr) =
     | EVar _
     | EThis
     | EGlobalThis
+    | EIntrinsic _
     | EFunction _ -> 1
     | ESequence items ->
         match items with
@@ -2766,6 +2776,7 @@ let resetProcessLocalCachesForTesting () =
     binaryWordAddrCache.Clear()
     unaryWordAddrCache.Clear()
     nullaryWordAddrCache.Clear()
+    ternaryWordAddrCache.Clear()
     binaryCachedWordAddrCache.Clear()
     unaryCachedWordAddrCache.Clear()
     typeofCompareWordAddrCache.Clear()
@@ -7731,6 +7742,23 @@ let private compileBinaryBuiltinWord (jit: JitCompiler) (builtinName: string) (i
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileBinaryBuiltinWord" buf
 
+/// A three-argument builtin called by address: (a b c -- result). Always under a
+/// root frame: the builtins reached this way (`fn_apply`, `js_construct_apply` - the
+/// calls behind spread arguments) run page code.
+let private compileTernaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
+    let buf = CodeBuffer()
+    buf.Emit(X64.subImm32 Reg.R13 24)
+    buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 16y)
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    emitRootedRawBuiltinCall buf 24 3 builtinName
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+    writePerfMappedBuffer jit "b4_compileTernaryBuiltinWord" buf
+
 let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: string) depth =
     let depth = min 2 (max 0 depth)
     let buf = CodeBuffer()
@@ -8535,6 +8563,14 @@ let private getUnaryBuiltinWord jit builtinName =
     | _ ->
         let addr = compileUnaryBuiltinWord jit builtinName
         unaryWordAddrCache.[builtinName] <- addr
+        addr
+
+let private getTernaryBuiltinWord jit builtinName =
+    match ternaryWordAddrCache.TryGetValue builtinName with
+    | true, addr -> addr
+    | _ ->
+        let addr = compileTernaryBuiltinWord jit builtinName
+        ternaryWordAddrCache.[builtinName] <- addr
         addr
 
 let private getNullaryBuiltinWord jit builtinName =
@@ -10746,6 +10782,9 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             emitPushThisInline emitter
     | EGlobalThis ->
         emitPushGlobalThisInline emitter
+    | EIntrinsic intrinsic ->
+        // A language-construct intrinsic: the function in its runtime-context slot.
+        emitPushRuntimeContextSlotInline emitter (intrinsicSlot intrinsic)
     | EObject props ->
         let staticDescriptor =
             if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_NO_STATIC_OBJ") = "1" then None
@@ -10910,8 +10949,14 @@ and private emitExprBody (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Ex
             emitExpr jit emitter left
             emitExpr jit emitter right
             emitBinaryBuiltinInline emitter name false false
+        | [first; second; third] ->
+            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter first)
+            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter second)
+            withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter third)
+            emitFlushStackCache emitter
+            emitThreadedCall emitter (getTernaryBuiltinWord jit name)
         | _ ->
-            failwithf "BaselineV4: builtin access supports up to 2 arguments for '%s' (%d provided)" name args.Length
+            failwithf "BaselineV4: builtin access supports up to 3 arguments for '%s' (%d provided)" name args.Length
     | EUnary(Js.Lang.Ast.Neg, inner) ->
         emitPushBits jit emitter (int64 (Js.Value.Tagged.mkSmi 0))
         emitExpr jit emitter inner

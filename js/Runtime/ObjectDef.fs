@@ -812,6 +812,14 @@ let installCoroutineRuntime (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-coroutine-install" func |> ignore
 
+let installLangIntrinsicsRuntime (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.LangIntrinsicsRuntime.langIntrinsicsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-lang-intrinsics-install" func |> ignore
+
 let installRegExpRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.RegExpRuntime.regexpPrototypeQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -939,6 +947,7 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installFunctionRuntimeGlobals jit
     installForOfRuntimeGlobals jit
     installCoroutineRuntime jit
+    installLangIntrinsicsRuntime jit
     installNumberRuntimeGlobals jit
     installIntlRuntimeGlobals jit
     installMathRuntimeGlobals jit

@@ -324,6 +324,31 @@ let private postfix state parseBase handlers =
 let private iterTakeExpr (source: Expr) (count: int) : Expr =
     EBuiltinCall("iter_take", [source; ENumber(float count)])
 
+/// A call of an engine intrinsic (Ast.Intrinsic): reached through a runtime-context
+/// slot, not through any binding or property the page can see or replace.
+let private intrinsicCall (intrinsic: Intrinsic) (args: Expr list) : Expr =
+    ECall(EIntrinsic intrinsic, args)
+
+/// `fn` called with an explicit `this` - what `fn.call(thisArg, ...args)` means when
+/// nobody has touched `Function.prototype.call` or given `fn` a `call` of its own.
+let private callWithThis (fn: Expr) (thisArg: Expr) (args: Expr list) : Expr =
+    ECall(EIntrinsic CallWithThis, fn :: thisArg :: args)
+
+/// [[GetPrototypeOf]] of an object, by builtin address (the code behind
+/// `Object.getPrototypeOf`).
+let private prototypeOfExpr (obj: Expr) : Expr =
+    EBuiltinCall("js_object_get_prototype_static", [obj])
+
+/// CopyDataProperties(target, source) by builtin address (the code behind
+/// `Object.assign`); evaluates to `target`.
+let private copyPropertiesExpr (target: Expr) (source: Expr) : Expr =
+    EBuiltinCall("js_object_assign", [target; source])
+
+/// Names of compiler temporaries start with a character no identifier can contain,
+/// so nothing in the source text can name (or collide with) one.
+let private syntheticName (prefix: string) (n: int) : string =
+    "%" + prefix + string n
+
 let rec private parsePrimary state =
     // Try arrow function first (handles x => and (x) => cases)
     match tryParseArrowFunction state with
@@ -814,7 +839,7 @@ and private parseCall state =
             // Use temp var to avoid exponential expression duplication in chains:
             // optChainTmpN = expr; optChainTmpN == null ? undefined : optChainTmpN.prop
             ParserThreadState.OptionalChainCounter <- ParserThreadState.OptionalChainCounter + 1
-            let tmpName = sprintf "optChainTmp%d" ParserThreadState.OptionalChainCounter
+            let tmpName = syntheticName "optChainTmp" ParserThreadState.OptionalChainCounter
             let tmpVar = EVar tmpName
             // Use == (loose eq) so null==undefined catches both
             let isNullish = EBinary(Eq, tmpVar, ENull)
@@ -1070,7 +1095,7 @@ and private parseCall state =
                     ECall(EFunction(None, [tmpName], [SReturn(Some(ETernary(isNullish, EUndefined, body)))]), [expr])
             let optionalMemberCallResult obj memberExpr args =
                 ParserThreadState.OptionalChainCounter <- ParserThreadState.OptionalChainCounter + 1
-                let fnName = sprintf "optChainTmp%d" ParserThreadState.OptionalChainCounter
+                let fnName = syntheticName "optChainTmp" ParserThreadState.OptionalChainCounter
                 let fnVar = EVar fnName
                 let fnNullish = EBinary(Eq, fnVar, ENull)
                 ECall(
@@ -1084,7 +1109,7 @@ and private parseCall state =
                                     ETernary(
                                         fnNullish,
                                         EUndefined,
-                                        consumePlainPostfixTail (ECall(EProperty(fnVar, "call"), tmpVar :: args)))))
+                                        consumePlainPostfixTail (callWithThis fnVar tmpVar args))))
                         ]),
                     [obj])
             let keywordPropertyName () =
@@ -1146,9 +1171,9 @@ and private parseCall state =
                     expr <- optionalMemberCallResult obj (EProperty(tmpVar, prop)) args
                 | EIndex(obj, key) ->
                     ParserThreadState.OptionalChainCounter <- ParserThreadState.OptionalChainCounter + 1
-                    let keyName = sprintf "optChainTmp%d" ParserThreadState.OptionalChainCounter
+                    let keyName = syntheticName "optChainTmp" ParserThreadState.OptionalChainCounter
                     let keyVar = EVar keyName
-                    let fnName = sprintf "optChainTmp%d" (ParserThreadState.OptionalChainCounter + 1)
+                    let fnName = syntheticName "optChainTmp" (ParserThreadState.OptionalChainCounter + 1)
                     ParserThreadState.OptionalChainCounter <- ParserThreadState.OptionalChainCounter + 1
                     let fnVar = EVar fnName
                     let fnNullish = EBinary(Eq, fnVar, ENull)
@@ -1164,7 +1189,7 @@ and private parseCall state =
                                             ETernary(
                                                 fnNullish,
                                                 EUndefined,
-                                                consumePlainPostfixTail (ECall(EProperty(fnVar, "call"), tmpVar :: args)))))
+                                                consumePlainPostfixTail (callWithThis fnVar tmpVar args))))
                                 ]),
                             [obj; key])
                 | _ ->
@@ -1195,7 +1220,7 @@ and private parseCall state =
             expect state TRBracket
             expr <- EIndex(expr, index)
         | TTemplateHead _ ->
-            // Tagged template: tag`hello ${x} world` -> tag(Object.assign(["hello"," world"],{raw:["hello\n"," world"]}), x)
+            // Tagged template: tag`hello ${x} world` -> tag(templateObject(["hello"," world"], ["hello"," world"]), x)
             let headCooked, headRaw = match advance state with TTemplateHead(c, r) -> c, r | _ -> "", ""
             let cooked = ResizeArray<string>()
             let raws = ResizeArray<string>()
@@ -1212,16 +1237,12 @@ and private parseCall state =
                 | _ -> failwith "Expected template middle or tail"
             let cookedExprs = cooked |> Seq.map (fun s -> EString s) |> Seq.toList
             let rawExprs = raws |> Seq.map (fun s -> EString s) |> Seq.toList
-            let stringsArray = EArray cookedExprs
-            let rawProp = EObject [(PropName "raw", EArray rawExprs)]
-            let stringsWithRaw = ECall(EProperty(EVar "Object", "assign"), [stringsArray; rawProp])
+            let stringsWithRaw = intrinsicCall TemplateObject [EArray cookedExprs; EArray rawExprs]
             expr <- ECall(expr, stringsWithRaw :: (Seq.toList exprs))
         | TTemplateNoSub _ ->
-            // Tagged template with no substitutions: tag`hello` -> tag(Object.assign(["hello"],{raw:["hello"]}))
+            // Tagged template with no substitutions: tag`hello` -> tag(templateObject(["hello"], ["hello"]))
             let text, rawText = match advance state with TTemplateNoSub(c, r) -> c, r | _ -> "", ""
-            let stringsArray = EArray [EString text]
-            let rawProp = EObject [(PropName "raw", EArray [EString rawText])]
-            let stringsWithRaw = ECall(EProperty(EVar "Object", "assign"), [stringsArray; rawProp])
+            let stringsWithRaw = intrinsicCall TemplateObject [EArray [EString text]; EArray [EString rawText]]
             expr <- ECall(expr, [stringsWithRaw])
         | _ -> cont <- false
     expr
@@ -1288,21 +1309,21 @@ and private parseNullCoalesce state = binaryOp state parseOr tryNullCoalesceOp
 
     and private desugarDestructuringAssignment state pattern rhs =
         ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
-        let sourceTmp = sprintf "destructAssignTmp%d" ParserThreadState.DestructTmpCounter
+        let sourceTmp = syntheticName "destructAssignTmp" ParserThreadState.DestructTmpCounter
         let stmts = ResizeArray<Stmt>()
 
         let rec assignTarget target value =
             match target with
             | EAssign(inner, defaultExpr) ->
                 ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
-                let valueTmp = sprintf "destructAssignValueTmp%d" ParserThreadState.DestructTmpCounter
+                let valueTmp = syntheticName "destructAssignValueTmp" ParserThreadState.DestructTmpCounter
                 stmts.Add(SVar(valueTmp, Some value))
                 assignTarget
                     inner
                     (ETernary(EBinary(StrictEq, EVar valueTmp, EUndefined), defaultExpr, EVar valueTmp))
             | EArray items ->
                 ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
-                let nestedTmp = sprintf "destructAssignTmp%d" ParserThreadState.DestructTmpCounter
+                let nestedTmp = syntheticName "destructAssignTmp" ParserThreadState.DestructTmpCounter
                 let hasRest = items |> List.exists (function ESpread _ -> true | _ -> false)
                 stmts.Add(SVar(nestedTmp, Some (iterTakeExpr value (if hasRest then -1 else items.Length))))
                 let mutable index = 0
@@ -1311,13 +1332,13 @@ and private parseNullCoalesce state = binaryOp state parseOr tryNullCoalesceOp
                     | EUndefined ->
                         ()
                     | ESpread restTarget ->
-                        assignTarget restTarget (ECall(EProperty(EVar nestedTmp, "slice"), [ ENumber(float index) ]))
+                        assignTarget restTarget (intrinsicCall ArrayRest [ EVar nestedTmp; ENumber(float index) ])
                     | _ ->
                         assignTarget item (EIndex(EVar nestedTmp, ENumber(float index)))
                     index <- index + 1
             | EObject props ->
                 ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
-                let nestedTmp = sprintf "destructAssignTmp%d" ParserThreadState.DestructTmpCounter
+                let nestedTmp = syntheticName "destructAssignTmp" ParserThreadState.DestructTmpCounter
                 stmts.Add(SVar(nestedTmp, Some value))
                 assignObject (EVar nestedTmp) props
             | _ ->
@@ -1334,7 +1355,7 @@ and private parseNullCoalesce state = binaryOp state parseOr tryNullCoalesceOp
                 | PropExpr keyExpr ->
                     assignTarget target (EIndex(sourceExpr, keyExpr))
                 | PropSpread ->
-                    assignTarget target (ECall(EProperty(EVar "Object", "assign"), [ EObject []; sourceExpr ]))
+                    assignTarget target (copyPropertiesExpr (EObject []) sourceExpr)
                     match target with
                     | EVar restName ->
                         for key in extractedKeys do
@@ -1422,7 +1443,7 @@ and private parseParametersWithDefaults state : string list * Stmt list =
                         // The rest array gets a synthetic name and is destructured at the
                         // top of the body, like a destructured ordinary parameter.
                         paramCounter <- paramCounter + 1
-                        let syntheticName = sprintf "restPatternTmp%d" paramCounter
+                        let syntheticName = syntheticName "restPatternTmp" paramCounter
                         let restName = "..." + syntheticName
                         names.Add(restName)
                         let makeDecl name expr = SVar(name, Some expr)
@@ -1443,7 +1464,7 @@ and private parseParametersWithDefaults state : string list * Stmt list =
                     // Parameter destructuring: function f({x, y}) or function f([a, b])
                     paramCounter <- paramCounter + 1
                     let isArray = peek state = TLBracket
-                    let syntheticName = sprintf (if isArray then "arrayParamTmp%d" else "objectParamTmp%d") paramCounter
+                    let syntheticName = syntheticName (if isArray then "arrayParamTmp" else "objectParamTmp") paramCounter
                     names.Add(syntheticName)
                     // Parse the destructuring pattern and generate body prefix
                     let makeDecl name expr = SVar(name, Some expr)
@@ -1719,7 +1740,7 @@ and private parseStmt state : Stmt =
 /// Uses a temp to avoid double-evaluating the access expression
 and private emitDefault (makeDecl: string -> Expr -> Stmt) name accessExpr defaultExpr =
     ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
-    let valTmp = sprintf "destructValueTmp%d" ParserThreadState.DestructTmpCounter
+    let valTmp = syntheticName "destructValueTmp" ParserThreadState.DestructTmpCounter
     // var valTmp = accessExpr; var name = valTmp === undefined ? defaultExpr : valTmp
     [ makeDecl valTmp accessExpr
       makeDecl name (ETernary(EBinary(StrictEq, EVar valTmp, EUndefined), defaultExpr, EVar valTmp)) ]
@@ -1744,8 +1765,8 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 advance state |> ignore
                 match advance state with
                 | TIdent restName ->
-                    // var rest = tmp.slice(N)
-                    stmts.Add(makeDecl restName (ECall(EProperty(tmpExpr, "slice"), [ENumber(float idx)])))
+                    // var rest = arrayRest(tmp, N)
+                    stmts.Add(makeDecl restName (intrinsicCall ArrayRest [tmpExpr; ENumber(float idx)]))
                     hasRest <- true
                 | _ -> failwith "Expected identifier after '...' in destructuring"
                 // rest must be last element
@@ -1756,7 +1777,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
             elif check state TLBracket || check state TLBrace then
                 // Nested destructuring, possibly with default: [[a, b] = [1, 2]]
                 ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
-                let nestedTmp = sprintf "destructTmp%d" ParserThreadState.DestructTmpCounter
+                let nestedTmp = syntheticName "destructTmp" ParserThreadState.DestructTmpCounter
                 let accessExpr = EIndex(tmpExpr, ENumber(float idx))
                 let insertIdx = stmts.Count
                 let nestedArity = desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
@@ -1797,12 +1818,11 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
         let extractedKeys = ResizeArray<string>()
         while not (check state TRBrace) && not (atEnd state) do
             if check state TDotDotDot then
-                // Rest element: ...rest = Object.assign({}, tmp); delete rest.key1; delete rest.key2; ...
+                // Rest element: ...rest = copy of tmp's own enumerable properties; delete rest.key1; ...
                 advance state |> ignore
                 match advance state with
                 | TIdent restName ->
-                    // var rest = Object.assign({}, tmp)
-                    stmts.Add(makeDecl restName (ECall(EProperty(EVar "Object", "assign"), [EObject []; tmpExpr])))
+                    stmts.Add(makeDecl restName (copyPropertiesExpr (EObject []) tmpExpr))
                     // Delete already-extracted keys
                     for key in extractedKeys do
                         stmts.Add(SExpr(EUnary(Delete, EProperty(EVar restName, key))))
@@ -1862,7 +1882,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                         if check state TLBracket || check state TLBrace then
                             // Nested: { prop: [a, b] } or { prop: {y} } or { prop: {y} = default }
                             ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
-                            let nestedTmp = sprintf "destructTmp%d" ParserThreadState.DestructTmpCounter
+                            let nestedTmp = syntheticName "destructTmp" ParserThreadState.DestructTmpCounter
                             let accessExpr = EProperty(tmpExpr, name)
                             let insertIdx = stmts.Count  // position before nested stmts
                             let nestedArity = desugarDestructRecursive state makeDecl (EVar nestedTmp) stmts
@@ -1929,7 +1949,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
 /// makeDecl: function to create a declaration statement from (name, initExpr)
 and private desugarDestructuring state (makeDecl: string -> Expr -> Stmt) : Stmt =
     ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
-    let tmpName = sprintf "destructTmp%d" ParserThreadState.DestructTmpCounter
+    let tmpName = syntheticName "destructTmp" ParserThreadState.DestructTmpCounter
     let stmts = ResizeArray<Stmt>()
     // Parse the pattern (consumes [ ] or { })
     let patternStart = peek state
@@ -2131,7 +2151,7 @@ and private parseFor state =
             // Destructuring in for-of: for (const [a, b] of arr) or for (const {x, y} of arr)
             ParserThreadState.ForOfTmpCounter <- ParserThreadState.ForOfTmpCounter + 1
             let n = ParserThreadState.ForOfTmpCounter
-            let valueTmp = sprintf "forOfValueTmp%d" n
+            let valueTmp = syntheticName "forOfValueTmp" n
             // Always use SVar for loop-internal destructuring temps (re-declared each iteration)
             let makeDecl nm expr = SVar(nm, Some expr)
             let stmts = ResizeArray<Stmt>()
@@ -2309,7 +2329,7 @@ and private parseTryCatch state =
                     bracketed state TLParen TRParen (fun state ->
                         if peek state = TLBrace || peek state = TLBracket then
                             ParserThreadState.DestructTmpCounter <- ParserThreadState.DestructTmpCounter + 1
-                            let syntheticName = sprintf "catchParamTmp%d" ParserThreadState.DestructTmpCounter
+                            let syntheticName = syntheticName "catchParamTmp" ParserThreadState.DestructTmpCounter
                             let makeDecl name expr = SLet(name, Some expr)
                             let stmts = ResizeArray<Stmt>()
                             let arity = desugarDestructRecursive state makeDecl (EVar syntheticName) stmts
@@ -2392,6 +2412,10 @@ and private parseClassBody state className =
     let mutable generatorMethods: Set<string> = Set.empty
     let mutable generatorStaticMethods: Set<string> = Set.empty
     let mutable generatorComputedMethods: Set<int> = Set.empty
+    // Which computed members are `static [expr]() {}`.
+    let mutable staticComputedMethods: Set<int> = Set.empty
+    // `constructor() {}` was written (an empty body is still an explicit constructor).
+    let mutable hasExplicitConstructor = false
     // Private fields/methods: (privateSymbolId, initExpr)
     let mutable privateInstanceFields: (int * Expr) list = []
 
@@ -2414,6 +2438,7 @@ and private parseClassBody state className =
             let (parameters, defaultStmts) = parseParametersWithDefaults state
             let body = parseBlock state
             if isGenerator then generatorComputedMethods <- Set.add computedMethods.Length generatorComputedMethods
+            if isStatic then staticComputedMethods <- Set.add computedMethods.Length staticComputedMethods
             computedMethods <- computedMethods @ [(keyExpr, parameters, defaultStmts @ body)]
         else
         // Check for private field/method
@@ -2476,6 +2501,7 @@ and private parseClassBody state className =
             if actualName = "constructor" then
                 constructorParams <- parameters'
                 constructorBody <- body'
+                hasExplicitConstructor <- true
             elif isStatic then
                 if isGenerator then generatorStaticMethods <- Set.add actualName generatorStaticMethods
                 staticMethods <- staticMethods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
@@ -2533,127 +2559,39 @@ and private parseClassBody state className =
             SFor(Option.map (rewriteThisStmt selfVar) init, Option.map (rewriteThisExpr selfVar) cond, Option.map (rewriteThisExpr selfVar) incr, rewriteThisStmt selfVar body)
         | _ -> stmt
 
-    // Handle inheritance: rewrite super() calls
-    let constructorBody' =
+    // `super`. The parent is never named: the heritage expression is evaluated once, by
+    // `classInherit`, and from then on the parent is whatever the class's (or its
+    // prototype object's) [[Prototype]] is - which is also what the spec says
+    // (GetSuperConstructor, HomeObject.[[GetPrototypeOf]]()).
+    //   super(args)        the parent constructor called with this `this`
+    //   super.m(args)      the parent's `m` called with this `this`
+    //   super.x            a read from the parent
+    // The calls are calls with an explicit `this` (Intrinsic.CallWithThis), not
+    // `.call` / `.apply` lookups on a function the page handed us.
+    let superConstructor = prototypeOfExpr (EVar className)
+    let superCalledFlag = "%superCalled"
+    let rewriteSuperInBodyWith (inStatic: bool) body =
         match parentClass with
-        | Some parent ->
+        | Some _ ->
+            let superHome =
+                if inStatic then superConstructor
+                else prototypeOfExpr (EProperty(EVar className, "prototype"))
             let rec rewriteSuperExpr expr =
                 match expr with
                 | ECall(EVar "super", args) ->
-                    match List.rev args with
-                    | ESpread spreadArg :: revPrefix ->
-                        let prefix = List.rev revPrefix |> List.map rewriteSuperExpr
-                        let applyArgs =
-                            match prefix with
-                            | [] -> rewriteSuperExpr spreadArg
-                            | _ -> ECall(EProperty(EArray prefix, "concat"), [rewriteSuperExpr spreadArg])
-                        ECall(EProperty(parent, "apply"), [EThis; applyArgs])
-                    | _ ->
-                        ECall(EProperty(parent, "call"), EThis :: List.map rewriteSuperExpr args)
+                    // Evaluates to `this`, as SuperCall does.
+                    EComma
+                        [ callWithThis superConstructor EThis (List.map rewriteSuperExpr args)
+                          EAssign(EVar superCalledFlag, EBool true)
+                          EThis ]
                 | ECall(EProperty(EVar "super", method), args) ->
-                    let target = EProperty(EProperty(parent, "prototype"), method)
-                    match List.rev args with
-                    | ESpread spreadArg :: revPrefix ->
-                        let prefix = List.rev revPrefix |> List.map rewriteSuperExpr
-                        let applyArgs =
-                            match prefix with
-                            | [] -> rewriteSuperExpr spreadArg
-                            | _ -> ECall(EProperty(EArray prefix, "concat"), [rewriteSuperExpr spreadArg])
-                        ECall(EProperty(target, "apply"), [EThis; applyArgs])
-                    | _ ->
-                        ECall(EProperty(target, "call"), EThis :: List.map rewriteSuperExpr args)
-                | EProperty(EVar "super", prop) ->
-                    EProperty(EProperty(parent, "prototype"), prop)
-                | ENew(ctor, args) -> ENew(rewriteSuperExpr ctor, List.map rewriteSuperExpr args)
-                | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
-                | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
-                | EProperty(obj, prop) -> EProperty(rewriteSuperExpr obj, prop)
-                | EIndex(obj, idx) -> EIndex(rewriteSuperExpr obj, rewriteSuperExpr idx)
-                | ECall(fn, args) -> ECall(rewriteSuperExpr fn, List.map rewriteSuperExpr args)
-                | EObject props ->
-                    EObject(props |> List.map (fun (k, v) ->
-                        let k' = match k with PropExpr e -> PropExpr(rewriteSuperExpr e) | other -> other
-                        (k', rewriteSuperExpr v)))
-                | EArray elems -> EArray(List.map rewriteSuperExpr elems)
-                | EAssign(lhs, rhs) -> EAssign(rewriteSuperExpr lhs, rewriteSuperExpr rhs)
-                | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rewriteSuperExpr lhs, rewriteSuperExpr rhs)
-                | ETernary(c, t, e) -> ETernary(rewriteSuperExpr c, rewriteSuperExpr t, rewriteSuperExpr e)
-                | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map rewriteSuperStmt body)
-                | EAwait e -> EAwait(rewriteSuperExpr e)
-                | EYield e -> EYield(rewriteSuperExpr e)
-                | EYieldStar e -> EYieldStar(rewriteSuperExpr e)
-                | ETemplateLiteral(parts, exprs) -> ETemplateLiteral(parts, List.map rewriteSuperExpr exprs)
-                | ESpread e -> ESpread(rewriteSuperExpr e)
-                | EComma exprs -> EComma(List.map rewriteSuperExpr exprs)
-                | EBuiltinCall(name, args) -> EBuiltinCall(name, List.map rewriteSuperExpr args)
-                | _ -> expr
-            and rewriteSuperStmt stmt =
-                match stmt with
-                | SExpr e -> SExpr(rewriteSuperExpr e)
-                | SVar(n, Some e) -> SVar(n, Some(rewriteSuperExpr e))
-                | SLet(n, Some e) -> SLet(n, Some(rewriteSuperExpr e))
-                | SConst(n, e) -> SConst(n, rewriteSuperExpr e)
-                | SIf(c, t, e) -> SIf(rewriteSuperExpr c, rewriteSuperStmt t, Option.map rewriteSuperStmt e)
-                | SWhile(c, b) -> SWhile(rewriteSuperExpr c, rewriteSuperStmt b)
-                | SDoWhile(b, c) -> SDoWhile(rewriteSuperStmt b, rewriteSuperExpr c)
-                | SFor(init, cond, incr, body) ->
-                    SFor(Option.map rewriteSuperStmt init, Option.map rewriteSuperExpr cond, Option.map rewriteSuperExpr incr, rewriteSuperStmt body)
-                | SForIn(v, obj, body) -> SForIn(v, rewriteSuperExpr obj, rewriteSuperStmt body)
-                | SForOf(v, iter, body) -> SForOf(v, rewriteSuperExpr iter, rewriteSuperStmt body)
-                | SReturn(Some e) -> SReturn(Some(rewriteSuperExpr e))
-                | SThrow e -> SThrow(rewriteSuperExpr e)
-                | SLabel(lbl, s) -> SLabel(lbl, rewriteSuperStmt s)
-                | SBlock stmts -> SBlock(List.map rewriteSuperStmt stmts)
-                | SSeq stmts -> SSeq(List.map rewriteSuperStmt stmts)
-                | STry(tryBody, exnVar, catchBody, finallyBody) ->
-                    STry(List.map rewriteSuperStmt tryBody, exnVar, List.map rewriteSuperStmt catchBody, Option.map (List.map rewriteSuperStmt) finallyBody)
-                | SSwitch(e, cases) ->
-                    SSwitch(rewriteSuperExpr e, cases |> List.map (fun c ->
-                        { Test = Option.map rewriteSuperExpr c.Test; Body = List.map rewriteSuperStmt c.Body }))
-                | SWith(e, body) -> SWith(rewriteSuperExpr e, List.map rewriteSuperStmt body)
-                | _ -> stmt
-            let ctorBody' = List.map rewriteSuperStmt constructorBody
-            // If no explicit constructor but has parent, generate implicit super(...args)
-            if constructorBody.IsEmpty then
-                let implicitParams = List.init 8 (sprintf "implicitParam%d")
-                constructorParams <- implicitParams
-                [SExpr(ECall(EProperty(parent, "call"), EThis :: (implicitParams |> List.map EVar)))]
-            else ctorBody'
-        | None -> constructorBody
-
-    // Prepend instance field initializers to constructor body: this.field = value
-    let instanceFieldInits =
-        instanceFields |> List.map (fun (name, value) ->
-            SExpr(EAssign(EProperty(EThis, name), value)))
-    // Private field initializers: this[EPrivateSymbol(id)] = value (symbol-keyed)
-    let privateFieldInits =
-        privateInstanceFields |> List.map (fun (id, value) ->
-            SExpr(EAssign(EIndex(EThis, EPrivateSymbol id), value)))
-    let fullBody = instanceFieldInits @ privateFieldInits @ constructorBody'
-
-    // Rewrite super references in method bodies for child classes
-    // `super.x` in an instance method reads the parent's prototype; in a static method it
-    // reads the parent constructor itself.
-    let rewriteSuperInBodyWith (inStatic: bool) body =
-        match parentClass with
-        | Some parent ->
-            let superHome = if inStatic then parent else EProperty(parent, "prototype")
-            let rec rewriteSuperExpr expr =
-                match expr with
-                | ECall(EProperty(EVar "super", method), args) ->
-                    let target = EProperty(superHome, method)
-                    match List.rev args with
-                    | ESpread spreadArg :: revPrefix ->
-                        let prefix = List.rev revPrefix |> List.map rewriteSuperExpr
-                        let applyArgs =
-                            match prefix with
-                            | [] -> rewriteSuperExpr spreadArg
-                            | _ -> ECall(EProperty(EArray prefix, "concat"), [rewriteSuperExpr spreadArg])
-                        ECall(EProperty(target, "apply"), [EThis; applyArgs])
-                    | _ ->
-                        ECall(EProperty(target, "call"), EThis :: List.map rewriteSuperExpr args)
+                    callWithThis (EProperty(superHome, method)) EThis (List.map rewriteSuperExpr args)
+                | ECall(EIndex(EVar "super", key), args) ->
+                    callWithThis (EIndex(superHome, rewriteSuperExpr key)) EThis (List.map rewriteSuperExpr args)
                 | EProperty(EVar "super", prop) ->
                     EProperty(superHome, prop)
+                | EIndex(EVar "super", key) ->
+                    EIndex(superHome, rewriteSuperExpr key)
                 | ENew(ctor, args) -> ENew(rewriteSuperExpr ctor, List.map rewriteSuperExpr args)
                 | EBinary(op, l, r) -> EBinary(op, rewriteSuperExpr l, rewriteSuperExpr r)
                 | EUnary(op, e) -> EUnary(op, rewriteSuperExpr e)
@@ -2669,6 +2607,7 @@ and private parseClassBody state className =
                 | ECompoundAssign(op, lhs, rhs) -> ECompoundAssign(op, rewriteSuperExpr lhs, rewriteSuperExpr rhs)
                 | ETernary(c, t, e) -> ETernary(rewriteSuperExpr c, rewriteSuperExpr t, rewriteSuperExpr e)
                 | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map rewriteSuperStmt body)
+                | EAsyncArrowFunction(parms, body) -> EAsyncArrowFunction(parms, List.map rewriteSuperStmt body)
                 | EAwait e -> EAwait(rewriteSuperExpr e)
                 | EYield e -> EYield(rewriteSuperExpr e)
                 | EYieldStar e -> EYieldStar(rewriteSuperExpr e)
@@ -2706,19 +2645,60 @@ and private parseClassBody state className =
         | None -> body
     let rewriteSuperInBody body = rewriteSuperInBodyWith false body
 
+    // Prepend instance field initializers to constructor body: this.field = value
+    let instanceFieldInits =
+        instanceFields |> List.map (fun (name, value) ->
+            SExpr(EAssign(EProperty(EThis, name), value)))
+    // Private field initializers: this[EPrivateSymbol(id)] = value (symbol-keyed)
+    let privateFieldInits =
+        privateInstanceFields |> List.map (fun (id, value) ->
+            SExpr(EAssign(EIndex(EThis, EPrivateSymbol id), value)))
+    let fieldInits = instanceFieldInits @ privateFieldInits
+
+    let fullBody =
+        match parentClass with
+        | Some _ when not hasExplicitConstructor ->
+            // The implicit constructor of a derived class, `constructor(...args) {
+            // super(...args) }`: every argument is forwarded, as the array the rest
+            // parameter already is (no iterator is consulted, as in the spec).
+            let restName = ImplicitConstructorArguments
+            constructorParams <- ["..." + restName]
+            fieldInits @ [ SExpr(EBuiltinCall("fn_apply", [superConstructor; EThis; EVar restName])) ]
+        | Some _ ->
+            // A derived constructor must have called `super(...)` by the time it
+            // finishes. (Reading `this` before the call is not detected.)
+            [ SVar(superCalledFlag, Some(EBool false)) ]
+            @ fieldInits
+            @ rewriteSuperInBody constructorBody
+            @ [ SIf(
+                    EUnary(Not, EVar superCalledFlag),
+                    SExpr(intrinsicCall DerivedConstructorCheck [EVar superCalledFlag]),
+                    None) ]
+        | None ->
+            // A class constructor cannot be called without `new`. A derived class
+            // gets the same check from the base class its `super(...)` reaches.
+            SExpr(intrinsicCall ClassCallCheck [EThis; EVar className])
+            :: (fieldInits @ constructorBody)
+
     // Members are DEFINED, not assigned: methods are non-enumerable data properties and
     // accessors are accessor properties, on the prototype (instance members) or on the
-    // constructor itself (static members). `Object.defineProperty` is how this parser
-    // already installed instance accessors.
-    let defineMember (target: Expr) (key: Expr) (descriptorProps: (PropKey * Expr) list) =
-        SExpr(ECall(EProperty(EVar "Object", "defineProperty"), [target; key; EObject descriptorProps]))
-    let defineMethod (target: Expr) (key: Expr) (funcExpr: Expr) =
-        defineMember target key
-            [ (PropName "value", funcExpr)
-              (PropName "writable", EBool true)
-              (PropName "configurable", EBool true) ]
-    /// One defineProperty per accessor name, carrying the getter and/or the setter.
-    let accessorDefinitions (target: Expr) (inStatic: bool) (members: (string * bool * bool * bool * string list * Stmt list) list) =
+    // constructor itself (static members). One `classDefineMembers` call defines them
+    // all; its argument is a flat array of (kind, key, a, b) groups
+    // (LangIntrinsicsRuntime.MemberKind: bit 0 = static, bit 1 = accessor).
+    let memberGroup (isStaticMember: bool) (isAccessor: bool) (key: Expr) (first: Expr) (second: Expr) =
+        let kind = (if isStaticMember then 1 else 0) ||| (if isAccessor then 2 else 0)
+        [ ENumber(float kind); key; first; second ]
+    let methodGroups (inStatic: bool) (members: (string * bool * bool * bool * string list * Stmt list) list) (generators: Set<string>) =
+        [ for (name, isGetter, isSetter, isAsyncMethod, parameters, body) in members do
+            if not isGetter && not isSetter then
+                let body' = rewriteSuperInBodyWith inStatic body
+                let funcExpr =
+                    if generators.Contains name then EGeneratorFunction(None, parameters, body')
+                    elif isAsyncMethod then EAsyncFunction(None, parameters, body')
+                    else EFunction(None, parameters, body')
+                yield! memberGroup inStatic false (EString name) funcExpr EUndefined ]
+    /// One group per accessor name, carrying the getter and/or the setter.
+    let accessorGroups (inStatic: bool) (members: (string * bool * bool * bool * string list * Stmt list) list) =
         let accessorMap = System.Collections.Generic.Dictionary<string, Stmt list option * (string list * Stmt list) option>()
         let order = System.Collections.Generic.List<string>()
         for (name, isGetter, isSetter, _, parameters, body) in members do
@@ -2733,64 +2713,45 @@ and private parseClassBody state className =
                 else accessorMap.[name] <- (fst prev, Some(parameters, body'))
         [ for name in order do
             let (getterBody, setterData) = accessorMap.[name]
-            let descriptorProps =
-                [ match getterBody with
-                  | Some gb -> yield (PropName "get", EFunction(None, [], gb))
-                  | None -> ()
-                  match setterData with
-                  | Some(sp, sb) -> yield (PropName "set", EFunction(None, sp, sb))
-                  | None -> ()
-                  yield (PropName "configurable", EBool true) ]
-            yield defineMember target (EString name) descriptorProps ]
-
-    let protoTarget = EProperty(EVar className, "prototype")
-    let protoMethodStmts =
-        let regularStmts =
-            [ for (name, isGetter, isSetter, isAsyncMethod, parameters, body) in methods do
-                if not isGetter && not isSetter then
-                    let body' = rewriteSuperInBody body
-                    let funcExpr =
-                        if generatorMethods.Contains name then EGeneratorFunction(None, parameters, body')
-                        elif isAsyncMethod then EAsyncFunction(None, parameters, body')
-                        else EFunction(None, parameters, body')
-                    yield defineMethod protoTarget (EString name) funcExpr ]
-
-        let accessorStmts = accessorDefinitions protoTarget false methods
-
-        let computedStmts =
-            computedMethods |> List.mapi (fun index (keyExpr, parameters, body) ->
-                let body' = rewriteSuperInBody body
-                defineMethod protoTarget keyExpr
-                    (if generatorComputedMethods.Contains index then EGeneratorFunction(None, parameters, body')
-                     else EFunction(None, parameters, body')))
-
-        regularStmts @ accessorStmts @ computedStmts
+            let getter =
+                match getterBody with
+                | Some gb -> EFunction(None, [], gb)
+                | None -> EUndefined
+            let setter =
+                match setterData with
+                | Some(sp, sb) -> EFunction(None, sp, sb)
+                | None -> EUndefined
+            yield! memberGroup inStatic true (EString name) getter setter ]
+    let computedGroups =
+        computedMethods
+        |> List.mapi (fun index (keyExpr, parameters, body) ->
+            let inStatic = staticComputedMethods.Contains index
+            let body' = rewriteSuperInBodyWith inStatic body
+            let funcExpr =
+                if generatorComputedMethods.Contains index then EGeneratorFunction(None, parameters, body')
+                else EFunction(None, parameters, body')
+            memberGroup inStatic false keyExpr funcExpr EUndefined)
+        |> List.concat
 
     // Static members live on the constructor. `this` inside one is the constructor it
-    // was called on, and a subclass finds them through its [[Prototype]] (set below).
-    let staticStmts =
-        [ for (name, isGetter, isSetter, isAsyncMethod, parameters, body) in staticMethods do
-            if not isGetter && not isSetter then
-                let body' = rewriteSuperInBodyWith true body
-                let funcExpr =
-                    if generatorStaticMethods.Contains name then EGeneratorFunction(None, parameters, body')
-                    elif isAsyncMethod then EAsyncFunction(None, parameters, body')
-                    else EFunction(None, parameters, body')
-                yield defineMethod (EVar className) (EString name) funcExpr ]
-        @ accessorDefinitions (EVar className) true staticMethods
+    // was called on, and a subclass finds them through its [[Prototype]] (set by
+    // `classInherit`).
+    let memberGroups =
+        methodGroups false methods generatorMethods
+        @ accessorGroups false methods
+        @ computedGroups
+        @ methodGroups true staticMethods generatorStaticMethods
+        @ accessorGroups true staticMethods
+    let memberStmts =
+        if memberGroups.IsEmpty then []
+        else [ SExpr(intrinsicCall ClassDefineMembers [EVar className; EArray memberGroups]) ]
 
-    // Set up prototype chain for inheritance
+    // The heritage: evaluated here, once. `classInherit` links the prototype objects
+    // (so `new B() instanceof A`) and the constructors (static members are inherited,
+    // and `super` finds the parent).
     let inheritStmts =
         match parentClass with
-        | Some parent ->
-            // Object.setPrototypeOf(B.prototype, A.prototype)
-            // This ensures: (new B()) instanceof A === true
-            // while preserving the function object's existing prototype object.
-            // Object.setPrototypeOf(B, A): static members are inherited.
-            [ SExpr(ECall(
-                EProperty(EVar "Object", "setPrototypeOf"),
-                [EProperty(EVar className, "prototype"); EProperty(parent, "prototype")]))
-              SExpr(ECall(EProperty(EVar "Object", "setPrototypeOf"), [EVar className; parent])) ]
+        | Some parent -> [ SExpr(intrinsicCall ClassInherit [EVar className; parent]) ]
         | None -> []
 
     // Static field initializers: ClassName.field = value
@@ -2815,8 +2776,7 @@ and private parseClassBody state className =
         privateSymbolDecls
         @ [SFunction(className, constructorParams, fullBody)]
         @ inheritStmts
-        @ protoMethodStmts
-        @ staticStmts
+        @ memberStmts
         @ staticFieldStmts
 
     match allStmts with

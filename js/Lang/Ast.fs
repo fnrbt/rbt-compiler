@@ -21,6 +21,45 @@ type UnaryOp =
     | Neg | Pos | Not | TypeOf | BitNot | Void | Delete
     | PreInc | PreDec | PostInc | PostDec
 
+/// Engine intrinsics the front end calls to implement language constructs.
+///
+/// An intrinsic is not a name: it is reached through a runtime-context slot
+/// (compiler/QuoteLang/LangIntrinsicsRuntime.fs `Slot`, CoroutineLayout.ContextSlot)
+/// that page code cannot read or replace. The parser builds `ECall(EIntrinsic i, args)`
+/// where it used to build `Object.defineProperty(...)`, `fn.call(...)` and the like.
+type Intrinsic =
+    /// Not a function: `ECall(EIntrinsic CallWithThis, fn :: thisArg :: args)` is a call of
+    /// `fn` with an explicit `this` (what `fn.call(thisArg, ...args)` was used for). The
+    /// arguments may contain spreads.
+    | CallWithThis
+    /// classInherit(ctor, parent)
+    | ClassInherit
+    /// classDefineMembers(ctor, [kind, key, a, b, ...]) - groups of four, see
+    /// LangIntrinsicsRuntime.MemberKind
+    | ClassDefineMembers
+    /// classCallCheck(this, ctor)
+    | ClassCallCheck
+    /// derivedConstructorCheck(superCalled)
+    | DerivedConstructorCheck
+    /// defineAccessor(obj, key, getter, setter) -> obj
+    | DefineAccessor
+    /// defineData(obj, key, value) -> obj
+    | DefineData
+    /// templateObject(cooked, raw) -> cooked
+    | TemplateObject
+    /// arrayRest(source, start) -> array
+    | ArrayRest
+    /// arrayAppend(target, items) -> target
+    | ArrayAppend
+    /// spreadAppend(target, iterable) -> target
+    | SpreadAppend
+
+/// The rest parameter of the constructor the compiler writes for a derived class that
+/// has none (`constructor(...args) { super(...args) }`). A compiler-internal marker,
+/// not a name: `%` cannot appear in an identifier. The HL tier, which has no rest
+/// parameters, recognises this one function by it (JsIRToHL.lowerFuncDef).
+let [<Literal>] ImplicitConstructorArguments = "%classArgs"
+
 /// Property key for object literals
 type PropKey = PropName of string | PropExpr of Expr | PropSpread | PropGetter of string | PropSetter of string
 
@@ -79,6 +118,8 @@ and Expr =
     | EBuiltinCall of string * Expr list  // $name(args) → calls registered builtin
     // Private class field symbol reference (unique int ID per #field per class)
     | EPrivateSymbol of int
+    // An engine intrinsic (never produced from source text; see `Intrinsic`)
+    | EIntrinsic of Intrinsic
 
 /// Statement AST
 and Stmt =
@@ -224,6 +265,7 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
     | ERegex _ -> Set.empty
     | EBuiltinCall(_, args) -> args |> List.map exprFreeVars |> List.fold Set.union Set.empty
     | EPrivateSymbol _ -> Set.empty
+    | EIntrinsic _ -> Set.empty
 
 and stmtFreeVars (stmt: Stmt) : string list =
     match stmt with
@@ -355,7 +397,7 @@ let rec private rewriteExpr (expr: Expr) : Expr =
     | ESpread e -> ESpread(rewriteExpr e)
     | EComma exprs -> EComma(exprs |> List.map rewriteExpr)
     | EBuiltinCall(name, args) -> EBuiltinCall(name, args |> List.map rewriteExpr)
-    | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _ | EPrivateSymbol _ -> expr
+    | ENumber _ | EString _ | EBool _ | ENull | EUndefined | EThis | EVar _ | ERegex _ | EPrivateSymbol _ | EIntrinsic _ -> expr
 
 and private rewriteStmt (stmt: Stmt) : Stmt =
     match stmt with

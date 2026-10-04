@@ -143,7 +143,8 @@ let rec private arrowBodyUsesThisInExpr (expr: AST.Expr) =
     | AST.EUndefined
     | AST.EVar _
     | AST.ERegex _
-    | AST.EPrivateSymbol _ -> false
+    | AST.EPrivateSymbol _
+    | AST.EIntrinsic _ -> false
     | AST.EFunction _
     | AST.EAsyncFunction _
     | AST.EGeneratorFunction _ -> false
@@ -265,7 +266,8 @@ let rec private exprNeedsArrowThisCapture (expr: AST.Expr) =
     | AST.EThis
     | AST.EVar _
     | AST.ERegex _
-    | AST.EPrivateSymbol _ -> false
+    | AST.EPrivateSymbol _
+    | AST.EIntrinsic _ -> false
     | AST.EBinary(_, a, b)
     | AST.EAssign(a, b)
     | AST.ECompoundAssign(_, a, b)
@@ -449,97 +451,24 @@ let private hasObjectAccessor (props: (AST.PropKey * AST.Expr) list) =
         | AST.PropSetter _ -> true
         | _ -> false)
 
-let private buildSpreadArrayAst (items: AST.Expr list) : AST.Expr =
-    let arrName = freshSynthetic "spreadArr"
-    let stmts =
-        [
-            yield AST.SVar(arrName, Some(AST.EArray []))
-            for item in items do
-                match item with
-                | AST.ESpread inner ->
-                    yield AST.SExpr(AST.EBuiltinCall("array_spread_append", [AST.EVar arrName; inner]))
-                | _ ->
-                    yield AST.SExpr(AST.EBuiltinCall("method_arr_push", [AST.EVar arrName; item]))
-            yield AST.SReturn(Some(AST.EVar arrName))
-        ]
-    AST.ECall(AST.EArrowFunction([], stmts), [])
+/// A call of an engine intrinsic: the function in its runtime-context slot, called
+/// with `this` = undefined. Not a name lookup.
+let private intrinsicCall (intrinsic: AST.Intrinsic) (args: JIR.Expr list) : JIR.Expr =
+    JIR.ECall(JIR.EIntrinsic intrinsic, Some(JIR.ELiteral JIR.LUndefined), args, JIR.CallKind.Plain, false)
 
-let private reflectApplyAst (fn: AST.Expr) (thisArg: AST.Expr) (argsExpr: AST.Expr) : AST.Expr =
-    AST.ECall(AST.EProperty(AST.EVar "Reflect", "apply"), [fn; thisArg; argsExpr])
+/// [[Call]] with an argument array, by builtin address: the code `Reflect.apply`
+/// and `Function.prototype.apply` run.
+let private applyCall (fn: JIR.Expr) (thisArg: JIR.Expr) (argsArray: JIR.Expr) : JIR.Expr =
+    JIR.EBuiltinCall("fn_apply", [fn; thisArg; argsArray])
 
-let private desugarSpreadCallAst (callee: AST.Expr) (args: AST.Expr list) : AST.Expr =
-    let argsExpr = buildSpreadArrayAst args
-    match callee with
-    | AST.EProperty(obj, name) ->
-        let objName = freshSynthetic "spreadObj"
-        let fnName = freshSynthetic "spreadFn"
-        AST.ECall(
-            AST.EArrowFunction(
-                [],
-                [
-                    AST.SVar(objName, Some obj)
-                    AST.SVar(fnName, Some(AST.EProperty(AST.EVar objName, name)))
-                    AST.SReturn(
-                        Some(
-                            reflectApplyAst (AST.EVar fnName) (AST.EVar objName) argsExpr))
-                ]),
-            [])
-    | AST.EIndex(obj, key) ->
-        let objName = freshSynthetic "spreadObj"
-        let keyName = freshSynthetic "spreadKey"
-        let fnName = freshSynthetic "spreadFn"
-        AST.ECall(
-            AST.EArrowFunction(
-                [],
-                [
-                    AST.SVar(objName, Some obj)
-                    AST.SVar(keyName, Some key)
-                    AST.SVar(fnName, Some(AST.EIndex(AST.EVar objName, AST.EVar keyName)))
-                    AST.SReturn(
-                        Some(
-                            reflectApplyAst (AST.EVar fnName) (AST.EVar objName) argsExpr))
-                ]),
-            [])
-    | _ ->
-        reflectApplyAst callee AST.EUndefined argsExpr
+/// [[Construct]] with an argument array, by builtin address: the code
+/// `Reflect.construct` runs.
+let private constructCall (ctor: JIR.Expr) (argsArray: JIR.Expr) : JIR.Expr =
+    JIR.EBuiltinCall("js_construct_apply", [ctor; argsArray; JIR.ELiteral JIR.LUndefined])
 
-let private desugarSpreadConstructAst (ctor: AST.Expr) (args: AST.Expr list) : AST.Expr =
-    let argsExpr = buildSpreadArrayAst args
-    AST.ECall(AST.EProperty(AST.EVar "Reflect", "construct"), [ctor; argsExpr])
-
-let private desugarSpreadArrayAst (items: AST.Expr list) : AST.Expr =
-    buildSpreadArrayAst items
-
-let private desugarObjectSpreadAst (props: (AST.PropKey * AST.Expr) list) : AST.Expr =
-    let objName = freshSynthetic "spreadObj"
-    let defineAccessor kind name value =
-        let descProps =
-            [
-                AST.PropName kind, value
-                AST.PropName "enumerable", AST.EBool true
-                AST.PropName "configurable", AST.EBool true
-            ]
-        AST.ECall(
-            AST.EProperty(AST.EVar "Object", "defineProperty"),
-            [AST.EVar objName; AST.EString name; AST.EObject descProps])
-    let stmts =
-        [
-            yield AST.SVar(objName, Some(AST.EObject []))
-            for (key, value) in props do
-                match key with
-                | AST.PropName name ->
-                    yield AST.SExpr(AST.EAssign(AST.EProperty(AST.EVar objName, name), value))
-                | AST.PropExpr expr ->
-                    yield AST.SExpr(AST.EAssign(AST.EIndex(AST.EVar objName, expr), value))
-                | AST.PropSpread ->
-                    yield AST.SExpr(AST.ECall(AST.EProperty(AST.EVar "Object", "assign"), [AST.EVar objName; value]))
-                | AST.PropGetter name ->
-                    yield AST.SExpr(defineAccessor "get" name value)
-                | AST.PropSetter name ->
-                    yield AST.SExpr(defineAccessor "set" name value)
-            yield AST.SReturn(Some(AST.EVar objName))
-        ]
-    AST.ECall(AST.EArrowFunction([], stmts), [])
+/// Split a list into its leading run of elements satisfying `pred` and the rest.
+let private splitLeading (pred: 'a -> bool) (items: 'a list) : 'a list * 'a list =
+    List.takeWhile pred items, List.skipWhile pred items
 
 let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     match expr with
@@ -552,7 +481,6 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
         match scope.InArrow, scope.ThisAlias with
         | true, Some alias -> JIR.EVar alias
         | _ -> JIR.EThis
-    | AST.EVar "globalThis" -> JIR.EGlobalThis
     | AST.EVar name ->
         match resolveLocalName scope name with
         | Some localName -> JIR.EVar localName
@@ -583,8 +511,55 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
         JIR.ERead(lowerExpr scope obj, JIR.Private id, false)
     | AST.EIndex(obj, key) ->
         JIR.ERead(lowerExpr scope obj, JIR.Computed(lowerExpr scope key), false)
-    | AST.ECall(_, args) when hasSpreadArgs args ->
-        lowerExpr scope (desugarSpreadCallAst (match expr with | AST.ECall(callee, _) -> callee | _ -> failwith "unreachable") args)
+    | AST.EIntrinsic intrinsic ->
+        JIR.EIntrinsic intrinsic
+    | AST.ECall(AST.EIntrinsic AST.CallWithThis, fn :: thisArg :: args) ->
+        // `fn` called with an explicit `this`: callee, receiver, arguments, in that order.
+        let loweredFn = lowerExpr scope fn
+        let loweredThis = lowerExpr scope thisArg
+        if hasSpreadArgs args then
+            applyCall loweredFn loweredThis (lowerSpreadArray scope args)
+        else
+            JIR.ECall(loweredFn, Some loweredThis, args |> List.map (lowerExpr scope), JIR.CallKind.Plain, false)
+    | AST.ECall(AST.EIntrinsic AST.CallWithThis, _) ->
+        unsupported "Intrinsic.CallWithThis needs a callee and a receiver"
+    | AST.ECall(AST.EIntrinsic AST.ClassDefineMembers, [ctor; AST.EArray groups]) ->
+        intrinsicCall AST.ClassDefineMembers [lowerExpr scope ctor; JIR.EArray(lowerClassMemberGroups scope groups)]
+    | AST.ECall(AST.EIntrinsic intrinsic, args) ->
+        intrinsicCall intrinsic (args |> List.map (lowerExpr scope))
+    | AST.ECall(callee, args) when hasSpreadArgs args ->
+        // `f(...xs)`: the arguments are collected into an array and the callee is
+        // applied to it. A member callee is read from a receiver evaluated once
+        // (before the arguments), which is also the call's `this`.
+        let withReceiver (obj: AST.Expr) (key: JIR.Expr -> JIR.PropertyKey) =
+            let receiver = JIR.EVar(freshSyntheticVar scope "spreadThis")
+            let loweredObj = lowerExpr scope obj
+            let fnTemp = JIR.EVar(freshSyntheticVar scope "spreadFn")
+            let propertyKey = key receiver
+            JIR.ESequence [
+                JIR.EAssign(receiver, loweredObj)
+                JIR.EAssign(fnTemp, JIR.ERead(receiver, propertyKey, false))
+                applyCall fnTemp receiver (lowerSpreadArray scope args)
+            ]
+        match callee with
+        | AST.EProperty(obj, name) -> withReceiver obj (fun _ -> JIR.Named name)
+        | AST.EIndex(obj, AST.EPrivateSymbol id) -> withReceiver obj (fun _ -> JIR.Private id)
+        | AST.EIndex(obj, key) ->
+            // receiver, then key, then the read - then the arguments
+            let receiver = JIR.EVar(freshSyntheticVar scope "spreadThis")
+            let keyTemp = JIR.EVar(freshSyntheticVar scope "spreadKey")
+            let fnTemp = JIR.EVar(freshSyntheticVar scope "spreadFn")
+            let loweredObj = lowerExpr scope obj
+            let loweredKey = lowerExpr scope key
+            JIR.ESequence [
+                JIR.EAssign(receiver, loweredObj)
+                JIR.EAssign(keyTemp, loweredKey)
+                JIR.EAssign(fnTemp, JIR.ERead(receiver, JIR.Computed keyTemp, false))
+                applyCall fnTemp receiver (lowerSpreadArray scope args)
+            ]
+        | _ ->
+            let loweredCallee = lowerExpr scope callee
+            applyCall loweredCallee (JIR.ELiteral JIR.LUndefined) (lowerSpreadArray scope args)
     | AST.ECall(AST.EProperty(obj, name), args) ->
         let loweredObj = lowerExpr scope obj
         JIR.ECall(
@@ -609,22 +584,15 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
             args |> List.map (lowerExpr scope),
             JIR.CallKind.Method,
             false)
-    | AST.ECall(AST.EVar "RegExp", [AST.EString pattern]) ->
-        JIR.ECall(JIR.EVar "RegExp", None, [JIR.ELiteral(JIR.LString pattern); JIR.ELiteral(JIR.LString "")], JIR.CallKind.Construct, false)
-    | AST.ECall(AST.EVar "RegExp", [AST.EString pattern; AST.EString flags]) ->
-        JIR.ECall(JIR.EVar "RegExp", None, [JIR.ELiteral(JIR.LString pattern); JIR.ELiteral(JIR.LString flags)], JIR.CallKind.Construct, false)
     | AST.ECall(fn, args) ->
         JIR.ECall(lowerExpr scope fn, None, args |> List.map (lowerExpr scope), JIR.CallKind.Plain, false)
-    | AST.ENew(AST.EVar "RegExp", [AST.EString pattern]) ->
-        JIR.ECall(JIR.EVar "RegExp", None, [JIR.ELiteral(JIR.LString pattern); JIR.ELiteral(JIR.LString "")], JIR.CallKind.Construct, false)
-    | AST.ENew(AST.EVar "RegExp", [AST.EString pattern; AST.EString flags]) ->
-        JIR.ECall(JIR.EVar "RegExp", None, [JIR.ELiteral(JIR.LString pattern); JIR.ELiteral(JIR.LString flags)], JIR.CallKind.Construct, false)
-    | AST.ENew(_, args) when hasSpreadArgs args ->
-        lowerExpr scope (desugarSpreadConstructAst (match expr with | AST.ENew(ctor, _) -> ctor | _ -> failwith "unreachable") args)
+    | AST.ENew(ctor, args) when hasSpreadArgs args ->
+        let loweredCtor = lowerExpr scope ctor
+        constructCall loweredCtor (lowerSpreadArray scope args)
     | AST.ENew(ctor, args) ->
         JIR.ECall(lowerExpr scope ctor, None, args |> List.map (lowerExpr scope), JIR.CallKind.Construct, false)
     | AST.EObject props when hasObjectSpread props || hasObjectAccessor props ->
-        lowerExpr scope (desugarObjectSpreadAst props)
+        lowerObjectWithSpreadOrAccessors scope props
     | AST.EObject props ->
         // PropertyDefinitionEvaluation: a shorthand method `{ m() {} }` and a plain
         // `{ m: function () {} }` both take the property key as the function name.
@@ -639,7 +607,7 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
                     | _ -> lowerExpr scope v
                 lowerPropKey scope k, value))
     | AST.EArray items when hasSpreadArgs items ->
-        lowerExpr scope (desugarSpreadArrayAst items)
+        lowerSpreadArray scope items
     | AST.EArray items ->
         JIR.EArray(items |> List.map (lowerExpr scope))
     | AST.EAssign(lhs, rhs) ->
@@ -680,11 +648,94 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.EComma exprs ->
         JIR.ESequence(exprs |> List.map (lowerExpr scope))
     | AST.ERegex(pattern, flags) ->
-        JIR.ECall(JIR.EVar "RegExp", None, [JIR.ELiteral(JIR.LString pattern); JIR.ELiteral(JIR.LString flags)], JIR.CallKind.Construct, false)
+        // A regex literal creates a RegExp with the intrinsic prototype: the regex
+        // compiler by address (the code the RegExp constructor itself runs), whatever
+        // the page has bound `RegExp` to.
+        JIR.EBuiltinCall("regex_compile", [JIR.ELiteral(JIR.LString pattern); JIR.ELiteral(JIR.LString flags)])
     | AST.EBuiltinCall(name, args) ->
         JIR.EBuiltinCall(name, args |> List.map (lowerExpr scope))
     | AST.EPrivateSymbol id ->
         JIR.ELiteral(JIR.LNumber(float id))
+
+/// An array built from items some of which are spreads (`[a, ...xs, b]`, and the
+/// argument list of `f(a, ...xs)`). The leading plain items are an array literal;
+/// every spread is appended through the iteration protocol (`spreadAppend`), every
+/// later run of plain items by index (`arrayAppend`). Evaluation stays left to right,
+/// and there is no closure and no temporary, so `yield` / `await` may appear in an item.
+and private lowerSpreadArray (scope: LowerScope) (items: AST.Expr list) : JIR.Expr =
+    let isPlain = function AST.ESpread _ -> false | _ -> true
+    let leading, rest = splitLeading isPlain items
+    let rec go (acc: JIR.Expr) (remaining: AST.Expr list) =
+        match remaining with
+        | [] -> acc
+        | AST.ESpread inner :: tail ->
+            go (intrinsicCall AST.SpreadAppend [acc; lowerExpr scope inner]) tail
+        | _ ->
+            let run, tail = splitLeading isPlain remaining
+            go (intrinsicCall AST.ArrayAppend [acc; JIR.EArray(run |> List.map (lowerExpr scope))]) tail
+    go (JIR.EArray(leading |> List.map (lowerExpr scope))) rest
+
+/// An object literal with spreads or accessors. The leading plain members are an
+/// object literal; after that each member is applied to the object in source order:
+/// a spread copies own enumerable properties (`js_object_assign`, the code behind
+/// `Object.assign`, by address), a run of named members likewise from a literal of
+/// its own, a computed member and an accessor are defined by intrinsics.
+and private lowerObjectWithSpreadOrAccessors (scope: LowerScope) (props: (AST.PropKey * AST.Expr) list) : JIR.Expr =
+    let lowerMember (k, v) =
+        let value =
+            match k with
+            | AST.PropName key -> lowerExprNamed scope key v
+            | _ -> lowerExpr scope v
+        lowerPropKey scope k, value
+    let isPlain (k, _) = match k with AST.PropName _ | AST.PropExpr _ -> true | _ -> false
+    let isNamed (k, _) = match k with AST.PropName _ -> true | _ -> false
+    let copyInto (target: JIR.Expr) (source: JIR.Expr) = JIR.EBuiltinCall("js_object_assign", [target; source])
+    let undefinedLit = JIR.ELiteral JIR.LUndefined
+    let leading, rest = splitLeading isPlain props
+    let rec go (acc: JIR.Expr) (remaining: (AST.PropKey * AST.Expr) list) =
+        match remaining with
+        | [] -> acc
+        | (AST.PropSpread, value) :: tail ->
+            go (copyInto acc (lowerExpr scope value)) tail
+        | (AST.PropGetter name, getter) :: tail ->
+            let fn = lowerExprNamed scope ("get " + name) getter
+            go (intrinsicCall AST.DefineAccessor [acc; JIR.ELiteral(JIR.LString name); fn; undefinedLit]) tail
+        | (AST.PropSetter name, setter) :: tail ->
+            let fn = lowerExprNamed scope ("set " + name) setter
+            go (intrinsicCall AST.DefineAccessor [acc; JIR.ELiteral(JIR.LString name); undefinedLit; fn]) tail
+        | (AST.PropExpr key, value) :: tail ->
+            let loweredKey = lowerExpr scope key
+            go (intrinsicCall AST.DefineData [acc; loweredKey; lowerExpr scope value]) tail
+        | (AST.PropName _, _) :: _ ->
+            let run, tail = splitLeading isNamed remaining
+            go (copyInto acc (JIR.EObject(run |> List.map lowerMember))) tail
+    go (JIR.EObject(leading |> List.map lowerMember)) rest
+
+/// The member array of `classDefineMembers`: groups of (kind, key, a, b), see
+/// LangIntrinsicsRuntime.MemberKind. A member with a literal key gives its
+/// function(s) that key as `name` (`get k` / `set k` for an accessor).
+and private lowerClassMemberGroups (scope: LowerScope) (groups: AST.Expr list) : JIR.Expr list =
+    let groupSize = Js.QuoteLang.LangIntrinsicsRuntime.MemberKind.groupSize
+    if groups.Length % groupSize <> 0 then
+        unsupported "classDefineMembers: member array length %d is not a multiple of %d" groups.Length groupSize
+    groups
+    |> List.chunkBySize groupSize
+    |> List.collect (fun group ->
+        match group with
+        | [kind; key; first; second] ->
+            let isAccessor =
+                match kind with
+                | AST.ENumber n -> (int n &&& 2) <> 0
+                | _ -> false
+            let named (prefix: string) (fn: AST.Expr) =
+                match key with
+                | AST.EString name -> lowerExprNamed scope (prefix + name) fn
+                | _ -> lowerExpr scope fn
+            let loweredKind = lowerExpr scope kind
+            let loweredKey = lowerExpr scope key
+            if isAccessor then [ loweredKind; loweredKey; named "get " first; named "set " second ]
+            else [ loweredKind; loweredKey; named "" first; lowerExpr scope second ]
+        | _ -> unsupported "classDefineMembers: malformed member group")
 
 and private lowerAssign (scope: LowerScope) (lhs: AST.Expr) (rhs: AST.Expr) : JIR.Expr =
     match lhs with
@@ -968,7 +1019,7 @@ and private lowerStmt (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt =
         // NamedEvaluation names it accordingly.
         JIR.SExportDefault(lowerExprNamed scope "default" expr)
     | AST.SPrivateSymbolDecl id ->
-        JIR.SVarDecl [{ Name = sprintf "__private_%d" id; Kind = JIR.BindingKind.Const; Value = Some(JIR.ELiteral(JIR.LNumber(float id))) }]
+        JIR.SVarDecl [{ Name = sprintf "%%%%private_%d" id; Kind = JIR.BindingKind.Const; Value = Some(JIR.ELiteral(JIR.LNumber(float id))) }]
 
 and private lowerStmtMany (scope: LowerScope) (stmt: AST.Stmt) : JIR.Stmt list =
     match stmt with

@@ -185,6 +185,9 @@ let private runtimeContextSlotValue (slot: int64) =
             [ HL.CtxPtr
               HL.Const(Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L) ]))
 
+/// Arguments the implicit constructor of a derived class forwards on this tier.
+let private implicitConstructorArity = 8
+
 let resetProcessLocalStateForTesting () =
     tmpCounter <- 0
 
@@ -214,7 +217,7 @@ let private mentionedNames (stmts: Stmt list) : Set<string> =
         | Computed e -> expr e
     and expr (e: Expr) =
         match e with
-        | ELiteral _ | EThis | EGlobalThis -> ()
+        | ELiteral _ | EThis | EGlobalThis | EIntrinsic _ -> ()
         | EVar name -> names.Add name |> ignore
         | EObject props -> props |> List.iter (fun (k, v) -> key k; expr v)
         | EArray items | ESequence items -> List.iter expr items
@@ -276,6 +279,7 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
     | EVar name -> lowerNameRead ctx name
     | EThis -> HL.Var(id "this")
     | EGlobalThis -> globalThis ()
+    | EIntrinsic intrinsic -> runtimeContextSlotValue (intrinsicSlot intrinsic)
     | EObject props ->
         let objId = fresh "obj"
         let writes =
@@ -579,6 +583,23 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
     | Ordinary -> ()
     | Async -> unsupportedSuspension (sprintf "async function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
     | Generator -> unsupportedSuspension (sprintf "generator function %s" (Js.Compile.JsIR.canonicalFunctionName fn))
+    // This tier has no rest parameters: a function declaring one does not compile
+    // below HL. The one rest parameter the compiler itself writes - the implicit
+    // constructor of a derived class, forwarding its arguments to the parent - is
+    // given a fixed number of positional parameters here instead, so derived classes
+    // without a constructor keep compiling on this tier. It forwards exactly
+    // `implicitConstructorArity` arguments (the baseline tier forwards all of them).
+    let fn =
+        match fn.RestParameter with
+        | Some rest when rest = Js.Lang.Ast.ImplicitConstructorArguments ->
+            let forwarded = List.init implicitConstructorArity (fun i -> sprintf "%s%d" rest i)
+            { fn with
+                Parameters = fn.Parameters @ forwarded
+                RestParameter = None
+                Body =
+                    SVarDecl [ { Name = rest; Kind = Var; Value = Some(EArray(forwarded |> List.map EVar)) } ]
+                    :: fn.Body }
+        | _ -> fn
     let localScope =
         collectDeclaredNames fn.Body
         |> Set.union ctx.ScopeNames
@@ -1277,7 +1298,6 @@ let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.
     // globalThis/this are pre-bound locals of main.
     let topScope =
         Set.empty
-        |> Set.add "globalThis"
         |> Set.add "this"
     let ctx = {
         emptyCtx with
@@ -1285,12 +1305,13 @@ let compileProgramWithOptions (options: CompileOptions) (program: Program) : HL.
             ScopeNames = topScope
             // Program-scope declarations are globals; the only lexical names here are
             // catch parameters, shared with a nested function exactly like a local.
-            CellNames = Set.remove "this" (Set.remove "globalThis" (capturedNames program.Body))
+            CellNames = Set.remove "this" (capturedNames program.Body)
     }
     let mainBody = lowerStmtListWithTopLevelReturn ctx (hoistFunctionDeclarations program.Body)
     { HL.Main =
-        HL.Let([id "globalThis"], globalThis (),
-            HL.Let([id "this"], globalThis (), mainBody)) }
+        // `globalThis` is not bound here: it is an ordinary property of the global
+        // object, read like any other global name (and shadowed like one).
+        HL.Let([id "this"], globalThis (), mainBody) }
     |> requireJavaScriptHighLangModule "js-ir-to-highlang"
 
 let compileProgram (program: Program) : HL.Module =

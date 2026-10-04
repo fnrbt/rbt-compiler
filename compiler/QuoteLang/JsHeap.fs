@@ -127,7 +127,8 @@ module RuntimeContextSlot =
     /// `Array.prototype[Symbol.iterator]` and this `next` are both the originals.
     let arrayIteratorPrototype = 27L
     let arrayIteratorNext = 28L
-    // 29..37: iteration protocol intrinsics, numbered in CoroutineLayout.ContextSlot.
+    // 29..45: iteration protocol and async intrinsics, numbered in CoroutineLayout.ContextSlot.
+    // 46..55: language-construct intrinsics, numbered in LangIntrinsicsRuntime.Slot.
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 let runtimeContextSet (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
@@ -322,6 +323,9 @@ let internalSetByValue (_obj: Value) (_key: Value) (_value: Value) : Value = fai
 let defineOwnData (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
 let defineOwnDataByValue (_obj: Value) (_key: Value) (_value: Value) : Value = failwith "QuoteLang marker"
 let deleteOwn (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
+/// [[DefineOwnProperty]] with a descriptor object: the entry `Object.defineProperty`
+/// uses, reached by address. Returns the object.
+let defineProperty (_obj: Value) (_key: Value) (_descriptor: Value) : Value = failwith "QuoteLang marker"
 let setAccessorSetter (_obj: Value) (_key: Value) (_setter: Value) : Value = failwith "QuoteLang marker"
 let setOwnPropertyFlagsByValue (_obj: Value) (_key: Value) (_flags: int64) : Value = failwith "QuoteLang marker"
 let setGlobal (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"

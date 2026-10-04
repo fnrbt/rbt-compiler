@@ -45,6 +45,10 @@ type Expr =
     | EVar of string
     | EThis
     | EGlobalThis
+    /// An engine intrinsic: a function held in a runtime-context slot (`intrinsicSlot`).
+    /// It is not a binding - nothing the page does to a global or a property changes
+    /// what this evaluates to. Language constructs are implemented by calling these.
+    | EIntrinsic of Ast.Intrinsic
     | EObject of (PropertyKey * Expr) list
     | EArray of Expr list
     | EFunction of FuncDef
@@ -141,6 +145,22 @@ type Program = {
     Body: Stmt list
 }
 
+/// The runtime-context slot an intrinsic's function lives in
+/// (compiler/QuoteLang/LangIntrinsicsRuntime.fs, CoroutineLayout.ContextSlot).
+let intrinsicSlot (intrinsic: Ast.Intrinsic) : int64 =
+    match intrinsic with
+    | Ast.ClassInherit -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classInherit
+    | Ast.ClassDefineMembers -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classDefineMembers
+    | Ast.ClassCallCheck -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.classCallCheck
+    | Ast.DerivedConstructorCheck -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.derivedConstructorCheck
+    | Ast.DefineAccessor -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.defineAccessor
+    | Ast.DefineData -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.defineData
+    | Ast.TemplateObject -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.templateObject
+    | Ast.ArrayRest -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.arrayRest
+    | Ast.ArrayAppend -> Js.QuoteLang.LangIntrinsicsRuntime.Slot.arrayAppend
+    | Ast.SpreadAppend -> Js.QuoteLang.CoroutineLayout.ContextSlot.spreadAppend
+    | Ast.CallWithThis -> failwith "Intrinsic.CallWithThis is a call form, not a function: JsAstToJsIR lowers it to a call with an explicit this"
+
 /// Canonical FuncId of the top-level program body. Function stamping starts at 1.
 let [<Literal>] ProgramFuncId = 0
 
@@ -166,7 +186,8 @@ module Analysis =
         | ELiteral _
         | EVar _
         | EThis
-        | EGlobalThis -> 1
+        | EGlobalThis
+        | EIntrinsic _ -> 1
         | EObject props ->
             1 + (props |> List.sumBy (fun (_, v) -> exprNodeCount v))
         | EArray items
@@ -310,6 +331,7 @@ module Traversal =
             | EVar _
             | EThis
             | EGlobalThis
+            | EIntrinsic _
             | EYield(_, None) -> ()
         let rec walkStmt stmt =
             match stmt with
@@ -366,6 +388,7 @@ module Pretty =
             | EVar name -> sprintf "Var(%s)" name
             | EThis -> "This"
             | EGlobalThis -> "GlobalThis"
+            | EIntrinsic intrinsic -> sprintf "Intrinsic(%A)" intrinsic
             | EObject props -> sprintf "Object(%d)" props.Length
             | EArray elems -> sprintf "Array(%d)" elems.Length
             | EFunction fn -> sprintf "Function(%A,%d)" fn.Kind fn.Parameters.Length
