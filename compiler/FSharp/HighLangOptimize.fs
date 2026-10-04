@@ -165,11 +165,11 @@ and private computeFreeVars expr =
         let bindingVars =
             bindings
             |> List.fold (fun acc (_, ps, rest, b) ->
-                let bound = Set.ofList ps |> fun s -> rest |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
+                let bound = Set.ofList (HL.Params.all ps) |> fun s -> rest |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
                 Set.union acc (Set.difference (freeVars b) bound)) Set.empty
         Set.difference (Set.union bindingVars (freeVars body)) names
     | HL.Lambda(ps, rest, body) ->
-        let bound = Set.ofList ps |> fun s -> rest |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
+        let bound = Set.ofList (HL.Params.all ps) |> fun s -> rest |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
         Set.difference (freeVars body) bound
     | HL.Seq(a, b) -> Set.union (freeVars a) (freeVars b)
     | HL.IfJsBool(c, t, e)
@@ -376,7 +376,7 @@ let rec private boundVars expr =
             bindings
             |> List.map (fun (_, ps, rest, b) ->
                 Set.unionMany [
-                    Set.ofList ps
+                    Set.ofList (HL.Params.all ps)
                     rest |> Option.map Set.singleton |> Option.defaultValue Set.empty
                     boundVars b
                 ])
@@ -384,7 +384,7 @@ let rec private boundVars expr =
         Set.unionMany [bindingNames; bindingVars; boundVars body]
     | HL.Lambda(ps, rest, body) ->
         Set.unionMany [
-            Set.ofList ps
+            Set.ofList (HL.Params.all ps)
             rest |> Option.map Set.singleton |> Option.defaultValue Set.empty
             boundVars body
         ]
@@ -459,13 +459,13 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
                 bindings
                 |> List.map (fun (name, ps, rest, body) ->
                     let localSubst =
-                        removeMany ps outerSubst
+                        removeMany (HL.Params.all ps) outerSubst
                         |> fun s -> rest |> Option.map (fun r -> Map.remove r s) |> Option.defaultValue s
                     name, ps, rest, substitute localSubst body)
             HL.LetRec(bindings', substitute outerSubst body)
         | HL.Lambda(ps, rest, body) ->
             let subst' =
-                removeMany ps subst
+                removeMany (HL.Params.all ps) subst
                 |> fun s -> rest |> Option.map (fun r -> Map.remove r s) |> Option.defaultValue s
             HL.Lambda(ps, rest, substitute subst' body)
         | HL.Seq(a, b) -> HL.Seq(go a, go b)
@@ -611,7 +611,7 @@ let private pruneUnreferencedLetRec bindings body =
     let names = bindings |> List.map (fun (name, _, _, _) -> name) |> Set.ofList
     let refsOfBinding (_, ps, rest, b) =
         let bound =
-            Set.ofList ps
+            Set.ofList (HL.Params.all ps)
             |> fun s -> rest |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
         Set.intersect names (Set.difference (freeVars b) bound)
     let refMap =
@@ -672,12 +672,12 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
             |> List.map (fun (name, ps, rest, body) ->
                 let shadows =
                     name = lowered
-                    || List.contains lowered ps
+                    || List.contains lowered (HL.Params.all ps)
                     || (rest |> Option.exists ((=) lowered))
                 name, ps, rest, if shadows then body else go body)
         HL.LetRec(bindings', if rewriteBody then go body else body)
     | HL.Lambda(ps, rest, body) ->
-        if List.contains lowered ps || (rest |> Option.exists ((=) lowered)) then
+        if List.contains lowered (HL.Params.all ps) || (rest |> Option.exists ((=) lowered)) then
             HL.Lambda(ps, rest, body)
         else
             HL.Lambda(ps, rest, go body)
@@ -805,7 +805,10 @@ let rec private optimizeExprPass expr =
             timed "inline-candidates" (fun () ->
                 bindings'
                 |> List.choose (fun (name, ps, rest, body) ->
-                    if inlineCandidate maxNodes name ps rest body then Some(name, (ps, body))
+                    // Inlining binds parameters positionally (receiver first), which is
+                    // how every HighLang call supplies its arguments.
+                    let positional = HL.Params.all ps
+                    if inlineCandidate maxNodes name positional rest body then Some(name, (positional, body))
                     else None)
                 |> Map.ofList)
         let bindings'' =

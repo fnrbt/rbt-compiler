@@ -186,20 +186,126 @@ let private bindVarWithId (env: TypeEnv) (var: Var) (typ: TrackedType) (id: Iden
         VarIds = Map.add var id env.VarIds
         NameIds = Map.add var.Name id env.NameIds }
 
-let private isThisLikeParamName (name: string) =
-    name = "this"
-    || name = "thisArg"
-    || name = "_thisArg"
-    || name = "thisValue"
-    || name = "_thisValue"
-    || name.StartsWith("arrowThis")
+// ----------------------------------------------------------------------------
+// JS-callable local functions
+// ----------------------------------------------------------------------------
+// Whether a quotation-local function takes a receiver is decided by how the
+// quotation REGISTERS it, never by what its first parameter is called: a local
+// function passed to a DSL marker parameter carrying [<JsCallable>]
+// (JsHeap.functionValue, JsObjectDef/JsClass method and class definitions) is
+// handed to JavaScript, JavaScript calls it with a receiver, and so its first
+// parameter is its `this`. Every other local function is an ordinary helper.
 
-let private bindParam (env: TypeEnv) (index: int) (var: Var) (typ: TrackedType) =
-    if index = 0 && isThisLikeParamName var.Name then
-        let id = Ident.gen "this"
-        bindVarWithId env var typ id, id
+/// The JS-callable local functions of the quotation being compiled.
+let private jsCallableFunctions = new ThreadLocal<HashSet<Var>>(fun () -> HashSet<Var>())
+
+let private isJsCallableParameter (p: ParameterInfo) =
+    p.IsDefined(typeof<Js.QuoteLang.QuoteLang.JsCallableAttribute>, false)
+
+/// Split a marker call's arguments into the local functions it registers as
+/// JS-callable and everything else.
+let private splitJsCallableArgs (mi: MethodInfo) (args: Expr list) : Var list * Expr list =
+    let pars = mi.GetParameters()
+    let registered = ResizeArray<Var>()
+    let others = ResizeArray<Expr>()
+    args
+    |> List.iteri (fun i arg ->
+        match arg with
+        | Var v when i < pars.Length && isJsCallableParameter pars.[i] && FSharpType.IsFunction v.Type ->
+            registered.Add v
+        | _ -> others.Add arg)
+    List.ofSeq registered, List.ofSeq others
+
+/// Find the JS-callable local functions of a quotation, and reject the uses
+/// that would give such a function two calling conventions.
+let private collectJsCallableFunctions (name: string) (expr: Expr) : HashSet<Var> =
+    let registered = HashSet<Var>()
+    let localFunctions = HashSet<Var>()
+    let rec collect (e: Expr) =
+        match e with
+        | Let(v, Lambda(_, _), _) -> localFunctions.Add v |> ignore
+        | LetRecursive(bindings, _) -> for (v, _) in bindings do localFunctions.Add v |> ignore
+        | _ -> ()
+        match e with
+        | Call(target, mi, args) ->
+            let vars, _ = splitJsCallableArgs mi args
+            for v in vars do registered.Add v |> ignore
+            target |> Option.iter collect
+            args |> List.iter collect
+        | ShapeVar _ -> ()
+        | ShapeLambda(_, body) -> collect body
+        | ShapeCombination(_, args) -> args |> List.iter collect
+    collect expr
+    for v in registered do
+        if not (localFunctions.Contains v) then
+            failwithf
+                "QuoteLang (%s): '%s' is handed to JavaScript as a function but is not a let-bound local function, so its calling convention is unknown. Register the function where it is defined."
+                name v.Name
+    if registered.Count > 0 then
+        // A JS-callable function is entered with the JS convention (receiver in
+        // the `this` slot). A call through an F# function VALUE uses the plain
+        // closure convention and cannot know its callee, so a JS-callable
+        // function must never become one: it may only be called by name or be
+        // registered.
+        let rec check (e: Expr) =
+            match e with
+            | Application(_, _) ->
+                let rec spine e acc =
+                    match e with
+                    | Application(f, arg) -> spine f (arg :: acc)
+                    | _ -> e, acc
+                let callee, args = spine e []
+                match callee with
+                | Var _ -> ()
+                | _ -> check callee
+                args |> List.iter check
+            | Call(target, mi, args) ->
+                let _, others = splitJsCallableArgs mi args
+                target |> Option.iter check
+                others |> List.iter check
+            | Var v when registered.Contains v ->
+                failwithf
+                    "QuoteLang (%s): '%s' is registered as a JS-callable function (its first parameter is the JS receiver), so it cannot also be used as an F# function value. Call it by name, or pass the JsHeap.functionValue it was registered as."
+                    name v.Name
+            | ShapeVar _ -> ()
+            | ShapeLambda(_, body) -> check body
+            | ShapeCombination(_, args) -> args |> List.iter check
+        check expr
+    registered
+
+let private withJsCallableFunctions (name: string) (expr: Expr) (compile: unit -> 'T) : 'T =
+    let previous = jsCallableFunctions.Value
+    jsCallableFunctions.Value <- collectJsCallableFunctions name expr
+    try compile()
+    finally jsCallableFunctions.Value <- previous
+
+/// Bind the parameters of a local function and state its convention. The
+/// receiver of a JS-callable function is its first parameter, and it must be
+/// declared as a JS value: a function registered with JavaScript that has no
+/// such parameter would read every argument from the wrong position.
+let private bindFunctionParams (env: TypeEnv) (funcVar: Var) (parameters: Var list) : TypeEnv * HL.Params =
+    if jsCallableFunctions.Value.Contains funcVar then
+        match parameters with
+        | receiver :: rest when receiver.Type = typeof<Js.QuoteLang.JsHeap.Value> ->
+            let receiverId = Ident.gen "this"
+            let envWithReceiver = bindVarWithId env receiver TInt64 receiverId
+            let envForBody, restIds =
+                rest |> List.fold (fun (curEnv, ids) p ->
+                    let nextEnv, paramId = bindVar curEnv p TInt64
+                    (nextEnv, ids @ [paramId])) (envWithReceiver, [])
+            envForBody, HL.Params.withThis receiverId restIds
+        | receiver :: _ ->
+            failwithf
+                "QuoteLang: JS-callable function '%s' does not declare its receiver. JavaScript passes `this` as the first argument, so the first parameter must be a JsHeap.Value (it is '%s: %s')."
+                funcVar.Name receiver.Name receiver.Type.Name
+        | [] ->
+            failwithf "QuoteLang: JS-callable function '%s' has no parameters; it must declare its receiver (a JsHeap.Value) first." funcVar.Name
     else
-        bindVar env var typ
+        let envForBody, paramIds =
+            parameters |> List.fold (fun (curEnv, ids) p ->
+                let nextEnv, paramId = bindVar curEnv p TInt64
+                (nextEnv, ids @ [paramId])) (env, [])
+        envForBody, HL.Params.plain paramIds
 
 let private bindName (env: TypeEnv) (name: string) (typ: TrackedType) =
     let id = freshIdent name
@@ -5067,9 +5173,9 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     // Lambda: fun x -> body
     | Lambda(var, body) ->
         let paramType = typeToTracked var.Type
-        let env', paramId = bindParam env 0 var paramType
+        let env', paramId = bindVar env var paramType
         let (bodyImp, _, _) = compileExpr env' body
-        (HL.Lambda([paramId], None, bodyImp), TInt64, env)
+        (HL.Lambda(HL.Params.plain [paramId], None, bodyImp), TInt64, env)
 
     // Application: f x (collect all args for nested applications)
     | Application(_, _) ->
@@ -5132,15 +5238,9 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 | Lambda(p, b) -> extractLambda (p :: acc) b
                 | _ -> (List.rev acc, e)
             let (params_, funcBody) = extractLambda [] expr
-            let envForBody, paramIds =
-                params_
-                |> List.indexed
-                |> List.fold (fun (curEnv, ids) (index, p) ->
-                    let nextEnv, paramId = bindParam curEnv index p TInt64
-                    (nextEnv, ids @ [paramId])
-                ) (envWithFunctions, [])
+            let envForBody, hlParams = bindFunctionParams envWithFunctions var params_
             let (bodyImp, _, _) = compileExpr envForBody funcBody
-            (Map.find var functionIds, paramIds, None, bodyImp))
+            (Map.find var functionIds, hlParams, None, bodyImp))
         let (mainImp, mainType, _) = compileExpr envWithFunctions body
         (HL.LetRec(hlBindings, mainImp), mainType, env)
 
@@ -5639,7 +5739,7 @@ let private compileTypedQuotationWithOptionsNamed (name: string) (options: Compi
         let sw = System.Diagnostics.Stopwatch.StartNew()
         let lowered = lowerRestrictedLocalHelpers expr
         let tLower = sw.ElapsedMilliseconds
-        let (result, _, _) = compileExpr emptyTypeEnv lowered
+        let (result, _, _) = withJsCallableFunctions name lowered (fun () -> compileExpr emptyTypeEnv lowered)
         let tCompile = sw.ElapsedMilliseconds
         if profile then
             eprintfn
@@ -5654,7 +5754,7 @@ let private compileStmtWithCtxWithOptionsNamed (name: string) (options: CompileO
     withOptions options (fun () ->
         let profile = qlangCompileProfileEnabled()
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        let result = compileStmtWithCtx ctx expr
+        let result = withJsCallableFunctions name expr (fun () -> compileStmtWithCtx ctx expr)
         let tCompile = sw.ElapsedMilliseconds
         if profile then
             eprintfn

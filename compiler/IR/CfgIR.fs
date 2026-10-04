@@ -117,7 +117,10 @@ type CoreBlock = {
 
 type CoreFunDef = {
     Name: Ident
+    /// [this]? @ [env]? @ ordinary parameters @ lambda-lifted captures, as `Conv` states.
     Params: Var list
+    /// Which leading parameters are the receiver / the closure environment.
+    Conv: FunConv
     Blocks: CoreBlock list
     Entry: BlockId
     /// Number of trailing params that are lambda-lifted captures (not user args).

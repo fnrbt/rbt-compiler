@@ -29,6 +29,8 @@ type Block = {
 type FunCFG = {
     Name: Ident
     Params: Var list
+    /// Which leading parameters are the receiver / the closure environment.
+    Conv: FunConv
     Entry: BlockId
     Blocks: Map<BlockId, Block>
     /// Where each variable is defined (block IDs)
@@ -91,7 +93,7 @@ let blockDefs (b: CoreBlock) : Var list =
 /// Build a FunCFG from a list of CoreBlocks.
 /// handlerStack: maps block IDs to their active exception handler (if inside a try).
 /// For now, exception edges are set to None (populated by addExnEdges).
-let buildCFG (name: Ident) (params: Var list) (entry: BlockId)
+let buildCFG (name: Ident) (params: Var list) (conv: FunConv) (entry: BlockId)
              (coreBlocks: CoreBlock list) : FunCFG =
     let blocks =
         coreBlocks |> List.map (fun cb ->
@@ -115,7 +117,7 @@ let buildCFG (name: Ident) (params: Var list) (entry: BlockId)
         |> List.map (fun (v, pairs) -> (v, pairs |> List.map snd))
         |> Map.ofList
 
-    { Name = name; Params = params; Entry = entry; Blocks = blocks; Defs = defs }
+    { Name = name; Params = params; Conv = conv; Entry = entry; Blocks = blocks; Defs = defs }
 
 // ============================================================================
 // Predecessor computation

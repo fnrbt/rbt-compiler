@@ -22,7 +22,10 @@ open System.Threading
 /// Lambda/continuation classification (mirrored from CpsConvert)
 type LambdaKind =
     | OneShot      // Administrative: join points, loops - stack/inline
-    | Escaping     // User lambdas: stored, returned - needs heap closure
+    /// Stored or returned: lifted into a function reached through a heap
+    /// closure. `hasEnv` states that the continuation's first parameter is its
+    /// closure environment (set where the env parameter is introduced).
+    | Escaping of hasEnv: bool
 
 /// Linear CPS values
 type LValue =
@@ -144,9 +147,10 @@ type LExpr =
 /// Linear function definition
 type LFunDef = {
     Name: Ident
+    /// [this]? @ [env]? @ ordinary parameters @ lambda-lifted captures, as `Conv` states.
     Params: Ident list
-    HasThisParam: bool
-    HasEnvParam: bool
+    /// Which leading parameters are the receiver / the closure environment.
+    Conv: FunConv
     Body: LExpr
 }
 
@@ -172,34 +176,6 @@ let mutable packProgramPasses : ProgramPass list = []
 
 let private rebuildIfLike raw cond thn els =
     if raw then LIfRawBool(cond, thn, els) else LIfJsBool(cond, thn, els)
-
-let private isEnvParam (p: Ident) =
-    let name = Ident.name p
-    name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
-
-let private detectFunParams (ps: Ident list) : bool * bool =
-    let isThisParam p =
-        let name = Ident.name p
-        name = "this"
-        || name = "thisArg"
-        || name = "_thisArg"
-        || name = "thisValue"
-        || name = "_thisValue"
-        || name.StartsWith("thisArg_")
-        || name.StartsWith("_thisArg_")
-        || name.StartsWith("arrowThis")
-    let hasThis =
-        match ps with
-        | _ :: second :: _ when isEnvParam second -> true
-        | first :: _ ->
-            isThisParam first
-        | [] -> false
-    let hasEnv =
-        match ps with
-        | _ :: second :: _ when isEnvParam second -> true
-        | first :: _ -> isEnvParam first
-        | [] -> false
-    hasThis, hasEnv
 
 // ============================================================================
 // Free variable collection for LExpr (syntactic - no analysis needed)
@@ -363,14 +339,17 @@ let rec private containsEnvGet (e: LExpr) : bool =
         || (catches |> List.exists (fun (_, _, h) -> containsEnvGet h))
         || (catchAll |> Option.exists containsEnvGet)
 
-let private tryFindEnvId (expr: LExpr) : Ident option =
+/// Does the expression read a slot of the closure environment variable
+/// (`Ident.closureEnv`, the operand of every lowered `CpsLetEnvGet`)? Reads of
+/// a lifted continuation's own env are not reads of it.
+let private readsClosureEnv (expr: LExpr) : bool =
     let work = System.Collections.Generic.Stack<LExpr>()
     work.Push(expr)
-    let mutable found = None
-    while Option.isNone found && work.Count > 0 do
+    let mutable found = false
+    while not found && work.Count > 0 do
         match work.Pop() with
         | LLetEnvGet(_, env, _, body) ->
-            found <- Some env
+            if env = Ident.closureEnv then found <- true
             work.Push(body)
         | LLetVal(_, _, body)
         | LLetPrim(_, _, _, body)
@@ -415,22 +394,18 @@ let private tryFindEnvId (expr: LExpr) : Ident option =
         | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
     found
 
-let private repairEnvParamFromBody (pars: Ident list) (body: LExpr) =
-    let hasThisParam, hasEnvParam = detectFunParams pars
-    if hasEnvParam then
-        pars, hasThisParam, hasEnvParam
+/// A function's convention and parameters as declared, except that a function
+/// whose body reads the closure environment without having it in scope gets an
+/// env parameter here, and its convention says so. (A function that receives
+/// the environment as an ordinary parameter - a lambda-lifted capture - keeps
+/// its declared convention.)
+let private resolveEnvParam (conv: FunConv) (pars: Ident list) (body: LExpr) : FunConv * Ident list =
+    if conv.HasEnv then
+        conv, pars
+    elif readsClosureEnv body && not (List.contains Ident.closureEnv pars) then
+        FunConv.addEnv Ident.closureEnv conv pars
     else
-        match tryFindEnvId body with
-        | None -> pars, hasThisParam, hasEnvParam
-        | Some envParam ->
-            let pars' =
-                if List.contains envParam pars then pars
-                else
-                    match pars with
-                    | first :: rest when hasThisParam -> first :: envParam :: rest
-                    | _ -> envParam :: pars
-            let hasThisParam', hasEnvParam' = detectFunParams pars'
-            pars', hasThisParam', hasEnvParam'
+        conv, pars
 
 // ============================================================================
 // Linearization transformation
@@ -556,7 +531,7 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                 curStack <- (fun result -> LLetMakeClosure(var, funcName, lcaptures, result)) :: curStack
                 curExpr <- body
             | CpsLetEnvGet(var, slot, body) ->
-                curStack <- (fun result -> LLetEnvGet(var, Ident.gen "env", slot, result)) :: curStack
+                curStack <- (fun result -> LLetEnvGet(var, Ident.closureEnv, slot, result)) :: curStack
                 curExpr <- body
             | CpsLetJsPropGet(var, obj, prop, body) ->
                 let lobj = linearizeValue obj
@@ -682,12 +657,12 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                 let lkind =
                     match kind with
                     | CpsConvert.OneShot -> OneShot
-                    | CpsConvert.Escaping -> Escaping
+                    | CpsConvert.Escaping -> Escaping false
 
                 match lkind with
                 | OneShot ->
                     push curCtx body ((fun result -> LLetCont(name, pars, OneShot, lcontBody, result)) :: curStack) item.Cont
-                | Escaping ->
+                | Escaping _ ->
                     let bodyFreeVars = freeVarsL lcontBody
                     let freeVars = Set.difference bodyFreeVars (Set.ofList pars) |> Set.toList
                     let isSelfRef = List.contains name freeVars
@@ -697,7 +672,7 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                     if List.isEmpty captureVars && not isSelfRef && not needsEnvParam then
                         let frame =
                             fun result ->
-                                LLetCont(name, pars, lkind, lcontBody,
+                                LLetCont(name, pars, Escaping false, lcontBody,
                                     LLetMakeClosure(name, name, [], result))
                         push curCtx body (frame :: curStack) item.Cont
                     else
@@ -708,9 +683,10 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                             if isSelfRef then LLetVal(name, LVar envParam, lcontBodyWithEnv)
                             else lcontBodyWithEnv
                         let captureVals = captureVars |> List.map LVar
+                        // The env parameter is introduced here, so it is recorded here.
                         let frame =
                             fun result ->
-                                LLetCont(name, envParams, lkind, lcontBodyFinal,
+                                LLetCont(name, envParams, Escaping true, lcontBodyFinal,
                                     LLetMakeClosure(name, name, captureVals, result))
                         push curCtx body (frame :: curStack) item.Cont)
         | CpsLetRec(funs, body) ->
@@ -719,8 +695,8 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                 | [] -> push curCtx body curStack item.Cont
                 | f :: rest ->
                     push curCtx f.Body [] (fun lfunBody ->
-                        let pars, hasThisParam, hasEnvParam = repairEnvParamFromBody f.Params lfunBody
-                        curCtx.HoistedFuns.Add(({ Name = f.Name; Params = pars; HasThisParam = hasThisParam; HasEnvParam = hasEnvParam; Body = lfunBody } : LFunDef))
+                        let conv, pars = resolveEnvParam f.Conv f.Params lfunBody
+                        curCtx.HoistedFuns.Add(({ Name = f.Name; Params = pars; Conv = conv; Body = lfunBody } : LFunDef))
                         scheduleFuns rest)
             scheduleFuns funs
         | _ ->
@@ -746,11 +722,10 @@ let private linearizeProgramDirect (optimizationContract: ProgramOptimizationCon
         let t = sw.ElapsedMilliseconds
         if t > 200L then
             eprintfn "[linearity-func] '%s' linearized in %dms" (Ident.toLabel f.Name) t
-        let pars, hasThisParam, hasEnvParam = repairEnvParamFromBody f.Params body
+        let conv, pars = resolveEnvParam f.Conv f.Params body
         { Name = f.Name
           Params = pars
-          HasThisParam = hasThisParam
-          HasEnvParam = hasEnvParam
+          Conv = conv
           Body = body }
 
     let linearProgram =
@@ -805,7 +780,7 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%slet %s = %s(%s)\n%s" indent (Ident.toLabel x) primStr argsStr (prettyExpr indent body)
     | LLetCont(name, pars, kind, contBody, body) ->
-        let kindStr = match kind with OneShot -> "oneshot" | Escaping -> "escaping"
+        let kindStr = match kind with OneShot -> "oneshot" | Escaping false -> "escaping" | Escaping true -> "escaping+env"
         sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr (Ident.toLabel name) (pars |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr i contBody) indent (prettyExpr indent body)
     | LAppCont(cont, args) ->
         sprintf "%s%s(%s)" indent (Ident.toLabel cont) (args |> List.map prettyValue |> String.concat ", ")

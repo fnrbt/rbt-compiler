@@ -907,7 +907,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
                     [
                         yield "=== Functions ==="
                         for f in linearProg.Functions do
-                            yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.HasThisParam f.HasEnvParam
+                            yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.Conv.HasThis f.Conv.HasEnv
                             yield Js.IR.Linearity.prettyExpr "  " f.Body
                             yield ""
                         yield "=== Main ==="
@@ -948,7 +948,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
          | _ -> ())
         if t4 > 500L || System.Environment.GetEnvironmentVariable("JS_COMPILE_IR_TIMING") = "1" then
             eprintfn
-                "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d"
+                "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d codeHash=%s"
                 t1
                 (t2 - t1)
                 (t3 - t2)
@@ -956,6 +956,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
                 t4
                 code.Length
                 labelOffsets.Count
+                (BitConverter.ToString(SHA256.HashData(code)).Replace("-", "").Substring(0, 16))
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
@@ -1032,7 +1033,7 @@ let compileProgramToMachineCodeWithOptimizationContract
                     [
                         yield "=== Functions ==="
                         for f in linearProg.Functions do
-                            yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.HasThisParam f.HasEnvParam
+                            yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.Conv.HasThis f.Conv.HasEnv
                             yield Js.IR.Linearity.prettyExpr "  " f.Body
                             yield ""
                         yield "=== Main ==="
@@ -1292,12 +1293,12 @@ let private compiledFtIndices = System.Collections.Generic.HashSet<int>()
 
 /// Saved deferred function bodies for lazy compilation
 /// Key = function name, Value = (name, params, rest, body) binding tuple
-let private savedDeferredBodies = System.Collections.Generic.Dictionary<string, Ident * Ident list * Ident option * HL.Expr>()
+let private savedDeferredBodies = System.Collections.Generic.Dictionary<string, Ident * HL.Params * Ident option * HL.Expr>()
 
 /// Saved non-escaping LetRec bindings (needed in mini-module for direct calls from deferred functions)
-let private savedNonEscapingBindings = ResizeArray<Ident * Ident list * Ident option * HL.Expr>()
+let private savedNonEscapingBindings = ResizeArray<Ident * HL.Params * Ident option * HL.Expr>()
 /// All top-level LetRec bindings by name for the current module.
-let private savedAllBindingsByName = System.Collections.Generic.Dictionary<string, Ident * Ident list * Ident option * HL.Expr>()
+let private savedAllBindingsByName = System.Collections.Generic.Dictionary<string, Ident * HL.Params * Ident option * HL.Expr>()
 
 /// Snapshot of lowered LowIR program captured before lazy stubbing.
 /// Lazy callback compiles from this snapshot to preserve closure/capture decisions.
@@ -3182,7 +3183,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
                     if Set.contains nameLabel deferrableNames then
                         savedDeferredBodies.[nameLabel] <- binding
                         let bodyFreeVars = HL.freeVars expr
-                        let paramSet = Set.ofList parms
+                        let paramSet = Set.ofList (HL.Params.all parms)
                         let paramSet = match rest with Some r -> Set.add r paramSet | None -> paramSet
                         let captureVars = Set.difference bodyFreeVars paramSet |> Set.toList
                         let stubBody =
@@ -3945,7 +3946,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     // The intrinsic body is Expr - wrap in a LetRec function and compile
     // Slow path signature: (obj, propHash, icDataAddr) -> value
     let prog : HL.Module = {
-        Main = HL.LetRec([(Id.gen "ic_slow_get", intrinsic.Parameters |> List.map Id.gen, None, intrinsic.Body)],
+        Main = HL.LetRec([(Id.gen "ic_slow_get", HL.Params.plain (intrinsic.Parameters |> List.map Id.gen), None, intrinsic.Body)],
                          HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
@@ -4011,7 +4012,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let debug = System.Environment.GetEnvironmentVariable("JS_DEBUG_OBJ_SET_PROP") = "1"
     let intrinsic = createObjSetPropBuiltin ctxAddr
     let prog : HL.Module = {
-        Main = HL.LetRec([(Id.gen "obj_set_prop", intrinsic.Parameters |> List.map Id.gen, None, intrinsic.Body)],
+        Main = HL.LetRec([(Id.gen "obj_set_prop", HL.Params.plain (intrinsic.Parameters |> List.map Id.gen), None, intrinsic.Body)],
                          HL.Return [HL.Const 0L])
     }
     let cpsProg = Pipeline.compile prog
@@ -4073,7 +4074,7 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let backend = X64Backend() :> IBackend
     let prog : HL.Module = {
-        Main = HL.LetRec([(Id.gen builtin.Name, builtin.Parameters |> List.map Id.gen, None, builtin.Body)],
+        Main = HL.LetRec([(Id.gen builtin.Name, HL.Params.plain (builtin.Parameters |> List.map Id.gen), None, builtin.Body)],
                          HL.Return [HL.Const 0L])
     }
     let tProg = sw.ElapsedMilliseconds
@@ -4174,7 +4175,7 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
     let backend = X64Backend() :> IBackend
     let nameSet = builtins |> List.map (fun (b, _) -> b.Name) |> Set.ofList
     let letrecBindings = builtins |> List.map (fun (b, _) ->
-        (Id.gen b.Name, b.Parameters |> List.map Id.gen, None, Js.Runtime.BuiltinRegistry.rewriteBatchBuiltinReferencesPublic nameSet b.Body))
+        (Id.gen b.Name, HL.Params.plain (b.Parameters |> List.map Id.gen), None, Js.Runtime.BuiltinRegistry.rewriteBatchBuiltinReferencesPublic nameSet b.Body))
     let prog : HL.Module = {
         Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])
     }

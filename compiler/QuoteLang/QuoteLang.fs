@@ -16,6 +16,15 @@ type QuoteBuiltinAttribute() = inherit System.Attribute()
 
 let private quoteBuiltinAttrType = typeof<QuoteBuiltinAttribute>
 
+/// Marks the parameter of a DSL marker through which a quotation-local F#
+/// function is handed to JavaScript as a function object. A local function
+/// passed in such a position is a JS-callable function: JavaScript calls it
+/// with a receiver, so its FIRST parameter is its `this`. The quotation
+/// compiler reads this registration - never the parameter's name - to give the
+/// function the receiver-taking calling convention.
+[<AttributeUsage(AttributeTargets.Parameter, Inherited = false)>]
+type JsCallableAttribute() = inherit System.Attribute()
+
 /// Discover all methods decorated with [<QuoteBuiltin>] in this assembly.
 /// Called once at startup to populate the registration set.
 let discoverQuoteBuiltins () : System.Reflection.MethodInfo list =

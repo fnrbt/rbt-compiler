@@ -63,13 +63,13 @@ let private addCatchExnEdges (cfg: CFG.FunCFG) : CFG.FunCFG =
 // ============================================================================
 
 /// Compile a single function's Core blocks through CFG → SSA → CPS
-let private compileFunctionBlocks (name: Ident) (params: Var list) (entry: BlockId)
+let private compileFunctionBlocks (name: Ident) (params: Var list) (conv: FunConv) (entry: BlockId)
                                   (blocks: CoreBlock list) : CpsFunDef =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let mark () = sw.ElapsedMilliseconds
 
     // Build CFG
-    let cfg = CFG.buildCFG name params entry blocks
+    let cfg = CFG.buildCFG name params conv entry blocks
               |> addCatchExnEdges
               |> CFG.pruneUnreachable
               |> CFG.computePreds
@@ -111,7 +111,7 @@ let private compileFunctionBlocks (name: Ident) (params: Var list) (entry: Block
 let private compileMainBlocks (entry: BlockId) (blocks: CoreBlock list) : CpsExpr =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let mark () = sw.ElapsedMilliseconds
-    let cfg = CFG.buildCFG (Ident.gen "main") [] entry blocks
+    let cfg = CFG.buildCFG (Ident.gen "main") [] FunConv.plain entry blocks
               |> addCatchExnEdges
               |> CFG.pruneUnreachable
               |> CFG.computePreds
@@ -191,7 +191,7 @@ let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
     // Compile each function (may be empty when functions come through Main via LetRec)
     let functions = cfg.Functions |> List.mapi (fun i f ->
         let sfn = System.Diagnostics.Stopwatch.StartNew()
-        let result = compileFunctionBlocks f.Name f.Params f.Entry f.Blocks
+        let result = compileFunctionBlocks f.Name f.Params f.Conv f.Entry f.Blocks
         let tfn = sfn.ElapsedMilliseconds
         if tfn > 100L then
             eprintfn "[cps-func] '%s' compiled in %dms (blocks=%d)" (Ident.toLabel f.Name) tfn (List.length f.Blocks)

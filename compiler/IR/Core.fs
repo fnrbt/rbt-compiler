@@ -85,8 +85,13 @@ type Term =
 
 and FunDef = {
     Name: Ident
+    /// [this]? @ [env]? @ ordinary parameters, as `Conv` states.
     Params: Var list
     Rest: Ident option
+    /// Which leading parameters are the receiver / the closure environment.
+    /// Set by HLToCore from the front-end's declaration; closure conversion
+    /// sets `HasEnv` when it introduces the env parameter.
+    Conv: FunConv
     Body: Term
 }
 

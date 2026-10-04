@@ -350,7 +350,9 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
     let nameSet = deduped |> Array.map (fun (name, _, _, _, _) -> name) |> Set.ofArray
     let letrecBindings = deduped |> Array.map (fun (name, pars, body, _, _) ->
         let genName = Js.IR.Ident.gen name
-        let genPars = pars |> List.map Js.IR.Ident.gen
+        // A registered builtin is entered with the internal direct convention:
+        // every parameter, a receiver included, is an ordinary positional one.
+        let genPars = HL.Params.plain (pars |> List.map Js.IR.Ident.gen)
         (genName, genPars, None, rewriteBatchBuiltinReferences nameSet body)) |> Array.toList
     let hlModule: HL.Module = {
         Main = HL.LetRec(letrecBindings, HL.Return [HL.Const 0L])

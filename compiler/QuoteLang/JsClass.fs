@@ -25,13 +25,13 @@ let prototypeValue (_prototype: Prototype<'brand>) : Value =
 let defineValue (_name: Name) (_value: Value) (_prototype: Prototype<'brand>) : Prototype<'brand> =
     failwith "QuoteLang marker"
 
-let defineMethod (_name: Name) (_function: 'fn) (_prototype: Prototype<'brand>) : Prototype<'brand> =
+let defineMethod (_name: Name) ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) (_prototype: Prototype<'brand>) : Prototype<'brand> =
     failwith "QuoteLang marker"
 
 let defineNamedMethod
     (_name: Name)
     (_functionName: Name)
-    (_function: 'fn)
+    ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn)
     (_prototype: Prototype<'brand>)
     : Prototype<'brand> =
     failwith "QuoteLang marker"
@@ -42,13 +42,13 @@ let newInstance (_prototype: Prototype<'brand>) : Instance<'brand> =
 let instanceValue (_instance: Instance<'brand>) : Value =
     failwith "QuoteLang marker"
 
-let defineClass<'brand, 'fn> (_name: Name) (_constructor: 'fn) (_basePrototype: Value) : Class<'brand> =
+let defineClass<'brand, 'fn> (_name: Name) ([<Js.QuoteLang.QuoteLang.JsCallable>] _constructor: 'fn) (_basePrototype: Value) : Class<'brand> =
     failwith "QuoteLang marker"
 
 let defineNamedClass<'brand, 'fn>
     (_name: Name)
     (_functionName: Name)
-    (_constructor: 'fn)
+    ([<Js.QuoteLang.QuoteLang.JsCallable>] _constructor: 'fn)
     (_basePrototype: Value)
     : Class<'brand> =
     failwith "QuoteLang marker"
@@ -62,13 +62,13 @@ let classPrototype (_classHandle: Class<'brand>) : Prototype<'brand> =
 let defineClassValue (_name: Name) (_value: Value) (_classHandle: Class<'brand>) : Class<'brand> =
     failwith "QuoteLang marker"
 
-let defineClassMethod (_name: Name) (_function: 'fn) (_classHandle: Class<'brand>) : Class<'brand> =
+let defineClassMethod (_name: Name) ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) (_classHandle: Class<'brand>) : Class<'brand> =
     failwith "QuoteLang marker"
 
 let defineNamedClassMethod
     (_name: Name)
     (_functionName: Name)
-    (_function: 'fn)
+    ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn)
     (_classHandle: Class<'brand>)
     : Class<'brand> =
     failwith "QuoteLang marker"
@@ -76,13 +76,13 @@ let defineNamedClassMethod
 let defineStaticValue (_name: Name) (_value: Value) (_classHandle: Class<'brand>) : Class<'brand> =
     failwith "QuoteLang marker"
 
-let defineStaticMethod (_name: Name) (_function: 'fn) (_classHandle: Class<'brand>) : Class<'brand> =
+let defineStaticMethod (_name: Name) ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) (_classHandle: Class<'brand>) : Class<'brand> =
     failwith "QuoteLang marker"
 
 let defineNamedStaticMethod
     (_name: Name)
     (_functionName: Name)
-    (_function: 'fn)
+    ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn)
     (_classHandle: Class<'brand>)
     : Class<'brand> =
     failwith "QuoteLang marker"

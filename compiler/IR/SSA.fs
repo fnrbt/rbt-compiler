@@ -36,6 +36,8 @@ type SSABlock = {
 type SSACFG = {
     Name: Ident
     Params: Var list
+    /// Which leading parameters are the receiver / the closure environment.
+    Conv: FunConv
     Entry: BlockId
     Blocks: Map<BlockId, SSABlock>
 }
@@ -501,6 +503,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
 
     { Name = cfg.Name
       Params = cfg.Params
+      Conv = cfg.Conv
       Entry = cfg.Entry
       Blocks = resultBlocks |> Seq.map (fun kv -> (kv.Key, kv.Value)) |> Map.ofSeq }
 

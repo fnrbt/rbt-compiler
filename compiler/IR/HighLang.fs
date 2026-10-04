@@ -126,6 +126,41 @@ type SemanticDomain = SemanticDomains.SemanticDomain
 type SemanticBuiltinRef = SemanticDomains.SemanticBuiltinRef
 
 // ============================================================================
+// Function parameters
+// ============================================================================
+
+/// The parameters of a HighLang function. Whether the function takes a
+/// receiver (`this`) is stated here by the front-end that creates it; it is
+/// never read off a parameter's name. (An env parameter does not exist at this
+/// level: closure conversion introduces it, and records that it did.)
+type Params =
+    { /// The receiver parameter of a function called with the JS convention.
+      This: Ident option
+      /// The ordinary positional parameters.
+      Args: Ident list }
+
+[<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
+module Params =
+    /// A function with ordinary parameters only.
+    let plain (args: Ident list) : Params = { This = None; Args = args }
+    /// A function taking a receiver followed by ordinary parameters.
+    let withThis (thisParam: Ident) (args: Ident list) : Params = { This = Some thisParam; Args = args }
+    /// Every parameter in positional order (receiver first).
+    let all (p: Params) : Ident list =
+        match p.This with
+        | Some t -> t :: p.Args
+        | None -> p.Args
+    let conv (p: Params) : FunConv = { HasThis = p.This.IsSome; HasEnv = false }
+    /// Rebuild from a positional list produced by transforming `all p`.
+    let ofAll (like: Params) (idents: Ident list) : Params =
+        match like.This, idents with
+        | Some _, t :: args -> { This = Some t; Args = args }
+        | Some _, [] -> failwith "HighLang.Params.ofAll: the receiver parameter was dropped"
+        | None, args -> { This = None; Args = args }
+    let map (f: Ident -> Ident) (p: Params) : Params =
+        { This = Option.map f p.This; Args = List.map f p.Args }
+
+// ============================================================================
 // Expressions
 // ============================================================================
 
@@ -137,8 +172,8 @@ type Expr =
     // Bindings
     | Let of names:Ident list * value:Expr * body:Expr   // multi-value binding
     | Set of name:Ident * value:Expr                      // mutation, returns assigned value
-    | LetRec of bindings:(Ident * Ident list * Ident option * Expr) list * body:Expr  // mutual recursion (name, params, rest, body)
-    | Lambda of params:Ident list * rest:Ident option * body:Expr
+    | LetRec of bindings:(Ident * Params * Ident option * Expr) list * body:Expr  // mutual recursion (name, params, rest, body)
+    | Lambda of params:Params * rest:Ident option * body:Expr
 
     // Sequence (binary)
     | Seq of Expr * Expr
@@ -796,11 +831,11 @@ let rec prettyPrint (expr: Expr) : string =
     | LetRec(bindings, body) ->
         let bindStr = bindings |> List.map (fun (n, ps, rest, b) ->
             let restStr = rest |> Option.map (Ident.toLabel >> sprintf ", ...%s") |> Option.defaultValue ""
-            sprintf "%s(%s%s) = %s" (Ident.toLabel n) (ps |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint b))
+            sprintf "%s(%s%s) = %s" (Ident.toLabel n) (Params.all ps |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint b))
         sprintf "letrec %s in\n%s" (String.concat " and " bindStr) (prettyPrint body)
     | Lambda(params, rest, body) ->
         let restStr = rest |> Option.map (Ident.toLabel >> sprintf ", ...%s") |> Option.defaultValue ""
-        sprintf "fun(%s%s) -> %s" (params |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint body)
+        sprintf "fun(%s%s) -> %s" (Params.all params |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint body)
     | Seq(a, b) ->
         sprintf "%s;\n%s" (prettyPrint a) (prettyPrint b)
     | IfJsBool(c, t, e) ->
@@ -952,13 +987,13 @@ let freeVars (expr: Expr) : Set<Ident> =
             let boundWithFuncs = Set.union bound funcNames
             work.Push(body, boundWithFuncs)
             for (_, parms, rest, b) in bindings do
-                let mutable bodyBound = Set.union boundWithFuncs (Set.ofList parms)
+                let mutable bodyBound = Set.union boundWithFuncs (Set.ofList (Params.all parms))
                 match rest with
                 | Some r -> bodyBound <- Set.add r bodyBound
                 | None -> ()
                 work.Push(b, bodyBound)
         | Lambda(parms, rest, body) ->
-            let mutable bodyBound = Set.union bound (Set.ofList parms)
+            let mutable bodyBound = Set.union bound (Set.ofList (Params.all parms))
             match rest with
             | Some r -> bodyBound <- Set.add r bodyBound
             | None -> ()

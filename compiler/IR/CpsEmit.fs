@@ -561,6 +561,7 @@ let emitFunction (ssa: SSACFG) (dom: DomInfo) : CpsFunDef =
 
     { Name = ssa.Name
       Params = ssa.Params
+      Conv = ssa.Conv
       Body = fixupEscaping body }
 
 /// Read off CPS for main code (no function wrapper)

@@ -121,7 +121,10 @@ type CpsExpr =
 /// CPS function definition
 and CpsFunDef = {
     Name: Ident
+    /// [this]? @ [env]? @ ordinary parameters @ lambda-lifted captures, as `Conv` states.
     Params: Ident list
+    /// Which leading parameters are the receiver / the closure environment.
+    Conv: FunConv
     Body: CpsExpr
 }
 

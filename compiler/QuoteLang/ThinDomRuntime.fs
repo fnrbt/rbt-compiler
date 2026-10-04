@@ -4486,26 +4486,26 @@ let thinDomProbeQuotation : Expr<JsHeap.Value> = <@
             i <- i + 1L
         HostBuffer.id (HostBuffer.commitBuilder builder)
 
-    let createEl (_thisArg: JsHeap.Value) (tag: JsHeap.Value) =
+    let createEl (_this: JsHeap.Value) (tag: JsHeap.Value) =
         JsHeap.int (DomRing.create Layout.OP_CREATE_ELEMENT (textChainId tag))
 
-    let createText (_thisArg: JsHeap.Value) (text: JsHeap.Value) =
+    let createText (_this: JsHeap.Value) (text: JsHeap.Value) =
         JsHeap.int (DomRing.create Layout.OP_CREATE_TEXT (textChainId text))
 
-    let appendChild (_thisArg: JsHeap.Value) (parent: JsHeap.Value) (child: JsHeap.Value) =
+    let appendChild (_this: JsHeap.Value) (parent: JsHeap.Value) (child: JsHeap.Value) =
         DomRing.push3 Layout.OP_APPEND_CHILD (JsHeap.intValue parent) (JsHeap.intValue child) |> ignore
         child
 
-    let setAttr (_thisArg: JsHeap.Value) (node: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
+    let setAttr (_this: JsHeap.Value) (node: JsHeap.Value) (name: JsHeap.Value) (value: JsHeap.Value) =
         DomRing.push4 Layout.OP_SET_ATTR (JsHeap.intValue node) (textChainId name) (textChainId value) |> ignore
         JsHeap.undefined ()
 
-    let setText (_thisArg: JsHeap.Value) (node: JsHeap.Value) (text: JsHeap.Value) =
+    let setText (_this: JsHeap.Value) (node: JsHeap.Value) (text: JsHeap.Value) =
         DomRing.push3 Layout.OP_SET_TEXT (JsHeap.intValue node) (textChainId text) |> ignore
         JsHeap.undefined ()
 
     // Header slot 4 = bodyIdAddr (HeaderBase + 32); the managed install seeds it.
-    let bodyId (_thisArg: JsHeap.Value) =
+    let bodyId (_this: JsHeap.Value) =
         JsHeap.int (DomRing.read 4L)
 
     JsHeap.setGlobal (JsHeap.nameLiteral "__domCreateEl") (JsHeap.functionValue createEl (JsHeap.nameLiteral "__domCreateEl")) |> ignore

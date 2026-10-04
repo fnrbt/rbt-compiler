@@ -38,7 +38,7 @@ let float64Bits (_value: Value) : int64 = failwith "QuoteLang marker"
 
 let nameLiteral (_name: string) : Name = failwith "QuoteLang marker"
 let stringLiteral (_value: string) : Value = failwith "QuoteLang marker"
-let functionValue (_function: 'fn) (_name: Name) : Value = failwith "QuoteLang marker"
+let functionValue ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) (_name: Name) : Value = failwith "QuoteLang marker"
 let toString (_value: Value) : Value = failwith "QuoteLang marker"
 let objectToStringTag (_value: Value) : Value = failwith "QuoteLang marker"
 let concat (_left: Value) (_right: Value) : Value = failwith "QuoteLang marker"

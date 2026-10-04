@@ -637,7 +637,8 @@ and private lowerFuncDef (ctx: LowerCtx) (fn: FuncDef) =
                 else rest)
             parameterNames
             withDeclarations
-    let paramIds = (id "this") :: (fn.Parameters |> List.map id)
+    // Every JS function takes a receiver; that is stated here, as data.
+    let paramIds = HL.Params.withThis (id "this") (fn.Parameters |> List.map id)
     let restId = fn.RestParameter |> Option.map id
     match fn.Name with
     | Some name ->

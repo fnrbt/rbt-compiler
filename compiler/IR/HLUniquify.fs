@@ -57,13 +57,13 @@ let rec private maxNs (e: HL.Expr) : int =
     | HL.LetRec(bindings, body) ->
         let bindMax =
             bindings |> List.fold (fun acc (n, ps, rest, b) ->
-                let psMax = ps |> List.fold (fun pacc p -> max pacc (Ident.ns p)) 0
+                let psMax = HL.Params.all ps |> List.fold (fun pacc p -> max pacc (Ident.ns p)) 0
                 let restMax = rest |> Option.map Ident.ns |> Option.defaultValue 0
                 max acc (max (Ident.ns n) (max psMax (max restMax (maxNs b))))
             ) 0
         max bindMax (maxNs body)
     | HL.Lambda(parms, rest, body) ->
-        let psMax = parms |> List.fold (fun acc p -> max acc (Ident.ns p)) 0
+        let psMax = HL.Params.all parms |> List.fold (fun acc p -> max acc (Ident.ns p)) 0
         let restMax = rest |> Option.map Ident.ns |> Option.defaultValue 0
         max (max psMax restMax) (maxNs body)
     | HL.Seq _ ->
@@ -126,7 +126,7 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
         let bindings' =
             freshNames |> List.rev |> List.map (fun (_, freshName, parms, rest, b) ->
                 let freshParams, envForBody =
-                    (([], envWithNames), parms)
+                    (([], envWithNames), HL.Params.all parms)
                     ||> List.fold (fun (acc, envCur) p ->
                         let p', envNext = bindFresh gen envCur p
                         (p' :: acc, envNext))
@@ -136,11 +136,11 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
                         let r', envNext = bindFresh gen envForBody r
                         Some r', envNext
                     | None -> None, envForBody
-                (freshName, List.rev freshParams, freshRest, rewrite gen envForBody b))
+                (freshName, HL.Params.ofAll parms (List.rev freshParams), freshRest, rewrite gen envForBody b))
         HL.LetRec(bindings', rewrite gen envWithNames body)
     | HL.Lambda(parms, rest, body) ->
         let freshParams, envBody =
-            (([], env), parms)
+            (([], env), HL.Params.all parms)
             ||> List.fold (fun (acc, envCur) p ->
                 let p', envNext = bindFresh gen envCur p
                 (p' :: acc, envNext))
@@ -150,7 +150,7 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
                 let r', envNext = bindFresh gen envBody r
                 Some r', envNext
             | None -> None, envBody
-        HL.Lambda(List.rev freshParams, freshRest, rewrite gen envBody body)
+        HL.Lambda(HL.Params.ofAll parms (List.rev freshParams), freshRest, rewrite gen envBody body)
     | HL.Seq _ ->
         let prefix, tail = collectSeq e
         let prefix' = prefix |> List.map (rewrite gen env)

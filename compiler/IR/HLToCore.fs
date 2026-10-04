@@ -817,7 +817,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
             gen.AddKnownFunction(name)
         let funs = bindings |> List.map (fun (name, parms, rest, fbody) ->
             gen.PushScope()
-            let parms' = parms |> List.map gen.DeclareVar
+            let parms' = HL.Params.all parms |> List.map gen.DeclareVar
             let rest' =
                 match rest with
                 | Some r -> Some(gen.DeclareVar r)
@@ -827,6 +827,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
             { C.FunDef.Name = name
               C.FunDef.Params = parms'
               C.FunDef.Rest = rest'
+              C.FunDef.Conv = HL.Params.conv parms
               C.FunDef.Body = body' })
         let body' = convertTerm gen body
         gen.PopScope()

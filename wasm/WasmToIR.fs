@@ -985,7 +985,7 @@ and translateInstrsToExpr (ctx: Context) (instrs: Wasm.Instr list) : HL.Expr =
 // ============================================================================
 
 /// Translate a WASM function to a LetRec-compatible tuple (name, params, rest, body)
-let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * Js.IR.Ident.Ident list * Js.IR.Ident.Ident option * HL.Expr =
+let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr =
     let funcType = m.Types.[func.TypeIdx]
 
     // Create local variable names
@@ -1049,12 +1049,12 @@ let translateFunc (m: Wasm.Module) (funcIdx: int) (func: Wasm.Func) : Js.IR.Iden
             HL.Seq(withLocals, HL.Return [HL.Const 0L])
 
     (Ident.gen (sprintf "__wasm_func_%d" funcIdx),
-     Ident.gen "mem_base" :: paramLocals,  // Memory base + params
+     HL.Params.plain (Ident.gen "mem_base" :: paramLocals),  // Memory base + params
      None,
      finalBody)
 
 /// Generate stub functions for imports (return 0) as LetRec-compatible tuples
-let generateImportStubs (m: Wasm.Module) : (Js.IR.Ident.Ident * Js.IR.Ident.Ident list * Js.IR.Ident.Ident option * HL.Expr) list =
+let generateImportStubs (m: Wasm.Module) : (Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr) list =
     let mutable idx = 0
     m.Imports |> List.choose (fun imp ->
         match imp.Desc with
@@ -1064,7 +1064,7 @@ let generateImportStubs (m: Wasm.Module) : (Js.IR.Ident.Ident * Js.IR.Ident.Iden
                 Ident.gen "mem_base" :: (funcType.Params |> List.mapi (fun i _ -> Ident.gen (sprintf "param_%d" i)))
             let stub =
                 (Ident.gen (sprintf "__wasm_import_%d" idx),
-                 paramNames,
+                 HL.Params.plain paramNames,
                  None,
                  HL.Return [HL.Const 0L])
             idx <- idx + 1

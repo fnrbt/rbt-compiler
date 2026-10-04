@@ -29,35 +29,13 @@ type LambdaLiftedInfo = {
     HasThisParam: bool
 }
 
-let private isThisParam (p: Ident) =
-    let name = Ident.name p
-    name = "this"
-    || name = "thisArg"
-    || name = "_thisArg"
-    || name = "thisValue"
-    || name = "_thisValue"
-    || name.StartsWith("thisArg_")
-    || name.StartsWith("_thisArg_")
-    || name.StartsWith("arrowThis")
-
-let private isEnvParam (p: Ident) =
-    let name = Ident.name p
-    name = "env" || name.StartsWith("env_") || name.StartsWith("env$")
-
-let private hasEnvParam (ps: Ident list) =
-    match ps with
-    | _ :: second :: _ when isEnvParam second -> true
-    | first :: _ -> isEnvParam first
-    | [] -> false
-
-let private ensureEnvParam (ps: Ident list) =
-    if hasEnvParam ps then
-        ps
-    else
-        let env = Ident.gen "env"
-        match ps with
-        | first :: rest when isThisParam first -> first :: env :: rest
-        | _ -> env :: ps
+/// A function's convention and parameters, with an env parameter added (and
+/// recorded) if it does not already declare one: a function that reads its
+/// closure environment (extra captures) needs one even when closure conversion
+/// did not give it one.
+let private ensureEnvParam (conv: FunConv) (ps: Ident list) : FunConv * Ident list =
+    if conv.HasEnv then conv, ps
+    else FunConv.addEnv Ident.closureEnv conv ps
 
 // ============================================================================
 // Fresh name / block ID generator
@@ -1325,14 +1303,10 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
         let lambdaLiftedMap0 =
             lambdaLifted |> List.map (fun f ->
                 let captures = Map.find f.Name freeVarsMap |> Set.toList
-                let hasThisParam =
-                    match f.Params with
-                    | first :: _ -> isThisParam first
-                    | [] -> false
                 (f.Name,
                  { Captures = captures
                    OriginalParamCount = f.Params.Length
-                   HasThisParam = hasThisParam })) |> Map.ofList
+                   HasThisParam = f.Conv.HasThis })) |> Map.ofList
 
         let computeCapExtExtraCaps merged =
             capturableExtractable |> List.fold (fun acc (f: C.FunDef) ->
@@ -1409,13 +1383,14 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let result = convertTerm innerCtx renamedBody
             let _ = innerBb.Finish(THalt result)
             let blocks = innerBb.GetBlocks()
-            if blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") (f.Params @ captures)) then
+            if blocksContainEnvGet blocks && not f.Conv.HasEnv then
                 eprintfn "[coretocfg-diag] site=lambdaLifted orig=%s name=%s params=%A captures=%A envget=%b"
                     (Ident.toLabel f.Name) (Ident.toLabel uniqueName) (f.Params |> List.map Ident.toLabel) (captures |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
                 dumpCoreTermEnvGetStmts "[coretocfg-diag] lambdaLifted-core-envget" renamedBody
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
                 Params = f.Params @ captures
+                Conv = f.Conv
                 Blocks = blocks
                 Entry = entryId
                 CaptureCount = captures.Length
@@ -1454,11 +1429,12 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
             let blocks = innerBb.GetBlocks()
-            if (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+            if (blocksContainEnvGet blocks && not f.Conv.HasEnv) then
                 eprintfn "[coretocfg-diag] site=extractable name=%s params=%A envget=%b" (Ident.toLabel uniqueName) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
                 Params = f.Params
+                Conv = f.Conv
                 Blocks = blocks
                 Entry = entryId
                 CaptureCount = 0
@@ -1496,9 +1472,9 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
                     (extraCaps |> List.map Ident.toLabel)
                     (maxEnvGetTerm f.Body)
                     (f.Params |> List.map Ident.toLabel)
-            let paramsWithEnv =
-                if List.isEmpty extraCaps && maxEnvGetTerm f.Body < 0 then f.Params
-                else ensureEnvParam f.Params
+            let convWithEnv, paramsWithEnv =
+                if List.isEmpty extraCaps && maxEnvGetTerm f.Body < 0 then f.Conv, f.Params
+                else ensureEnvParam f.Conv f.Params
             if not extraCaps.IsEmpty then
                 for i, c in List.indexed extraCaps do
                     innerBb.Emit(SLet([c], EEnvGet (sharedEnvSize + i)))
@@ -1518,11 +1494,12 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let result = convertTerm innerCtx f.Body
             let _ = innerBb.Finish(THalt result)
             let blocks = innerBb.GetBlocks()
-            if blocksContainEnvGet blocks && not (hasEnvParam paramsWithEnv) then
+            if blocksContainEnvGet blocks && not convWithEnv.HasEnv then
                 eprintfn "[coretocfg-diag] site=capturableExtractable name=%s params=%A extraCaps=%A envget=%b" (Ident.toLabel uniqueName) (paramsWithEnv |> List.map Ident.toLabel) (extraCaps |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
             ctx.ExtraFunctions.Add({
                 Name = uniqueName
                 Params = paramsWithEnv
+                Conv = convWithEnv
                 Blocks = blocks
                 Entry = entryId
                 CaptureCount = 0
@@ -1686,10 +1663,11 @@ let convertFunction (gen: FreshGen) (extras: ResizeArray<CoreFunDef>) (f: C.FunD
     let result = convertTerm ctx f.Body
     let _ = bb.Finish(THalt result)
     let blocks = bb.GetBlocks()
-    if (blocksContainEnvGet blocks && not (List.contains (Ident.gen "env") f.Params)) then
+    if (blocksContainEnvGet blocks && not f.Conv.HasEnv) then
         eprintfn "[coretocfg-diag] site=convertFunction name=%s params=%A envget=%b" (Ident.toLabel f.Name) (f.Params |> List.map Ident.toLabel) (blocksContainEnvGet blocks)
     { Name = f.Name
       Params = f.Params
+      Conv = f.Conv
       Blocks = blocks
       Entry = entryId
       CaptureCount = 0 }

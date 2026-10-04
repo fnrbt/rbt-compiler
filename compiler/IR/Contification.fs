@@ -385,7 +385,7 @@ let private renameBody (pars: Ident list) (body: CpsExpr) : Ident list * CpsExpr
                 (funs, funNames)
                 ||> List.map2 (fun f n' ->
                     let ps', envWithParams = bindMany envWithFuns f.Params
-                    { Name = n'; Params = ps'; Body = walk envWithParams f.Body })
+                    { Name = n'; Params = ps'; Conv = f.Conv; Body = walk envWithParams f.Body })
             CpsLetRec(funs', walk envWithFuns body)
         | CpsHalt v -> CpsHalt(renameVal env v)
 
@@ -515,7 +515,7 @@ let private processLetRec (funs: CpsFunDef list) (body: CpsExpr) : CpsExpr =
                 | Some fd ->
                     let rewritten = rewrite fd.Body
                     let newPars, newBody = renameBody fd.Params rewritten
-                    [{ Name = fd.Name; Params = newPars; Body = newBody }]
+                    [{ Name = fd.Name; Params = newPars; Conv = fd.Conv; Body = newBody }]
                 | None -> []
             | _ -> [])
 

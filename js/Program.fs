@@ -1034,6 +1034,67 @@ let runHiddenShapeSelfTestForTesting () =
     let thunk = compileProgramThunk jit "hidden-shape-self-test" (emitProgramResultTextQuotation valueExpr)
     runProgramStringThunk "hidden-shape-self-test" thunk [||]
 
+/// End-to-end check that a function's calling convention is carried as data.
+///
+/// `pair` takes a receiver because it is registered with JavaScript, not
+/// because of its parameter names (none of which a name test would recognise).
+/// It is then called by name from four places that each hold only its CLOSURE:
+///   - `helper`, a helper nested in a sibling of the same recursive group, which
+///     receives the closure as a lambda-lifted capture loaded from the group's
+///     closure box;
+///   - `inner`, a JS-callable function nested in that sibling, which captures it
+///     in its own environment;
+///   - JavaScript itself (JsHeap.call);
+///   - the body of the quotation.
+/// The first two are calls through a captured variable whose target no analysis
+/// of the lowered program resolves (the closure comes out of a box). They are
+/// correct because closure conversion, which knows the callee by name, wrote
+/// its convention into the call. A wrong convention shifts every argument, so
+/// the receivers and values below would come out transposed (or crash).
+let runCallConventionSelfTestForTesting () =
+    let jit = ensureJitInitialized()
+    let valueExpr =
+        <@
+            let rec outer (self: Js.QuoteLang.JsHeap.Value) (value: Js.QuoteLang.JsHeap.Value) : Js.QuoteLang.JsHeap.Value =
+                let helper (v: Js.QuoteLang.JsHeap.Value) : Js.QuoteLang.JsHeap.Value =
+                    pair self v
+                let inner (innerSelf: Js.QuoteLang.JsHeap.Value) (v: Js.QuoteLang.JsHeap.Value) : Js.QuoteLang.JsHeap.Value =
+                    pair innerSelf v
+                let innerFn =
+                    Js.QuoteLang.JsHeap.functionValue inner (Js.QuoteLang.JsHeap.nameLiteral "inner")
+                let innerArgs = Js.QuoteLang.JsHeap.newArray 0L
+                Js.QuoteLang.JsHeap.arrayPush innerArgs value |> ignore
+                Js.QuoteLang.JsHeap.concat
+                    (helper value)
+                    (Js.QuoteLang.JsHeap.concat
+                        (Js.QuoteLang.JsHeap.stringLiteral "|")
+                        (Js.QuoteLang.JsHeap.call innerFn (Js.QuoteLang.JsHeap.stringLiteral "R2") innerArgs))
+            and pair (self: Js.QuoteLang.JsHeap.Value) (value: Js.QuoteLang.JsHeap.Value) : Js.QuoteLang.JsHeap.Value =
+                Js.QuoteLang.JsHeap.concat
+                    (Js.QuoteLang.JsHeap.toString self)
+                    (Js.QuoteLang.JsHeap.concat
+                        (Js.QuoteLang.JsHeap.stringLiteral ":")
+                        (Js.QuoteLang.JsHeap.toString value))
+            let outerFn = Js.QuoteLang.JsHeap.functionValue outer (Js.QuoteLang.JsHeap.nameLiteral "outer")
+            let pairFn = Js.QuoteLang.JsHeap.functionValue pair (Js.QuoteLang.JsHeap.nameLiteral "pair")
+            let args = Js.QuoteLang.JsHeap.newArray 0L
+            Js.QuoteLang.JsHeap.arrayPush args (Js.QuoteLang.JsHeap.stringLiteral "v") |> ignore
+            let bar = Js.QuoteLang.JsHeap.stringLiteral "|"
+            let viaOuter = Js.QuoteLang.JsHeap.call outerFn (Js.QuoteLang.JsHeap.stringLiteral "R1") args
+            let viaJs = Js.QuoteLang.JsHeap.call pairFn (Js.QuoteLang.JsHeap.stringLiteral "R3") args
+            let direct = pair (Js.QuoteLang.JsHeap.stringLiteral "R4") (Js.QuoteLang.JsHeap.stringLiteral "w")
+            let mutable result = viaOuter
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat bar viaJs)
+            result <- Js.QuoteLang.JsHeap.concat result (Js.QuoteLang.JsHeap.concat bar direct)
+            result
+        @>
+    let thunk = compileProgramThunk jit "call-convention-self-test" (emitProgramResultTextQuotation valueExpr)
+    runProgramStringThunk "call-convention-self-test" thunk [||]
+
+/// What `runCallConventionSelfTestForTesting` returns when every call used its
+/// callee's convention.
+let callConventionSelfTestExpected = "R1:v|R2:v|R3:v|R4:w"
+
 let private runBits (code: string) : int64 =
     withSerializedJsExecution (fun () ->
     let jit = ensureJitInitialized()

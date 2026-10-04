@@ -41,10 +41,10 @@ let value (_object: Object<'brand>) : Value =
 let data (_name: Name) (_value: Value) : Member<'brand> =
     failwith "QuoteLang marker"
 
-let method_ (_name: Name) (_function: 'fn) : Member<'brand> =
+let method_ (_name: Name) ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) : Member<'brand> =
     failwith "QuoteLang marker"
 
-let namedMethod (_name: Name) (_functionName: Name) (_function: 'fn) : Member<'brand> =
+let namedMethod (_name: Name) (_functionName: Name) ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) : Member<'brand> =
     failwith "QuoteLang marker"
 
 let property
@@ -62,13 +62,13 @@ let frozen (_name: Name) (_value: Value) : Member<'brand> =
 let set (_name: Name) (_value: Value) (_object: Object<'brand>) : Object<'brand> =
     failwith "QuoteLang marker"
 
-let setMethod (_name: Name) (_function: 'fn) (_object: Object<'brand>) : Object<'brand> =
+let setMethod (_name: Name) ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) (_object: Object<'brand>) : Object<'brand> =
     failwith "QuoteLang marker"
 
 let setNamedMethod
     (_name: Name)
     (_functionName: Name)
-    (_function: 'fn)
+    ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn)
     (_object: Object<'brand>)
     : Object<'brand> =
     failwith "QuoteLang marker"
@@ -95,13 +95,13 @@ let defineProperty
 let defineData (_name: Name) (_value: Value) (_object: Object<'brand>) : Object<'brand> =
     failwith "QuoteLang marker"
 
-let defineMethod (_name: Name) (_function: 'fn) (_object: Object<'brand>) : Object<'brand> =
+let defineMethod (_name: Name) ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) (_object: Object<'brand>) : Object<'brand> =
     failwith "QuoteLang marker"
 
 let defineNamedMethod
     (_name: Name)
     (_functionName: Name)
-    (_function: 'fn)
+    ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn)
     (_object: Object<'brand>)
     : Object<'brand> =
     failwith "QuoteLang marker"
