@@ -3380,6 +3380,7 @@ let arr_len_smi (arr: int64) : int64 = builtinStub "arr_len_smi"
 let arr_get (arr: int64) (idx: int64) : int64 = builtinStub "arr_get"
 let arr_get_index (arr: int64) (idx: int64) : int64 = builtinStub "arr_get_index"
 let arr_set (arr: int64) (idx: int64) (value: int64) : int64 = builtinStub "arr_set"
+let js_throw_range_error () : int64 = builtinStub "js_throw_range_error"
 let method_arr_push (arr: int64) (value: int64) : int64 = builtinStub "method_arr_push"
 let js_object_define_property (_this: int64) (obj: int64) (nameStr: int64) (desc: int64) : int64 = builtinStub "js_object_define_property"
 
@@ -3635,10 +3636,33 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                     let oldHeader = int64 (load32i rawAbsPtr)
                     // Large array (length-field sentinel set): length is the 32-bit
                     // field at +4. Small: packed bits 16-31.
-                    if ((oldHeader >>> 16) &&& 0xFFFFL) = 0xFFFFL then
-                        store32i (rawAbsPtr + 4L) (int32 newLen) |> ignore
+                    let lengthIsLarge = ((oldHeader >>> 16) &&& 0xFFFFL) = 0xFFFFL
+                    let curLen =
+                        if lengthIsLarge then int64 (load32i (rawAbsPtr + 4L)) &&& 0x7FFFFFFFL
+                        else (oldHeader >>> 16) &&& 0xFFFFL
+                    if newLen < 0L then
+                        js_throw_range_error () |> ignore
+                    elif newLen <= curLen then
+                        // Shrink (or no change): the storage already covers it.
+                        if lengthIsLarge then
+                            store32i (rawAbsPtr + 4L) (int32 newLen) |> ignore
+                        else
+                            store32i rawAbsPtr (int32 ((oldHeader &&& 0xFFFFL) ||| (newLen <<< 16))) |> ignore
+                    elif (value &&& 7L) <> 1L || newLen * 4L > load64i(ctxAddr + youngSizeOffset) / 4L then
+                        // More elements than a semispace can hold next to the array it is
+                        // copied from: a clean error instead of an allocation that cannot
+                        // succeed.
+                        js_throw_range_error () |> ignore
                     else
-                        store32i rawAbsPtr (int32 ((oldHeader &&& 0xFFFFL) ||| (newLen <<< 16))) |> ignore
+                        // Growth needs storage. Only the length field used to be written,
+                        // which (a) kept 16 bits of it in the small layout (`a.length =
+                        // 70000` read back as 4464, and 65535 is the large-layout
+                        // sentinel), (b) left the new range outside the allocation, and
+                        // (c) re-exposed elements cut off by an earlier shrink. Writing a
+                        // hole at the last index goes through the element path: it
+                        // reallocates, switches to the large layout past 65534, and fills
+                        // the gap with holes.
+                        arr_set liveObjOff (((newLen - 1L) <<< 3) ||| 1L) 7L |> ignore
                     value
                 else
                 // Parse numeric index
@@ -4044,7 +4068,6 @@ let objSetNamedObjectPropInvalidateShapeCell (curDescAddr: int64) (newDescAddr: 
 let objSetNamedObjectPropNewShape (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropNewShape"
 let objSetNamedObjectPropStructNewShape (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropStructNewShape"
 let objSetNamedObjectPropStruct (obj: int64) (nameStr: int64) (value: int64) : int64 = builtinStub "objSetNamedObjectPropStruct"
-let js_throw_range_error () : int64 = builtinStub "js_throw_range_error"
 let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_by_name @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ shape_transition_lookup @>)
@@ -9639,11 +9662,21 @@ let createObjSetAccessorSetterBuiltin (ctxAddr: int64) : Builtin =
                     slotId
                     (load64i(ctxAddr + setterRootOffset))
                 |> ignore
+                // The setter belongs to the object: it lives in the object's hidden storage
+                // (traced through the object, found through its hidden shape) and dies with
+                // it. The process-wide table below is only the fallback for an object whose
+                // hidden storage could not take the slot (not an object / function, storage
+                // or hidden-shape table full). It used to be written on EVERY definition:
+                // its buckets are keyed by the name alone, so n same-named setters made one
+                // chain of n entries that each definition walked (O(n^2)), and every entry
+                // is a GC root for its object, name and setter that is never removed.
+                let storedInObject =
+                    hidden_slot_get (load64i(ctxAddr + targetRootOffset)) slotId <> int64 jsUndefined
                 let buckets = load64i(ctxAddr + overflowBucketsBaseOffset)
                 let bucketCap = load64i(ctxAddr + overflowBucketCapacityOffset)
                 let entries = load64i(ctxAddr + overflowEntriesBaseOffset)
                 let entryCap = load64i(ctxAddr + overflowEntryCapacityOffset)
-                if buckets <> 0L && bucketCap > 0L && entries <> 0L then
+                if not storedInObject && buckets <> 0L && bucketCap > 0L && entries <> 0L then
                     let bucketAddr = buckets + ((hash &&& 0x7FFFFFFFFFFFFFFFL) &&& (bucketCap - 1L)) * 8L
                     let mutable idx1 = load64i bucketAddr
                     let mutable found = 0L
@@ -10965,6 +10998,13 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
         let to_string (value: int64) =
             if (value &&& 7L) <> 0L then callIndirect1 toStringOrig value
             else callIndirect1 toStringOrig (coerce_toPrimitive value 2L)
+
+        /// Function.prototype.toString. It is what ToPrimitive(string) calls on a function,
+        /// so it must not itself convert through ToPrimitive: bound to the coercing
+        /// `to_string` it called itself until the native stack ran out (SIGSEGV; first seen
+        /// on react.dev's tag-manager script, tests/repro/react-dev/function-tostring.js).
+        let function_proto_to_string (value: int64) =
+            callIndirect1 toStringOrig value
 
         // ---- relational and equality ----
         let jsLessThan (a: int64) (b: int64) =

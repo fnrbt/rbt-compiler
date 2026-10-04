@@ -142,6 +142,16 @@ let private isIdentPart c =
 let private isHexDigit c =
     (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 
+/// Digits, then at most one '.' and its fraction digits. A second '.' is not part of the
+/// literal: `1..toString` is the number `1.` followed by a member access.
+let private readDecimalDigits state (sb: StringBuilder) =
+    while not (atEnd state) && isDigit (peek state) do
+        sb.Append(advance state) |> ignore
+    if not (atEnd state) && peek state = '.' then
+        sb.Append(advance state) |> ignore
+        while not (atEnd state) && isDigit (peek state) do
+            sb.Append(advance state) |> ignore
+
 /// Read a number
 let private readNumber state =
     // Check for hex literal (0x or 0X)
@@ -171,8 +181,7 @@ let private readNumber state =
                 binVal <- binVal * 2.0 + float (int (advance state) - int '0')
             TNumber binVal
         else
-            while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
-                sb.Append(advance state) |> ignore
+            readDecimalDigits state sb
             if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
                 sb.Append(advance state) |> ignore
                 if not (atEnd state) && (peek state = '+' || peek state = '-') then
@@ -184,8 +193,7 @@ let private readNumber state =
             | false, _ -> failwithf "Invalid number: %s" (sb.ToString())
     else
         let sb = StringBuilder()
-        while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
-            sb.Append(advance state) |> ignore
+        readDecimalDigits state sb
         if not (atEnd state) && (peek state = 'e' || peek state = 'E') then
             sb.Append(advance state) |> ignore
             if not (atEnd state) && (peek state = '+' || peek state = '-') then

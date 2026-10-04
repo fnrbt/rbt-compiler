@@ -2146,7 +2146,75 @@ and private parseFor state =
     match peek state with
     | TVar | TLet | TConst ->
         let declKind = advance state
+        // A pattern followed by `=` is the first declarator of a classic for
+        // (`for (var [a, b] = pair, i = 0; ...; ...)`), not a for-of binding.
+        let patternHasInitializer =
+            match peek state with
+            | TLBracket | TLBrace ->
+                let mutable i = state.Pos
+                let mutable depth = 0
+                let mutable scanning = true
+                while scanning && i < state.Tokens.Length do
+                    match state.Tokens.[i].Token with
+                    | TLBracket | TLBrace | TLParen -> depth <- depth + 1
+                    | TRBracket | TRBrace | TRParen -> depth <- depth - 1
+                    | _ -> ()
+                    i <- i + 1
+                    if depth = 0 then scanning <- false
+                i < state.Tokens.Length && state.Tokens.[i].Token = TAssign
+            | _ -> false
+        let makeDecl n initE =
+            match declKind with
+            | TVar -> SVar(n, initE)
+            | TLet -> SLet(n, initE)
+            | TConst ->
+                match initE with
+                | Some e -> SConst(n, e)
+                | None -> failwith "const requires initializer"
+            | _ -> failwith "unreachable"
+        let makeDestructDecl n expr =
+            match declKind with
+            | TVar -> SVar(n, Some expr)
+            | TLet -> SLet(n, Some expr)
+            | TConst -> SConst(n, expr)
+            | _ -> failwith "unreachable"
+        /// The rest of a classic for after its first declarator: more declarators, then
+        /// `; cond; incr) body`.
+        let finishClassicFor (firstDecl: Stmt) =
+            let init =
+                if peek state = TComma then
+                    // Multi-var: for (var i=0, j=10; ...)
+                    let decls = ResizeArray<Stmt>()
+                    decls.Add(firstDecl)
+                    while matchTok state TComma do
+                        match peek state with
+                        | TLBracket
+                        | TLBrace ->
+                            // Support mixed declaration lists like:
+                            // for (var a = 0, {b} = obj; ...; ...)
+                            let destruct = desugarDestructuring state makeDestructDecl
+                            decls.Add(destruct)
+                        | _ ->
+                            match tryConsumeIdent state with
+                            | Some n2 ->
+                                let init2 = optional state TAssign (fun () -> parseAssignment state)
+                                decls.Add(makeDecl n2 init2)
+                            | _ ->
+                                let info = state.Tokens.[state.Pos]
+                                failwithf "parseFor(decl-list): expected variable name, got %A at line %d col %d" info.Token info.Line info.Column
+                    SSeq(List.ofSeq decls)
+                else
+                    firstDecl
+            expect state TSemi
+            let cond = if check state TSemi then None else Some (parseExpr state)
+            expect state TSemi
+            let incr = if check state TRParen then None else Some (parseExpr state)
+            expect state TRParen
+            let body = parseStmt state
+            SFor(Some init, cond, incr, body)
         match peek state with
+        | (TLBracket | TLBrace) when patternHasInitializer ->
+            finishClassicFor (desugarDestructuring state makeDestructDecl)
         | TLBracket | TLBrace ->
             // Destructuring in for-of: for (const [a, b] of arr) or for (const {x, y} of arr)
             ParserThreadState.ForOfTmpCounter <- ParserThreadState.ForOfTmpCounter + 1
@@ -2197,54 +2265,8 @@ and private parseFor state =
                 SForOf(varDeclOf, iterable, body)
             | _ ->
                 // Regular for: for (var x = ...; ...; ...) or multi-var for (var i=0, j=10; ...)
-                let makeDecl n initE =
-                    match declKind with
-                    | TVar -> SVar(n, initE)
-                    | TLet -> SLet(n, initE)
-                    | TConst ->
-                        match initE with
-                        | Some e -> SConst(n, e)
-                        | None -> failwith "const requires initializer"
-                    | _ -> failwith "unreachable"
-                let makeDestructDecl n expr =
-                    match declKind with
-                    | TVar -> SVar(n, Some expr)
-                    | TLet -> SLet(n, Some expr)
-                    | TConst -> SConst(n, expr)
-                    | _ -> failwith "unreachable"
                 let initExpr = optional state TAssign (fun () -> parseAssignment state)
-                let firstDecl = makeDecl name initExpr
-                let init =
-                    if peek state = TComma then
-                        // Multi-var: for (var i=0, j=10; ...)
-                        let decls = ResizeArray<Stmt>()
-                        decls.Add(firstDecl)
-                        while matchTok state TComma do
-                            match peek state with
-                            | TLBracket
-                            | TLBrace ->
-                                // Support mixed declaration lists like:
-                                // for (var a = 0, {b} = obj; ...; ...)
-                                let destruct = desugarDestructuring state makeDestructDecl
-                                decls.Add(destruct)
-                            | _ ->
-                                match tryConsumeIdent state with
-                                | Some n2 ->
-                                    let init2 = optional state TAssign (fun () -> parseAssignment state)
-                                    decls.Add(makeDecl n2 init2)
-                                | _ ->
-                                    let info = state.Tokens.[state.Pos]
-                                    failwithf "parseFor(decl-list): expected variable name, got %A at line %d col %d" info.Token info.Line info.Column
-                        SSeq(List.ofSeq decls)
-                    else
-                        firstDecl
-                expect state TSemi
-                let cond = if check state TSemi then None else Some (parseExpr state)
-                expect state TSemi
-                let incr = if check state TRParen then None else Some (parseExpr state)
-                expect state TRParen
-                let body = parseStmt state
-                SFor(Some init, cond, incr, body)
+                finishClassicFor (makeDecl name initExpr)
         | None ->
             let info = state.Tokens.[state.Pos]
             failwithf "parseFor(first-decl): expected variable name, got %A at line %d col %d" info.Token info.Line info.Column

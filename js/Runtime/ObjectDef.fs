@@ -1354,9 +1354,13 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
                 (Some "Function.prototype")
                 (fun () -> objectProto)
                 (Some 64)
-                [
-                    Js.Runtime.JsEntityDef.methodBuiltin0 "toString" "to_string"
-                ])
+                [])
+    // Function.prototype.toString needs its receiver: `methodBuiltin0` realizes a plain
+    // function adapter that pushes no arguments, so the builtin read an unset parameter
+    // (and, once `to_string` learned ToPrimitive, dereferenced it: SIGSEGV on any
+    // `fn.toString()`). The method adapter passes `this`; the builtin is the primitive
+    // conversion, not the coercing one, which would call this method again.
+    ignore (defineNativeBuiltinMethodProperty0 jit functionProto "toString" PropertyFlags.method_ "function_proto_to_string")
     publishContext ContextOffsets.FunctionProtoAddr functionProto
     if dbg then eprintfn "[objectdef-bootstrap] after-function-proto"
 

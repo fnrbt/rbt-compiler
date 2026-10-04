@@ -111,6 +111,17 @@ let private baselineExecutionTimeoutMs () =
             | true, _ -> 0
             | _ -> 5000
 
+[<System.Runtime.InteropServices.DllImport("libc", EntryPoint = "_exit")>]
+extern void private posixExitNow(int code)
+
+/// End the process now with `code`, without waiting for threads running JIT code.
+let private hardExit (code: int) : unit =
+    try
+        if OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() then posixExitNow code
+        else System.Diagnostics.Process.GetCurrentProcess().Kill()
+    with _ ->
+        System.Diagnostics.Process.GetCurrentProcess().Kill()
+
 let private withBaselineExecutionTimeout (label: string) (body: unit -> 'T) : 'T =
     let timeoutMs = baselineExecutionTimeoutMs ()
     if timeoutMs <= 0 then
@@ -120,7 +131,14 @@ let private withBaselineExecutionTimeout (label: string) (body: unit -> 'T) : 'T
             new System.Threading.Timer(
                 System.Threading.TimerCallback(fun _ ->
                     eprintfn "[baseline-timeout] label=%s timeout=%dms" label timeoutMs
-                    Environment.Exit(124)),
+                    Console.Error.Flush()
+                    Console.Out.Flush()
+                    // Environment.Exit waits for the thread that is still inside JIT code
+                    // (it never reaches a managed safepoint), so the process used to stay
+                    // alive forever after this message: a script over the budget looked
+                    // like a hang (8.4 million `arr.push` calls take just over 5 s).
+                    // Leave without the runtime's shutdown.
+                    hardExit 124),
                 null,
                 timeoutMs,
                 System.Threading.Timeout.Infinite)

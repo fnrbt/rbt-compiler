@@ -34,6 +34,36 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
         and objectToString (thisArg: JsHeap.Value) =
             JsHeap.objectToStringTag thisArg
 
+        /// Object.prototype.propertyIsEnumerable: an own property whose descriptor says so.
+        and objectPropertyIsEnumerable (thisArg: JsHeap.Value) (key: JsHeap.Value) =
+            if isUndefinedOrNull thisArg then
+                JsHeap.bool false
+            else
+                let descriptor = JsHeap.getOwnPropertyDescriptor thisArg key
+                if isUndefinedOrNull descriptor then
+                    JsHeap.bool false
+                else
+                    JsHeap.bool (truthy (JsHeap.get descriptor (JsHeap.nameLiteral "enumerable")))
+
+        /// Object.prototype.isPrototypeOf: `this` is on the prototype chain of `value`.
+        and objectIsPrototypeOf (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            if kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_
+               || kind = JsHeap.ValueKind.false_ || kind = JsHeap.ValueKind.true_
+               || kind = JsHeap.ValueKind.number || kind = JsHeap.ValueKind.string then
+                JsHeap.bool false
+            else
+                let mutable proto = JsHeap.prototypeOf value
+                let mutable found = false
+                let mutable steps = 0L
+                while not found && not (isUndefinedOrNull proto) && steps < 100000L do
+                    if JsHeap.strictEquals proto thisArg = JsHeap.bool true then
+                        found <- true
+                    else
+                        proto <- JsHeap.prototypeOf proto
+                        steps <- steps + 1L
+                JsHeap.bool found
+
         and booleanToString (thisArg: JsHeap.Value) =
             if truthy thisArg then
                 JsHeap.stringLiteral "true"
@@ -97,6 +127,14 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "toString")
                 (JsHeap.nameLiteral "Object.prototype.toString")
                 objectToString
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "propertyIsEnumerable")
+                (JsHeap.nameLiteral "Object.prototype.propertyIsEnumerable")
+                objectPropertyIsEnumerable
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "isPrototypeOf")
+                (JsHeap.nameLiteral "Object.prototype.isPrototypeOf")
+                objectIsPrototypeOf
             |> JsObjectDef.value
             |> ignore
 
