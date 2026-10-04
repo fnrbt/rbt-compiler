@@ -173,6 +173,126 @@ let private defineAll () =
                 Str.finish result
     @>
 
+    // String(char[]): one string from the code units of a compact F# array
+    // ([header: slot count << 16][mask][one raw 32-bit slot per element]).
+    // The lowering used to make one str_fromCharCode and one str_concat call per
+    // character. Str.create can collect, so the array's address is taken again
+    // after it; nothing allocates between that and the last read.
+    define "fsharp_string_from_char_array" <@ fun (arr: Val) ->
+        let len = ((int64 (load32i (toAbsolute arr)) >>> 16) &&& 0xFFFFL) - 1L
+        if len <= 0L then
+            Str.literal ""
+        else
+            let result = Str.create len
+            let src = toAbsolute arr
+            let mutable i = 0L
+            while i < len do
+                Str.set result i (int64 (load32i (src + 8L + i * 4L)) &&& 0xFFFFL)
+                i <- i + 1L
+            Str.finish result
+    @>
+
+    // ToLowerInvariant / ToUpperInvariant, ASCII range (what the JS builtin these names used
+    // to alias does). A string with nothing to convert is returned as it is - no allocation, as
+    // in .NET - which is the common case for tag and attribute names; the HTML tokenizer also
+    // lowers its whole input per raw-text element, so the loops take four code units per step:
+    // for 16-bit lanes below 0x80, bit 7 of (x + 63) says x >= 'A' and bit 7 of (x + 37) says
+    // x > 'Z' (31 and 5 for 'a'..'z'); the case bit is bit 5. Str.create can collect, so the
+    // source is reopened after it.
+    define "fsharp_string_to_lower" <@ fun (str: Val) ->
+        let s0 = Str.open_ str
+        let len = Str.length s0
+        // Is there anything to convert? Four code units per step where all four are ASCII.
+        let mutable first = 0L
+        let mutable found = 0L
+        while found = 0L && first + 4L <= len do
+            let w = load64i (s0 + 4L + first * 2L)
+            if (w &&& 0xFF80FF80FF80FF80L) = 0L then
+                if ((w + 0x003F003F003F003FL) &&& ~~~(w + 0x0025002500250025L) &&& 0x0080008000800080L) <> 0L then found <- 1L
+                else first <- first + 4L
+            else
+                let mutable k = 0L
+                while found = 0L && k < 4L do
+                    let ch = Str.get s0 (first + k)
+                    if ch >= 65L && ch <= 90L then found <- 1L
+                    k <- k + 1L
+                if found = 0L then first <- first + 4L
+        while found = 0L && first < len do
+            let ch = Str.get s0 first
+            if ch >= 65L && ch <= 90L then found <- 1L
+            else first <- first + 1L
+        if found = 0L then
+            str
+        else
+            let newStr = Str.create len
+            let s = Str.open_ str
+            let mutable i = 0L
+            while i + 4L <= len do
+                let w = load64i (s + 4L + i * 2L)
+                if (w &&& 0xFF80FF80FF80FF80L) = 0L then
+                    let m = (w + 0x003F003F003F003FL) &&& ~~~(w + 0x0025002500250025L) &&& 0x0080008000800080L
+                    store64i (newStr + 4L + i * 2L) (w ||| (m >>> 2)) |> ignore
+                else
+                    let mutable k = 0L
+                    while k < 4L do
+                        let ch = Str.get s (i + k)
+                        Str.set newStr (i + k) (if ch >= 65L && ch <= 90L then ch + 32L else ch)
+                        k <- k + 1L
+                i <- i + 4L
+            while i < len do
+                let ch = Str.get s i
+                Str.set newStr i (if ch >= 65L && ch <= 90L then ch + 32L else ch)
+                i <- i + 1L
+            Str.finish newStr
+    @>
+
+    define "fsharp_string_to_upper" <@ fun (str: Val) ->
+        let s0 = Str.open_ str
+        let len = Str.length s0
+        // Is there anything to convert? Four code units per step where all four are ASCII.
+        let mutable first = 0L
+        let mutable found = 0L
+        while found = 0L && first + 4L <= len do
+            let w = load64i (s0 + 4L + first * 2L)
+            if (w &&& 0xFF80FF80FF80FF80L) = 0L then
+                if ((w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L) <> 0L then found <- 1L
+                else first <- first + 4L
+            else
+                let mutable k = 0L
+                while found = 0L && k < 4L do
+                    let ch = Str.get s0 (first + k)
+                    if ch >= 97L && ch <= 122L then found <- 1L
+                    k <- k + 1L
+                if found = 0L then first <- first + 4L
+        while found = 0L && first < len do
+            let ch = Str.get s0 first
+            if ch >= 97L && ch <= 122L then found <- 1L
+            else first <- first + 1L
+        if found = 0L then
+            str
+        else
+            let newStr = Str.create len
+            let s = Str.open_ str
+            let mutable i = 0L
+            while i + 4L <= len do
+                let w = load64i (s + 4L + i * 2L)
+                if (w &&& 0xFF80FF80FF80FF80L) = 0L then
+                    let m = (w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L
+                    store64i (newStr + 4L + i * 2L) (w &&& ~~~(m >>> 2)) |> ignore
+                else
+                    let mutable k = 0L
+                    while k < 4L do
+                        let ch = Str.get s (i + k)
+                        Str.set newStr (i + k) (if ch >= 97L && ch <= 122L then ch - 32L else ch)
+                        k <- k + 1L
+                i <- i + 4L
+            while i < len do
+                let ch = Str.get s i
+                Str.set newStr i (if ch >= 97L && ch <= 122L then ch - 32L else ch)
+                i <- i + 1L
+            Str.finish newStr
+    @>
+
     define "fsharp_int64_to_string" <@ fun (num: int64) ->
         let isNeg = num < 0L
         let mutable digitCount = 0L
@@ -1258,8 +1378,6 @@ let private registerAliases () =
     registerAlias "fsharp_string_trim" "method_str_trim"
     registerAlias "fsharp_string_trim_start" "method_str_trimStart"
     registerAlias "fsharp_string_trim_end" "method_str_trimEnd"
-    registerAlias "fsharp_string_to_lower" "method_str_toLowerCase"
-    registerAlias "fsharp_string_to_upper" "method_str_toUpperCase"
     registerAlias "fsharp_string_replace" "method_str_replace"
     registerAlias "fsharp_string_split_parts" "method_str_split"
     registerAlias "fsharp_string_split_parts_remove_empty" "method_str_split_remove_empty"

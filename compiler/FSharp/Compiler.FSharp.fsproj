@@ -15,6 +15,7 @@
     <Compile Include="FSharpLinearPasses.fs" />
     <Compile Include="FSharpClosureBoxes.fs" />
     <Compile Include="FSharpCodeGen.fs" />
+    <Compile Include="FSharpBuiltinFacts.fs" />
     <Compile Include="FSharpPack.fs" />
   </ItemGroup>
 

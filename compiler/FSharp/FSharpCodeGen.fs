@@ -2732,6 +2732,15 @@ let private emit_fsharp_byte_array_set_u8 (a: InlineEmitArgs) : S option =
         Some(emit ())
     | _ -> None
 
+/// `ResizeArray.Add` / `StringBuilder.Append` / `Stack.Push`: the builtin is an alias of the
+/// runtime's array push, so emit it as that primop - the generic code generator then uses its
+/// inline append (store + length bump while the array has reserved capacity) and only calls
+/// the runtime to grow. Emitted under its own name every push was a full runtime call.
+let private emit_fsharp_resize_array_push (a: InlineEmitArgs) : S option =
+    match a.Args with
+    | [arr; value] -> Some(a.EmitPrimop (LowBuiltin "method_arr_push") [arr; value])
+    | _ -> None
+
 let private emit_fsharp_array_alloc (a: InlineEmitArgs) : S option =
     let ctx = a.Ctx
     let builtins = a.Builtins
@@ -3092,6 +3101,11 @@ let inlineBuiltins : InlineBuiltin list =
           EmitEffectOnly = emitEffectOnly_fsharp_byte_array_set_u8
           IsInlineOnly = (function [_; _; _] -> true | _ -> false)
           NeverSafepoints = true
+      }
+      { inlineBuiltin "fsharp_resize_array_push" with
+          Emit = emit_fsharp_resize_array_push
+          Allocates = true
+          CallSafepoint = (fun registeredMaySafepoint args -> match args with [_; _] -> Some(registeredMaySafepoint "method_arr_push") | _ -> None)
       }
       { inlineBuiltin "fsharp_array_alloc" with
           Emit = emit_fsharp_array_alloc

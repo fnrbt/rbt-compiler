@@ -11,6 +11,7 @@ open Js.IR
 let pack : Backend.LanguagePack =
     { Name = "fsharp"
       SourceInputs = [ "compiler/FSharp"; "js/FSharpRuntime/FSharpRuntimeBuiltins.fs" ]
+      BuiltinFacts = BuiltinFacts.facts
       InlineBuiltins = CodeGen.inlineBuiltins
       RawBoxValues = Some ClosureBoxes.rawFloatBoxHook
       LinearPasses = LinearPasses.programPasses

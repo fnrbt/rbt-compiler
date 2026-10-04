@@ -141,6 +141,30 @@ type FreshAggregateProjectionShape =
     | IndexedSlotProjection
     | IndexedSlotWithKnownLengthProjection
 
+/// Facts about a builtin supplied by a language pack (Js.IR.Backend.install).
+/// The tables in this file name the generic runtime's builtins; a pack describes
+/// its own here instead of adding names to them. Empty unless a pack is installed.
+type PackBuiltinFacts = {
+    Domain: SemanticDomain
+    /// Indexes of the arguments that are heap references (roots at the call).
+    RootArgs: int list
+    Result: BuiltinResultRootKind
+}
+
+let private packBuiltinFacts =
+    Collections.Generic.Dictionary<string, PackBuiltinFacts>(StringComparer.Ordinal)
+
+/// Replace the installed pack builtin facts. Called by Js.IR.Backend.install.
+let setPackBuiltinFacts (facts: (string * PackBuiltinFacts) list) =
+    packBuiltinFacts.Clear()
+    for (name, fact) in facts do
+        packBuiltinFacts.[name] <- fact
+
+let private tryPackBuiltinFacts (name: string) =
+    match packBuiltinFacts.TryGetValue name with
+    | true, fact -> Some fact
+    | false, _ -> None
+
 let private hasPrefix (prefix: string) (value: string) =
     value.StartsWith(prefix, StringComparison.Ordinal)
 
@@ -1406,6 +1430,9 @@ let builtinRootArgMask (name: string) (argCount: int) =
     let all () = Array.create argCount true
     let none () = Array.create argCount false
 
+    let tryPackMask () =
+        tryPackBuiltinFacts name |> Option.map (fun fact -> only fact.RootArgs)
+
     let tryKnownMask () =
         match name with
         | "heap_abs_from_ref"
@@ -1569,7 +1596,8 @@ let builtinRootArgMask (name: string) (argCount: int) =
         | _ ->
             None
 
-    [ tryKnownMask
+    [ tryPackMask
+      tryKnownMask
       tryJavaScriptStringMethodMask
       tryJavaScriptFamilyMask
       tryJavaScriptMathMask
@@ -1580,6 +1608,7 @@ let builtinRootArgMask (name: string) (argCount: int) =
 
 let resultRootKind (name: string) =
     match name with
+    | _ when packBuiltinFacts.Count > 0 && packBuiltinFacts.ContainsKey name -> packBuiltinFacts.[name].Result
     | "heap_ref_from_abs_ptr" -> ResultIsRoot
     // The reference half of an address carried across a safepoint
     // (LowCodeGen rematerializeAddressesAcrossSafepoints).
@@ -1671,6 +1700,7 @@ let resultRootKind (name: string) =
 
 let semanticDomain (name: string) =
     match name with
+    | _ when packBuiltinFacts.Count > 0 && packBuiltinFacts.ContainsKey name -> packBuiltinFacts.[name].Domain
     | _ when Set.contains name knownFSharpBuiltinNames -> FSharpSemantics
     | _ when isFSharpPackedAggregateConstructorName name -> FSharpSemantics
     | _ when isFSharpByteArrayConstructorName name -> FSharpSemantics
