@@ -7473,12 +7473,19 @@ let rec private genPrimopWithCallerSaved
             loadAtomTo ctx b Reg.RCX
             LabelBlock [
                 ("eq_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "eq_bit_eq_nan", "eq_smi_chk"))
-                // Bit-equal: check for NaN (NaN == NaN must be false)
+                // Bit-equal: check for NaN (NaN == NaN must be false). Only a heap
+                // reference can be a number: every immediate (small integer, null,
+                // undefined, booleans, well-known symbols - any non-zero tag) and the
+                // zero word are equal to themselves. (Testing bit 0 alone sent null and
+                // `false` to the heap-number test below, which then read the first words
+                // of the heap as a double: `null == null` was false whenever those bytes
+                // happened to be a NaN pattern - e.g. after JS_GC_POISON filled them.)
                 ("eq_bit_eq_nan", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 1)
+                    Instr(andImmBest Reg.RDX 7)
                 ])
-                ("eq_bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "eq_true", "eq_bit_eq_heap"))
+                ("eq_bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "eq_true", "eq_bit_eq_zero"))
+                ("eq_bit_eq_zero", Br(Cond.CZero(Reg.RAX), "eq_true", "eq_bit_eq_heap"))
                 ("eq_bit_eq_heap", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Heap.addBase Reg.RDX
@@ -7795,11 +7802,13 @@ let rec private genPrimopWithCallerSaved
             LabelBlock [
                 ("ne_chk", Br(Cond.CEqual(Reg.RAX, Reg.RCX), "ne_bit_eq_nan", "ne_smi_chk"))
                 // Bit-equal: check for NaN (NaN != NaN must be true)
+                // (Any non-zero tag and the zero word are immediates: see JsEq.)
                 ("ne_bit_eq_nan", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 1)
+                    Instr(andImmBest Reg.RDX 7)
                 ])
-                ("ne_bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "ne_false", "ne_bit_eq_heap"))
+                ("ne_bit_eq_tag", Br(Cond.CNotZero(Reg.RDX), "ne_false", "ne_bit_eq_zero"))
+                ("ne_bit_eq_zero", Br(Cond.CZero(Reg.RAX), "ne_false", "ne_bit_eq_heap"))
                 ("ne_bit_eq_heap", seqList [
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Heap.addBase Reg.RDX

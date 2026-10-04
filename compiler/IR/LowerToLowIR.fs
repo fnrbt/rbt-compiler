@@ -927,7 +927,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let objAtom = lowerValue ctx obj
                     let keyAtom = Low.Lit(allocPermanentString prop)
                     let coercible = coercibleReadWrapper ctx objAtom
-                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, Low.javaScriptLowBuiltin "obj_get_by_val", [objAtom; keyAtom], b))); cur <- body
+                    // A named read is the runtime's Get: it dispatches a proxy trap and
+                    // invokes a getter. (The by-value read used here before answers an
+                    // accessor property with the accessor sentinel and leaves the call to
+                    // its caller, so on this tier `o.x` of a getter was the sentinel.)
+                    frames.Add(fun b -> coercible (Low.LetPrim(vreg, Low.javaScriptLowBuiltin "baseline_named_get", [objAtom; keyAtom], b))); cur <- body
                 | LJsPropSet(obj, prop, value, body) ->
                     clearLinearPrimCse cse
                     let objAtom = lowerValue ctx obj
