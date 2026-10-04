@@ -590,6 +590,10 @@ let ensureJitInitialized() =
     match globalTestJit with
     | Some jit -> jit
     | None ->
+        // The whole initialization is a no-collection scope: the managed bootstrap
+        // (ObjectDef) keeps the objects it creates in F# locals between its calls
+        // into JIT code. See Builtins.withNoCollection.
+        Js.Runtime.Builtins.withNoCollection "runtime initialization" (fun () ->
         let sw = System.Diagnostics.Stopwatch.StartNew()
         // Try to load a snapshot first.  Explicit JS_SNAPSHOT_LOAD wins;
         // otherwise an automatic repo-local cache is used unless
@@ -759,7 +763,13 @@ let ensureJitInitialized() =
             Js.Runtime.ObjectDef.refreshLazyCompilationGlobals jit
             recaptureRuntimeImageForCurrentWorld ()
         globalTestJit <- Some jit
-        jit
+        // JS_PERFMAP=1: the runtime's symbols are on disk before any script runs, so a
+        // fault report (tools/gc-trap.sh) can name runtime functions in suites that
+        // never reach the dump at the end of runBits (the DOM bridge suites).
+        if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
+            Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- Js.Compile.Compile.perfMapSymbols
+            Js.Runtime.BuiltinRegistry.dumpPerfMap()
+        jit)
 
 let private compileProgramThunk (jit: JitCompiler) (label: string) (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
     ensureProgramResultPrimitiveBuiltins jit
@@ -1169,6 +1179,11 @@ let private runBits (code: string) : int64 =
     let throwBefore = Js.IR.LowCodeGen.getThrowWithUnwindCount()
     let label = sprintf "builtin-access len=%d" code.Length
     let result = Js.Compile.Compile.runWithHeapNamed label func
+    // The diagnostics below can call back into JIT code (valueBitsToString), which
+    // can collect: the completion value stays in the native root table until they
+    // are done and is read back from it.
+    let resultRoot = Js.Runtime.Roots.pushTemporaryRoots [| result |]
+    try
     let abortFT = Js.IR.LowCodeGen.getIcAbortFallthroughCount() - abortFtBefore
     let typeErrors = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw() - typeErrorBefore
     let typeErrorAborts = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw() - typeErrorAbortBefore
@@ -1233,7 +1248,9 @@ let private runBits (code: string) : int64 =
             (decode c.HotName1Bits) c.HotName1Count
             (decode c.HotName2Bits) c.HotName2Count
             (decode c.HotName3Bits) c.HotName3Count
-    result))
+    (Js.Runtime.Roots.readTemporaryRoots resultRoot 1).[0]
+    finally
+        Js.Runtime.Roots.popTemporaryRoots resultRoot))
 
 /// Run JavaScript code and stringify the result inside GC-mode QuoteLang.
 let runToString (code: string) : string =

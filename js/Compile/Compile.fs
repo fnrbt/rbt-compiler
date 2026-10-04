@@ -963,6 +963,13 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
         timeTotal <- timeTotal + t4
         let codeBase = writeCodeWithAddrPatches jit code addrPatches
         registerCodeBlock (int64 codeBase) code.Length labelOffsets
+        // JS_PERFMAP=1: runtime thunks compiled after start-up (the DOM bridge's
+        // QuoteLang installers) get symbols too, on disk as soon as they exist, so a
+        // fault inside one can be named (tools/gc-trap.sh).
+        if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
+            registerExternalPerfMapCodeBlock (int64 codeBase) code.Length labelOffsets
+            Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- perfMapSymbols
+            Js.Runtime.BuiltinRegistry.dumpPerfMap()
         for KeyValue(funcName, ftIdx) in LowerToLowIR.getLinearityFuncTableIndices() do
             match Map.tryFind funcName labelOffsets with
             | Some byteOffset ->
@@ -6815,6 +6822,9 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                     | 2L -> "an allocation does not fit in the nursery even after a collection"
                     | 4L -> "the live data does not fit in a semispace (less than the nursery reserve is free after a collection)"
                     | 3L -> "an object built at the allocation pointer without a size check ran past the end of the semispace"
+                    | 5L ->
+                        sprintf "a collection was needed inside the no-collection scope '%s', where managed code holds JS references in locals (the nursery is too small for that scope)"
+                            (Js.Runtime.Builtins.noCollectionScopeLabel ())
                     | _ -> "unknown reason"
                 eprintfn "FATAL: JS heap out of memory: %s (semispace %d MB, %d collections; JS_HEAP_SIZE_MB sets the heap size)"
                     why (heap.SpaceSize / (1024 * 1024)) (Js.Runtime.Builtins.gcMinorCount())

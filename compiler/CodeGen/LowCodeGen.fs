@@ -3874,6 +3874,8 @@ let private analyseRawHeapAddresses (paramClasses: AddrClass option array) (expr
     let heapStores = System.Collections.Generic.List<VReg * VReg>()
     /// (address, value vreg) of every 64-bit store (a context field, when the address is one)
     let wideStores = System.Collections.Generic.List<Atom * VReg>()
+    /// The object operand of every heap load / heap store node (`[R14 + ptr + offset]`).
+    let heapDerefs = System.Collections.Generic.HashSet<VReg>()
     let work = System.Collections.Generic.Stack<Expr>()
     work.Push expr
     while work.Count > 0 do
@@ -3893,13 +3895,19 @@ let private analyseRawHeapAddresses (paramClasses: AddrClass option array) (expr
         | LetLoad(v, w, ptr, b) -> loads.Add((v, w, ptr)); countPlain v; work.Push b
         | Store(W32, Vreg ptr, Vreg value, b) -> heapStores.Add((ptr, value)); work.Push b
         | Store(W64, ptr, Vreg value, b) -> wideStores.Add((ptr, value)); work.Push b
-        | LetHeapLoad(v, _, _, _, b) | LetICGet(v, _, _, _, b)
+        | LetHeapLoad(v, _, ptr, _, b) ->
+            (match ptr with Vreg r -> heapDerefs.Add r |> ignore | Lit _ -> ())
+            countPlain v; work.Push b
+        | HeapStore(_, ptr, _, _, b) ->
+            (match ptr with Vreg r -> heapDerefs.Add r |> ignore | Lit _ -> ())
+            work.Push b
+        | LetICGet(v, _, _, _, b)
         | LetFuncAddr(v, _, b) | LetJsArgCount(v, b) | LetJsArgsBase(v, b)
         | LetJsPropGet(v, _, _, b) | LetJsPropGetDyn(v, _, _, b) | LetJsArrayGet(v, _, _, b)
         | LetJsNewArray(v, _, b) | LetFSharpPackedAggregate(v, _, _, b) | LetJsNewObject(v, _, b)
         | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b)
         | JsCall(v, _, _, _, b) | JsCallIndirect(v, _, _, _, b) -> countPlain v; work.Push b
-        | Label(_, b) | SetAllocPtr(_, b) | Store(_, _, _, b) | HeapStore(_, _, _, _, b)
+        | Label(_, b) | SetAllocPtr(_, b) | Store(_, _, _, b)
         | PushCatch(_, b) | PopCatch b
         | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b) | JsArraySet(_, _, _, b) -> work.Push b
         | CaseJsBool(_, t, e) | CaseRawBool(_, t, e) -> work.Push t; work.Push e
@@ -4019,6 +4027,19 @@ let private analyseRawHeapAddresses (paramClasses: AddrClass option array) (expr
             | true, (AddrObject | AddrFresh) -> knownRefs.Add v |> ignore
             | _ -> ()
         | _ -> ()
+    // The object operand of a heap load / heap store is dereferenced by the node
+    // itself: `[R14 + ptr + offset]` is the same dereference as `load (ptr + heapBase
+    // + offset)`, only written as one node. QuoteLang code reads closure environments
+    // and captured cells this way. The environment parameter of a lambda-lifted local
+    // function (a direct-call function: its parameters are not roots by convention)
+    // was dereferenced by nothing else, so it stayed in its register across every call
+    // and allocation in the function - saved and restored like an integer - and the
+    // next captured-variable access went through the environment's old copy
+    // (BrowserNetworkRuntime.chainToTextAndRelease: `flushChunk` lost `out`, and a
+    // 164 KB response body parsed as an object with no `streamingData`).
+    for r in heapDerefs do
+        if not (arithmetic.Contains r) && not (heapBase.Contains r) && not (cls.ContainsKey r) then
+            knownRefs.Add r |> ignore
     // Values computed by an integer operation, and copies of them.
     let opDefined = System.Collections.Generic.HashSet<VReg>()
     for (v, prim, _) in defs do
@@ -10052,13 +10073,19 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
     let prog = prog |> LowIR.lowerProgramGotoArgsToAssignments
     let functionRootInfo = inferFunctionRootInfo knownRefs prog jsCallConvention
     let functionMaySafepoints = inferFunctionMaySafepoints builtins prog
-    if rawPtrLintMode.Value <> 0 && not jsCallConvention then
+    // In a JS-convention program (QuoteLang runtime modules, HL-compiled JS) the
+    // parameters of an ordinary function are roots by convention; those of a
+    // direct-call function (a lambda-lifted local function: environment first) are
+    // roots only by use, so those functions are linted too.
+    if rawPtrLintMode.Value <> 0 then
         for f in prog.Functions do
-            lintUnrootedValuesInBody builtins functionMaySafepoints f.Name f.Params
-                (Map.tryFind f.Name functionRootInfo.FunctionParamRoots |> Option.defaultValue [||])
-                (Map.tryFind f.Name functionRootInfo.FunctionVRegRoots |> Option.defaultValue Set.empty)
-                f.Body
-        lintUnrootedValuesInBody builtins functionMaySafepoints "<main>" 0 [||] functionRootInfo.MainVRegRoots prog.Main
+            if not jsCallConvention || f.DirectCallAbi then
+                lintUnrootedValuesInBody builtins functionMaySafepoints f.Name f.Params
+                    (Map.tryFind f.Name functionRootInfo.FunctionParamRoots |> Option.defaultValue [||])
+                    (Map.tryFind f.Name functionRootInfo.FunctionVRegRoots |> Option.defaultValue Set.empty)
+                    f.Body
+        if not jsCallConvention then
+            lintUnrootedValuesInBody builtins functionMaySafepoints "<main>" 0 [||] functionRootInfo.MainVRegRoots prog.Main
     // Collect internal function labels referenced by calls/func-addr so we can
     // materialize any missing synthesized stubs (e.g. S_fn*) instead of failing
     // during StructuredAsm label resolution.
@@ -12088,13 +12115,19 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let prog = prog |> LowIR.lowerProgramGotoArgsToAssignments
     let functionRootInfo = inferFunctionRootInfo knownRefs prog jsCallConvention
     let functionMaySafepoints = inferFunctionMaySafepoints builtins prog
-    if rawPtrLintMode.Value <> 0 && not jsCallConvention then
+    // In a JS-convention program (QuoteLang runtime modules, HL-compiled JS) the
+    // parameters of an ordinary function are roots by convention; those of a
+    // direct-call function (a lambda-lifted local function: environment first) are
+    // roots only by use, so those functions are linted too.
+    if rawPtrLintMode.Value <> 0 then
         for f in prog.Functions do
-            lintUnrootedValuesInBody builtins functionMaySafepoints f.Name f.Params
-                (Map.tryFind f.Name functionRootInfo.FunctionParamRoots |> Option.defaultValue [||])
-                (Map.tryFind f.Name functionRootInfo.FunctionVRegRoots |> Option.defaultValue Set.empty)
-                f.Body
-        lintUnrootedValuesInBody builtins functionMaySafepoints "<main>" 0 [||] functionRootInfo.MainVRegRoots prog.Main
+            if not jsCallConvention || f.DirectCallAbi then
+                lintUnrootedValuesInBody builtins functionMaySafepoints f.Name f.Params
+                    (Map.tryFind f.Name functionRootInfo.FunctionParamRoots |> Option.defaultValue [||])
+                    (Map.tryFind f.Name functionRootInfo.FunctionVRegRoots |> Option.defaultValue Set.empty)
+                    f.Body
+        if not jsCallConvention then
+            lintUnrootedValuesInBody builtins functionMaySafepoints "<main>" 0 [||] functionRootInfo.MainVRegRoots prog.Main
     let traceCodegenFuncs =
         match System.Environment.GetEnvironmentVariable("JS_CODEGEN_FUNC_TRACE") with
         | "1" | "true" | "TRUE" | "True" -> true

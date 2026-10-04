@@ -290,7 +290,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 171
+let private builtinPerfSlotCount = 172
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -550,11 +550,48 @@ let setGcStressInterval (bytes: int64) : int64 =
     Marshal.WriteInt64(builtinPerfBuf + nativeint (gcStressIntervalSlot * 8), max 0L bytes)
     previous
 
+// No-collection scopes (slot 171: nesting depth).
+//
+// The managed bootstrap (js/Runtime/ObjectDef.fs: bootstrapCoreRuntime, the
+// prototype definers, publishGlobal) builds the initial world by calling small JIT
+// thunks one after another and keeps what they return - Object.prototype,
+// Function.prototype, every constructor - in F# locals, fields and closures between
+// the calls. Those are raw heap references in no root set, so a collection during
+// the bootstrap leaves every one of them stale (cold start under JS_GC_STRESS=256
+// faulted in the first thunk that was handed one). Rooting each of several hundred
+// locals by hand would be a convention again; instead the bootstrap runs in a scope
+// in which the collector may not run at all, and that is enforced: the stress knob
+// does not lower the allocation limit inside a scope, and a collection that is
+// requested anyway (the nursery really is full) ends the process with a message
+// naming the scope rather than moving objects under managed code. The bootstrap
+// allocates about 80 KB.
+// Code that runs with pages loaded (script execution, the event loop, the DOM
+// bridge) must NOT use this: it roots what it holds (Roots.pushTemporaryRoots).
+let gcNoCollectDepthSlot = 171
+let private noCollectLabels = System.Collections.Generic.Stack<string>()
+
+/// The innermost active no-collection scope, for the fatal report.
+let noCollectionScopeLabel () : string =
+    lock noCollectLabels (fun () -> if noCollectLabels.Count > 0 then noCollectLabels.Peek() else "<none>")
+
+/// Run managed code that holds JS heap references in locals across calls into JIT
+/// code. No collection can happen inside; one that would have to ends the process.
+let withNoCollection (label: string) (body: unit -> 'T) : 'T =
+    let slot = builtinPerfBuf + nativeint (gcNoCollectDepthSlot * 8)
+    lock noCollectLabels (fun () -> noCollectLabels.Push label)
+    Marshal.WriteInt64(slot, Marshal.ReadInt64 slot + 1L)
+    try body ()
+    finally
+        Marshal.WriteInt64(slot, Marshal.ReadInt64 slot - 1L)
+        lock noCollectLabels (fun () -> noCollectLabels.Pop() |> ignore)
+
 /// The allocation limit for a nursery whose bump pointer is `allocPtr` and whose
-/// semispace ends at `spaceEnd`: the end of the space, or the stress limit.
+/// semispace ends at `spaceEnd`: the end of the space, or the stress limit (not
+/// inside a no-collection scope).
 let youngAllocLimit (allocPtr: nativeint) (spaceEnd: nativeint) : nativeint =
     let stress = gcStressInterval ()
-    if stress > 0L && int64 allocPtr + stress - 1L < int64 spaceEnd then nativeint (int64 allocPtr + stress - 1L)
+    let inNoCollectScope = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcNoCollectDepthSlot * 8)) > 0L
+    if stress > 0L && not inNoCollectScope && int64 allocPtr + stress - 1L < int64 spaceEnd then nativeint (int64 allocPtr + stress - 1L)
     else spaceEnd
 
 // Stub-cache kill switch (slot 164): JS_STUB_CACHE_OFF=1 makes objStubProbe an
@@ -2913,8 +2950,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcStressAddr = builtinPerfAddr gcStressIntervalSlot
     let gcPoisonAddr = builtinPerfAddr gcPoisonFlagSlot
     let gcExhaustedObjectAddr = builtinPerfAddr gcExhaustedObjectSlot
+    let gcNoCollectAddr = builtinPerfAddr gcNoCollectDepthSlot
     let quot = <@
         fun (_currentRbp: int64) (_currentRsp: int64) ->
+            // Managed code that holds raw references is running (withNoCollection):
+            // moving objects now would leave them stale. Report and stop.
+            if load64i gcNoCollectAddr <> 0L then gc_heap_exhausted 5L |> ignore
             store64i gcCountAddr (load64i gcCountAddr + 1L) |> ignore
             let youngFromBase = load64i (ctxAddr + youngFromBaseOffset)
             let youngToBase = load64i (ctxAddr + youngToBaseOffset)
