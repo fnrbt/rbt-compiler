@@ -1,0 +1,842 @@
+/// GC-mode QuoteLang natives that feature-detecting polyfills (core-js) look for and
+/// found missing or deviating: well-known symbols, `Symbol.prototype.description`,
+/// `@@species` getters, `Object.getOwnPropertyDescriptors`, `Array.prototype.at` /
+/// `copyWithin` / `lastIndexOf`, `String.fromCodePoint` / `String.raw`, and argument
+/// validation for `Reflect.apply` / `Reflect.construct`.
+///
+/// Installed after the other runtime modules and before the name/length table
+/// (FunctionMetaRuntime), which gives every function here its spec name and length.
+module Js.QuoteLang.SpecGapsRuntime
+
+open Microsoft.FSharp.Quotations
+module Float = Js.QuoteLang.Float
+module JsArgs = Js.QuoteLang.JsArgs
+module JsHeap = Js.QuoteLang.JsHeap
+module JsObjectDef = Js.QuoteLang.JsObjectDef
+
+type SpecGapsBrand = class end
+
+let specGapsQuotation : Expr<JsHeap.Value> =
+    <@
+        let rec isUndefined (value: JsHeap.Value) =
+            JsHeap.kind value = JsHeap.ValueKind.undefined
+
+        and usable (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind <> JsHeap.ValueKind.undefined && kind <> JsHeap.ValueKind.null_
+
+        and isObjectLike (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_ || kind = JsHeap.ValueKind.array
+
+        and typeError (message: JsHeap.Value) =
+            let error =
+                JsHeap.newObjectWithPrototype
+                    (JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            error
+
+        and rangeError (message: JsHeap.Value) =
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+            JsHeap.call1 ctor (JsHeap.undefined()) message
+
+        /// ToIntegerOrInfinity, saturated to +/-2^53 (NaN is 0).
+        and toIntegerOr (fallback: int64) (value: JsHeap.Value) =
+            if isUndefined value then fallback
+            else
+                let bits = JsHeap.float64Bits value
+                let expMask = 9218868437227405312L
+                let exponent = (bits &&& expMask) >>> 52
+                if (bits &&& expMask) = expMask then
+                    // NaN is 0; +/-Infinity saturates.
+                    if (bits &&& 4503599627370495L) <> 0L then 0L
+                    elif bits < 0L then -9007199254740992L
+                    else 9007199254740992L
+                elif exponent >= 1076L then
+                    (if bits < 0L then -9007199254740992L else 9007199254740992L)
+                else
+                    Float.toInt bits
+
+        and lengthOf (obj: JsHeap.Value) =
+            if JsHeap.kind obj = JsHeap.ValueKind.array then
+                JsHeap.arrayLength obj
+            else
+                let len = toIntegerOr 0L (JsHeap.getInvokingAccessors obj (JsHeap.nameLiteral "length"))
+                if len < 0L then 0L else len
+
+        and requireObjectCoercible (value: JsHeap.Value) =
+            if usable value then value
+            else JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot convert undefined or null to object"))
+
+        /// A well-known symbol the engine has no immediate for: an ordinary symbol,
+        /// created once and held by the (constant) property of `Symbol`.
+        and ensureSymbol (symbolCtor: JsHeap.Value) (name: JsHeap.Name) (key: JsHeap.Value) (description: JsHeap.Value) =
+            let existing = JsHeap.get symbolCtor name
+            if isUndefined existing then
+                let symbol = JsHeap.symbolAlloc()
+                JsHeap.defineOwnData symbol (JsHeap.nameLiteral "description") description |> ignore
+                // Key string -> symbol, for Object.getOwnPropertySymbols (see SymbolRuntime).
+                let existingByKey = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.symbolsByKey
+                let byKey =
+                    if JsHeap.kind existingByKey = JsHeap.ValueKind.object then existingByKey
+                    else
+                        let created = JsHeap.newObjectWithPrototype (JsHeap.null_())
+                        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.symbolsByKey created |> ignore
+                        created
+                JsHeap.setByValue byKey (JsHeap.symbolKey symbol) symbol |> ignore
+                JsHeap.defineOwnData symbolCtor name symbol |> ignore
+                JsHeap.setOwnPropertyFlagsByValue symbolCtor key 0L |> ignore
+                symbol
+            else
+                existing
+
+        /// Define `key` as a configurable, non-enumerable getter-only accessor.
+        and defineGetterByValue (obj: JsHeap.Value) (key: JsHeap.Value) (getter: JsHeap.Value) =
+            if isObjectLike obj && usable key then
+                let descriptor = JsHeap.newObject()
+                JsHeap.set descriptor (JsHeap.nameLiteral "get") getter |> ignore
+                JsHeap.set descriptor (JsHeap.nameLiteral "configurable") (JsHeap.bool true) |> ignore
+                JsHeap.defineProperty obj key descriptor |> ignore
+
+        /// Define a method: writable, non-enumerable, configurable.
+        and defineMethodByValue (obj: JsHeap.Value) (name: JsHeap.Name) (key: JsHeap.Value) (fn: JsHeap.Value) =
+            if isObjectLike obj then
+                JsHeap.defineOwnData obj name fn |> ignore
+                JsHeap.setOwnPropertyFlagsByValue obj key 5L |> ignore
+
+        // ---- Symbol.prototype.description / [Symbol.toPrimitive] ----
+
+        /// The description is an own data property of the symbol; a symbol created
+        /// without one has no such property and reads this getter: undefined.
+        and symbolDescriptionGetter (thisArg: JsHeap.Value) =
+            // The well-known symbols that are immediates have no object to hold the property.
+            if thisArg = JsHeap.wellKnownSymbol 1L then JsHeap.stringLiteral "Symbol.iterator"
+            elif thisArg = JsHeap.wellKnownSymbol 2L then JsHeap.stringLiteral "Symbol.toPrimitive"
+            elif thisArg = JsHeap.wellKnownSymbol 3L then JsHeap.stringLiteral "Symbol.toStringTag"
+            elif thisArg = JsHeap.wellKnownSymbol 4L then JsHeap.stringLiteral "Symbol.hasInstance"
+            elif thisArg = JsHeap.wellKnownSymbol 0L then JsHeap.stringLiteral "Symbol.matchAll"
+            elif usable thisArg then
+                let descriptor = JsHeap.getOwnPropertyDescriptor thisArg (JsHeap.stringLiteral "description")
+                if isObjectLike descriptor then JsHeap.get descriptor (JsHeap.nameLiteral "value")
+                else JsHeap.undefined()
+            else
+                JsHeap.undefined()
+
+        and symbolToPrimitive (thisArg: JsHeap.Value) (_hint: JsHeap.Value) =
+            thisArg
+
+        and speciesGetter (thisArg: JsHeap.Value) =
+            thisArg
+
+        // ---- Object.getOwnPropertyDescriptors ----
+
+        and objectGetOwnPropertyDescriptors (_thisArg: JsHeap.Value) (objArg: JsHeap.Value) =
+            let obj = requireObjectCoercible objArg
+            let result = JsHeap.newObject()
+            let keys = JsHeap.ownStringKeys obj
+            let keyCount = JsHeap.arrayLength keys
+            let mutable i = 0L
+            while i < keyCount do
+                let key = JsHeap.arrayGetIndex keys i
+                let descriptor = JsHeap.getOwnPropertyDescriptor obj key
+                if not (isUndefined descriptor) then
+                    JsHeap.defineOwnDataByValue result key descriptor |> ignore
+                i <- i + 1L
+            let symbolsFn = JsHeap.get (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Object")) (JsHeap.nameLiteral "getOwnPropertySymbols")
+            if JsHeap.kind symbolsFn = JsHeap.ValueKind.function_ && isObjectLike obj then
+                let symbols = JsHeap.call1 symbolsFn (JsHeap.undefined()) obj
+                if JsHeap.kind symbols = JsHeap.ValueKind.array then
+                    let symbolCount = JsHeap.arrayLength symbols
+                    let mutable j = 0L
+                    while j < symbolCount do
+                        let key = JsHeap.arrayGetIndex symbols j
+                        let descriptor = JsHeap.getOwnPropertyDescriptor obj key
+                        if not (isUndefined descriptor) then
+                            JsHeap.setByValue result key descriptor |> ignore
+                        j <- j + 1L
+            result
+
+        // ---- Array.prototype.at / lastIndexOf / copyWithin ----
+
+        and arrayAt (thisArg: JsHeap.Value) (indexArg: JsHeap.Value) =
+            let obj = requireObjectCoercible thisArg
+            let len = lengthOf obj
+            let relative = toIntegerOr 0L indexArg
+            let k = if relative >= 0L then relative else len + relative
+            if k < 0L || k >= len then JsHeap.undefined()
+            else JsHeap.getByValue obj (JsHeap.int k)
+
+        and hasIndex (obj: JsHeap.Value) (index: int64) =
+            if JsHeap.kind obj = JsHeap.ValueKind.array then JsHeap.arrayHasIndex obj index
+            else usable (JsHeap.getOwnPropertyDescriptor obj (JsHeap.toString (JsHeap.int index)))
+
+        and arrayLastIndexOf (thisArg: JsHeap.Value) (searchElement: JsHeap.Value) (fromIndexArg: JsHeap.Value) =
+            let obj = requireObjectCoercible thisArg
+            let len = lengthOf obj
+            let mutable result = -1L
+            if len > 0L then
+                let n = if JsArgs.count (JsArgs.current()) > 1L then toIntegerOr 0L fromIndexArg else len - 1L
+                let mutable k = if n >= 0L then (if n < len - 1L then n else len - 1L) else len + n
+                while k >= 0L && result < 0L do
+                    if hasIndex obj k
+                       && JsHeap.strictEquals (JsHeap.getByValue obj (JsHeap.int k)) searchElement = JsHeap.bool true then
+                        result <- k
+                    k <- k - 1L
+            JsHeap.int result
+
+        and clampRelative (relative: int64) (len: int64) =
+            if relative < 0L then (if len + relative > 0L then len + relative else 0L)
+            elif relative < len then relative
+            else len
+
+        and copyElement (obj: JsHeap.Value) (fromIndex: int64) (toIndex: int64) =
+            if hasIndex obj fromIndex then
+                JsHeap.setByValue obj (JsHeap.int toIndex) (JsHeap.getByValue obj (JsHeap.int fromIndex)) |> ignore
+            elif JsHeap.kind obj = JsHeap.ValueKind.array then
+                JsHeap.arraySetHole obj toIndex |> ignore
+            else
+                // An array-like with a missing source element: the spec deletes the
+                // target; there is no delete-by-value entry here, so it reads undefined.
+                JsHeap.setByValue obj (JsHeap.int toIndex) (JsHeap.undefined()) |> ignore
+
+        and arrayCopyWithin (thisArg: JsHeap.Value) (targetArg: JsHeap.Value) (startArg: JsHeap.Value) (endArg: JsHeap.Value) =
+            let obj = requireObjectCoercible thisArg
+            let len = lengthOf obj
+            let mutable target = clampRelative (toIntegerOr 0L targetArg) len
+            let mutable from = clampRelative (toIntegerOr 0L startArg) len
+            let final = clampRelative (toIntegerOr len endArg) len
+            let mutable count = if final - from < len - target then final - from else len - target
+            if count > 0L then
+                if from < target && target < from + count then
+                    // Overlapping, destination after source: copy backwards.
+                    from <- from + count - 1L
+                    target <- target + count - 1L
+                    while count > 0L do
+                        copyElement obj from target
+                        from <- from - 1L
+                        target <- target - 1L
+                        count <- count - 1L
+                else
+                    while count > 0L do
+                        copyElement obj from target
+                        from <- from + 1L
+                        target <- target + 1L
+                        count <- count - 1L
+            obj
+
+        // ---- String.fromCodePoint / String.raw ----
+
+        and stringFromCodePoint (_thisArg: JsHeap.Value) (_first: JsHeap.Value) =
+            let args = JsArgs.current()
+            let count = JsArgs.count args
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable invalid = false
+            let mutable invalidArg = JsHeap.undefined()
+            let mutable i = 0L
+            while i < count do
+                let arg = JsArgs.at args i
+                let bits = JsHeap.float64Bits arg
+                let codePoint = Float.toInt bits
+                // Not an integer in 0..0x10FFFF (NaN, a fraction, out of range): RangeError.
+                if codePoint < 0L || codePoint > 1114111L
+                   || JsHeap.float64Bits (JsHeap.int codePoint) <> bits then
+                    invalid <- true
+                    invalidArg <- arg
+                    i <- count
+                elif codePoint < 65536L then
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit codePoint)
+                else
+                    let offset = codePoint - 65536L
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit (55296L + (offset >>> 10)))
+                    out <- JsHeap.concat out (JsHeap.stringFromCodeUnit (56320L + (offset &&& 1023L)))
+                i <- i + 1L
+            if invalid then
+                JsHeap.throwValue
+                    (rangeError (JsHeap.concat (JsHeap.stringLiteral "Invalid code point ") (JsHeap.toString invalidArg)))
+            else
+                out
+
+        and stringRaw (_thisArg: JsHeap.Value) (template: JsHeap.Value) =
+            let args = JsArgs.current()
+            let substitutionCount = JsArgs.count args - 1L
+            let cooked = requireObjectCoercible template
+            let raw = requireObjectCoercible (JsHeap.getInvokingAccessors cooked (JsHeap.nameLiteral "raw"))
+            let literalCount = lengthOf raw
+            let mutable out = JsHeap.stringLiteral ""
+            let mutable i = 0L
+            while i < literalCount do
+                out <- JsHeap.concat out (JsHeap.toString (JsHeap.getByValue raw (JsHeap.int i)))
+                if i + 1L < literalCount && i < substitutionCount then
+                    out <- JsHeap.concat out (JsHeap.toString (JsArgs.at args (i + 1L)))
+                i <- i + 1L
+            out
+
+        let globalObj = JsHeap.globalThis()
+        let symbolCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Symbol")
+        let objectCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Object")
+        let arrayCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Array")
+        let stringCtor = JsHeap.get globalObj (JsHeap.nameLiteral "String")
+        let reflectObj = JsHeap.get globalObj (JsHeap.nameLiteral "Reflect")
+        let originalReflectApply =
+            if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "apply") else JsHeap.undefined()
+        let originalReflectConstruct =
+            if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "construct") else JsHeap.undefined()
+
+        // ---- Reflect.apply / Reflect.construct: argument validation ----
+
+        /// CreateListFromArrayLike.
+        let originalGetOwnPropertySymbols = JsHeap.get objectCtor (JsHeap.nameLiteral "getOwnPropertySymbols")
+
+        let rec listFromArrayLike (argumentsList: JsHeap.Value) =
+            if JsHeap.kind argumentsList = JsHeap.ValueKind.array then argumentsList
+            else
+                let len = lengthOf argumentsList
+                let list = JsHeap.newArray 0L
+                let mutable i = 0L
+                while i < len do
+                    JsHeap.arrayPush list (JsHeap.getByValue argumentsList (JsHeap.int i)) |> ignore
+                    i <- i + 1L
+                list
+
+        and reflectApply (_thisArg: JsHeap.Value) (target: JsHeap.Value) (thisArgument: JsHeap.Value) (argumentsList: JsHeap.Value) =
+            if JsHeap.kind target <> JsHeap.ValueKind.function_ then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Function.prototype.apply was called on a value that is not a function"))
+            elif not (isObjectLike argumentsList) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "CreateListFromArrayLike called on non-object"))
+            else
+                JsHeap.call3 originalReflectApply (JsHeap.undefined()) target thisArgument (listFromArrayLike argumentsList)
+
+        /// Reflect.ownKeys: the own string keys (integer keys ascending, then strings in
+        /// creation order), then the own symbols in creation order.
+        and reflectOwnKeys (_thisArg: JsHeap.Value) (target: JsHeap.Value) =
+            if not (isObjectLike target) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Reflect.ownKeys called on non-object"))
+            else
+                let keys = JsHeap.ownStringKeys target
+                let result = JsHeap.newArray 0L
+                let keyCount = JsHeap.arrayLength keys
+                let mutable i = 0L
+                while i < keyCount do
+                    JsHeap.arrayPush result (JsHeap.arrayGetIndex keys i) |> ignore
+                    i <- i + 1L
+                if JsHeap.kind originalGetOwnPropertySymbols = JsHeap.ValueKind.function_ then
+                    let symbols = JsHeap.call1 originalGetOwnPropertySymbols (JsHeap.undefined()) target
+                    if JsHeap.kind symbols = JsHeap.ValueKind.array then
+                        let symbolCount = JsHeap.arrayLength symbols
+                        let mutable j = 0L
+                        while j < symbolCount do
+                            JsHeap.arrayPush result (JsHeap.arrayGetIndex symbols j) |> ignore
+                            j <- j + 1L
+                result
+
+        and reflectConstruct (_thisArg: JsHeap.Value) (target: JsHeap.Value) (argumentsList: JsHeap.Value) (newTarget: JsHeap.Value) =
+            if JsHeap.kind target <> JsHeap.ValueKind.function_ then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Reflect.construct: target is not a constructor"))
+            elif not (isObjectLike argumentsList) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "CreateListFromArrayLike called on non-object"))
+            elif JsArgs.count (JsArgs.current()) > 2L then
+                if JsHeap.kind newTarget <> JsHeap.ValueKind.function_ then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Reflect.construct: newTarget is not a constructor"))
+                else
+                    JsHeap.call3 originalReflectConstruct (JsHeap.undefined()) target (listFromArrayLike argumentsList) newTarget
+            else
+                JsHeap.call2 originalReflectConstruct (JsHeap.undefined()) target (listFromArrayLike argumentsList)
+
+        if isObjectLike symbolCtor then
+            let species = ensureSymbol symbolCtor (JsHeap.nameLiteral "species") (JsHeap.stringLiteral "species") (JsHeap.stringLiteral "Symbol.species")
+            ensureSymbol symbolCtor (JsHeap.nameLiteral "match") (JsHeap.stringLiteral "match") (JsHeap.stringLiteral "Symbol.match") |> ignore
+            ensureSymbol symbolCtor (JsHeap.nameLiteral "replace") (JsHeap.stringLiteral "replace") (JsHeap.stringLiteral "Symbol.replace") |> ignore
+            ensureSymbol symbolCtor (JsHeap.nameLiteral "search") (JsHeap.stringLiteral "search") (JsHeap.stringLiteral "Symbol.search") |> ignore
+            ensureSymbol symbolCtor (JsHeap.nameLiteral "split") (JsHeap.stringLiteral "split") (JsHeap.stringLiteral "Symbol.split") |> ignore
+            ensureSymbol symbolCtor (JsHeap.nameLiteral "isConcatSpreadable") (JsHeap.stringLiteral "isConcatSpreadable") (JsHeap.stringLiteral "Symbol.isConcatSpreadable") |> ignore
+            ensureSymbol symbolCtor (JsHeap.nameLiteral "unscopables") (JsHeap.stringLiteral "unscopables") (JsHeap.stringLiteral "Symbol.unscopables") |> ignore
+
+            let symbolProto = JsHeap.get symbolCtor (JsHeap.nameLiteral "prototype")
+            if isObjectLike symbolProto then
+                defineGetterByValue
+                    symbolProto
+                    (JsHeap.stringLiteral "description")
+                    (JsHeap.functionValue symbolDescriptionGetter (JsHeap.nameLiteral "get description"))
+                // Symbol.prototype[Symbol.toPrimitive]: not writable, not enumerable, configurable.
+                JsHeap.defineOwnData symbolProto (JsHeap.nameLiteral "@@2")
+                    (JsHeap.functionValue symbolToPrimitive (JsHeap.nameLiteral "[Symbol.toPrimitive]")) |> ignore
+                JsHeap.setOwnPropertyFlagsByValue symbolProto (JsHeap.stringLiteral "@@2") 4L |> ignore
+
+            // get [Symbol.species]() { return this } on the constructors that have one.
+            let speciesFn = JsHeap.functionValue speciesGetter (JsHeap.nameLiteral "get [Symbol.species]")
+            defineGetterByValue arrayCtor species speciesFn
+            defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "Map")) species speciesFn
+            defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "Set")) species speciesFn
+            defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "Promise")) species speciesFn
+            defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "RegExp")) species speciesFn
+            defineGetterByValue (JsHeap.get globalObj (JsHeap.nameLiteral "ArrayBuffer")) species speciesFn
+
+        defineMethodByValue objectCtor (JsHeap.nameLiteral "getOwnPropertyDescriptors") (JsHeap.stringLiteral "getOwnPropertyDescriptors")
+            (JsHeap.functionValue objectGetOwnPropertyDescriptors (JsHeap.nameLiteral "getOwnPropertyDescriptors"))
+
+        let arrayProto = JsHeap.get arrayCtor (JsHeap.nameLiteral "prototype")
+        defineMethodByValue arrayProto (JsHeap.nameLiteral "at") (JsHeap.stringLiteral "at")
+            (JsHeap.functionValue arrayAt (JsHeap.nameLiteral "at"))
+        defineMethodByValue arrayProto (JsHeap.nameLiteral "lastIndexOf") (JsHeap.stringLiteral "lastIndexOf")
+            (JsHeap.functionValue arrayLastIndexOf (JsHeap.nameLiteral "lastIndexOf"))
+        defineMethodByValue arrayProto (JsHeap.nameLiteral "copyWithin") (JsHeap.stringLiteral "copyWithin")
+            (JsHeap.functionValue arrayCopyWithin (JsHeap.nameLiteral "copyWithin"))
+
+        defineMethodByValue stringCtor (JsHeap.nameLiteral "fromCodePoint") (JsHeap.stringLiteral "fromCodePoint")
+            (JsHeap.functionValue stringFromCodePoint (JsHeap.nameLiteral "fromCodePoint"))
+        defineMethodByValue stringCtor (JsHeap.nameLiteral "raw") (JsHeap.stringLiteral "raw")
+            (JsHeap.functionValue stringRaw (JsHeap.nameLiteral "raw"))
+
+        if JsHeap.kind originalReflectApply = JsHeap.ValueKind.function_ then
+            defineMethodByValue reflectObj (JsHeap.nameLiteral "apply") (JsHeap.stringLiteral "apply")
+                (JsHeap.functionValue reflectApply (JsHeap.nameLiteral "apply"))
+        if isObjectLike reflectObj then
+            defineMethodByValue reflectObj (JsHeap.nameLiteral "ownKeys") (JsHeap.stringLiteral "ownKeys")
+                (JsHeap.functionValue reflectOwnKeys (JsHeap.nameLiteral "ownKeys"))
+        if JsHeap.kind originalReflectConstruct = JsHeap.ValueKind.function_ then
+            defineMethodByValue reflectObj (JsHeap.nameLiteral "construct") (JsHeap.stringLiteral "construct")
+                (JsHeap.functionValue reflectConstruct (JsHeap.nameLiteral "construct"))
+
+
+        // ====================================================================
+        // Natives core-js feature-detects and replaces (polyfill-detection cases `corejs-*`).
+        // Each wrapper keeps the engine's native for the common case and adds the
+        // spec behaviour the detection probes.
+        // ====================================================================
+        let stringProto = JsHeap.get stringCtor (JsHeap.nameLiteral "prototype")
+        let functionProto = JsHeap.get (JsHeap.get globalObj (JsHeap.nameLiteral "Function")) (JsHeap.nameLiteral "prototype")
+        let promiseCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Promise")
+        let mapCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Map")
+        let regExpCtor = JsHeap.get globalObj (JsHeap.nameLiteral "RegExp")
+        let matchSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "match")
+        let speciesSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "species")
+        let spreadableSymbol = JsHeap.get symbolCtor (JsHeap.nameLiteral "isConcatSpreadable")
+        let originalStartsWith = JsHeap.get stringProto (JsHeap.nameLiteral "startsWith")
+        let originalEndsWith = JsHeap.get stringProto (JsHeap.nameLiteral "endsWith")
+        let originalIncludes = JsHeap.get stringProto (JsHeap.nameLiteral "includes")
+        let originalConcat = JsHeap.get arrayProto (JsHeap.nameLiteral "concat")
+        let originalArrayFrom = JsHeap.get arrayCtor (JsHeap.nameLiteral "from")
+        let originalAssign = JsHeap.get objectCtor (JsHeap.nameLiteral "assign")
+        let originalPropertyIsEnumerable =
+            JsHeap.get (JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")) (JsHeap.nameLiteral "propertyIsEnumerable")
+        let originalReflectSet =
+            if isObjectLike reflectObj then JsHeap.get reflectObj (JsHeap.nameLiteral "set") else JsHeap.undefined()
+        let mapProto = if isObjectLike mapCtor then JsHeap.get mapCtor (JsHeap.nameLiteral "prototype") else JsHeap.undefined()
+        let originalMapGet = if isObjectLike mapProto then JsHeap.get mapProto (JsHeap.nameLiteral "get") else JsHeap.undefined()
+        let originalMapSet = if isObjectLike mapProto then JsHeap.get mapProto (JsHeap.nameLiteral "set") else JsHeap.undefined()
+
+        let rec truthyValue (value: JsHeap.Value) =
+            let kind = JsHeap.kind value
+            if kind = JsHeap.ValueKind.undefined || kind = JsHeap.ValueKind.null_ || kind = JsHeap.ValueKind.false_ then false
+            elif kind = JsHeap.ValueKind.string then JsHeap.stringLength value <> 0L
+            elif kind = JsHeap.ValueKind.number then
+                let bits = JsHeap.float64Bits value
+                let expMask = 9218868437227405312L
+                let isNaN = (bits &&& expMask) = expMask && (bits &&& 4503599627370495L) <> 0L
+                (bits &&& 9223372036854775807L) <> 0L && not isNaN
+            else true
+
+        /// IsRegExp: `@@match` decides when it is defined, otherwise being a RegExp does.
+        and isRegExpArgument (value: JsHeap.Value) =
+            let regex = JsHeap.isRegex value = JsHeap.bool true
+            if regex || isObjectLike value then
+                let matcher = JsHeap.getByValue value matchSymbol
+                if isUndefined matcher then regex else truthyValue matcher
+            else
+                false
+
+        and rejectRegExp (search: JsHeap.Value) (message: JsHeap.Value) =
+            // A string argument (the usual case) is never a RegExp.
+            if JsHeap.kind search <> JsHeap.ValueKind.string && isRegExpArgument search then
+                JsHeap.throwValue (typeError message)
+            else
+                JsHeap.undefined()
+
+        and stringStartsWith (thisArg: JsHeap.Value) (search: JsHeap.Value) (position: JsHeap.Value) =
+            rejectRegExp search (JsHeap.stringLiteral "First argument to String.prototype.startsWith must not be a regular expression") |> ignore
+            if JsArgs.count (JsArgs.current()) > 1L then JsHeap.call2 originalStartsWith thisArg search position
+            else JsHeap.call1 originalStartsWith thisArg search
+
+        and stringEndsWith (thisArg: JsHeap.Value) (search: JsHeap.Value) (position: JsHeap.Value) =
+            rejectRegExp search (JsHeap.stringLiteral "First argument to String.prototype.endsWith must not be a regular expression") |> ignore
+            if JsArgs.count (JsArgs.current()) > 1L && not (isUndefined position) then JsHeap.call2 originalEndsWith thisArg search position
+            else JsHeap.call1 originalEndsWith thisArg search
+
+        and stringIncludes (thisArg: JsHeap.Value) (search: JsHeap.Value) (position: JsHeap.Value) =
+            rejectRegExp search (JsHeap.stringLiteral "First argument to String.prototype.includes must not be a regular expression") |> ignore
+            if JsArgs.count (JsArgs.current()) > 1L then JsHeap.call2 originalIncludes thisArg search position
+            else JsHeap.call1 originalIncludes thisArg search
+
+        /// `new C(length)` through Reflect.construct.
+        and constructWithLength (ctor: JsHeap.Value) (length: int64) =
+            let args = JsHeap.newArray 0L
+            JsHeap.arrayPush args (JsHeap.int length) |> ignore
+            JsHeap.call2 originalReflectConstruct (JsHeap.undefined()) ctor args
+
+        /// Array.of: generic in `this` (a constructor other than Array builds the result).
+        and arrayOf (thisArg: JsHeap.Value) (_first: JsHeap.Value) =
+            let args = JsArgs.current()
+            let count = JsArgs.count args
+            if JsHeap.kind thisArg = JsHeap.ValueKind.function_ && thisArg <> arrayCtor then
+                let result = constructWithLength thisArg count
+                let mutable i = 0L
+                while i < count do
+                    JsHeap.setByValue result (JsHeap.int i) (JsArgs.at args i) |> ignore
+                    i <- i + 1L
+                JsHeap.set result (JsHeap.nameLiteral "length") (JsHeap.int count) |> ignore
+                result
+            else
+                let result = JsHeap.newArray 0L
+                let mutable i = 0L
+                while i < count do
+                    JsHeap.arrayPush result (JsArgs.at args i) |> ignore
+                    i <- i + 1L
+                result
+
+        // ---- Array.prototype.concat: @@isConcatSpreadable and @@species ----
+
+        /// An argument with its own idea of spreadability (the property is defined).
+        and hasSpreadableOverride (value: JsHeap.Value) =
+            isObjectLike value && not (isUndefined (JsHeap.getByValue value spreadableSymbol))
+
+        and isConcatSpreadable (value: JsHeap.Value) =
+            if isObjectLike value then
+                let spreadable = JsHeap.getByValue value spreadableSymbol
+                if isUndefined spreadable then JsHeap.kind value = JsHeap.ValueKind.array else truthyValue spreadable
+            else
+                false
+
+        /// Get(obj, key) for a key held as a value, running a getter (the by-value read
+        /// answers an accessor property with its accessor pair).
+        and getWithAccessors (obj: JsHeap.Value) (key: JsHeap.Value) =
+            let mutable holder = obj
+            let mutable descriptor = JsHeap.undefined()
+            while isObjectLike holder && isUndefined descriptor do
+                descriptor <- JsHeap.getOwnPropertyDescriptor holder key
+                if isUndefined descriptor then
+                    holder <- JsHeap.prototypeOf holder
+            if not (isObjectLike descriptor) then JsHeap.undefined()
+            else
+                let getter = JsHeap.get descriptor (JsHeap.nameLiteral "get")
+                if JsHeap.kind getter = JsHeap.ValueKind.function_ then JsHeap.call0 getter obj
+                else JsHeap.get descriptor (JsHeap.nameLiteral "value")
+
+        /// ArraySpeciesCreate(original, 0).
+        and concatTarget (original: JsHeap.Value) =
+            if JsHeap.kind original = JsHeap.ValueKind.array then
+                let ctor = JsHeap.getInvokingAccessors original (JsHeap.nameLiteral "constructor")
+                if ctor = arrayCtor || not (isObjectLike ctor) then
+                    JsHeap.newArray 0L
+                else
+                    let species = getWithAccessors ctor speciesSymbol
+                    if JsHeap.kind species = JsHeap.ValueKind.function_ && species <> arrayCtor then constructWithLength species 0L
+                    else JsHeap.newArray 0L
+            else
+                JsHeap.newArray 0L
+
+        and concatAppend (target: JsHeap.Value) (next: int64) (item: JsHeap.Value) =
+            if isConcatSpreadable item then
+                let len = lengthOf item
+                let mutable k = 0L
+                while k < len do
+                    if hasIndex item k then
+                        JsHeap.setByValue target (JsHeap.int (next + k)) (JsHeap.getByValue item (JsHeap.int k)) |> ignore
+                    k <- k + 1L
+                next + len
+            else
+                JsHeap.setByValue target (JsHeap.int next) item |> ignore
+                next + 1L
+
+        and arrayConcat (thisArg: JsHeap.Value) (_first: JsHeap.Value) =
+            let args = JsArgs.current()
+            let count = JsArgs.count args
+            // The native handles an Array receiver whose species is Array and arguments
+            // that leave spreadability to their type.
+            let mutable plain =
+                JsHeap.kind thisArg = JsHeap.ValueKind.array
+                && JsHeap.get thisArg (JsHeap.nameLiteral "constructor") = arrayCtor
+                && not (hasSpreadableOverride thisArg)
+            let mutable i = 0L
+            while plain && i < count do
+                if hasSpreadableOverride (JsArgs.at args i) then
+                    plain <- false
+                i <- i + 1L
+            if plain then
+                if count = 0L then JsHeap.call0 originalConcat thisArg
+                elif count = 1L then JsHeap.call1 originalConcat thisArg (JsArgs.at args 0L)
+                elif count = 2L then JsHeap.call2 originalConcat thisArg (JsArgs.at args 0L) (JsArgs.at args 1L)
+                else
+                    let list = JsHeap.newArray 0L
+                    let mutable j = 0L
+                    while j < count do
+                        JsHeap.arrayPush list (JsArgs.at args j) |> ignore
+                        j <- j + 1L
+                    JsHeap.call originalConcat thisArg list
+            else
+                let source = requireObjectCoercible thisArg
+                let target = concatTarget source
+                let mutable next = concatAppend target 0L source
+                let mutable j = 0L
+                while j < count do
+                    next <- concatAppend target next (JsArgs.at args j)
+                    j <- j + 1L
+                if JsHeap.kind target <> JsHeap.ValueKind.array then
+                    JsHeap.set target (JsHeap.nameLiteral "length") (JsHeap.int next) |> ignore
+                target
+
+        // ---- Object.assign: symbol keys, and enumerability checked when a key is copied ----
+
+        and objectAssign (_thisArg: JsHeap.Value) (target: JsHeap.Value) (_firstSource: JsHeap.Value) =
+            let args = JsArgs.current()
+            let count = JsArgs.count args
+            if not (usable target) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot convert undefined or null to object"))
+            else
+                let receiver = if isObjectLike target then target else JsHeap.call1 objectCtor (JsHeap.undefined()) target
+                let mutable i = 1L
+                while i < count do
+                    let source = JsArgs.at args i
+                    if isObjectLike source then
+                        let keys = JsHeap.ownEnumerableStringKeys source
+                        let keyCount = JsHeap.arrayLength keys
+                        let mutable k = 0L
+                        while k < keyCount do
+                            let key = JsHeap.arrayGetIndex keys k
+                            // A getter run for an earlier key may have changed this one.
+                            if k = 0L || JsHeap.call1 originalPropertyIsEnumerable source key = JsHeap.bool true then
+                                JsHeap.setByValue receiver key (JsHeap.getOwnValueByKey source key) |> ignore
+                            k <- k + 1L
+                        if JsHeap.kind originalGetOwnPropertySymbols = JsHeap.ValueKind.function_ then
+                            let symbols = JsHeap.call1 originalGetOwnPropertySymbols (JsHeap.undefined()) source
+                            if JsHeap.kind symbols = JsHeap.ValueKind.array then
+                                let symbolCount = JsHeap.arrayLength symbols
+                                let mutable j = 0L
+                                while j < symbolCount do
+                                    let symbol = JsHeap.arrayGetIndex symbols j
+                                    if JsHeap.call1 originalPropertyIsEnumerable source symbol = JsHeap.bool true then
+                                        JsHeap.setByValue receiver symbol (JsHeap.getByValue source symbol) |> ignore
+                                    j <- j + 1L
+                    elif usable source then
+                        // A primitive source (a string's indices): the native copy.
+                        JsHeap.call2 originalAssign (JsHeap.undefined()) receiver source |> ignore
+                    i <- i + 1L
+                receiver
+
+        // ---- Reflect.set with a receiver (OrdinarySetWithOwnDescriptor) ----
+
+        and reflectSet (_thisArg: JsHeap.Value) (target: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) (receiver: JsHeap.Value) =
+            if not (isObjectLike target) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Reflect.set called on non-object"))
+            elif JsArgs.count (JsArgs.current()) < 4L || receiver = target then
+                JsHeap.call3 originalReflectSet (JsHeap.undefined()) target key value
+            else
+                let mutable holder = target
+                let mutable descriptor = JsHeap.undefined()
+                while isObjectLike holder && isUndefined descriptor do
+                    descriptor <- JsHeap.getOwnPropertyDescriptor holder key
+                    if isUndefined descriptor then
+                        holder <- JsHeap.prototypeOf holder
+                let found = isObjectLike descriptor
+                let writable = if found then JsHeap.get descriptor (JsHeap.nameLiteral "writable") else JsHeap.bool true
+                if found && isUndefined writable then
+                    // An accessor: its setter runs with the receiver.
+                    let setter = JsHeap.get descriptor (JsHeap.nameLiteral "set")
+                    if JsHeap.kind setter = JsHeap.ValueKind.function_ then
+                        JsHeap.call1 setter receiver value |> ignore
+                        JsHeap.bool true
+                    else
+                        JsHeap.bool false
+                elif writable = JsHeap.bool false || not (isObjectLike receiver) then
+                    JsHeap.bool false
+                else
+                    let existing = JsHeap.getOwnPropertyDescriptor receiver key
+                    if isObjectLike existing then
+                        if JsHeap.get existing (JsHeap.nameLiteral "writable") = JsHeap.bool true then
+                            JsHeap.setByValue receiver key value |> ignore
+                            JsHeap.bool true
+                        else
+                            // Read-only, or an accessor on the receiver.
+                            JsHeap.bool false
+                    else
+                        JsHeap.defineOwnDataByValue receiver key value |> ignore
+                        JsHeap.bool true
+
+        // ---- Function.prototype[Symbol.hasInstance] (OrdinaryHasInstance) ----
+
+        and functionHasInstance (thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            if JsHeap.kind thisArg <> JsHeap.ValueKind.function_ || not (isObjectLike value) then
+                JsHeap.bool false
+            else
+                let prototype = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "prototype")
+                if not (isObjectLike prototype) then
+                    JsHeap.throwValue (typeError (JsHeap.stringLiteral "Function has non-object prototype in instanceof check"))
+                else
+                    let mutable current = JsHeap.prototypeOf value
+                    while isObjectLike current && current <> prototype do
+                        current <- JsHeap.prototypeOf current
+                    JsHeap.bool (current = prototype)
+
+        // ---- Object.groupBy / Map.groupBy ----
+
+        and groupItems (items: JsHeap.Value) (callback: JsHeap.Value) =
+            if JsHeap.kind callback <> JsHeap.ValueKind.function_ then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "callback is not a function"))
+            elif JsHeap.kind items = JsHeap.ValueKind.array then
+                items
+            else
+                JsHeap.call1 originalArrayFrom arrayCtor (requireObjectCoercible items)
+
+        and objectGroupBy (_thisArg: JsHeap.Value) (items: JsHeap.Value) (callback: JsHeap.Value) =
+            let list = groupItems items callback
+            let result = JsHeap.newObjectWithPrototype (JsHeap.null_())
+            let len = JsHeap.arrayLength list
+            let mutable i = 0L
+            while i < len do
+                let value = JsHeap.arrayGetIndex list i
+                let rawKey = JsHeap.call2 callback (JsHeap.undefined()) value (JsHeap.int i)
+                let rawKind = JsHeap.kind rawKey
+                // A string or a symbol is a property key as it is.
+                let key = if rawKind = JsHeap.ValueKind.string || rawKind = JsHeap.ValueKind.other then rawKey else JsHeap.toString rawKey
+                let existing = JsHeap.getByValue result key
+                if JsHeap.kind existing = JsHeap.ValueKind.array then
+                    JsHeap.arrayPush existing value |> ignore
+                else
+                    let group = JsHeap.newArray 0L
+                    JsHeap.arrayPush group value |> ignore
+                    JsHeap.setByValue result key group |> ignore
+                i <- i + 1L
+            result
+
+        and mapGroupBy (_thisArg: JsHeap.Value) (items: JsHeap.Value) (callback: JsHeap.Value) =
+            let list = groupItems items callback
+            let result = JsHeap.call2 originalReflectConstruct (JsHeap.undefined()) mapCtor (JsHeap.newArray 0L)
+            let len = JsHeap.arrayLength list
+            let mutable i = 0L
+            while i < len do
+                let value = JsHeap.arrayGetIndex list i
+                let key = JsHeap.call2 callback (JsHeap.undefined()) value (JsHeap.int i)
+                let existing = JsHeap.call1 originalMapGet result key
+                if JsHeap.kind existing = JsHeap.ValueKind.array then
+                    JsHeap.arrayPush existing value |> ignore
+                else
+                    let group = JsHeap.newArray 0L
+                    JsHeap.arrayPush group value |> ignore
+                    JsHeap.call2 originalMapSet result key group |> ignore
+                i <- i + 1L
+            result
+
+        // ---- Promise.try ----
+
+        and promiseTry (thisArg: JsHeap.Value) (callback: JsHeap.Value) =
+            let args = JsArgs.current()
+            let count = JsArgs.count args
+            let ctor = if JsHeap.kind thisArg = JsHeap.ValueKind.function_ then thisArg else promiseCtor
+            let list = JsHeap.newArray 0L
+            let mutable i = 1L
+            while i < count do
+                JsHeap.arrayPush list (JsArgs.at args i) |> ignore
+                i <- i + 1L
+            let result = JsHeap.callProtected callback (JsHeap.undefined()) list
+            if JsHeap.hasException() then
+                JsHeap.call1 (JsHeap.get ctor (JsHeap.nameLiteral "reject")) ctor (JsHeap.takeException())
+            else
+                JsHeap.call1 (JsHeap.get ctor (JsHeap.nameLiteral "resolve")) ctor result
+
+        // ---- RegExp.escape ----
+
+        and hexDigitUnit (value: int64) =
+            JsHeap.stringFromCodeUnit (if value < 10L then 48L + value else 87L + value)
+
+        and escapedCodeUnit (code: int64) =
+            if code <= 255L then
+                JsHeap.concat (JsHeap.concat (JsHeap.stringLiteral "\\x") (hexDigitUnit (code >>> 4))) (hexDigitUnit (code &&& 15L))
+            else
+                JsHeap.concat
+                    (JsHeap.concat
+                        (JsHeap.concat
+                            (JsHeap.concat (JsHeap.stringLiteral "\\u") (hexDigitUnit ((code >>> 12) &&& 15L)))
+                            (hexDigitUnit ((code >>> 8) &&& 15L)))
+                        (hexDigitUnit ((code >>> 4) &&& 15L)))
+                    (hexDigitUnit (code &&& 15L))
+
+        and isEscapeWhitespace (code: int64) =
+            code = 32L || code = 160L || code = 5760L || (code >= 8192L && code <= 8202L)
+            || code = 8232L || code = 8233L || code = 8239L || code = 8287L || code = 12288L || code = 65279L
+
+        and regExpEscape (_thisArg: JsHeap.Value) (text: JsHeap.Value) =
+            if JsHeap.kind text <> JsHeap.ValueKind.string then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.escape requires a string argument"))
+            else
+                let len = JsHeap.stringLength text
+                let mutable out = JsHeap.stringLiteral ""
+                let mutable i = 0L
+                while i < len do
+                    let code = JsHeap.stringCharCodeAt text i
+                    let alphanumeric = (code >= 48L && code <= 57L) || (code >= 65L && code <= 90L) || (code >= 97L && code <= 122L)
+                    if i = 0L && alphanumeric then
+                        out <- JsHeap.concat out (escapedCodeUnit code)
+                    elif code = 94L || code = 36L || code = 92L || code = 46L || code = 42L || code = 43L || code = 63L
+                         || code = 40L || code = 41L || code = 91L || code = 93L || code = 123L || code = 125L || code = 124L || code = 47L then
+                        // SyntaxCharacter or "/": a backslash before it.
+                        out <- JsHeap.concat (JsHeap.concat out (JsHeap.stringLiteral "\\")) (JsHeap.stringFromCodeUnit code)
+                    elif code = 9L then out <- JsHeap.concat out (JsHeap.stringLiteral "\\t")
+                    elif code = 10L then out <- JsHeap.concat out (JsHeap.stringLiteral "\\n")
+                    elif code = 11L then out <- JsHeap.concat out (JsHeap.stringLiteral "\\v")
+                    elif code = 12L then out <- JsHeap.concat out (JsHeap.stringLiteral "\\f")
+                    elif code = 13L then out <- JsHeap.concat out (JsHeap.stringLiteral "\\r")
+                    elif code = 44L || code = 45L || code = 61L || code = 60L || code = 62L || code = 35L || code = 38L
+                         || code = 33L || code = 37L || code = 58L || code = 59L || code = 64L || code = 126L || code = 39L
+                         || code = 96L || code = 34L || isEscapeWhitespace code then
+                        out <- JsHeap.concat out (escapedCodeUnit code)
+                    elif code >= 55296L && code <= 56319L && i + 1L < len
+                         && JsHeap.stringCharCodeAt text (i + 1L) >= 56320L && JsHeap.stringCharCodeAt text (i + 1L) <= 57343L then
+                        // A surrogate pair stays as it is.
+                        out <- JsHeap.concat out (JsHeap.stringSlice text i 2L)
+                        i <- i + 1L
+                    elif code >= 55296L && code <= 57343L then
+                        out <- JsHeap.concat out (escapedCodeUnit code)
+                    else
+                        out <- JsHeap.concat out (JsHeap.stringFromCodeUnit code)
+                    i <- i + 1L
+                out
+
+        if JsHeap.kind originalStartsWith = JsHeap.ValueKind.function_ then
+            defineMethodByValue stringProto (JsHeap.nameLiteral "startsWith") (JsHeap.stringLiteral "startsWith")
+                (JsHeap.functionValue stringStartsWith (JsHeap.nameLiteral "startsWith"))
+        if JsHeap.kind originalEndsWith = JsHeap.ValueKind.function_ then
+            defineMethodByValue stringProto (JsHeap.nameLiteral "endsWith") (JsHeap.stringLiteral "endsWith")
+                (JsHeap.functionValue stringEndsWith (JsHeap.nameLiteral "endsWith"))
+        if JsHeap.kind originalIncludes = JsHeap.ValueKind.function_ then
+            defineMethodByValue stringProto (JsHeap.nameLiteral "includes") (JsHeap.stringLiteral "includes")
+                (JsHeap.functionValue stringIncludes (JsHeap.nameLiteral "includes"))
+        if JsHeap.kind originalReflectConstruct = JsHeap.ValueKind.function_ then
+            defineMethodByValue arrayCtor (JsHeap.nameLiteral "of") (JsHeap.stringLiteral "of")
+                (JsHeap.functionValue arrayOf (JsHeap.nameLiteral "of"))
+            if isObjectLike mapProto then
+                defineMethodByValue mapCtor (JsHeap.nameLiteral "groupBy") (JsHeap.stringLiteral "groupBy")
+                    (JsHeap.functionValue mapGroupBy (JsHeap.nameLiteral "groupBy"))
+            if JsHeap.kind originalConcat = JsHeap.ValueKind.function_ then
+                defineMethodByValue arrayProto (JsHeap.nameLiteral "concat") (JsHeap.stringLiteral "concat")
+                    (JsHeap.functionValue arrayConcat (JsHeap.nameLiteral "concat"))
+        if JsHeap.kind originalAssign = JsHeap.ValueKind.function_ then
+            defineMethodByValue objectCtor (JsHeap.nameLiteral "assign") (JsHeap.stringLiteral "assign")
+                (JsHeap.functionValue objectAssign (JsHeap.nameLiteral "assign"))
+        defineMethodByValue objectCtor (JsHeap.nameLiteral "groupBy") (JsHeap.stringLiteral "groupBy")
+            (JsHeap.functionValue objectGroupBy (JsHeap.nameLiteral "groupBy"))
+        if JsHeap.kind originalReflectSet = JsHeap.ValueKind.function_ then
+            defineMethodByValue reflectObj (JsHeap.nameLiteral "set") (JsHeap.stringLiteral "set")
+                (JsHeap.functionValue reflectSet (JsHeap.nameLiteral "set"))
+        if isObjectLike functionProto then
+            // Not writable, not enumerable, not configurable.
+            JsHeap.defineOwnData functionProto (JsHeap.nameLiteral "@@4")
+                (JsHeap.functionValue functionHasInstance (JsHeap.nameLiteral "[Symbol.hasInstance]")) |> ignore
+            JsHeap.setOwnPropertyFlagsByValue functionProto (JsHeap.stringLiteral "@@4") 0L |> ignore
+        if isObjectLike promiseCtor then
+            defineMethodByValue promiseCtor (JsHeap.nameLiteral "try") (JsHeap.stringLiteral "try")
+                (JsHeap.functionValue promiseTry (JsHeap.nameLiteral "try"))
+        if isObjectLike regExpCtor then
+            defineMethodByValue regExpCtor (JsHeap.nameLiteral "escape") (JsHeap.stringLiteral "escape")
+                (JsHeap.functionValue regExpEscape (JsHeap.nameLiteral "escape"))
+
+        JsHeap.undefined()
+    @>

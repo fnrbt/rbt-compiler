@@ -1,7 +1,9 @@
 /// GC-mode QuoteLang Number/global numeric surface.
 ///
-/// Numeric conversion, parsing, and formatting stay inside JIT code. Managed
-/// bootstrap may still create the initial prototype scaffold during the
+/// Numeric conversion and parsing stay inside JIT code; formatting a number that is
+/// not a small integer goes to the one managed formatting core
+/// (Js.Runtime.NumberFormat, reached through JsHeap.numberFormat / `num_to_str`).
+/// Managed bootstrap may still create the initial prototype scaffold during the
 /// transition, but the JS-visible Number methods and parse globals are replaced
 /// here with ordinary heap functions.
 module Js.QuoteLang.NumberRuntime
@@ -83,30 +85,73 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.bool false
 
+        and rangeError (message: JsHeap.Value) =
+            let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+            JsHeap.call1 ctor (JsHeap.undefined()) message
+
+        /// ToIntegerOrInfinity of a method argument, as far as the range checks need it:
+        /// undefined and NaN are 0, an infinity is far outside every valid range.
+        and integerArgument (value: JsHeap.Value) =
+            if isUndefined value then 0L
+            else
+                let bits = JsHeap.float64Bits value
+                if isNaNBits bits then 0L
+                elif not (isFiniteBits bits) then -1000000L
+                else Float.toInt bits
+
+        /// thisNumberValue: a Number wrapper object formats as its number.
+        and thisNumber (thisArg: JsHeap.Value) =
+            if JsHeap.kind thisArg = JsHeap.ValueKind.number then
+                thisArg
+            else
+                JsHeap.numberFromFloat64Bits (JsHeap.float64Bits thisArg)
+
         and numberToString (thisArg: JsHeap.Value) (radix: JsHeap.Value) =
             if isUndefined radix then
                 JsHeap.toString thisArg
             else
-                let r = Float.toInt (JsHeap.float64Bits radix)
-                if r < 2L || r > 36L || r = 10L then
+                let r = integerArgument radix
+                if r < 2L || r > 36L then
+                    JsHeap.throwValue (rangeError (JsHeap.stringLiteral "toString() radix must be between 2 and 36"))
+                elif r = 10L then
                     JsHeap.toString thisArg
                 else
-                    JsHeap.numberToStringRadix thisArg (JsHeap.int r)
+                    JsHeap.numberToStringRadix (thisNumber thisArg) (JsHeap.int r)
 
         and numberToLocaleString (thisArg: JsHeap.Value) =
             JsHeap.toString thisArg
 
         and numberToFixed (thisArg: JsHeap.Value) (digits: JsHeap.Value) =
-            let rawDigits =
-                if isUndefined digits then
-                    0L
+            let fractionDigits = integerArgument digits
+            if fractionDigits < 0L || fractionDigits > 100L then
+                JsHeap.throwValue (rangeError (JsHeap.stringLiteral "toFixed() digits argument must be between 0 and 100"))
+            else
+                JsHeap.numberFormat (thisNumber thisArg) JsHeap.NumFormatMode.fixed_ fractionDigits
+
+        and numberToPrecision (thisArg: JsHeap.Value) (precision: JsHeap.Value) =
+            let number = thisNumber thisArg
+            if isUndefined precision then
+                JsHeap.toString number
+            else
+                let p = integerArgument precision
+                if not (isFiniteBits (JsHeap.float64Bits number)) then
+                    JsHeap.toString number
+                elif p < 1L || p > 100L then
+                    JsHeap.throwValue (rangeError (JsHeap.stringLiteral "toPrecision() argument must be between 1 and 100"))
                 else
-                    Float.toInt (JsHeap.float64Bits digits)
-            let clamped =
-                if rawDigits < 0L then 0L
-                elif rawDigits > 20L then 20L
-                else rawDigits
-            JsHeap.numberToFixed thisArg (JsHeap.int clamped)
+                    JsHeap.numberFormat number JsHeap.NumFormatMode.precision p
+
+        and numberToExponential (thisArg: JsHeap.Value) (fractionDigits: JsHeap.Value) =
+            let number = thisNumber thisArg
+            let f = integerArgument fractionDigits
+            if not (isFiniteBits (JsHeap.float64Bits number)) then
+                JsHeap.toString number
+            elif f < 0L || f > 100L then
+                JsHeap.throwValue (rangeError (JsHeap.stringLiteral "toExponential() argument must be between 0 and 100"))
+            elif isUndefined fractionDigits then
+                JsHeap.numberFormat number JsHeap.NumFormatMode.exponentialShortest 0L
+            else
+                JsHeap.numberFormat number JsHeap.NumFormatMode.exponential f
 
         and numberValueOf (thisArg: JsHeap.Value) =
             if JsHeap.kind thisArg = JsHeap.ValueKind.number then
@@ -133,8 +178,11 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
         and bigIntValueOf (thisArg: JsHeap.Value) =
             JsHeap.numberFromFloat64Bits (JsHeap.float64Bits thisArg)
 
+        /// WhiteSpace and LineTerminator code units (StrWhiteSpaceChar).
         and isWhitespace (code: int64) =
-            code = 32L || code = 9L || code = 10L || code = 13L || code = 12L || code = 11L
+            code = 32L || (code >= 9L && code <= 13L) || code = 160L || code = 5760L
+            || (code >= 8192L && code <= 8202L) || code = 8232L || code = 8233L
+            || code = 8239L || code = 8287L || code = 12288L || code = 65279L
 
         and digitValue (code: int64) =
             if code >= 48L && code <= 57L then code - 48L else -1L
@@ -245,11 +293,19 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                                 i <- expStart
 
                     if sign < 0L then
-                        result <- Float.sub (Float.fromInt 0L) result
+                        // Flip the sign bit: 0 - result would lose the sign of a zero.
+                        result <- result ^^^ 0x8000000000000000L
                     JsHeap.numberFromFloat64Bits result
 
         and parseIntValue (_thisArg: JsHeap.Value) (value: JsHeap.Value) (radix: JsHeap.Value) =
-            let text = JsHeap.toString value
+            // Leading StrWhiteSpaceChar (the full Unicode set) is skipped here; the digit
+            // parser below only knows the ASCII ones.
+            let input = JsHeap.toString value
+            let inputLength = JsHeap.stringLength input
+            let mutable start = 0L
+            while start < inputLength && isWhitespace (JsHeap.stringCharCodeAt input start) do
+                start <- start + 1L
+            let text = if start = 0L then input else JsHeap.stringSlice input start (inputLength - start)
             if isUndefined radix then
                 JsHeap.parseIntValue text
             else
@@ -341,6 +397,14 @@ let numberGlobalsQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "toFixed")
                 (JsHeap.nameLiteral "Number.prototype.toFixed")
                 numberToFixed
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "toPrecision")
+                (JsHeap.nameLiteral "Number.prototype.toPrecision")
+                numberToPrecision
+            |> JsObjectDef.defineNamedMethod
+                (JsHeap.nameLiteral "toExponential")
+                (JsHeap.nameLiteral "Number.prototype.toExponential")
+                numberToExponential
             |> JsObjectDef.defineNamedMethod
                 (JsHeap.nameLiteral "valueOf")
                 (JsHeap.nameLiteral "Number.prototype.valueOf")

@@ -31,6 +31,7 @@ type ThinCustomEventBrand = ThinCustomEventBrand
 type ThinMouseEventBrand = ThinMouseEventBrand
 type ThinKeyboardEventBrand = ThinKeyboardEventBrand
 type ThinInputEventBrand = ThinInputEventBrand
+type ThinPromiseRejectionEventBrand = ThinPromiseRejectionEventBrand
 type ThinWheelEventBrand = ThinWheelEventBrand
 type ThinMessageEventBrand = ThinMessageEventBrand
 type ThinNodeBrand = ThinNodeBrand
@@ -653,6 +654,14 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsHeap.set self (JsHeap.nameLiteral "detail") detail |> ignore
         self
 
+    /// new PromiseRejectionEvent(type, { promise, reason }).
+    let promiseRejectionEventCtor (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
+        let self = initEventObject (constructorTarget thisArg (JsHeap.nameLiteral "PromiseRejectionEvent")) eventType init
+        if isObjectLike init then
+            JsHeap.set self (JsHeap.nameLiteral "promise") (JsHeap.get init (JsHeap.nameLiteral "promise")) |> ignore
+            JsHeap.set self (JsHeap.nameLiteral "reason") (JsHeap.get init (JsHeap.nameLiteral "reason")) |> ignore
+        self
+
     let uiEventCtor (ctorName: JsHeap.Name) (thisArg: JsHeap.Value) (eventType: JsHeap.Value) (init: JsHeap.Value) =
         let self = initEventObject (constructorTarget thisArg ctorName) eventType init
         let initValue = if isObjectLike init then init else JsHeap.newObject()
@@ -703,6 +712,8 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
         JsClass.defineClass<ThinMouseEventBrand, _> (JsHeap.nameLiteral "MouseEvent") mouseEventCtor eventProtoValue
     let keyboardEventClass =
         JsClass.defineClass<ThinKeyboardEventBrand, _> (JsHeap.nameLiteral "KeyboardEvent") keyboardEventCtor eventProtoValue
+    let promiseRejectionEventClass =
+        JsClass.defineClass<ThinPromiseRejectionEventBrand, _> (JsHeap.nameLiteral "PromiseRejectionEvent") promiseRejectionEventCtor eventProtoValue
     let inputEventClass =
         JsClass.defineClass<ThinInputEventBrand, _> (JsHeap.nameLiteral "InputEvent") inputEventCtor eventProtoValue
     let wheelEventClass =
@@ -1892,8 +1903,33 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     let classListToggle (thisArg: JsHeap.Value) (cls: JsHeap.Value) =
         JsHeap.bool (DomRing.toggleClass (idOf thisArg) (textChainId cls) <> 0L)
 
+    // DOMTokenList is iterable: its tokens are the whitespace-separated words of
+    // the owner's class attribute, handed out through an Array Iterator.
+    let classListTokens (thisArg: JsHeap.Value) =
+        let text = textFromChain (DomRing.getAttribute (idOf thisArg) (textChainId (JsHeap.stringLiteral "class")))
+        let result = JsHeap.newArray 0L
+        let len = JsHeap.stringLength text
+        let mutable start = -1L
+        let mutable i = 0L
+        while i <= len do
+            let code = if i < len then JsHeap.stringCharCodeAt text i else 32L
+            if code = 32L || code = 9L || code = 10L || code = 12L || code = 13L then
+                if start >= 0L then
+                    JsHeap.arrayPush result (JsHeap.stringSlice text start (i - start)) |> ignore
+                    start <- -1L
+            elif start < 0L then
+                start <- i
+            i <- i + 1L
+        result
+    let classListValues (thisArg: JsHeap.Value) =
+        JsHeap.call0
+            (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorFunction)
+            (classListTokens thisArg)
+
     let classListProto =
         JsObjectDef.ofValue<ThinElementBrand> (JsHeap.newObject())
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "values") (JsHeap.nameLiteral "values") classListValues
+        |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "@@1") (JsHeap.nameLiteral "[Symbol.iterator]") classListValues
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "add") (JsHeap.nameLiteral "DOMTokenList.add") classListAdd
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "remove") (JsHeap.nameLiteral "DOMTokenList.remove") classListRemove
         |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "contains") (JsHeap.nameLiteral "DOMTokenList.contains") classListContains
@@ -3173,6 +3209,12 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
             i <- i + 1L
         result
 
+    // URLSearchParams is iterable: [name, value] pairs through an Array Iterator.
+    let urlSearchParamsIterator (thisArg: JsHeap.Value) =
+        JsHeap.call0
+            (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorFunction)
+            (urlSearchParamsEntriesMethod thisArg)
+
     let urlSearchParamsKeys (thisArg: JsHeap.Value) =
         let entries = urlSearchParamsEntries thisArg
         let result = JsHeap.newArray 0L
@@ -3266,6 +3308,7 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "URLSearchParams.delete") urlSearchParamsDelete
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "forEach") (JsHeap.nameLiteral "URLSearchParams.forEach") urlSearchParamsForEach
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "entries") (JsHeap.nameLiteral "URLSearchParams.entries") urlSearchParamsEntriesMethod
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "@@1") (JsHeap.nameLiteral "[Symbol.iterator]") urlSearchParamsIterator
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "URLSearchParams.keys") urlSearchParamsKeys
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "values") (JsHeap.nameLiteral "URLSearchParams.values") urlSearchParamsValues
     |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "toString") (JsHeap.nameLiteral "URLSearchParams.toString") urlSearchParamsToString
@@ -4402,6 +4445,7 @@ let thinDomGlobalsQuotation : Expr<JsHeap.Value> = <@
     publishCtor (JsHeap.nameLiteral "MouseEvent") (JsClass.classConstructor mouseEventClass)
     publishCtor (JsHeap.nameLiteral "KeyboardEvent") (JsClass.classConstructor keyboardEventClass)
     publishCtor (JsHeap.nameLiteral "InputEvent") (JsClass.classConstructor inputEventClass)
+    publishCtor (JsHeap.nameLiteral "PromiseRejectionEvent") (JsClass.classConstructor promiseRejectionEventClass)
     publishCtor (JsHeap.nameLiteral "WheelEvent") (JsClass.classConstructor wheelEventClass)
     publishCtor (JsHeap.nameLiteral "MessageEvent") (JsClass.classConstructor messageEventClass)
     publishCtor (JsHeap.nameLiteral "Node") (JsClass.classConstructor nodeClass)

@@ -668,6 +668,7 @@ let private exprEmitNodeKind expr =
     | ELiteral(LNumber _) -> "expr.literal.number"
     | ELiteral(LString _) -> "expr.literal.string"
     | ELiteral(LBigInt _) -> "expr.literal.bigint"
+    | ELiteral LHole -> "expr.literal.hole"
     | EVar _ -> "expr.var"
     | EThis -> "expr.this"
     | EGlobalThis -> "expr.globalThis"
@@ -2648,6 +2649,8 @@ let private taggedLiteralBits = function
     | LBool value -> Some(int64 (Js.Value.Tagged.mkBool value))
     | LNumber n when Double.IsFinite n && Math.Truncate n = n && n >= -268435456.0 && n <= 268435455.0 ->
         Some(int64 (Js.Value.Tagged.mkSmi (int32 n)))
+    // An elided array-literal element: the hole marker an array element slot holds.
+    | LHole -> Some 7L
     | _ -> None
 
 let private getNameSymbol (value: string) =
@@ -6674,12 +6677,41 @@ let private compilePropertyDeleteKeyWord (jit: JitCompiler) =
     buf.Emit(X64.subImm32 Reg.R13 16)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
     buf.Emit(movRegMemDisp8 Reg.RSI Reg.R13 8y)
+    // `delete` on undefined / null is a TypeError (as in compilePropertyWriteWordCore).
+    buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.jeRel32 0)
+    let jeUndefinedReceiverPatch = buf.Position - 4
+    buf.Emit(X64.cmpImm32 Reg.RDI (int32 Js.Value.Tagged.jsNull))
+    buf.Emit(X64.jeRel32 0)
+    let jeNullReceiverPatch = buf.Position - 4
     buf.Emit(X64.movImm64 Reg.RDX 7UL)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     // obj_set_by_val can collect (dynamic-map and shape changes): root the frame.
     emitRootedRawBuiltinCall buf 16 3 "obj_set_by_val"
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsTrue))
+    buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.R13 8)
+    buf.Emit(X64.ret())
+
+    let throwPos = buf.Position
+    patchRel32 buf jeUndefinedReceiverPatch throwPos
+    patchRel32 buf jeNullReceiverPatch throwPos
+    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
+    buf.Emit(X64.movImm64 Reg.RCX 6UL)
+    buf.Emit(movMemReg Reg.RDX Reg.RCX)
+    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
+    buf.Emit(movMemReg Reg.RDX Reg.RDI)
+    buf.Emit(X64.push Reg.RDI)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.IR.LowCodeGen.getTypeErrorThrow())))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.addImm32 Reg.RSP 8)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -10564,9 +10596,16 @@ and private compileFunctionBodyIntoSlot
 
     // Suspendable: the normal entry ends at site 0. From here on the code runs only
     // in frames entered through the resume entry.
+    // A generator binds its parameters (defaults, destructuring: the first
+    // PrologueLength statements) in the normal entry, i.e. when it is called.
+    let prologue, body =
+        if suspend.IsSome && fn.PrologueLength > 0 then List.splitAt fn.PrologueLength fn.Body
+        else [], fn.Body
+    for stmt in prologue do
+        emitStmt jit emitter stmt
     suspend |> Option.iter (fun state -> emitSuspendStartSite jit emitter state)
 
-    for stmt in fn.Body do
+    for stmt in body do
         emitStmt jit emitter stmt
     emitPushUndefinedInline emitter
     emitFlushStackCache emitter
@@ -10621,6 +10660,8 @@ and private compileFunctionBody
     (layout: FunctionLayout)
     (activationLazy: bool) =
     let funcIdx = Js.Runtime.FuncTable.allocSlot()
+    // `length` and the source span (toString), read by FuncIdx: nothing per call or per closure.
+    Js.Runtime.FuncTable.setMeta funcIdx fn.FormalLength fn.SourceId fn.SourceStart fn.SourceEnd
     onFunctionCompiled |> Option.iter (fun callback -> callback funcIdx fn layout.NeedsEnv)
     if deferFunctionBodies && activationLazy then
         registerDeferredFunctionBody

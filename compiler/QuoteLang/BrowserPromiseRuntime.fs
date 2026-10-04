@@ -303,6 +303,10 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
         and resolvePromise (promise: JsHeap.Value) (value: JsHeap.Value) =
             resolvePromiseSpec promise value
 
+        /// Get(value, "then"), as a function so that the read can be a protected call.
+        and thenReader (_thisArg: JsHeap.Value) (value: JsHeap.Value) =
+            JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "then")
+
         and isObjectLike (value: JsHeap.Value) =
             let kind = JsHeap.kind value
             kind = JsHeap.ValueKind.object || kind = JsHeap.ValueKind.function_ || kind = JsHeap.ValueKind.array
@@ -325,8 +329,12 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 |> ignore
                 settlePromise promise 2L error
             else
-                let thenFn = JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "then")
-                if isFunction thenFn then
+                // Reading `then` may run a getter; a getter that throws rejects the promise
+                // (the read is a protected call of `thenReader`, held in a context slot).
+                let thenFn = JsHeap.call1Protected (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseThenReader) (JsHeap.undefined()) value
+                if JsHeap.hasException() then
+                    settlePromise promise 2L (JsHeap.takeException())
+                elif isFunction thenFn then
                     let job = makeReaction (JsHeap.undefined()) (JsHeap.undefined()) (JsHeap.null_())
                     JsHeap.set job (JsHeap.nameLiteral "target") promise |> ignore
                     JsHeap.set job (JsHeap.nameLiteral "thenable") value |> ignore
@@ -443,7 +451,28 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 JsHeap.arrayPush (handlersOf thisArg) reaction |> ignore
             elif state = 1L || state = 2L then
                 queueReaction reaction state (valueOf thisArg) |> ignore
-            child
+            speciesDerived thisArg child
+
+        /// SpeciesConstructor(promise, %Promise%) for `then`: when `promise.constructor[@@species]`
+        /// names another constructor, the promise `then` returns is built by it, with an
+        /// executor that subscribes its resolving functions to the native derived promise.
+        and speciesDerived (promise: JsHeap.Value) (child: JsHeap.Value) =
+            let ctor = JsHeap.get promise (JsHeap.nameLiteral "constructor")
+            if ctor = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor || not (isObjectLike ctor) then
+                child
+            else
+                let speciesKey = JsHeap.get (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Symbol")) (JsHeap.nameLiteral "species")
+                let species = JsHeap.getByValue ctor speciesKey
+                if not (isFunction species) || species = JsHeap.runtimeContextGet Layout.ContextSlot.promiseConstructor then
+                    child
+                else
+                    let executor (_thisArg: JsHeap.Value) (resolve: JsHeap.Value) (reject: JsHeap.Value) =
+                        subscribeMemberThen child resolve reject |> ignore
+                        JsHeap.undefined()
+                    let construct = JsHeap.get (JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Reflect")) (JsHeap.nameLiteral "construct")
+                    let args = JsHeap.newArray 0L
+                    JsHeap.arrayPush args (JsHeap.functionValue executor (JsHeap.nameLiteral "Promise.speciesExecutor")) |> ignore
+                    JsHeap.call2 construct (JsHeap.undefined()) species args
 
         and promiseCatch (thisArg: JsHeap.Value) (onRejected: JsHeap.Value) =
             promiseThen thisArg (JsHeap.undefined()) onRejected
@@ -524,7 +553,16 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
             let thenFn = JsHeap.get target (JsHeap.nameLiteral "then")
             JsHeap.call2 thenFn target onFulfilled onRejected
 
-        and promiseAll (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
+        /// The combinators take any iterable (a Set, a generator, ...): Array.from lists it.
+        and iterableToList (iterable: JsHeap.Value) =
+            if JsHeap.kind iterable = JsHeap.ValueKind.array then
+                iterable
+            else
+                let arrayCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "Array")
+                JsHeap.call1 (JsHeap.get arrayCtor (JsHeap.nameLiteral "from")) arrayCtor iterable
+
+        and promiseAll (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
+            let values = iterableToList iterable
             let len = JsHeap.arrayLength values
             let result = makePromise 0L (JsHeap.undefined())
             let out = JsHeap.newArray len
@@ -563,7 +601,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 resolveControllerIfDone controller |> ignore
             result
 
-        and promiseRace (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
+        and promiseRace (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
+            let values = iterableToList iterable
             let len = JsHeap.arrayLength values
             let result = makePromise 0L (JsHeap.undefined())
             let controller = makeController result (JsHeap.undefined()) 1L
@@ -590,7 +629,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             result
 
-        and promiseAllSettled (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
+        and promiseAllSettled (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
+            let values = iterableToList iterable
             let len = JsHeap.arrayLength values
             let result = makePromise 0L (JsHeap.undefined())
             let out = JsHeap.newArray len
@@ -640,7 +680,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
             result
 
-        and promiseAny (_thisArg: JsHeap.Value) (values: JsHeap.Value) =
+        and promiseAny (_thisArg: JsHeap.Value) (iterable: JsHeap.Value) =
+            let values = iterableToList iterable
             let len = JsHeap.arrayLength values
             let result = makePromise 0L (JsHeap.undefined())
             let controller = makeController result (JsHeap.undefined()) len
@@ -727,6 +768,8 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 promiseFinally
             |> JsClass.prototypeValue
 
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseThenReader
+            (JsHeap.functionValue thenReader (JsHeap.nameLiteral "thenReader")) |> ignore
         JsHeap.runtimeContextSet Layout.ContextSlot.promisePrototype promisePrototype |> ignore
         JsHeap.runtimeContextSet Layout.ContextSlot.promiseConstructor (JsClass.classConstructor promiseClass) |> ignore
         JsHeap.runtimeContextSet

@@ -8,7 +8,11 @@ module Js.QuoteLang.CollectionRuntime
 open Microsoft.FSharp.Quotations
 module JsClass = Js.QuoteLang.JsClass
 module JsHeap = Js.QuoteLang.JsHeap
+module JsObjectDef = Js.QuoteLang.JsObjectDef
+module Layout = Js.QuoteLang.CoroutineLayout
 
+type MapIteratorPrototypeBrand = MapIteratorPrototypeBrand
+type SetIteratorPrototypeBrand = SetIteratorPrototypeBrand
 type MapBrand = MapBrand
 type SetBrand = SetBrand
 type WeakMapBrand = WeakMapBrand
@@ -85,8 +89,12 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             let prototype = JsHeap.get objectCtor (JsHeap.nameLiteral "prototype")
             if usable prototype then prototype else JsHeap.null_()
 
-        and setSize (target: JsHeap.Value) (size: int64) =
-            JsHeap.defineOwnData target (JsHeap.nameLiteral "size") (JsHeap.int size) |> ignore
+        and typeError (message: JsHeap.Value) =
+            let error =
+                JsHeap.newObjectWithPrototype
+                    (JsHeap.runtimeContextGet Layout.ContextSlot.typeErrorPrototype)
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            error
 
         and removeAt (items: JsHeap.Value) (index: int64) =
             let len = JsHeap.arrayLength items
@@ -114,44 +122,98 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         and iteratorIdentity (thisArg: JsHeap.Value) =
             thisArg
 
+        /// The iteration intrinsics array (JsHeap.IteratorIntrinsic), created with
+        /// %IteratorPrototype% by whichever runtime module runs first.
+        and iteratorIntrinsics () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray JsHeap.IteratorIntrinsic.count
+                let mutable i = 0L
+                while i < JsHeap.IteratorIntrinsic.count do
+                    JsHeap.arraySet created i (JsHeap.undefined()) |> ignore
+                    i <- i + 1L
+                let prototype = JsHeap.newObject()
+                JsHeap.defineOwnData prototype (JsHeap.nameLiteral "@@1")
+                    (JsHeap.functionValue iteratorIdentity (JsHeap.nameLiteral "[Symbol.iterator]")) |> ignore
+                JsHeap.setOwnPropertyFlagsByValue prototype (JsHeap.stringLiteral "@@1") 5L |> ignore
+                JsHeap.arraySet created JsHeap.IteratorIntrinsic.iteratorPrototype prototype |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.iteratorIntrinsics created |> ignore
+                created
+
+        and intrinsic (index: int64) =
+            JsHeap.arrayGetIndex (iteratorIntrinsics ()) index
+
+        and iteratorPrototype () =
+            intrinsic JsHeap.IteratorIntrinsic.iteratorPrototype
+
         and iteratorResult (value: JsHeap.Value) (done_: bool) =
             let result = JsHeap.newObject()
             JsHeap.defineOwnData result (JsHeap.nameLiteral "value") value |> ignore
             JsHeap.defineOwnData result (JsHeap.nameLiteral "done") (JsHeap.bool done_) |> ignore
             result
 
-        and attachIteratorMethods (iterator: JsHeap.Value) (nextFn: JsHeap.Value) =
-            JsHeap.defineOwnData iterator (JsHeap.nameLiteral "next") nextFn |> ignore
-            JsHeap.defineOwnData
-                iterator
-                (JsHeap.nameLiteral "@@1")
-                (JsHeap.functionValue iteratorIdentity (JsHeap.nameLiteral "iterator.@@1"))
-            |> ignore
-            iterator
+        // ---- Map / Set storage -------------------------------------------------
+        //
+        // A collection keeps its keys in insertion order in one array (a Map keeps
+        // its values in a parallel one). Deleting does not shift: the key is
+        // overwritten with a tombstone - an object page code can never hold - and
+        // counted. When the tombstones are at least 8 and at least half the entries
+        // the arrays are rebuilt without them (compaction).
+        //
+        // Iterators survive all of that through the collection's "table": a
+        // 3-element array [keys; next table; cleared]. Compaction and `clear` install
+        // a new table and link the old one to it. An iterator remembers (collection,
+        // table, index); when its table is no longer the current one it translates
+        // its index table by table: to 0 across a clear, minus the tombstones that
+        // preceded it across a compaction (the old table still references the old
+        // keys array, which nothing writes any more).
+        //
+        // The string / object index side tables map a key to (index + 1). A lookup
+        // verifies the key at the index it found, so entries left behind by a delete
+        // are harmless; the tables are dropped on compaction and rebuilt on demand.
 
-        and iteratorIndexOf (iterator: JsHeap.Value) =
-            let indexValue = JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorIndex
-            if JsHeap.kind indexValue = JsHeap.ValueKind.number then JsHeap.intValue indexValue else 0L
+        /// The tombstone: the done sentinel of the iteration protocol, an object
+        /// that is never handed to page code. Always re-read from its slot.
+        and tombstone () =
+            JsHeap.runtimeContextGet Layout.ContextSlot.forofDone
 
-        and setIteratorIndex (iterator: JsHeap.Value) (index: int64) =
-            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int index) |> ignore
+        and collKeysOf (coll: JsHeap.Value) (keysSlot: int64) =
+            let keys = JsHeap.hiddenGet coll keysSlot
+            if isArray keys then keys else JsHeap.newArray 0L
 
-        and iteratorSourceOf (iterator: JsHeap.Value) =
-            JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorSource
+        and collTombstones (coll: JsHeap.Value) =
+            let count = JsHeap.hiddenGet coll JsHeap.HiddenSlot.collectionTombstones
+            if JsHeap.kind count = JsHeap.ValueKind.number then JsHeap.intValue count else 0L
 
-        and initIterator (source: JsHeap.Value) (nextFn: JsHeap.Value) =
-            let iterator = JsHeap.newObject()
-            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorSource source |> ignore
-            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int 0L) |> ignore
-            attachIteratorMethods iterator nextFn
+        and collSize (coll: JsHeap.Value) (keysSlot: int64) =
+            JsHeap.arrayLength (collKeysOf coll keysSlot) - collTombstones coll
 
-        and mapKeysOf (map: JsHeap.Value) =
-            let keys = JsHeap.hiddenGet map JsHeap.HiddenSlot.mapKeys
-            if usable keys then keys else JsHeap.newArray 0L
+        and newTable (keys: JsHeap.Value) =
+            let table = JsHeap.newArray 3L
+            JsHeap.arraySet table 0L keys |> ignore
+            JsHeap.arraySet table 1L (JsHeap.undefined()) |> ignore
+            JsHeap.arraySet table 2L (JsHeap.bool false) |> ignore
+            table
 
-        and mapValuesOf (map: JsHeap.Value) =
-            let values = JsHeap.hiddenGet map JsHeap.HiddenSlot.mapValues
-            if usable values then values else JsHeap.newArray 0L
+        /// Fresh, empty storage. `valuesSlot` is 0 for a Set. `cleared` links the
+        /// table being replaced to the new one as a clear.
+        and collReset (coll: JsHeap.Value) (keysSlot: int64) (valuesSlot: int64) (stringSlot: int64) (objectSlot: int64) =
+            let oldTable = JsHeap.hiddenGet coll JsHeap.HiddenSlot.collectionTable
+            let keys = JsHeap.newArray 0L
+            JsHeap.hiddenSet coll keysSlot keys |> ignore
+            if valuesSlot <> 0L then
+                JsHeap.hiddenSet coll valuesSlot (JsHeap.newArray 0L) |> ignore
+            JsHeap.hiddenSet coll stringSlot (JsHeap.undefined()) |> ignore
+            JsHeap.hiddenSet coll objectSlot (JsHeap.undefined()) |> ignore
+            JsHeap.hiddenSet coll JsHeap.HiddenSlot.collectionTombstones (JsHeap.int 0L) |> ignore
+            let table = newTable (collKeysOf coll keysSlot)
+            if isArray oldTable then
+                JsHeap.arraySet oldTable 1L table |> ignore
+                JsHeap.arraySet oldTable 2L (JsHeap.bool true) |> ignore
+            JsHeap.hiddenSet coll JsHeap.HiddenSlot.collectionTable table |> ignore
+            JsHeap.undefined()
 
         and newStringIndexTable () =
             JsHeap.newObjectWithPrototype (JsHeap.null_())
@@ -175,563 +237,513 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         and isIndexedString (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.string && not (isProtoString value)
 
-        and mapStringIndexTableOf (map: JsHeap.Value) =
-            JsHeap.hiddenGet map JsHeap.HiddenSlot.mapStringIndex
-
-        and mapObjectIndexTableOf (map: JsHeap.Value) =
-            JsHeap.hiddenGet map JsHeap.HiddenSlot.mapObjectIndex
-
-        and ensureMapStringIndexTable (map: JsHeap.Value) =
-            let table = JsHeap.hiddenGet map JsHeap.HiddenSlot.mapStringIndex
-            if usable table then
-                table
+        /// The side table in `slot`, built from the live keys when it does not exist.
+        /// `forObjects` selects the object-identity table over the string one.
+        and collIndexTable (coll: JsHeap.Value) (keysSlot: int64) (slot: int64) (forObjects: bool) =
+            let existing = JsHeap.hiddenGet coll slot
+            if usable existing then
+                existing
             else
                 let created = newStringIndexTable()
-                let keys = mapKeysOf map
+                let keys = collKeysOf coll keysSlot
                 let len = JsHeap.arrayLength keys
                 let mutable i = 0L
                 while i < len do
                     let key = JsHeap.arrayGetIndex keys i
-                    if isIndexedString key then
+                    if forObjects then
+                        if isObjectLike key && key <> tombstone () then
+                            JsHeap.internalSetByValue created (weakCollectionObjectKey key) (JsHeap.int (i + 1L)) |> ignore
+                    elif isIndexedString key then
                         JsHeap.internalSetByValue created key (JsHeap.int (i + 1L)) |> ignore
                     i <- i + 1L
-                JsHeap.hiddenSet map JsHeap.HiddenSlot.mapStringIndex created |> ignore
+                JsHeap.hiddenSet coll slot created |> ignore
                 created
 
-        and rebuildMapStringIndexTable (map: JsHeap.Value) =
-            let table = newStringIndexTable()
-            let keys = mapKeysOf map
+        and collFindIndex (coll: JsHeap.Value) (keysSlot: int64) (stringSlot: int64) (objectSlot: int64) (key: JsHeap.Value) =
+            let keys = collKeysOf coll keysSlot
             let len = JsHeap.arrayLength keys
-            let mutable i = 0L
-            while i < len do
-                let key = JsHeap.arrayGetIndex keys i
-                if isIndexedString key then
-                    JsHeap.internalSetByValue table key (JsHeap.int (i + 1L)) |> ignore
-                i <- i + 1L
-            JsHeap.hiddenSet map JsHeap.HiddenSlot.mapStringIndex table |> ignore
-            table
-
-        and ensureMapObjectIndexTable (map: JsHeap.Value) =
-            let table = JsHeap.hiddenGet map JsHeap.HiddenSlot.mapObjectIndex
-            if usable table then
-                table
+            if len >= stringIndexThreshold() && isIndexedString key then
+                let indexValue = JsHeap.internalGetByValue (collIndexTable coll keysSlot stringSlot false) key
+                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
+                    let index = JsHeap.intValue indexValue - 1L
+                    if index >= 0L && index < len && sameValueZero (JsHeap.arrayGetIndex keys index) key then index
+                    else -1L
+                else
+                    -1L
+            elif len >= stringIndexThreshold() && isObjectLike key then
+                let indexValue =
+                    JsHeap.internalGetByValue (collIndexTable coll keysSlot objectSlot true) (weakCollectionObjectKey key)
+                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
+                    let index = JsHeap.intValue indexValue - 1L
+                    if index >= 0L && index < len && truthy (JsHeap.strictEquals (JsHeap.arrayGetIndex keys index) key) then index
+                    else -1L
+                else
+                    -1L
             else
-                let created = newStringIndexTable()
-                let keys = mapKeysOf map
-                let len = JsHeap.arrayLength keys
                 let mutable i = 0L
-                while i < len do
-                    let key = JsHeap.arrayGetIndex keys i
-                    if isObjectLike key then
-                        JsHeap.internalSetByValue created (weakCollectionObjectKey key) (JsHeap.int (i + 1L)) |> ignore
+                let mutable found = -1L
+                while i < len && found < 0L do
+                    if sameValueZero (JsHeap.arrayGetIndex keys i) key then
+                        found <- i
                     i <- i + 1L
-                JsHeap.hiddenSet map JsHeap.HiddenSlot.mapObjectIndex created |> ignore
-                created
+                found
 
-        and rebuildMapObjectIndexTable (map: JsHeap.Value) =
-            let table = newStringIndexTable()
-            let keys = mapKeysOf map
-            let len = JsHeap.arrayLength keys
-            let mutable i = 0L
-            while i < len do
-                let key = JsHeap.arrayGetIndex keys i
-                if isObjectLike key then
-                    JsHeap.internalSetByValue table (weakCollectionObjectKey key) (JsHeap.int (i + 1L)) |> ignore
-                i <- i + 1L
-            JsHeap.hiddenSet map JsHeap.HiddenSlot.mapObjectIndex table |> ignore
-            table
-
-        and setMapStringIndex (map: JsHeap.Value) (key: JsHeap.Value) (index: int64) =
-            if isIndexedString key then
-                let keys = mapKeysOf map
-                if JsHeap.arrayLength keys >= stringIndexThreshold() then
-                    let table = ensureMapStringIndexTable map
-                    JsHeap.internalSetByValue table key (JsHeap.int (index + 1L)) |> ignore
+        /// Add or overwrite. Returns nothing; `valuesSlot` is 0 for a Set.
+        and collPut
+            (coll: JsHeap.Value)
+            (keysSlot: int64)
+            (valuesSlot: int64)
+            (stringSlot: int64)
+            (objectSlot: int64)
+            (key: JsHeap.Value)
+            (value: JsHeap.Value)
+            =
+            let index = collFindIndex coll keysSlot stringSlot objectSlot key
+            if index >= 0L then
+                if valuesSlot <> 0L then
+                    JsHeap.arraySet (JsHeap.hiddenGet coll valuesSlot) index value |> ignore
+            else
+                let keys = collKeysOf coll keysSlot
+                JsHeap.arrayPush keys key |> ignore
+                if valuesSlot <> 0L then
+                    JsHeap.arrayPush (JsHeap.hiddenGet coll valuesSlot) value |> ignore
+                let len = JsHeap.arrayLength keys
+                if len >= stringIndexThreshold() then
+                    if isIndexedString key then
+                        JsHeap.internalSetByValue (collIndexTable coll keysSlot stringSlot false) key (JsHeap.int len) |> ignore
+                    elif isObjectLike key then
+                        JsHeap.internalSetByValue
+                            (collIndexTable coll keysSlot objectSlot true)
+                            (weakCollectionObjectKey key)
+                            (JsHeap.int len)
+                        |> ignore
             JsHeap.undefined()
 
-        and setMapObjectIndex (map: JsHeap.Value) (key: JsHeap.Value) (index: int64) =
-            if isObjectLike key then
-                let keys = mapKeysOf map
-                if JsHeap.arrayLength keys >= stringIndexThreshold() then
-                    let table = ensureMapObjectIndexTable map
-                    JsHeap.internalSetByValue table (weakCollectionObjectKey key) (JsHeap.int (index + 1L)) |> ignore
+        /// Rebuild the arrays without tombstones and install a new table.
+        and collCompact (coll: JsHeap.Value) (keysSlot: int64) (valuesSlot: int64) (stringSlot: int64) (objectSlot: int64) =
+            let oldKeys = collKeysOf coll keysSlot
+            let len = JsHeap.arrayLength oldKeys
+            let newKeys = JsHeap.newArray 0L
+            let mutable i = 0L
+            if valuesSlot <> 0L then
+                let oldValues = JsHeap.hiddenGet coll valuesSlot
+                let newValues = JsHeap.newArray 0L
+                while i < len do
+                    let key = JsHeap.arrayGetIndex oldKeys i
+                    if key <> tombstone () then
+                        JsHeap.arrayPush newKeys key |> ignore
+                        JsHeap.arrayPush newValues (JsHeap.arrayGetIndex oldValues i) |> ignore
+                    i <- i + 1L
+                JsHeap.hiddenSet coll valuesSlot newValues |> ignore
+            else
+                while i < len do
+                    let key = JsHeap.arrayGetIndex oldKeys i
+                    if key <> tombstone () then
+                        JsHeap.arrayPush newKeys key |> ignore
+                    i <- i + 1L
+            JsHeap.hiddenSet coll keysSlot newKeys |> ignore
+            JsHeap.hiddenSet coll stringSlot (JsHeap.undefined()) |> ignore
+            JsHeap.hiddenSet coll objectSlot (JsHeap.undefined()) |> ignore
+            JsHeap.hiddenSet coll JsHeap.HiddenSlot.collectionTombstones (JsHeap.int 0L) |> ignore
+            let oldTable = JsHeap.hiddenGet coll JsHeap.HiddenSlot.collectionTable
+            let table = newTable (collKeysOf coll keysSlot)
+            if isArray oldTable then
+                JsHeap.arraySet oldTable 1L table |> ignore
+            JsHeap.hiddenSet coll JsHeap.HiddenSlot.collectionTable table |> ignore
             JsHeap.undefined()
 
-        and findMapStringIndex (map: JsHeap.Value) (key: JsHeap.Value) (keys: JsHeap.Value) =
-            if not (isIndexedString key) then
+        and collRemove (coll: JsHeap.Value) (keysSlot: int64) (valuesSlot: int64) (stringSlot: int64) (objectSlot: int64) (key: JsHeap.Value) =
+            let index = collFindIndex coll keysSlot stringSlot objectSlot key
+            if index >= 0L then
+                let keys = collKeysOf coll keysSlot
+                JsHeap.arraySet keys index (tombstone ()) |> ignore
+                if valuesSlot <> 0L then
+                    JsHeap.arraySet (JsHeap.hiddenGet coll valuesSlot) index (JsHeap.undefined()) |> ignore
+                let dead = collTombstones coll + 1L
+                JsHeap.hiddenSet coll JsHeap.HiddenSlot.collectionTombstones (JsHeap.int dead) |> ignore
+                if dead >= 8L && dead * 2L >= JsHeap.arrayLength keys then
+                    collCompact coll keysSlot valuesSlot stringSlot objectSlot |> ignore
+                true
+            else
+                false
+
+        /// A cursor over a collection: an object with the collection, its current
+        /// table, the next index and the iteration kind in hidden slots.
+        and collCursor (coll: JsHeap.Value) (prototype: JsHeap.Value) (iterationKind: int64) =
+            let cursor = JsHeap.newObjectWithPrototype prototype
+            JsHeap.hiddenSet cursor JsHeap.HiddenSlot.iteratorSource coll |> ignore
+            JsHeap.hiddenSet cursor JsHeap.HiddenSlot.iteratorTable (JsHeap.hiddenGet coll JsHeap.HiddenSlot.collectionTable) |> ignore
+            JsHeap.hiddenSet cursor JsHeap.HiddenSlot.iteratorIndex (JsHeap.int 0L) |> ignore
+            JsHeap.hiddenSet cursor JsHeap.HiddenSlot.iteratorKind (JsHeap.int iterationKind) |> ignore
+            cursor
+
+        /// Step a cursor: the index of the next live entry in the collection's
+        /// current arrays, or -1 when there is none. An exhausted cursor drops its
+        /// collection, so it stays exhausted whatever is added later.
+        and collAdvance (cursor: JsHeap.Value) =
+            let coll = JsHeap.hiddenGet cursor JsHeap.HiddenSlot.iteratorSource
+            let startTable = JsHeap.hiddenGet cursor JsHeap.HiddenSlot.iteratorTable
+            if not (isObjectLike coll) || not (isArray startTable) then
                 -1L
             else
-                let table = ensureMapStringIndexTable map
-                let indexValue = JsHeap.internalGetByValue table key
-                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
-                    let index = JsHeap.intValue indexValue - 1L
-                    if index >= 0L && index < JsHeap.arrayLength keys && sameValueZero (JsHeap.arrayGetIndex keys index) key then
-                        index
+                let mutable table = startTable
+                let mutable index = JsHeap.intValue (JsHeap.hiddenGet cursor JsHeap.HiddenSlot.iteratorIndex)
+                let mutable next = JsHeap.arrayGetIndex table 1L
+                while isArray next do
+                    if JsHeap.arrayGetIndex table 2L = JsHeap.bool true then
+                        index <- 0L
                     else
-                        -1L
+                        let oldKeys = JsHeap.arrayGetIndex table 0L
+                        let oldLen = JsHeap.arrayLength oldKeys
+                        let limit = if index < oldLen then index else oldLen
+                        let mutable dead = 0L
+                        let mutable i = 0L
+                        while i < limit do
+                            if JsHeap.arrayGetIndex oldKeys i = tombstone () then
+                                dead <- dead + 1L
+                            i <- i + 1L
+                        index <- index - dead
+                    table <- next
+                    next <- JsHeap.arrayGetIndex table 1L
+                let keys = JsHeap.arrayGetIndex table 0L
+                let len = JsHeap.arrayLength keys
+                while index < len && JsHeap.arrayGetIndex keys index = tombstone () do
+                    index <- index + 1L
+                if index < len then
+                    JsHeap.hiddenSet cursor JsHeap.HiddenSlot.iteratorTable table |> ignore
+                    JsHeap.hiddenSet cursor JsHeap.HiddenSlot.iteratorIndex (JsHeap.int (index + 1L)) |> ignore
+                    index
                 else
+                    JsHeap.hiddenSet cursor JsHeap.HiddenSlot.iteratorSource (JsHeap.undefined()) |> ignore
+                    JsHeap.hiddenSet cursor JsHeap.HiddenSlot.iteratorTable (JsHeap.undefined()) |> ignore
                     -1L
 
-        and findMapObjectIndex (map: JsHeap.Value) (key: JsHeap.Value) (keys: JsHeap.Value) =
-            if not (isObjectLike key) then
-                -1L
+        and cursorKind (cursor: JsHeap.Value) =
+            if JsHeap.kind cursor = JsHeap.ValueKind.object then
+                let kindValue = JsHeap.hiddenGet cursor JsHeap.HiddenSlot.iteratorKind
+                if JsHeap.kind kindValue = JsHeap.ValueKind.number then JsHeap.intValue kindValue else 0L
             else
-                let table = ensureMapObjectIndexTable map
-                let indexValue = JsHeap.internalGetByValue table (weakCollectionObjectKey key)
-                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
-                    let index = JsHeap.intValue indexValue - 1L
-                    if index >= 0L && index < JsHeap.arrayLength keys && truthy (JsHeap.strictEquals (JsHeap.arrayGetIndex keys index) key) then
-                        index
+                0L
+
+        and throwIncompatibleReceiver () =
+            JsHeap.throwValue (typeError (JsHeap.stringLiteral "next method called on incompatible receiver"))
+
+        and throwNotCallable () =
+            JsHeap.throwValue (typeError (JsHeap.stringLiteral "callback is not a function"))
+
+        /// AddEntriesFromIterable / the Set-like equivalent, shared by the four
+        /// constructors. `adder` is `this.set` / `this.add`, looked up once by the
+        /// caller. The iterable is consumed through the shared iteration protocol
+        /// and closed when an entry is not an object or the adder throws. When the
+        /// adder is the engine's own function the entry is stored directly.
+        /// `which`: 1 Map, 2 Set, 3 WeakMap, 4 WeakSet.
+        and fillFromIterable
+            (target: JsHeap.Value)
+            (iterable: JsHeap.Value)
+            (adder: JsHeap.Value)
+            (originalAdder: JsHeap.Value)
+            (which: int64)
+            =
+            if not (isFunction adder) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "adder is not a function"))
+            else
+                let opened =
+                    JsHeap.call1
+                        (JsHeap.runtimeContextGet Layout.ContextSlot.forofOpen)
+                        (JsHeap.undefined())
+                        iterable
+                let direct = adder = originalAdder
+                let pairs = which = 1L || which = 3L
+                let mutable index = 0L
+                let mutable running = true
+                while running do
+                    // An array here is one the protocol said may be indexed directly.
+                    let item =
+                        if isArray opened then
+                            if index >= JsHeap.arrayLength opened then tombstone ()
+                            elif JsHeap.arrayHasIndex opened index then JsHeap.arrayGetIndex opened index
+                            else JsHeap.getByValue opened (JsHeap.int index)
+                        else
+                            JsHeap.call2
+                                (JsHeap.runtimeContextGet Layout.ContextSlot.forofNext)
+                                (JsHeap.undefined())
+                                opened
+                                (JsHeap.int index)
+                    if item = tombstone () then
+                        running <- false
+                    elif pairs && not (isObjectLike item) then
+                        JsHeap.call2
+                            (JsHeap.runtimeContextGet Layout.ContextSlot.forofClose)
+                            (JsHeap.undefined())
+                            opened
+                            (JsHeap.bool true)
+                        |> ignore
+                        JsHeap.throwValue (typeError (JsHeap.stringLiteral "Iterator value is not an entry object")) |> ignore
+                    elif direct then
+                        if which = 1L then
+                            mapSet target (pairEntryKey item) (pairEntryValue item) |> ignore
+                        elif which = 2L then
+                            setAdd target item |> ignore
+                        elif which = 3L then
+                            weakMapSet target (pairEntryKey item) (pairEntryValue item) |> ignore
+                        else
+                            weakSetAdd target item |> ignore
                     else
-                        -1L
-                else
-                    -1L
+                        if pairs then
+                            JsHeap.call2Protected adder target (pairEntryKey item) (pairEntryValue item) |> ignore
+                        else
+                            JsHeap.call1Protected adder target item |> ignore
+                        if JsHeap.hasException() then
+                            let error = JsHeap.takeException()
+                            JsHeap.call2
+                                (JsHeap.runtimeContextGet Layout.ContextSlot.forofClose)
+                                (JsHeap.undefined())
+                                opened
+                                (JsHeap.bool true)
+                            |> ignore
+                            JsHeap.throwValue error |> ignore
+                    index <- index + 1L
+                target
 
-        and initMapStorage (target: JsHeap.Value) =
-            JsHeap.hiddenSet target JsHeap.HiddenSlot.mapKeys (JsHeap.newArray 0L) |> ignore
-            JsHeap.hiddenSet target JsHeap.HiddenSlot.mapValues (JsHeap.newArray 0L) |> ignore
-            JsHeap.hiddenSet target JsHeap.HiddenSlot.mapStringIndex (JsHeap.undefined()) |> ignore
-            JsHeap.hiddenSet target JsHeap.HiddenSlot.mapObjectIndex (JsHeap.undefined()) |> ignore
-            setSize target 0L
-            target
-
-        and mapFindIndexLinear (keys: JsHeap.Value) (key: JsHeap.Value) =
-            let len = JsHeap.arrayLength keys
-            let mutable i = 0L
-            let mutable found = -1L
-            while i < len && found < 0L do
-                if sameValueZero (JsHeap.arrayGetIndex keys i) key then
-                    found <- i
-                i <- i + 1L
-            found
-
-        and mapFindIndex (target: JsHeap.Value) (key: JsHeap.Value) =
-            let keys = mapKeysOf target
-            let len = JsHeap.arrayLength keys
-            if isIndexedString key && len >= stringIndexThreshold() then
-                findMapStringIndex target key keys
-            elif isObjectLike key && len >= stringIndexThreshold() then
-                findMapObjectIndex target key keys
-            else
-                mapFindIndexLinear keys key
+        // ---- Map ---------------------------------------------------------------
 
         and mapSet (thisArg: JsHeap.Value) (key: JsHeap.Value) (value: JsHeap.Value) =
-            let keys = mapKeysOf thisArg
-            let values = mapValuesOf thisArg
-            let index = mapFindIndex thisArg key
-            if index >= 0L then
-                JsHeap.arraySet values index value |> ignore
-            else
-                JsHeap.arrayPush keys key |> ignore
-                JsHeap.arrayPush values value |> ignore
-                setMapStringIndex thisArg key (JsHeap.arrayLength keys - 1L) |> ignore
-                setMapObjectIndex thisArg key (JsHeap.arrayLength keys - 1L) |> ignore
-                setSize thisArg (JsHeap.arrayLength keys)
+            collPut
+                thisArg
+                JsHeap.HiddenSlot.mapKeys
+                JsHeap.HiddenSlot.mapValues
+                JsHeap.HiddenSlot.mapStringIndex
+                JsHeap.HiddenSlot.mapObjectIndex
+                key
+                value
+            |> ignore
             thisArg
+
+        and mapFindIndex (thisArg: JsHeap.Value) (key: JsHeap.Value) =
+            collFindIndex
+                thisArg
+                JsHeap.HiddenSlot.mapKeys
+                JsHeap.HiddenSlot.mapStringIndex
+                JsHeap.HiddenSlot.mapObjectIndex
+                key
 
         and mapGet (thisArg: JsHeap.Value) (key: JsHeap.Value) =
             let index = mapFindIndex thisArg key
-            if index >= 0L then JsHeap.arrayGetIndex (mapValuesOf thisArg) index else JsHeap.undefined()
+            if index >= 0L then
+                JsHeap.arrayGetIndex (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mapValues) index
+            else
+                JsHeap.undefined()
 
         and mapHas (thisArg: JsHeap.Value) (key: JsHeap.Value) =
             JsHeap.bool (mapFindIndex thisArg key >= 0L)
 
         and mapDelete (thisArg: JsHeap.Value) (key: JsHeap.Value) =
-            let index = mapFindIndex thisArg key
-            if index >= 0L then
-                let keys = mapKeysOf thisArg
-                let values = mapValuesOf thisArg
-                removeAt keys index |> ignore
-                removeAt values index |> ignore
-                if usable (mapStringIndexTableOf thisArg) then
-                    if JsHeap.arrayLength keys >= stringIndexThreshold() then
-                        rebuildMapStringIndexTable thisArg |> ignore
-                    else
-                        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapStringIndex (JsHeap.undefined()) |> ignore
-                if usable (mapObjectIndexTableOf thisArg) then
-                    if JsHeap.arrayLength keys >= stringIndexThreshold() then
-                        rebuildMapObjectIndexTable thisArg |> ignore
-                    else
-                        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapObjectIndex (JsHeap.undefined()) |> ignore
-                setSize thisArg (JsHeap.arrayLength keys)
-                JsHeap.bool true
-            else
-                JsHeap.bool false
+            JsHeap.bool
+                (collRemove
+                    thisArg
+                    JsHeap.HiddenSlot.mapKeys
+                    JsHeap.HiddenSlot.mapValues
+                    JsHeap.HiddenSlot.mapStringIndex
+                    JsHeap.HiddenSlot.mapObjectIndex
+                    key)
 
         and mapClear (thisArg: JsHeap.Value) =
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapKeys (JsHeap.newArray 0L) |> ignore
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapValues (JsHeap.newArray 0L) |> ignore
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapStringIndex (JsHeap.undefined()) |> ignore
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.mapObjectIndex (JsHeap.undefined()) |> ignore
-            setSize thisArg 0L
-            JsHeap.undefined()
+            collReset
+                thisArg
+                JsHeap.HiddenSlot.mapKeys
+                JsHeap.HiddenSlot.mapValues
+                JsHeap.HiddenSlot.mapStringIndex
+                JsHeap.HiddenSlot.mapObjectIndex
 
-        and addMapEntry (target: JsHeap.Value) (entry: JsHeap.Value) =
-            if usable entry then
-                mapSet
-                    target
-                    (pairEntryKey entry)
-                    (pairEntryValue entry)
-                |> ignore
-            JsHeap.undefined()
-
-        and addMapArrayEntries (target: JsHeap.Value) (entries: JsHeap.Value) =
-            let len = JsHeap.arrayLength entries
-            let mutable i = 0L
-            while i < len do
-                addMapEntry target (JsHeap.arrayGetIndex entries i) |> ignore
-                i <- i + 1L
-            JsHeap.undefined()
-
-        and addMapIteratorEntries (target: JsHeap.Value) (iterable: JsHeap.Value) =
-            let iteratorFn = JsHeap.get iterable (JsHeap.nameLiteral "@@1")
-            let iterator = if isFunction iteratorFn then JsHeap.call0 iteratorFn iterable else iterable
-            let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
-            if isFunction nextFn then
-                let mutable done_ = false
-                while not done_ do
-                    let step = JsHeap.call0 nextFn iterator
-                    if truthy (JsHeap.get step (JsHeap.nameLiteral "done")) then
-                        done_ <- true
-                    else
-                        addMapEntry target (JsHeap.get step (JsHeap.nameLiteral "value")) |> ignore
-            JsHeap.undefined()
+        and mapSizeGetter (thisArg: JsHeap.Value) =
+            JsHeap.int (collSize thisArg JsHeap.HiddenSlot.mapKeys)
 
         and mapCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
-            initMapStorage thisArg |> ignore
+            mapClear thisArg |> ignore
             if usable init then
-                if isArray init then
-                    addMapArrayEntries thisArg init |> ignore
-                else
-                    addMapIteratorEntries thisArg init |> ignore
+                fillFromIterable
+                    thisArg
+                    init
+                    (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "set"))
+                    (intrinsic JsHeap.IteratorIntrinsic.mapSet)
+                    1L
+                |> ignore
             thisArg
 
         and mapForEach (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
-            if isFunction callback then
-                let keys = mapKeysOf thisArg
-                let values = mapValuesOf thisArg
-                let len = JsHeap.arrayLength keys
-                let mutable i = 0L
-                while i < len do
-                    JsHeap.call3
-                        callback
-                        callbackThis
-                        (JsHeap.arrayGetIndex values i)
-                        (JsHeap.arrayGetIndex keys i)
-                        thisArg
-                    |> ignore
-                    i <- i + 1L
-            JsHeap.undefined()
-
-        and mapEntriesNext (thisArg: JsHeap.Value) =
-            let source = iteratorSourceOf thisArg
-            let index = iteratorIndexOf thisArg
-            let keys = mapKeysOf source
-            let values = mapValuesOf source
-            let len = JsHeap.arrayLength keys
-            if index < len then
-                let pair = makePair (JsHeap.arrayGetIndex keys index) (JsHeap.arrayGetIndex values index)
-                setIteratorIndex thisArg (index + 1L)
-                iteratorResult pair false
+            if not (isFunction callback) then
+                throwNotCallable ()
             else
-                iteratorResult (JsHeap.undefined()) true
+                let cursor = collCursor thisArg (JsHeap.null_()) 13L
+                let mutable running = true
+                while running do
+                    let index = collAdvance cursor
+                    if index < 0L then
+                        running <- false
+                    else
+                        JsHeap.call3
+                            callback
+                            callbackThis
+                            (JsHeap.arrayGetIndex (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mapValues) index)
+                            (JsHeap.arrayGetIndex (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.mapKeys) index)
+                            thisArg
+                        |> ignore
+                JsHeap.undefined()
 
-        and mapEntries (thisArg: JsHeap.Value) =
-            initIterator
+        and mapIterator (thisArg: JsHeap.Value) (iterationKind: int64) =
+            collCursor
                 thisArg
-                (JsHeap.functionValue mapEntriesNext (JsHeap.nameLiteral "Map.entries.next"))
-
-        and mapKeysNext (thisArg: JsHeap.Value) =
-            let source = iteratorSourceOf thisArg
-            let index = iteratorIndexOf thisArg
-            let keys = mapKeysOf source
-            let len = JsHeap.arrayLength keys
-            if index < len then
-                let value = JsHeap.arrayGetIndex keys index
-                setIteratorIndex thisArg (index + 1L)
-                iteratorResult value false
-            else
-                iteratorResult (JsHeap.undefined()) true
+                (intrinsic JsHeap.IteratorIntrinsic.mapIteratorPrototype)
+                iterationKind
 
         and mapKeys (thisArg: JsHeap.Value) =
-            initIterator
-                thisArg
-                (JsHeap.functionValue mapKeysNext (JsHeap.nameLiteral "Map.keys.next"))
-
-        and mapValuesNext (thisArg: JsHeap.Value) =
-            let source = iteratorSourceOf thisArg
-            let index = iteratorIndexOf thisArg
-            let values = mapValuesOf source
-            let len = JsHeap.arrayLength values
-            if index < len then
-                let value = JsHeap.arrayGetIndex values index
-                setIteratorIndex thisArg (index + 1L)
-                iteratorResult value false
-            else
-                iteratorResult (JsHeap.undefined()) true
+            mapIterator thisArg 11L
 
         and mapValues (thisArg: JsHeap.Value) =
-            initIterator
-                thisArg
-                (JsHeap.functionValue mapValuesNext (JsHeap.nameLiteral "Map.values.next"))
+            mapIterator thisArg 12L
 
-        and setItemsOf (set: JsHeap.Value) =
-            let items = JsHeap.hiddenGet set JsHeap.HiddenSlot.setItems
-            if usable items then items else JsHeap.newArray 0L
+        /// Map.prototype.entries, which is also Map.prototype[Symbol.iterator].
+        and mapEntries (thisArg: JsHeap.Value) =
+            mapIterator thisArg 13L
 
-        and setStringIndexTableOf (set: JsHeap.Value) =
-            JsHeap.hiddenGet set JsHeap.HiddenSlot.setStringIndex
-
-        and setObjectIndexTableOf (set: JsHeap.Value) =
-            JsHeap.hiddenGet set JsHeap.HiddenSlot.setObjectIndex
-
-        and ensureSetStringIndexTable (set: JsHeap.Value) =
-            let table = JsHeap.hiddenGet set JsHeap.HiddenSlot.setStringIndex
-            if usable table then
-                table
+        /// One step of a Map iterator of a known kind: the next value, or the
+        /// tombstone (which is the done sentinel of the iteration protocol).
+        and mapIteratorAdvance (cursor: JsHeap.Value) (iterationKind: int64) =
+            let source = JsHeap.hiddenGet cursor JsHeap.HiddenSlot.iteratorSource
+            let index = collAdvance cursor
+            if index < 0L then
+                tombstone ()
+            elif iterationKind = 11L then
+                JsHeap.arrayGetIndex (JsHeap.hiddenGet source JsHeap.HiddenSlot.mapKeys) index
+            elif iterationKind = 12L then
+                JsHeap.arrayGetIndex (JsHeap.hiddenGet source JsHeap.HiddenSlot.mapValues) index
             else
-                let created = newStringIndexTable()
-                let items = setItemsOf set
-                let len = JsHeap.arrayLength items
-                let mutable i = 0L
-                while i < len do
-                    let value = JsHeap.arrayGetIndex items i
-                    if isIndexedString value then
-                        JsHeap.internalSetByValue created value (JsHeap.int (i + 1L)) |> ignore
-                    i <- i + 1L
-                JsHeap.hiddenSet set JsHeap.HiddenSlot.setStringIndex created |> ignore
-                created
+                makePair
+                    (JsHeap.arrayGetIndex (JsHeap.hiddenGet source JsHeap.HiddenSlot.mapKeys) index)
+                    (JsHeap.arrayGetIndex (JsHeap.hiddenGet source JsHeap.HiddenSlot.mapValues) index)
 
-        and rebuildSetStringIndexTable (set: JsHeap.Value) =
-            let table = newStringIndexTable()
-            let items = setItemsOf set
-            let len = JsHeap.arrayLength items
-            let mutable i = 0L
-            while i < len do
-                let value = JsHeap.arrayGetIndex items i
-                if isIndexedString value then
-                    JsHeap.internalSetByValue table value (JsHeap.int (i + 1L)) |> ignore
-                i <- i + 1L
-            JsHeap.hiddenSet set JsHeap.HiddenSlot.setStringIndex table |> ignore
-            table
-
-        and ensureSetObjectIndexTable (set: JsHeap.Value) =
-            let table = JsHeap.hiddenGet set JsHeap.HiddenSlot.setObjectIndex
-            if usable table then
-                table
+        /// %MapIteratorPrototype%.next, shared by the three kinds.
+        and mapIteratorNext (thisArg: JsHeap.Value) =
+            let iterationKind = cursorKind thisArg
+            if iterationKind < 11L || iterationKind > 13L then
+                throwIncompatibleReceiver ()
             else
-                let created = newStringIndexTable()
-                let items = setItemsOf set
-                let len = JsHeap.arrayLength items
-                let mutable i = 0L
-                while i < len do
-                    let value = JsHeap.arrayGetIndex items i
-                    if isObjectLike value then
-                        JsHeap.internalSetByValue created (weakCollectionObjectKey value) (JsHeap.int (i + 1L)) |> ignore
-                    i <- i + 1L
-                JsHeap.hiddenSet set JsHeap.HiddenSlot.setObjectIndex created |> ignore
-                created
+                let value = mapIteratorAdvance thisArg iterationKind
+                if value = tombstone () then iteratorResult (JsHeap.undefined()) true
+                else iteratorResult value false
 
-        and rebuildSetObjectIndexTable (set: JsHeap.Value) =
-            let table = newStringIndexTable()
-            let items = setItemsOf set
-            let len = JsHeap.arrayLength items
-            let mutable i = 0L
-            while i < len do
-                let value = JsHeap.arrayGetIndex items i
-                if isObjectLike value then
-                    JsHeap.internalSetByValue table (weakCollectionObjectKey value) (JsHeap.int (i + 1L)) |> ignore
-                i <- i + 1L
-            JsHeap.hiddenSet set JsHeap.HiddenSlot.setObjectIndex table |> ignore
-            table
+        /// Internal step for the iteration protocol (IteratorIntrinsic.mapIteratorStep);
+        /// the caller has checked that `this` is a Map iterator.
+        and mapIteratorStep (thisArg: JsHeap.Value) =
+            mapIteratorAdvance thisArg (cursorKind thisArg)
 
-        and setSetStringIndex (set: JsHeap.Value) (value: JsHeap.Value) (index: int64) =
-            if isIndexedString value then
-                let items = setItemsOf set
-                if JsHeap.arrayLength items >= stringIndexThreshold() then
-                    let table = ensureSetStringIndexTable set
-                    JsHeap.internalSetByValue table value (JsHeap.int (index + 1L)) |> ignore
-            JsHeap.undefined()
-
-        and setSetObjectIndex (set: JsHeap.Value) (value: JsHeap.Value) (index: int64) =
-            if isObjectLike value then
-                let items = setItemsOf set
-                if JsHeap.arrayLength items >= stringIndexThreshold() then
-                    let table = ensureSetObjectIndexTable set
-                    JsHeap.internalSetByValue table (weakCollectionObjectKey value) (JsHeap.int (index + 1L)) |> ignore
-            JsHeap.undefined()
-
-        and findSetStringIndex (set: JsHeap.Value) (value: JsHeap.Value) (items: JsHeap.Value) =
-            if not (isIndexedString value) then
-                -1L
-            else
-                let table = ensureSetStringIndexTable set
-                let indexValue = JsHeap.internalGetByValue table value
-                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
-                    let index = JsHeap.intValue indexValue - 1L
-                    if index >= 0L && index < JsHeap.arrayLength items && sameValueZero (JsHeap.arrayGetIndex items index) value then
-                        index
-                    else
-                        -1L
-                else
-                    -1L
-
-        and findSetObjectIndex (set: JsHeap.Value) (value: JsHeap.Value) (items: JsHeap.Value) =
-            if not (isObjectLike value) then
-                -1L
-            else
-                let table = ensureSetObjectIndexTable set
-                let indexValue = JsHeap.internalGetByValue table (weakCollectionObjectKey value)
-                if JsHeap.kind indexValue = JsHeap.ValueKind.number then
-                    let index = JsHeap.intValue indexValue - 1L
-                    if index >= 0L && index < JsHeap.arrayLength items && truthy (JsHeap.strictEquals (JsHeap.arrayGetIndex items index) value) then
-                        index
-                    else
-                        -1L
-                else
-                    -1L
-
-        and initSetStorage (target: JsHeap.Value) =
-            JsHeap.hiddenSet target JsHeap.HiddenSlot.setItems (JsHeap.newArray 0L) |> ignore
-            JsHeap.hiddenSet target JsHeap.HiddenSlot.setStringIndex (JsHeap.undefined()) |> ignore
-            JsHeap.hiddenSet target JsHeap.HiddenSlot.setObjectIndex (JsHeap.undefined()) |> ignore
-            setSize target 0L
-            target
-
-        and setFindIndexLinear (items: JsHeap.Value) (value: JsHeap.Value) =
-            let len = JsHeap.arrayLength items
-            let mutable i = 0L
-            let mutable found = -1L
-            while i < len && found < 0L do
-                if sameValueZero (JsHeap.arrayGetIndex items i) value then
-                    found <- i
-                i <- i + 1L
-            found
-
-        and setFindIndex (target: JsHeap.Value) (value: JsHeap.Value) =
-            let items = setItemsOf target
-            let len = JsHeap.arrayLength items
-            if isIndexedString value && len >= stringIndexThreshold() then
-                findSetStringIndex target value items
-            elif isObjectLike value && len >= stringIndexThreshold() then
-                findSetObjectIndex target value items
-            else
-                setFindIndexLinear items value
+        // ---- Set ---------------------------------------------------------------
 
         and setAdd (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            if setFindIndex thisArg value < 0L then
-                let items = setItemsOf thisArg
-                JsHeap.arrayPush items value |> ignore
-                setSetStringIndex thisArg value (JsHeap.arrayLength items - 1L) |> ignore
-                setSetObjectIndex thisArg value (JsHeap.arrayLength items - 1L) |> ignore
-                setSize thisArg (JsHeap.arrayLength items)
+            collPut
+                thisArg
+                JsHeap.HiddenSlot.setItems
+                0L
+                JsHeap.HiddenSlot.setStringIndex
+                JsHeap.HiddenSlot.setObjectIndex
+                value
+                value
+            |> ignore
             thisArg
 
         and setHas (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            JsHeap.bool (setFindIndex thisArg value >= 0L)
+            JsHeap.bool
+                (collFindIndex
+                    thisArg
+                    JsHeap.HiddenSlot.setItems
+                    JsHeap.HiddenSlot.setStringIndex
+                    JsHeap.HiddenSlot.setObjectIndex
+                    value
+                 >= 0L)
 
         and setDelete (thisArg: JsHeap.Value) (value: JsHeap.Value) =
-            let index = setFindIndex thisArg value
-            if index >= 0L then
-                let items = setItemsOf thisArg
-                removeAt items index |> ignore
-                if usable (setStringIndexTableOf thisArg) then
-                    if JsHeap.arrayLength items >= stringIndexThreshold() then
-                        rebuildSetStringIndexTable thisArg |> ignore
-                    else
-                        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setStringIndex (JsHeap.undefined()) |> ignore
-                if usable (setObjectIndexTableOf thisArg) then
-                    if JsHeap.arrayLength items >= stringIndexThreshold() then
-                        rebuildSetObjectIndexTable thisArg |> ignore
-                    else
-                        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setObjectIndex (JsHeap.undefined()) |> ignore
-                setSize thisArg (JsHeap.arrayLength items)
-                JsHeap.bool true
-            else
-                JsHeap.bool false
+            JsHeap.bool
+                (collRemove
+                    thisArg
+                    JsHeap.HiddenSlot.setItems
+                    0L
+                    JsHeap.HiddenSlot.setStringIndex
+                    JsHeap.HiddenSlot.setObjectIndex
+                    value)
 
         and setClear (thisArg: JsHeap.Value) =
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setItems (JsHeap.newArray 0L) |> ignore
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setStringIndex (JsHeap.undefined()) |> ignore
-            JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.setObjectIndex (JsHeap.undefined()) |> ignore
-            setSize thisArg 0L
-            JsHeap.undefined()
+            collReset
+                thisArg
+                JsHeap.HiddenSlot.setItems
+                0L
+                JsHeap.HiddenSlot.setStringIndex
+                JsHeap.HiddenSlot.setObjectIndex
 
-        and addSetArrayValues (target: JsHeap.Value) (values: JsHeap.Value) =
-            let len = JsHeap.arrayLength values
-            let mutable i = 0L
-            while i < len do
-                setAdd target (JsHeap.arrayGetIndex values i) |> ignore
-                i <- i + 1L
-            JsHeap.undefined()
-
-        and addSetIteratorValues (target: JsHeap.Value) (iterable: JsHeap.Value) =
-            let iteratorFn = JsHeap.get iterable (JsHeap.nameLiteral "@@1")
-            let iterator = if isFunction iteratorFn then JsHeap.call0 iteratorFn iterable else iterable
-            let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
-            if isFunction nextFn then
-                let mutable done_ = false
-                while not done_ do
-                    let step = JsHeap.call0 nextFn iterator
-                    if truthy (JsHeap.get step (JsHeap.nameLiteral "done")) then
-                        done_ <- true
-                    else
-                        setAdd target (JsHeap.get step (JsHeap.nameLiteral "value")) |> ignore
-            JsHeap.undefined()
+        and setSizeGetter (thisArg: JsHeap.Value) =
+            JsHeap.int (collSize thisArg JsHeap.HiddenSlot.setItems)
 
         and setCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
-            initSetStorage thisArg |> ignore
+            setClear thisArg |> ignore
             if usable init then
-                if isArray init then
-                    addSetArrayValues thisArg init |> ignore
-                else
-                    addSetIteratorValues thisArg init |> ignore
+                fillFromIterable
+                    thisArg
+                    init
+                    (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "add"))
+                    (intrinsic JsHeap.IteratorIntrinsic.setAdd)
+                    2L
+                |> ignore
             thisArg
 
         and setForEach (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
-            if isFunction callback then
-                let items = setItemsOf thisArg
-                let len = JsHeap.arrayLength items
-                let mutable i = 0L
-                while i < len do
-                    let value = JsHeap.arrayGetIndex items i
-                    JsHeap.call3 callback callbackThis value value thisArg |> ignore
-                    i <- i + 1L
-            JsHeap.undefined()
-
-        and setValuesNext (thisArg: JsHeap.Value) =
-            let source = iteratorSourceOf thisArg
-            let index = iteratorIndexOf thisArg
-            let items = setItemsOf source
-            let len = JsHeap.arrayLength items
-            if index < len then
-                let value = JsHeap.arrayGetIndex items index
-                setIteratorIndex thisArg (index + 1L)
-                iteratorResult value false
+            if not (isFunction callback) then
+                throwNotCallable ()
             else
-                iteratorResult (JsHeap.undefined()) true
+                let cursor = collCursor thisArg (JsHeap.null_()) 22L
+                let mutable running = true
+                while running do
+                    let index = collAdvance cursor
+                    if index < 0L then
+                        running <- false
+                    else
+                        let value = JsHeap.arrayGetIndex (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.setItems) index
+                        JsHeap.call3 callback callbackThis value value thisArg |> ignore
+                JsHeap.undefined()
 
-        and setValues (thisArg: JsHeap.Value) =
-            initIterator
+        and setIterator (thisArg: JsHeap.Value) (iterationKind: int64) =
+            collCursor
                 thisArg
-                (JsHeap.functionValue setValuesNext (JsHeap.nameLiteral "Set.values.next"))
+                (intrinsic JsHeap.IteratorIntrinsic.setIteratorPrototype)
+                iterationKind
 
-        and setEntriesNext (thisArg: JsHeap.Value) =
-            let source = iteratorSourceOf thisArg
-            let index = iteratorIndexOf thisArg
-            let items = setItemsOf source
-            let len = JsHeap.arrayLength items
-            if index < len then
-                let value = JsHeap.arrayGetIndex items index
-                setIteratorIndex thisArg (index + 1L)
-                iteratorResult (makePair value value) false
-            else
-                iteratorResult (JsHeap.undefined()) true
+        /// Set.prototype.values: also `keys` and Set.prototype[Symbol.iterator].
+        and setValues (thisArg: JsHeap.Value) =
+            setIterator thisArg 22L
 
         and setEntries (thisArg: JsHeap.Value) =
-            initIterator
-                thisArg
-                (JsHeap.functionValue setEntriesNext (JsHeap.nameLiteral "Set.entries.next"))
+            setIterator thisArg 23L
+
+        and setIteratorAdvance (cursor: JsHeap.Value) (iterationKind: int64) =
+            let source = JsHeap.hiddenGet cursor JsHeap.HiddenSlot.iteratorSource
+            let index = collAdvance cursor
+            if index < 0L then
+                tombstone ()
+            else
+                let value = JsHeap.arrayGetIndex (JsHeap.hiddenGet source JsHeap.HiddenSlot.setItems) index
+                if iterationKind = 22L then value else makePair value value
+
+        /// %SetIteratorPrototype%.next, shared by the two kinds.
+        and setIteratorNext (thisArg: JsHeap.Value) =
+            let iterationKind = cursorKind thisArg
+            if iterationKind < 22L || iterationKind > 23L then
+                throwIncompatibleReceiver ()
+            else
+                let value = setIteratorAdvance thisArg iterationKind
+                if value = tombstone () then iteratorResult (JsHeap.undefined()) true
+                else iteratorResult value false
+
+        /// Internal step for the iteration protocol (IteratorIntrinsic.setIteratorStep).
+        and setIteratorStep (thisArg: JsHeap.Value) =
+            setIteratorAdvance thisArg (cursorKind thisArg)
 
         and weakMapKeysOf (map: JsHeap.Value) =
             let keys = JsHeap.hiddenGet map JsHeap.HiddenSlot.weakMapKeys
@@ -879,44 +891,16 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.bool false
 
-        and addWeakMapEntry (target: JsHeap.Value) (entry: JsHeap.Value) =
-            if usable entry then
-                weakMapSet
-                    target
-                    (pairEntryKey entry)
-                    (pairEntryValue entry)
-                |> ignore
-            JsHeap.undefined()
-
-        and addWeakMapArrayEntries (target: JsHeap.Value) (entries: JsHeap.Value) =
-            let len = JsHeap.arrayLength entries
-            let mutable i = 0L
-            while i < len do
-                addWeakMapEntry target (JsHeap.arrayGetIndex entries i) |> ignore
-                i <- i + 1L
-            JsHeap.undefined()
-
-        and addWeakMapIteratorEntries (target: JsHeap.Value) (iterable: JsHeap.Value) =
-            let iteratorFn = JsHeap.get iterable (JsHeap.nameLiteral "@@1")
-            let iterator = if isFunction iteratorFn then JsHeap.call0 iteratorFn iterable else iterable
-            let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
-            if isFunction nextFn then
-                let mutable done_ = false
-                while not done_ do
-                    let step = JsHeap.call0 nextFn iterator
-                    if truthy (JsHeap.get step (JsHeap.nameLiteral "done")) then
-                        done_ <- true
-                    else
-                        addWeakMapEntry target (JsHeap.get step (JsHeap.nameLiteral "value")) |> ignore
-            JsHeap.undefined()
-
         and weakMapCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
             initWeakMapStorage thisArg |> ignore
             if usable init then
-                if isArray init then
-                    addWeakMapArrayEntries thisArg init |> ignore
-                else
-                    addWeakMapIteratorEntries thisArg init |> ignore
+                fillFromIterable
+                    thisArg
+                    init
+                    (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "set"))
+                    (intrinsic JsHeap.IteratorIntrinsic.weakMapSet)
+                    3L
+                |> ignore
             thisArg
 
         and weakSetItemsOf (set: JsHeap.Value) =
@@ -954,36 +938,23 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             else
                 JsHeap.bool false
 
-        and addWeakSetArrayValues (target: JsHeap.Value) (values: JsHeap.Value) =
-            let len = JsHeap.arrayLength values
-            let mutable i = 0L
-            while i < len do
-                weakSetAdd target (JsHeap.arrayGetIndex values i) |> ignore
-                i <- i + 1L
-            JsHeap.undefined()
-
-        and addWeakSetIteratorValues (target: JsHeap.Value) (iterable: JsHeap.Value) =
-            let iteratorFn = JsHeap.get iterable (JsHeap.nameLiteral "@@1")
-            let iterator = if isFunction iteratorFn then JsHeap.call0 iteratorFn iterable else iterable
-            let nextFn = JsHeap.get iterator (JsHeap.nameLiteral "next")
-            if isFunction nextFn then
-                let mutable done_ = false
-                while not done_ do
-                    let step = JsHeap.call0 nextFn iterator
-                    if truthy (JsHeap.get step (JsHeap.nameLiteral "done")) then
-                        done_ <- true
-                    else
-                        weakSetAdd target (JsHeap.get step (JsHeap.nameLiteral "value")) |> ignore
-            JsHeap.undefined()
-
         and weakSetCtor (thisArg: JsHeap.Value) (init: JsHeap.Value) =
             initWeakSetStorage thisArg |> ignore
             if usable init then
-                if isArray init then
-                    addWeakSetArrayValues thisArg init |> ignore
-                else
-                    addWeakSetIteratorValues thisArg init |> ignore
+                fillFromIterable
+                    thisArg
+                    init
+                    (JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "add"))
+                    (intrinsic JsHeap.IteratorIntrinsic.weakSetAdd)
+                    4L
+                |> ignore
             thisArg
+
+        // The tombstone must exist before the first collection is used; the
+        // iteration protocol module (installed later) keeps the one it finds.
+        if JsHeap.kind (tombstone ()) <> JsHeap.ValueKind.object then
+            JsHeap.runtimeContextSet Layout.ContextSlot.forofDone (JsHeap.newObject()) |> ignore
+        let intrinsics = iteratorIntrinsics ()
 
         let mapClass =
             JsClass.defineNamedClass<MapBrand, _>
@@ -1000,12 +971,44 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "Map.prototype.delete") mapDelete
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "clear") (JsHeap.nameLiteral "Map.prototype.clear") mapClear
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "forEach") (JsHeap.nameLiteral "Map.prototype.forEach") mapForEach
-        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "entries") (JsHeap.nameLiteral "Map.prototype.entries") mapEntries
-        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "Map.prototype.keys") mapKeys
-        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "values") (JsHeap.nameLiteral "Map.prototype.values") mapValues
-        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "@@1") (JsHeap.nameLiteral "Map.prototype.@@iterator") mapEntries
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "keys") mapKeys
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "values") (JsHeap.nameLiteral "values") mapValues
         |> JsClass.prototypeValue
         |> ignore
+
+        // `entries` and @@iterator are one function object; `size` is an accessor on
+        // the prototype, never an own property of an instance.
+        let mapProto = JsClass.prototypeValue (JsClass.classPrototype mapClass)
+        let mapEntriesFn = JsHeap.functionValue mapEntries (JsHeap.nameLiteral "entries")
+        JsObjectDef.ofValue<MapBrand> mapProto
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "entries") mapEntriesFn true false true
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@1") mapEntriesFn true false true
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Map") false false true
+        |> JsObjectDef.defineAccessor
+            (JsHeap.nameLiteral "size")
+            (JsHeap.functionValue mapSizeGetter (JsHeap.nameLiteral "get size"))
+            (JsHeap.undefined())
+            false
+            true
+        |> JsObjectDef.value
+        |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.mapSet (JsHeap.get mapProto (JsHeap.nameLiteral "set")) |> ignore
+
+        // %MapIteratorPrototype%: own `next` and @@toStringTag, inheriting @@iterator.
+        let mapIteratorProto = JsHeap.newObjectWithPrototype (iteratorPrototype ())
+        let mapIteratorNextFn = JsHeap.functionValue mapIteratorNext (JsHeap.nameLiteral "next")
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.mapIteratorNext mapIteratorNextFn |> ignore
+        JsHeap.arraySet
+            intrinsics
+            JsHeap.IteratorIntrinsic.mapIteratorStep
+            (JsHeap.functionValue mapIteratorStep (JsHeap.nameLiteral "mapIteratorStep"))
+        |> ignore
+        JsObjectDef.ofValue<MapIteratorPrototypeBrand> mapIteratorProto
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "next") mapIteratorNextFn true false true
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Map Iterator") false false true
+        |> JsObjectDef.value
+        |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.mapIteratorPrototype mapIteratorProto |> ignore
 
         let setClass =
             JsClass.defineNamedClass<SetBrand, _>
@@ -1021,12 +1024,43 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "Set.prototype.delete") setDelete
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "clear") (JsHeap.nameLiteral "Set.prototype.clear") setClear
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "forEach") (JsHeap.nameLiteral "Set.prototype.forEach") setForEach
-        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "values") (JsHeap.nameLiteral "Set.prototype.values") setValues
-        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "keys") (JsHeap.nameLiteral "Set.prototype.keys") setValues
-        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "entries") (JsHeap.nameLiteral "Set.prototype.entries") setEntries
-        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "@@1") (JsHeap.nameLiteral "Set.prototype.@@iterator") setValues
+        |> JsClass.defineNamedMethod (JsHeap.nameLiteral "entries") (JsHeap.nameLiteral "entries") setEntries
         |> JsClass.prototypeValue
         |> ignore
+
+        // `values`, `keys` and @@iterator are one function object.
+        let setProto = JsClass.prototypeValue (JsClass.classPrototype setClass)
+        let setValuesFn = JsHeap.functionValue setValues (JsHeap.nameLiteral "values")
+        JsObjectDef.ofValue<SetBrand> setProto
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "values") setValuesFn true false true
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "keys") setValuesFn true false true
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@1") setValuesFn true false true
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Set") false false true
+        |> JsObjectDef.defineAccessor
+            (JsHeap.nameLiteral "size")
+            (JsHeap.functionValue setSizeGetter (JsHeap.nameLiteral "get size"))
+            (JsHeap.undefined())
+            false
+            true
+        |> JsObjectDef.value
+        |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.setAdd (JsHeap.get setProto (JsHeap.nameLiteral "add")) |> ignore
+
+        // %SetIteratorPrototype%
+        let setIteratorProto = JsHeap.newObjectWithPrototype (iteratorPrototype ())
+        let setIteratorNextFn = JsHeap.functionValue setIteratorNext (JsHeap.nameLiteral "next")
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.setIteratorNext setIteratorNextFn |> ignore
+        JsHeap.arraySet
+            intrinsics
+            JsHeap.IteratorIntrinsic.setIteratorStep
+            (JsHeap.functionValue setIteratorStep (JsHeap.nameLiteral "setIteratorStep"))
+        |> ignore
+        JsObjectDef.ofValue<SetIteratorPrototypeBrand> setIteratorProto
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "next") setIteratorNextFn true false true
+        |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Set Iterator") false false true
+        |> JsObjectDef.value
+        |> ignore
+        JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.setIteratorPrototype setIteratorProto |> ignore
 
         let weakMapClass =
             JsClass.defineNamedClass<WeakMapBrand, _>
@@ -1043,6 +1077,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "WeakMap.prototype.delete") weakMapDelete
         |> JsClass.prototypeValue
         |> ignore
+        JsHeap.arraySet
+            intrinsics
+            JsHeap.IteratorIntrinsic.weakMapSet
+            (JsHeap.get (JsClass.prototypeValue (JsClass.classPrototype weakMapClass)) (JsHeap.nameLiteral "set"))
+        |> ignore
 
         let weakSetClass =
             JsClass.defineNamedClass<WeakSetBrand, _>
@@ -1057,6 +1096,11 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "has") (JsHeap.nameLiteral "WeakSet.prototype.has") weakSetHas
         |> JsClass.defineNamedMethod (JsHeap.nameLiteral "delete") (JsHeap.nameLiteral "WeakSet.prototype.delete") weakSetDelete
         |> JsClass.prototypeValue
+        |> ignore
+        JsHeap.arraySet
+            intrinsics
+            JsHeap.IteratorIntrinsic.weakSetAdd
+            (JsHeap.get (JsClass.prototypeValue (JsClass.classPrototype weakSetClass)) (JsHeap.nameLiteral "add"))
         |> ignore
 
         publish (JsHeap.nameLiteral "Map") (JsClass.classConstructor mapClass) |> ignore

@@ -477,6 +477,8 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.EBool b -> JIR.ELiteral(JIR.LBool b)
     | AST.ENull -> JIR.ELiteral JIR.LNull
     | AST.EUndefined -> JIR.ELiteral JIR.LUndefined
+    // `[a, , b]`: an elided element of an array literal is a hole.
+    | elided when AST.Elision.isElision elided -> JIR.ELiteral JIR.LHole
     | AST.EThis ->
         match scope.InArrow, scope.ThisAlias with
         | true, Some alias -> JIR.EVar alias
@@ -488,9 +490,9 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.EUnary(AST.Neg, AST.ENumber n) -> JIR.ELiteral(JIR.LNumber -n)
     | AST.EUnary(AST.Pos, AST.ENumber n) -> JIR.ELiteral(JIR.LNumber n)
     | AST.EUnary(AST.PreInc, inner) ->
-        lowerAssign scope inner (AST.EBinary(AST.BinOp.Add, lhsReadForCompound inner, AST.ENumber 1.0))
+        lowerCompoundAssign scope inner AST.BinOp.Add (AST.ENumber 1.0)
     | AST.EUnary(AST.PreDec, inner) ->
-        lowerAssign scope inner (AST.EBinary(AST.BinOp.Sub, lhsReadForCompound inner, AST.ENumber 1.0))
+        lowerCompoundAssign scope inner AST.BinOp.Sub (AST.ENumber 1.0)
     | AST.EUnary((AST.PostInc | AST.PostDec) as op, inner) ->
         lowerPostUpdate scope op inner
     | AST.EUnary(AST.Delete, AST.EProperty(obj, name)) ->
@@ -613,7 +615,7 @@ let rec private lowerExpr (scope: LowerScope) (expr: AST.Expr) : JIR.Expr =
     | AST.EAssign(lhs, rhs) ->
         lowerAssign scope lhs rhs
     | AST.ECompoundAssign(op, lhs, rhs) ->
-        lowerAssign scope lhs (AST.EBinary(compoundToBinary op, lhsReadForCompound lhs, rhs))
+        lowerCompoundAssign scope lhs (compoundToBinary op) rhs
     | AST.ETernary(cond, thn, els) ->
         JIR.EConditional(lowerExpr scope cond, lowerExpr scope thn, lowerExpr scope els)
     | AST.EFunction(name, parameters, body) ->
@@ -752,6 +754,34 @@ and private lowerAssign (scope: LowerScope) (lhs: AST.Expr) (rhs: AST.Expr) : JI
     | AST.EIndex(obj, key) -> JIR.EWrite(lowerExpr scope obj, JIR.Computed(lowerExpr scope key), lowerExpr scope rhs, true)
     | _ -> unsupported "unsupported assignment lhs: %A" lhs
 
+/// `lhs op= rhs` (and `++lhs` / `--lhs`): the base object and the key of a member
+/// target are evaluated ONCE, then the old value is read, then `rhs` is evaluated,
+/// then the result is written.
+and private lowerCompoundAssign (scope: LowerScope) (lhs: AST.Expr) (op: AST.BinOp) (rhs: AST.Expr) : JIR.Expr =
+    match lhs with
+    | AST.EProperty(obj, name) ->
+        let objVar = JIR.EVar(freshSyntheticVar scope "compoundObj")
+        JIR.ESequence [
+            JIR.EAssign(objVar, lowerExpr scope obj)
+            JIR.EWrite(objVar, JIR.Named name, JIR.EBinary(op, JIR.ERead(objVar, JIR.Named name, false), lowerExpr scope rhs), true)
+        ]
+    | AST.EIndex(obj, AST.EPrivateSymbol id) ->
+        let objVar = JIR.EVar(freshSyntheticVar scope "compoundObj")
+        JIR.ESequence [
+            JIR.EAssign(objVar, lowerExpr scope obj)
+            JIR.EWrite(objVar, JIR.Private id, JIR.EBinary(op, JIR.ERead(objVar, JIR.Private id, false), lowerExpr scope rhs), true)
+        ]
+    | AST.EIndex(obj, key) ->
+        let objVar = JIR.EVar(freshSyntheticVar scope "compoundObj")
+        let keyVar = JIR.EVar(freshSyntheticVar scope "compoundKey")
+        JIR.ESequence [
+            JIR.EAssign(objVar, lowerExpr scope obj)
+            JIR.EAssign(keyVar, lowerExpr scope key)
+            JIR.EWrite(objVar, JIR.Computed keyVar, JIR.EBinary(op, JIR.ERead(objVar, JIR.Computed keyVar, false), lowerExpr scope rhs), true)
+        ]
+    | _ ->
+        lowerAssign scope lhs (AST.EBinary(op, lhsReadForCompound lhs, rhs))
+
 and private lowerPostUpdate (scope: LowerScope) (op: AST.UnaryOp) (inner: AST.Expr) : JIR.Expr =
     let oldName = freshSyntheticVar scope "postUpdateOld"
     let oldVar = JIR.EVar oldName
@@ -837,6 +867,8 @@ and private lowerTemplateLiteral (scope: LowerScope) (strings: string list) (exp
 and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBinding parameters body : JIR.FuncDef =
     // Pre-order: a function is numbered before the functions nested inside it.
     let funcId = freshFuncId()
+    let prologueLength = AST.FunctionInfo.parameterPrologueLength body
+    let (formalLength, sourceId, sourceStart, sourceEnd, body) = AST.FunctionInfo.extract body
     let positional, rest = splitParameters parameters
     let paramNames = parameters |> List.map stripRestPrefix |> Set.ofList
     let functionScopedNames = collectFunctionScopedNamesInBody body
@@ -866,13 +898,23 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
             SyntheticVars = syntheticVars
         }
         |> withLexicalBindings (lexicalNamesInStmtList body)
-    let loweredBody = lowerStmtList bodyScope body
+    // A generator's parameter-binding statements are lowered on their own so that the
+    // number of statements they become is known (FuncDef.PrologueLength).
+    let splitPrologue = kind = JIR.FuncKind.Generator && prologueLength > 0 && prologueLength <= List.length body
+    let loweredPrologue =
+        if splitPrologue then lowerStmtList bodyScope (List.take prologueLength body) else []
+    let loweredRest =
+        if splitPrologue then lowerStmtList bodyScope (List.skip prologueLength body)
+        else lowerStmtList bodyScope body
     let loweredBody =
         match thisAlias with
         | Some alias ->
-            JIR.SVarDecl [{ Name = alias; Kind = JIR.BindingKind.Var; Value = Some JIR.EThis }] :: loweredBody
-        | None -> loweredBody
+            JIR.SVarDecl [{ Name = alias; Kind = JIR.BindingKind.Var; Value = Some JIR.EThis }] :: (loweredPrologue @ loweredRest)
+        | None -> loweredPrologue @ loweredRest
         |> prependSyntheticVarDecls syntheticVars
+    // The declarations put in front (this alias, synthetic temporaries) run with the prologue.
+    let loweredPrologueLength =
+        if splitPrologue then loweredBody.Length - loweredRest.Length else 0
     {
         FuncId = funcId
         Name = name
@@ -882,7 +924,12 @@ and private lowerFuncDef (enclosingScope: LowerScope) kind isArrow name selfBind
         Parameters = positional
         RestParameter = rest
         Body = loweredBody
+        PrologueLength = loweredPrologueLength
         IsStrict = hasUseStrict body
+        FormalLength = (if formalLength >= 0 then formalLength else positional.Length)
+        SourceId = sourceId
+        SourceStart = sourceStart
+        SourceEnd = sourceEnd
     }
 
 /// ES2015 NamedEvaluation: lower an expression that sits in a *binding* position.

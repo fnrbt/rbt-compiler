@@ -13,6 +13,7 @@ module JsObjectDef = Js.QuoteLang.JsObjectDef
 
 type StringPrototypeBrand = StringPrototypeBrand
 type StringConstructorBrand = StringConstructorBrand
+type StringIteratorPrototypeBrand = StringIteratorPrototypeBrand
 
 let prototypeMethodsQuotation : Expr<JsHeap.Value> =
     <@
@@ -253,8 +254,11 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             out
 
+        /// WhiteSpace and LineTerminator code units (what String.prototype.trim strips).
         and isTrimCode (code: int64) =
-            code <= 32L
+            code = 32L || (code >= 9L && code <= 13L) || code = 160L || code = 5760L
+            || (code >= 8192L && code <= 8202L) || code = 8232L || code = 8233L
+            || code = 8239L || code = 8287L || code = 12288L || code = 65279L
 
         and stringTrim (thisArg: JsHeap.Value) =
             let str = stringOf thisArg
@@ -562,6 +566,117 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 let pad = repeatFill fill (target - len)
                 JsHeap.concat str pad
 
+        and typeError (message: JsHeap.Value) =
+            let error =
+                JsHeap.newObjectWithPrototype
+                    (JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            error
+
+        and iteratorIdentity (thisArg: JsHeap.Value) =
+            thisArg
+
+        /// The iteration intrinsics array (JsHeap.IteratorIntrinsic), created with
+        /// %IteratorPrototype% by whichever runtime module runs first.
+        and iteratorIntrinsics () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray JsHeap.IteratorIntrinsic.count
+                let mutable i = 0L
+                while i < JsHeap.IteratorIntrinsic.count do
+                    JsHeap.arraySet created i (JsHeap.undefined()) |> ignore
+                    i <- i + 1L
+                let prototype = JsHeap.newObject()
+                JsHeap.defineOwnData prototype (JsHeap.nameLiteral "@@1")
+                    (JsHeap.functionValue iteratorIdentity (JsHeap.nameLiteral "[Symbol.iterator]")) |> ignore
+                JsHeap.setOwnPropertyFlagsByValue prototype (JsHeap.stringLiteral "@@1") 5L |> ignore
+                JsHeap.arraySet created JsHeap.IteratorIntrinsic.iteratorPrototype prototype |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.iteratorIntrinsics created |> ignore
+                created
+
+        and intrinsic (index: int64) =
+            JsHeap.arrayGetIndex (iteratorIntrinsics ()) index
+
+        and iteratorPrototype () =
+            intrinsic JsHeap.IteratorIntrinsic.iteratorPrototype
+
+        and iteratorResult (value: JsHeap.Value) (done_: bool) =
+            let result = JsHeap.newObject()
+            JsHeap.defineOwnData result (JsHeap.nameLiteral "value") value |> ignore
+            JsHeap.defineOwnData result (JsHeap.nameLiteral "done") (JsHeap.bool done_) |> ignore
+            result
+
+        and iteratorKindOf (iterator: JsHeap.Value) =
+            if JsHeap.kind iterator = JsHeap.ValueKind.object then
+                let kindValue = JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorKind
+                if JsHeap.kind kindValue = JsHeap.ValueKind.number then JsHeap.intValue kindValue else 0L
+            else
+                0L
+
+        /// String.prototype[Symbol.iterator]: a String Iterator over the code points
+        /// of ToString(this).
+        and stringIterator (thisArg: JsHeap.Value) =
+            if not (usable thisArg) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "String.prototype[Symbol.iterator] called on null or undefined"))
+            else
+                let iterator =
+                    JsHeap.newObjectWithPrototype
+                        (intrinsic JsHeap.IteratorIntrinsic.stringIteratorPrototype)
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorSource (stringOf thisArg) |> ignore
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int 0L) |> ignore
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorKind (JsHeap.int 31L) |> ignore
+                iterator
+
+        /// %StringIteratorPrototype%.next: one code point per step (a surrogate pair
+        /// is one element, a lone surrogate is yielded alone).
+        and stringIteratorNext (thisArg: JsHeap.Value) =
+            if iteratorKindOf thisArg <> 31L then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "next method called on incompatible receiver"))
+            else
+                let str = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.iteratorSource
+                if JsHeap.kind str <> JsHeap.ValueKind.string then
+                    iteratorResult (JsHeap.undefined()) true
+                else
+                    let index = JsHeap.intValue (JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.iteratorIndex)
+                    let len = JsHeap.stringLength str
+                    if index < len then
+                        let first = JsHeap.stringCharCodeAt str index
+                        let units =
+                            if first >= 55296L && first <= 56319L && index + 1L < len then
+                                let second = JsHeap.stringCharCodeAt str (index + 1L)
+                                if second >= 56320L && second <= 57343L then 2L else 1L
+                            else
+                                1L
+                        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.iteratorIndex (JsHeap.int (index + units)) |> ignore
+                        iteratorResult (JsHeap.stringSlice str index units) false
+                    else
+                        JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.iteratorSource (JsHeap.undefined()) |> ignore
+                        iteratorResult (JsHeap.undefined()) true
+
+        /// String.prototype.matchAll: delegates to the argument's @@matchAll method;
+        /// a non-regexp argument becomes a global regexp first. A regexp argument
+        /// without the global flag is a TypeError.
+        and stringMatchAll (thisArg: JsHeap.Value) (patternArg: JsHeap.Value) =
+            if not (usable thisArg) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "String.prototype.matchAll called on null or undefined"))
+            elif isRegex patternArg && not (regexIsGlobal patternArg) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "String.prototype.matchAll called with a non-global RegExp argument"))
+            else
+                // Symbol.matchAll is the well-known symbol with id 0: property key "@@0".
+                let matcher =
+                    if usable patternArg then JsHeap.getInvokingAccessors patternArg (JsHeap.nameLiteral "@@0")
+                    else JsHeap.undefined()
+                if isCallable matcher then
+                    JsHeap.call1 matcher patternArg thisArg
+                else
+                    let str = stringOf thisArg
+                    let source =
+                        if isUndefined patternArg then JsHeap.stringLiteral "(?:)" else stringOf patternArg
+                    let regex = regexCompile source (JsHeap.stringLiteral "g")
+                    JsHeap.call1 (JsHeap.getInvokingAccessors regex (JsHeap.nameLiteral "@@0")) regex str
+
         and stringFromCharCode (_thisArg: JsHeap.Value) =
             let args = JsArgs.current()
             let argc = JsArgs.count args
@@ -690,6 +805,35 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     (JsHeap.nameLiteral "padEnd")
                     (JsHeap.nameLiteral "String.prototype.padEnd")
                     stringPadEnd
+                |> JsObjectDef.defineNamedMethod
+                    (JsHeap.nameLiteral "matchAll")
+                    (JsHeap.nameLiteral "matchAll")
+                    stringMatchAll
+                |> ignore
+
+            // String.prototype[Symbol.iterator] and %StringIteratorPrototype%. The
+            // functions installed here are remembered on %IteratorPrototype% so the
+            // iteration protocol can tell that string iteration has not been replaced.
+            let intrinsics = iteratorIntrinsics ()
+            let stringIteratorFn = JsHeap.functionValue stringIterator (JsHeap.nameLiteral "[Symbol.iterator]")
+            let stringIteratorNextFn = JsHeap.functionValue stringIteratorNext (JsHeap.nameLiteral "next")
+            let stringIteratorProto = JsHeap.newObjectWithPrototype (iteratorPrototype ())
+            JsObjectDef.ofValue<StringIteratorPrototypeBrand> stringIteratorProto
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "next") stringIteratorNextFn true false true
+                |> JsObjectDef.defineProperty
+                    (JsHeap.nameLiteral "@@3")
+                    (JsHeap.stringLiteral "String Iterator")
+                    false
+                    false
+                    true
+                |> JsObjectDef.value
+                |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.stringIteratorPrototype stringIteratorProto |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.stringIteratorFunction stringIteratorFn |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.stringIteratorNext stringIteratorNextFn |> ignore
+            JsObjectDef.ofValue<StringPrototypeBrand> stringProto
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@1") stringIteratorFn true false true
+                |> JsObjectDef.value
                 |> ignore
             let stringCtor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "String")
             if usable stringCtor then

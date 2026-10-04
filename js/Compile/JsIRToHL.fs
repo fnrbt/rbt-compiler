@@ -204,6 +204,8 @@ let private lowerLiteral = function
     | LNumber n -> HL.Lit(HL.LFloat n)
     | LString s -> HL.Lit(HL.LString s)
     | LBigInt s -> builtin "js_bigint_from_string" [HL.Lit(HL.LString s)]
+    // The array hole marker (the element value 7).
+    | LHole -> HL.Lit(HL.LInt 7L)
 
 let private callThisArg = globalThis ()
 

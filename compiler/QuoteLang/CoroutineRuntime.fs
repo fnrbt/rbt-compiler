@@ -134,6 +134,32 @@ let coroutineGlobalsQuotation : Expr<JsHeap.Value> =
                     JsHeap.throwValue value
                 else resume act Layout.modeThrow value
 
+        /// The iteration intrinsics array (JsHeap.IteratorIntrinsic), created with
+        /// %IteratorPrototype% by whichever runtime module runs first.
+        and iteratorIntrinsics () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray JsHeap.IteratorIntrinsic.count
+                let mutable i = 0L
+                while i < JsHeap.IteratorIntrinsic.count do
+                    JsHeap.arraySet created i (JsHeap.undefined()) |> ignore
+                    i <- i + 1L
+                let prototype = JsHeap.newObject()
+                JsHeap.defineOwnData prototype (JsHeap.nameLiteral "@@1")
+                    (JsHeap.functionValue generatorIterator (JsHeap.nameLiteral "[Symbol.iterator]")) |> ignore
+                JsHeap.setOwnPropertyFlagsByValue prototype (JsHeap.stringLiteral "@@1") 5L |> ignore
+                JsHeap.arraySet created JsHeap.IteratorIntrinsic.iteratorPrototype prototype |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.iteratorIntrinsics created |> ignore
+                created
+
+        and intrinsic (index: int64) =
+            JsHeap.arrayGetIndex (iteratorIntrinsics ()) index
+
+        and iteratorPrototype () =
+            intrinsic JsHeap.IteratorIntrinsic.iteratorPrototype
+
         and generatorIterator (thisArg: JsHeap.Value) =
             thisArg
 
@@ -342,15 +368,14 @@ let coroutineGlobalsQuotation : Expr<JsHeap.Value> =
             (JsHeap.get typeErrorCtor (JsHeap.nameLiteral "prototype"))
         |> ignore
 
-        let generatorPrototype = JsHeap.newObject()
+        // %GeneratorPrototype% inherits @@iterator from %IteratorPrototype%.
+        let generatorPrototype = JsHeap.newObjectWithPrototype (iteratorPrototype ())
         define generatorPrototype (JsHeap.nameLiteral "next")
             (JsHeap.functionValue generatorNext (JsHeap.nameLiteral "next")) |> ignore
         define generatorPrototype (JsHeap.nameLiteral "return")
             (JsHeap.functionValue generatorReturn (JsHeap.nameLiteral "return")) |> ignore
         define generatorPrototype (JsHeap.nameLiteral "throw")
             (JsHeap.functionValue generatorThrow (JsHeap.nameLiteral "throw")) |> ignore
-        define generatorPrototype (JsHeap.nameLiteral "@@1")
-            (JsHeap.functionValue generatorIterator (JsHeap.nameLiteral "[Symbol.iterator]")) |> ignore
         define generatorPrototype (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Generator") |> ignore
 
         let functionCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Function")

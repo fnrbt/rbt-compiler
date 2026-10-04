@@ -13,6 +13,7 @@ module JsObjectDef = Js.QuoteLang.JsObjectDef
 
 type ArrayPrototypeBrand = ArrayPrototypeBrand
 type ArrayConstructorBrand = ArrayConstructorBrand
+type ArrayIteratorPrototypeBrand = ArrayIteratorPrototypeBrand
 
 let prototypeMethodsQuotation : Expr<JsHeap.Value> =
     <@
@@ -205,17 +206,18 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             (mapper: JsHeap.Value)
             (mapThisArg: JsHeap.Value)
             =
-            let iteratorFn = JsHeap.getByValue source (JsHeap.wellKnownSymbol 1L)
             // Copy an array directly only while iterating it is unobservable: both
             // Array.prototype[Symbol.iterator] and %ArrayIteratorPrototype%.next are
-            // the engine's own.
-            if isArray source
-               && not (isFunction mapper)
-               && iteratorFn = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorFunction
-               && JsHeap.get
-                    (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorPrototype)
-                    (JsHeap.nameLiteral "next")
-                    = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorNext then
+            // the engine's own (the fast marker, else the two generic reads).
+            if not (isFunction mapper)
+               && (JsHeap.arrayIterationPristineFast source
+                   || (isArray source
+                       && JsHeap.get source (JsHeap.nameLiteral "@@1")
+                            = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorFunction
+                       && JsHeap.get
+                            (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorPrototype)
+                            (JsHeap.nameLiteral "next")
+                            = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorNext)) then
                 arrayFromFastArrayCopy source
             else
                 // Everything else goes through the shared iteration protocol
@@ -315,38 +317,41 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 i <- i + 1L
             result
 
-        and arrayKeys (thisArg: JsHeap.Value) =
-            let len = lengthOf thisArg
-            let result = JsHeap.newArray 0L
-            let mutable i = 0L
-            while i < len do
-                JsHeap.arrayPush result (JsHeap.int i) |> ignore
-                i <- i + 1L
-            result
-
-        and arrayValues (thisArg: JsHeap.Value) =
-            let len = lengthOf thisArg
-            let result = JsHeap.newArray 0L
-            let mutable i = 0L
-            while i < len do
-                JsHeap.arrayPush result (itemAt thisArg i) |> ignore
-                i <- i + 1L
-            result
-
-        and arrayEntries (thisArg: JsHeap.Value) =
-            let len = lengthOf thisArg
-            let result = JsHeap.newArray 0L
-            let mutable i = 0L
-            while i < len do
-                let pair = JsHeap.newArray 2L
-                setItem pair 0L (JsHeap.int i)
-                setItem pair 1L (itemAt thisArg i)
-                JsHeap.arrayPush result pair |> ignore
-                i <- i + 1L
-            result
+        and typeError (message: JsHeap.Value) =
+            let error =
+                JsHeap.newObjectWithPrototype
+                    (JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            error
 
         and iteratorIdentity (thisArg: JsHeap.Value) =
             thisArg
+
+        /// The iteration intrinsics array (JsHeap.IteratorIntrinsic), created with
+        /// %IteratorPrototype% by whichever runtime module runs first.
+        and iteratorIntrinsics () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray JsHeap.IteratorIntrinsic.count
+                let mutable i = 0L
+                while i < JsHeap.IteratorIntrinsic.count do
+                    JsHeap.arraySet created i (JsHeap.undefined()) |> ignore
+                    i <- i + 1L
+                let prototype = JsHeap.newObject()
+                JsHeap.defineOwnData prototype (JsHeap.nameLiteral "@@1")
+                    (JsHeap.functionValue iteratorIdentity (JsHeap.nameLiteral "[Symbol.iterator]")) |> ignore
+                JsHeap.setOwnPropertyFlagsByValue prototype (JsHeap.stringLiteral "@@1") 5L |> ignore
+                JsHeap.arraySet created JsHeap.IteratorIntrinsic.iteratorPrototype prototype |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.iteratorIntrinsics created |> ignore
+                created
+
+        and intrinsic (index: int64) =
+            JsHeap.arrayGetIndex (iteratorIntrinsics ()) index
+
+        and iteratorPrototype () =
+            intrinsic JsHeap.IteratorIntrinsic.iteratorPrototype
 
         and iteratorResult (value: JsHeap.Value) (done_: bool) =
             let result = JsHeap.newObject()
@@ -354,34 +359,85 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             JsHeap.defineOwnData result (JsHeap.nameLiteral "done") (JsHeap.bool done_) |> ignore
             result
 
-        and iteratorIndexOf (iterator: JsHeap.Value) =
-            let indexValue = JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorIndex
-            if JsHeap.kind indexValue = JsHeap.ValueKind.number then JsHeap.intValue indexValue else 0L
-
-        and setIteratorIndex (iterator: JsHeap.Value) (index: int64) =
-            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int index) |> ignore
-
-        and arrayIteratorNext (thisArg: JsHeap.Value) =
-            let source = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.arrayIteratorSource
-            let index = iteratorIndexOf thisArg
-            let len = lengthOf source
-            if index < len then
-                let value = itemAt source index
-                setIteratorIndex thisArg (index + 1L)
-                iteratorResult value false
+        /// CreateArrayIterator(ToObject(this), kind): 1 keys, 2 values, 3 entries.
+        /// The state is three hidden slots; the iterated object is dropped (slot set
+        /// to undefined) once the iterator is exhausted, so it stays exhausted.
+        and createArrayIterator (thisArg: JsHeap.Value) (iterationKind: int64) =
+            if isUndefinedOrNull thisArg then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Cannot convert undefined or null to object"))
             else
-                iteratorResult (JsHeap.undefined()) true
+                let iterator =
+                    JsHeap.newObjectWithPrototype
+                        (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorPrototype)
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.arrayIteratorSource thisArg |> ignore
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int 0L) |> ignore
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorKind (JsHeap.int iterationKind) |> ignore
+                iterator
 
-        and arrayValueIterator (thisArg: JsHeap.Value) =
-            // `next` and @@iterator live on the shared %ArrayIteratorPrototype%, so a
-            // page that replaces `next` there is seen by every array iteration (and
-            // the iteration protocol can tell that it has not been replaced).
-            let iterator =
-                JsHeap.newObjectWithPrototype
-                    (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorPrototype)
-            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.arrayIteratorSource thisArg |> ignore
-            JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int 0L) |> ignore
-            iterator
+        and arrayKeys (thisArg: JsHeap.Value) =
+            createArrayIterator thisArg 1L
+
+        /// Array.prototype.values, which is also Array.prototype[Symbol.iterator].
+        and arrayValues (thisArg: JsHeap.Value) =
+            createArrayIterator thisArg 2L
+
+        and arrayEntries (thisArg: JsHeap.Value) =
+            createArrayIterator thisArg 3L
+
+        /// One step of an array iterator of a known kind: the next value, or the done
+        /// sentinel of the iteration protocol. Live: the length is read at every step
+        /// and a hole reads through the prototype chain.
+        and arrayIteratorAdvance (iterator: JsHeap.Value) (iterationKind: int64) =
+            let source = JsHeap.hiddenGet iterator JsHeap.HiddenSlot.arrayIteratorSource
+            if isUndefinedOrNull source then
+                JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.forofDone
+            else
+                let index = JsHeap.intValue (JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorIndex)
+                let len = if isArray source then JsHeap.arrayLength source else lengthOf source
+                if index < len then
+                    JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorIndex (JsHeap.int (index + 1L)) |> ignore
+                    if iterationKind = 1L then
+                        JsHeap.int index
+                    else
+                        let value =
+                            if isArray source && JsHeap.arrayHasIndex source index then
+                                JsHeap.arrayGetIndex source index
+                            else
+                                itemAt source index
+                        if iterationKind = 2L then
+                            value
+                        else
+                            let pair = JsHeap.newArray 2L
+                            JsHeap.arraySet pair 0L (JsHeap.int index) |> ignore
+                            JsHeap.arraySet pair 1L value |> ignore
+                            pair
+                else
+                    JsHeap.hiddenSet iterator JsHeap.HiddenSlot.arrayIteratorSource (JsHeap.undefined()) |> ignore
+                    JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.forofDone
+
+        and arrayIteratorKindOf (iterator: JsHeap.Value) =
+            if JsHeap.kind iterator = JsHeap.ValueKind.object then
+                let kindValue = JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorKind
+                if JsHeap.kind kindValue = JsHeap.ValueKind.number then JsHeap.intValue kindValue else 0L
+            else
+                0L
+
+        /// %ArrayIteratorPrototype%.next, shared by the three kinds.
+        and arrayIteratorNext (thisArg: JsHeap.Value) =
+            let iterationKind = arrayIteratorKindOf thisArg
+            if iterationKind < 1L || iterationKind > 3L then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "next method called on incompatible receiver"))
+            else
+                let value = arrayIteratorAdvance thisArg iterationKind
+                if value = JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.forofDone then
+                    iteratorResult (JsHeap.undefined()) true
+                else
+                    iteratorResult value false
+
+        /// Internal step for the iteration protocol (IteratorIntrinsic.arrayIteratorStep);
+        /// the caller has checked that `this` is an array iterator.
+        and arrayIteratorStep (thisArg: JsHeap.Value) =
+            arrayIteratorAdvance thisArg (arrayIteratorKindOf thisArg)
 
         and arrayIndexOf (thisArg: JsHeap.Value) (search: JsHeap.Value) (fromIndex: JsHeap.Value) =
             let len = lengthOf thisArg
@@ -831,21 +887,34 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 |> JsObjectDef.value
                 |> ignore
 
-            let arrayIteratorFn = JsHeap.functionValue arrayValueIterator (JsHeap.nameLiteral "Array.prototype.@@iterator")
+            // One function object is both Array.prototype.values and
+            // Array.prototype[Symbol.iterator]; the iteration protocol compares
+            // against it to know array iteration has not been replaced.
+            let arrayIteratorFn = JsHeap.functionValue arrayValues (JsHeap.nameLiteral "values")
             JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.arrayIteratorFunction arrayIteratorFn |> ignore
 
-            let arrayIteratorProto = JsHeap.newObject()
+            // %ArrayIteratorPrototype%: own `next` and @@toStringTag; @@iterator is
+            // inherited from %IteratorPrototype%. `next` must stay an own shape data
+            // property: the pristine check (array_iter_pristine) reads its slot.
+            let arrayIteratorProto = JsHeap.newObjectWithPrototype (iteratorPrototype ())
             let arrayIteratorNextFn = JsHeap.functionValue arrayIteratorNext (JsHeap.nameLiteral "next")
-            JsHeap.set arrayIteratorProto (JsHeap.nameLiteral "next") arrayIteratorNextFn |> ignore
-            JsHeap.defineOwnData arrayIteratorProto (JsHeap.nameLiteral "next") arrayIteratorNextFn |> ignore
-            // A method: writable and configurable, not enumerable.
-            JsHeap.setOwnPropertyFlagsByValue arrayIteratorProto (JsHeap.stringLiteral "next") 5L |> ignore
-            let arrayIteratorSelfFn = JsHeap.functionValue iteratorIdentity (JsHeap.nameLiteral "[Symbol.iterator]")
-            JsHeap.set arrayIteratorProto (JsHeap.nameLiteral "@@1") arrayIteratorSelfFn |> ignore
-            JsHeap.defineOwnData arrayIteratorProto (JsHeap.nameLiteral "@@1") arrayIteratorSelfFn |> ignore
-            JsHeap.defineOwnData arrayIteratorProto (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Array Iterator") |> ignore
+            JsObjectDef.ofValue<ArrayIteratorPrototypeBrand> arrayIteratorProto
+                |> JsObjectDef.defineProperty (JsHeap.nameLiteral "next") arrayIteratorNextFn true false true
+                |> JsObjectDef.defineProperty
+                    (JsHeap.nameLiteral "@@3")
+                    (JsHeap.stringLiteral "Array Iterator")
+                    false
+                    false
+                    true
+                |> JsObjectDef.value
+                |> ignore
             JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.arrayIteratorPrototype arrayIteratorProto |> ignore
             JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.arrayIteratorNext arrayIteratorNextFn |> ignore
+            JsHeap.arraySet
+                (iteratorIntrinsics ())
+                JsHeap.IteratorIntrinsic.arrayIteratorStep
+                (JsHeap.functionValue arrayIteratorStep (JsHeap.nameLiteral "arrayIteratorStep"))
+            |> ignore
 
             JsObjectDef.ofValue<ArrayPrototypeBrand> arrayProtoValue
                 |> JsObjectDef.defineProperty
@@ -856,15 +925,17 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     true
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "keys")
-                    (JsHeap.nameLiteral "Array.prototype.keys")
+                    (JsHeap.nameLiteral "keys")
                     arrayKeys
-                |> JsObjectDef.defineNamedMethod
+                |> JsObjectDef.defineProperty
                     (JsHeap.nameLiteral "values")
-                    (JsHeap.nameLiteral "Array.prototype.values")
-                    arrayValues
+                    arrayIteratorFn
+                    true
+                    false
+                    true
                 |> JsObjectDef.defineNamedMethod
                     (JsHeap.nameLiteral "entries")
-                    (JsHeap.nameLiteral "Array.prototype.entries")
+                    (JsHeap.nameLiteral "entries")
                     arrayEntries
                 |> JsObjectDef.defineProperty
                     (JsHeap.nameLiteral "@@1")

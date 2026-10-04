@@ -207,6 +207,95 @@ type SourceType = Script | Module
 /// Program is a list of statements
 type Program = Stmt list
 
+/// Function metadata the parser hands to the lowering without widening the function
+/// AST nodes: directive-like string statements at the top level of a function body.
+/// `JsAstToJsIR.lowerFuncDef` removes them and records them in the FuncDef; no later
+/// stage sees them. (A page cannot write the leading U+0001 in a directive by accident,
+/// and a forged one only changes that function's own `length` / toString text.)
+module FunctionInfo =
+    let private lengthPrefix = "\u0001fn-length "
+    let private spanPrefix = "\u0001fn-span "
+
+    /// `length`: the number of parameters before the first default or rest parameter.
+    let lengthStmt (formalLength: int) : Stmt = SExpr(EString(lengthPrefix + string formalLength))
+
+    /// Source span [startOffset, endOffset) in source `sourceId` (FuncTable.registerSource).
+    let spanStmt (sourceId: int) (startOffset: int) (endOffset: int) : Stmt =
+        SExpr(EString(spanPrefix + string sourceId + " " + string startOffset + " " + string endOffset))
+
+    let private paramsEndText = "\u0001fn-params-end"
+
+    /// End of the statements that bind the parameters (defaults, destructuring): what
+    /// precedes it in the body runs when the function is CALLED, also for a generator.
+    let paramsEndStmt : Stmt = SExpr(EString paramsEndText)
+
+    let private isParamsEnd (stmt: Stmt) =
+        match stmt with
+        | SExpr(EString text) -> text = paramsEndText
+        | _ -> false
+
+    let private isInfo (stmt: Stmt) =
+        match stmt with
+        | SExpr(EString text) -> text.Length > 4 && text.[0] = '\u0001' && (text.StartsWith(lengthPrefix, System.StringComparison.Ordinal) || text.StartsWith(spanPrefix, System.StringComparison.Ordinal) || text = paramsEndText)
+        | _ -> false
+
+    /// How many statements of `extract`'s result body bind the parameters (0 when the
+    /// function has no defaults or patterns).
+    let parameterPrologueLength (body: Stmt list) : int =
+        match List.tryFindIndex isParamsEnd body with
+        | Some index -> body |> List.take index |> List.filter (isInfo >> not) |> List.length
+        | None -> 0
+
+    let private isSpan (stmt: Stmt) =
+        match stmt with
+        | SExpr(EString text) -> text.StartsWith(spanPrefix, System.StringComparison.Ordinal)
+        | _ -> false
+
+    /// Drop the span statements (a class constructor's member span gives way to the
+    /// span of the whole class).
+    let withoutSpan (body: Stmt list) : Stmt list =
+        if List.exists isSpan body then List.filter (isSpan >> not) body else body
+
+    /// (formalLength or -1, sourceId or -1, startOffset, endOffset, body without the
+    /// info statements). The first statement of each kind wins.
+    let extract (body: Stmt list) : int * int * int * int * Stmt list =
+        if not (List.exists isInfo body) then (-1, -1, 0, 0, body)
+        else
+            let mutable formalLength = -1
+            let mutable sourceId = -1
+            let mutable startOffset = 0
+            let mutable endOffset = 0
+            for stmt in body do
+                match stmt with
+                | SExpr(EString text) when text.StartsWith(lengthPrefix, System.StringComparison.Ordinal) ->
+                    if formalLength < 0 then
+                        match System.Int32.TryParse(text.Substring lengthPrefix.Length) with
+                        | true, n when n >= 0 -> formalLength <- n
+                        | _ -> ()
+                | SExpr(EString text) when text.StartsWith(spanPrefix, System.StringComparison.Ordinal) ->
+                    if sourceId < 0 then
+                        let parts = text.Substring(spanPrefix.Length).Split(' ')
+                        if parts.Length = 3 then
+                            match System.Int32.TryParse parts.[0], System.Int32.TryParse parts.[1], System.Int32.TryParse parts.[2] with
+                            | (true, id), (true, s), (true, e) when id >= 0 && s >= 0 && e > s ->
+                                sourceId <- id
+                                startOffset <- s
+                                endOffset <- e
+                            | _ -> ()
+                | _ -> ()
+            (formalLength, sourceId, startOffset, endOffset, List.filter (isInfo >> not) body)
+
+/// An elision in an array literal (`[a, , b]`): an expression that evaluates to
+/// undefined wherever a stage does not know about it, and that the lowering of an array
+/// literal turns into a hole (the index is absent). A destructuring pattern skips it.
+module Elision =
+    let private text = "\u0001elision"
+    let expr : Expr = EUnary(Void, EString text)
+    let isElision (e: Expr) =
+        match e with
+        | EUnary(Void, EString t) -> t = text
+        | _ -> false
+
 /// Helper functions
 module Expr =
     let isLValue = function
@@ -247,11 +336,15 @@ let rec exprFreeVars (expr: Expr) : Set<string> =
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         Set.difference bodyVars (Set.ofList cleanParams)  // no "arguments" exclusion for arrows
     | EAwait expr -> exprFreeVars expr
-    | EAsyncFunction(_, parameters, body)
-    | EAsyncArrowFunction(parameters, body) ->
+    | EAsyncFunction(_, parameters, body) ->
         let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
         let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
         Set.difference bodyVars (Set.ofList ("arguments" :: cleanParams))
+    | EAsyncArrowFunction(parameters, body) ->
+        // An async arrow has no `arguments` of its own: it is the enclosing function's.
+        let bodyVars = body |> List.collect stmtFreeVars |> Set.ofList
+        let cleanParams = parameters |> List.map (fun p -> if p.StartsWith("...") then p.Substring(3) else p)
+        Set.difference bodyVars (Set.ofList cleanParams)
     | EYield expr -> exprFreeVars expr
     | EYieldStar expr -> exprFreeVars expr
     | EGeneratorFunction(_, parameters, body) ->

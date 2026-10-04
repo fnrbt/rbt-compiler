@@ -11,6 +11,7 @@ module JsObjectDef = Js.QuoteLang.JsObjectDef
 
 type RegExpPrototypeBrand = RegExpPrototypeBrand
 type RegExpConstructorBrand = RegExpConstructorBrand
+type RegExpStringIteratorPrototypeBrand = RegExpStringIteratorPrototypeBrand
 
 let regexpPrototypeQuotation : Expr<JsHeap.Value> =
     <@
@@ -112,6 +113,107 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                 JsHeap.regexSetLastIndex thisArg (JsHeap.int 0L) |> ignore
             result
 
+        and typeError (message: JsHeap.Value) =
+            let error =
+                JsHeap.newObjectWithPrototype
+                    (JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            error
+
+        and iteratorIdentity (thisArg: JsHeap.Value) =
+            thisArg
+
+        /// The iteration intrinsics array (JsHeap.IteratorIntrinsic), created with
+        /// %IteratorPrototype% by whichever runtime module runs first.
+        and iteratorIntrinsics () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+            if JsHeap.kind existing = JsHeap.ValueKind.array then
+                existing
+            else
+                let created = JsHeap.newArray JsHeap.IteratorIntrinsic.count
+                let mutable i = 0L
+                while i < JsHeap.IteratorIntrinsic.count do
+                    JsHeap.arraySet created i (JsHeap.undefined()) |> ignore
+                    i <- i + 1L
+                let prototype = JsHeap.newObject()
+                JsHeap.defineOwnData prototype (JsHeap.nameLiteral "@@1")
+                    (JsHeap.functionValue iteratorIdentity (JsHeap.nameLiteral "[Symbol.iterator]")) |> ignore
+                JsHeap.setOwnPropertyFlagsByValue prototype (JsHeap.stringLiteral "@@1") 5L |> ignore
+                JsHeap.arraySet created JsHeap.IteratorIntrinsic.iteratorPrototype prototype |> ignore
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.iteratorIntrinsics created |> ignore
+                created
+
+        and intrinsic (index: int64) =
+            JsHeap.arrayGetIndex (iteratorIntrinsics ()) index
+
+        and iteratorPrototype () =
+            intrinsic JsHeap.IteratorIntrinsic.iteratorPrototype
+
+        and iteratorResult (value: JsHeap.Value) (done_: bool) =
+            let result = JsHeap.newObject()
+            JsHeap.defineOwnData result (JsHeap.nameLiteral "value") value |> ignore
+            JsHeap.defineOwnData result (JsHeap.nameLiteral "done") (JsHeap.bool done_) |> ignore
+            result
+
+        and iteratorKindOf (iterator: JsHeap.Value) =
+            if JsHeap.kind iterator = JsHeap.ValueKind.object then
+                let kindValue = JsHeap.hiddenGet iterator JsHeap.HiddenSlot.iteratorKind
+                if JsHeap.kind kindValue = JsHeap.ValueKind.number then JsHeap.intValue kindValue else 0L
+            else
+                0L
+
+        /// RegExp.prototype[Symbol.matchAll]: a RegExp String Iterator over a copy of
+        /// the regexp (same source and flags, lastIndex carried over), so iterating
+        /// does not disturb the regexp it was made from.
+        and regexMatchAll (thisArg: JsHeap.Value) (input: JsHeap.Value) =
+            if not (isRegex thisArg) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "RegExp.prototype[Symbol.matchAll] called on incompatible receiver"))
+            else
+                let str = JsHeap.toString input
+                let matcher = regexCompile (regexSource thisArg) (regexFlagsText thisArg)
+                JsHeap.regexSetLastIndex matcher (JsHeap.regexGetLastIndex thisArg) |> ignore
+                let iterator =
+                    JsHeap.newObjectWithPrototype
+                        (intrinsic JsHeap.IteratorIntrinsic.regExpStringIteratorPrototype)
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.regExpIteratorRegex matcher |> ignore
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.regExpIteratorString str |> ignore
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.regExpIteratorDone (JsHeap.bool false) |> ignore
+                JsHeap.hiddenSet iterator JsHeap.HiddenSlot.iteratorKind (JsHeap.int 41L) |> ignore
+                iterator
+
+        /// %RegExpStringIteratorPrototype%.next: lazy, one exec per step. An empty
+        /// match advances lastIndex so the iteration terminates.
+        and regexStringIteratorNext (thisArg: JsHeap.Value) =
+            if iteratorKindOf thisArg <> 41L then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "next method called on incompatible receiver"))
+            elif JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.regExpIteratorDone = JsHeap.bool true then
+                iteratorResult (JsHeap.undefined()) true
+            else
+                let regex = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.regExpIteratorRegex
+                let str = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.regExpIteratorString
+                let result = regexExec regex str
+                if result = JsHeap.null_() then
+                    JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.regExpIteratorDone (JsHeap.bool true) |> ignore
+                    iteratorResult (JsHeap.undefined()) true
+                elif not (truthy (JsHeap.regexIsGlobal regex)) then
+                    JsHeap.hiddenSet thisArg JsHeap.HiddenSlot.regExpIteratorDone (JsHeap.bool true) |> ignore
+                    // The match array of the exec primitive carries no position; a
+                    // non-global regexp matches from 0, where `search` finds it.
+                    JsHeap.set result (JsHeap.nameLiteral "index") (JsHeap.strSearchRegex str regex) |> ignore
+                    JsHeap.set result (JsHeap.nameLiteral "input") str |> ignore
+                    iteratorResult result false
+                else
+                    // A global match ends at lastIndex, so it starts its own length
+                    // before that.
+                    let matched = JsHeap.toString (JsHeap.getByValue result (JsHeap.int 0L))
+                    let lastIndex = JsHeap.intValue (JsHeap.regexGetLastIndex regex)
+                    let matchedLength = JsHeap.stringLength matched
+                    JsHeap.set result (JsHeap.nameLiteral "index") (JsHeap.int (lastIndex - matchedLength)) |> ignore
+                    JsHeap.set result (JsHeap.nameLiteral "input") str |> ignore
+                    if matchedLength = 0L then
+                        JsHeap.regexSetLastIndex regex (JsHeap.int (lastIndex + 1L)) |> ignore
+                    iteratorResult result false
+
         let globalObj = JsHeap.globalThis()
         let managedRegExpCtor = JsHeap.get globalObj (JsHeap.nameLiteral "RegExp")
         let regExpProto = JsHeap.get managedRegExpCtor (JsHeap.nameLiteral "prototype")
@@ -165,6 +267,36 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "flags")
                 flagsGetter
                 (JsHeap.undefined())
+                false
+                true
+            |> JsObjectDef.value
+            |> ignore
+
+            // RegExp.prototype[Symbol.matchAll] and %RegExpStringIteratorPrototype%.
+            let intrinsics = iteratorIntrinsics ()
+            let regexIteratorProto = JsHeap.newObjectWithPrototype (iteratorPrototype ())
+            JsObjectDef.ofValue<RegExpStringIteratorPrototypeBrand> regexIteratorProto
+            |> JsObjectDef.defineProperty
+                (JsHeap.nameLiteral "next")
+                (JsHeap.functionValue regexStringIteratorNext (JsHeap.nameLiteral "next"))
+                true
+                false
+                true
+            |> JsObjectDef.defineProperty
+                (JsHeap.nameLiteral "@@3")
+                (JsHeap.stringLiteral "RegExp String Iterator")
+                false
+                false
+                true
+            |> JsObjectDef.value
+            |> ignore
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.regExpStringIteratorPrototype regexIteratorProto |> ignore
+            // Symbol.matchAll is the well-known symbol with id 0: property key "@@0".
+            JsObjectDef.ofValue<RegExpPrototypeBrand> regExpProto
+            |> JsObjectDef.defineProperty
+                (JsHeap.nameLiteral "@@0")
+                (JsHeap.functionValue regexMatchAll (JsHeap.nameLiteral "[Symbol.matchAll]"))
+                true
                 false
                 true
             |> JsObjectDef.value

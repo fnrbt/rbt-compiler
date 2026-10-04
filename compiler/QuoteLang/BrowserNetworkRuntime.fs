@@ -234,6 +234,26 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                     i <- i + 1L
             JsHeap.undefined()
 
+        /// Headers is iterable: [name, value] pairs through an Array Iterator.
+        and headersEntries (arrowThis: JsHeap.Value) =
+            let map = JsHeap.hiddenGet arrowThis JsHeap.HiddenSlot.headersMap
+            let keys = JsHeap.ownEnumerableStringKeys map
+            let result = JsHeap.newArray 0L
+            let len = JsHeap.arrayLength keys
+            let mutable i = 0L
+            while i < len do
+                let key = JsHeap.arrayGetIndex keys i
+                let value = JsHeap.getOwnValueByKey map key
+                if usable value then
+                    let pair = JsHeap.newArray 0L
+                    JsHeap.arrayPush pair key |> ignore
+                    JsHeap.arrayPush pair value |> ignore
+                    JsHeap.arrayPush result pair |> ignore
+                i <- i + 1L
+            JsHeap.call0
+                (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.arrayIteratorFunction)
+                result
+
         and makeHeaders (init: JsHeap.Value) =
             let self =
                 JsObjectDef.defineDefault<HeadersBrand> [
@@ -243,6 +263,8 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                     JsObjectDef.method_ (JsHeap.nameLiteral "append") headersAppend
                     JsObjectDef.method_ (JsHeap.nameLiteral "delete") headersDelete
                     JsObjectDef.method_ (JsHeap.nameLiteral "forEach") headersForEach
+                    JsObjectDef.method_ (JsHeap.nameLiteral "entries") headersEntries
+                    JsObjectDef.namedMethod (JsHeap.nameLiteral "@@1") (JsHeap.nameLiteral "[Symbol.iterator]") headersEntries
                 ]
                 |> JsObjectDef.value
             initHeaders self init
@@ -1390,6 +1412,8 @@ let fetchXhrGlobalsQuotation : Expr<JsHeap.Value> =
                 JsObjectDef.method_ (JsHeap.nameLiteral "append") headersAppend
                 JsObjectDef.method_ (JsHeap.nameLiteral "delete") headersDelete
                 JsObjectDef.method_ (JsHeap.nameLiteral "forEach") headersForEach
+                JsObjectDef.method_ (JsHeap.nameLiteral "entries") headersEntries
+                JsObjectDef.namedMethod (JsHeap.nameLiteral "@@1") (JsHeap.nameLiteral "[Symbol.iterator]") headersEntries
             ]
             |> JsObjectDef.value
         let headersCtorValue = JsHeap.functionValue headersCtor (JsHeap.nameLiteral "Headers")

@@ -44,11 +44,33 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
         and truthy (value: JsHeap.Value) =
             value = JsHeap.bool true
 
+        /// Key string ("@@s<id>") -> symbol, for Object.getOwnPropertySymbols: a property
+        /// key is a string, and the symbol it stands for is found here. Held in a runtime
+        /// context slot (a GC root); every symbol created is entered.
+        and symbolsByKey () =
+            let existing = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.symbolsByKey
+            if JsHeap.kind existing = JsHeap.ValueKind.object then existing
+            else
+                let created = JsHeap.newObjectWithPrototype (JsHeap.null_())
+                JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.symbolsByKey created |> ignore
+                created
+
         and createSymbolWithDescription (description: JsHeap.Value) =
             let symbol = JsHeap.symbolAlloc()
             if not (isUndefined description) then
                 JsHeap.defineOwnData symbol (JsHeap.nameLiteral "description") description |> ignore
+            JsHeap.setByValue (symbolsByKey()) (JsHeap.symbolKey symbol) symbol |> ignore
             symbol
+
+        /// The description of a well-known symbol that is an immediate (no object to
+        /// hold a `description` property), else undefined.
+        and wellKnownDescription (symbol: JsHeap.Value) =
+            if symbol = JsHeap.wellKnownSymbol 1L then JsHeap.stringLiteral "Symbol.iterator"
+            elif symbol = JsHeap.wellKnownSymbol 2L then JsHeap.stringLiteral "Symbol.toPrimitive"
+            elif symbol = JsHeap.wellKnownSymbol 3L then JsHeap.stringLiteral "Symbol.toStringTag"
+            elif symbol = JsHeap.wellKnownSymbol 4L then JsHeap.stringLiteral "Symbol.hasInstance"
+            elif symbol = JsHeap.wellKnownSymbol 0L then JsHeap.stringLiteral "Symbol.matchAll"
+            else JsHeap.undefined()
 
         and symbolConstructor (_thisArg: JsHeap.Value) (_description: JsHeap.Value) =
             let args = JsArgs.current()
@@ -64,7 +86,14 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
                 createSymbolWithDescription description
 
         and symbolToString (thisArg: JsHeap.Value) =
-            let description = JsHeap.get thisArg (JsHeap.nameLiteral "description")
+            // The description is an own data property of the symbol; a symbol without one
+            // must not read the `description` accessor of Symbol.prototype here.
+            let wellKnown = wellKnownDescription thisArg
+            let description =
+                if not (isUndefined wellKnown) then wellKnown
+                else
+                    let descriptor = JsHeap.getOwnPropertyDescriptor thisArg (JsHeap.stringLiteral "description")
+                    if usable descriptor then JsHeap.get descriptor (JsHeap.nameLiteral "value") else JsHeap.undefined()
             if isUndefined description then
                 JsHeap.stringLiteral "Symbol()"
             else
@@ -75,10 +104,33 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
         and symbolValueOf (thisArg: JsHeap.Value) =
             thisArg
 
-        let registryKeys = JsHeap.newArray 0L
-        let registryValues = JsHeap.newArray 0L
+        /// The TypeError thrower hand-written builtins call (through its context slot):
+        /// ToString / ToNumber of a symbol, and - by the reason passed as `this` - 1: a
+        /// named write on undefined or null (baseline_named_set), 2: Function.prototype.toString
+        /// on a value that is not a function.
+        and symbolCoercionThrower (thisArg: JsHeap.Value) =
+            let error =
+                JsHeap.newObjectWithPrototype
+                    (JsHeap.runtimeContextGet Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype)
+            let message =
+                if thisArg = JsHeap.int 1L then JsHeap.stringLiteral "Cannot set properties of undefined or null"
+                elif thisArg = JsHeap.int 2L then JsHeap.stringLiteral "Function.prototype.toString requires that 'this' be a Function"
+                else JsHeap.stringLiteral "Cannot convert a Symbol value to a string"
+            JsHeap.defineOwnData error (JsHeap.nameLiteral "message") message |> ignore
+            JsHeap.throwValue error
 
-        let rec registryIndexOf (symbol: JsHeap.Value) =
+        // The Symbol.for registry lives in runtime context slots (GC roots), not in
+        // values captured by these functions: a collection moves the arrays.
+        let rec registryArray (slot: int64) =
+            let existing = JsHeap.runtimeContextGet slot
+            if JsHeap.kind existing = JsHeap.ValueKind.array then existing
+            else
+                let created = JsHeap.newArray 0L
+                JsHeap.runtimeContextSet slot created |> ignore
+                created
+
+        and registryIndexOf (symbol: JsHeap.Value) =
+            let registryValues = registryArray JsHeap.RuntimeContextSlot.symbolForValues
             let len = JsHeap.arrayLength registryValues
             let mutable i = 0L
             let mutable found = -1L
@@ -89,6 +141,7 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
             found
 
         and registryKeyIndexOf (key: JsHeap.Value) =
+            let registryKeys = registryArray JsHeap.RuntimeContextSlot.symbolForKeys
             let len = JsHeap.arrayLength registryKeys
             let mutable i = 0L
             let mutable found = -1L
@@ -102,16 +155,16 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
             let key = JsHeap.toString keyArg
             let index = registryKeyIndexOf key
             if index >= 0L then
-                JsHeap.arrayGetIndex registryValues index
+                JsHeap.arrayGetIndex (registryArray JsHeap.RuntimeContextSlot.symbolForValues) index
             else
                 let symbol = createSymbolWithDescription key
-                JsHeap.arrayPush registryKeys key |> ignore
-                JsHeap.arrayPush registryValues symbol |> ignore
+                JsHeap.arrayPush (registryArray JsHeap.RuntimeContextSlot.symbolForKeys) key |> ignore
+                JsHeap.arrayPush (registryArray JsHeap.RuntimeContextSlot.symbolForValues) symbol |> ignore
                 symbol
 
         and symbolKeyFor (_thisArg: JsHeap.Value) (symbol: JsHeap.Value) =
             let index = registryIndexOf symbol
-            if index >= 0L then JsHeap.arrayGetIndex registryKeys index else JsHeap.undefined()
+            if index >= 0L then JsHeap.arrayGetIndex (registryArray JsHeap.RuntimeContextSlot.symbolForKeys) index else JsHeap.undefined()
 
         let iterator = JsHeap.wellKnownSymbol 1L
         let toPrimitive = JsHeap.wellKnownSymbol 2L
@@ -146,11 +199,18 @@ let symbolGlobalsQuotation : Expr<JsHeap.Value> =
                 symbolKeyFor
 
         let symbolCtor = JsClass.classConstructor symbolClass
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.symbolCoercionThrower
+            (JsHeap.functionValue symbolCoercionThrower (JsHeap.nameLiteral "symbolCoercionThrower")) |> ignore
+        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.symbolDescriptiveString
+            (JsHeap.functionValue symbolToString (JsHeap.nameLiteral "Symbol.prototype.toString")) |> ignore
         // The well-known symbols are constants of Symbol: not writable, enumerable or configurable.
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "iterator") 0L |> ignore
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "toPrimitive") 0L |> ignore
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "toStringTag") 0L |> ignore
         JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "hasInstance") 0L |> ignore
+        // Symbol.matchAll: the well-known symbol with id 0 (property key "@@0").
+        JsHeap.defineOwnData symbolCtor (JsHeap.nameLiteral "matchAll") (JsHeap.wellKnownSymbol 0L) |> ignore
+        JsHeap.setOwnPropertyFlagsByValue symbolCtor (JsHeap.stringLiteral "matchAll") 0L |> ignore
         let symbolProto = JsClass.prototypeValue (JsClass.classPrototype symbolClass)
 
         JsHeap.defineOwnData symbolProto (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Symbol") |> ignore

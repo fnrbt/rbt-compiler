@@ -56,6 +56,10 @@ type TokenInfo = {
     Token: Token
     Line: int
     Column: int
+    /// UTF-16 index of the token's first character in the input, and the index just
+    /// past its last one (function source spans for Function.prototype.toString).
+    Offset: int
+    EndOffset: int
 }
 
 /// Lexer state
@@ -240,6 +244,9 @@ let private processEscape state (sb: StringBuilder) (escaped: char) =
     | 'n' -> sb.Append('\n') |> ignore
     | 'r' -> sb.Append('\r') |> ignore
     | 't' -> sb.Append('\t') |> ignore
+    | 'v' -> sb.Append('\011') |> ignore
+    | 'f' -> sb.Append('\012') |> ignore
+    | 'b' -> sb.Append('\b') |> ignore
     | '0' -> sb.Append('\000') |> ignore
     | '\\' -> sb.Append('\\') |> ignore
     | '"' -> sb.Append('"') |> ignore
@@ -417,9 +424,10 @@ let nextToken state : TokenInfo =
     skipWhitespace state
     let line = state.Line
     let column = state.Column
+    let offset = state.Pos
 
     if atEnd state then
-        { Token = TEof; Line = line; Column = column }
+        { Token = TEof; Line = line; Column = column; Offset = offset; EndOffset = offset }
     else
         let c = peek state
         let token =
@@ -607,7 +615,7 @@ let nextToken state : TokenInfo =
                 TIdent("@")
             | _ -> failwithf "Unexpected character: %c at line %d, column %d" c line column
 
-        { Token = token; Line = line; Column = column }
+        { Token = token; Line = line; Column = column; Offset = offset; EndOffset = state.Pos }
 
 /// Read regex body from current position (called after '/' was consumed as TSlash).
 /// The lexer state Pos is pointing at the character after '/'.
@@ -669,7 +677,7 @@ let tokenizeArray (input: string) : TokenInfo array =
                     state.Pos <- state.Pos - offset
                     // Now read regex body (state.Pos points at first char after '/')
                     let regexTok = readRegexBody state
-                    { tok with Token = regexTok }
+                    { tok with Token = regexTok; EndOffset = state.Pos }
                 else
                     tok
             prevToken <- tok.Token

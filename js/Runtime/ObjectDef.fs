@@ -363,7 +363,11 @@ let private symbolKeyToInternalName (keyBits: int64) =
         | 4L -> "@@4"
         | _ -> "@@0"
     elif tag = Tag.Heap && keyBits <> 0L then
-        sprintf "@@s%d" (abs keyBits)
+        // "@@s<id>": the id symbol_alloc stored in the last slot of the symbol's property array.
+        let heapBase = nativeint (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.HeapBase))
+        let propsRef = System.Runtime.InteropServices.Marshal.ReadInt32(heapBase + nativeint keyBits + 8n)
+        let idSmi = System.Runtime.InteropServices.Marshal.ReadInt32(heapBase + nativeint propsRef + 64n)
+        sprintf "@@s%d" (idSmi >>> 3)
     else
         "@@0"
 
@@ -796,6 +800,26 @@ let installFunctionRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
     Compile.runWithHeapNamed "quotelang-function-install" func |> ignore
 
+/// Natives feature-detecting polyfills look for (SpecGapsRuntime). After the other
+/// runtime modules: it adds to their constructors and prototypes.
+let installSpecGapsRuntime (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.SpecGapsRuntime.specGapsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Compile.compileIRToMachineCode backend jit hl
+    let func = Marshal.GetDelegateForFunctionPointer<Compile.CompiledFuncWithHeap>(nativeint addr)
+    Compile.runWithHeapNamed "quotelang-spec-gaps-install" func |> ignore
+
+/// Spec `name` / `length` for the built-in functions (Node-derived table). Runs last:
+/// every runtime module has installed its functions by then.
+let installFunctionMetaTable (jit: Js.Asm.Jit.JitCompiler) =
+    let thunk = compileObjectDefThunk jit "quotelang-function-meta-install" Js.QuoteLang.FunctionMetaRuntime.functionMetaQuotation
+    for chunk in Js.QuoteLang.FunctionMetaRuntime.table do
+        syncHeapFromContext ()
+        let chunkBits = int64 (Heap.allocStringValue chunk).Bits
+        syncAllocPtrToContext ()
+        runObjectDefThunk "quotelang-function-meta-install" thunk [| chunkBits |] |> ignore
+
 let installForOfRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) =
     let quotation = Js.QuoteLang.ForOfRuntime.forOfGlobalsQuotation
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
@@ -959,6 +983,8 @@ let installQuoteLangPrototypeRuntime (jit: Js.Asm.Jit.JitCompiler) =
     installUriRuntimeGlobals jit
     installPromiseRuntimeGlobals jit
     installMessageRuntimeGlobals jit
+    installSpecGapsRuntime jit
+    installFunctionMetaTable jit
 
 let linkConstructorAndPrototype (ctorBits: int64) (protoBits: int64) =
     defineProperty ctorBits { Name = "prototype"; Value = protoBits; Flags = PropertyFlags.method_ }

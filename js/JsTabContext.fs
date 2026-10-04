@@ -55,6 +55,9 @@ type JsTabContext(heapSize: int) =
         Js.Compile.Compile.setPropNameStringCache propNameStringCache
         Js.Runtime.Context.setValidityCellState validityCellPtr validityCellCapacity validityCellSize
         Js.Runtime.Context.initNativeShapeTransitionTable()
+        // Each tab has its own shape table: the array-iteration pristine check's
+        // (shapeId, slot) inline cache must not carry over from another tab.
+        Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
         Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICSlotCount) (Js.Compile.IcSlots.getICSlotCount())
         Js.Runtime.Gc.cardTableBase <- cardTableBase
@@ -114,6 +117,7 @@ type JsTabContext(heapSize: int) =
             // Shape ids and validity-cell indices above the checkpoint are reused
             // after this reset, so the global read stub cache must be emptied.
             Js.Runtime.Builtins.clearGlobalReadStubCache()
+            Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
             Js.Runtime.Context.initNativeHiddenShapeTable()
             Js.Runtime.Context.initNativeShapeTransitionTable()

@@ -826,10 +826,47 @@ let private isExplicitFunctionValueExpr expr =
     | Call(None, mi, [_; _]) when isModuleCall "JsHeap" mi && mi.Name = "functionValue" -> true
     | _ -> false
 
+/// The JS-visible `name` of a runtime function, from the label its author wrote
+/// (`"Array.prototype.map"`, `"Node.parentNode.get"`, a property key such as `"@@1"`).
+/// The label stays what diagnostics and the compiler see; `name` follows the spec:
+/// the last dotted segment, `get x` / `set x` for an accessor function, and
+/// `[Symbol.iterator]` for a well-known-symbol key.
+let jsVisibleFunctionName (label: string) : string =
+    let symbolName (segment: string) =
+        match segment with
+        | "@@0" -> "[Symbol.matchAll]"
+        | "@@1" | "@@iterator" -> "[Symbol.iterator]"
+        | "@@2" | "@@toPrimitive" -> "[Symbol.toPrimitive]"
+        | "@@3" | "@@toStringTag" -> "[Symbol.toStringTag]"
+        | "@@4" | "@@hasInstance" -> "[Symbol.hasInstance]"
+        | other -> other
+    if System.String.IsNullOrEmpty label || label.StartsWith("[", System.StringComparison.Ordinal) then label
+    else
+        // Split on dots outside brackets ("ThinStyle.[[Get]]", "X.[Symbol.iterator]").
+        let segments = ResizeArray<string>()
+        let current = System.Text.StringBuilder()
+        let mutable depth = 0
+        for ch in label do
+            if ch = '[' then depth <- depth + 1
+            elif ch = ']' then depth <- max 0 (depth - 1)
+            if ch = '.' && depth = 0 then
+                segments.Add(current.ToString())
+                current.Clear() |> ignore
+            else
+                current.Append(ch) |> ignore
+        segments.Add(current.ToString())
+        let count = segments.Count
+        let last = segments.[count - 1]
+        if count >= 2 && (last = "get" || last = "set") && segments.[count - 2] <> "prototype" then
+            last + " " + symbolName segments.[count - 2]
+        elif last = "" then label
+        else symbolName last
+
 let private preseedFunctionNameFromDirectExpr apiName functionExpr jsName =
     match functionExpr with
     | Var v when not (isJsHeapValueExpr functionExpr) ->
         let funcLabel = Ident.toLabel (Ident.gen v.Name)
+        let jsName = jsVisibleFunctionName jsName
         Js.IR.LowerToLowIR.preseedFunctionNames <- (funcLabel, jsName) :: Js.IR.LowerToLowIR.preseedFunctionNames
     | _ ->
         ()
@@ -2127,6 +2164,11 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (valueImp, _, env') = compileExpr env valueExpr
         (jsBuiltin "to_string" [valueImp], TInt64, env')
 
+    | Call(None, mi, [symbolExpr]) when isModuleCall "JsHeap" mi && mi.Name = "symbolKey" ->
+        let (symbolImp, _, env') = compileExpr env symbolExpr
+        // An indirect call through a fixed native cell (JsHeap.symbolToKeyCellAddress) to `symbol_to_key`.
+        (HL.RuntimeCall(HL.Load(W64, intLit Js.QuoteLang.JsHeap.symbolToKeyCellAddress), [symbolImp]), TInt64, env')
+
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "objectToStringTag" ->
         let (valueImp, _, env') = compileExpr env valueExpr
         (jsBuiltin "obj_tostring_tag" [valueImp], TInt64, env')
@@ -2242,15 +2284,19 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (radixImp, _, env'') = compileExpr env' radixExpr
         (jsBuiltin "parseInt_radix" [valueImp; radixImp], TInt64, env'')
 
-    | Call(None, mi, [valueExpr; digitsExpr]) when isModuleCall "JsHeap" mi && mi.Name = "numberToFixed" ->
-        let (valueImp, _, env') = compileExpr env valueExpr
-        let (digitsImp, _, env'') = compileExpr env' digitsExpr
-        (jsBuiltin "num_toFixed" [valueImp; digitsImp], TInt64, env'')
-
     | Call(None, mi, [valueExpr; radixExpr]) when isModuleCall "JsHeap" mi && mi.Name = "numberToStringRadix" ->
         let (valueImp, _, env') = compileExpr env valueExpr
         let (radixImp, _, env'') = compileExpr env' radixExpr
         (jsBuiltin "num_toString_radix" [valueImp; radixImp], TInt64, env'')
+
+    // `num_toFixed` is the two-argument entry of the number formatter: the number and the
+    // Smi `mode * 256 + argument` (JsHeap.NumFormatMode; the argument is at most 100).
+    | Call(None, mi, [valueExpr; modeExpr; argExpr]) when isModuleCall "JsHeap" mi && mi.Name = "numberFormat" ->
+        let (valueImp, _, envA) = compileExpr env valueExpr
+        let (modeImp, _, envB) = compileExpr envA modeExpr
+        let (argImp, _, envC) = compileExpr envB argExpr
+        let spec = HL.Op(IOr W64, [HL.Op(IShl W64, [modeImp; intLit 8L]); argImp])
+        (jsBuiltin "num_toFixed" [valueImp; mkSmiExpr spec], TInt64, envC)
 
     | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "mathFloor" ->
         let (valueImp, _, env') = compileExpr env valueExpr
@@ -2649,6 +2695,17 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (arrayImp, _, env') = compileExpr env arrayExpr
         let (indexImp, _, env'') = compileExpr env' indexExpr
         (jsBuiltin "arr_has_index" [arrayImp; mkSmiExpr indexImp], TInt64, env'')
+
+    // An indirect call through a fixed native cell (JsHeap.arrayIterPristineCellAddress)
+    // to a no-GC builtin; the result is a raw 0/1.
+    | Call(None, mi, [valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arrayIterationPristineFast" ->
+        let (valueImp, _, env') = compileExpr env valueExpr
+        (HL.RuntimeCall(HL.Load(W64, intLit Js.QuoteLang.JsHeap.arrayIterPristineCellAddress), [valueImp]), TInt64, env')
+
+    // An indirect call through a fixed native cell (after JsHeap.fnMetaCellAddress) to `fn_meta_set`.
+    | Call(None, mi, [tripleExpr]) when isModuleCall "JsHeap" mi && mi.Name = "functionMetaSet" ->
+        let (tripleImp, _, envA) = compileExpr env tripleExpr
+        (HL.RuntimeCall(HL.Load(W64, intLit (Js.QuoteLang.JsHeap.fnMetaCellAddress + 8L)), [tripleImp]), TInt64, envA)
 
     | Call(None, mi, [arrayExpr; indexExpr]) when isModuleCall "JsHeap" mi && mi.Name = "arraySetHole" ->
         let (arrayImp, _, env') = compileExpr env arrayExpr

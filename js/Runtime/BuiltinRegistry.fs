@@ -129,6 +129,28 @@ let regexCompileTraceProbeCountAddr = regexCompileTraceCounterAddr regexCompileT
 let regexCompileTraceMaxBytecodeLenAddr = regexCompileTraceCounterAddr regexCompileTraceMaxBytecodeLenSlot
 let regexCompileTraceFailedCountAddr = regexCompileTraceCounterAddr regexCompileTraceFailedCountSlot
 
+/// Process-local buffer of the array-iteration pristine check (not heap, not part of a
+/// snapshot). Cell 0: code address of `array_iter_pristine`, which runtime quotations
+/// call indirectly (JsHeap.arrayIterationPristineFast). Cells 1..4: its inline cache,
+/// (shapeId, slotIndex) for Array.prototype's @@iterator and for
+/// %ArrayIteratorPrototype%'s `next`.
+let private arrayIterPristineBuf =
+    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.arrayIterPristineCellAddress (8 * 8)
+let private arrayIterPristineCacheAddr = int64 arrayIterPristineBuf + 8L
+
+/// Forget the cached shapes. Shape ids are only meaningful within one world: they
+/// restart after an engine reset and each tab has its own shape table.
+let resetArrayIterPristineCache () =
+    for cell in 1 .. 4 do
+        Marshal.WriteInt64(arrayIterPristineBuf + nativeint (cell * 8), -1L)
+
+do resetArrayIterPristineCache()
+
+/// Process-local cells holding the code addresses of `fn_meta`, `fn_meta_set` and
+/// `symbol_to_key` (JsHeap.fnMetaCellAddress, + 8, + 16).
+let private fnMetaCellBuf =
+    Js.Asm.Memory.StableAlloc.allocFixed Js.QuoteLang.JsHeap.fnMetaCellAddress 24
+
 let private regexCompileTraceCapacity = 4096
 let private regexCompileTraceCapacityL = int64 regexCompileTraceCapacity
 let regexCompileTraceTableMaskValue = regexCompileTraceCapacityL - 1L
@@ -3702,58 +3724,42 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             Str.finish newStr
         @>
 
+        // Number::toString of a heap number; returns the ABSOLUTE address of the new string.
+        // Integers below 2^53 and values below 2^31 with an exact fraction in eighths are
+        // formatted here (their exact decimal expansion is the shortest round-trip one);
+        // everything else, NaN and the infinities included, goes to the managed core
+        // (Js.Runtime.NumberFormat) through its cell. That call does not touch the JS
+        // heap; the string is allocated after it returned.
         define "num_to_str" <@ fun (absPtr: int64) ->
             let bits = Num.bits absPtr
             let sign = (bits >>> 63) &&& 1L
             let absBits = bits &&& 0x7FFFFFFFFFFFFFFFL
-            let exp = (absBits >>> 52) &&& 0x7FFL
-            let mantissa = absBits &&& 0x000FFFFFFFFFFFFFL
-            if exp = 0x7FFL then
-                if mantissa <> 0L then
-                    Str.open_ (Str.literal "NaN")
-                elif sign = 1L then
-                    Str.open_ (Str.literal "-Infinity")
-                else
-                    Str.open_ (Str.literal "Infinity")
-            elif absBits = 0L then
+            if absBits = 0L then
                 Str.open_ (Str.literal "0")
             else
-                let signedInt = FloatI.toInt bits
-                if FloatI.fromInt signedInt = bits then
-                    let isNeg = signedInt < 0L
-                    let mutable n = if isNeg then -signedInt else signedInt
-                    let mutable digitCount = 0L
-                    let mutable tmp = n
-                    if tmp = 0L then digitCount <- 1L
-                    else
-                        while tmp > 0L do
-                            digitCount <- digitCount + 1L
-                            tmp <- tmp / 10L
-                    let strLen = if isNeg then digitCount + 1L else digitCount
-                    let out = Str.create strLen
-                    let mutable pos = strLen - 1L
-                    if n = 0L then
-                        Str.set out pos 48L
-                    else
-                        while n > 0L do
-                            Str.set out pos (n % 10L + 48L)
-                            n <- n / 10L
-                            pos <- pos - 1L
-                    if isNeg then Str.set out 0L 45L
-                    let total = 4L + strLen * 2L
-                    let aligned = (total + 7L) &&& -8L
-                    allocPtrSet (out + aligned) |> ignore
-                    out
-                else
-                    let absInt = FloatI.toInt absBits
-                    let fracBits = FloatI.sub absBits (FloatI.fromInt absInt)
-                    let scale = 1000000L
-                    let scaled = FloatI.mul fracBits (FloatI.fromInt scale)
-                    let rounded = FloatI.add scaled 0x3FE0000000000000L
-                    let fracRounded = FloatI.toInt rounded
-                    let carry = fracRounded / scale
-                    let intPart = absInt + carry
-                    let fracPart = fracRounded - carry * scale
+                let mutable intPart = -1L
+                let mutable fracTrim = 0L
+                let mutable fracLen = 0L
+                if absBits < 0x4340000000000000L then
+                    let whole = FloatI.toInt absBits
+                    if FloatI.fromInt whole = absBits then
+                        intPart <- whole
+                    elif absBits < 0x41E0000000000000L then
+                        let scaledBits = FloatI.mul absBits 0x4020000000000000L
+                        let scaled = FloatI.toInt scaledBits
+                        if FloatI.fromInt scaled = scaledBits then
+                            intPart <- scaled >>> 3
+                            let eighths = scaled &&& 7L
+                            if eighths = 4L then
+                                fracTrim <- 5L
+                                fracLen <- 1L
+                            elif (eighths &&& 1L) = 0L then
+                                fracTrim <- (eighths >>> 1) * 25L
+                                fracLen <- 2L
+                            else
+                                fracTrim <- eighths * 125L
+                                fracLen <- 3L
+                if intPart >= 0L then
                     let mutable intDigits = 0L
                     let mutable intTmp = intPart
                     if intTmp = 0L then intDigits <- 1L
@@ -3761,28 +3767,22 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         while intTmp > 0L do
                             intDigits <- intDigits + 1L
                             intTmp <- intTmp / 10L
-                    let mutable fracTrim = fracPart
-                    let mutable fracLen = 6L
-                    while fracLen > 0L && fracTrim % 10L = 0L do
-                        fracTrim <- fracTrim / 10L
-                        fracLen <- fracLen - 1L
-                    let prefix = if sign = 1L && (intPart <> 0L || fracPart <> 0L) then 1L else 0L
                     let strLen =
-                        if fracLen = 0L then prefix + intDigits
-                        else prefix + intDigits + 1L + fracLen
+                        if fracLen = 0L then sign + intDigits
+                        else sign + intDigits + 1L + fracLen
                     let out = Str.create strLen
-                    if prefix = 1L then Str.set out 0L 45L
+                    if sign = 1L then Str.set out 0L 45L
                     let mutable n = intPart
-                    let mutable intPos = prefix + intDigits - 1L
+                    let mutable intPos = sign + intDigits - 1L
                     if n = 0L then
-                        Str.set out prefix 48L
+                        Str.set out sign 48L
                     else
                         while n > 0L do
                             Str.set out intPos (n % 10L + 48L)
                             n <- n / 10L
                             intPos <- intPos - 1L
                     if fracLen <> 0L then
-                        let dotPos = prefix + intDigits
+                        let dotPos = sign + intDigits
                         Str.set out dotPos 46L
                         let mutable f = fracTrim
                         let mutable fracPos = fracLen - 1L
@@ -3794,6 +3794,49 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let aligned = (total + 7L) &&& -8L
                     allocPtrSet (out + aligned) |> ignore
                     out
+                else
+                    let strLen = callIndirect3 (load64i Js.QuoteLang.JsHeap.numFormatCellAddress) bits 0L 0L
+                    let out = Str.create strLen
+                    let mutable i = 0L
+                    while i < strLen do
+                        Str.set out i (load16i (Js.QuoteLang.JsHeap.numFormatTextAddress + i * 2L))
+                        i <- i + 1L
+                    let total = 4L + strLen * 2L
+                    let aligned = (total + 7L) &&& -8L
+                    allocPtrSet (out + aligned) |> ignore
+                    out
+        @>
+
+        // Number formatting in every mode (JsHeap.NumFormatMode; `mode` and `arg` are
+        // Smis): the managed core writes the text into its fixed native buffer and the
+        // string is allocated afterwards, so no heap address is live across the call.
+        // Reached through the cell at JsHeap.numFormatCellAddress + 8.
+        define "num_format" <@ fun (num: Val) (mode: Val) (arg: Val) ->
+            let bits =
+                if num &&& 7 = 1 then
+                    FloatI.fromInt (int64 (decodeSmi num))
+                elif num &&& 7 = 0 && num <> 0 then
+                    let mutable absVal = toAbsolute num
+                    let mutable heapTag = load8i absVal
+                    while heapTag = 7L do
+                        let fwdOfs = load32i (absVal + 4L)
+                        absVal <- toAbsolute (int32 fwdOfs)
+                        heapTag <- load8i absVal
+                    if heapTag = 0L then Num.bits absVal else 0x7FF8000000000000L
+                else
+                    0x7FF8000000000000L
+            let strLen =
+                callIndirect3
+                    (load64i Js.QuoteLang.JsHeap.numFormatCellAddress)
+                    bits
+                    (int64 (decodeSmi mode))
+                    (int64 (decodeSmi arg))
+            let out = Str.create strLen
+            let mutable i = 0L
+            while i < strLen do
+                Str.set out i (load16i (Js.QuoteLang.JsHeap.numFormatTextAddress + i * 2L))
+                i <- i + 1L
+            Str.finish out
         @>
 
         // String.fromCharCode: create 1-char string from Smi char code
@@ -3935,8 +3978,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 Str.finish out
         @>
 
-        // Convert any value to string representation.
-        // Keep this runtime-path free of managed calls.
+        // Convert any value to string representation. Numbers that are not small
+        // integers reach the managed formatting core through `num_to_str` (which touches
+        // no heap value); nothing else here calls managed code.
         define "to_string" <@ fun (value: Val) ->
             if value = 5 then Str.literal "true"
             elif value = 4 then Str.literal "false"
@@ -3987,9 +4031,10 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     // Heap string pass-through
                     value
                 elif heapTag = 5L then
-                    // Heap-allocated symbol: generate internal key "@@s<ptr>"
-                    let mutable n = int64 value
-                    if n < 0L then n <- -n
+                    // Heap-allocated symbol: the internal key "@@s<id>". The id is assigned by
+                    // symbol_alloc and kept in the last slot of the symbol's property array
+                    // (the address is not an identity: every collection moves the symbol).
+                    let mutable n = (int64 (load32i (toAbsolute (load32i (absVal + 8L)) + 64L))) >>> 3
                     let mutable digitCount = 0L
                     let mutable tmp = n
                     if tmp = 0L then digitCount <- 1L
@@ -4065,6 +4110,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let mutable k = 0L
                                 while k < elemLen do
                                     Str.set strAddr writePos (Str.get absElem k)
+                                    writePos <- writePos + 1L
+                                    k <- k + 1L
+                            elif elemHeapTag = 0L then
+                                // Number: formatted by the managed core into its fixed
+                                // buffer (it does not touch the JS heap).
+                                let elemLen = callIndirect3 (load64i Js.QuoteLang.JsHeap.numFormatCellAddress) (Num.bits absElem) 0L 0L
+                                let mutable k = 0L
+                                while k < elemLen do
+                                    Str.set strAddr writePos (load16i (Js.QuoteLang.JsHeap.numFormatTextAddress + k * 2L))
                                     writePos <- writePos + 1L
                                     k <- k + 1L
                         // null/undefined and unsupported element kinds stringify as empty
@@ -4451,7 +4505,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         else
                         // Check for hex (0x/0X), binary (0b/0B), octal (0o/0O)
                         let mutable radixMode = 0L  // 0=decimal, 16=hex, 2=binary, 8=octal
-                        if i + 1L < len && Str.get s i = 48L then  // '0'
+                        // (a signed radix literal such as "+0x1" is not a StringNumericLiteral)
+                        if i + 1L < len && Str.get s i = 48L
+                           && (i = 0L || (Str.get s (i - 1L) <> 43L && Str.get s (i - 1L) <> 45L)) then  // '0'
                             let nx = Str.get s (i + 1L)
                             if nx = 120L || nx = 88L then radixMode <- 16L; i <- i + 2L       // 'x'/'X'
                             elif nx = 98L || nx = 66L then radixMode <- 2L; i <- i + 2L       // 'b'/'B'
@@ -4526,7 +4582,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                     let frac = FloatI.div (FloatI.fromInt fracPart) (FloatI.fromInt fracDiv)
                                     fval <- FloatI.add fval frac
                                 if neg = 1L then
-                                    fval <- FloatI.sub 0L fval  // negate: 0.0 - val
+                                    fval <- fval ^^^ 0x8000000000000000L  // flip the sign bit (keeps -0)
                                 if hasE = 1L then
                                     let mutable ep = eVal * eSign
                                     let mutable mul = FloatI.fromInt 1L
@@ -4544,7 +4600,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 Num.create fval
                             else
                                 let v = if neg = 1L then -result else result
-                                if v >= -268435456L && v <= 268435455L then
+                                if neg = 1L && result = 0L then
+                                    Num.create 0x8000000000000000L  // "-0" is negative zero
+                                elif v >= -268435456L && v <= 268435455L then
                                     mkSmi (int32 v)
                                 else
                                     Num.create (FloatI.fromInt v)
@@ -7310,10 +7368,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 elif id = 4 then Str.literal "@@4"
                 else Str.literal "@@0"
             elif tag = 0 && sym <> 0 then
-                // Heap-allocated symbol: generate "@@s<ptr>" key using pointer as unique ID
-                // Prefix "@@s" (3 chars) + decimal digits of pointer value
-                let mutable n = int64 sym
-                if n < 0L then n <- -n
+                // Heap-allocated symbol: "@@s<id>", the id assigned by symbol_alloc (last
+                // slot of the symbol's property array). Anything else that is not a symbol
+                // (a string key) is passed through unchanged.
+                let mutable symAbs = toAbsolute sym
+                while load8i symAbs = 7L do
+                    symAbs <- toAbsolute (load32i (symAbs + 4L))
+                if load8i symAbs <> 5L then toOffset symAbs
+                else
+                let mutable n = (int64 (load32i (toAbsolute (load32i (symAbs + 8L)) + 64L))) >>> 3
                 let mutable digitCount = 0L
                 let mutable tmp = n
                 if tmp = 0L then digitCount <- 1L
@@ -7613,6 +7676,14 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let mutable i = 0L
                     while i < len && pos < bufSize - 1L do
                         store8i (bufBase + pos) (Str.get absV i) |> ignore
+                        pos <- pos + 1L
+                        i <- i + 1L
+                elif heapTag = 0L then
+                    // Number: the managed core formats it into its fixed buffer.
+                    let len = callIndirect3 (load64i Js.QuoteLang.JsHeap.numFormatCellAddress) (Num.bits absV) 0L 0L
+                    let mutable i = 0L
+                    while i < len && pos < bufSize - 1L do
+                        store8i (bufBase + pos) (load16i (Js.QuoteLang.JsHeap.numFormatTextAddress + i * 2L)) |> ignore
                         pos <- pos + 1L
                         i <- i + 1L
                 else
@@ -7931,6 +8002,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         @>
 
         // symbol_alloc: allocate a Symbol object (heapTag=5, same shape system as objects)
+        let symbolIdCounterOffset =
+            Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolIdCounter * 8L
         define "symbol_alloc" <@ fun (dummy: Val) ->
             let cap = 16L
             let objectBytes = 24L
@@ -7962,6 +8035,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 let slot = slots .@. zi
                 (slot .*-> fun s -> s.Value) *<- 0
                 zi <- zi + 1L
+
+            // Identity for property keys: a monotonically increasing id (Smi) in the last
+            // slot of the property array; the counter is a Smi in a runtime context heap
+            // slot. Keys are "@@s<id>" (symbol_to_key, to_string, obj_get_by_val, js_in).
+            let idCell = contextBase() + symbolIdCounterOffset
+            let prevId = load64i idCell
+            let nextId = (if (prevId &&& 7L) = 1L then prevId >>> 3 else 0L) + 1L
+            store64i idCell ((nextId <<< 3) ||| 1L) |> ignore
+            ((slots .@. 15L) .*-> fun s -> s.Value) *<- int32 ((nextId <<< 3) ||| 1L)
 
             // Slot 0 = active Symbol.prototype when installed; null during
             // early bootstrap before the QuoteLang Symbol surface is published.
@@ -8370,6 +8452,314 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         let companionPropsCap2 = 16L
         let companionObjectBytes2 = int64 (Js.Object.JsObject.alignedObjectSize 0)
         let companionPropsBytes2 = int64 (Js.Object.JsObject.alignedPropsArrayBytes (int companionPropsCap2))
+        // array_iter_pristine: 1 when iterating `value` cannot be told from indexing it.
+        // (a) a tag-4 array with no expando companion (so no own @@iterator and the
+        // intrinsic Array.prototype), (b) Array.prototype has an own shape DATA property
+        // @@iterator whose slot holds the engine's function, (c) %ArrayIteratorPrototype%
+        // has an own shape data property `next` holding the engine's `next`. Anything
+        // else answers 0 = "do not know" and the caller runs the generic check.
+        // (b) and (c) are inline caches keyed by the object's shape id: shapes are
+        // immutable, so a define / delete / attribute change is a different shape id (or
+        // leaves the slot holding something else), and a plain write changes the slot
+        // value, which is compared on every call. No write hooks.
+        let pristineCacheAddr = arrayIterPristineCacheAddr
+        let pristineIteratorHash = hashPropertyName "@@1"
+        let pristineNextHash = hashPropertyName "next"
+        let pristineHeapSlot (slot: int64) = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + slot * 8L
+        let pristineIteratorFnOffset = pristineHeapSlot Js.QuoteLang.JsHeap.RuntimeContextSlot.arrayIteratorFunction
+        let pristineIteratorProtoOffset = pristineHeapSlot Js.QuoteLang.JsHeap.RuntimeContextSlot.arrayIteratorPrototype
+        let pristineIteratorNextOffset = pristineHeapSlot Js.QuoteLang.JsHeap.RuntimeContextSlot.arrayIteratorNext
+        let largeArrayMapRefOffset = Js.QuoteLang.TypedPtr.Offsets.LargeArrayMapRef
+        define "array_iter_pristine" <@ fun (value: Val) ->
+            let mutable result = 0L
+            if (value &&& 7) = 0 && value <> 0 then
+                let mutable absArr = toAbsolute value
+                let mutable arrTag = load8i absArr
+                while arrTag = 7L do
+                    absArr <- toAbsolute (load32i(absArr + 4L))
+                    arrTag <- load8i absArr
+                if arrTag = 4L then
+                    let packed = int64 (load32i absArr)
+                    let companion =
+                        if ((packed >>> 16) &&& 0xFFFFL) = 0xFFFFL then int64 (load32i(absArr + largeArrayMapRefOffset))
+                        else int64 (load32i(absArr + 4L))
+                    if companion = 0L || (companion &&& 7L) <> 0L then
+                        let ctx = contextBase()
+                        let mutable ok = 1L
+                        let mutable which = 0L
+                        while which < 2L && ok = 1L do
+                            ok <- 0L
+                            let holder =
+                                if which = 0L then int32 (load64i(ctx + arrayProtoOffset2))
+                                else int32 (load64i(ctx + pristineIteratorProtoOffset))
+                            let expected =
+                                if which = 0L then int32 (load64i(ctx + pristineIteratorFnOffset))
+                                else int32 (load64i(ctx + pristineIteratorNextOffset))
+                            if (holder &&& 7) = 0 && holder <> 0 && expected <> 0 then
+                                let absHolder = toAbsolute holder
+                                if load8i absHolder = 2L then
+                                    let cell = pristineCacheAddr + which * 16L
+                                    let shapeId = int64 (load32i(absHolder + 4L))
+                                    let mutable slot = -1L
+                                    if load64i cell = shapeId then
+                                        slot <- load64i(cell + 8L)
+                                    else
+                                        let nameHash = if which = 0L then pristineIteratorHash else pristineNextHash
+                                        let shapeTableBase = load64i(ctx + shapeTableOffset2)
+                                        let descAddr = shapeTableBase + (shapeId >>> 8) * shapeDescSize2
+                                        let propCount = int64 (load32i(descAddr + propCountFieldOffset2))
+                                        let mutable blk = descAddr
+                                        let mutable bj = 0L
+                                        let mutable pi = 0L
+                                        while pi < propCount do
+                                            if bj >= maxPB2 then
+                                                blk <- load64i(blk + shapeHeaderSize2 + maxPB2 * propDescSize2)
+                                                bj <- 0L
+                                            let pd = blk + shapeHeaderSize2 + bj * propDescSize2
+                                            if load64i(pd + descNameHashOffset2) = nameHash then
+                                                let rawSlot = int64 (load32i(pd + descSlotIndexOffset2))
+                                                // Accessor properties (flag bits 0x18) are never pristine.
+                                                if ((rawSlot >>> 16) &&& 0x18L) = 0L then
+                                                    slot <- rawSlot &&& 0xFFFFL
+                                                pi <- propCount
+                                            else
+                                                bj <- bj + 1L
+                                                pi <- pi + 1L
+                                        store64i cell shapeId |> ignore
+                                        store64i (cell + 8L) slot |> ignore
+                                    if slot >= 0L then
+                                        let holderHdr = JsObject.header absHolder
+                                        let propsRef = int64 (JsObject.propsRef holderHdr)
+                                        if propsRef <> 0L && (propsRef &&& 7L) = 0L then
+                                            let slotPtr = JsObject.slotPtr holderHdr slot
+                                            let current = (slotPtr .*-> fun s -> s.Value) |> deref
+                                            if current = expected then ok <- 1L
+                            which <- which + 1L
+                        result <- ok
+            result
+        @>
+
+        // fn_meta(fn, which, key): the intrinsic `name` / `length` / source text of a
+        // function object, i.e. what the function has before page code redefines the
+        // property on its companion (callers look at the companion first).
+        //   which 0: name (a string; "" when the function has none; "bound <target>")
+        //   which 1: length (Smi)
+        //   which 2: Function.prototype.toString text
+        //   which 3: Smi 4 (non-writable, non-enumerable, configurable) when `fn` is a
+        //            function and `key` is the string "name" or "length", else Smi -1
+        //   which 4: the value of that own property for `key`, or 7 when there is none
+        // Layouts (see TypedPtr / BaselineV4.compileFunctionObjectWord): magic 0x42 with
+        // 4 slots is a page function (length and source in FuncTable's metadata table,
+        // by FuncIdx); 0x42 with >= 6 slots, companion Smi 0 and no name is a bound
+        // function [@16 target, @24 bound args]; 0x43 is a runtime function whose
+        // call-metadata word @16 carries the length.
+        let fnMetaTableBase = Js.Runtime.FuncTable.metaBaseAddress
+        define "fn_meta" <@ fun (fn: Val) (which: Val) (key: Val) ->
+            let fnAbsOf (bits: Val) =
+                if (bits &&& 7) <> 0 || bits = 0 then 0L
+                else
+                    let mutable a = toAbsolute bits
+                    let mutable t = load8i a
+                    while t = 7L do
+                        a <- toAbsolute (load32i(a + 4L))
+                        t <- load8i a
+                    if t = 3L then a else 0L
+            let isBoundAbs (a: int64) =
+                let packed = int64 (load32i a)
+                ((packed >>> 8) &&& 0xFFL) = 0x42L
+                && ((packed >>> 16) &&& 0xFFFFL) >= 6L
+                && load32i(a + 8L) = 1
+                && load32i(a + 12L) = 3
+                && fnAbsOf (load32i(a + 16L)) <> 0L
+            // The function a (possibly nested) bound function finally calls.
+            let baseAbsOf (bits: Val) =
+                let mutable a = fnAbsOf bits
+                let mutable guard = 0L
+                while a <> 0L && guard < 64L && isBoundAbs a do
+                    a <- fnAbsOf (load32i(a + 16L))
+                    guard <- guard + 1L
+                a
+            let boundDepthOf (bits: Val) =
+                let mutable a = fnAbsOf bits
+                let mutable depth = 0L
+                while a <> 0L && depth < 64L && isBoundAbs a do
+                    a <- fnAbsOf (load32i(a + 16L))
+                    depth <- depth + 1L
+                depth
+            // Heap ref of the name string in the header, or 0.
+            let headerNameOf (a: int64) =
+                if a = 0L then 0
+                else
+                    let n = load32i(a + 12L)
+                    if (n &&& 7) = 0 && n <> 0 then
+                        let mutable na = toAbsolute n
+                        let mutable nt = load8i na
+                        while nt = 7L do
+                            na <- toAbsolute (load32i(na + 4L))
+                            nt <- load8i na
+                        if nt = 1L then toOffset na else 0
+                    else 0
+            let lengthOf (bits: Val) =
+                let mutable a = fnAbsOf bits
+                let mutable boundArgs = 0L
+                let mutable guard = 0L
+                while a <> 0L && guard < 64L && isBoundAbs a do
+                    let args = load32i(a + 24L)
+                    if (args &&& 7) = 0 && args <> 0 && load8i (toAbsolute args) = 4L then
+                        boundArgs <- boundArgs + Arr.length (Arr.open_ args)
+                    a <- fnAbsOf (load32i(a + 16L))
+                    guard <- guard + 1L
+                let mutable len = 0L
+                if a <> 0L then
+                    let packed = int64 (load32i a)
+                    if ((packed >>> 8) &&& 0xFFL) = 0x42L then
+                        let idx = (int64 (load32i(a + 4L))) >>> 3
+                        if idx >= 0L then len <- int64 (load32i(fnMetaTableBase + idx * 16L))
+                    else
+                        // A negative Smi (int32): -(8 * (payload + 1)) + 1; length = payload >> 1.
+                        let meta = (int64 (load32i(a + 16L))) &&& 0xFFFFFFFFL
+                        if (meta &&& 7L) = 1L && (meta &&& 0x80000000L) <> 0L then
+                            len <- (((0x100000000L - meta + 1L) >>> 3) - 1L) >>> 1
+                let r = len - boundArgs
+                if r < 0L then 0L else r
+            let nameOf (bits: Val) =
+                let depth = boundDepthOf bits
+                let baseName0 = headerNameOf (baseAbsOf bits)
+                if depth = 0L && baseName0 <> 0 then baseName0
+                else
+                    let baseLen = if baseName0 = 0 then 0L else Str.length (Str.open_ baseName0)
+                    let out = Str.create (depth * 6L + baseLen)
+                    let mutable w = 0L
+                    let mutable d = 0L
+                    while d < depth do
+                        Str.set out w 0x62L
+                        Str.set out (w + 1L) 0x6FL
+                        Str.set out (w + 2L) 0x75L
+                        Str.set out (w + 3L) 0x6EL
+                        Str.set out (w + 4L) 0x64L
+                        Str.set out (w + 5L) 0x20L
+                        w <- w + 6L
+                        d <- d + 1L
+                    // Re-derive the name after the allocation.
+                    let baseName = headerNameOf (baseAbsOf bits)
+                    if baseName <> 0 then
+                        let src = Str.open_ baseName
+                        let mutable i = 0L
+                        while i < baseLen do
+                            Str.set out (w + i) (Str.get src i)
+                            i <- i + 1L
+                    Str.finish out
+            // "function <name>() { [native code] }"
+            let nativeTextOf (bits: Val) (withName: int64) =
+                let tailRef = Str.literal "() { [native code] }"
+                let name0 = if withName <> 0L then headerNameOf (fnAbsOf bits) else 0
+                let nameLen = if name0 = 0 then 0L else Str.length (Str.open_ name0)
+                let out = Str.create (9L + nameLen + 20L)
+                Str.set out 0L 0x66L
+                Str.set out 1L 0x75L
+                Str.set out 2L 0x6EL
+                Str.set out 3L 0x63L
+                Str.set out 4L 0x74L
+                Str.set out 5L 0x69L
+                Str.set out 6L 0x6FL
+                Str.set out 7L 0x6EL
+                Str.set out 8L 0x20L
+                let name = if withName <> 0L then headerNameOf (fnAbsOf bits) else 0
+                if name <> 0 then
+                    let src = Str.open_ name
+                    let mutable i = 0L
+                    while i < nameLen do
+                        Str.set out (9L + i) (Str.get src i)
+                        i <- i + 1L
+                let tail = Str.open_ tailRef
+                let mutable j = 0L
+                while j < 20L do
+                    Str.set out (9L + nameLen + j) (Str.get tail j)
+                    j <- j + 1L
+                Str.finish out
+            let textOf (bits: Val) =
+                let a = fnAbsOf bits
+                if a = 0L then 3
+                elif isBoundAbs a then nativeTextOf bits 0L
+                else
+                    let packed = int64 (load32i a)
+                    let mutable srcLen = 0L
+                    let mutable srcPtr = 0L
+                    if ((packed >>> 8) &&& 0xFFL) = 0x42L then
+                        let idx = (int64 (load32i(a + 4L))) >>> 3
+                        if idx >= 0L then
+                            srcLen <- int64 (load32i(fnMetaTableBase + idx * 16L + 4L))
+                            srcPtr <- load64i(fnMetaTableBase + idx * 16L + 8L)
+                    if srcLen > 0L && srcPtr <> 0L then
+                        let out = Str.create srcLen
+                        let mutable i = 0L
+                        while i < srcLen do
+                            Str.set out i (load16i (srcPtr + i * 2L))
+                            i <- i + 1L
+                        Str.finish out
+                    else
+                        nativeTextOf bits 1L
+            // 1 = "name", 2 = "length", 0 = anything else.
+            let keyKind (k: Val) =
+                if (k &&& 7) <> 0 || k = 0 then 0L
+                else
+                    let mutable ka = toAbsolute k
+                    let mutable kt = load8i ka
+                    while kt = 7L do
+                        ka <- toAbsolute (load32i(ka + 4L))
+                        kt <- load8i ka
+                    if kt <> 1L then 0L
+                    else
+                        let n = Str.length ka
+                        if n = 4L && Str.get ka 0L = 0x6EL && Str.get ka 1L = 0x61L && Str.get ka 2L = 0x6DL && Str.get ka 3L = 0x65L then 1L
+                        elif n = 6L && Str.get ka 0L = 0x6CL && Str.get ka 1L = 0x65L && Str.get ka 2L = 0x6EL && Str.get ka 3L = 0x67L && Str.get ka 4L = 0x74L && Str.get ka 5L = 0x68L then 2L
+                        else 0L
+            if fnAbsOf fn = 0L then
+                (if which = 3 then mkSmi (-1) elif which = 4 then 7 else 3)
+            elif which = 0 then nameOf fn
+            elif which = 1 then mkSmi (int32 (lengthOf fn))
+            elif which = 2 then textOf fn
+            else
+                let kind = keyKind key
+                if kind = 0L then (if which = 3 then mkSmi (-1) else 7)
+                elif which = 3 then mkSmi 4
+                elif kind = 1L then nameOf fn
+                else mkSmi (int32 (lengthOf fn))
+        @>
+
+        // fn_meta_set([fn, name, length]): give a runtime function its intrinsic name
+        // (header @12; not on a bound function, whose header name stays undefined - that
+        // is how it is recognised) and length (the length bits of the call-metadata
+        // word @16 of a 0x43 function: nothing else reads them; bit 0, has-env, is
+        // kept). Used once, when the runtime is installed (FunctionMetaRuntime).
+        define "fn_meta_set" <@ fun (triple: Val) ->
+            if (triple &&& 7) = 0 && triple <> 0 && load8i (toAbsolute triple) = 4L then
+                let arr = Arr.open_ triple
+                if Arr.length arr >= 3L then
+                    let fn = Arr.get arr 0L
+                    let name = Arr.get arr 1L
+                    let len = Arr.get arr 2L
+                    if (fn &&& 7) = 0 && fn <> 0 then
+                        let mutable a = toAbsolute fn
+                        let mutable t = load8i a
+                        while t = 7L do
+                            a <- toAbsolute (load32i(a + 4L))
+                            t <- load8i a
+                        if t = 3L then
+                            let packed = int64 (load32i a)
+                            let magic = (packed >>> 8) &&& 0xFFL
+                            let isBound = magic = 0x42L && ((packed >>> 16) &&& 0xFFFFL) >= 6L && load32i(a + 8L) = 1
+                            if not isBound && (name &&& 7) = 0 && name <> 0 then
+                                writeBarrier (ptr<JsArrayHeader> a) (int64 name)
+                                store32i (a + 12L) name |> ignore
+                            let meta = (int64 (load32i(a + 16L))) &&& 0xFFFFFFFFL
+                            if magic = 0x43L && (meta &&& 7L) = 1L && (meta &&& 0x80000000L) <> 0L && (len &&& 7) = 1 then
+                                let payload = ((0x100000000L - meta + 1L) >>> 3) - 1L
+                                let newPayload = ((int64 len >>> 3) <<< 1) ||| (payload &&& 1L)
+                                store32i (a + 16L) (int32 (((-(newPayload + 1L)) <<< 3) ||| 1L)) |> ignore
+            3
+        @>
+
         define "obj_get_prototype" <@ fun (obj: Val) ->
             let tag = obj &&& 7
             if tag = 0 && obj <> 0 then
@@ -9281,7 +9671,15 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 found <- 5L
                         bj <- bj + 1L
                         j <- j + 1L
-                    found
+                    // A function's intrinsic `name` / `length` are own properties too.
+                    if found = 4L && (obj &&& 7) = 0 && obj <> 0 && (load8i (toAbsolute obj) = 3L || load8i (toAbsolute obj) = 7L)
+                       && callIndirect3 (load64i Js.QuoteLang.JsHeap.fnMetaCellAddress) (int64 obj) 3L (int64 nameStr) <> int64 (mkSmi (-1)) then
+                        5L
+                    else
+                        found
+                elif (obj &&& 7) = 0 && obj <> 0 && (load8i (toAbsolute obj) = 3L || load8i (toAbsolute obj) = 7L)
+                     && callIndirect3 (load64i Js.QuoteLang.JsHeap.fnMetaCellAddress) (int64 obj) 3L (int64 nameStr) <> int64 (mkSmi (-1)) then
+                    5
                 else
                     4
 
@@ -9911,122 +10309,16 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             str
         @>
 
-        // =========================================================================
-        // Number.prototype.toFixed builtin
-        // Takes a number Val and digits count (Smi), returns string
-        // Simplified: just converts integer part to string
-        // =========================================================================
-        define "num_toFixed" <@ fun (num: Val) (digits: Val) ->
-            let tag = num &&& 7
-            if tag = 1 then
-                // Smi: convert to string, append ".0" if digits > 0
-                let raw = int64 (decodeSmi num)
-                let digs = int64 (decodeSmi digits)
-                if digs = 0L then
-                    // Just integer
-                    let isNeg = raw < 0L
-                    let mutable n = if isNeg then -raw else raw
-                    let mutable digitCount = 0L
-                    let mutable tmp = n
-                    if tmp = 0L then digitCount <- 1L
-                    else
-                        while tmp > 0L do
-                            digitCount <- digitCount + 1L
-                            tmp <- tmp / 10L
-                    let strLen = if isNeg then digitCount + 1L else digitCount
-                    let newStr = Str.create strLen
-                    let mutable pos = strLen - 1L
-                    if n = 0L then
-                        Str.set newStr 0L 48L
-                    else
-                        while n > 0L do
-                            Str.set newStr pos (n % 10L + 48L)
-                            n <- n / 10L
-                            pos <- pos - 1L
-                    if isNeg then Str.set newStr 0L 45L
-                    Str.finish newStr
-                else
-                    // Integer + decimal places (all zeros)
-                    let isNeg = raw < 0L
-                    let mutable n = if isNeg then -raw else raw
-                    let mutable digitCount = 0L
-                    let mutable tmp = n
-                    if tmp = 0L then digitCount <- 1L
-                    else
-                        while tmp > 0L do
-                            digitCount <- digitCount + 1L
-                            tmp <- tmp / 10L
-                    let strLen = (if isNeg then digitCount + 1L else digitCount) + 1L + digs  // +1 for dot
-                    let newStr = Str.create strLen
-                    let startPos = if isNeg then 1L else 0L
-                    let mutable pos = startPos + digitCount - 1L
-                    if n = 0L then
-                        Str.set newStr startPos 48L
-                    else
-                        while n > 0L do
-                            Str.set newStr pos (n % 10L + 48L)
-                            n <- n / 10L
-                            pos <- pos - 1L
-                    if isNeg then Str.set newStr 0L 45L
-                    // Write dot and zeros
-                    let dotPos = startPos + digitCount
-                    Str.set newStr dotPos 46L  // '.'
-                    let mutable di = 0L
-                    while di < digs do
-                        Str.set newStr (dotPos + 1L + di) 48L  // '0'
-                        di <- di + 1L
-                    Str.finish newStr
-            elif tag = 0 && num <> 0 then
-                // HeapNumber: extract float, multiply by 10^digs, format
-                let abs = toAbsolute num
-                let ht = load8i abs
-                if ht = 0L then
-                    let digs = int64 (decodeSmi digits)
-                    let bits = Num.bits abs
-                    let sign = (bits >>> 63) &&& 1L
-                    // Strip sign for correct rounding, multiply by 10^digs, round
-                    let absBits = bits &&& 0x7FFFFFFFFFFFFFFFL
-                    let scale = FloatI.pow (FloatI.fromInt 10L) (FloatI.fromInt digs)
-                    let scaled = FloatI.mul absBits scale
-                    // Round by adding 0.5 before truncation (0x3FE0000000000000 = 0.5 in IEEE 754)
-                    let rounded = FloatI.add scaled 0x3FE0000000000000L
-                    let mutable intVal = FloatI.toInt rounded
-                    // Split into integer and decimal parts
-                    let mutable pow10 = 1L
-                    let mutable di = 0L
-                    while di < digs do
-                        pow10 <- pow10 * 10L
-                        di <- di + 1L
-                    let intPart = intVal / pow10
-                    let fracPart = intVal - intPart * pow10
-                    // Count digits in integer part
-                    let mutable digitCount = 0L
-                    let mutable tmp = intPart
-                    if tmp = 0L then digitCount <- 1L
-                    else while tmp > 0L do digitCount <- digitCount + 1L; tmp <- tmp / 10L
-                    // Build string
-                    let strLen = (if sign = 1L then 1L else 0L) + digitCount + (if digs > 0L then 1L + digs else 0L)
-                    let newStr = Str.create strLen
-                    let startPos = if sign = 1L then 1L else 0L
-                    if sign = 1L then Str.set newStr 0L 45L  // '-'
-                    // Write integer part
-                    let mutable pos = startPos + digitCount - 1L
-                    let mutable n = intPart
-                    if n = 0L then Str.set newStr startPos 48L
-                    else while n > 0L do Str.set newStr pos (n % 10L + 48L); n <- n / 10L; pos <- pos - 1L
-                    // Write decimal part
-                    if digs > 0L then
-                        let dotPos = startPos + digitCount
-                        Str.set newStr dotPos 46L  // '.'
-                        let mutable fi = digs - 1L
-                        let mutable frac = fracPart
-                        while fi >= 0L do
-                            Str.set newStr (dotPos + 1L + fi) (frac % 10L + 48L)
-                            frac <- frac / 10L
-                            fi <- fi - 1L
-                    Str.finish newStr
-                else Str.literal "0"
-            else Str.literal "0"
+        // The two-argument entry of the number formatter (JsHeap.numberFormat lowers to
+        // it; the name is historical): a number and the Smi `mode * 256 + argument`
+        // (JsHeap.NumFormatMode) -> string. Forwards to `num_format`.
+        define "num_toFixed" <@ fun (num: Val) (spec: Val) ->
+            let packed = int64 (decodeSmi spec)
+            int32 (callIndirect3
+                    (load64i (Js.QuoteLang.JsHeap.numFormatCellAddress + 8L))
+                    (int64 num)
+                    (int64 (mkSmi (int32 (packed >>> 8))))
+                    (int64 (mkSmi (int32 (packed &&& 255L)))))
         @>
 
         // =========================================================================
@@ -10063,41 +10355,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         pos <- pos - 1L
                 if isNeg then Str.set newStr 0L 45L  // '-'
                 Str.finish newStr
-            elif tag = 0 && num <> 0 then
-                // HeapNumber: extract float, convert integer part to radix string
-                let abs = toAbsolute num
-                let ht = load8i abs
-                if ht = 0L then
-                    let bits = Num.bits abs
-                    let sign = (bits >>> 63) &&& 1L
-                    // Convert float to integer (truncate)
-                    let mutable n = FloatI.toInt bits
-                    if n < 0L then n <- -n
-                    // Count digits
-                    let mutable digitCount = 0L
-                    let mutable tmp = n
-                    if tmp = 0L then digitCount <- 1L
-                    else
-                        while tmp > 0L do
-                            digitCount <- digitCount + 1L
-                            tmp <- tmp / r
-                    let strLen = if sign = 1L then digitCount + 1L else digitCount
-                    let newStr = Str.create strLen
-                    let mutable pos = strLen - 1L
-                    if n = 0L then
-                        let startPos = if sign = 1L then 1L else 0L
-                        Str.set newStr startPos 48L
-                    else
-                        while n > 0L do
-                            let d = n % r
-                            let ch = if d < 10L then d + 48L else d - 10L + 97L
-                            Str.set newStr pos ch
-                            n <- n / r
-                            pos <- pos - 1L
-                    if sign = 1L then Str.set newStr 0L 45L  // '-'
-                    Str.finish newStr
-                else Str.literal "0"
-            else Str.literal "0"
+            else
+                // Not a Smi: fractions, large values, NaN and the infinities.
+                int32 (callIndirect3
+                        (load64i (Js.QuoteLang.JsHeap.numFormatCellAddress + 8L))
+                        (int64 num)
+                        (int64 (mkSmi 1))  // JsHeap.NumFormatMode.radix
+                        (int64 radix))
         @>
 
         // Register extra builtins (SpecBuiltins etc.) into same batch
@@ -10138,6 +10402,19 @@ let getAddress (name: string) : int64 =
     | Some b -> b.Address
     | None when not initialized -> failwithf "Builtin not registered yet: %s" name
     | None -> failwithf "Unknown builtin: %s" name
+
+/// Publish the code address of `array_iter_pristine` into its fixed cell and drop the
+/// inline cache. Needed on every startup path (cold init and snapshot load alike): the
+/// buffer is process-local and runtime quotations call the builtin through the cell.
+let publishArrayIterPristine () =
+    Marshal.WriteInt64(arrayIterPristineBuf, getAddress "array_iter_pristine")
+    resetArrayIterPristineCache ()
+    Marshal.WriteInt64(fnMetaCellBuf, getAddress "fn_meta")
+    Marshal.WriteInt64(fnMetaCellBuf + 8n, getAddress "fn_meta_set")
+    Marshal.WriteInt64(fnMetaCellBuf + 16n, getAddress "symbol_to_key")
+    // Number formatting: the managed core's JIT entry and `num_format`.
+    Marshal.WriteInt64(Js.Runtime.NumberFormat.cellAddress, getAddress "num_format_host")
+    Marshal.WriteInt64(Js.Runtime.NumberFormat.cellAddress + 8n, getAddress "num_format")
 
 /// True iff the builtin's `Address` is a managed P/Invoke stub (vs CPS-compiled
 /// native).  Callers should emit a SysV stack-alignment prelude before issuing

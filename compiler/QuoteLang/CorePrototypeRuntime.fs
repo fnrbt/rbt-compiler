@@ -31,8 +31,20 @@ let corePrototypeMethodsQuotation : Expr<JsHeap.Value> =
                 else
                     true
 
+        /// Object.prototype.toString: an object whose @@toStringTag (own or
+        /// inherited) is a string reports that; everything else its built-in tag.
         and objectToString (thisArg: JsHeap.Value) =
-            JsHeap.objectToStringTag thisArg
+            // (ValueKind.other: a symbol, whose tag comes from Symbol.prototype.)
+            if JsHeap.kind thisArg = JsHeap.ValueKind.object || JsHeap.kind thisArg = JsHeap.ValueKind.other then
+                let tag = JsHeap.getInvokingAccessors thisArg (JsHeap.nameLiteral "@@3")
+                if JsHeap.kind tag = JsHeap.ValueKind.string then
+                    JsHeap.concat
+                        (JsHeap.concat (JsHeap.stringLiteral "[object ") tag)
+                        (JsHeap.stringLiteral "]")
+                else
+                    JsHeap.objectToStringTag thisArg
+            else
+                JsHeap.objectToStringTag thisArg
 
         /// Object.prototype.propertyIsEnumerable: an own property whose descriptor says so.
         and objectPropertyIsEnumerable (thisArg: JsHeap.Value) (key: JsHeap.Value) =

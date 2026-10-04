@@ -2809,6 +2809,14 @@ let registerManagedPrimitiveI64ArgI64ResultBuiltin2 (jit: JitCompiler) (name: st
 let registerManagedPrimitiveI64ArgI64ResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
     registerManagedPrimitiveBuiltin3 jit name callback
 
+/// Register the managed Number -> String core (Js.Runtime.NumberFormat.format: IEEE754
+/// bits, mode, argument -> text length; the text goes to a fixed native buffer). The
+/// delegate is process-local, so this runs on every startup path, cold and snapshot
+/// alike; JIT code reaches the stub through the cell BuiltinRegistry publishes.
+let registerNumberFormatHelper (jit: JitCompiler) =
+    registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "num_format_host"
+        (DomTernaryDelegate(fun bits mode argument -> Js.Runtime.NumberFormat.format bits mode argument))
+
 let private formatBuiltinHotName (bits: int64) (count: int64) =
     if bits = 0L || count = 0L then
         "<empty>"
@@ -7151,7 +7159,7 @@ let initializeIC (jit: JitCompiler) =
     ]
     // String(x) is ToString(x): compiled after the group so it reaches the coercing to_string.
     let toStringAddr = Js.Runtime.BuiltinRegistry.getAddress "to_string"
-    compileSingleBuiltin jit (createJsStringConstructorBuiltin toStringAddr) 2 |> ignore
+    compileSingleBuiltin jit (createJsStringConstructorBuiltin toStringAddr fnApplyAddr) 2 |> ignore
 
 // ============================================================================
 // Demo

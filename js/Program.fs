@@ -399,6 +399,8 @@ let private cloneRuntimeImage () =
     // validity-cell indices are reused afterwards, and the slow-init (None) path
     // below skips invalidateAllICSlots, so clearing here covers every reset.
     Js.Runtime.Builtins.clearGlobalReadStubCache()
+    // Same for the array-iteration pristine check's (shapeId, slot) inline cache.
+    Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
     match runtimeImage with
     | None -> () // Runtime image is created by ensureJitInitialized.
     | Some image ->
@@ -566,6 +568,9 @@ let resetEngineForTesting () =
     Js.Compile.JsIRToHL.resetProcessLocalStateForTesting()
     Js.Runtime.BuiltinRegistry.resetForTesting()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()
+    // Shape ids restart with the fresh ShapeRegistry: drop the array-iteration
+    // pristine check's (shapeId, slot) inline cache.
+    Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
     // The global read stub cache keys on (shapeId, validity-cell idx); a fresh
     // ShapeRegistry below restarts shape ids from scratch, so stale entries must
     // be dropped or they alias the next world's shapes.
@@ -684,6 +689,12 @@ let ensureJitInitialized() =
             // Refresh process-local primitive callback stubs used by the restored
             // runtime heap and patch the snapshot entry points to jump to them.
             Js.Runtime.ObjectDef.registerProcessLocalRuntimePrimitives jit
+        // Runtime quotations reach `array_iter_pristine` through a fixed native cell
+        // that no snapshot contains: publish its address on cold and snapshot paths.
+        // The number-formatting core is a managed helper: register its process-local
+        // stub before the cells are published (cold and snapshot paths alike).
+        Js.Compile.Compile.registerNumberFormatHelper jit
+        Js.Runtime.BuiltinRegistry.publishArrayIterPristine()
         // The microtask checkpoint managed delegate is process-local state and
         // cannot be restored from a code snapshot.  Cold initialization builds
         // it as part of initializeIC; snapshot initialization must rebuild it
@@ -4101,11 +4112,12 @@ let testLevel45() =
     test "globalThis identity" "globalThis === globalThis" "true"
 
     // Array.keys/values/entries
-    test "Array keys" "var a = [10,20,30]; var k = a.keys(); k.length" "3"
-    test "Array keys values" "var a = [10,20,30]; var k = a.keys(); k[0] + k[1] + k[2]" "3"
-    test "Array values" "var a = [10,20,30]; var v = a.values(); v[0] + v[1] + v[2]" "60"
-    test "Array entries" "var a = [10,20]; var e = a.entries(); e.length" "2"
-    test "Array entries length" "var a = [10,20]; var e = a.entries(); e.length" "2"
+    // keys / values / entries return Array Iterator objects (expected values from Node).
+    test "Array keys" "var a = [10,20,30]; var k = a.keys(); typeof k.next + ':' + k.length + ':' + Array.from(k).length" "function:undefined:3"
+    test "Array keys values" "var a = [10,20,30]; var k = Array.from(a.keys()); k[0] + k[1] + k[2]" "3"
+    test "Array values" "var a = [10,20,30]; var v = Array.from(a.values()); v[0] + v[1] + v[2]" "60"
+    test "Array entries" "var a = [10,20]; var e = a.entries(); var r = e.next(); r.value[0] + ':' + r.value[1] + ':' + r.done + ':' + e.length" "0:10:false:undefined"
+    test "Array entries length" "var a = [10,20]; Array.from(a.entries()).length" "2"
     test "Array sym iter fn" "typeof [1,2][Symbol.iterator]" "function"
     test "Array sym iter next" "var it = [10,20][Symbol.iterator](); var a = it.next(); var b = it.next(); '' + a.value + ',' + a.done + ';' + b.value + ',' + b.done" "10,false;20,false"
 

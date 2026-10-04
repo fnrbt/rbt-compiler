@@ -40,6 +40,9 @@ let nameLiteral (_name: string) : Name = failwith "QuoteLang marker"
 let stringLiteral (_value: string) : Value = failwith "QuoteLang marker"
 let functionValue ([<Js.QuoteLang.QuoteLang.JsCallable>] _function: 'fn) (_name: Name) : Value = failwith "QuoteLang marker"
 let toString (_value: Value) : Value = failwith "QuoteLang marker"
+/// The property key string of a symbol: "@@N" for a well-known symbol immediate,
+/// "@@s<id>" for a heap symbol (builtin `symbol_to_key`); a string is passed through.
+let symbolKey (_symbol: Value) : Value = failwith "QuoteLang marker"
 let objectToStringTag (_value: Value) : Value = failwith "QuoteLang marker"
 let concat (_left: Value) (_right: Value) : Value = failwith "QuoteLang marker"
 let arrayJoinFast (_array: Value) (_separator: Value) : Value = failwith "QuoteLang marker"
@@ -65,7 +68,6 @@ let strSearchRegex (_str: Value) (_regex: Value) : Value = failwith "QuoteLang m
 let strMatchRegex (_str: Value) (_regex: Value) : Value = failwith "QuoteLang marker"
 let parseIntValue (_value: Value) : Value = failwith "QuoteLang marker"
 let parseIntRadixValue (_value: Value) (_radix: Value) : Value = failwith "QuoteLang marker"
-let numberToFixed (_value: Value) (_digits: Value) : Value = failwith "QuoteLang marker"
 let numberToStringRadix (_value: Value) (_radix: Value) : Value = failwith "QuoteLang marker"
 let mathFloor (_value: Value) : Value = failwith "QuoteLang marker"
 let mathCeil (_value: Value) : Value = failwith "QuoteLang marker"
@@ -77,6 +79,8 @@ let consoleLogValue (_value: Value) : Value = failwith "QuoteLang marker"
 let consoleLogSpace () : Value = failwith "QuoteLang marker"
 let consoleLogNewline () : Value = failwith "QuoteLang marker"
 let symbolAlloc () : Value = failwith "QuoteLang marker"
+/// Well-known symbols are immediates named "@@<id>" as property keys: 1 iterator,
+/// 2 toPrimitive, 3 toStringTag, 4 hasInstance, 0 matchAll.
 let wellKnownSymbol (_id: int64) : Value = failwith "QuoteLang marker"
 let publishSymbolContext
     (_ctor: Value)
@@ -129,8 +133,116 @@ module RuntimeContextSlot =
     let arrayIteratorNext = 28L
     // 29..45: iteration protocol and async intrinsics, numbered in CoroutineLayout.ContextSlot.
     // 46..55: language-construct intrinsics, numbered in LangIntrinsicsRuntime.Slot.
+    /// The iteration intrinsics: a fixed-length array (never handed to page code)
+    /// indexed by `IteratorIntrinsic`. Element 0 is %IteratorPrototype%, the one object
+    /// every built-in iterator prototype (array, map, set, string, regexp-string,
+    /// generator) inherits from. Created by whichever runtime module needs it first.
+    /// (An array, not hidden slots of %IteratorPrototype%: hidden-slot shapes written
+    /// while the runtime is being installed do not survive the world reset.)
+    let iteratorIntrinsics = 56L
+    /// Smi counter of symbol ids (symbol_alloc): a symbol's property key is "@@s<id>".
+    let symbolIdCounter = 57L
+    /// Object mapping a symbol's key string ("@@s<id>") to the symbol, for
+    /// Object.getOwnPropertySymbols / Reflect.ownKeys (SymbolRuntime registers every
+    /// symbol it creates; the symbols stay alive as long as the realm).
+    let symbolsByKey = 58L
+    /// The Symbol.for registry: an array of keys and the array of their symbols.
+    let symbolForKeys = 59L
+    let symbolForValues = 60L
+    /// A function that throws the TypeError of converting a symbol to a string or a
+    /// number (called by the coercing `to_string` / `to_number` builtins).
+    let symbolCoercionThrower = 61L
+    /// Symbol.prototype.toString as installed: String(symbol) calls it.
+    let symbolDescriptiveString = 62L
+    /// A function reading `value.then` (BrowserPromiseRuntime): the promise resolve
+    /// function calls it protected, so a throwing `then` getter rejects the promise.
+    let promiseThenReader = 63L
+
+/// Indices into the iteration-intrinsics array (RuntimeContextSlot.iteratorIntrinsics).
+module IteratorIntrinsic =
+    let iteratorPrototype = 0L
+    let mapIteratorPrototype = 1L
+    let setIteratorPrototype = 2L
+    let stringIteratorPrototype = 3L
+    let regExpStringIteratorPrototype = 4L
+    /// The functions the engine installed, for "is it still the original" checks.
+    let stringIteratorFunction = 5L
+    let stringIteratorNext = 6L
+    let mapSet = 7L
+    let setAdd = 8L
+    let weakMapSet = 9L
+    let weakSetAdd = 10L
+    /// The `next` of %MapIteratorPrototype% / %SetIteratorPrototype% as installed, and
+    /// for each built-in iterator an internal step function (never handed to page code):
+    /// step(this = iterator) answers the next value itself, or the done sentinel
+    /// (CoroutineLayout.ContextSlot.forofDone), without allocating a result object. The
+    /// iteration protocol calls it instead of `next` when `next` is still the original.
+    let mapIteratorNext = 11L
+    let mapIteratorStep = 12L
+    let setIteratorNext = 13L
+    let setIteratorStep = 14L
+    let arrayIteratorStep = 15L
+    let count = 16L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
+
+/// Fixed native address of a small process-local buffer (not heap, not part of a
+/// snapshot): cell 0 holds the code address of the `array_iter_pristine` builtin, the
+/// cells after it its inline cache. Allocated and published by BuiltinRegistry.
+let arrayIterPristineCellAddress = 0x50010E000000L
+
+/// Fixed native address of the cell holding the code address of the `fn_meta` builtin
+/// (BuiltinRegistry): a function's intrinsic `name`, `length` and source text. Other
+/// builtins call it through this cell. The next cell (+ 8) holds `fn_meta_set`.
+let fnMetaCellAddress = 0x50010F000000L
+
+/// The cell after those two (+ 16) holds the code address of `symbol_to_key`.
+let symbolToKeyCellAddress = fnMetaCellAddress + 16L
+
+/// Fixed native address of the process-local number-formatting block (not heap, not part
+/// of a snapshot; allocated by Js.Runtime.NumberFormat, published by BuiltinRegistry):
+/// cell 0 holds the code address of the managed formatting helper
+/// `(float64 bits, mode, argument) -> length`, cell 1 (+ 8) the code address of the
+/// `num_format` builtin `(number value, Smi mode, Smi argument) -> string value`, and
+/// the UTF-16 text the helper produced starts at `numFormatTextAddress`.
+let numFormatCellAddress = 0x500110000000L
+let numFormatTextAddress = numFormatCellAddress + 64L
+
+/// Formatting modes shared by the managed helper and its callers.
+module NumFormatMode =
+    /// Number::toString (shortest round-trip digits, ECMAScript layout).
+    [<Literal>]
+    let shortest = 0L
+    /// Number.prototype.toString(radix), argument = radix 2..36.
+    [<Literal>]
+    let radix = 1L
+    /// Number.prototype.toFixed, argument = fraction digits 0..100.
+    [<Literal>]
+    let fixed_ = 2L
+    /// Number.prototype.toPrecision, argument = precision 1..100.
+    [<Literal>]
+    let precision = 3L
+    /// Number.prototype.toExponential, argument = fraction digits 0..100.
+    [<Literal>]
+    let exponential = 4L
+    /// Number.prototype.toExponential with no argument (as many digits as necessary).
+    [<Literal>]
+    let exponentialShortest = 5L
+
+/// Format a number: `mode` is a NumFormatMode, `argument` its integer argument (0..100).
+/// Lowers to the `num_toFixed` builtin, which forwards to `num_format`.
+let numberFormat (_value: Value) (_mode: int64) (_argument: int64) : Value = failwith "QuoteLang marker"
+
+/// Give a runtime function its intrinsic `name` and `length`: `triple` is the array
+/// [function; name string; length]. Calls `fn_meta_set` (BuiltinRegistry) through the
+/// cell after `fnMetaCellAddress`. Used once, when the runtime is installed.
+let functionMetaSet (_triple: Value) : Value = failwith "QuoteLang marker"
+
+/// True when iterating this value is certainly unobservable: it is a plain array with
+/// no expando companion, `Array.prototype[Symbol.iterator]` is an own data property
+/// holding the engine's function and `%ArrayIteratorPrototype%.next` likewise. False
+/// means "do not know": the caller runs the generic check. Never allocates.
+let arrayIterationPristineFast (_value: Value) : bool = failwith "QuoteLang marker"
 let runtimeContextSet (_slotId: int64) (_value: Value) : Value = failwith "QuoteLang marker"
 
 let call (_fn: Value) (_thisArg: Value) (_argsArray: Value) : Value = failwith "QuoteLang marker"
@@ -312,6 +424,27 @@ module HiddenSlot =
     let promiseDeferredReactionQueue = 123L
     let promiseReactionDrain = 124L
     // 136: generator activation, see CoroutineLayout.hiddenActivation.
+    // 140..: built-in iterators and Map/Set storage (this file).
+    /// Smi kind of a built-in iterator object: array 1 keys / 2 values / 3 entries,
+    /// map 11 / 12 / 13, set 22 / 23, string 31, regexp-string 41. `next` checks it,
+    /// so a `next` applied to anything else is a TypeError.
+    let iteratorKind = 140L
+    /// Map/Set iterator: the table (see mapTable) the index refers to.
+    let iteratorTable = 141L
+    /// Map/Set: Smi count of tombstoned entries in the keys array.
+    let collectionTombstones = 142L
+    /// Map/Set: the current table, a 3-element array [keys; next table; cleared].
+    /// A new table replaces it when the collection is compacted or cleared; the old
+    /// one then links to it, so an iterator holding an old table can translate its index.
+    let collectionTable = 143L
+    /// Iterator record of the iteration protocol (CoroutineLayout.hiddenIter*): Smi 0
+    /// when its "next" slot holds the iterator's `next` method, 1 / 2 when it holds an
+    /// engine step function instead (2: the step can run page code, so it can throw).
+    let iteratorRecordDirect = 144L
+    /// RegExp String Iterator state.
+    let regExpIteratorRegex = 160L
+    let regExpIteratorString = 161L
+    let regExpIteratorDone = 162L
     // 137..139: iterator record, see CoroutineLayout.hiddenIter*.
 
 let hiddenGet (_obj: Value) (_slotId: int64) : Value = failwith "QuoteLang marker"

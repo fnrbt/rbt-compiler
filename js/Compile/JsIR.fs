@@ -39,6 +39,8 @@ type Literal =
     | LNumber of float
     | LString of string
     | LBigInt of string
+    /// An elided array-literal element (`[a, , b]`): the index is absent (a hole).
+    | LHole
 
 type Expr =
     | ELiteral of Literal
@@ -98,7 +100,19 @@ and FuncDef = {
     Parameters: string list
     RestParameter: string option
     Body: Stmt list
+    /// Generators: how many leading statements of `Body` bind the parameters (defaults,
+    /// destructuring). They run when the generator function is called, before the
+    /// generator object exists; the rest runs on the first `next()`. 0 otherwise.
+    PrologueLength: int
     IsStrict: bool
+    /// The spec `length`: parameters before the first default / rest parameter
+    /// (recorded by the parser; `Parameters` may have been rewritten since).
+    FormalLength: int
+    /// Source text span for Function.prototype.toString: id in the function-source
+    /// registry (FuncTable.registerSource; -1 = none) and UTF-16 offsets [start, end).
+    SourceId: int
+    SourceStart: int
+    SourceEnd: int
 }
 
 and CatchClause = {

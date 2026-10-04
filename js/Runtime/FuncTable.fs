@@ -84,6 +84,91 @@ let patch (idx: int) (codeAddr: int64) =
 let lookup (idx: int) : int64 =
     Marshal.ReadInt64(tablePtr + nativeint (idx * 8))
 
+// ---------------------------------------------------------------------------
+// Per-function metadata of page (baseline) functions, indexed by FuncIdx like the
+// table above: 16 bytes per slot, [formalLength:int32][sourceLength:int32]
+// [sourceAddress:int64]. `formalLength` is the spec `length` (parameters before the
+// first default / rest); the source fields are the function's text (UTF-16 code
+// units) for Function.prototype.toString (0 / 0 when there is none). Written once when the
+// function's slot is allocated (BaselineV4.compileFunctionBody); read by the
+// `fn_meta` builtin. Nothing is paid per call or per closure creation.
+// ---------------------------------------------------------------------------
+
+[<Literal>]
+let private metaPreferredBase = 0x528000000000L
+let private metaReservationSize = 8L * 1024L * 1024L * 1024L
+let private MAP_NORESERVE = 0x4000
+
+let private metaPtr: nativeint =
+    let p = mmap(nativeint metaPreferredBase, unativeint metaReservationSize, PROT_READ ||| PROT_WRITE, MAP_PRIVATE ||| MAP_ANONYMOUS ||| MAP_NORESERVE ||| MAP_FIXED_NOREPLACE, -1, 0L)
+    if p = nativeint metaPreferredBase then p
+    else
+        if p <> nativeint -1 then munmap(p, unativeint metaReservationSize) |> ignore
+        failwithf "FuncTable metadata mmap at 0x%X failed: %d" metaPreferredBase (Marshal.GetLastWin32Error())
+
+/// Fixed address of the metadata table (baked into the `fn_meta` builtin).
+let metaBaseAddress : int64 = metaPreferredBase
+let private metaCapacity = int (metaReservationSize / 16L)
+
+let private clearMeta (idx: int) =
+    if idx >= 0 && idx < metaCapacity then
+        let p = metaPtr + nativeint (int64 idx * 16L)
+        if Marshal.ReadInt64(p) <> 0L then Marshal.WriteInt64(p, 0L)
+        if Marshal.ReadInt64(p + 8n) <> 0L then Marshal.WriteInt64(p + 8n, 0L)
+
+/// Script sources retained for Function.prototype.toString. A source is registered
+/// by the parser when it meets the first function of a script; its native copy
+/// (UTF-16 code units, the engine's string representation, so the builtin copies a
+/// span straight into a new string) is made when the first function of that script
+/// gets a FuncTable slot. Retained until the engine is reset.
+type private SourceEntry =
+    { mutable Text: string
+      mutable Native: nativeint
+      mutable Length: int }
+
+let private sources = System.Collections.Generic.List<SourceEntry>()
+let private sourcesLock = obj()
+
+let registerSource (text: string) : int =
+    lock sourcesLock (fun () ->
+        sources.Add({ Text = text; Native = 0n; Length = text.Length })
+        sources.Count - 1)
+
+let private materializeSource (entry: SourceEntry) =
+    if entry.Native = 0n then
+        let chars = entry.Text.ToCharArray()
+        // 4 bytes of padding: the builtin reads code units with 32-bit loads.
+        let native = Marshal.AllocHGlobal(chars.Length * 2 + 4)
+        Marshal.Copy(chars, 0, native, chars.Length)
+        Marshal.WriteInt32(native + nativeint (chars.Length * 2), 0)
+        entry.Native <- native
+        entry.Text <- null
+
+/// Record the metadata of the function in slot `idx`. `sourceId` < 0: no source text.
+let setMeta (idx: int) (formalLength: int) (sourceId: int) (startChar: int) (endChar: int) =
+    if idx >= 0 && idx < metaCapacity then
+        let p = metaPtr + nativeint (int64 idx * 16L)
+        Marshal.WriteInt32(p, formalLength)
+        let mutable written = false
+        if sourceId >= 0 then
+            lock sourcesLock (fun () ->
+                if sourceId < sources.Count then
+                    let entry = sources.[sourceId]
+                    if startChar >= 0 && endChar > startChar && endChar <= entry.Length then
+                        materializeSource entry
+                        Marshal.WriteInt32(p + 4n, endChar - startChar)
+                        Marshal.WriteInt64(p + 8n, int64 entry.Native + int64 startChar * 2L)
+                        written <- true)
+        if not written then
+            Marshal.WriteInt32(p + 4n, 0)
+            Marshal.WriteInt64(p + 8n, 0L)
+
+let private releaseSources () =
+    lock sourcesLock (fun () ->
+        for entry in sources do
+            if entry.Native <> 0n then Marshal.FreeHGlobal entry.Native
+        sources.Clear())
+
 let snapshot () =
     let bytes = Array.zeroCreate<byte> (count * 8)
     if bytes.Length > 0 then
@@ -100,6 +185,7 @@ let restore (image: Snapshot) =
     if count > newCount then
         for idx = newCount to count - 1 do
             Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
+            clearMeta idx
     count <- newCount
     Marshal.WriteInt64(activationCountPtr, 0L)
 
@@ -116,5 +202,7 @@ let reset () =
     if count > 0 then
         for idx = 0 to count - 1 do
             Marshal.WriteInt64(tablePtr + nativeint (idx * 8), 0L)
+            clearMeta idx
+    releaseSources ()
     count <- 0
     Marshal.WriteInt64(activationCountPtr, 0L)

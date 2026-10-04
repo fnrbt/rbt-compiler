@@ -10,13 +10,16 @@ type ParserState = {
     mutable Pos: int
     /// Original input for regex re-lexing
     OriginalInput: string
+    /// Id of the input in the function-source registry (FuncTable.registerSource);
+    /// -1 until the first function of the script is parsed.
+    mutable SourceId: int
 }
 
 let create (tokens: TokenInfo list) =
-    { Tokens = Array.ofList tokens; Pos = 0; OriginalInput = "" }
+    { Tokens = Array.ofList tokens; Pos = 0; OriginalInput = ""; SourceId = -1 }
 
 let createWithInputArray (tokens: TokenInfo array) (input: string) =
-    { Tokens = tokens; Pos = 0; OriginalInput = input }
+    { Tokens = tokens; Pos = 0; OriginalInput = input; SourceId = -1 }
 
 [<AbstractClass; Sealed>]
 type private ParserThreadState =
@@ -98,7 +101,7 @@ let private peek state =
 
 let private currentTokenInfo state =
     if state.Tokens.Length = 0 then
-        { Token = TEof; Line = 1; Column = 1 }
+        { Token = TEof; Line = 1; Column = 1; Offset = 0; EndOffset = 0 }
     else
         let index =
             if state.Pos < state.Tokens.Length then state.Pos
@@ -115,6 +118,19 @@ let private advance state =
     tok
 
 let private check state tok = peek state = tok
+
+/// Function metadata travels from the parser to the lowering as directive-like
+/// statements at the top level of the function body (Ast.FunctionInfo): the formal
+/// parameter count (`length`) and the source span (Function.prototype.toString).
+/// `startTok` is the index of the function's first token; the span ends with the
+/// token consumed last.
+let private withFunctionSpan state (startTok: int) (body: Stmt list) : Stmt list =
+    if state.OriginalInput.Length = 0 || startTok < 0 || startTok >= state.Tokens.Length || state.Pos <= startTok then body
+    else
+        if state.SourceId < 0 then state.SourceId <- Js.Runtime.FuncTable.registerSource state.OriginalInput
+        let startOffset = state.Tokens.[startTok].Offset
+        let endOffset = state.Tokens.[min (state.Pos - 1) (state.Tokens.Length - 1)].EndOffset
+        FunctionInfo.spanStmt state.SourceId startOffset endOffset :: body
 
 let private checkAt state offset tok =
     let index = state.Pos + offset
@@ -486,6 +502,7 @@ and private parseTemplateLiteral state =
 and private parseObjectLiteral state =
     bracketed state TLBrace TRBrace (fun state ->
         sepByUntil state TRBrace TComma (fun state ->
+            let propStart = state.Pos
             if matchTok state TDotDotDot then
                 (PropSpread, parseAssignment state)
             elif peek state = TLBracket then
@@ -496,7 +513,7 @@ and private parseObjectLiteral state =
                 if peek state = TLParen then
                     // Computed method shorthand: { [expr]() { ... } }
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
-                    let body = parseBlock state
+                    let body = parseBlock state |> withFunctionSpan state propStart
                     let (parameters', body') = injectArguments parameters (defaultStmts @ body)
                     (PropExpr keyExpr, EFunction(None, parameters', body'))
                 else
@@ -510,18 +527,18 @@ and private parseObjectLiteral state =
                 let name =
                     match advance state with
                     | TIdent n | TString n -> n
-                    | TNumber n -> string n
+                    | TNumber n -> Js.Runtime.NumberFormat.toJsString n
                     | tok ->
                         let pos = if state.Pos < state.Tokens.Length then state.Tokens.[state.Pos].Line else -1
                         failwithf "Expected generator method name, got %A at line %d" tok pos
                 let (parameters, defaultStmts) = parseParametersWithDefaults state
-                let body = parseBlock state
+                let body = parseBlock state |> withFunctionSpan state propStart
                 (PropName name, EGeneratorFunction(None, parameters, defaultStmts @ body))
             else
                 let name =
                     match peek state with
                     | TIdent n | TString n -> advance state |> ignore; n
-                    | TNumber n -> advance state |> ignore; string n
+                    | TNumber n -> advance state |> ignore; Js.Runtime.NumberFormat.toJsString n
                     // ES5+: reserved words are valid property names
                     | TFrom -> advance state |> ignore; "from"
                     | TAs -> advance state |> ignore; "as"
@@ -573,7 +590,7 @@ and private parseObjectLiteral state =
                     let key =
                         match peek state with
                         | TIdent n | TString n -> advance state |> ignore; PropName n
-                        | TNumber n -> advance state |> ignore; PropName (string n)
+                        | TNumber n -> advance state |> ignore; PropName (Js.Runtime.NumberFormat.toJsString n)
                         | TLBracket ->
                             advance state |> ignore
                             let keyExpr = parseAssignment state
@@ -581,7 +598,7 @@ and private parseObjectLiteral state =
                             PropExpr keyExpr
                         | _ -> PropName (consumeSpecifierName state)
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
-                    let body = parseBlock state
+                    let body = parseBlock state |> withFunctionSpan state propStart
                     let (parameters', body') = injectArguments parameters (defaultStmts @ body)
                     (key, EAsyncFunction(None, parameters', body'))
                 // Check for getter/setter: get propName() { ... } / set propName(x) { ... }
@@ -589,7 +606,7 @@ and private parseObjectLiteral state =
                     let propName = match advance state with TIdent n -> n | _ -> ""
                     let propKey = if name = "get" then PropGetter propName else PropSetter propName
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
-                    let body = parseBlock state
+                    let body = parseBlock state |> withFunctionSpan state propStart
                     let (parameters', body') = injectArguments parameters (defaultStmts @ body)
                     (propKey, EFunction(None, parameters', body'))
                 elif peek state = TColon then
@@ -599,7 +616,7 @@ and private parseObjectLiteral state =
                 elif peek state = TLParen then
                     // Method shorthand: { foo() { ... } } -> { foo: function() { ... } }
                     let (parameters, defaultStmts) = parseParametersWithDefaults state
-                    let body = parseBlock state
+                    let body = parseBlock state |> withFunctionSpan state propStart
                     let (parameters', body') = injectArguments parameters (defaultStmts @ body)
                     (PropName name, EFunction(None, parameters', body'))
                 else
@@ -613,8 +630,8 @@ and private parseArrayLiteral state =
     let mutable items = []
     while not (check state TRBracket) && not (atEnd state) do
         if check state TComma then
-            // Elision: [,x] or [x,,y] — insert undefined for elided element
-            items <- EUndefined :: items
+            // Elision: [,x] or [x,,y] — a hole in a literal, a skipped element in a pattern
+            items <- Elision.expr :: items
             advance state |> ignore
         else
             let item =
@@ -627,35 +644,39 @@ and private parseArrayLiteral state =
     EArray(List.rev items)
 
 and private parseFunctionExpr state =
+    let fnStart = state.Pos
     expect state TFunction
     // Check for generator: function* ...
     if matchTok state TStar then
-        let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> failwith "unreachable") | _ -> None
+        // (A function expression's own name may be a contextual keyword: `function from() {}`.)
+        let name = tryConsumeIdent state
         let (parameters, defaultStmts) = parseParametersWithDefaults state
-        let body = parseBlock state
+        let body = parseBlock state |> withFunctionSpan state fnStart
         EGeneratorFunction(name, parameters, defaultStmts @ body)
     else
-        let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> failwith "unreachable") | _ -> None
+        let name = tryConsumeIdent state
         let (parameters, defaultStmts) = parseParametersWithDefaults state
-        let body = parseBlock state
+        let body = parseBlock state |> withFunctionSpan state fnStart
         let (parameters', body') = injectArguments parameters (defaultStmts @ body)
         EFunction(name, parameters', body')
 
 and private parseAsyncFunctionExpr state =
+    let fnStart = state.Pos
     expect state TAsync
     // Check for async arrow: async () => ... or async x => ...
     if peek state <> TFunction then
         // Try parsing as async arrow function
         match tryParseArrowFunction state with
         | Some(EArrowFunction(parms, body)) ->
-            EAsyncArrowFunction(parms, body)
+            // The source text of an async arrow starts at `async`.
+            EAsyncArrowFunction(parms, FunctionInfo.withoutSpan body |> withFunctionSpan state fnStart)
         | _ ->
             failwith "Expected function or arrow after async"
     else
     expect state TFunction
-    let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> failwith "unreachable") | _ -> None
+    let name = tryConsumeIdent state
     let (parameters, defaultStmts) = parseParametersWithDefaults state
-    let body = parseBlock state
+    let body = parseBlock state |> withFunctionSpan state fnStart
     let (parameters', body') = injectArguments parameters (defaultStmts @ body)
     EAsyncFunction(name, parameters', body')
 
@@ -668,8 +689,8 @@ and private tryParseArrowFunction state =
         advance state |> ignore
         if peek state = TArrow then
             advance state |> ignore
-            let body = parseArrowBody state
-            Some (EArrowFunction([name], body))
+            let body = parseArrowBody state |> withFunctionSpan state startPos
+            Some (EArrowFunction([name], FunctionInfo.lengthStmt 1 :: body))
         else
             // Not an arrow function, restore position
             state.Pos <- startPos
@@ -692,7 +713,7 @@ and private tryParseArrowFunction state =
             let (paramNames, defaultStmts) = parseParametersWithDefaults state
             if peek state = TArrow then
                 advance state |> ignore
-                let body = parseArrowBody state
+                let body = parseArrowBody state |> withFunctionSpan state startPos
                 Some (EArrowFunction(paramNames, defaultStmts @ body))
             else
                 state.Pos <- startPos
@@ -1331,6 +1352,8 @@ and private parseNullCoalesce state = binaryOp state parseOr tryNullCoalesceOp
                     match item with
                     | EUndefined ->
                         ()
+                    | elided when Elision.isElision elided ->
+                        ()
                     | ESpread restTarget ->
                         assignTarget restTarget (intrinsicCall ArrayRest [ EVar nestedTmp; ENumber(float index) ])
                     | _ ->
@@ -1430,13 +1453,18 @@ and private parseExpr state =
 /// Rest params are marked with "..." prefix: function f(a, ...rest) -> params = ["a"; "...rest"]
 and private parseParametersWithDefaults state : string list * Stmt list =
     let mutable paramCounter = 0
+    // `length`: parameters before the first one with a default, or the rest parameter.
+    // Only known here: `injectArguments` may replace the whole list afterwards.
+    let mutable formalLength = 0
+    let mutable formalLengthFixed = false
     bracketed state TLParen TRParen (fun state ->
-        if check state TRParen then ([], [])
+        if check state TRParen then ([], [FunctionInfo.lengthStmt 0])
         else
             let names = ResizeArray<string>()
             let defaults = ResizeArray<Stmt>()
             let items = sepByUntil state TRParen TComma (fun state ->
                 if peek state = TDotDotDot then
+                    formalLengthFixed <- true
                     advance state |> ignore  // consume ...
                     if peek state = TLBrace || peek state = TLBracket then
                         // Rest element with a pattern: function f(...[a, b]) / f(...{length}).
@@ -1469,36 +1497,46 @@ and private parseParametersWithDefaults state : string list * Stmt list =
                     // Parse the destructuring pattern and generate body prefix
                     let makeDecl name expr = SVar(name, Some expr)
                     let stmts = ResizeArray<Stmt>()
+                    // Where this parameter's statements start: its default goes there, after
+                    // the defaults of the parameters to its left (left-to-right evaluation).
+                    let ownStart = defaults.Count
                     let arity = desugarDestructRecursive state makeDecl (EVar syntheticName) stmts
                     // An array pattern takes its elements through the iteration
-                    // protocol. (A default for the whole parameter is inserted at
-                    // the front of `defaults` below, so it applies first.)
+                    // protocol. (A default for the whole parameter is inserted in
+                    // front of these statements below, so it applies first.)
                     arity |> Option.iter (fun count ->
                         defaults.Add(SExpr(EAssign(EVar syntheticName, iterTakeExpr (EVar syntheticName) count))))
                     for s in stmts do defaults.Add(s)
                     // Check for default value: function f({x, y} = {})
                     if matchTok state TAssign then
+                        formalLengthFixed <- true
                         let defaultExpr = parseAssignment state
-                        defaults.Insert(0, SIf(
+                        defaults.Insert(ownStart, SIf(
                             EBinary(StrictEq, EVar syntheticName, EUndefined),
                             SExpr(EAssign(EVar syntheticName, defaultExpr)),
                             None))
+                    elif not formalLengthFixed then formalLength <- formalLength + 1
                     syntheticName
                 else
                     match tryConsumeIdent state with
                     | Some p ->
                         names.Add(p)
                         if matchTok state TAssign then
+                            formalLengthFixed <- true
                             let defaultExpr = parseAssignment state
                             // if (p === undefined) p = defaultExpr;
                             defaults.Add(SIf(
                                 EBinary(StrictEq, EVar p, EUndefined),
                                 SExpr(EAssign(EVar p, defaultExpr)),
                                 None))
+                        elif not formalLengthFixed then formalLength <- formalLength + 1
                         p
                     | None -> failwith "Expected parameter name"
             )
-            (items, List.ofSeq defaults)
+            // (The marker after the default / destructuring statements tells the lowering
+            // where the parameter binding ends: a generator runs that part at the call.)
+            let bindings = List.ofSeq defaults
+            (items, FunctionInfo.lengthStmt formalLength :: (if List.isEmpty bindings then [] else bindings @ [FunctionInfo.paramsEndStmt]))
     )
 
 and private parseParameters state =
@@ -1662,16 +1700,17 @@ and private parseExport state : Stmt =
 
 /// Parse function expression or declaration for export default context
 and private parseFunctionExprOrDecl state : Expr =
+    let fnStart = state.Pos
     expect state TFunction
     if matchTok state TStar then
-        let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> "") | _ -> None
+        let name = tryConsumeIdent state
         let (parameters, defaultStmts) = parseParametersWithDefaults state
-        let body = parseBlock state
+        let body = parseBlock state |> withFunctionSpan state fnStart
         EGeneratorFunction(name, parameters, defaultStmts @ body)
     else
-        let name = match peek state with TIdent _ -> Some (match advance state with TIdent n -> n | _ -> "") | _ -> None
+        let name = tryConsumeIdent state
         let (parameters, defaultStmts) = parseParametersWithDefaults state
-        let body = parseBlock state
+        let body = parseBlock state |> withFunctionSpan state fnStart
         EFunction(name, parameters, defaultStmts @ body)
 
 // ============================================================================
@@ -1834,7 +1873,7 @@ and private desugarDestructRecursive state (makeDecl: string -> Expr -> Stmt) (t
                 let nameOpt =
                     match peek state with
                     | TIdent n | TString n -> advance state |> ignore; Some n
-                    | TNumber n -> advance state |> ignore; Some (string n)
+                    | TNumber n -> advance state |> ignore; Some (Js.Runtime.NumberFormat.toJsString n)
                     | TFrom -> advance state |> ignore; Some "from"
                     | TAs -> advance state |> ignore; Some "as"
                     | TImport -> advance state |> ignore; Some "import"
@@ -2049,20 +2088,21 @@ and private injectArguments (parameters: string list) (body: Stmt list) : string
     else (parameters, body)
 
 and private parseFunctionDecl state =
+    let fnStart = state.Pos
     expect state TFunction
     // Check for generator: function* name() { ... }
     if matchTok state TStar then
         match tryConsumeIdent state with
         | Some name ->
             let (parameters, defaultStmts) = parseParametersWithDefaults state
-            let body = parseBlock state
+            let body = parseBlock state |> withFunctionSpan state fnStart
             SGeneratorFunction(name, parameters, defaultStmts @ body)
         | None -> failwith "Expected generator function name"
     else
         match tryConsumeIdent state with
         | Some name ->
             let (parameters, defaultStmts) = parseParametersWithDefaults state
-            let body = parseBlock state
+            let body = parseBlock state |> withFunctionSpan state fnStart
             let (parameters', body') = injectArguments parameters (defaultStmts @ body)
             SFunction(name, parameters', body')
         | None ->
@@ -2070,12 +2110,13 @@ and private parseFunctionDecl state =
             failwithf "Expected function name but got %A at line %d col %d" info.Token info.Line info.Column
 
 and private parseAsyncFunctionDecl state =
+    let fnStart = state.Pos
     expect state TAsync
     expect state TFunction
     match tryConsumeIdent state with
     | Some name ->
         let (parameters, defaultStmts) = parseParametersWithDefaults state
-        let body = parseBlock state
+        let body = parseBlock state |> withFunctionSpan state fnStart
         let (parameters', body') = injectArguments parameters (defaultStmts @ body)
         SAsyncFunction(name, parameters', body')
     | None -> failwith "Expected function name"
@@ -2405,6 +2446,12 @@ and private parseClassDecl state =
     parseClassBody state className
 
 and private parseClassBody state className =
+    // The class text starts at the `class` keyword, consumed just before (optionally
+    // followed by the name).
+    let classStart =
+        if state.Pos >= 1 && state.Tokens.[state.Pos - 1].Token = TClass then state.Pos - 1
+        elif state.Pos >= 2 && state.Tokens.[state.Pos - 2].Token = TClass then state.Pos - 2
+        else -1
     // Optional: extends ParentClass
     let parentClass =
         if matchTok state TExtends then
@@ -2445,6 +2492,8 @@ and private parseClassBody state className =
         // Skip semicolons (empty statements in class body)
         if matchTok state TSemi then () else
         let isStatic = matchTok state TStatic
+        // A member's own text does not include `static`.
+        let memberStart = state.Pos
         let isAsync = matchTok state TAsync
         let isGenerator = matchTok state TStar
         // Async generator methods are stage S6; private generator methods are not
@@ -2458,7 +2507,7 @@ and private parseClassBody state className =
             let keyExpr = parseAssignment state
             expect state TRBracket
             let (parameters, defaultStmts) = parseParametersWithDefaults state
-            let body = parseBlock state
+            let body = parseBlock state |> withFunctionSpan state memberStart
             if isGenerator then generatorComputedMethods <- Set.add computedMethods.Length generatorComputedMethods
             if isStatic then staticComputedMethods <- Set.add computedMethods.Length staticComputedMethods
             computedMethods <- computedMethods @ [(keyExpr, parameters, defaultStmts @ body)]
@@ -2518,8 +2567,11 @@ and private parseClassBody state className =
                     instanceFields <- instanceFields @ [(actualName, value)]
         else
             let (parameters, defaultStmts) = parseParametersWithDefaults state
-            let body = parseBlock state
+            let body = parseBlock state |> withFunctionSpan state memberStart
             let (parameters', body') = injectArguments parameters (defaultStmts @ body)
+            // Class code is strict: a method called without a receiver sees `this`
+            // undefined, not the global object.
+            let body' = if actualName = "constructor" then body' else SExpr(EString "use strict") :: body'
             if actualName = "constructor" then
                 constructorParams <- parameters'
                 constructorBody <- body'
@@ -2538,6 +2590,8 @@ and private parseClassBody state className =
                     methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
 
     expect state TRBrace
+    // The constructor function's text is the whole class.
+    constructorBody <- FunctionInfo.withoutSpan constructorBody |> withFunctionSpan state classStart
 
     // Build method assignment statements to append to constructor body.
     // Rewrite `this` references in methods to use `selfRef` captured from constructor scope.
@@ -2562,7 +2616,8 @@ and private parseClassBody state className =
         | ESpread e -> ESpread(rewriteThisExpr selfVar e)
         | EAwait e -> EAwait(rewriteThisExpr selfVar e)
         | EArrowFunction(parms, body) -> EArrowFunction(parms, List.map (rewriteThisStmt selfVar) body)  // Arrow inherits this
-        | EFunction _ | EAsyncFunction _ | EAsyncArrowFunction _ -> expr  // Don't recurse into nested functions
+        | EAsyncArrowFunction(parms, body) -> EAsyncArrowFunction(parms, List.map (rewriteThisStmt selfVar) body)  // so does an async arrow
+        | EFunction _ | EAsyncFunction _ -> expr  // Don't recurse into nested functions
         | EBuiltinCall(name, args) -> EBuiltinCall(name, List.map (rewriteThisExpr selfVar) args)
         | _ -> expr
 
@@ -2685,7 +2740,8 @@ and private parseClassBody state className =
             // parameter already is (no iterator is consulted, as in the spec).
             let restName = ImplicitConstructorArguments
             constructorParams <- ["..." + restName]
-            fieldInits @ [ SExpr(EBuiltinCall("fn_apply", [superConstructor; EThis; EVar restName])) ]
+            // (`constructorBody` holds nothing but the class's source span here.)
+            constructorBody @ fieldInits @ [ SExpr(EBuiltinCall("fn_apply", [superConstructor; EThis; EVar restName])) ]
         | Some _ ->
             // A derived constructor must have called `super(...)` by the time it
             // finishes. (Reading `this` before the call is not detected.)

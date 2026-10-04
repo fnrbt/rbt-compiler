@@ -69,6 +69,8 @@
     <Compile Include="QuoteLang\CollectionRuntime.fs" />
     <Compile Include="QuoteLang\CorePrototypeRuntime.fs" />
     <Compile Include="QuoteLang\FunctionRuntime.fs" />
+    <Compile Include="QuoteLang\SpecGapsRuntime.fs" />
+    <Compile Include="QuoteLang\FunctionMetaRuntime.fs" />
     <Compile Include="QuoteLang\ForOfRuntime.fs" />
     <Compile Include="QuoteLang\CoroutineRuntime.fs" />
     <Compile Include="QuoteLang\LangIntrinsicsRuntime.fs" />
