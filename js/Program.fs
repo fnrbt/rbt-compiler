@@ -541,19 +541,6 @@ let saveRuntimeSnapshotWithQuoteLangExtension
                 loadedRuntimeExtensionApplied <- true
 
 let resetEngineForTesting () =
-    // The collector treats the name-string field of EVERY descriptor slot of every
-    // shape block below ShapeCount as a root (not only the first PropCount slots).
-    // Shape ids restart in the next world, so a block this world leaves behind must not
-    // keep its descriptors: a slot the next world's shape does not use would hand the
-    // collector a heap offset of this world. Whatever is at that offset then - a
-    // property slot holding a small integer reads as a string or dynamic-map header -
-    // is "copied" and its first two words are overwritten with a forwarding marker
-    // (tests/repro/stale-shape-descriptor-root-after-engine-reset.js). The world
-    // clone (cloneRuntimeImage) clears the range above the image for the same reason.
-    (if Js.Runtime.Context.contextPtr <> 0n then
-        let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
-        if oldShapeCount > 0L && oldShapeCount <= int64 (Js.Compile.Compile.getShapeCapacity ()) then
-            Js.Compile.Compile.clearShapeTableRange 0L oldShapeCount)
     match globalTestJit with
     | Some jit -> (jit :> IDisposable).Dispose()
     | None -> ()
