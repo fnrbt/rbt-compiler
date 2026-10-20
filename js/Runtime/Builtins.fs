@@ -9955,7 +9955,10 @@ let createObjSetAccessorSetterBuiltin (ctxAddr: int64) : Builtin =
                                     found <- 1L
                                     keepGoing <- false
                         if keepGoing then idx1 <- load64i(entry + 32L)
-                    if found = 0L then
+                    // An accessor without a setter (`set: undefined`) needs no entry: an
+                    // undefined hidden slot already means "no setter". (Getter-only accessors
+                    // used to leave one overflow entry each.) An existing entry is updated above.
+                    if found = 0L && load64i(ctxAddr + setterRootOffset) <> int64 jsUndefined then
                         let count = load64i(ctxAddr + overflowCountOffset)
                         if count < entryCap then
                             let entry = entries + count * overflowEntrySize

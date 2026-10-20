@@ -984,9 +984,10 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "entries") mapEntriesFn true false true
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@1") mapEntriesFn true false true
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Map") false false true
-        |> JsObjectDef.defineGetter
+        |> JsObjectDef.defineAccessor
             (JsHeap.nameLiteral "size")
             (JsHeap.functionValue mapSizeGetter (JsHeap.nameLiteral "get size"))
+            (JsHeap.undefined())
             false
             true
         |> JsObjectDef.value
@@ -1035,9 +1036,10 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "keys") setValuesFn true false true
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@1") setValuesFn true false true
         |> JsObjectDef.defineProperty (JsHeap.nameLiteral "@@3") (JsHeap.stringLiteral "Set") false false true
-        |> JsObjectDef.defineGetter
+        |> JsObjectDef.defineAccessor
             (JsHeap.nameLiteral "size")
             (JsHeap.functionValue setSizeGetter (JsHeap.nameLiteral "get size"))
+            (JsHeap.undefined())
             false
             true
         |> JsObjectDef.value

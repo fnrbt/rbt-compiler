@@ -257,14 +257,16 @@ let regexpPrototypeQuotation : Expr<JsHeap.Value> =
                 (JsHeap.nameLiteral "exec")
                 (JsHeap.nameLiteral "RegExp.prototype.exec")
                 regexExec
-            |> JsObjectDef.defineGetter
+            |> JsObjectDef.defineAccessor
                 (JsHeap.nameLiteral "source")
                 sourceGetter
+                (JsHeap.undefined())
                 false
                 true
-            |> JsObjectDef.defineGetter
+            |> JsObjectDef.defineAccessor
                 (JsHeap.nameLiteral "flags")
                 flagsGetter
+                (JsHeap.undefined())
                 false
                 true
             |> JsObjectDef.value
