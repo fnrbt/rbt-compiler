@@ -330,8 +330,13 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 settlePromise promise 2L error
             else
                 // Reading `then` may run a getter; a getter that throws rejects the promise
-                // (the read is a protected call of `thenReader`, held in a context slot).
-                let thenFn = JsHeap.call1Protected (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.promiseThenReader) (JsHeap.undefined()) value
+                // (the read is a protected call of `thenReader`, held in the intrinsics array).
+                let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+                let reader =
+                    if JsHeap.kind intrinsics = JsHeap.ValueKind.array then
+                        JsHeap.arrayGetIndex intrinsics JsHeap.IteratorIntrinsic.promiseThenReader
+                    else JsHeap.undefined()
+                let thenFn = JsHeap.call1Protected reader (JsHeap.undefined()) value
                 if JsHeap.hasException() then
                     settlePromise promise 2L (JsHeap.takeException())
                 elif isFunction thenFn then
@@ -768,8 +773,10 @@ let promiseGlobalsQuotation : Expr<JsHeap.Value> =
                 promiseFinally
             |> JsClass.prototypeValue
 
-        JsHeap.runtimeContextSet JsHeap.RuntimeContextSlot.promiseThenReader
-            (JsHeap.functionValue thenReader (JsHeap.nameLiteral "thenReader")) |> ignore
+        let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+        if JsHeap.kind intrinsics = JsHeap.ValueKind.array then
+            JsHeap.arraySet intrinsics JsHeap.IteratorIntrinsic.promiseThenReader
+                (JsHeap.functionValue thenReader (JsHeap.nameLiteral "thenReader")) |> ignore
         JsHeap.runtimeContextSet Layout.ContextSlot.promisePrototype promisePrototype |> ignore
         JsHeap.runtimeContextSet Layout.ContextSlot.promiseConstructor (JsClass.classConstructor promiseClass) |> ignore
         JsHeap.runtimeContextSet

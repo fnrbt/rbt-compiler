@@ -154,9 +154,7 @@ module RuntimeContextSlot =
     let symbolCoercionThrower = 61L
     /// Symbol.prototype.toString as installed: String(symbol) calls it.
     let symbolDescriptiveString = 62L
-    /// A function reading `value.then` (BrowserPromiseRuntime): the promise resolve
-    /// function calls it protected, so a throwing `then` getter rejects the promise.
-    let promiseThenReader = 63L
+    // 63: RuntimeContextLayout.ReferenceParameterMarkSlot (written by the backend).
 
 /// Indices into the iteration-intrinsics array (RuntimeContextSlot.iteratorIntrinsics).
 module IteratorIntrinsic =
@@ -193,7 +191,10 @@ module IteratorIntrinsic =
     /// argument with @@isConcatSpreadable in reach, a species constructor): a function
     /// called with the same receiver and arguments.
     let concatGeneric = 19L
-    let count = 20L
+    /// A function reading `value.then` (BrowserPromiseRuntime): the promise resolve
+    /// function calls it protected, so a throwing `then` getter rejects the promise.
+    let promiseThenReader = 20L
+    let count = 21L
 
 let runtimeContextGet (_slotId: int64) : Value = failwith "QuoteLang marker"
 
