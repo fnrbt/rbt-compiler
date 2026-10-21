@@ -203,7 +203,6 @@ let private lowerLiteral = function
     | LBool false -> HL.Lit(HL.LInt Js.Value.Tagged.Tag.False)
     | LNumber n -> HL.Lit(HL.LFloat n)
     | LString s -> HL.Lit(HL.LString s)
-    | LBigInt s -> builtin "js_bigint_from_string" [HL.Lit(HL.LString s)]
     // The array hole marker (the element value 7).
     | LHole -> HL.Lit(HL.LInt 7L)
 
@@ -229,9 +228,9 @@ let private mentionedNames (stmts: Stmt list) : Set<string> =
         | EDelete(b, k) -> expr b; key k
         | ECall(target, thisArg, args, _, _) -> expr target; Option.iter expr thisArg; List.iter expr args
         | EBuiltinCall(_, args) -> List.iter expr args
-        | EAwait(_, inner) | EYieldStar(_, inner) | EUnary(_, inner) | ETypeOf inner -> expr inner
+        | EAwait(_, inner) | EYieldStar(_, inner) | EUnary(_, inner) -> expr inner
         | EYield(_, inner) -> Option.iter expr inner
-        | EBinary(_, a, b) | EAssign(a, b) | EInstanceOf(a, b) | EIn(a, b) -> expr a; expr b
+        | EBinary(_, a, b) | EAssign(a, b) -> expr a; expr b
         | EConditional(c, t, f) -> expr c; expr t; expr f
     and func (fn: FuncDef) =
         fn.Parameters |> List.iter (fun p -> names.Add p |> ignore)
@@ -334,12 +333,6 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
         lowerAssignTargetExpr ctx lhs rhs
     | ESequence items ->
         items |> List.map (lowerExpr ctx) |> HL.seqList
-    | ETypeOf inner ->
-        HL.JsOp(Js.IR.Types.JsTypeOf, [lowerExpr ctx inner])
-    | EInstanceOf(a, b) ->
-        builtin "js_instanceof" [lowerExpr ctx a; lowerExpr ctx b]
-    | EIn(a, b) ->
-        builtin "js_in" [lowerExpr ctx a; lowerExpr ctx b]
 
 and private lowerAssignTargetExpr ctx lhs rhs =
     let valueTmp = fresh "assign"
@@ -1179,12 +1172,10 @@ and private collectMutableLocals (stmts: Stmt list) =
             stmtList acc fn.Body
         | EAwait(_, inner)
         | EYieldStar(_, inner)
-        | ETypeOf inner
         | EUnary(_, inner) -> expr acc inner
         | EYield(_, inner) -> inner |> Option.map (expr acc) |> Option.defaultValue acc
-        | EBinary(_, a, b)
-        | EInstanceOf(a, b)
-        | EIn(a, b) -> expr (expr acc a) b
+        | EBinary(_, a, b) ->
+            expr (expr acc a) b
         | EConditional(c, t, e) -> expr (expr (expr acc c) t) e
         | _ -> acc
     and stmt acc = function
@@ -1241,12 +1232,10 @@ and private collectDeclaredNames (stmts: Stmt list) =
             items |> List.fold expr acc
         | EAwait(_, inner)
         | EYieldStar(_, inner)
-        | ETypeOf inner
         | EUnary(_, inner) -> expr acc inner
         | EYield(_, inner) -> inner |> Option.map (expr acc) |> Option.defaultValue acc
-        | EBinary(_, a, b)
-        | EInstanceOf(a, b)
-        | EIn(a, b) -> expr (expr acc a) b
+        | EBinary(_, a, b) ->
+            expr (expr acc a) b
         | EConditional(c, t, e) -> expr (expr (expr acc c) t) e
         | _ -> acc
     and stmt acc = function

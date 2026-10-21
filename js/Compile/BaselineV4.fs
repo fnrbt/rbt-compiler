@@ -346,7 +346,6 @@ let private allocEndDisp = int32 (Js.Runtime.Context.ContextOffsets.AllocEnd - i
 let private youngFromBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.YoungFromBase - int64 contextSize)
 let private youngSizeDisp = int32 (Js.Runtime.Context.ContextOffsets.YoungSize - int64 contextSize)
 let private exceptionValueDisp = int32 (Js.Runtime.Context.ContextOffsets.ExceptionValue - int64 contextSize)
-let private propertyLookupFoundDisp = int32 (Js.Runtime.Context.ContextOffsets.PropertyLookupFound - int64 contextSize)
 let private entryRBPDisp = int32 (Js.Runtime.Context.ContextOffsets.EntryRBP - int64 contextSize)
 let private exceptionHandlerChainDisp = int32 (Js.Runtime.Context.ContextOffsets.ExceptionHandlerChain - int64 contextSize)
 let private gcRootSpillBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.GcRootSpillBase - int64 contextSize)
@@ -356,28 +355,9 @@ let private currentNameSymbolDisp = int32 (Js.Runtime.Context.ContextOffsets.Cur
 let private validityCellBaseDisp = int32 (Js.Runtime.Context.ContextOffsets.ValidityCellBase - int64 contextSize)
 let private objectProtoDisp = int32 (Js.Runtime.Context.ContextOffsets.ObjectProtoAddr - int64 contextSize)
 let private currentBaselineFtIdxDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx - int64 contextSize)
-let private currentBaselineSiteDisp = int32 (Js.Runtime.Context.ContextOffsets.CurrentBaselineSite - int64 contextSize)
 let private runtimeScratchRoot3Disp = int32 (Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3 - int64 contextSize)
 let private runtimeScratchRoot4Disp = int32 (Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot4 - int64 contextSize)
 let private nameEntryStringBitsOffset = Js.Runtime.NameSymbols.StringBitsOffset
-let private nameEntryHashOffset = Js.Runtime.NameSymbols.HashOffset
-
-// Shape descriptor layout (mirrored from Js.Runtime.Context).
-//   ShapeHeader (16 bytes):
-//     [0:4]  PropCount
-//     [4:4]  ObjectSize
-//     [8:4]  Flags
-//     [12:4] ValidityCellIdx
-//   PropDescriptor (24 bytes), repeated:
-//     [0:8]  NameHash
-//     [8:4]  SlotIndex (low 16 bits = slot, bits 16-23 = prop flags)
-//     [12:4] NameStr (tagged value)
-//     [16:4] NameSymbol (interned id; 0 = unknown)
-//     [20:4] Padding
-//   Last slot in a block is the int64 link to the next overflow block.
-let private shapeHeaderSize = 16
-let private descSlotIndexOffset = 8
-let private descNameSymbolOffset = 16
 /// Named IC payload layout. Own data-property reads use the four PolyIC entries:
 ///   [icSlot+0]  entry count
 ///   [icSlot+4]  state
@@ -942,12 +922,10 @@ let rec private exprRefs (expr: Expr) =
         | EAwait(_, inner)
         | EYield(_, Some inner)
         | EYieldStar(_, inner)
-        | EUnary(_, inner)
-        | ETypeOf inner -> yield! exprRefs inner
+        | EUnary(_, inner) ->
+            yield! exprRefs inner
         | EBinary(_, a, b)
-        | EAssign(a, b)
-        | EInstanceOf(a, b)
-        | EIn(a, b) ->
+        | EAssign(a, b) ->
             yield! exprRefs a
             yield! exprRefs b
         | EConditional(cond, thn, els) ->
@@ -1156,12 +1134,11 @@ let private computeRestFrameReadNames (fn: FuncDef) =
             | EAwait(_, inner)
             | EYield(_, Some inner)
             | EYieldStar(_, inner)
-            | EUnary(_, inner)
-            | ETypeOf inner -> mentionsCandidate inner
+            | EUnary(_, inner) ->
+                mentionsCandidate inner
             | EBinary(_, a, b)
-            | EAssign(a, b)
-            | EInstanceOf(a, b)
-            | EIn(a, b) -> mentionsCandidate a || mentionsCandidate b
+            | EAssign(a, b) ->
+                mentionsCandidate a || mentionsCandidate b
             | EConditional(cond, thn, els) ->
                 mentionsCandidate cond || mentionsCandidate thn || mentionsCandidate els
             | ELiteral _
@@ -1200,11 +1177,10 @@ let private computeRestFrameReadNames (fn: FuncDef) =
                 | EAwait(_, inner)
                 | EYield(_, Some inner)
                 | EYieldStar(_, inner)
-                | EUnary(_, inner)
-                | ETypeOf inner -> validateExpr inner
-                | EBinary(_, a, b)
-                | EInstanceOf(a, b)
-                | EIn(a, b) -> validateExpr a && validateExpr b
+                | EUnary(_, inner) ->
+                    validateExpr inner
+                | EBinary(_, a, b) ->
+                    validateExpr a && validateExpr b
                 | EAssign(target, value) ->
                     not (mentionsCandidate target) && validateExpr value
                 | EConditional(cond, thn, els) ->
@@ -1315,13 +1291,10 @@ let rec private addExprChildRefs (refs: ResizeArray<FunctionChildRef>) (expr: Ex
     | EAwait(_, inner)
     | EYield(_, Some inner)
     | EYieldStar(_, inner)
-    | EUnary(_, inner)
-    | ETypeOf inner ->
+    | EUnary(_, inner) ->
         addExprChildRefs refs inner
     | EBinary(_, a, b)
-    | EAssign(a, b)
-    | EInstanceOf(a, b)
-    | EIn(a, b) ->
+    | EAssign(a, b) ->
         addExprChildRefs refs a
         addExprChildRefs refs b
     | EConditional(cond, thn, els) ->
@@ -1460,13 +1433,10 @@ let rec private collectEscapingFunctionRefsExpr (acc: Set<string>) (expr: Expr) 
     | EAwait(_, inner)
     | EYield(_, Some inner)
     | EYieldStar(_, inner)
-    | EUnary(_, inner)
-    | ETypeOf inner ->
+    | EUnary(_, inner) ->
         collectEscapingFunctionRefsExpr acc inner
     | EBinary(_, a, b)
-    | EAssign(a, b)
-    | EInstanceOf(a, b)
-    | EIn(a, b) ->
+    | EAssign(a, b) ->
         collectEscapingFunctionRefsExpr acc a
         |> fun acc -> collectEscapingFunctionRefsExpr acc b
     | EConditional(cond, thn, els) ->
@@ -1565,13 +1535,10 @@ let rec private exprHasChildFunction (expr: Expr) =
     | EAwait(_, inner)
     | EYield(_, Some inner)
     | EYieldStar(_, inner)
-    | EUnary(_, inner)
-    | ETypeOf inner ->
+    | EUnary(_, inner) ->
         exprHasChildFunction inner
     | EBinary(_, a, b)
-    | EAssign(a, b)
-    | EInstanceOf(a, b)
-    | EIn(a, b) ->
+    | EAssign(a, b) ->
         exprHasChildFunction a || exprHasChildFunction b
     | EConditional(cond, thn, els) ->
         exprHasChildFunction cond || exprHasChildFunction thn || exprHasChildFunction els
@@ -1692,13 +1659,10 @@ let rec private collectLayoutExprInfo
     | EAwait(_, inner)
     | EYield(_, Some inner)
     | EYieldStar(_, inner)
-    | EUnary(_, inner)
-    | ETypeOf inner ->
+    | EUnary(_, inner) ->
         collectLayoutExprInfo childFns refs inner
     | EBinary(_, a, b)
-    | EAssign(a, b)
-    | EInstanceOf(a, b)
-    | EIn(a, b) ->
+    | EAssign(a, b) ->
         collectLayoutExprInfo childFns refs a
         collectLayoutExprInfo childFns refs b
     | EConditional(cond, thn, els) ->
@@ -2085,8 +2049,7 @@ let rec private exprValueStackSlots (expr: Expr) =
         max (max targetMax thisMax) (cumulativeMax 2 args)
     | EBuiltinCall(_, args) ->
         max 1 (cumulativeMax 0 args)
-    | EUnary(_, inner)
-    | ETypeOf inner ->
+    | EUnary(_, inner) ->
         exprValueStackSlots inner
     | EAwait(_, inner) ->
         // As for a yield: the suspend passes (activation, site, operand) to the save builtin.
@@ -2101,9 +2064,7 @@ let rec private exprValueStackSlots (expr: Expr) =
     | EBinary((Js.Lang.Ast.And | Js.Lang.Ast.Or | Js.Lang.Ast.NullCoalesce), a, b) ->
         max (exprValueStackSlots a) (exprValueStackSlots b)
     | EBinary(_, a, b)
-    | EAssign(a, b)
-    | EInstanceOf(a, b)
-    | EIn(a, b) ->
+    | EAssign(a, b) ->
         max (exprValueStackSlots a) (1 + exprValueStackSlots b)
     | EConditional(cond, thn, els) ->
         max (exprValueStackSlots cond) (max (exprValueStackSlots thn) (exprValueStackSlots els))
@@ -2190,19 +2151,6 @@ let private getInternedStringBits (value: string) =
 
 let private emitTypeErrorDiagFromICSlot (buf: CodeBuffer) (reason: int64) =
     buf.Emit(movRegMemDisp8 Reg.RCX Reg.R9 (sbyte Js.Runtime.Context.ICDataPropHashOffset))
-    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
-    buf.Emit(movMemReg Reg.RDX Reg.RCX)
-    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
-    buf.Emit(X64.movImm64 Reg.RCX (uint64 reason))
-    buf.Emit(movMemReg Reg.RDX Reg.RCX)
-    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagAuxAddr)
-    buf.Emit(movMemReg Reg.RDX Reg.RDI)
-    buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagCallSiteAddr)
-    buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-    buf.Emit(movMemReg Reg.RDX Reg.RCX)
-
-let private emitTypeErrorDiagFromNameEntry (buf: CodeBuffer) (reason: int64) =
-    buf.Emit(movRegMemDisp8 Reg.RCX Reg.R11 (sbyte nameEntryHashOffset))
     buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagPropHashAddr)
     buf.Emit(movMemReg Reg.RDX Reg.RCX)
     buf.Emit(X64.movImm64 Reg.RDX Js.IR.LowCodeGen.typeErrorDiagReasonAddr)
@@ -7377,7 +7325,6 @@ let private tryGetBinaryWordForOp jit = function
 
 let private tryTypeofOperand = function
     | EUnary(Js.Lang.Ast.TypeOf, inner) -> Some inner
-    | ETypeOf inner -> Some inner
     | _ -> None
 
 let private tryTypeofLiteralCompare op left right =
@@ -9325,7 +9272,7 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
             emitI64 emitter (BitConverter.DoubleToInt64Bits n)
         | _, None ->
             emitThreadedCall emitter (getSemanticFunctionWord jit)
-            emitI32 emitter (match lit with | LString s -> stableNameId s | LBigInt s -> stableNameId s | LNumber _ -> 0 | _ -> 0)
+            emitI32 emitter (match lit with | LString s -> stableNameId s | LNumber _ -> 0 | _ -> 0)
     | EVar name ->
         emitLoadNameInline jit emitter name
     | ESequence items ->
@@ -9623,17 +9570,6 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         // Outside a suspendable function (which the parser does not produce) there
         // is nothing to delegate from; the operand is the value, like a bare yield.
         emitter.Suspend |> Option.iter (emitYieldDelegate jit emitter)
-    | ETypeOf inner ->
-        emitTypeofOperandValue jit emitter inner
-        emitThreadedCall emitter (getTypeofWord jit)
-    | EInstanceOf(a, b) ->
-        emitExpr jit emitter a
-        emitExpr jit emitter b
-        emitBinaryBuiltinInline emitter "js_instanceof" false false
-    | EIn(a, b) ->
-        emitExpr jit emitter a
-        emitExpr jit emitter b
-        emitBinaryBuiltinInline emitter "js_in" false false
     | _ ->
         emitUnsupported jit emitter
 

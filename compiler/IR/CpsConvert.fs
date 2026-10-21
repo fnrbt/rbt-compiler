@@ -110,7 +110,6 @@ type CpsExpr =
              * catches: (int * Ident list * CpsExpr) list
              * catchAll: CpsExpr option
     | CpsThrow of tag: int * payload: CpsValue list
-    | CpsRethrow of depth: int
 
     // Mutually recursive local functions
     | CpsLetRec of CpsFunDef list * CpsExpr

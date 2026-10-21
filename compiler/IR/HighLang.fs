@@ -98,7 +98,6 @@ type FSharpOp =
 type FSharpFieldGetOp =
     | FSharpPrivateImmutableFieldGet
     | FSharpPrivateImmutableFieldGetUnchecked
-    | FSharpPrivateImmutableFieldGetRaw
     | FSharpPrivateImmutableFieldGetSmi
     | FSharpPrivateFieldGetSmi
     | FSharpPrivateFieldGetSmiUnchecked
@@ -110,7 +109,6 @@ type FSharpFieldSetOp =
     | FSharpPrivateFieldSetSmi
     | FSharpPrivateFieldSetSmiUnchecked
     | FSharpCompactFieldSetSmi
-    | FSharpPrivateFieldAddSmiUnchecked
 
 type FSharpStringLiteralTestOp =
     | FSharpStringEqLit
@@ -326,15 +324,6 @@ let fsharpStringCaseConversionBuiltinName = function
     | FSharpStringToLower -> "fsharp_string_to_lower"
     | FSharpStringToUpper -> "fsharp_string_to_upper"
 
-let tryFSharpStringCaseConversionBuiltin (builtin: SemanticBuiltinRef) =
-    if builtin.Domain <> FSharpSemantics then
-        None
-    else
-        match builtin.Name with
-        | "fsharp_string_to_lower" -> Some FSharpStringToLower
-        | "fsharp_string_to_upper" -> Some FSharpStringToUpper
-        | _ -> None
-
 let fsharpStringCaseConversionBuiltinRef op =
     semanticBuiltinRef FSharpSemantics (fsharpStringCaseConversionBuiltinName op)
 
@@ -373,7 +362,6 @@ let fsharpLowercaseStringLiteralTestBuiltinRef = function
 let fsharpFieldGetBuiltinName = function
     | FSharpPrivateImmutableFieldGet -> "fsharp_private_immutable_field_get"
     | FSharpPrivateImmutableFieldGetUnchecked -> "fsharp_private_immutable_field_get_unchecked"
-    | FSharpPrivateImmutableFieldGetRaw -> "fsharp_private_immutable_field_get_raw"
     | FSharpPrivateImmutableFieldGetSmi -> "fsharp_private_immutable_field_get_smi"
     | FSharpPrivateFieldGetSmi -> "fsharp_private_field_get_smi"
     | FSharpPrivateFieldGetSmiUnchecked -> "fsharp_private_field_get_smi_unchecked"
@@ -385,7 +373,6 @@ let fsharpFieldSetBuiltinName = function
     | FSharpPrivateFieldSetSmi -> "fsharp_private_field_set_smi"
     | FSharpPrivateFieldSetSmiUnchecked -> "fsharp_private_field_set_smi_unchecked"
     | FSharpCompactFieldSetSmi -> "fsharp_compact_field_set_smi"
-    | FSharpPrivateFieldAddSmiUnchecked -> "fsharp_private_field_add_smi_unchecked"
 
 let fsharpFieldGet op receiver slot =
     FSharpFieldGet(op, receiver, slot)
@@ -401,9 +388,6 @@ let sharedAbiBuiltin name args =
 
 let runtimeBuiltin name args =
     classifiedSemanticBuiltin RuntimeSemantics "runtime" name args
-
-let machineBuiltin name args =
-    semanticBuiltin MachineSemantics name args
 
 /// Allocation pointer read (maps to R12 at codegen)
 let AllocPtr = runtimeBuiltin "AllocPtr" []

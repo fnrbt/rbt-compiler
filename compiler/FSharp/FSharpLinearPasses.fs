@@ -210,8 +210,6 @@ let rec private exprMentionsAliases aliases expr =
             || (catchAll |> Option.exists (exprMentionsAliases aliases))
         | LThrow(_, payload) ->
             many payload
-        | LRethrow _ ->
-            false
         | LHalt value ->
             valueUsesAny aliases value
 
@@ -405,7 +403,6 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                     addLinearFSharpAggregateStats bodyStats (addLinearFSharpAggregateStats catchStats allStats)
             | LAppCont _
             | LThrow _
-            | LRethrow _
             | LHalt _ ->
                 expr, emptyLinearFSharpAggregateStats
 
@@ -515,7 +512,6 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 | LTry _
                 | LAppCont _
                 | LThrow _
-                | LRethrow _
                 | LHalt _ ->
                     if exprMentionsAliases aliases expr then None else Some plan
 

@@ -237,7 +237,7 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
         containsAppCont contName body ||
         catches |> List.exists (fun (_, _, h) -> containsAppCont contName h) ||
         catchAll |> Option.exists (containsAppCont contName)
-    | LThrow _ | LRethrow _ | LHalt _ -> false
+    | LThrow _ | LHalt _ -> false
 
 /// Count how many times a continuation name appears in AppCont calls within an expression
 let rec countAppCont (contName: Ident) (e: LExpr) : int =
@@ -268,7 +268,7 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
         countAppCont contName body +
         (catches |> List.sumBy (fun (_, _, h) -> countAppCont contName h)) +
         (catchAll |> Option.map (countAppCont contName) |> Option.defaultValue 0)
-    | LThrow _ | LRethrow _ | LHalt _ -> 0
+    | LThrow _ | LHalt _ -> 0
 
 let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) : int =
     match e with
@@ -298,7 +298,7 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
         countAppContInCurrentContinuation contName body +
         (catches |> List.sumBy (fun (_, _, h) -> countAppContInCurrentContinuation contName h)) +
         (catchAll |> Option.map (countAppContInCurrentContinuation contName) |> Option.defaultValue 0)
-    | LThrow _ | LRethrow _ | LHalt _ -> 0
+    | LThrow _ | LHalt _ -> 0
 
 /// Pre-scan LExpr to find handler continuation names from structured catch pushes.
 let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
@@ -331,7 +331,7 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
             scan body
             for (_, _, h) in catches do scan h
             catchAll |> Option.iter scan
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+        | LAppCont _ | LThrow _ | LHalt _ -> ()
     scan e
     handlers
 
@@ -378,7 +378,7 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
             scan body
             for (_, _, h) in catches do scan h
             catchAll |> Option.iter scan
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+        | LAppCont _ | LThrow _ | LHalt _ -> ()
     scan e
 
 let fresh (ctx: LowerCtx) : Low.VReg =
@@ -555,7 +555,7 @@ let private containsEnvGetL (expr: LExpr) : bool =
             work.Push(body)
             for (_, _, h) in catches do work.Push(h)
             match catchAll with Some h -> work.Push(h) | None -> ()
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+        | LAppCont _ | LThrow _ | LHalt _ -> ()
     found
 
 let private inlineSingleUseOneShotContsEnabled () =
@@ -596,7 +596,7 @@ let private collectAddressTakenFunctions (prog: LProgram) =
             walk body
             catches |> List.iter (fun (_, _, h) -> walk h)
             catchAll |> Option.iter walk
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+        | LAppCont _ | LThrow _ | LHalt _ -> ()
     prog.Functions |> List.iter (fun f -> walk f.Body)
     walk prog.Main
     taken
@@ -643,7 +643,7 @@ let private collectDirectCallArgCounts (prog: LProgram) =
             walk body
             catches |> List.iter (fun (_, _, h) -> walk h)
             catchAll |> Option.iter walk
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+        | LAppCont _ | LThrow _ | LHalt _ -> ()
     prog.Functions |> List.iter (fun f -> walk f.Body)
     walk prog.Main
     counts
@@ -683,7 +683,7 @@ let private containsJsArgumentsBuiltin (expr: LExpr) =
                 walk body
                 catches |> List.iter (fun (_, _, h) -> walk h)
                 catchAll |> Option.iter walk
-            | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+            | LAppCont _ | LThrow _ | LHalt _ -> ()
     walk expr
     found
 
@@ -1106,7 +1106,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     cur <- body
                 | LIfJsBool _ | LIfRawBool _ | LHalt _ ->
                     keepGoing <- false
-                | LLetCont _ | LAppCont _ | LTry _ | LThrow _ | LRethrow _ ->
+                | LLetCont _ | LAppCont _ | LTry _ | LThrow _ ->
                     clearLinearPrimCse cse
                     keepGoing <- false
 
@@ -1277,8 +1277,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     | v :: _ -> lowerValue ctx v
                     | [] -> Low.Lit 0L
                 deliver itemCont (applyFrames (Low.ThrowWithUnwind(Low.Lit 0L, payloadAtom)) frames)
-            | LRethrow _ ->
-                deliver itemCont (applyFrames (Low.ThrowWithUnwind(Low.Lit 0L, Low.Lit 0L)) frames)
             | LHalt v ->
                 let atom = lowerValue ctx v
                 deliver itemCont (applyFrames (Low.Return(atom)) frames)

@@ -38,7 +38,6 @@ type Literal =
     | LBool of bool
     | LNumber of float
     | LString of string
-    | LBigInt of string
     /// An elided array-literal element (`[a, , b]`): the index is absent (a hole).
     | LHole
 
@@ -70,9 +69,6 @@ type Expr =
     | EConditional of Expr * Expr * Expr
     | EAssign of Expr * Expr
     | ESequence of Expr list
-    | ETypeOf of Expr
-    | EInstanceOf of Expr * Expr
-    | EIn of Expr * Expr
 
 and PropertyKey =
     | Named of string
@@ -228,15 +224,12 @@ module Analysis =
             1 + (args |> List.sumBy exprNodeCount)
         | EAwait(_, inner)
         | EYieldStar(_, inner)
-        | ETypeOf inner
         | EUnary(_, inner) ->
             1 + exprNodeCount inner
         | EYield(_, inner) ->
             1 + (inner |> Option.map exprNodeCount |> Option.defaultValue 0)
         | EBinary(_, a, b)
-        | EAssign(a, b)
-        | EInstanceOf(a, b)
-        | EIn(a, b) ->
+        | EAssign(a, b) ->
             1 + exprNodeCount a + exprNodeCount b
         | EConditional(c, t, e) ->
             1 + exprNodeCount c + exprNodeCount t + exprNodeCount e
@@ -328,13 +321,10 @@ module Traversal =
             | EAwait(_, inner)
             | EYield(_, Some inner)
             | EYieldStar(_, inner)
-            | EUnary(_, inner)
-            | ETypeOf inner ->
+            | EUnary(_, inner) ->
                 walkExpr inner
             | EBinary(_, a, b)
-            | EAssign(a, b)
-            | EInstanceOf(a, b)
-            | EIn(a, b) ->
+            | EAssign(a, b) ->
                 walkExpr a
                 walkExpr b
             | EConditional(cond, thn, els) ->
@@ -419,9 +409,6 @@ module Pretty =
             | EConditional(c, t, e) -> sprintf "Cond(%s,%s,%s)" (exprShape (depth - 1) c) (exprShape (depth - 1) t) (exprShape (depth - 1) e)
             | EAssign(a, b) -> sprintf "Assign(%s,%s)" (exprShape (depth - 1) a) (exprShape (depth - 1) b)
             | ESequence items -> sprintf "Sequence(%d)" items.Length
-            | ETypeOf inner -> sprintf "TypeOf(%s)" (exprShape (depth - 1) inner)
-            | EInstanceOf(a, b) -> sprintf "InstanceOf(%s,%s)" (exprShape (depth - 1) a) (exprShape (depth - 1) b)
-            | EIn(a, b) -> sprintf "In(%s,%s)" (exprShape (depth - 1) a) (exprShape (depth - 1) b)
 
     let stmtShape depth stmt =
         if depth <= 0 then "..."

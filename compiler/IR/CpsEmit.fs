@@ -281,7 +281,7 @@ let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ide
             | CpsLetRec(funs, body) ->
                 for f in funs do worklist.Push(f.Body)
                 cur <- body
-            | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> linear <- false
+            | CpsAppCont _ | CpsHalt _ | CpsThrow _ -> linear <- false
     defs
 
 /// Collect AppCont targets in an expression
@@ -319,7 +319,7 @@ let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
             | CpsLetRec(funs, body) ->
                 for f in funs do worklist.Push(f.Body)
                 cur <- body
-            | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> linear <- false
+            | CpsHalt _ | CpsThrow _ -> linear <- false
     targets
 
 /// Compute the set of continuations that must become Escaping.
@@ -366,7 +366,7 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
                             | CpsLetRec(funs, body) ->
                                 for f in funs do wl.Push(f.Body)
                                 cur <- body
-                            | CpsAppCont _ | CpsHalt _ | CpsThrow _ | CpsRethrow _ -> lin <- false
+                            | CpsAppCont _ | CpsHalt _ | CpsThrow _ -> lin <- false
                     local
                 let targets = collectAppContTargets contBody
                 for t in targets do
@@ -436,7 +436,7 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
             CpsLetRec(
                 funs |> List.map (fun f -> { f with Body = rewriteEscaping mustEscape f.Body }),
                 rewriteEscaping mustEscape body)
-        | _ -> cur  // CpsAppCont, CpsHalt, CpsThrow, CpsRethrow — unchanged
+        | _ -> cur  // CpsAppCont, CpsHalt, CpsThrow — unchanged
     // Rebuild chain from frames in reverse
     for i = frames.Count - 1 downto 0 do
         result <- frames.[i] result

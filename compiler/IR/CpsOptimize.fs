@@ -226,8 +226,6 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
             || (catchAll |> Option.exists go)
         | CpsThrow(_, payload) ->
             valuesUse name payload
-        | CpsRethrow _ ->
-            false
         | CpsLetRec(funs, body) ->
             let funNames = funs |> List.map _.Name
             let inBody = not (List.contains name funNames) && go body
@@ -294,7 +292,6 @@ let measureExpr (expr: CpsExpr) : ProgramMetrics =
         | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             ()
     { Nodes = nodes; Continuations = continuations }
@@ -469,8 +466,6 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
             catchAll |> Option.iter go
         | CpsThrow(_, payload) ->
             markValues payload
-        | CpsRethrow _ ->
-            ()
         | CpsLetRec(funs, body) ->
             let funNames = funs |> List.map _.Name
             withInactiveMany funNames (fun () -> go body)
@@ -600,7 +595,6 @@ let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
         | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             e
 
@@ -683,7 +677,6 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             ()
 
@@ -821,8 +814,6 @@ let private collectContinuationFacts (program: CpsProgram) =
             catchAll |> Option.iter collectUnsafe
         | CpsThrow(_, payload) ->
             markValues payload
-        | CpsRethrow _ ->
-            ()
         | CpsLetRec(funs, body) ->
             funs |> List.iter (fun f -> collectUnsafe f.Body)
             collectUnsafe body
@@ -877,7 +868,6 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsAppInternalClosure _
         | CpsAppFSharpClosure _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             ()
 
@@ -984,7 +974,6 @@ let private pruneContinuationParams (program: CpsProgram) =
         | CpsAppInternalClosure _
         | CpsAppFSharpClosure _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             e
 
@@ -1098,8 +1087,6 @@ let private substituteExpr subst expr =
                 CpsLetRec(funs', go subst body)
             | CpsHalt v ->
                 CpsHalt(substituteValue subst v)
-            | CpsRethrow _ ->
-                e
     go subst expr
 
 let private collectValueUseCounts (program: CpsProgram) =
@@ -1220,7 +1207,6 @@ let private collectValueUseCounts (program: CpsProgram) =
         | CpsLetRec(funs, body) ->
             funs |> List.iter (fun f -> go f.Body)
             go body
-        | CpsRethrow _
         | CpsHalt (CpsConst _) ->
             ()
         | CpsHalt (CpsVar v) ->
@@ -1303,7 +1289,6 @@ let private forwardJumpContinuations (program: CpsProgram) =
         | CpsAppInternalClosure _
         | CpsAppFSharpClosure _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             e
 
@@ -1365,7 +1350,6 @@ let private forwardJumpContinuations (program: CpsProgram) =
         | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             e
 
@@ -1462,7 +1446,6 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
         | CpsAppInternalClosure _
         | CpsAppFSharpClosure _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             None
 
@@ -1523,7 +1506,6 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
         | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             e
 
@@ -1546,7 +1528,6 @@ let private continuationBodyCanDuplicate expr =
         | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             true
         | CpsLetVal _
@@ -1702,7 +1683,6 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsAppInternalClosure _
         | CpsAppFSharpClosure _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             0, e
 
@@ -1769,7 +1749,6 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             e
 
@@ -1829,7 +1808,6 @@ let private removeUnusedContinuations (program: CpsProgram) =
         | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
-        | CpsRethrow _
         | CpsHalt _ ->
             e
 
@@ -1986,8 +1964,6 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
             CpsAppCont(cont, args |> List.map (substituteValue subst))
         | CpsThrow(tag, payload) ->
             CpsThrow(tag, payload |> List.map (substituteValue subst))
-        | CpsRethrow _ ->
-            e
         | CpsHalt value ->
             CpsHalt(substituteValue subst value)
 

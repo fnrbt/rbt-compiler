@@ -52,18 +52,6 @@ let lprimBuiltinName = function
     | LSemanticBuiltin builtin -> Some builtin.Name
     | _ -> None
 
-let private semanticBuiltin domain name =
-    LSemanticBuiltin(HighLang.semanticBuiltinRef domain name)
-
-let private fsharpBuiltin name =
-    semanticBuiltin FSharpSemantics name
-
-let private javaScriptBuiltin name =
-    semanticBuiltin JavaScriptSemantics name
-
-let private runtimeBuiltin name =
-    semanticBuiltin RuntimeSemantics name
-
 let (|BuiltinName|_|) prim =
     lprimBuiltinName prim
 
@@ -139,7 +127,6 @@ type LExpr =
            * catches: (int * Ident list * LExpr) list
            * catchAll: LExpr option
     | LThrow of tag: int * payload: LValue list
-    | LRethrow of depth: int
 
     // Halt
     | LHalt of LValue
@@ -173,9 +160,6 @@ type ProgramPass = {
 
 /// Pack passes run, in list order, on the freshly linearized program.
 let mutable packProgramPasses : ProgramPass list = []
-
-let private rebuildIfLike raw cond thn els =
-    if raw then LIfRawBool(cond, thn, els) else LIfJsBool(cond, thn, els)
 
 // ============================================================================
 // Free variable collection for LExpr (syntactic - no analysis needed)
@@ -294,8 +278,6 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
     | LThrow(_, payload) ->
         freeValues payload
 
-    | LRethrow _ ->
-        Set.empty
 
     | LHalt v ->
         freeValue v
@@ -331,7 +313,7 @@ let rec private containsEnvGet (e: LExpr) : bool =
     | LPushCatch(_, body)
     | LPopCatch body
     | LLetCont(_, _, _, _, body) -> containsEnvGet body
-    | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> false
+    | LAppCont _ | LThrow _ | LHalt _ -> false
     | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) -> containsEnvGet thn || containsEnvGet els
     | LTry(body, catches, catchAll) ->
@@ -391,7 +373,7 @@ let private readsClosureEnv (expr: LExpr) : bool =
             work.Push(body)
             for (_, _, handler) in catches do work.Push(handler)
             catchAll |> Option.iter work.Push
-        | LAppCont _ | LThrow _ | LRethrow _ | LHalt _ -> ()
+        | LAppCont _ | LThrow _ | LHalt _ -> ()
     found
 
 /// A function's convention and parameters as declared, except that a function
@@ -647,8 +629,6 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
         | CpsThrow(tag, payload) ->
             let lpayload = linearizeValues payload
             item.Cont (applyStack (LThrow(tag, lpayload)) curStack)
-        | CpsRethrow depth ->
-            item.Cont (applyStack (LRethrow depth) curStack)
         | CpsHalt v ->
             let lv = linearizeValue v
             item.Cont (applyStack (LHalt lv) curStack)
@@ -861,6 +841,4 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%spop_catch\n%s" indent (prettyExpr indent body)
     | LThrow(tag, payload) ->
         sprintf "%sthrow #%d(%s)" indent tag (payload |> List.map prettyValue |> String.concat ", ")
-    | LRethrow depth ->
-        sprintf "%srethrow %d" indent depth
     | _ -> sprintf "%s<unhandled>" indent
