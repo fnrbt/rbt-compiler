@@ -45,11 +45,6 @@ let mutable useBaselineJIT = false
 let private directOptimizingEntryEnabled () =
     System.Environment.GetEnvironmentVariable("JS_DIRECT_OPTIMIZING") = "1"
 
-let private builtinRegistrationTraceEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN_REGISTRATION") with
-    | "1" | "true" | "True" | "TRUE" -> true
-    | _ -> false
-
 let private baselineV4Enabled () =
     System.Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1"
 
@@ -70,23 +65,9 @@ let private baselineV4DeferBodiesForSourceLength (sourceLength: int) =
             | true, threshold when threshold >= 0 -> sourceLength >= threshold
             | _ -> sourceLength >= defaultThreshold
 
-let private baselineV4PreparseEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PREPARSE") with
-    | "0" | "false" | "False" | "FALSE" -> false
-    | _ -> true
-
-let private baselineV4PreparseTraceEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PREPARSE_TRACE") with
-    | "1" | "true" | "True" | "TRUE" -> true
-    | _ -> false
-
-let private baselineV4PreparseMinLength () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_PREPARSE_MIN_LENGTH") with
-    | null | "" -> 500_000
-    | raw ->
-        match Int32.TryParse raw with
-        | true, value when value >= 0 -> value
-        | _ -> 500_000
+/// Page scripts at least this long are parsed on a worker thread while earlier
+/// scripts run.
+let private preparseMinLength = 500_000
 
 let private preparsedPageScripts =
     System.Collections.Concurrent.ConcurrentDictionary<string, System.Threading.Tasks.Task<Result<Js.Lang.Ast.Program, exn>>>()
@@ -95,34 +76,16 @@ let clearPreparsedPageScripts () =
     preparsedPageScripts.Clear()
 
 let preparsePageScripts (sources: seq<string>) =
-    if baselineV4PreparseEnabled() then
-        let minLength = baselineV4PreparseMinLength()
-        let trace = baselineV4PreparseTraceEnabled()
-        let mutable scheduled = 0
-        for source in sources do
-            if not (String.IsNullOrEmpty source) && source.Length >= minLength then
-                let task =
-                    preparsedPageScripts.GetOrAdd(
-                        source,
-                        fun src ->
-                            scheduled <- scheduled + 1
-                            if trace then
-                                eprintfn "[b4-preparse] schedule len=%d" src.Length
-                            System.Threading.Tasks.Task.Run(
-                                System.Func<Result<Js.Lang.Ast.Program, exn>>(fun () ->
-                                    let sw = System.Diagnostics.Stopwatch.StartNew()
-                                    try
-                                        let ast = parse src
-                                        if trace then
-                                            eprintfn "[b4-preparse] done len=%d elapsed=%dms" src.Length sw.ElapsedMilliseconds
-                                        Ok ast
-                                    with ex ->
-                                        if trace then
-                                            eprintfn "[b4-preparse] failed len=%d elapsed=%dms error=%s" src.Length sw.ElapsedMilliseconds ex.Message
-                                        Error ex)))
-                task |> ignore
-        if trace && scheduled > 0 then
-            eprintfn "[b4-preparse] scheduled=%d minLength=%d" scheduled minLength
+    for source in sources do
+        if not (String.IsNullOrEmpty source) && source.Length >= preparseMinLength then
+            preparsedPageScripts.GetOrAdd(
+                source,
+                fun src ->
+                    System.Threading.Tasks.Task.Run(
+                        System.Func<Result<Js.Lang.Ast.Program, exn>>(fun () ->
+                            try Ok (parse src)
+                            with ex -> Error ex)))
+            |> ignore
 
 let private measurePreparseTicks enabled (work: unit -> 'T) =
     if enabled then
@@ -133,69 +96,14 @@ let private measurePreparseTicks enabled (work: unit -> 'T) =
         work(), 0L
 
 let private parseWithPreparseCache (profileEnabled: bool) (source: string) =
-    if baselineV4PreparseEnabled() then
-        match preparsedPageScripts.TryRemove source with
-        | true, task ->
-            measurePreparseTicks profileEnabled (fun () ->
-                let trace = baselineV4PreparseTraceEnabled()
-                let sw =
-                    if trace then Some(System.Diagnostics.Stopwatch.StartNew())
-                    else None
-                let result = task.Result
-                match sw with
-                | Some sw -> eprintfn "[b4-preparse] consume len=%d wait=%dms completed=%b" source.Length sw.ElapsedMilliseconds task.IsCompleted
-                | None -> ()
-                match result with
-                | Ok ast -> ast
-                | Error ex -> raise ex)
-        | false, _ ->
-            measurePreparseTicks profileEnabled (fun () -> parse source)
-    else
+    match preparsedPageScripts.TryRemove source with
+    | true, task ->
+        measurePreparseTicks profileEnabled (fun () ->
+            match task.Result with
+            | Ok ast -> ast
+            | Error ex -> raise ex)
+    | false, _ ->
         measurePreparseTicks profileEnabled (fun () -> parse source)
-
-let private baselineCompileTimerMs () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_COMPILE_TIMER_MS") with
-    | null
-    | "" -> 0L
-    | raw ->
-        match Int64.TryParse raw with
-        | true, value when value > 0L -> value
-        | _ -> 0L
-
-let private baselineCompileTraceEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_COMPILE_TRACE") = "1"
-
-let mutable private baselineCompileTimerDepth = 0
-
-let private withBaselineCompileTimer (label: string) (work: unit -> 'T) : 'T =
-    let thresholdMs = baselineCompileTimerMs ()
-    let trace = baselineCompileTraceEnabled ()
-    if baselineCompileTimerDepth > 0 || (thresholdMs <= 0L && not trace) then
-        work ()
-    else
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        baselineCompileTimerDepth <- baselineCompileTimerDepth + 1
-        use timeoutTimer =
-            if thresholdMs > 0L then
-                new System.Threading.Timer(
-                    (fun _ ->
-                        eprintfn "[baseline-compile-timeout] label=%s threshold=%dms elapsed=%dms" label thresholdMs sw.ElapsedMilliseconds),
-                    null,
-                    int thresholdMs,
-                    System.Threading.Timeout.Infinite)
-            else
-                null
-        try
-            try
-                let result = work ()
-                if trace || (thresholdMs > 0L && sw.ElapsedMilliseconds >= thresholdMs) then
-                    eprintfn "[baseline-compile-done] label=%s elapsed=%dms" label sw.ElapsedMilliseconds
-                result
-            with ex ->
-                eprintfn "[baseline-compile-failed] label=%s elapsed=%dms error=%s" label sw.ElapsedMilliseconds ex.Message
-                reraise ()
-        finally
-            baselineCompileTimerDepth <- baselineCompileTimerDepth - 1
 
 // ============================================================================
 // Builtin Registry Bridge
@@ -592,67 +500,11 @@ let private externalPerfMapCodeBlocks = System.Collections.Generic.List<int64 * 
 let private externalPerfMapCodeBlockSnapshot () =
     lock codeBlocksLock (fun () -> externalPerfMapCodeBlocks.ToArray())
 
-let private lazyDebugTraceTargetLocalOffset () =
-    match System.Environment.GetEnvironmentVariable("JS_LAZY_DEBUG_TRACE_LOCAL") with
-    | null
-    | "" -> None
-    | s ->
-        match System.Int32.TryParse(s) with
-        | true, v when v >= 0 -> Some v
-        | _ -> None
-
-let private baselineDebugTraceFtIdx () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_DEBUG_TRACE_FTIDX") with
-    | null
-    | "" -> None
-    | s ->
-        match System.Int32.TryParse(s) with
-        | true, v when v >= 0 -> Some v
-        | _ -> None
-
-let private baselineDebugTraceTargetLocalOffset () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_DEBUG_TRACE_LOCAL") with
-    | null
-    | "" -> None
-    | s ->
-        match System.Int32.TryParse(s) with
-        | true, v when v >= 0 -> Some v
-        | _ -> None
-
-let private lazyDebugDumpPrefix () =
-    match System.Environment.GetEnvironmentVariable("JS_LAZY_DEBUG_DUMP_PREFIX") with
-    | null
-    | "" -> None
-    | s -> Some s
-
-let private lazyDebugDumpBodyPrefix () =
-    match System.Environment.GetEnvironmentVariable("JS_LAZY_DEBUG_BODY_PREFIX") with
-    | null
-    | "" -> None
-    | s -> Some s
-
 let private registerCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: Map<string, int>) =
     lock codeBlocksLock (fun () ->
         lastCodeBase <- codeBase
         lastLabelOffsets <- labelOffsets
         allCodeBlocks.Add(codeBase, codeSize, labelOffsets))
-    match System.Environment.GetEnvironmentVariable("JS_DEBUG_ADDR") with
-    | null
-    | "" -> ()
-    | raw ->
-        match System.Int64.TryParse(raw, System.Globalization.NumberStyles.HexNumber, null) with
-        | true, addr when addr >= codeBase && addr < codeBase + int64 codeSize ->
-            let rel = int (addr - codeBase)
-            let sortedLabels = labelOffsets |> Map.toList |> List.sortBy snd
-            let labelsBefore = sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel)
-            match List.tryLast labelsBefore with
-            | Some (name, off) ->
-                eprintfn "[debug-addr] addr=0x%X blockBase=0x%X rel=0x%X label=%s @ +0x%X (+%d) size=0x%X"
-                    addr codeBase rel name off (rel - off) codeSize
-            | None ->
-                eprintfn "[debug-addr] addr=0x%X blockBase=0x%X rel=0x%X <no-label> size=0x%X"
-                    addr codeBase rel codeSize
-        | _ -> ()
 
 let recordExternalCodeBlock (codeBase: int64) (codeSize: int) (labelOffsets: Map<string, int>) =
     registerCodeBlock codeBase codeSize labelOffsets
@@ -943,9 +795,6 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
             with ex ->
                 eprintfn "[dump-ir-code] failed: %s" ex.Message
         let t4 = sw.ElapsedMilliseconds
-        (match System.Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN") with
-         | "*" -> eprintfn "[trace-main] %d bytes (main-pipeline module compile, %d labels)" code.Length labelOffsets.Count
-         | _ -> ())
         if t4 > 500L || System.Environment.GetEnvironmentVariable("JS_COMPILE_IR_TIMING") = "1" then
             eprintfn
                 "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d codeHash=%s"
@@ -1025,13 +874,6 @@ let compileProgramToMachineCodeWithOptimizationContract
         eprintfn "[compile-main] stage=linearity"
         let linearProg = Linearity.linearizeProgramWithOptimizationContract optimizationContract cpsProg
         let t2 = sw.ElapsedMilliseconds
-        match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_LINEARITY") with
-        | null | "" -> ()
-        | path ->
-            try
-                System.IO.File.WriteAllText(path, sprintf "%A" linearProg)
-            with ex ->
-                eprintfn "[dump-main-linearity] failed: %s" ex.Message
         match System.Environment.GetEnvironmentVariable("JS_DUMP_MAIN_LINEARITY_PRETTY") with
         | null | "" -> ()
         | path ->
@@ -1121,152 +963,11 @@ let private funcNameToFtIdx = System.Collections.Generic.Dictionary<string, int>
 /// Reverse mapping for the current compilation: FuncTable index -> function name.
 let private ftIdxToName = System.Collections.Generic.Dictionary<int, string>()
 
-type private FuncTableDebugInfo = {
-    Name: string
-    Detail: string
-}
-
-let private ftIdxToDebugInfo = System.Collections.Generic.Dictionary<int, FuncTableDebugInfo>()
-
-/// Diagnostic FuncTable descriptions span page-script compilations. Runtime
-/// callbacks from an earlier script can still be active after later snippets
-/// compile, so event-loop samplers must not depend on current-source maps.
-let private persistentFtIdxToName = System.Collections.Generic.Dictionary<int, string>()
-let private persistentFtIdxToDebugInfo = System.Collections.Generic.Dictionary<int, FuncTableDebugInfo>()
 
 /// Last patched absolute address for each FuncTable slot.
 let private ftIdxToPatchedAddr = System.Collections.Generic.Dictionary<int, int64>()
 let private lazyStubAddrByFtIdx = System.Collections.Generic.Dictionary<int, int64>()
 let mutable private activeLazyJit : JitCompiler option = None
-
-let private sanitizeDebugText (text: string) =
-    text.Replace("\r", " ").Replace("\n", " ").Replace("\t", " ")
-
-let private truncateDebugText maxLength (text: string) =
-    if text.Length <= maxLength then text else text.Substring(0, maxLength) + "..."
-
-let private baselineV4FunctionBodyTraceTargets =
-    lazy
-        (match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY_FT") with
-         | null | "" -> Set.empty
-         | spec ->
-            spec.Split(',', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
-            |> Array.fold
-                (fun targets entry ->
-                    match entry.Split('-', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries) with
-                    | [| one |] ->
-                        match Int32.TryParse one with
-                        | true, value -> Set.add value targets
-                        | false, _ -> targets
-                    | [| first; last |] ->
-                        match Int32.TryParse first, Int32.TryParse last with
-                        | (true, lo), (true, hi) ->
-                            let lo, hi = min lo hi, max lo hi
-                            [lo .. hi] |> List.fold (fun acc value -> Set.add value acc) targets
-                        | _ -> targets
-                    | _ -> targets)
-                Set.empty)
-
-let private traceBaselineV4FunctionBodyForFt (ftIdx: int) =
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY") = "1" then
-        true
-    else
-        baselineV4FunctionBodyTraceTargets.Value |> Set.contains ftIdx
-
-let private baselineV4FunctionBodyDumpDir () =
-    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY_DUMP_DIR") with
-    | null | "" -> None
-    | dir -> Some dir
-
-let private baselineV4FunctionDebugInfoEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_EXEC") = "1"
-    || System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_MAP") = "1"
-    || System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY") = "1"
-    || not (String.IsNullOrWhiteSpace(System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_BODY_IDS")))
-    || Option.isSome (baselineV4FunctionBodyDumpDir ())
-
-let private dumpBaselineV4FunctionBodyIfRequested (ftIdx: int) (fn: Js.Compile.JsIR.FuncDef) (detail: string) =
-    match baselineV4FunctionBodyDumpDir () with
-    | None -> ()
-    | Some dir when traceBaselineV4FunctionBodyForFt ftIdx ->
-        try
-            System.IO.Directory.CreateDirectory(dir) |> ignore
-            let path = System.IO.Path.Combine(dir, sprintf "ft-%d.txt" ftIdx)
-            let body = fn.Body |> sprintf "%A"
-            System.IO.File.WriteAllText(path, sprintf "%s\n\n%s\n" detail body)
-            eprintfn "[b4-ft-body-dump] ft=%d path=%s" ftIdx path
-        with ex ->
-            eprintfn "[b4-ft-body-dump] failed ft=%d: %s" ftIdx ex.Message
-    | Some _ -> ()
-
-let private formatBaselineV4FunctionDebug (ftIdx: int) (fn: Js.Compile.JsIR.FuncDef) (needsEnv: bool) =
-    let baseName = fn.Name |> Option.defaultValue (sprintf "<anonymous@ft%d>" ftIdx)
-    let paramPreview =
-        (match fn.RestParameter with
-         | Some rest -> fn.Parameters @ [ "..." + rest ]
-         | None -> fn.Parameters)
-        |> String.concat ","
-    let detail =
-        sprintf
-            "%s params=[%s] body=%d kind=%A strict=%b env=%b"
-            baseName
-            paramPreview
-            fn.Body.Length
-            fn.Kind
-            fn.IsStrict
-            needsEnv
-    let detail =
-        if traceBaselineV4FunctionBodyForFt ftIdx then
-            let firstStmt =
-                match fn.Body with
-                | first :: _ -> first |> sprintf "%A" |> sanitizeDebugText |> truncateDebugText 260
-                | [] -> "<empty>"
-            sprintf "%s first=%s" detail firstStmt
-        else
-            detail
-    baseName, detail
-
-let private recordFuncTableName (ftIdx: int) (name: string) =
-    ftIdxToName.[ftIdx] <- name
-    persistentFtIdxToName.[ftIdx] <- name
-
-let private recordFuncTableDebugInfo (ftIdx: int) (name: string) (detail: string) =
-    let info = { Name = name; Detail = detail }
-    recordFuncTableName ftIdx name
-    ftIdxToDebugInfo.[ftIdx] <- info
-    persistentFtIdxToDebugInfo.[ftIdx] <- info
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_TRACE_FUNC_MAP") = "1" then
-        eprintfn "[b4-ft-map] ft=%d %s" ftIdx detail
-
-let private recordBaselineV4FuncTableDebugInfo (ftIdx: int) (fn: Js.Compile.JsIR.FuncDef) (needsEnv: bool) =
-    let name, detail = formatBaselineV4FunctionDebug ftIdx fn needsEnv
-    dumpBaselineV4FunctionBodyIfRequested ftIdx fn detail
-    recordFuncTableDebugInfo ftIdx name detail
-
-let private describeFuncTableSlot (ftIdx: int64) =
-    if ftIdx < 0L || ftIdx > int64 System.Int32.MaxValue then "<main/unknown>"
-    else
-        let idx = int ftIdx
-        match ftIdxToDebugInfo.TryGetValue idx with
-        | true, info -> info.Detail
-        | _ ->
-            match persistentFtIdxToDebugInfo.TryGetValue idx with
-            | true, info -> info.Detail
-            | _ ->
-                match ftIdxToName.TryGetValue idx with
-                | true, name -> name
-                | _ ->
-                    match persistentFtIdxToName.TryGetValue idx with
-                    | true, name -> name
-                    | _ -> "<unmapped>"
-
-let private describeTypeErrorPropertyHash (propHash: int64) =
-    if propHash = 0L then
-        "<none>"
-    else
-        match Js.Runtime.StructuredClone.tryGetPropertyName propHash with
-        | Some name -> name
-        | None -> sprintf "hash=0x%X" (uint64 propHash)
 
 let private patchLazyStubTarget (ftIdx: int) (absAddr: int64) =
     match lazyStubAddrByFtIdx.TryGetValue(ftIdx) with
@@ -1366,26 +1067,8 @@ let mutable private lazyCallbackDelegate: LazyCompileDelegate = null
 
 /// Whether lazy trampoline has been initialized
 let mutable private lazyTrampolineInitialized = false
-/// Debug helper address: tiny function returning JS undefined.
-let mutable private lazyDebugReturnUndefinedAddr = 0L
-
-let private lazyDebugSkipFtIdxSet () : Set<int> =
-    let raw = System.Environment.GetEnvironmentVariable("JS_LAZY_DEBUG_RETURN_UNDEFINED_FTIDX")
-    if System.String.IsNullOrWhiteSpace(raw) then
-        Set.empty
-    else
-        raw.Split([|','; ' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
-        |> Array.choose (fun part ->
-            match System.Int32.TryParse(part.Trim()) with
-            | true, v -> Some v
-            | _ -> None)
-        |> Set.ofArray
-
-let private lazyDebugTraceFtIdx () : int option =
-    let raw = System.Environment.GetEnvironmentVariable("JS_LAZY_DEBUG_TRACE_FTIDX")
-    match System.Int32.TryParse(raw) with
-    | true, v -> Some v
-    | _ -> None
+/// A tiny function returning JS undefined: the target of an unmapped lazy slot.
+let mutable private lazyReturnUndefinedAddr = 0L
 
 /// Build a full lowered LowIR snapshot from the original HL module.
 /// This captures closure layout and direct-call structure once, up front.
@@ -2072,273 +1755,262 @@ let private compileLazyFunction (ftIdx: int32) (framePtr: nativeint) =
     try
         lazyCallCount <- lazyCallCount + 1
         let idx = int ftIdx
-        let skipSet = lazyDebugSkipFtIdxSet ()
-        let debugSkip =
-            if skipSet.Contains(idx) && lazyDebugReturnUndefinedAddr <> 0L then
-                patchFuncTable idx lazyDebugReturnUndefinedAddr
-                eprintfn "[lazy-callback] debug-skip ftIdx=%d -> returnUndefined@0x%X" idx lazyDebugReturnUndefinedAddr
-                true
-            else
-                false
-        if debugSkip then
-            Marshal.WriteInt64(lazyCompileCounterAddr, int64 (max compiledFunctions.Count compiledFtIndices.Count))
-        else
-            let nameHint =
-                match ftIdxToName.TryGetValue(idx) with
+        let nameHint =
+            match ftIdxToName.TryGetValue(idx) with
+            | true, n -> n
+            | _ ->
+                match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
                 | true, n -> n
                 | _ ->
-                    match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
+                    match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
                     | true, n -> n
+                    | _ -> "<unknown>"
+        eprintfn "[lazy-callback] call=%d ftIdx=%d name=%s" lazyCallCount idx nameHint
+        let rootName =
+            match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
+            | true, lowName when deferredFunctionNames.Contains(lowName) && not (compiledFtIndices.Contains(idx)) -> Some lowName
+            | _ ->
+                match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
+                | true, cfgName when deferredFunctionNames.Contains(cfgName) && not (compiledFtIndices.Contains(idx)) -> Some cfgName
+                | _ ->
+                    match ftIdxToName.TryGetValue(idx) with
+                    | true, name when deferredFunctionNames.Contains(name) && not (compiledFtIndices.Contains(idx)) -> Some name
+                    | _ -> None
+        match rootName with
+        | None ->
+            // Avoid trampoline spin when FT entry is not owned by deferred compilation.
+            if compiledFtIndices.Contains(idx) then
+                match ftIdxToPatchedAddr.TryGetValue(idx) with
+                | true, absAddr ->
+                    patchFuncTable idx absAddr
+                    eprintfn "[lazy-callback] remapped compiled ftIdx=%d name=%s -> 0x%X" idx nameHint absAddr
+                | _ ->
+                    eprintfn "[lazy-callback] compiled but missing addr ftIdx=%d name=%s" idx nameHint
+            else
+                // Avoid trampoline spin when FT entry is not owned by deferred compilation.
+                if lazyReturnUndefinedAddr <> 0L then
+                    patchFuncTable idx lazyReturnUndefinedAddr
+                eprintfn "[lazy-callback] unmapped ftIdx=%d name=%s -> patched undefined" idx nameHint
+        | Some root ->
+            match lazyJit with
+            | None -> eprintfn "[lazy] ERROR: no JIT available"
+            | Some jit ->
+                let rootLowName =
+                    match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
+                    | true, lowName -> lowName
                     | _ ->
                         match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
-                        | true, n -> n
-                        | _ -> "<unknown>"
-            eprintfn "[lazy-callback] call=%d ftIdx=%d name=%s" lazyCallCount idx nameHint
-            let rootName =
-                match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
-                | true, lowName when deferredFunctionNames.Contains(lowName) && not (compiledFtIndices.Contains(idx)) -> Some lowName
-                | _ ->
-                    match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
-                    | true, cfgName when deferredFunctionNames.Contains(cfgName) && not (compiledFtIndices.Contains(idx)) -> Some cfgName
-                    | _ ->
-                        match ftIdxToName.TryGetValue(idx) with
-                        | true, name when deferredFunctionNames.Contains(name) && not (compiledFtIndices.Contains(idx)) -> Some name
-                        | _ -> None
-            match rootName with
-            | None ->
-                // Avoid trampoline spin when FT entry is not owned by deferred compilation.
-                if compiledFtIndices.Contains(idx) then
-                    match ftIdxToPatchedAddr.TryGetValue(idx) with
-                    | true, absAddr ->
-                        patchFuncTable idx absAddr
-                        eprintfn "[lazy-callback] remapped compiled ftIdx=%d name=%s -> 0x%X" idx nameHint absAddr
-                    | _ ->
-                        eprintfn "[lazy-callback] compiled but missing addr ftIdx=%d name=%s" idx nameHint
-                else
-                    // Avoid trampoline spin when FT entry is not owned by deferred compilation.
-                    if lazyDebugReturnUndefinedAddr <> 0L then
-                        patchFuncTable idx lazyDebugReturnUndefinedAddr
-                    eprintfn "[lazy-callback] unmapped ftIdx=%d name=%s -> patched undefined" idx nameHint
-            | Some root ->
-                match lazyJit with
-                | None -> eprintfn "[lazy] ERROR: no JIT available"
-                | Some jit ->
-                    let rootLowName =
-                        match savedDeferredLowNameByFtIdx.TryGetValue(idx) with
-                        | true, lowName -> lowName
-                        | _ ->
-                            match savedDeferredCfgNameByFtIdx.TryGetValue(idx) with
-                            | true, cfgName -> cfgName
-                            | _ -> root
-                    let rootNodes =
-                        match Map.tryFind rootLowName savedDeferredFunctionsByName with
-                        | Some f -> lowExprNodeCount f.Body
-                        | None ->
-                            match Map.tryFind rootLowName savedDeferredCfgFunctionsByName with
-                            | Some f -> f.Blocks |> List.sumBy (fun b -> 1 + b.Stmts.Length)
-                            | None -> 0
-                    let rootCallees =
-                        match Map.tryFind rootLowName savedDeferredDirectCallees with
+                        | true, cfgName -> cfgName
+                        | _ -> root
+                let rootNodes =
+                    match Map.tryFind rootLowName savedDeferredFunctionsByName with
+                    | Some f -> lowExprNodeCount f.Body
+                    | None ->
+                        match Map.tryFind rootLowName savedDeferredCfgFunctionsByName with
+                        | Some f -> f.Blocks |> List.sumBy (fun b -> 1 + b.Stmts.Length)
+                        | None -> 0
+                let rootCallees =
+                    match Map.tryFind rootLowName savedDeferredDirectCallees with
+                    | Some s -> s |> Seq.truncate 12 |> Seq.toList
+                    | None ->
+                        match Map.tryFind rootLowName savedDeferredCfgDirectCallees with
                         | Some s -> s |> Seq.truncate 12 |> Seq.toList
-                        | None ->
-                            match Map.tryFind rootLowName savedDeferredCfgDirectCallees with
-                            | Some s -> s |> Seq.truncate 12 |> Seq.toList
-                            | None -> []
-                    let rootJsCalliSamples =
-                        match Map.tryFind rootLowName savedDeferredFunctionsByName with
-                        | Some f -> lowExprJsCalliSamples f.Body
                         | None -> []
-                    eprintfn "[lazy-callback] shape root=%s nodes=%d directCallees=%A jsCalli=%A"
-                        root rootNodes rootCallees rootJsCalliSamples
-                    // Sync heap state (JS code may have allocated since startup)
-                    Js.Runtime.Heap.syncWithJitAllocPtr(readCtx(int ContextOffsets.AllocPtr))
+                let rootJsCalliSamples =
+                    match Map.tryFind rootLowName savedDeferredFunctionsByName with
+                    | Some f -> lowExprJsCalliSamples f.Body
+                    | None -> []
+                eprintfn "[lazy-callback] shape root=%s nodes=%d directCallees=%A jsCalli=%A"
+                    root rootNodes rootCallees rootJsCalliSamples
+                // Sync heap state (JS code may have allocated since startup)
+                Js.Runtime.Heap.syncWithJitAllocPtr(readCtx(int ContextOffsets.AllocPtr))
 
-                    let compileHlByNameSet (targetNames: string list) =
-                        let toCompile =
-                            targetNames
-                            |> List.filter (fun name -> not (compiledFunctions.Contains(name)))
-                            |> List.distinct
-                        if not (List.isEmpty toCompile) then
-                            let bindingList =
-                                toCompile
-                                |> List.choose (fun name ->
-                                    match savedAllBindingsByName.TryGetValue(name) with
-                                    | true, b -> Some b
-                                    | _ -> None)
-                            if not (List.isEmpty bindingList) then
-                                let miniProg = { HL.Main = HL.LetRec(bindingList, HL.Lit(HL.LUndefined)) }
-                                let (_, _, codeSize) = compileMiniModule jit miniProg
-                                lazyDeferredBytes <- lazyDeferredBytes + codeSize
-                                lazyDeferredModules <- lazyDeferredModules + 1
-                                for name in toCompile do
-                                    compiledFunctions.Add(name) |> ignore
-                                    match funcNameToFtIdx.TryGetValue(name) with
-                                    | true, ftIdx -> compiledFtIndices.Add(ftIdx) |> ignore
-                                    | _ -> ()
-                                eprintfn "[lazy-callback] hl-fallback compiled=%d codeSize=%d" toCompile.Length codeSize
-
-                    let compileAllRemainingHl () =
-                        let toCompile =
-                            savedAllBindingsByName.Keys
-                            |> Seq.filter (fun name -> not (compiledFunctions.Contains(name)))
-                            |> Seq.toList
-                        compileHlByNameSet toCompile
-
-                    match savedDeferredLowProgram, savedDeferredCfgProgram with
-                    | Some _, _ ->
-                        match Map.tryFind rootLowName savedDeferredFunctionsByName with
-                        | Some f ->
-                            let (calli, jscalli) = lowExprIndirectCallCounts f.Body
-                            eprintfn "[lazy-callback] root=%s this=%b params=%d calli=%d jscalli=%d"
-                                root f.ThisParam f.Params calli jscalli
-                        | None -> ()
-                        let closure = collectDeferredCompileClosure [rootLowName]
-                        if not (Set.isEmpty closure) then
-                            // Compile only the requested function and its static closure (direct calls + function-label refs).
-                            let moduleFunctions =
-                                savedDeferredFunctionsByName
-                                |> Map.toList
-                                |> List.choose (fun (name, f) -> if Set.contains name closure then Some f else None)
-                            let lowModule: Low.Program =
-                                { Functions = moduleFunctions
-                                  Main = Low.Return(Low.Lit(int64 Js.Value.Tagged.jsUndefined)) }
-                            let (codeBase, labelOffsets, codeSize) = compileLowProgramModule jit lowModule
+                let compileHlByNameSet (targetNames: string list) =
+                    let toCompile =
+                        targetNames
+                        |> List.filter (fun name -> not (compiledFunctions.Contains(name)))
+                        |> List.distinct
+                    if not (List.isEmpty toCompile) then
+                        let bindingList =
+                            toCompile
+                            |> List.choose (fun name ->
+                                match savedAllBindingsByName.TryGetValue(name) with
+                                | true, b -> Some b
+                                | _ -> None)
+                        if not (List.isEmpty bindingList) then
+                            let miniProg = { HL.Main = HL.LetRec(bindingList, HL.Lit(HL.LUndefined)) }
+                            let (_, _, codeSize) = compileMiniModule jit miniProg
                             lazyDeferredBytes <- lazyDeferredBytes + codeSize
                             lazyDeferredModules <- lazyDeferredModules + 1
-
-                            // Patch only newly requested deferred functions from the compiled closure.
-                            let mutable patchCount = 0
-                            let mutable missCount = 0
-                            let misses = ResizeArray<string>()
-                            let toPatchNames =
-                                closure
-                                |> Seq.filter (fun name ->
-                                    let ftFromLow = savedDeferredLinearityFtIndices.TryGetValue(name)
-                                    let ftFromJs = funcNameToFtIdx.TryGetValue(name)
-                                    let hasFt, ftIdx =
-                                        match ftFromLow, ftFromJs with
-                                        | (true, x), _ -> (true, x)
-                                        | _, (true, x) -> (true, x)
-                                        | _ -> (false, -1)
-                                    hasFt && not (compiledFtIndices.Contains(ftIdx)))
-                                |> Seq.toList
-                            for name in toPatchNames do
-                                let ftInfo =
-                                    match savedDeferredLinearityFtIndices.TryGetValue(name) with
-                                    | true, ft -> Some ft
-                                    | _ ->
-                                        match funcNameToFtIdx.TryGetValue(name) with
-                                        | true, ft -> Some ft
-                                        | _ -> None
-                                match ftInfo, Map.tryFind name labelOffsets with
-                                | Some ftIdx, Some byteOffset ->
-                                    let absAddr = int64 codeBase + int64 byteOffset
-                                    patchFuncTable ftIdx absAddr
-                                    patchCount <- patchCount + 1
-                                | Some ftIdx, None ->
-                                    missCount <- missCount + 1
-                                    if misses.Count < 20 then
-                                        misses.Add(sprintf "%s#%d" name ftIdx)
-                                | None, _ -> ()
-                            eprintfn "[lazy-callback] compiled=%d patched=%d misses=%d codeSize=%d"
-                                toPatchNames.Length patchCount missCount codeSize
-                            if missCount > 0 then
-                                eprintfn "[lazy-callback] missing labels (sample): %A" (misses |> Seq.toList)
-
-                            for name in toPatchNames do
-                                let ftInfo =
-                                    match savedDeferredLinearityFtIndices.TryGetValue(name) with
-                                    | true, ft -> Some ft
-                                    | _ ->
-                                        match funcNameToFtIdx.TryGetValue(name) with
-                                        | true, ft -> Some ft
-                                        | _ -> None
-                                match ftInfo with
-                                | Some ftIdx ->
-                                    compiledFtIndices.Add(ftIdx) |> ignore
-                                    match ftIdxToName.TryGetValue(ftIdx) with
-                                    | true, canonical -> compiledFunctions.Add(canonical) |> ignore
-                                    | _ ->
-                                        match Map.tryFind ftIdx savedDeferredFunctionsByFtIdx with
-                                        | Some f -> compiledFunctions.Add(f.Name) |> ignore
-                                        | None -> ()
-                                | None -> ()
-                    | None, Some _ ->
-                        let closure = collectDeferredCfgCompileClosure [rootLowName]
-                        if not (Set.isEmpty closure) then
-                            let moduleFunctions =
-                                savedDeferredCfgFunctionsByName
-                                |> Map.toList
-                                |> List.choose (fun (name, f) -> if Set.contains name closure then Some f else None)
-                            let cfgMain : Cfg.CoreBlock list =
-                                [{ Id = 0
-                                   Stmts = []
-                                   Term = Cfg.TReturn Cfg.AUndefined }]
-                            let cfgModule : Cfg.CoreModule =
-                                { Functions = moduleFunctions
-                                  MainBlocks = cfgMain
-                                  MainEntry = 0 }
-                            let preseed =
-                                savedDeferredCfgFtIndices
-                                |> Seq.map (fun kv -> (kv.Key, kv.Value))
-                                |> Seq.toList
-                            let (lowModule, loweredFt) = lowerCfgModuleToLow jit cfgModule preseed
-                            let (codeBase, labelOffsets, codeSize) = compileLowProgramModule jit lowModule
-                            lazyDeferredBytes <- lazyDeferredBytes + codeSize
-                            lazyDeferredModules <- lazyDeferredModules + 1
-                            let loweredFtMap = loweredFt |> Map.ofList
-
-                            let mutable patchCount = 0
-                            let mutable missCount = 0
-                            let misses = ResizeArray<string>()
-                            let toPatchNames =
-                                closure
-                                |> Seq.filter (fun name ->
-                                    match savedDeferredCfgFtIndices.TryGetValue(name) with
-                                    | true, ftIdx -> not (compiledFtIndices.Contains(ftIdx))
-                                    | _ -> false)
-                                |> Seq.toList
-                            for name in toPatchNames do
-                                let ftInfo =
-                                    match Map.tryFind name loweredFtMap with
-                                    | Some ftIdx -> Some ftIdx
-                                    | None ->
-                                        match savedDeferredCfgFtIndices.TryGetValue(name) with
-                                        | true, ftIdx -> Some ftIdx
-                                        | _ -> None
-                                match ftInfo, Map.tryFind name labelOffsets with
-                                | Some ftIdx, Some byteOffset ->
-                                    let absAddr = int64 codeBase + int64 byteOffset
-                                    patchFuncTable ftIdx absAddr
-                                    patchCount <- patchCount + 1
-                                | Some ftIdx, None ->
-                                    missCount <- missCount + 1
-                                    if misses.Count < 20 then
-                                        misses.Add(sprintf "%s#%d" name ftIdx)
-                                | None, _ -> ()
-                            eprintfn "[lazy-callback] cfg-compiled=%d patched=%d misses=%d codeSize=%d"
-                                toPatchNames.Length patchCount missCount codeSize
-                            if missCount > 0 then
-                                eprintfn "[lazy-callback] cfg missing labels (sample): %A" (misses |> Seq.toList)
-
-                            for name in toPatchNames do
-                                match savedDeferredCfgFtIndices.TryGetValue(name) with
-                                | true, ftIdx ->
-                                    compiledFtIndices.Add(ftIdx) |> ignore
-                                    compiledFunctions.Add(name) |> ignore
+                            for name in toCompile do
+                                compiledFunctions.Add(name) |> ignore
+                                match funcNameToFtIdx.TryGetValue(name) with
+                                | true, ftIdx -> compiledFtIndices.Add(ftIdx) |> ignore
                                 | _ -> ()
-                    | None, None ->
-                        // Fallback path for small modules or explicitly disabled low snapshots.
-                        compileAllRemainingHl ()
+                            eprintfn "[lazy-callback] hl-fallback compiled=%d codeSize=%d" toCompile.Length codeSize
 
-                    // Sync heap back (compilation may have allocated)
-                    let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
-                    writeCtx (int ContextOffsets.AllocPtr) newAllocPtr
+                let compileAllRemainingHl () =
+                    let toCompile =
+                        savedAllBindingsByName.Keys
+                        |> Seq.filter (fun name -> not (compiledFunctions.Contains(name)))
+                        |> Seq.toList
+                    compileHlByNameSet toCompile
 
-                    refreshJsCallFrameHeapPointers framePtr
+                match savedDeferredLowProgram, savedDeferredCfgProgram with
+                | Some _, _ ->
+                    match Map.tryFind rootLowName savedDeferredFunctionsByName with
+                    | Some f ->
+                        let (calli, jscalli) = lowExprIndirectCallCounts f.Body
+                        eprintfn "[lazy-callback] root=%s this=%b params=%d calli=%d jscalli=%d"
+                            root f.ThisParam f.Params calli jscalli
+                    | None -> ()
+                    let closure = collectDeferredCompileClosure [rootLowName]
+                    if not (Set.isEmpty closure) then
+                        // Compile only the requested function and its static closure (direct calls + function-label refs).
+                        let moduleFunctions =
+                            savedDeferredFunctionsByName
+                            |> Map.toList
+                            |> List.choose (fun (name, f) -> if Set.contains name closure then Some f else None)
+                        let lowModule: Low.Program =
+                            { Functions = moduleFunctions
+                              Main = Low.Return(Low.Lit(int64 Js.Value.Tagged.jsUndefined)) }
+                        let (codeBase, labelOffsets, codeSize) = compileLowProgramModule jit lowModule
+                        lazyDeferredBytes <- lazyDeferredBytes + codeSize
+                        lazyDeferredModules <- lazyDeferredModules + 1
 
-                    // Update native counter
-                    Marshal.WriteInt64(lazyCompileCounterAddr, int64 (max compiledFunctions.Count compiledFtIndices.Count))
+                        // Patch only newly requested deferred functions from the compiled closure.
+                        let mutable patchCount = 0
+                        let mutable missCount = 0
+                        let misses = ResizeArray<string>()
+                        let toPatchNames =
+                            closure
+                            |> Seq.filter (fun name ->
+                                let ftFromLow = savedDeferredLinearityFtIndices.TryGetValue(name)
+                                let ftFromJs = funcNameToFtIdx.TryGetValue(name)
+                                let hasFt, ftIdx =
+                                    match ftFromLow, ftFromJs with
+                                    | (true, x), _ -> (true, x)
+                                    | _, (true, x) -> (true, x)
+                                    | _ -> (false, -1)
+                                hasFt && not (compiledFtIndices.Contains(ftIdx)))
+                            |> Seq.toList
+                        for name in toPatchNames do
+                            let ftInfo =
+                                match savedDeferredLinearityFtIndices.TryGetValue(name) with
+                                | true, ft -> Some ft
+                                | _ ->
+                                    match funcNameToFtIdx.TryGetValue(name) with
+                                    | true, ft -> Some ft
+                                    | _ -> None
+                            match ftInfo, Map.tryFind name labelOffsets with
+                            | Some ftIdx, Some byteOffset ->
+                                let absAddr = int64 codeBase + int64 byteOffset
+                                patchFuncTable ftIdx absAddr
+                                patchCount <- patchCount + 1
+                            | Some ftIdx, None ->
+                                missCount <- missCount + 1
+                                if misses.Count < 20 then
+                                    misses.Add(sprintf "%s#%d" name ftIdx)
+                            | None, _ -> ()
+                        eprintfn "[lazy-callback] compiled=%d patched=%d misses=%d codeSize=%d"
+                            toPatchNames.Length patchCount missCount codeSize
+                        if missCount > 0 then
+                            eprintfn "[lazy-callback] missing labels (sample): %A" (misses |> Seq.toList)
+
+                        for name in toPatchNames do
+                            let ftInfo =
+                                match savedDeferredLinearityFtIndices.TryGetValue(name) with
+                                | true, ft -> Some ft
+                                | _ ->
+                                    match funcNameToFtIdx.TryGetValue(name) with
+                                    | true, ft -> Some ft
+                                    | _ -> None
+                            match ftInfo with
+                            | Some ftIdx ->
+                                compiledFtIndices.Add(ftIdx) |> ignore
+                                match ftIdxToName.TryGetValue(ftIdx) with
+                                | true, canonical -> compiledFunctions.Add(canonical) |> ignore
+                                | _ ->
+                                    match Map.tryFind ftIdx savedDeferredFunctionsByFtIdx with
+                                    | Some f -> compiledFunctions.Add(f.Name) |> ignore
+                                    | None -> ()
+                            | None -> ()
+                | None, Some _ ->
+                    let closure = collectDeferredCfgCompileClosure [rootLowName]
+                    if not (Set.isEmpty closure) then
+                        let moduleFunctions =
+                            savedDeferredCfgFunctionsByName
+                            |> Map.toList
+                            |> List.choose (fun (name, f) -> if Set.contains name closure then Some f else None)
+                        let cfgMain : Cfg.CoreBlock list =
+                            [{ Id = 0
+                               Stmts = []
+                               Term = Cfg.TReturn Cfg.AUndefined }]
+                        let cfgModule : Cfg.CoreModule =
+                            { Functions = moduleFunctions
+                              MainBlocks = cfgMain
+                              MainEntry = 0 }
+                        let preseed =
+                            savedDeferredCfgFtIndices
+                            |> Seq.map (fun kv -> (kv.Key, kv.Value))
+                            |> Seq.toList
+                        let (lowModule, loweredFt) = lowerCfgModuleToLow jit cfgModule preseed
+                        let (codeBase, labelOffsets, codeSize) = compileLowProgramModule jit lowModule
+                        lazyDeferredBytes <- lazyDeferredBytes + codeSize
+                        lazyDeferredModules <- lazyDeferredModules + 1
+                        let loweredFtMap = loweredFt |> Map.ofList
+
+                        let mutable patchCount = 0
+                        let mutable missCount = 0
+                        let misses = ResizeArray<string>()
+                        let toPatchNames =
+                            closure
+                            |> Seq.filter (fun name ->
+                                match savedDeferredCfgFtIndices.TryGetValue(name) with
+                                | true, ftIdx -> not (compiledFtIndices.Contains(ftIdx))
+                                | _ -> false)
+                            |> Seq.toList
+                        for name in toPatchNames do
+                            let ftInfo =
+                                match Map.tryFind name loweredFtMap with
+                                | Some ftIdx -> Some ftIdx
+                                | None ->
+                                    match savedDeferredCfgFtIndices.TryGetValue(name) with
+                                    | true, ftIdx -> Some ftIdx
+                                    | _ -> None
+                            match ftInfo, Map.tryFind name labelOffsets with
+                            | Some ftIdx, Some byteOffset ->
+                                let absAddr = int64 codeBase + int64 byteOffset
+                                patchFuncTable ftIdx absAddr
+                                patchCount <- patchCount + 1
+                            | Some ftIdx, None ->
+                                missCount <- missCount + 1
+                                if misses.Count < 20 then
+                                    misses.Add(sprintf "%s#%d" name ftIdx)
+                            | None, _ -> ()
+                        eprintfn "[lazy-callback] cfg-compiled=%d patched=%d misses=%d codeSize=%d"
+                            toPatchNames.Length patchCount missCount codeSize
+                        if missCount > 0 then
+                            eprintfn "[lazy-callback] cfg missing labels (sample): %A" (misses |> Seq.toList)
+
+                        for name in toPatchNames do
+                            match savedDeferredCfgFtIndices.TryGetValue(name) with
+                            | true, ftIdx ->
+                                compiledFtIndices.Add(ftIdx) |> ignore
+                                compiledFunctions.Add(name) |> ignore
+                            | _ -> ()
+                | None, None ->
+                    // Fallback path for small modules or explicitly disabled low snapshots.
+                    compileAllRemainingHl ()
+
+                // Sync heap back (compilation may have allocated)
+                let newAllocPtr = Js.Runtime.Heap.get().FreePtr()
+                writeCtx (int ContextOffsets.AllocPtr) newAllocPtr
+
+                refreshJsCallFrameHeapPointers framePtr
+
+                // Update native counter
+                Marshal.WriteInt64(lazyCompileCounterAddr, int64 (max compiledFunctions.Count compiledFtIndices.Count))
     with ex ->
         eprintfn "[lazy] EXCEPTION in callback: %s" ex.Message
 
@@ -2494,7 +2166,7 @@ let initLazyCompilation (jit: JitCompiler) =
     let ubuf = CodeBuffer()
     ubuf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
     ubuf.Emit(X64.ret ())
-    lazyDebugReturnUndefinedAddr <- int64 (jit.WriteCode(ubuf.ToArray()))
+    lazyReturnUndefinedAddr <- int64 (jit.WriteCode(ubuf.ToArray()))
 
 // ============================================================================
 // Dynamic Compilation (new Function("...") support)
@@ -2522,11 +2194,6 @@ let mutable domNullaryDelegates: DomNullaryDelegate list = []
 let mutable domUnaryDelegates: DomUnaryDelegate list = []
 let mutable domBinaryDelegates: DomBinaryDelegate list = []
 let mutable domTernaryDelegates: DomTernaryDelegate list = []
-
-let private domDebugEnabled = lazy (System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1")
-let private domDebug (msg: string) =
-    if domDebugEnabled.Value then eprintfn "[js-bridge] %s" msg
-let private microtaskDebugEnabled = lazy (System.Environment.GetEnvironmentVariable("JS_MICROTASK_DEBUG") = "1")
 
 let private patchPriorManagedCallbackStub (jit: JitCompiler) (name: string) (funcAddr: int64) =
     match Js.Runtime.BuiltinRegistry.tryGet name with
@@ -2585,8 +2252,6 @@ let private registerManagedCallbackBuiltin
     let funcAddr = int64 addr
     patchPriorManagedCallbackStub jit name funcAddr
     Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress name funcAddr arity
-    if builtinRegistrationTraceEnabled() then
-        eprintfn "  registered %s(%d params) @ 0x%X" name arity funcAddr
     funcAddr
 
 let private registerManagedPrimitiveBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
@@ -2601,8 +2266,6 @@ let private registerPrimitiveGeneratedBuiltin (jit: JitCompiler) (name: string) 
     let funcAddr = int64 (jit.WriteCode(code))
     patchPriorManagedCallbackStub jit name funcAddr
     Js.Runtime.BuiltinRegistry.registerManagedCallbackByAddress name funcAddr arity
-    if builtinRegistrationTraceEnabled() then
-        eprintfn "  registered primitive %s(%d params) @ 0x%X" name arity funcAddr
     funcAddr
 
 let private registerNativeUndefinedBuiltin (jit: JitCompiler) (name: string) (arity: int) : int64 =
@@ -2611,8 +2274,6 @@ let private registerNativeUndefinedBuiltin (jit: JitCompiler) (name: string) (ar
     buf.Emit(X64.ret ())
     let funcAddr = int64 (jit.WriteCode(buf.ToArray()))
     Js.Runtime.BuiltinRegistry.registerByAddress name funcAddr arity
-    if builtinRegistrationTraceEnabled() then
-        eprintfn "  registered native undefined %s(%d params) @ 0x%X" name arity funcAddr
     funcAddr
 
 /// Register a JS-callable builtin whose managed callback returns an untagged
@@ -2817,19 +2478,6 @@ let registerNumberFormatHelper (jit: JitCompiler) =
     registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "num_format_host"
         (DomTernaryDelegate(fun bits mode argument -> Js.Runtime.NumberFormat.format bits mode argument))
 
-let private formatBuiltinHotName (bits: int64) (count: int64) =
-    if bits = 0L || count = 0L then
-        "<empty>"
-    else
-        match Js.Runtime.Builtins.tryDecodeTaggedString bits with
-        | Some name ->
-            let shown =
-                if name.Length <= 48 then name
-                else name.Substring(0, 45) + "..."
-            sprintf "%s(0x%X):%d" shown bits count
-        | None ->
-            sprintf "0x%X:%d" bits count
-
 /// Compile Main + direct-call-reachable functions eagerly (deferred functions compiled separately)
 let private compileMainOnlyModule (backend: IBackend) (jit: JitCompiler) (prog: HL.Module) : nativeint =
     runWithLargeStack (fun () ->
@@ -2881,12 +2529,6 @@ let private getLazyThreshold () =
 
 let private useLowSnapshotLazy () =
     let raw = System.Environment.GetEnvironmentVariable("JS_LAZY_USE_LOW_SNAPSHOT")
-    match System.Int32.TryParse(raw) with
-    | true, v -> v <> 0
-    | _ -> true
-
-let private useStrictInitReachable () =
-    let raw = System.Environment.GetEnvironmentVariable("JS_LAZY_STRICT_INIT_REACHABLE")
     match System.Int32.TryParse(raw) with
     | true, v -> v <> 0
     | _ -> true
@@ -2967,7 +2609,6 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
 
     funcNameToFtIdx.Clear()
     ftIdxToName.Clear()
-    ftIdxToDebugInfo.Clear()
     ftIdxToPatchedAddr.Clear()
     compiledFunctions.Clear()
     compiledFtIndices.Clear()
@@ -3018,7 +2659,6 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
     let directOptimizing = (not useBaselineJIT) && directOptimizingEntryEnabled ()
     let lazyThreshold = if largeSource then 0 else getLazyThreshold ()
     let lowSnapshotRequested = useLowSnapshotLazy ()
-    let strictInitReachable = useStrictInitReachable ()
     let preseedAll = ftIndexList
     let lowSnapshotLazy =
         if totalIrFunctions = 0 then largeSource || lazyThreshold = 0 || ftIndexList.Length > 256
@@ -3068,9 +2708,7 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
         else
             (None, None, None, None, hlMainReachable)
     logHlCpsStage (sprintf "after-deferred-snapshot direct=%d" directCallReachable.Count)
-    let initReachable =
-        if strictInitReachable then Set.union directCallReachable hlMainReachable
-        else directCallReachable
+    let initReachable = Set.union directCallReachable hlMainReachable
     let rawDeferrableNames =
         if totalIrFunctions > 0 then
             ftIndexList
@@ -3101,8 +2739,8 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
     lazyTotalIRFunctions <- totalIrFunctions
     lazyEagerCount <- eagerCount
     lazyDeferrableCount <- deferrableCount
-    eprintfn "[lazy] threshold=%d total=%d eager=%d deferrable=%d lowReachable=%d hlReachable=%d initReachable=%d strictInit=%b (funcTable=%d)"
-        lazyThreshold totalIrFunctions eagerCount deferrableCount directCallReachable.Count hlMainReachable.Count initReachable.Count strictInitReachable ftIndexList.Length
+    eprintfn "[lazy] threshold=%d total=%d eager=%d deferrable=%d lowReachable=%d hlReachable=%d initReachable=%d (funcTable=%d)"
+        lazyThreshold totalIrFunctions eagerCount deferrableCount directCallReachable.Count hlMainReachable.Count initReachable.Count ftIndexList.Length
 
     if deferrableCount < lazyThreshold then
         LowerToLowIR.preseedIndices <- ftIndexList
@@ -3300,7 +2938,6 @@ let private compileWithFunctionsCoreHlCps (allowGlobalConstFold: bool) (jit: Jit
 let private resetCompileWithFunctionsState () =
     funcNameToFtIdx.Clear()
     ftIdxToName.Clear()
-    ftIdxToDebugInfo.Clear()
     ftIdxToPatchedAddr.Clear()
     compiledFunctions.Clear()
     compiledFtIndices.Clear()
@@ -3332,8 +2969,6 @@ let private resetCompileWithFunctionsState () =
 
 let resetLazyCompilationForTesting () =
     resetCompileWithFunctionsState ()
-    persistentFtIdxToName.Clear()
-    persistentFtIdxToDebugInfo.Clear()
     lazyJit <- None
     activeLazyJit <- None
     if lazyCompileCounterAddr <> 0n then
@@ -3341,7 +2976,7 @@ let resetLazyCompilationForTesting () =
         lazyCompileCounterAddr <- 0n
     lazyCallbackDelegate <- null
     lazyTrampolineInitialized <- false
-    lazyDebugReturnUndefinedAddr <- 0L
+    lazyReturnUndefinedAddr <- 0L
     lazyTotalIRFunctions <- 0
     lazyEagerCount <- 0
     lazyDeferrableCount <- 0
@@ -3379,94 +3014,87 @@ let private compileBaselineV4
     (deferFunctionBodies: bool)
     (program: Js.Lang.Ast.Program)
     : CompiledFuncWithHeap =
-    withBaselineCompileTimer "baseline-v4.script" (fun () ->
-        let profileEnabled = baselineV4ProfileEnabled()
-        let sw = System.Diagnostics.Stopwatch.StartNew()
-        let initTicks =
-            measureCompileUnitTicks profileEnabled (fun () ->
-                resetCompileWithFunctionsState ()
-                lazyCompilations <- lazyCompilations + 1
-                lazyJit <- Some jit)
-        let jsir, jsirTicks =
-            measureCompileTicks profileEnabled (fun () -> Js.Compile.JsAstToJsIR.compileProgram program)
-        let jsirNodes, nodeCountTicks =
-            measureCompileTicks profileEnabled (fun () -> Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body)
-        let lowerMs = sw.ElapsedMilliseconds
-        let onFunctionCompiled =
-            if baselineV4FunctionDebugInfoEnabled() then
-                Some(fun ftIdx fn needsEnv -> recordBaselineV4FuncTableDebugInfo ftIdx fn needsEnv)
-            else
-                None
-        let result, b4CompileTicks =
-            measureCompileTicks profileEnabled (fun () ->
-                Js.Compile.BaselineV4.compileProgramWithOptions
-                    jit
-                    { Js.Compile.BaselineV4.defaultCompileOptions with
-                        OnFunctionCompiled = onFunctionCompiled
-                        ShapeRegistry = Some compileShapes
-                        SyncShapeTable = Some syncShapeTable
-                        DeferFunctionBodies = deferFunctionBodies }
-                    jsir)
-        let syncShapeTicks =
-            measureCompileUnitTicks profileEnabled (fun () ->
-                syncShapeTable compileShapes)
-        if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED") = "1" && result.UnsupportedCount > 0 then
-            failwithf "baseline-v4 emitted %d unsupported node(s)" result.UnsupportedCount
-        let emitMs = sw.ElapsedMilliseconds - lowerMs
-        let addr, writeTicks =
-            measureCompileTicks profileEnabled (fun () ->
-                match result.AddrPatches with
-                | [] -> jit.WriteCode(result.Code)
-                | patches -> jit.WriteCodeWithPatches(result.Code, patches))
-        let registerTicks =
-            measureCompileUnitTicks profileEnabled (fun () ->
-                let codeBase = int64 addr
-                registerCodeBlock codeBase result.Code.Length Map.empty
-                registerExternalPerfMapCodeBlock
-                    codeBase
-                    result.Code.Length
-                    (Map.ofList [ sprintf "b4_root_len%d" result.Code.Length, 0 ]))
-        let bytesPerNode = if jsirNodes = 0 then 0.0 else float result.Code.Length / float jsirNodes
-        let totalMs = sw.ElapsedMilliseconds
-        match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DUMP_PATH") with
-        | null | "" -> ()
-        | dumpPath ->
-            try System.IO.File.WriteAllBytes(dumpPath, result.Code) with _ -> ()
-        eprintfn
-            "[compile-baseline-v4] lower=%dms emit=%dms total=%dms code=%d nodes=%d bytesPerNode=%.2f words=%d unsupported=%d deferBodies=%b base=0x%X"
-            lowerMs
-            emitMs
-            totalMs
-            result.Code.Length
-            jsirNodes
-            bytesPerNode
-            result.WordCount
-            result.UnsupportedCount
-            deferFunctionBodies
-            addr
-        if profileEnabled then
-            let p = result.Profile
-            eprintfn
-                "[compile-baseline-v4-profile] syncShapes=%dus init=%dus astToJsir=%dus nodeCount=%dus b4Total=%dus b4Analyze=%dus b4StackSlots=%dus b4Init=%dus b4Hoist=%dus b4Body=%dus b4Finish=%dus jitWrite=%dus register=%dus rootCode=%d nestedFns=%d nestedCode=%d nestedWrite=%dus totalCode=%d"
-                (compileTicksToUs syncShapeTicks)
-                (compileTicksToUs initTicks)
-                (compileTicksToUs jsirTicks)
-                (compileTicksToUs nodeCountTicks)
-                (compileTicksToUs b4CompileTicks)
-                p.AnalyzeUs
-                p.StackSlotsUs
-                p.InitUs
-                p.HoistUs
-                p.BodyUs
-                p.FinishUs
-                (compileTicksToUs writeTicks)
-                (compileTicksToUs registerTicks)
+    let profileEnabled = baselineV4ProfileEnabled()
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let initTicks =
+        measureCompileUnitTicks profileEnabled (fun () ->
+            resetCompileWithFunctionsState ()
+            lazyCompilations <- lazyCompilations + 1
+            lazyJit <- Some jit)
+    let jsir, jsirTicks =
+        measureCompileTicks profileEnabled (fun () -> Js.Compile.JsAstToJsIR.compileProgram program)
+    let jsirNodes, nodeCountTicks =
+        measureCompileTicks profileEnabled (fun () -> Js.Compile.JsIR.Analysis.stmtListNodeCount jsir.Body)
+    let lowerMs = sw.ElapsedMilliseconds
+    let result, b4CompileTicks =
+        measureCompileTicks profileEnabled (fun () ->
+            Js.Compile.BaselineV4.compileProgramWithOptions
+                jit
+                { Js.Compile.BaselineV4.defaultCompileOptions with
+                    ShapeRegistry = Some compileShapes
+                    SyncShapeTable = Some syncShapeTable
+                    DeferFunctionBodies = deferFunctionBodies }
+                jsir)
+    let syncShapeTicks =
+        measureCompileUnitTicks profileEnabled (fun () ->
+            syncShapeTable compileShapes)
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED") = "1" && result.UnsupportedCount > 0 then
+        failwithf "baseline-v4 emitted %d unsupported node(s)" result.UnsupportedCount
+    let emitMs = sw.ElapsedMilliseconds - lowerMs
+    let addr, writeTicks =
+        measureCompileTicks profileEnabled (fun () ->
+            match result.AddrPatches with
+            | [] -> jit.WriteCode(result.Code)
+            | patches -> jit.WriteCodeWithPatches(result.Code, patches))
+    let registerTicks =
+        measureCompileUnitTicks profileEnabled (fun () ->
+            let codeBase = int64 addr
+            registerCodeBlock codeBase result.Code.Length Map.empty
+            registerExternalPerfMapCodeBlock
+                codeBase
                 result.Code.Length
-                p.NestedFunctionCount
-                p.NestedFunctionBytes
-                p.NestedFunctionWriteUs
-                (result.Code.Length + p.NestedFunctionBytes)
-        Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr))
+                (Map.ofList [ sprintf "b4_root_len%d" result.Code.Length, 0 ]))
+    let bytesPerNode = if jsirNodes = 0 then 0.0 else float result.Code.Length / float jsirNodes
+    let totalMs = sw.ElapsedMilliseconds
+    match System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DUMP_PATH") with
+    | null | "" -> ()
+    | dumpPath ->
+        try System.IO.File.WriteAllBytes(dumpPath, result.Code) with _ -> ()
+    eprintfn
+        "[compile-baseline-v4] lower=%dms emit=%dms total=%dms code=%d nodes=%d bytesPerNode=%.2f words=%d unsupported=%d deferBodies=%b base=0x%X"
+        lowerMs
+        emitMs
+        totalMs
+        result.Code.Length
+        jsirNodes
+        bytesPerNode
+        result.WordCount
+        result.UnsupportedCount
+        deferFunctionBodies
+        addr
+    if profileEnabled then
+        let p = result.Profile
+        eprintfn
+            "[compile-baseline-v4-profile] syncShapes=%dus init=%dus astToJsir=%dus nodeCount=%dus b4Total=%dus b4Analyze=%dus b4StackSlots=%dus b4Init=%dus b4Hoist=%dus b4Body=%dus b4Finish=%dus jitWrite=%dus register=%dus rootCode=%d nestedFns=%d nestedCode=%d nestedWrite=%dus totalCode=%d"
+            (compileTicksToUs syncShapeTicks)
+            (compileTicksToUs initTicks)
+            (compileTicksToUs jsirTicks)
+            (compileTicksToUs nodeCountTicks)
+            (compileTicksToUs b4CompileTicks)
+            p.AnalyzeUs
+            p.StackSlotsUs
+            p.InitUs
+            p.HoistUs
+            p.BodyUs
+            p.FinishUs
+            (compileTicksToUs writeTicks)
+            (compileTicksToUs registerTicks)
+            result.Code.Length
+            p.NestedFunctionCount
+            p.NestedFunctionBytes
+            p.NestedFunctionWriteUs
+            (result.Code.Length + p.NestedFunctionBytes)
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr)
 
 let private compileBaselineAstOrHl
     (allowGlobalConstFold: bool)
@@ -3511,10 +3139,7 @@ let private compileWithFunctionsCore (allowGlobalConstFold: bool) (jit: JitCompi
             let largeSource = source.Length >= 500_000
             eprintfn "[jsir-wrapper] branch=hl-cps baseline=%b large=%b" useBaselineJIT largeSource
             compileWithFunctionsCoreHlCps allowGlobalConstFold jit source
-    if useBaselineJIT && baselineCompilerEnabled() then
-        withBaselineCompileTimer (sprintf "baseline-v4.source len=%d" source.Length) compile
-    else
-        compile ()
+    compile ()
 
 let initDynCompile (jit: JitCompiler) =
     registerNativeUndefinedBuiltin jit "dyn_compile" 1 |> ignore
@@ -3658,8 +3283,6 @@ let initTypeErrorThrow (jit: JitCompiler) =
     let addr, code = writeCodeBuffer jit buf
     let funcAddr = int64 addr
     Js.IR.LowCodeGen.setTypeErrorThrow funcAddr
-    if builtinRegistrationTraceEnabled() then
-        eprintfn "  registered typeErrorThrow @ 0x%X (throw-from-trampoline)" funcAddr
 
 /// Initialize RangeError throw infrastructure for native runtime builtins.
 let initRangeErrorThrow (jit: JitCompiler) =
@@ -3731,18 +3354,8 @@ let initRangeErrorThrow (jit: JitCompiler) =
     let code = buf.ToArray()
     let funcAddr = int64 (jit.WriteCode(code))
     Js.Runtime.BuiltinRegistry.registerByAddress "js_throw_range_error" funcAddr 0
-    if builtinRegistrationTraceEnabled() then
-        eprintfn "  registered js_throw_range_error @ 0x%X (throw-from-trampoline)" funcAddr
 
 let compileWithFunctions (jit: JitCompiler) (source: string) : CompiledFuncWithHeap =
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_COMPILE_SOURCE") = "1" then
-        let preview =
-            if source.Length <= 180 then source
-            else source.Substring(0, 180) + "..."
-        eprintfn "[compile-source] len=%d baselineV4=%s preview=%s"
-            source.Length
-            (string (baselineV4Enabled()))
-            (preview.Replace("\n", "\\n").Replace("\r", "\\r"))
     let prev = useBaselineJIT
     useBaselineJIT <-
         if baselineV4Enabled() then
@@ -3823,7 +3436,7 @@ let private compilePageScriptCore (allowGlobalConstFold: bool) (jit: JitCompiler
                     (compileTicksToUs baselineTicks)
                     (compileTicksToUs totalTicks)
             result
-        withBaselineCompileTimer (sprintf "baseline-v4.page-source len=%d" source.Length) compile
+        compile ()
     finally
         useBaselineJIT <- prev
 
@@ -3957,7 +3570,6 @@ let compileModuleGraph (jit: JitCompiler) (modules: Js.Compile.ModuleLoader.Reso
 /// The slow path scans shape descriptors to find property by hash
 let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let backend = X64Backend() :> IBackend
-    let debug = System.Environment.GetEnvironmentVariable("JS_DEBUG_IC_SLOW_PATH") = "1"
 
     // Create the IC slow path intrinsic with baked context address
     let intrinsic = createICSlowPathBuiltin ctxAddr
@@ -3975,44 +3587,7 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
     // Compile all functions together (ic_slow_get + any sub-functions from LetRec)
     let builtins = getBuiltinRegistry()
     let (code, addrPatches, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
-    if debug then
-        eprintfn "[ic-slow-path] code size = %d bytes, %d labels, %d functions" code.Length labels.Count lowProg.Functions.Length
-        for f in lowProg.Functions do
-            eprintfn "[ic-func] name='%s' params=%d" f.Name f.Params
     let baseAddr = writeCodeWithAddrPatches jit code addrPatches
-    if debug then
-        eprintfn "[ic-slow-path] baseAddr = 0x%X, size = %d" baseAddr code.Length
-
-        // Dump IC slow path function labels only
-        let sortedLabels = labels |> Map.toList |> List.sortBy snd
-        let funcLabels = sortedLabels |> List.filter (fun (name, _) -> name = "<main>" || name = "ic_slow_get$1" || name.StartsWith("scanComp"))
-        for (name, offset) in funcLabels do
-            eprintfn "[ic-func-label] %s @ +0x%X (%d)" name offset offset
-        eprintfn "[ic-labels] total=%d, first 3: %A, last 3: %A" sortedLabels.Length (sortedLabels |> List.take (min 3 sortedLabels.Length)) (sortedLabels |> List.rev |> List.take (min 3 sortedLabels.Length))
-        let icCrashOffset = 0x7D7F
-        let labelsBeforeCrash = sortedLabels |> List.takeWhile (fun (_, offset) -> offset <= icCrashOffset)
-        match List.tryLast labelsBeforeCrash with
-        | Some (name, offset) ->
-            eprintfn "[ic-crash-area] containing label: %s @ +0x%X, crash is +%d bytes into this block" name offset (icCrashOffset - offset)
-            match sortedLabels |> List.tryFind (fun (_, nextOffset) -> nextOffset > icCrashOffset) with
-            | Some (nextName, nextOffset) ->
-                eprintfn "[ic-crash-area] next label: %s @ +0x%X (%d bytes after crash)" nextName nextOffset (nextOffset - icCrashOffset)
-            | None -> ()
-        | None -> ()
-        // Hex dump at ic_slow_get entry — dump 512 bytes to see full prologue
-        let icSlowGetOff = match labels |> Map.tryFind (Id.toLabel (Id.gen "ic_slow_get")) with Some o -> o | None -> 0
-        eprintfn "[ic-crash] ic_slow_get offset=0x%X, code size=%d, remaining after entry=%d" icSlowGetOff code.Length (code.Length - icSlowGetOff)
-        // Count sub rsp, 0x1000 (48 81 EC 00 10 00 00) in prologue region
-        let mutable subCount = 0
-        for i in icSlowGetOff .. min (icSlowGetOff + 2000) (code.Length - 7) do
-            if code.[i] = 0x48uy && code.[i+1] = 0x81uy && code.[i+2] = 0xECuy &&
-               code.[i+3] = 0x00uy && code.[i+4] = 0x10uy && code.[i+5] = 0x00uy && code.[i+6] = 0x00uy then
-                subCount <- subCount + 1
-        eprintfn "[ic-prologue] Found %d occurrences of 'sub rsp, 0x1000' in first 2000 bytes" subCount
-        let icDumpPath = "/tmp/ic_slow_get_code.bin"
-        System.IO.File.WriteAllBytes(icDumpPath, code)
-        eprintfn "[ic-slow-path] wrote %d bytes to %s" code.Length icDumpPath
-
     match labels |> Map.tryFind (Id.toLabel (Id.gen "ic_slow_get")) with
     | Some offset ->
         let funcAddr = int64 baseAddr + int64 offset
@@ -4028,7 +3603,6 @@ let compileICSlowPath (jit: JitCompiler) (ctxAddr: int64) : int64 =
 /// Compile the obj_set_prop intrinsic (runtime property setting by string name)
 let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let backend = X64Backend() :> IBackend
-    let debug = System.Environment.GetEnvironmentVariable("JS_DEBUG_OBJ_SET_PROP") = "1"
     let intrinsic = createObjSetPropBuiltin ctxAddr
     let prog : HL.Module = {
         Main = HL.LetRec([(Id.gen "obj_set_prop", HL.Params.plain (intrinsic.Parameters |> List.map Id.gen), None, intrinsic.Body)],
@@ -4039,41 +3613,7 @@ let compileObjSetProp (jit: JitCompiler) (ctxAddr: int64) : int64 =
     let lowProg = LowerToLowIR.lowerProgram linearProg false false
     let builtins = getBuiltinRegistry()
     let (code, addrPatches, labels) = compileProgramToBytesWithLabels backend builtins lowProg false
-    if debug then
-        eprintfn "[obj_set_prop] code size = %d bytes, %d labels, %d functions" code.Length labels.Count lowProg.Functions.Length
-        for f in lowProg.Functions do
-            eprintfn "[obj_set_prop-func] name='%s' params=%d" f.Name f.Params
-        let sortedLabels = labels |> Map.toList |> List.sortBy snd
-        // Find labels around the current obj_set_prop crash offset
-        let crashOffset = 0x6CE42
-        let nearLabels = sortedLabels |> List.filter (fun (_, off) -> off >= crashOffset - 200 && off <= crashOffset + 200)
-        eprintfn "[obj_set_prop-crash-area] labels near offset 0x%X:" crashOffset
-        for (name, off) in nearLabels do
-            eprintfn "  %s @ +0x%X (%d)" name off off
-        // Also find the label that contains the crash offset (biggest label offset <= crashOffset)
-        let containingLabel = sortedLabels |> List.filter (fun (_, off) -> off <= crashOffset) |> List.tryLast
-        let nextLabel = sortedLabels |> List.tryFind (fun (_, off) -> off > crashOffset)
-        match containingLabel with
-        | Some (name, off) -> eprintfn "[obj_set_prop-crash] containing label: %s @ +0x%X, crash is +%d bytes into this block" name off (crashOffset - off)
-        | None -> eprintfn "[obj_set_prop-crash] no containing label found"
-        match nextLabel with
-        | Some (name, off) -> eprintfn "[obj_set_prop-crash] next label: %s @ +0x%X (%d bytes after crash)" name off (off - crashOffset)
-        | None -> ()
-        // Write binary to disk for disassembly
-        let crashDumpPath = "/tmp/obj_set_prop_code.bin"
-        System.IO.File.WriteAllBytes(crashDumpPath, code)
-        eprintfn "[obj_set_prop] wrote %d bytes to %s" code.Length crashDumpPath
-        // Dump ALL labels sorted by offset, grouped around crash
-        let labelsBeforeCrash = sortedLabels |> List.filter (fun (_, off) -> off >= crashOffset - 500 && off <= crashOffset + 100)
-        for (name, off) in labelsBeforeCrash do
-            eprintfn "[obj_set_prop-label-near] %s @ +0x%X (%d)" name off off
-        // Dump ALL function entry labels
-        let funcLabels = sortedLabels |> List.filter (fun (name, _) -> name = "<main>" || lowProg.Functions |> List.exists (fun f -> f.Name = name))
-        for (name, offset) in funcLabels do
-            eprintfn "[obj_set_prop-func-label] %s @ +0x%X (%d)" name offset offset
     let baseAddr = writeCodeWithAddrPatches jit code addrPatches
-    if debug then
-        eprintfn "[obj_set_prop] baseAddr = 0x%X, size = %d" baseAddr code.Length
     match labels |> Map.tryFind (Id.toLabel (Id.gen "obj_set_prop")) with
     | Some offset ->
         let funcAddr = int64 baseAddr + int64 offset
@@ -4106,20 +3646,6 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     let registry = getBuiltinRegistry()
     let (code, addrPatches, labels) = compileProgramToBytesWithLabels backend registry lowProg false
     let tCodegen = sw.ElapsedMilliseconds
-    (match System.Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN") with
-     | "*" -> eprintfn "[trace-size] %d %s" code.Length builtin.Name
-     | n when not (System.String.IsNullOrEmpty n) && n = builtin.Name ->
-        let hl = sprintf "%A" builtin.Body
-        let cps = sprintf "%A" cpsProg
-        let lin = sprintf "%A" linearProg
-        let low = sprintf "%A" lowProg
-        eprintfn "[trace-builtin] %s params=%d :: HLchars=%d CPSchars=%d LINchars=%d LOWIRchars=%d codeBytes=%d"
-            builtin.Name paramCount hl.Length cps.Length lin.Length low.Length code.Length
-        try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.hl" builtin.Name, hl) with _ -> ()
-        try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.lowir" builtin.Name, low) with _ -> ()
-        try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.cps" builtin.Name, cps) with _ -> ()
-        try System.IO.File.WriteAllText(sprintf "/tmp/trace-%s.lin" builtin.Name, lin) with _ -> ()
-     | _ -> ())
     let codeBase = writeCodeWithAddrPatches jit code addrPatches
     let tWrite = sw.ElapsedMilliseconds
     registerCodeBlock (int64 codeBase) code.Length labels
@@ -4140,46 +3666,6 @@ let private compileSingleBuiltin (jit: JitCompiler) (builtin: Js.Runtime.Builtin
     match labels |> Map.tryFind (Id.toLabel (Id.gen builtin.Name)) with
     | Some offset ->
         let funcAddr = int64 codeBase + int64 offset
-        let envName = System.Environment.GetEnvironmentVariable("JS_DEBUG_SINGLE_BUILTIN_NAME")
-        let envRel = System.Environment.GetEnvironmentVariable("JS_DEBUG_SINGLE_BUILTIN_CRASH_REL")
-        let envAbsRel = System.Environment.GetEnvironmentVariable("JS_DEBUG_SINGLE_BUILTIN_CRASH_ABSREL")
-        if not (System.String.IsNullOrEmpty envName) && envName = builtin.Name then
-            printfn "[single-builtin] builtin=%s base=0x%X func=0x%X entryOff=0x%X codeSize=0x%X" builtin.Name codeBase funcAddr offset code.Length
-            if not (System.String.IsNullOrEmpty envRel) then
-                match System.Int32.TryParse(envRel, System.Globalization.NumberStyles.HexNumber, null) with
-                | true, entryRel ->
-                    let rel = offset + entryRel
-                    if rel >= 0 && rel < code.Length then
-                        let sortedLabels = labels |> Map.toList |> List.sortBy snd
-                        let labelsBefore = sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel)
-                        match List.tryLast labelsBefore with
-                        | Some (name, off) ->
-                            printfn "[single-builtin-crash] builtin=%s base=0x%X func=0x%X entryRel=0x%X rel=0x%X label=%s @ +0x%X (+%d)" builtin.Name codeBase funcAddr entryRel rel name off (rel - off)
-                            match sortedLabels |> List.tryFind (fun (_, nextOff) -> nextOff > rel) with
-                            | Some (nextName, nextOff) ->
-                                printfn "[single-builtin-crash] next=%s @ +0x%X (%d bytes after)" nextName nextOff (nextOff - rel)
-                            | None -> ()
-                        | None -> ()
-                    else
-                        printfn "[single-builtin-crash] builtin=%s entryRel=0x%X mappedRel=0x%X out-of-range codeSize=0x%X" builtin.Name entryRel rel code.Length
-                | _ -> ()
-            if not (System.String.IsNullOrEmpty envAbsRel) then
-                match System.Int32.TryParse(envAbsRel, System.Globalization.NumberStyles.HexNumber, null) with
-                | true, rel ->
-                    if rel >= 0 && rel < code.Length then
-                        let sortedLabels = labels |> Map.toList |> List.sortBy snd
-                        let labelsBefore = sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel)
-                        match List.tryLast labelsBefore with
-                        | Some (name, off) ->
-                            printfn "[single-builtin-abs] builtin=%s base=0x%X rel=0x%X label=%s @ +0x%X (+%d)" builtin.Name codeBase rel name off (rel - off)
-                            match sortedLabels |> List.tryFind (fun (_, nextOff) -> nextOff > rel) with
-                            | Some (nextName, nextOff) ->
-                                printfn "[single-builtin-abs] next=%s @ +0x%X (%d bytes after)" nextName nextOff (nextOff - rel)
-                            | None -> ()
-                        | None -> ()
-                    else
-                        printfn "[single-builtin-abs] builtin=%s rel=0x%X out-of-range codeSize=0x%X" builtin.Name rel code.Length
-                | _ -> ()
         Js.Runtime.BuiltinRegistry.registerByAddressWithMode builtin.Mode builtin.Name funcAddr paramCount
         funcAddr
     | None ->
@@ -4226,46 +3712,6 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
             labelOffsets.Count
     printfn "[batch-builtins] base=0x%X size=%d funcs=%d first=%s" codeBase code.Length builtins.Length (builtins |> List.tryHead |> Option.map (fun (b, _) -> b.Name) |> Option.defaultValue "<none>")
     registerCodeBlock (int64 codeBase) code.Length labelOffsets
-    if System.Environment.GetEnvironmentVariable("JS_DEBUG_BATCH_BUILTIN_LABELS") <> null then
-        labelOffsets
-        |> Map.toSeq
-        |> Seq.sortBy snd
-        |> Seq.iter (fun (label, offset) ->
-            printfn "[batch-builtin-label] +0x%X %s" offset label)
-    let emitBatchCrashLabel (rel: int) =
-        if rel >= 0 && rel < code.Length then
-            let sortedLabels = labelOffsets |> Map.toList |> List.sortBy snd
-            let labelsBefore = sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel)
-            let funcBefore =
-                labelsBefore
-                |> List.filter (fun (name, _) -> not (name.StartsWith("__body_")) && not (name.StartsWith("join_")))
-                |> List.tryLast
-            match List.tryLast labelsBefore with
-            | Some (name, off) ->
-                printfn "[batch-crash] base=0x%X rel=0x%X label=%s @ +0x%X (+%d)" codeBase rel name off (rel - off)
-                match funcBefore with
-                | Some (fname, foff) ->
-                    printfn "[batch-crash] func=%s @ +0x%X" fname foff
-                | None -> ()
-                match sortedLabels |> List.tryFind (fun (_, nextOff) -> nextOff > rel) with
-                | Some (nextName, nextOff) ->
-                    printfn "[batch-crash] next=%s @ +0x%X (%d bytes after)" nextName nextOff (nextOff - rel)
-                | None -> ()
-            | None -> ()
-    match System.Environment.GetEnvironmentVariable("JS_DEBUG_BATCH_CRASH_ADDR") with
-    | null
-    | "" -> ()
-    | s ->
-        match System.Int64.TryParse(s, System.Globalization.NumberStyles.HexNumber, null) with
-        | true, crashAddr -> emitBatchCrashLabel (int (crashAddr - int64 codeBase))
-        | _ -> ()
-    match System.Environment.GetEnvironmentVariable("JS_DEBUG_BATCH_CRASH_REL") with
-    | null
-    | "" -> ()
-    | s ->
-        match System.Int32.TryParse(s, System.Globalization.NumberStyles.HexNumber, null) with
-        | true, rel -> emitBatchCrashLabel rel
-        | _ -> ()
     for (b, paramCount) in builtins do
         let labelName = Id.toLabel (Id.gen b.Name)
         let offset =
@@ -4274,8 +3720,6 @@ let private compileBatchBuiltins (jit: JitCompiler) (builtins: (Js.Runtime.Built
             | None ->
                 failwithf "batch builtin label missing for %s (%s)" b.Name labelName
         let addr = int64 codeBase + int64 offset
-        if System.Environment.GetEnvironmentVariable("JS_DEBUG_BATCH_BUILTIN_ADDRS") <> null then
-            printfn "[batch-builtin] %s(%d) @ 0x%X +0x%X" b.Name paramCount addr offset
         Js.Runtime.BuiltinRegistry.registerByAddressWithMode b.Mode b.Name addr paramCount
 
 let compileBuiltinNative (jit: JitCompiler) (builtin: Js.Runtime.Builtins.Builtin) (paramCount: int) : int64 =
@@ -6899,23 +6343,11 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
 
 /// Initialize GC — must be called after heap is initialized, before any compilation
 let initializeGC (jit: JitCompiler) =
-    let disableGcTrampoline = System.Environment.GetEnvironmentVariable("JS_DISABLE_GC_TRAMPOLINE") = "1"
-    let gcAddr =
-        if disableGcTrampoline then 0L
-        else compileNativeGcTrampoline jit
-    Js.IR.LowCodeGen.setGcTrampoline gcAddr
+    Js.IR.LowCodeGen.setGcTrampoline (compileNativeGcTrampoline jit)
 
 let forceMinorGcForTesting () =
     let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()
     if gcAddr <> 0L then
-        let traceForceGc = System.Environment.GetEnvironmentVariable("JS_TRACE_FORCE_GC") = "1"
-        if traceForceGc then
-            eprintfn
-                "[force-gc] before alloc=0x%X youngFrom=0x%X youngTo=0x%X heapFrom=0x%X"
-                (readCtx(int ContextOffsets.AllocPtr))
-                (readCtx(int ContextOffsets.YoungFromBase))
-                (readCtx(int ContextOffsets.YoungToBase))
-                (Js.Runtime.Heap.get().FromSpaceBase())
         Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
         writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
         writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
@@ -6924,14 +6356,6 @@ let forceMinorGcForTesting () =
         Js.Runtime.Heap.get().SyncWithNativeYoungState(
             readCtx(int ContextOffsets.YoungFromBase),
             readCtx(int ContextOffsets.AllocPtr))
-        if traceForceGc then
-            eprintfn
-                "[force-gc] after result=0x%X alloc=0x%X youngFrom=0x%X youngTo=0x%X heapFrom=0x%X"
-                result
-                (readCtx(int ContextOffsets.AllocPtr))
-                (readCtx(int ContextOffsets.YoungFromBase))
-                (readCtx(int ContextOffsets.YoungToBase))
-                (Js.Runtime.Heap.get().FromSpaceBase())
         result
     else 0L
 
@@ -7323,8 +6747,6 @@ let private drainMicrotasksBounded (maxIterations: int) : int =
             | Some caller -> int (caller.Invoke(contextPtr))
             | None -> 0
         let iterations = min maxIterations iterations
-        if microtaskDebugEnabled.Value && iterations > 0 then
-            eprintfn "[microtask] drained=%d remainingHead=0x%X" iterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
         if iterations >= maxIterations && readCtx(int ContextOffsets.MicrotaskQueueHead) <> 0n then
             eprintfn "[microtask] hit iteration cap=%d remainingHead=0x%X" maxIterations (int64 (readCtx(int ContextOffsets.MicrotaskQueueHead)))
         Js.Runtime.Heap.syncWithJitAllocPtr (readCtx(int ContextOffsets.AllocPtr))
@@ -7375,198 +6797,10 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
     let mutable result = 0L
     let mutable jitException : exn = null
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let traceJitExec =
-        System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_EXEC") = "1"
-    let traceJitHeap =
-        System.Environment.GetEnvironmentVariable("JS_TRACE_JIT_HEAP") = "1"
-    let traceJitExecSummaryOnly =
-        match System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_SUMMARY_ONLY") with
-        | "1" | "true" | "True" | "TRUE" -> true
-        | _ -> false
-    let jitExecTraceIntervalMs =
-        match System.Environment.GetEnvironmentVariable("JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_INTERVAL_MS") with
-        | null
-        | "" -> 1000
-        | raw ->
-            match Int32.TryParse raw with
-            | true, value when value > 0 -> value
-            | _ -> 1000
-    let activeFtSamples = System.Collections.Generic.Dictionary<int64, int64>()
-    let activePosSamples = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activeFtPropOps = System.Collections.Generic.Dictionary<int64, int64>()
-    let activeFtObjGetOps = System.Collections.Generic.Dictionary<int64, int64>()
-    let activeFtObjSetOps = System.Collections.Generic.Dictionary<int64, int64>()
-    let activeFtObjFlagsOps = System.Collections.Generic.Dictionary<int64, int64>()
-    let activeFtIcSlowOps = System.Collections.Generic.Dictionary<int64, int64>()
-    let activeFtDynProbes = System.Collections.Generic.Dictionary<int64, int64>()
-    let activeFtDynGetProbes = System.Collections.Generic.Dictionary<int64, int64>()
-    let activeFtDynSetProbes = System.Collections.Generic.Dictionary<int64, int64>()
-    let activeFtObjFlagsShapeSteps = System.Collections.Generic.Dictionary<int64, int64>()
-    let activeFtObjFlagsShapeMisses = System.Collections.Generic.Dictionary<int64, int64>()
-    let activePosPropOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activePosObjGetOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activePosObjSetOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activePosObjFlagsOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activePosIcSlowOps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activePosDynProbes = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activePosDynGetProbes = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activePosDynSetProbes = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activePosObjFlagsShapeSteps = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let activePosObjFlagsShapeMisses = System.Collections.Generic.Dictionary<string, int64>(StringComparer.Ordinal)
-    let traceKindNameFromCode kind =
-        match kind with
-        | 1 -> "Expr"
-        | 2 -> "Block"
-        | 3 -> "VarDecl"
-        | 4 -> "FunctionDecl"
-        | 5 -> "Return"
-        | 6 -> "Throw"
-        | 7 -> "If"
-        | 8 -> "Loop"
-        | 9 -> "LoopHead"
-        | 10 -> "LoopContinue"
-        | 11 -> "LoopStep"
-        | 12 -> "ForEachHead"
-        | 13 -> "Try"
-        | 14 -> "Switch"
-        | 15 -> "With"
-        | 16 -> "Label"
-        | 17 -> "Break"
-        | 18 -> "Continue"
-        | 19 -> "Export"
-        | 20 -> "ExprNode"
-        | 21 -> "ExprDone"
-        | 22 -> "Hoist"
-        | _ -> "?"
-    let activePositionKey (ftIdx: int64) =
-        let siteBits = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineSite)
-        if siteBits >= 0L && ftIdx >= int64 System.Int32.MinValue && ftIdx <= int64 System.Int32.MaxValue then
-            let site = int (siteBits &&& 0xFFFFFFFFL)
-            let kindCode = int ((uint64 siteBits >>> 32) &&& 0xFFFFUL)
-            let kindName = traceKindNameFromCode kindCode
-            let detail = Js.Runtime.ExecutionDiagnostics.describeBaselineExecSite (int ftIdx) site
-            if System.String.IsNullOrWhiteSpace detail then
-                sprintf "ft=%d site=%d kind=%s" ftIdx site kindName
-            else
-                sprintf "ft=%d site=%d kind=%s detail=%s" ftIdx site kindName detail
-        else
-            let activeScopeId, activeStmtIdx, activeStmtKind = Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
-            sprintf "ft=%d scope=%d stmt=%d kind=%s" ftIdx activeScopeId activeStmtIdx activeStmtKind
-    let addCounter (dict: System.Collections.Generic.Dictionary<'k, int64>) key delta =
-        if delta <> 0L then
-            let mutable current = 0L
-            if dict.TryGetValue(key, &current) then
-                dict.[key] <- current + delta
-            else
-                dict.[key] <- delta
-    let recordActiveJitSample
-        (ftIdx: int64)
-        (posKey: string)
-        (objGetOps: int64)
-        (objSetOps: int64)
-        (objFlagsOps: int64)
-        (icSlowOps: int64)
-        (dynGetProbes: int64)
-        (dynSetProbes: int64)
-        (objFlagsShapeSteps: int64)
-        (objFlagsShapeMisses: int64)
-        =
-        let mutable ftCount = 0L
-        if activeFtSamples.TryGetValue(ftIdx, &ftCount) then
-            activeFtSamples.[ftIdx] <- ftCount + 1L
-        else
-            activeFtSamples.[ftIdx] <- 1L
-        let mutable posCount = 0L
-        if activePosSamples.TryGetValue(posKey, &posCount) then
-            activePosSamples.[posKey] <- posCount + 1L
-        else
-            activePosSamples.[posKey] <- 1L
-        let propOps = objGetOps + objSetOps + objFlagsOps + icSlowOps
-        let dynProbes = dynGetProbes + dynSetProbes
-        addCounter activeFtPropOps ftIdx propOps
-        addCounter activeFtObjGetOps ftIdx objGetOps
-        addCounter activeFtObjSetOps ftIdx objSetOps
-        addCounter activeFtObjFlagsOps ftIdx objFlagsOps
-        addCounter activeFtIcSlowOps ftIdx icSlowOps
-        addCounter activeFtDynProbes ftIdx dynProbes
-        addCounter activeFtDynGetProbes ftIdx dynGetProbes
-        addCounter activeFtDynSetProbes ftIdx dynSetProbes
-        addCounter activeFtObjFlagsShapeSteps ftIdx objFlagsShapeSteps
-        addCounter activeFtObjFlagsShapeMisses ftIdx objFlagsShapeMisses
-        addCounter activePosPropOps posKey propOps
-        addCounter activePosObjGetOps posKey objGetOps
-        addCounter activePosObjSetOps posKey objSetOps
-        addCounter activePosObjFlagsOps posKey objFlagsOps
-        addCounter activePosIcSlowOps posKey icSlowOps
-        addCounter activePosDynProbes posKey dynProbes
-        addCounter activePosDynGetProbes posKey dynGetProbes
-        addCounter activePosDynSetProbes posKey dynSetProbes
-        addCounter activePosObjFlagsShapeSteps posKey objFlagsShapeSteps
-        addCounter activePosObjFlagsShapeMisses posKey objFlagsShapeMisses
-    let counterValue (dict: System.Collections.Generic.Dictionary<'k, int64>) key =
-        let mutable value = 0L
-        if dict.TryGetValue(key, &value) then value else 0L
-    let previousBuiltinPerfEnabled =
-        if traceJitExec then
-            let previous = Js.Runtime.Builtins.builtinPerfCountersEnabled()
-            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
-            Some previous
-        else
-            None
-    let restoreBuiltinPerf () =
-        match previousBuiltinPerfEnabled with
-        | Some previous -> Js.Runtime.Builtins.setBuiltinPerfCountersEnabled previous
-        | None -> ()
-    let perfStart =
-        if traceJitExec then Js.Runtime.Builtins.readBuiltinPerfCounters ()
-        else Unchecked.defaultof<Js.Runtime.Builtins.BuiltinPerfSnapshot>
-    let gcStart = if traceJitHeap then Js.Runtime.Builtins.gcMinorCount() else 0L
-    let heapTrace labelPrefix =
-        if traceJitHeap then
-            let allocPtr = readCtx(int ContextOffsets.AllocPtr)
-            let allocEnd = readCtx(int ContextOffsets.AllocEnd)
-            let youngFrom = readCtx(int ContextOffsets.YoungFromBase)
-            let youngTo = readCtx(int ContextOffsets.YoungToBase)
-            let oldAlloc = readCtx(int ContextOffsets.OldAllocPtr)
-            let oldEnd = readCtx(int ContextOffsets.OldGenEnd)
-            let rootBase = readCtx(int ContextOffsets.GcRootSpillBase)
-            let rootCount = readCtx(int ContextOffsets.GcRootSpillCount)
-            let gcNow = Js.Runtime.Builtins.gcMinorCount()
-            let gcSite =
-                let siteId = Js.IR.LowCodeGen.getLastGcSiteId()
-                if gcNow > gcStart && siteId <> 0L then
-                    match Js.IR.LowCodeGen.describeGcSite siteId with
-                    | Some desc -> sprintf " site=%d %s" siteId desc
-                    | None -> sprintf " site=%d <unknown>" siteId
-                else
-                    ""
-            eprintfn
-                "[jit-heap] %s %s elapsedMs=%d gcDelta=%d alloc=0x%X end=0x%X remaining=%d youngFrom=0x%X youngTo=0x%X old=0x%X oldEnd=0x%X roots=0x%X/%d%s"
-                labelPrefix
-                label
-                sw.ElapsedMilliseconds
-                (gcNow - gcStart)
-                allocPtr
-                allocEnd
-                (int64 allocEnd - int64 allocPtr)
-                youngFrom
-                youngTo
-                oldAlloc
-                oldEnd
-                rootBase
-                (int64 rootCount)
-                gcSite
-    let mutable lastPerf = perfStart
-    let twuStart = if traceJitExec then Js.IR.LowCodeGen.getThrowWithUnwindCount() else 0L
-    let abortStart = if traceJitExec then Js.IR.LowCodeGen.getTypeErrorAbortCountRaw() else 0L
-    let mutable lastTwu = twuStart
-    let mutable lastAbort = abortStart
     let thread = System.Threading.Thread(
         (fun () ->
             try
-                if traceJitExec then eprintfn "[jit-thread] entering func.Invoke for %s" label
                 result <- func.Invoke(contextPtr)
-                if traceJitExec then eprintfn "[jit-thread] func.Invoke returned for %s after %dms; result=0x%X" label sw.ElapsedMilliseconds (uint64 result)
                 // The top-level JIT entry frame is gone now.  Microtask drains
                 // below re-enter JIT from managed code and must establish their
                 // own entry frame; otherwise an uncaught throw in a microtask can
@@ -7587,7 +6821,6 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
                 try
                     try
                         let drained = drainMicrotasksBounded 10000
-                        if traceJitExec then eprintfn "[jit-thread] drained %d microtasks for %s after %dms" drained label sw.ElapsedMilliseconds
                         writeCtx64 (int ContextOffsets.EntryRBP) 0L
                     with mtEx ->
                         eprintfn "[JIT-CRASH] Exception draining microtasks: %s (%s)" mtEx.Message (mtEx.GetType().Name)
@@ -7596,234 +6829,16 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
                 finally
                     result <- (Js.Runtime.Roots.readTemporaryRoots resultRoot 1).[0]
                     Js.Runtime.Roots.popTemporaryRoots resultRoot
-                if traceJitExec then eprintfn "[jit-thread] exiting for %s at %dms" label sw.ElapsedMilliseconds
             with ex ->
                 eprintfn "[JIT-CRASH] Exception in JIT thread: %s (%s)" ex.Message (ex.GetType().Name)
                 eprintfn "[JIT-CRASH] %s" ex.StackTrace
                 jitException <- ex),
         jitExecutionThreadStackSize)
     thread.Start()
-    let mutable reportedLongRun = false
-    while not (thread.Join(jitExecTraceIntervalMs)) do
-        reportedLongRun <- true
-        heapTrace "still-running"
-        if traceJitExec then
-            let perfNow = Js.Runtime.Builtins.readBuiltinPerfCounters ()
-            let dGet = perfNow.ObjGetByName - lastPerf.ObjGetByName
-            let dSet = perfNow.ObjSetProp - lastPerf.ObjSetProp
-            let dFlags = perfNow.ObjGetPropFlags - lastPerf.ObjGetPropFlags
-            let dIc = perfNow.IcSlowGet - lastPerf.IcSlowGet
-            let dDynGetProbes = perfNow.DynMapGetProbes - lastPerf.DynMapGetProbes
-            let dDynSetProbes = perfNow.DynMapSetProbes - lastPerf.DynMapSetProbes
-            let dObjFlagsShapeSteps = perfNow.ObjGetPropFlagsShapeScanSteps - lastPerf.ObjGetPropFlagsShapeScanSteps
-            let dObjFlagsShapeMisses = perfNow.ObjGetPropFlagsShapeMisses - lastPerf.ObjGetPropFlagsShapeMisses
-            let dGetLength = perfNow.GetLength - lastPerf.GetLength
-            let dSetLength = perfNow.SetLength - lastPerf.SetLength
-            let dGetYt = perfNow.GetYt - lastPerf.GetYt
-            let dSetYt = perfNow.SetYt - lastPerf.SetYt
-            let dGetScheduler = perfNow.GetScheduler - lastPerf.GetScheduler
-            let dSetScheduler = perfNow.SetScheduler - lastPerf.SetScheduler
-            let dGetInstance = perfNow.GetInstance - lastPerf.GetInstance
-            let dSetInstance = perfNow.SetInstance - lastPerf.SetInstance
-            let dGetInitialized = perfNow.GetInitialized - lastPerf.GetInitialized
-            let dSetInitialized = perfNow.SetInitialized - lastPerf.SetInitialized
-            let dGetNumeric = perfNow.GetNumeric - lastPerf.GetNumeric
-            let dSetNumeric = perfNow.SetNumeric - lastPerf.SetNumeric
-            let dGetReflect = perfNow.GetReflect - lastPerf.GetReflect
-            let dGetConstruct = perfNow.GetConstruct - lastPerf.GetConstruct
-            let dGetPrototype = perfNow.GetPrototype - lastPerf.GetPrototype
-            let dGetCall = perfNow.GetCall - lastPerf.GetCall
-            let dGetApply = perfNow.GetApply - lastPerf.GetApply
-            let dGetSetPrototypeOf = perfNow.GetSetPrototypeOf - lastPerf.GetSetPrototypeOf
-            let dGetCreate = perfNow.GetCreate - lastPerf.GetCreate
-            let dGetDefineProperty = perfNow.GetDefineProperty - lastPerf.GetDefineProperty
-            let dGetDefineProperties = perfNow.GetDefineProperties - lastPerf.GetDefineProperties
-            let dGetAssign = perfNow.GetAssign - lastPerf.GetAssign
-            let dGetNext = perfNow.GetNext - lastPerf.GetNext
-            let dGetValue = perfNow.GetValue - lastPerf.GetValue
-            let dDvGetUint8Fast = perfNow.DataViewGetUint8Fast - lastPerf.DataViewGetUint8Fast
-            let dDvGetUint8Slow = perfNow.DataViewGetUint8Slow - lastPerf.DataViewGetUint8Slow
-            let dDvGetUint8MissThis = perfNow.DataViewGetUint8MissThis - lastPerf.DataViewGetUint8MissThis
-            let dDvGetUint8MissViewSlots = perfNow.DataViewGetUint8MissViewSlots - lastPerf.DataViewGetUint8MissViewSlots
-            let dDvGetUint8MissBuffer = perfNow.DataViewGetUint8MissBuffer - lastPerf.DataViewGetUint8MissBuffer
-            let dDvGetUint8MissBufferSlots = perfNow.DataViewGetUint8MissBufferSlots - lastPerf.DataViewGetUint8MissBufferSlots
-            let dDvGetUint8MissData = perfNow.DataViewGetUint8MissData - lastPerf.DataViewGetUint8MissData
-            let dDvGetUint8MissBounds = perfNow.DataViewGetUint8MissBounds - lastPerf.DataViewGetUint8MissBounds
-            let hot0 = formatBuiltinHotName perfNow.HotName0Bits perfNow.HotName0Count
-            let hot1 = formatBuiltinHotName perfNow.HotName1Bits perfNow.HotName1Count
-            let hot2 = formatBuiltinHotName perfNow.HotName2Bits perfNow.HotName2Count
-            let hot3 = formatBuiltinHotName perfNow.HotName3Bits perfNow.HotName3Count
-            let twuNow = Js.IR.LowCodeGen.getThrowWithUnwindCount()
-            let abortNow = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw()
-            let dTwu = twuNow - lastTwu
-            let dAbort = abortNow - lastAbort
-            let activeFtIdx = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
-            let activePosKey = activePositionKey activeFtIdx
-            let activeFtDesc = describeFuncTableSlot activeFtIdx
-            recordActiveJitSample activeFtIdx activePosKey dGet dSet dFlags dIc dDynGetProbes dDynSetProbes dObjFlagsShapeSteps dObjFlagsShapeMisses
-            lastPerf <- perfNow
-            lastTwu <- twuNow
-            lastAbort <- abortNow
-            if not traceJitExecSummaryOnly then
-                eprintfn "[jit-exec] still running after %dms: %s (active ft=%d %s pos=%s; obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, length g/s +%d/+%d, numeric g/s +%d/+%d, yt g/s +%d/+%d, scheduler g/s +%d/+%d, instance g/s +%d/+%d, initialized g/s +%d/+%d, Reflect +%d, construct +%d, prototype +%d, call +%d, apply +%d, setPrototypeOf +%d, create +%d, defineProperty +%d, defineProperties +%d, assign +%d, next +%d, value +%d, dvGetUint8 fast/slow +%d/+%d miss=[this +%d viewSlots +%d buffer +%d bufferSlots +%d data +%d bounds +%d lastBase=%d lastIdx=%d lastByte=%d lastLen=%d], hot=[%s | %s | %s | %s], twu +%d, abort +%d)"
-                    sw.ElapsedMilliseconds label activeFtIdx activeFtDesc activePosKey dGet dSet dFlags dIc dGetLength dSetLength dGetNumeric dSetNumeric dGetYt dSetYt dGetScheduler dSetScheduler dGetInstance dSetInstance dGetInitialized dSetInitialized dGetReflect dGetConstruct dGetPrototype dGetCall dGetApply dGetSetPrototypeOf dGetCreate dGetDefineProperty dGetDefineProperties dGetAssign dGetNext dGetValue dDvGetUint8Fast dDvGetUint8Slow dDvGetUint8MissThis dDvGetUint8MissViewSlots dDvGetUint8MissBuffer dDvGetUint8MissBufferSlots dDvGetUint8MissData dDvGetUint8MissBounds perfNow.DataViewGetUint8LastBase perfNow.DataViewGetUint8LastIndex perfNow.DataViewGetUint8LastByteIndex perfNow.DataViewGetUint8LastDataLength hot0 hot1 hot2 hot3 dTwu dAbort
-            if dAbort <> 0L then
-                let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
-                let propName = describeTypeErrorPropertyHash propHash
-                let retAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
-                let reason = Js.IR.LowCodeGen.getTypeErrorReason()
-                let aux = Js.IR.LowCodeGen.getTypeErrorAux()
-                let throwFtIdx = Js.IR.LowCodeGen.getTypeErrorFtIdx()
-                let callSiteRaw = Js.IR.LowCodeGen.getTypeErrorCallSite()
-                let callSite = if callSiteRaw > 0L then callSiteRaw - 1L else -1L
-                eprintfn "[jit-typeerror] after %dms: %s activeFt=%d throwFt=%d callSite=%d prop='%s' propHash=0x%X reason=%d aux=0x%X retAddr=0x%X abortDelta=%d abortTotal=%d"
-                    sw.ElapsedMilliseconds
-                    label
-                    activeFtIdx
-                    throwFtIdx
-                    callSite
-                    propName
-                    (uint64 propHash)
-                    reason
-                    (uint64 aux)
-                    (uint64 retAddr)
-                    dAbort
-                    abortNow
+    thread.Join()
     if jitException <> null then
         eprintfn "[JIT-CRASH] JIT thread crashed, result defaulted to 0"
     let result = result
-    heapTrace "completed"
-    if traceJitExec && (reportedLongRun || sw.ElapsedMilliseconds >= 100L) then
-        let perfEnd = Js.Runtime.Builtins.readBuiltinPerfCounters ()
-        let twuEnd = Js.IR.LowCodeGen.getThrowWithUnwindCount()
-        let abortEnd = Js.IR.LowCodeGen.getTypeErrorAbortCountRaw()
-        eprintfn "[jit-exec] completed in %dms: %s (totals: obj_get_by_name +%d, obj_set_prop +%d, obj_get_prop_flags +%d, ic_slow_get +%d, twu +%d, abort +%d)"
-            sw.ElapsedMilliseconds label
-            (perfEnd.ObjGetByName - perfStart.ObjGetByName)
-            (perfEnd.ObjSetProp - perfStart.ObjSetProp)
-            (perfEnd.ObjGetPropFlags - perfStart.ObjGetPropFlags)
-            (perfEnd.IcSlowGet - perfStart.IcSlowGet)
-            (twuEnd - twuStart)
-            (abortEnd - abortStart)
-        eprintfn "[jit-exec] named totals: %s (length g/s %d/%d, numeric g/s %d/%d, yt g/s %d/%d, scheduler g/s %d/%d, instance g/s %d/%d, initialized g/s %d/%d)"
-            label
-            (perfEnd.GetLength - perfStart.GetLength)
-            (perfEnd.SetLength - perfStart.SetLength)
-            (perfEnd.GetNumeric - perfStart.GetNumeric)
-            (perfEnd.SetNumeric - perfStart.SetNumeric)
-            (perfEnd.GetYt - perfStart.GetYt)
-            (perfEnd.SetYt - perfStart.SetYt)
-            (perfEnd.GetScheduler - perfStart.GetScheduler)
-            (perfEnd.SetScheduler - perfStart.SetScheduler)
-            (perfEnd.GetInstance - perfStart.GetInstance)
-            (perfEnd.SetInstance - perfStart.SetInstance)
-            (perfEnd.GetInitialized - perfStart.GetInitialized)
-            (perfEnd.SetInitialized - perfStart.SetInitialized)
-        eprintfn "[jit-exec] key totals: %s (Reflect %d, construct %d, prototype %d, call %d, apply %d, setPrototypeOf %d, create %d, defineProperty %d, defineProperties %d, assign %d, next %d, value %d)"
-            label
-            (perfEnd.GetReflect - perfStart.GetReflect)
-            (perfEnd.GetConstruct - perfStart.GetConstruct)
-            (perfEnd.GetPrototype - perfStart.GetPrototype)
-            (perfEnd.GetCall - perfStart.GetCall)
-            (perfEnd.GetApply - perfStart.GetApply)
-            (perfEnd.GetSetPrototypeOf - perfStart.GetSetPrototypeOf)
-            (perfEnd.GetCreate - perfStart.GetCreate)
-            (perfEnd.GetDefineProperty - perfStart.GetDefineProperty)
-            (perfEnd.GetDefineProperties - perfStart.GetDefineProperties)
-            (perfEnd.GetAssign - perfStart.GetAssign)
-            (perfEnd.GetNext - perfStart.GetNext)
-            (perfEnd.GetValue - perfStart.GetValue)
-        eprintfn "[jit-exec] hot totals: %s [%s | %s | %s | %s]"
-            label
-            (formatBuiltinHotName perfEnd.HotName0Bits perfEnd.HotName0Count)
-            (formatBuiltinHotName perfEnd.HotName1Bits perfEnd.HotName1Count)
-            (formatBuiltinHotName perfEnd.HotName2Bits perfEnd.HotName2Count)
-            (formatBuiltinHotName perfEnd.HotName3Bits perfEnd.HotName3Count)
-        if activeFtSamples.Count <> 0 then
-            let totalSamples = activeFtSamples.Values |> Seq.sum
-            activeFtSamples
-            |> Seq.sortByDescending (fun pair -> pair.Value)
-            |> Seq.truncate 16
-            |> Seq.iter (fun pair ->
-                let pct =
-                    if totalSamples = 0L then 0.0
-                    else 100.0 * float pair.Value / float totalSamples
-                eprintfn "[jit-exec-samples] %s active-ft samples=%d pct=%.1f ft=%d %s"
-                    label pair.Value pct pair.Key (describeFuncTableSlot pair.Key))
-            activePosSamples
-            |> Seq.sortByDescending (fun pair -> pair.Value)
-            |> Seq.truncate 16
-            |> Seq.iter (fun pair ->
-                let pct =
-                    if totalSamples = 0L then 0.0
-                    else 100.0 * float pair.Value / float totalSamples
-                eprintfn "[jit-exec-samples] %s active-pos samples=%d pct=%.1f %s"
-                    label pair.Value pct pair.Key)
-            activeFtPropOps
-            |> Seq.sortByDescending (fun pair -> pair.Value)
-            |> Seq.truncate 12
-            |> Seq.iter (fun pair ->
-                let samples = counterValue activeFtSamples pair.Key
-                eprintfn "[jit-exec-cost] %s active-ft propOps=%d get=%d set=%d flags=%d ic=%d dynProbes=%d dynGetProbes=%d dynSetProbes=%d flagShapeSteps=%d flagShapeMisses=%d samples=%d ft=%d %s"
-                    label
-                    pair.Value
-                    (counterValue activeFtObjGetOps pair.Key)
-                    (counterValue activeFtObjSetOps pair.Key)
-                    (counterValue activeFtObjFlagsOps pair.Key)
-                    (counterValue activeFtIcSlowOps pair.Key)
-                    (counterValue activeFtDynProbes pair.Key)
-                    (counterValue activeFtDynGetProbes pair.Key)
-                    (counterValue activeFtDynSetProbes pair.Key)
-                    (counterValue activeFtObjFlagsShapeSteps pair.Key)
-                    (counterValue activeFtObjFlagsShapeMisses pair.Key)
-                    samples
-                    pair.Key
-                    (describeFuncTableSlot pair.Key))
-            activePosPropOps
-            |> Seq.sortByDescending (fun pair -> pair.Value)
-            |> Seq.truncate 12
-            |> Seq.iter (fun pair ->
-                let samples = counterValue activePosSamples pair.Key
-                eprintfn "[jit-exec-cost] %s active-pos propOps=%d get=%d set=%d flags=%d ic=%d dynProbes=%d dynGetProbes=%d dynSetProbes=%d flagShapeSteps=%d flagShapeMisses=%d samples=%d %s"
-                    label
-                    pair.Value
-                    (counterValue activePosObjGetOps pair.Key)
-                    (counterValue activePosObjSetOps pair.Key)
-                    (counterValue activePosObjFlagsOps pair.Key)
-                    (counterValue activePosIcSlowOps pair.Key)
-                    (counterValue activePosDynProbes pair.Key)
-                    (counterValue activePosDynGetProbes pair.Key)
-                    (counterValue activePosDynSetProbes pair.Key)
-                    (counterValue activePosObjFlagsShapeSteps pair.Key)
-                    (counterValue activePosObjFlagsShapeMisses pair.Key)
-                    samples
-                    pair.Key)
-        let finalAbortDelta = abortEnd - lastAbort
-        if finalAbortDelta <> 0L then
-            let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
-            let propName = describeTypeErrorPropertyHash propHash
-            let retAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
-            let reason = Js.IR.LowCodeGen.getTypeErrorReason()
-            let aux = Js.IR.LowCodeGen.getTypeErrorAux()
-            let throwFtIdx = Js.IR.LowCodeGen.getTypeErrorFtIdx()
-            let activeFtIdx = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
-            let callSiteRaw = Js.IR.LowCodeGen.getTypeErrorCallSite()
-            let callSite = if callSiteRaw > 0L then callSiteRaw - 1L else -1L
-            eprintfn "[jit-typeerror] completed in %dms: %s activeFt=%d throwFt=%d callSite=%d prop='%s' propHash=0x%X reason=%d aux=0x%X retAddr=0x%X abortDelta=%d abortTotal=%d"
-                sw.ElapsedMilliseconds
-                label
-                activeFtIdx
-                throwFtIdx
-                callSite
-                propName
-                (uint64 propHash)
-                reason
-                (uint64 aux)
-                (uint64 retAddr)
-                finalAbortDelta
-                abortEnd
-
-    restoreBuiltinPerf()
 
     // Sync F# heap's nextFree with JIT's updated AllocPtr
     // This ensures F# allocations don't overwrite JIT allocations
@@ -7834,8 +6849,6 @@ let runWithHeapNamed (label: string) (func: CompiledFuncWithHeap) : int64 =
 
     // Flush console output buffer
     let consPos = Marshal.ReadInt64(contextPtr + nativeint (int ContextOffsets.ConsoleOutputPos))
-    if System.Environment.GetEnvironmentVariable("JS_DEBUG_CONSOLE_POS") = "1" then
-        eprintfn "[console-pos] %d" consPos
     if consPos > 0L then
         let consLen = int consPos
         let consBytes = Array.zeroCreate<byte> consLen

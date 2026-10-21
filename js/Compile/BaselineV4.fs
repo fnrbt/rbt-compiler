@@ -148,7 +148,6 @@ type private ThreadedEmitter = {
     /// Some for a suspendable function (a generator): its frame can be saved into an
     /// activation and restored through the resume entry.
     Suspend: SuspendState option
-    OnFunctionCompiled: (int -> FuncDef -> bool -> unit) option
     ShapeRegistry: Js.Object.Shape.ShapeRegistry option
     SyncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option
     DeferFunctionBodies: bool
@@ -203,14 +202,12 @@ and private FunctionLayout = {
 }
 
 type CompileOptions = {
-    OnFunctionCompiled: (int -> FuncDef -> bool -> unit) option
     ShapeRegistry: Js.Object.Shape.ShapeRegistry option
     SyncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option
     DeferFunctionBodies: bool
 }
 
 let defaultCompileOptions = {
-    OnFunctionCompiled = None
     ShapeRegistry = None
     SyncShapeTable = None
     DeferFunctionBodies = false
@@ -220,7 +217,6 @@ type private PendingLazyFunction = {
     LazyJit: JitCompiler
     Fn: FuncDef
     LazyLayout: FunctionLayout
-    LazyOnFunctionCompiled: (int -> FuncDef -> bool -> unit) option
     LazyShapeRegistry: Js.Object.Shape.ShapeRegistry option
     LazySyncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option
     LazyDeferFunctionBodies: bool
@@ -8843,7 +8839,6 @@ and private childLayoutForFunction (emitter: ThreadedEmitter) (fn: FuncDef) fall
 
 and private registerDeferredFunctionBody
     (jit: JitCompiler)
-    (onFunctionCompiled: (int -> FuncDef -> bool -> unit) option)
     (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
     (syncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option)
     (lazyStubBatch: ResizeArray<string * int> option)
@@ -8856,7 +8851,6 @@ and private registerDeferredFunctionBody
         LazyJit = jit
         Fn = fn
         LazyLayout = layout
-        LazyOnFunctionCompiled = onFunctionCompiled
         LazyShapeRegistry = shapeRegistry
         LazySyncShapeTable = syncShapeTable
         LazyDeferFunctionBodies = deferFunctionBodies
@@ -8870,7 +8864,6 @@ and private registerDeferredFunctionBody
 
 and private compileFunctionBodyIntoSlot
     (jit: JitCompiler)
-    (onFunctionCompiled: (int -> FuncDef -> bool -> unit) option)
     (profile: CompileProfileAccumulator option)
     (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
     (syncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option)
@@ -8912,7 +8905,6 @@ and private compileFunctionBodyIntoSlot
         SnapshotLocals = declarationOrderedLocalNames layout fn.SelfBinding fn.Parameters fn.RestParameter fn.Body
         RestFrameReadNames = restFrameReadNames
         Suspend = suspend
-        OnFunctionCompiled = onFunctionCompiled
         ShapeRegistry = shapeRegistry
         SyncShapeTable = syncShapeTable
         DeferFunctionBodies = deferFunctionBodies
@@ -9067,7 +9059,6 @@ and private compileFunctionBodyIntoSlot
 
 and private compileFunctionBody
     (jit: JitCompiler)
-    (onFunctionCompiled: (int -> FuncDef -> bool -> unit) option)
     (profile: CompileProfileAccumulator option)
     (shapeRegistry: Js.Object.Shape.ShapeRegistry option)
     (syncShapeTable: (Js.Object.Shape.ShapeRegistry -> unit) option)
@@ -9079,11 +9070,9 @@ and private compileFunctionBody
     let funcIdx = Js.Runtime.FuncTable.allocSlot()
     // `length` and the source span (toString), read by FuncIdx: nothing per call or per closure.
     Js.Runtime.FuncTable.setMeta funcIdx fn.FormalLength fn.SourceId fn.SourceStart fn.SourceEnd
-    onFunctionCompiled |> Option.iter (fun callback -> callback funcIdx fn layout.NeedsEnv)
     if deferFunctionBodies && activationLazy then
         registerDeferredFunctionBody
             jit
-            onFunctionCompiled
             shapeRegistry
             syncShapeTable
             lazyStubBatch
@@ -9094,7 +9083,6 @@ and private compileFunctionBody
     else
         compileFunctionBodyIntoSlot
             jit
-            onFunctionCompiled
             profile
             shapeRegistry
             syncShapeTable
@@ -9111,7 +9099,6 @@ and private emitFunctionObjectWithLayout (jit: JitCompiler) (emitter: ThreadedEm
     let funcIdx =
         compileFunctionBody
             jit
-            emitter.OnFunctionCompiled
             emitter.Profile
             emitter.ShapeRegistry
             emitter.SyncShapeTable
@@ -10263,7 +10250,6 @@ let compileProgramWithOptions
         SnapshotLocals = declarationOrderedLocalNames layout None [] None program.Body
         RestFrameReadNames = Set.empty
         Suspend = None
-        OnFunctionCompiled = options.OnFunctionCompiled
         ShapeRegistry = options.ShapeRegistry
         SyncShapeTable = options.SyncShapeTable
         DeferFunctionBodies = options.DeferFunctionBodies
@@ -10439,7 +10425,6 @@ let private baselineV4LazyCompile (ftIdx: int32) (framePtr: nativeint) =
             let sw = Stopwatch.StartNew()
             compileFunctionBodyIntoSlot
                 pending.LazyJit
-                pending.LazyOnFunctionCompiled
                 None
                 pending.LazyShapeRegistry
                 pending.LazySyncShapeTable

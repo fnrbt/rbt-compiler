@@ -5077,9 +5077,6 @@ let private mainInner (args: string[]) =
                     if isModule then runModuleToString (System.IO.Path.GetFullPath(filePath))
                     else runToString code
                 // Flush console.log output buffer to stdout
-                if System.Environment.GetEnvironmentVariable("JS_DEBUG_CONSOLE_POS") = "1" then
-                    let pos = System.Runtime.InteropServices.Marshal.ReadInt64(Js.Runtime.Context.contextPtr + nativeint (int Js.Runtime.Context.ContextOffsets.ConsoleOutputPos))
-                    eprintfn "[console-pos-run] %d" pos
                 match Js.Runtime.Context.flushConsoleOutput() with
                 | Some output -> printf "%s" output
                 | None -> ()

@@ -27,11 +27,6 @@ module LowerToLowIR = Js.IR.LowerToLowIR
 module QLang = Js.QuoteLang.Compile
 module FloatI = Js.QuoteLang.Float
 
-let private builtinRegistrationTraceEnabled () =
-    match Environment.GetEnvironmentVariable("JS_TRACE_BUILTIN_REGISTRATION") with
-    | "1" | "true" | "True" | "TRUE" -> true
-    | _ -> false
-
 // ============================================================================
 // Registry State
 // ============================================================================
@@ -435,41 +430,6 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
             labelOffsets.Count
             (Js.IR.Backend.current()).Name
             (System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(code)).Substring(0, 16))
-    match System.Environment.GetEnvironmentVariable("JS_DEBUG_ADDR") with
-    | null
-    | "" -> ()
-    | raw ->
-        match System.Int64.TryParse(raw, System.Globalization.NumberStyles.HexNumber, null) with
-        | true, addr when addr >= int64 codeBase && addr < int64 codeBase + int64 code.Length ->
-            let rel = int (addr - int64 codeBase)
-            let sortedLabels = labelOffsets |> Map.toList |> List.sortBy snd
-            let labelsBefore = sortedLabels |> List.takeWhile (fun (_, off) -> off <= rel)
-            let funcBefore =
-                labelsBefore
-                |> List.filter (fun (name, _) ->
-                    not (name.StartsWith("__body_"))
-                    && not (name.StartsWith("join_"))
-                    && not (name.Contains("::")))
-                |> List.tryLast
-            match List.tryLast labelsBefore with
-            | Some (label, off) ->
-                eprintfn "[builtins-debug-addr] addr=0x%X base=0x%X rel=0x%X label=%s @ +0x%X (+%d) size=0x%X"
-                    addr (int64 codeBase) rel label off (rel - off) code.Length
-                match funcBefore with
-                | Some (fname, foff) ->
-                    eprintfn "[builtins-debug-addr] func=%s @ +0x%X" fname foff
-                | None -> ()
-            | None ->
-                eprintfn "[builtins-debug-addr] addr=0x%X base=0x%X rel=0x%X <no-label> size=0x%X"
-                    addr (int64 codeBase) rel code.Length
-        | _ -> ()
-    if System.Environment.GetEnvironmentVariable("JS_DEBUG_BUILTIN_LABELS") <> null then
-        eprintfn "[builtins-batch] base=0x%X size=%d labels=%d" (int64 codeBase) code.Length labelOffsets.Count
-        labelOffsets
-        |> Map.toSeq
-        |> Seq.sortBy snd
-        |> Seq.iter (fun (label, offset) ->
-            eprintfn "[builtins-label] +0x%X %s" offset label)
     for (name, pars, _, mi, mode) in deduped do
         let labelName = Js.IR.Ident.toLabel (Js.IR.Ident.gen name)
         let offset =
@@ -481,8 +441,6 @@ let private compileAllPending (jitCompiler: JitCompiler) (be: IBackend) =
         let builtin = { Name = name; Address = addr; ParamCount = pars.Length; MethodInfo = mi; IsManaged = false; Mode = mode }
         builtinsByName <- Map.add name builtin builtinsByName
         mi |> Option.iter (fun m -> builtinsByMethod.[m] <- builtin)
-        if System.Environment.GetEnvironmentVariable("JS_DEBUG_BUILTIN_ADDRS") <> null then
-            eprintfn "[builtins] %s(%d) @ 0x%X" name pars.Length addr
     eprintfn "[builtins] compiled %d builtins in %dms" deduped.Length sw.ElapsedMilliseconds
     pendingBuiltins.Clear()
 
@@ -10632,8 +10590,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 let private registerByAddressWithManagedFlag (isManaged: bool) (mode: QLang.BuiltinMode option) (name: string) (address: int64) (paramCount: int) =
     let builtin = { Name = name; Address = address; ParamCount = paramCount; MethodInfo = None; IsManaged = isManaged; Mode = mode }
     builtinsByName <- Map.add name builtin builtinsByName
-    if builtinRegistrationTraceEnabled() then
-        printfn "  registered %s(%d params) @ 0x%X" name paramCount address
 
 let registerByAddressWithMode (mode: QLang.BuiltinMode option) (name: string) (address: int64) (paramCount: int) =
     registerByAddressWithManagedFlag false mode name address paramCount
