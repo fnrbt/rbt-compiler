@@ -135,7 +135,6 @@ let private sourceInputsToHash =
       "js/Runtime/BuiltinRegistry.fs"
       "js/Runtime/SpecBuiltins.fs"
       "js/Runtime/Context.fs"
-      "js/Runtime/ExecutionDiagnostics.fs"
       "js/Runtime/FuncTable.fs"
       "js/Runtime/Heap.fs"
       "js/Runtime/JsEntityDef.fs"

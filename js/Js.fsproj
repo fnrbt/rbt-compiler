@@ -35,10 +35,7 @@
 
     <!-- Managed/JIT boundary and runtime lifecycle helpers -->
     <Compile Include="Runtime\ManagedBoundary.fs" />
-    <Compile Include="Runtime\ExecutionDiagnostics.fs" />
     <Compile Include="Runtime\RuntimeWorld.fs" />
-    <Compile Include="Runtime\HostInterop.fs" />
-    <Compile Include="Runtime\HostObjectRegistry.fs" />
     <Compile Include="Runtime\HostInteropRegistry.fs" />
     <Compile Include="Runtime\StructuredClone.fs" />
     <Compile Include="Runtime\JsEntityDef.fs" />

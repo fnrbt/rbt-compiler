@@ -41,20 +41,6 @@ type FunCFG = {
 // May-throw classification for exception edges
 // ============================================================================
 
-/// Does an expression potentially throw?
-let exprMayThrow (e: Expr) : bool =
-    match e with
-    | EAtom _ | EOp _ | EFuncAddr _ | EEnvGet _ -> false
-    | EJsOp _ -> true  // type coercion may throw
-    | ELoad _ -> false
-    | EJsPropGet _ | EJsPropGetDyn _ -> true  // getters may throw
-    | EJsArrayGet _ -> true
-    | EJsNewArray _ | EJsNewObject _ -> true  // allocation may OOM
-    | EICGet _ -> true
-    | EAllocBox _ -> false
-    | ELoadBox _ -> false
-    | EMakeClosure _ -> false
-
 // ============================================================================
 // Compute successors from terminator
 // ============================================================================

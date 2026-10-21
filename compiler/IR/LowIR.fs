@@ -72,9 +72,6 @@ let isFSharpByteArrayConstructorName (name: string) =
 let isFSharpAggregateAllocationConstructorName (name: string) =
     BuiltinMetadata.isFSharpAggregateAllocationConstructorName name
 
-let private smi (n: int64) =
-    (n <<< 3) ||| 1L
-
 /// Low-level expression (nested, like STG)
 type Expr =
     // Let vreg = atom in body

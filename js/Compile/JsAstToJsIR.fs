@@ -53,33 +53,6 @@ let private splitParameters (parameters: string list) =
 let private stripRestPrefix (p: string) =
     if p.StartsWith("...") then p.Substring(3) else p
 
-let private collectDeclaredNamesInBody (stmts: AST.Stmt list) : Set<string> =
-    let names = ResizeArray<string>()
-    let add name = names.Add(name)
-    let rec walkStmt s =
-        match s with
-        | AST.SVar(name, _) | AST.SLet(name, _) | AST.SConst(name, _) -> add name
-        | AST.SFunction(name, _, _) | AST.SAsyncFunction(name, _, _) | AST.SGeneratorFunction(name, _, _) -> add name
-        | AST.SBlock stmts | AST.SSeq stmts -> stmts |> List.iter walkStmt
-        | AST.SIf(_, t, e) -> walkStmt t; e |> Option.iter walkStmt
-        | AST.SWhile(_, body) | AST.SDoWhile(body, _) -> walkStmt body
-        | AST.SFor(init, _, _, body) -> init |> Option.iter walkStmt; walkStmt body
-        | AST.SForIn(v, _, body) | AST.SForOf(v, _, body) ->
-            (match v with AST.ForVar n | AST.ForLet n | AST.ForConst n -> add n | AST.ForExisting _ -> ())
-            walkStmt body
-        | AST.STry(tb, ev, cb, fb) ->
-            tb |> List.iter walkStmt
-            add ev
-            cb |> List.iter walkStmt
-            fb |> Option.iter (List.iter walkStmt)
-        | AST.SSwitch(_, cases) -> cases |> List.iter (fun c -> c.Body |> List.iter walkStmt)
-        | AST.SLabel(_, inner) -> walkStmt inner
-        | _ -> ()
-    stmts |> List.iter walkStmt
-    Set.ofSeq names
-
-let private globalRead name = JIR.ERead(JIR.EGlobalThis, JIR.Named name, false)
-
 type private LowerScope = {
     Bound: Set<string>
     Lexical: Map<string, string>

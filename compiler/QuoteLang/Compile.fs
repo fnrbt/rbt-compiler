@@ -413,9 +413,6 @@ let private registeredBuiltin name args =
     | Js.IR.SemanticDomains.UnknownSemantics ->
         failwithf "registered builtin marker has no semantic domain: %s" name
 
-let private machineBuiltin name args =
-    HL.machineBuiltin name args
-
 let private gcArrayWriteBarrierExpr (arrayAbs: HL.Expr) (value: HL.Expr) =
     let ctxId = freshIdent "__arr_wb_ctx"
     let heapBaseId = freshIdent "__arr_wb_heap"

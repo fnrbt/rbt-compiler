@@ -808,17 +808,6 @@ let rec exprToAtom (ctx: ConvertCtx) (e: C.Expr) : Atom =
         emitExprAsStmt ctx r e
         AVar r
 
-and exprToAtomSimple (e: C.Expr) : Atom option =
-    match e with
-    | C.ELit n -> Some(AInt n)
-    | C.EFloat f -> Some(AFloat f)
-    | C.EString s -> Some(AString s)
-    | C.EBool b -> Some(ABool b)
-    | C.ENull -> Some ANull
-    | C.EUndefined -> Some AUndefined
-    | C.EVar v -> Some(AVar v)
-    | _ -> None
-
 /// Emit a Core.Expr as a CfgIR statement that binds the result to `r`.
 and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
     let bb = ctx.Builder

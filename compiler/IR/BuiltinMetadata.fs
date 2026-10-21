@@ -749,10 +749,6 @@ let isFSharpPackedAggregateConstructorName (name: string) =
     || hasPrefix "fsharp_record_new:" name
     || hasPrefix "fsharp_union_new:" name
 
-let isFSharpListConsConstructorName (name: string) =
-    name = "fsharp_list_cons"
-    || hasPrefix "fsharp_list_cons:" name
-
 let tryFreshAggregateProjectionShape =
     function
     | "fsharp_list_head" -> Some(FixedSlotProjection 0L)
@@ -839,11 +835,6 @@ let tryFSharpStringCaseConversionBuiltinName =
     | "fsharp_string_to_lower" -> Some StringToLower
     | "fsharp_string_to_upper" -> Some StringToUpper
     | _ -> None
-
-let fSharpStringCaseConversionBuiltinName =
-    function
-    | StringToLower -> "fsharp_string_to_lower"
-    | StringToUpper -> "fsharp_string_to_upper"
 
 let tryJavaScriptStringCaseConversionBuiltinName =
     function
@@ -1098,11 +1089,6 @@ let fSharpArrayReadBuiltinName semantics =
     | ArrayReadValue, _
     | ArrayReadRawValue, ArrayCheckedBounds -> None
 
-let tryFSharpArrayWriteBuiltinName =
-    function
-    | "fsharp_array_set" -> Some ArrayWriteValue
-    | _ -> None
-
 let fSharpArrayWriteBuiltinName =
     function
     | ArrayWriteValue -> "fsharp_array_set"
@@ -1139,11 +1125,6 @@ let fSharpByteArrayReadBuiltinName semantics =
     | ByteArrayReadU32BE, ByteArrayUncheckedBounds -> Some "fsharp_byte_array_get_u32_be_unchecked"
     | ByteArrayReadU16BE, _
     | ByteArrayReadU32BE, _ -> None
-
-let tryFSharpByteArrayWriteBuiltinName =
-    function
-    | "fsharp_byte_array_set_u8" -> Some ByteArrayWriteU8
-    | _ -> None
 
 let fSharpByteArrayWriteBuiltinName =
     function
@@ -1329,40 +1310,6 @@ let tryFSharpCompactFieldFactKind =
     | "fsharp_private_immutable_field_get_raw" -> Some CompactImmutableFieldRef
     | "fsharp_compact_field_get" -> Some CompactFieldRef
     | _ -> None
-
-let isFSharpCompactFieldFactKindImmutable =
-    function
-    | CompactImmutableFieldRef
-    | CompactImmutableFieldSmi -> true
-    | CompactFieldRef
-    | CompactFieldSmi -> false
-
-let fSharpCompactFieldFactKindLabel =
-    function
-    | CompactFieldRef -> "ref"
-    | CompactFieldSmi -> "smi"
-    | CompactImmutableFieldRef -> "immut-ref"
-    | CompactImmutableFieldSmi -> "immut-smi"
-
-let isFSharpCompactFieldGetBuiltinName =
-    function
-    | "fsharp_compact_field_get"
-    | "fsharp_compact_field_get_smi"
-    | "fsharp_private_field_get_smi_unchecked"
-    | "fsharp_private_field_get_smi"
-    | "fsharp_private_immutable_field_get"
-    | "fsharp_private_immutable_field_get_unchecked"
-    | "fsharp_private_immutable_field_get_raw"
-    | "fsharp_private_immutable_field_get_smi" -> true
-    | _ -> false
-
-let isFSharpCompactFieldSetBuiltinName =
-    function
-    | "fsharp_compact_field_set_smi"
-    | "fsharp_private_field_set_smi_unchecked"
-    | "fsharp_private_field_set_smi"
-    | "fsharp_private_field_set_unchecked" -> true
-    | _ -> false
 
 let isSmiProducingBuiltinName =
     function

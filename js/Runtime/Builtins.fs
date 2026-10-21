@@ -367,17 +367,6 @@ let private dynMapEntryAtSlot = 104
 let private dynMapGetNameHashSlot = 105
 let private dynMapGetStringHashSlot = 106
 let private dynMapGetStringEqSlot = 107
-let private regexCompileCountSlot = 108
-let private regexCompileTotalPatternLenSlot = 109
-let private regexCompileMaxPatternLenSlot = 110
-let private regexCompileMaxPatternHashSlot = 111
-let private regexCompileMaxPatternFlagsSlot = 112
-let private regexCompileMaxPatternPipesSlot = 113
-let private regexCompileRepeatCountSlot = 114
-let private regexCompileUniqueCountSlot = 115
-let private regexCompileProbeCountSlot = 116
-let private regexCompileMaxBytecodeLenSlot = 117
-let private regexCompileFailedCountSlot = 118
 let private dynMapGetFlagsProtoSetterSlot = 119
 let private dynMapGetFlagsSetFrontSlot = 120
 let private dynMapGetFlagsObjGetPropFlagsSlot = 121
@@ -748,17 +737,6 @@ let private dynMapEnumCursorLastIdxAddr = builtinPerfAddr dynMapEnumCursorLastId
 let private dynMapGetNameHashAddr = builtinPerfAddr dynMapGetNameHashSlot
 let private dynMapGetStringHashAddr = builtinPerfAddr dynMapGetStringHashSlot
 let private dynMapGetStringEqAddr = builtinPerfAddr dynMapGetStringEqSlot
-let private regexCompileCountAddr = builtinPerfAddr regexCompileCountSlot
-let private regexCompileTotalPatternLenAddr = builtinPerfAddr regexCompileTotalPatternLenSlot
-let private regexCompileMaxPatternLenAddr = builtinPerfAddr regexCompileMaxPatternLenSlot
-let private regexCompileMaxPatternHashAddr = builtinPerfAddr regexCompileMaxPatternHashSlot
-let private regexCompileMaxPatternFlagsAddr = builtinPerfAddr regexCompileMaxPatternFlagsSlot
-let private regexCompileMaxPatternPipesAddr = builtinPerfAddr regexCompileMaxPatternPipesSlot
-let private regexCompileRepeatCountAddr = builtinPerfAddr regexCompileRepeatCountSlot
-let private regexCompileUniqueCountAddr = builtinPerfAddr regexCompileUniqueCountSlot
-let private regexCompileProbeCountAddr = builtinPerfAddr regexCompileProbeCountSlot
-let private regexCompileMaxBytecodeLenAddr = builtinPerfAddr regexCompileMaxBytecodeLenSlot
-let private regexCompileFailedCountAddr = builtinPerfAddr regexCompileFailedCountSlot
 let private dynMapGetFlagsProtoSetterAddr = builtinPerfAddr dynMapGetFlagsProtoSetterSlot
 let private dynMapGetFlagsSetFrontAddr = builtinPerfAddr dynMapGetFlagsSetFrontSlot
 let private dynMapGetFlagsObjGetPropFlagsAddr = builtinPerfAddr dynMapGetFlagsObjGetPropFlagsSlot
@@ -870,21 +848,8 @@ let formatRegexCompileTraceTop (limit: int) =
             sprintf "count=%d len=%d flags=%d pipes=%d hash=0x%X" count length flags pipeCount (uint64 hash))
         |> String.concat " | "
 
-let regexCompilePerfEnabledAddr = builtinPerfEnabledAddr
 let regexCompileTraceTableAddr = int64 regexCompileTraceBuf
 let regexCompileTraceTableMaskValue = regexCompileTraceMask
-let regexCompileCountCounterAddr = regexCompileCountAddr
-let regexCompileTotalPatternLenCounterAddr = regexCompileTotalPatternLenAddr
-let regexCompileMaxPatternLenCounterAddr = regexCompileMaxPatternLenAddr
-let regexCompileMaxPatternHashCounterAddr = regexCompileMaxPatternHashAddr
-let regexCompileMaxPatternFlagsCounterAddr = regexCompileMaxPatternFlagsAddr
-let regexCompileMaxPatternPipesCounterAddr = regexCompileMaxPatternPipesAddr
-let regexCompileRepeatCountCounterAddr = regexCompileRepeatCountAddr
-let regexCompileUniqueCountCounterAddr = regexCompileUniqueCountAddr
-let regexCompileProbeCountCounterAddr = regexCompileProbeCountAddr
-let regexCompileMaxBytecodeLenCounterAddr = regexCompileMaxBytecodeLenAddr
-let regexCompileFailedCountCounterAddr = regexCompileFailedCountAddr
-
 let setBuiltinPerfCountersEnabled (enabled: bool) =
     Marshal.WriteInt64(builtinPerfEnabledPtr, if enabled then 1L else 0L)
     BuiltinRegistry.setRegexCompileTraceEnabled enabled
@@ -2695,30 +2660,6 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
                                                                 1L
     @>
     defineLowLevelBuiltin "ic_try_set_own_dynmap_key" quot.Raw
-
-/// Hash a tagged JS string value using the same FNV-1a-style property hash as shape descriptors.
-/// Parameters: nameStr (tagged string)
-/// Returns: int64 property hash, or 0 for non-string inputs.
-let createStringHashValueBuiltin () : Builtin =
-    let quot = <@
-        fun (nameStr: int64) ->
-            if (nameStr &&& 7L) = 0L && nameStr <> 0L then
-                let absPtr = nameStr + QMarkers.heapBase()
-                if load8i absPtr = 1L then
-                    let s = Str.open_ (int32 nameStr)
-                    let strLen = Str.length s
-                    let mutable i = 0L
-                    let mutable h = 0xcbf29ce484222325L
-                    while i < strLen do
-                        h <- (h ^^^ (Str.get s i)) * 0x100000001b3L
-                        i <- i + 1L
-                    h
-                else
-                    0L
-            else
-                0L
-    @>
-    defineBuiltin "string_hash_value" quot.Raw
 
 // ============================================================================
 // QuoteLang Builtins for Runtime Context Management
@@ -18427,33 +18368,6 @@ let createJsInstanceOfBuiltin (ctxAddr: int64) : Builtin =
                         if found <> 0L then int64 jsTrue else int64 jsFalse
     @>
     defineBuiltin "js_instanceof" quot.Raw
-
-/// Invalidate the validity cell for an object's current shape
-/// Called before writing to a prototype object so IC-cached proto values are invalidated
-/// Parameters: obj (compressed pointer)
-/// Returns: 0 (dummy)
-let createInvalidateValidityCellBuiltin (ctxAddr: int64) : Builtin =
-    let shapeTableOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ShapeTableBase"))
-    let validityCellIdxFieldOffset = int64 (Marshal.OffsetOf<ShapeHeader>("ValidityCellIdx"))
-    let validityCellBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("ValidityCellBase"))
-    let shapeDescSize = int64 ShapeDescriptorSize
-
-    let quot = <@
-        fun (obj: int64) ->
-            let ptr = obj + QMarkers.heapBase()
-            let shapeIdRaw = int64 (load32i(ptr + 4L))
-            let tableIndex = shapeIdRaw >>> 8
-            let shapeTableBase = load64i(ctxAddr + shapeTableOffset)
-            let descAddr = shapeTableBase + tableIndex * shapeDescSize
-            let cellIdx = int64 (load32i(descAddr + validityCellIdxFieldOffset))
-            if cellIdx > 0L then
-                let vcBase = load64i(ctxAddr + validityCellBaseOffset)
-                store32i(vcBase + cellIdx) 0 |> ignore
-                0L
-            else
-                0L
-    @>
-    defineBuiltin "invalidate_validity_cell" quot.Raw
 
 /// QuoteLang heap-facing helper builtins. These are the narrow engine-side
 /// operations behind JsHeap; managed code does not call into JS heap layout.

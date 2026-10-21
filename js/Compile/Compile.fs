@@ -663,21 +663,12 @@ let private fnApplyBadTraceImpl (fnValue: int64) (thisArg: int64) (argsArray: in
                         (uint64 slot16)
             with ex ->
                 sprintf "read-error(0x%X,%s)" (uint64 bits) ex.Message
-        let callSite =
-            try Js.IR.LowCodeGen.getTypeErrorCallSite()
-            with _ -> 0L
-        let activeScopeId, activeStmtIdx, activeStmtKind =
-            Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
         eprintfn
-            "[fn-apply-bad] fn=%s this=%s args=%s env=%d callSite=%d activeScope=%d activeStmt=%d activeKind=%s"
+            "[fn-apply-bad] fn=%s this=%s args=%s env=%d"
             (describe fnValue)
             (describe thisArg)
             (describe argsArray)
             envArgCount
-            callSite
-            activeScopeId
-            activeStmtIdx
-            activeStmtKind
     | _ -> ()
     0L
 
@@ -6329,7 +6320,6 @@ let forceMinorGcForTesting () =
 let initializeIC (jit: JitCompiler) =
     let ctxAddr = int64 contextPtr
     printfn "Initializing IC slow path with context at 0x%X" ctxAddr
-    compileSingleBuiltin jit (createStringHashValueBuiltin()) 1 |> ignore
     registerObjGetByNameMarkers()
     compileSingleBuiltin jit (createShapeTransitionLookupBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createShapeTransitionRecordBuiltin ctxAddr) 3 |> ignore
@@ -6503,7 +6493,6 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createJsObjectGetOwnPropertySymbolsBuiltin ()) 1 |> ignore
     compileSingleBuiltin jit (createObjPreventExtensionsBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjIsExtensibleBuiltin ctxAddr) 1 |> ignore
-    compileSingleBuiltin jit (createInvalidateValidityCellBuiltin ctxAddr) 1 |> ignore
     let fnApplyAddr = compileFnApply jit
     compileFnApplyProtected jit fnApplyAddr |> ignore
     Js.IR.LowCodeGen.setFnApply fnApplyAddr

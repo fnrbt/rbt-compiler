@@ -580,9 +580,6 @@ let private directCallRegisterArgsEnabled () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
-let private isFSharpPackedAggregateConstructor name =
-    isFSharpPackedAggregateConstructorName name
-
 let private isFSharpAggregateAllocationConstructor name =
     isFSharpAggregateAllocationConstructorName name
 
@@ -620,14 +617,8 @@ let icLoadDwordRdx () = movReg32Mem Reg.RDX Reg.RDX
 /// Load 32-bit value from [r8]: mov r8d, [r8]
 let icLoadDwordR8 () = movReg32Mem Reg.R8 Reg.R8
 
-/// Load 32-bit value from [r8]: mov r9d, [r8]
-let icLoadR9FromR8 () = movReg32Mem Reg.R9 Reg.R8
-
 /// Load 32-bit value from [r8+disp8]: mov r11d, [r8+disp8]
 let icLoadR11FromR8Disp8 (disp: int8) = movReg32MemDisp8 Reg.R11 Reg.R8 disp
-
-/// Load 32-bit value from [r8+disp8]: mov edx, [r8+disp8]
-let icLoadEdxFromR8Disp8 (disp: int8) = movReg32MemDisp8 Reg.RDX Reg.R8 disp
 
 /// Caller-saved registers that need save/restore around calls
 let private callerSavedRegSet = System.Collections.Generic.HashSet([Reg.R8; Reg.R9; Reg.R10; Reg.R11; Reg.RSI; Reg.RDI; Reg.R13; Reg.RDX])
@@ -1204,9 +1195,6 @@ let private consumeCallSafepointStackMap (ctx: AllocCtx) (kind: string) =
 
 let private catchRootFrameBytes = 56
 let private catchSavedRegsBytes = allocatableRegs.Length * 8
-/// Everything a try pushes above its catch frame.
-let private catchSavedAreaBytes = catchSavedRegsBytes + 8 + catchRootFrameBytes
-
 /// Bit i: allocatableRegs.[i] holds a root at this point.
 let private catchSavedRegsRootBitmap (ctx: AllocCtx) : uint64 =
     let mutable bits = 0UL

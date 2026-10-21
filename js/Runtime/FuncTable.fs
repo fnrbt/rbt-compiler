@@ -58,9 +58,6 @@ type Snapshot =
 /// Get the base address of the function table (stable — never reallocated)
 let baseAddress () : nativeint = tablePtr
 
-/// Get current count of allocated slots
-let getCount () : int = count
-
 /// Allocate a slot (placeholder), return its index. Address set later via patch.
 let allocSlot () : int =
     if count >= capacity then
