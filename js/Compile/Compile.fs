@@ -6397,8 +6397,6 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createLookupPropertyDirectBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createHasOwnPropertyLookupBuiltin ctxAddr) 2 |> ignore
     compileICSlowPath jit ctxAddr |> ignore
-    compileSingleBuiltin jit (Js.Runtime.Builtins.createObjStubProbeBuiltin ctxAddr) 2 |> ignore
-    compileSingleBuiltin jit (Js.Runtime.Builtins.createObjStubStoreFromICBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createICPopulateOwnDataBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createICTryGetOwnDynMapBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createICTrySetOwnDynMapBuiltin ctxAddr) 3 |> ignore

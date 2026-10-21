@@ -137,38 +137,7 @@ type BuiltinPerfSnapshot = {
     ObjGetByName: int64
     ObjGetPropFlags: int64
     ObjSetProp: int64
-    GetLength: int64
-    SetLength: int64
-    GetYt: int64
-    SetYt: int64
-    GetScheduler: int64
-    SetScheduler: int64
-    GetInstance: int64
-    SetInstance: int64
-    GetInitialized: int64
-    SetInitialized: int64
-    GetNumeric: int64
-    SetNumeric: int64
     GetReflect: int64
-    GetConstruct: int64
-    GetPrototype: int64
-    GetCall: int64
-    GetApply: int64
-    GetSetPrototypeOf: int64
-    GetCreate: int64
-    GetDefineProperty: int64
-    GetDefineProperties: int64
-    GetAssign: int64
-    GetNext: int64
-    GetValue: int64
-    HotName0Bits: int64
-    HotName0Count: int64
-    HotName1Bits: int64
-    HotName1Count: int64
-    HotName2Bits: int64
-    HotName2Count: int64
-    HotName3Bits: int64
-    HotName3Count: int64
     ShapeAllocBuiltin: int64
     ShapeAllocCatchup: int64
     ShapeAllocNamedNew: int64
@@ -179,18 +148,6 @@ type BuiltinPerfSnapshot = {
     ShapeAllocPropFlags: int64
     ShapeAllocDefinePropertyFlags: int64
     ShapeAllocPreventExtensions: int64
-    FlagHotName0Bits: int64
-    FlagHotName0Count: int64
-    FlagHotName0FtIdx: int64
-    FlagHotName1Bits: int64
-    FlagHotName1Count: int64
-    FlagHotName1FtIdx: int64
-    FlagHotName2Bits: int64
-    FlagHotName2Count: int64
-    FlagHotName2FtIdx: int64
-    FlagHotName3Bits: int64
-    FlagHotName3Count: int64
-    FlagHotName3FtIdx: int64
     ObjSetPropComputed: int64
     IcSlowOwnShapeHit: int64
     IcSlowOwnDynHit: int64
@@ -275,15 +232,6 @@ type BuiltinPerfSnapshot = {
     RegexCompileProbeCount: int64
     RegexCompileMaxBytecodeLen: int64
     RegexCompileFailedCount: int64
-    DynDistinctKeysets: int64
-    DynDistinctKeys: int64
-    DynGetKeyRefRepeat: int64
-    DynGetKeyContentRepeat: int64
-    DynInsLen2: int64
-    DynInsLen4: int64
-    DynInsLen8: int64
-    DynInsLen16: int64
-    DynInsLen17: int64
 }
 
 // Snapshot reload requires this buffer's absolute address to be the same
@@ -310,18 +258,6 @@ let private shapeAllocFunctionPrototypeSlot = 47
 let private shapeAllocPropFlagsSlot = 48
 let private shapeAllocDefinePropertyFlagsSlot = 49
 let private shapeAllocPreventExtensionsSlot = 50
-let private flagHotName0BitsSlot = 51
-let private flagHotName0CountSlot = 52
-let private flagHotName1BitsSlot = 53
-let private flagHotName1CountSlot = 54
-let private flagHotName2BitsSlot = 55
-let private flagHotName2CountSlot = 56
-let private flagHotName3BitsSlot = 57
-let private flagHotName3CountSlot = 58
-let private flagHotName0FtIdxSlot = 59
-let private flagHotName1FtIdxSlot = 60
-let private flagHotName2FtIdxSlot = 61
-let private flagHotName3FtIdxSlot = 62
 let private objSetPropComputedSlot = 63
 let private icSlowOwnShapeHitSlot = 64
 let private icSlowOwnDynHitSlot = 65
@@ -405,25 +341,6 @@ let private jsInOtherKeySlot = 148
 let private dynMapEnumCursorBucketsSlot = 149
 let private dynMapEnumCursorLastNSlot = 150
 let private dynMapEnumCursorLastIdxSlot = 151
-// JS_DYNMAP_STATS clustering: distinct order-independent keysets reached during
-// dyn-map building, and the distinct key-name universe. Counters here; the actual
-// hash sets are separate fixed-address buffers (dynKeyset/dynKeyUniv below).
-let private dynDistinctKeysetsSlot = 152
-let private dynDistinctKeysSlot = 153
-// Reuse measurement on the non-canonical (stringHash) dyn-map get path: does the
-// same key OBJECT recur (ref-repeat → memoize-on-string pays) vs same CONTENT recur
-// via fresh objects (content-repeat → canonicalize-on-write pays). Bounded recency
-// caches, not growing sets, so they can't fill/hang on fresh keys.
-let private dynGetKeyRefRepeatSlot = 154
-let private dynGetKeyContentRepeatSlot = 155
-// Insert-traffic key-length histogram: short keys (<=2) are YT-minified app/component
-// property names; long keys are framework/config/DOM names. Weighted by write volume,
-// so it shows the real population mix of dyn-map work (unlike the distinct-key sample).
-let private dynInsLen2Slot = 156
-let private dynInsLen4Slot = 157
-let private dynInsLen8Slot = 158
-let private dynInsLen16Slot = 159
-let private dynInsLen17Slot = 160
 // Slots 161-162 are NOT free: the named-write IC word publishes diagnostics there
 // (icWriteDiagImmAddr / icWriteDiagReloadAddr below).
 // Slot 169: property-order scratch. objDynMapSet stores the receiver's current shape
@@ -576,69 +493,6 @@ let youngAllocLimit (allocPtr: nativeint) (spaceEnd: nativeint) : nativeint =
     if stress > 0L && not inNoCollectScope && int64 allocPtr + stress - 1L < int64 spaceEnd then nativeint (int64 allocPtr + stress - 1L)
     else spaceEnd
 
-// --- Dyn-map clustering sets (JS_DYNMAP_STATS) -------------------------------
-// Two process-global open-addressed sets of 64-bit hashes at fixed addresses so
-// QuoteLang can bake them as immediates. dynKeysetSet holds order-independent
-// keyset hashes (XOR of per-key FNV) reached while building dyn-maps; dynKeyUnivSet
-// holds the distinct key-name FNV hashes. Population is mirrored into the perf
-// counters dynDistinctKeysets/dynDistinctKeys. Gated by the perf-enabled flag so
-// the per-insert walk is skipped entirely when measurement is off. Freshly mmap'd
-// pages are zero, so no explicit clear is needed for a single measured run.
-let private dynClusterSetSlots = 1 <<< 20
-let private dynClusterSetMask = int64 (dynClusterSetSlots - 1)
-// Addresses chosen clear of all other allocFixed buffers (perf/fanout/regex at
-// 0x5001008-0x5001040, BuiltinRegistry regex-trace at 0x5001020, BaselineV4 call
-// counters at 0x5001060-0x5001070). 0x5001080/0x5001090 are unused.
-let private dynKeysetSetAddr =
-    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x500108000000L (dynClusterSetSlots * 8))
-let private dynKeyUnivSetAddr =
-    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x500109000000L (dynClusterSetSlots * 8))
-// Sample buffer: slot 0 = count, slots 1.. = the first 256 distinct dynamic key
-// string refs (for managed decode at dump time — to see WHAT the keys are).
-let private dynKeySampleAddr =
-    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x50010A000000L (257 * 8))
-// Direct-mapped recency caches for the get-path reuse measurement (last ref / last
-// content-hash per slot). Bounded, so fresh keys evict rather than fill-and-hang.
-let private getRefCacheAddr =
-    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x50010B000000L (dynClusterSetSlots * 8))
-let private getContentCacheAddr =
-    int64 (Js.Asm.Memory.StableAlloc.allocFixed 0x50010C000000L (dynClusterSetSlots * 8))
-let private dynDistinctKeysetsAddr = builtinPerfAddr dynDistinctKeysetsSlot
-let private dynDistinctKeysAddr = builtinPerfAddr dynDistinctKeysSlot
-let private dynGetKeyRefRepeatAddr = builtinPerfAddr dynGetKeyRefRepeatSlot
-let private dynGetKeyContentRepeatAddr = builtinPerfAddr dynGetKeyContentRepeatSlot
-let private dynInsLen2Addr = builtinPerfAddr dynInsLen2Slot
-let private dynInsLen4Addr = builtinPerfAddr dynInsLen4Slot
-let private dynInsLen8Addr = builtinPerfAddr dynInsLen8Slot
-let private dynInsLen16Addr = builtinPerfAddr dynInsLen16Slot
-let private dynInsLen17Addr = builtinPerfAddr dynInsLen17Slot
-
-// --- Global read stub cache: a process-global, direct-mapped (shapeId, propHash)
-// -> own-data byteOffset cache that backs the named-read slow path. The probe and
-// populate live in small dedicated builtins (objStubProbe / objStubStoreFromIC)
-// that the named-read IC word calls around ic_slow_get; ic_slow_get itself is at
-// the QuoteLang codegen ceiling and miscompiles under any inline edit. The buffer
-// uses a kernel-chosen address (every fixed high address collided with a region
-// the warm snapshot remaps -> SIGSEGV); its live base is published to a perf-buffer
-// slot so the JIT loads it at runtime instead of baking a dynamic address.
-let private globalReadStubCacheEntries = 65536           // 2^16, mask 0xFFFF
-let private globalReadStubCacheEntrySize = 32
-// Entry: [shapeId:8][propHash:8][byteOffset:4][validity:4=0][pad:8].
-let private globalReadStubCacheBuf =
-    let bytes = globalReadStubCacheEntries * globalReadStubCacheEntrySize
-    let p = Marshal.AllocHGlobal(bytes)
-    for i in 0 .. (bytes / 8) - 1 do Marshal.WriteInt64(p + nativeint (i * 8), 0L)
-    p
-// Perf slot 39 (reserved, never cleared by resetBuiltinPerfCounters) holds the
-// live buffer base for the JIT to read.
-let private globalReadStubCacheBaseSlot = 39
-do Marshal.WriteInt64(builtinPerfBuf + nativeint (globalReadStubCacheBaseSlot * 8), int64 globalReadStubCacheBuf)
-let globalReadStubCacheBaseSlotAddr = builtinPerfAddr globalReadStubCacheBaseSlot
-let globalReadStubCacheMask = int64 (globalReadStubCacheEntries - 1)
-let globalReadStubCacheEntrySizeL = int64 globalReadStubCacheEntrySize
-let clearGlobalReadStubCache () =
-    for i in 0 .. (globalReadStubCacheEntries - 1) do
-        Marshal.WriteInt64(globalReadStubCacheBuf + nativeint (i * globalReadStubCacheEntrySize), 0L)
 
 /// Stable address of the computed-key-write signal flag (see slot comment above).
 let computedKeyWriteFlagAddr = builtinPerfAddr computedKeyWriteFlagSlot
@@ -677,18 +531,6 @@ let private shapeAllocFunctionPrototypeAddr = builtinPerfAddr shapeAllocFunction
 let private shapeAllocPropFlagsAddr = builtinPerfAddr shapeAllocPropFlagsSlot
 let private shapeAllocDefinePropertyFlagsAddr = builtinPerfAddr shapeAllocDefinePropertyFlagsSlot
 let private shapeAllocPreventExtensionsAddr = builtinPerfAddr shapeAllocPreventExtensionsSlot
-let private flagHotName0BitsAddr = builtinPerfAddr flagHotName0BitsSlot
-let private flagHotName0CountAddr = builtinPerfAddr flagHotName0CountSlot
-let private flagHotName1BitsAddr = builtinPerfAddr flagHotName1BitsSlot
-let private flagHotName1CountAddr = builtinPerfAddr flagHotName1CountSlot
-let private flagHotName2BitsAddr = builtinPerfAddr flagHotName2BitsSlot
-let private flagHotName2CountAddr = builtinPerfAddr flagHotName2CountSlot
-let private flagHotName3BitsAddr = builtinPerfAddr flagHotName3BitsSlot
-let private flagHotName3CountAddr = builtinPerfAddr flagHotName3CountSlot
-let private flagHotName0FtIdxAddr = builtinPerfAddr flagHotName0FtIdxSlot
-let private flagHotName1FtIdxAddr = builtinPerfAddr flagHotName1FtIdxSlot
-let private flagHotName2FtIdxAddr = builtinPerfAddr flagHotName2FtIdxSlot
-let private flagHotName3FtIdxAddr = builtinPerfAddr flagHotName3FtIdxSlot
 let private objSetPropComputedAddr = builtinPerfAddr objSetPropComputedSlot
 let private icSlowOwnShapeHitAddr = builtinPerfAddr icSlowOwnShapeHitSlot
 let private icSlowOwnDynHitAddr = builtinPerfAddr icSlowOwnDynHitSlot
@@ -875,38 +717,7 @@ let readBuiltinPerfCounters () : BuiltinPerfSnapshot =
         ObjGetByName = Marshal.ReadInt64(builtinPerfBuf + 8n)
         ObjGetPropFlags = Marshal.ReadInt64(builtinPerfBuf + 16n)
         ObjSetProp = Marshal.ReadInt64(builtinPerfBuf + 24n)
-        GetLength = Marshal.ReadInt64(builtinPerfBuf + 32n)
-        SetLength = Marshal.ReadInt64(builtinPerfBuf + 40n)
-        GetYt = Marshal.ReadInt64(builtinPerfBuf + 48n)
-        SetYt = Marshal.ReadInt64(builtinPerfBuf + 56n)
-        GetScheduler = Marshal.ReadInt64(builtinPerfBuf + 64n)
-        SetScheduler = Marshal.ReadInt64(builtinPerfBuf + 72n)
-        GetInstance = Marshal.ReadInt64(builtinPerfBuf + 80n)
-        SetInstance = Marshal.ReadInt64(builtinPerfBuf + 88n)
-        GetInitialized = Marshal.ReadInt64(builtinPerfBuf + 96n)
-        SetInitialized = Marshal.ReadInt64(builtinPerfBuf + 104n)
-        GetNumeric = Marshal.ReadInt64(builtinPerfBuf + 112n)
-        SetNumeric = Marshal.ReadInt64(builtinPerfBuf + 120n)
         GetReflect = Marshal.ReadInt64(builtinPerfBuf + 128n)
-        GetConstruct = Marshal.ReadInt64(builtinPerfBuf + 136n)
-        GetPrototype = Marshal.ReadInt64(builtinPerfBuf + 144n)
-        GetCall = Marshal.ReadInt64(builtinPerfBuf + 152n)
-        GetApply = Marshal.ReadInt64(builtinPerfBuf + 160n)
-        GetSetPrototypeOf = Marshal.ReadInt64(builtinPerfBuf + 168n)
-        GetCreate = Marshal.ReadInt64(builtinPerfBuf + 176n)
-        GetDefineProperty = Marshal.ReadInt64(builtinPerfBuf + 184n)
-        GetDefineProperties = Marshal.ReadInt64(builtinPerfBuf + 192n)
-        GetAssign = Marshal.ReadInt64(builtinPerfBuf + 200n)
-        GetNext = Marshal.ReadInt64(builtinPerfBuf + 208n)
-        GetValue = Marshal.ReadInt64(builtinPerfBuf + 216n)
-        HotName0Bits = Marshal.ReadInt64(builtinPerfBuf + 224n)
-        HotName0Count = Marshal.ReadInt64(builtinPerfBuf + 232n)
-        HotName1Bits = Marshal.ReadInt64(builtinPerfBuf + 240n)
-        HotName1Count = Marshal.ReadInt64(builtinPerfBuf + 248n)
-        HotName2Bits = Marshal.ReadInt64(builtinPerfBuf + 256n)
-        HotName2Count = Marshal.ReadInt64(builtinPerfBuf + 264n)
-        HotName3Bits = Marshal.ReadInt64(builtinPerfBuf + 272n)
-        HotName3Count = Marshal.ReadInt64(builtinPerfBuf + 280n)
         ShapeAllocBuiltin = Marshal.ReadInt64(nativeint shapeAllocBuiltinAddr)
         ShapeAllocCatchup = Marshal.ReadInt64(nativeint shapeAllocCatchupAddr)
         ShapeAllocNamedNew = Marshal.ReadInt64(nativeint shapeAllocNamedNewAddr)
@@ -917,18 +728,6 @@ let readBuiltinPerfCounters () : BuiltinPerfSnapshot =
         ShapeAllocPropFlags = Marshal.ReadInt64(nativeint shapeAllocPropFlagsAddr)
         ShapeAllocDefinePropertyFlags = Marshal.ReadInt64(nativeint shapeAllocDefinePropertyFlagsAddr)
         ShapeAllocPreventExtensions = Marshal.ReadInt64(nativeint shapeAllocPreventExtensionsAddr)
-        FlagHotName0Bits = Marshal.ReadInt64(nativeint flagHotName0BitsAddr)
-        FlagHotName0Count = Marshal.ReadInt64(nativeint flagHotName0CountAddr)
-        FlagHotName0FtIdx = Marshal.ReadInt64(nativeint flagHotName0FtIdxAddr)
-        FlagHotName1Bits = Marshal.ReadInt64(nativeint flagHotName1BitsAddr)
-        FlagHotName1Count = Marshal.ReadInt64(nativeint flagHotName1CountAddr)
-        FlagHotName1FtIdx = Marshal.ReadInt64(nativeint flagHotName1FtIdxAddr)
-        FlagHotName2Bits = Marshal.ReadInt64(nativeint flagHotName2BitsAddr)
-        FlagHotName2Count = Marshal.ReadInt64(nativeint flagHotName2CountAddr)
-        FlagHotName2FtIdx = Marshal.ReadInt64(nativeint flagHotName2FtIdxAddr)
-        FlagHotName3Bits = Marshal.ReadInt64(nativeint flagHotName3BitsAddr)
-        FlagHotName3Count = Marshal.ReadInt64(nativeint flagHotName3CountAddr)
-        FlagHotName3FtIdx = Marshal.ReadInt64(nativeint flagHotName3FtIdxAddr)
         ObjSetPropComputed = Marshal.ReadInt64(nativeint objSetPropComputedAddr)
         IcSlowOwnShapeHit = Marshal.ReadInt64(nativeint icSlowOwnShapeHitAddr)
         IcSlowOwnDynHit = Marshal.ReadInt64(nativeint icSlowOwnDynHitAddr)
@@ -1013,15 +812,6 @@ let readBuiltinPerfCounters () : BuiltinPerfSnapshot =
         RegexCompileProbeCount = regex.ProbeCount
         RegexCompileMaxBytecodeLen = regex.MaxBytecodeLen
         RegexCompileFailedCount = regex.FailedCount
-        DynDistinctKeysets = Marshal.ReadInt64(nativeint dynDistinctKeysetsAddr)
-        DynDistinctKeys = Marshal.ReadInt64(nativeint dynDistinctKeysAddr)
-        DynGetKeyRefRepeat = Marshal.ReadInt64(nativeint dynGetKeyRefRepeatAddr)
-        DynGetKeyContentRepeat = Marshal.ReadInt64(nativeint dynGetKeyContentRepeatAddr)
-        DynInsLen2 = Marshal.ReadInt64(nativeint dynInsLen2Addr)
-        DynInsLen4 = Marshal.ReadInt64(nativeint dynInsLen4Addr)
-        DynInsLen8 = Marshal.ReadInt64(nativeint dynInsLen8Addr)
-        DynInsLen16 = Marshal.ReadInt64(nativeint dynInsLen16Addr)
-        DynInsLen17 = Marshal.ReadInt64(nativeint dynInsLen17Addr)
     }
 
 // Shared property-name registry for hash-based call sites that need to recover
@@ -1040,63 +830,6 @@ let tryDecodeTaggedString (bits: int64) : string option =
         for i = 0 to len - 1 do
             chars.[i] <- char (Marshal.ReadInt16(ptr + nativeint (4 + i * 2)))
         Some (System.String(chars))
-
-/// Decode the sampled distinct dynamic-key string refs (JS_DYNMAP_STATS). Best
-/// effort: a ref may be stale if GC moved a non-interned string, so undecodable
-/// entries are labelled rather than skipped. Reads slot 0 (count) then the refs.
-let readDynKeySampleStrings () : string list =
-    let count = int (Marshal.ReadInt64(nativeint dynKeySampleAddr))
-    let n = min count 256
-    [ for i in 0 .. n - 1 do
-        let r = Marshal.ReadInt64(nativeint dynKeySampleAddr + nativeint (8 + i * 8))
-        match tryDecodeTaggedString r with
-        | Some s -> yield s
-        | None -> yield (sprintf "<0x%x>" r) ]
-
-/// Shape bloat diagnostic: walk the shape table, compute each shape's ORDER-INDEPENDENT
-/// keyset (XOR of its property NameHashes), and compare distinct keysets to total shapes.
-/// bloat = shapes / distinctKeysets. >1 means ordering/conditional explosion (same keyset
-/// reached via different insertion orders => multiple shapes). Prints the breakdown.
-let measureShapeBloat () =
-    try
-        let shapeTableBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase)
-        let shapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
-        let shapeDescSize = int64 ShapeDescriptorSize
-        let shapeHeaderSize = int64 (Marshal.SizeOf<ShapeHeader>())
-        let propDescSize = int64 (Marshal.SizeOf<PropDescriptor>())
-        let nameHashOff = int64 (Marshal.OffsetOf<PropDescriptor>("NameHash"))
-        let maxPB = int64 Sizes.ShapePropsPerBlock
-        let all = System.Collections.Generic.HashSet<int64>()
-        let ge2 = System.Collections.Generic.HashSet<int64>()
-        let mutable shapesGe2 = 0L
-        let mutable idx = 0L
-        while idx < shapeCount do
-            let descAddr = shapeTableBase + idx * shapeDescSize
-            let propCount = int64 (Marshal.ReadInt32(nativeint descAddr))
-            if propCount >= 0L && propCount <= 4096L then
-                let mutable ks = 0L
-                let mutable blk = descAddr
-                let mutable bj = 0L
-                let mutable j = 0L
-                let mutable ok = true
-                while j < propCount && ok do
-                    if bj >= maxPB then
-                        let nextBlk = Marshal.ReadInt64(nativeint (blk + shapeHeaderSize + maxPB * propDescSize))
-                        if nextBlk = 0L then ok <- false else (blk <- nextBlk; bj <- 0L)
-                    else
-                        ks <- ks ^^^ Marshal.ReadInt64(nativeint (blk + shapeHeaderSize + bj * propDescSize + nameHashOff))
-                        bj <- bj + 1L
-                        j <- j + 1L
-                all.Add(ks) |> ignore
-                if propCount >= 2L then
-                    shapesGe2 <- shapesGe2 + 1L
-                    ge2.Add(ks) |> ignore
-            idx <- idx + 1L
-        let r (a: int64) (b: int) = if b = 0 then 0.0 else float a / float b
-        eprintfn "[shape-bloat] shapes=%d distinctKeysets=%d bloat=%.2f || propCount>=2: shapes=%d distinctKeysets=%d bloat=%.2f"
-            shapeCount all.Count (r shapeCount all.Count)
-            shapesGe2 ge2.Count (r shapesGe2 ge2.Count)
-    with ex -> eprintfn "[shape-bloat-ERROR] %s" ex.Message
 
 // ============================================================================
 // Compile-time helpers (F# code that runs during compilation, not runtime)
@@ -1881,65 +1614,6 @@ let createICSlowPathBuiltin (ctxAddr: int64) : Builtin =
                 protoResult
     @>
     defineBuiltin "ic_slow_get" quot.Raw
-
-/// Global read stub cache probe, called from the named-read IC word (via the
-/// proven emitRootedRawBuiltinCall path) before ic_slow_get. Returns the cached
-/// own-data value on a hit, or sentinel 7 (Reserved2 — never a live own-data value)
-/// on a miss, so the IC word branches on `== 7` exactly like the own-dyn-map probe.
-let createObjStubProbeBuiltin (ctxAddr: int64) : Builtin =
-    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
-    let stubBaseSlotAddr = globalReadStubCacheBaseSlotAddr
-    let stubMask = globalReadStubCacheMask
-    let stubEntrySize = globalReadStubCacheEntrySizeL
-    let quot = <@
-        fun (obj: int64) (propHash: int64) ->
-            let objTag = obj &&& 7L
-            if objTag <> 0L then 7L
-            else
-                let hb = load64i(ctxAddr + heapBaseOffset)
-                let mutable p = obj + hb
-                let mutable t = int64 (load32i p) &&& 0xFFL
-                while t = 7L do
-                    p <- int64 (load32i(p + 4L)) + hb
-                    t <- int64 (load32i p) &&& 0xFFL
-                if t <> 2L then 7L
-                else
-                    let shapeId = int64 (load32i(p + 4L))
-                    let idx = ((propHash ^^^ (propHash >>> 17) ^^^ (shapeId <<< 1) ^^^ (shapeId >>> 13)) &&& stubMask)
-                    let slot = (load64i stubBaseSlotAddr) + idx * stubEntrySize
-                    if load64i slot = shapeId && load64i (slot + 8L) = propHash && load32i (slot + 20L) = 0 then
-                        let byteOff = int64 (load32i(slot + 16L))
-                        let v = (int64 (load32i(int64 (load32i(p + 8L)) + hb + byteOff - 4L))) &&& 0xFFFFFFFFL
-                        if v <> 7L then v else 7L
-                    else 7L
-    @>
-    defineBuiltin "objStubProbe" quot.Raw
-
-/// Global read stub cache populate, called from the named-read IC word after
-/// ic_slow_get. If ic_slow_get left an own-data entry (ProtoValidity = 0) in
-/// per-site IC entry0, copy (entry0.shapeId, propHash) -> entry0.byteOffset into
-/// the global cache. Returns 0.
-let createObjStubStoreFromICBuiltin (_ctxAddr: int64) : Builtin =
-    let stubBaseSlotAddr = globalReadStubCacheBaseSlotAddr
-    let stubMask = globalReadStubCacheMask
-    let stubEntrySize = globalReadStubCacheEntrySizeL
-    let quot = <@
-        fun (propHash: int64) (icDataAddr: int64) ->
-            let entryCount = int64 (load32i icDataAddr)
-            let e0Shape = load64i(icDataAddr + 8L)
-            let e0Proto = int64 (load32i(icDataAddr + 20L))
-            if entryCount >= 1L && e0Proto = 0L && e0Shape <> 0L then
-                let byteOff = int64 (load32i(icDataAddr + 16L))
-                let idx = ((propHash ^^^ (propHash >>> 17) ^^^ (e0Shape <<< 1) ^^^ (e0Shape >>> 13)) &&& stubMask)
-                let slot = (load64i stubBaseSlotAddr) + idx * stubEntrySize
-                store64i slot e0Shape |> ignore
-                store64i (slot + 8L) propHash |> ignore
-                store32i (slot + 16L) (int32 byteOff) |> ignore
-                store32i (slot + 20L) 0 |> ignore
-                store32i (slot + 24L) 0 |> ignore
-            0L
-    @>
-    defineBuiltin "objStubStoreFromIC" quot.Raw
 
 /// Populate a BaselineV4 named IC slot after the semantic setter path has run.
 /// Only own, writable data properties are cacheable here; accessors, proxies,
@@ -3550,12 +3224,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let dirtyCardMaxOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMax"))
     let computedFlagAddr = computedKeyWriteFlagAddr
     let objSetPropCounterAddr = builtinPerfAddr 3
-    let setLengthCounterAddr = builtinPerfAddr 5
-    let setYtCounterAddr = builtinPerfAddr 7
-    let setSchedulerCounterAddr = builtinPerfAddr 9
-    let setInstanceCounterAddr = builtinPerfAddr 11
-    let setInitializedCounterAddr = builtinPerfAddr 13
-    let setNumericCounterAddr = builtinPerfAddr 15
     let perfEnabledAddr = builtinPerfEnabledAddr
     let objSetPropComputedCounterAddr = objSetPropComputedAddr
     let objSetPropNamedPreExistingCallsCounterAddr = objSetPropNamedPreExistingCallsAddr
@@ -3616,27 +3284,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
             if not isHeapStringKey then
                 obj_set_by_val obj nameStr value
             else
-            if perfEnabled then
-                let perfName = Str.open_ (int32 liveNameStr)
-                let perfLen = Str.length perfName
-                if perfLen = 6L && Str.get perfName 0L = 108L && Str.get perfName 1L = 101L && Str.get perfName 2L = 110L && Str.get perfName 3L = 103L && Str.get perfName 4L = 116L && Str.get perfName 5L = 104L then
-                    store64i setLengthCounterAddr (load64i setLengthCounterAddr + 1L) |> ignore
-                elif perfLen = 2L && Str.get perfName 0L = 121L && Str.get perfName 1L = 116L then
-                    store64i setYtCounterAddr (load64i setYtCounterAddr + 1L) |> ignore
-                elif perfLen = 9L && Str.get perfName 0L = 115L && Str.get perfName 1L = 99L && Str.get perfName 2L = 104L && Str.get perfName 3L = 101L && Str.get perfName 4L = 100L && Str.get perfName 5L = 117L && Str.get perfName 6L = 108L && Str.get perfName 7L = 101L && Str.get perfName 8L = 114L then
-                    store64i setSchedulerCounterAddr (load64i setSchedulerCounterAddr + 1L) |> ignore
-                elif perfLen = 8L && Str.get perfName 0L = 105L && Str.get perfName 1L = 110L && Str.get perfName 2L = 115L && Str.get perfName 3L = 116L && Str.get perfName 4L = 97L && Str.get perfName 5L = 110L && Str.get perfName 6L = 99L && Str.get perfName 7L = 101L then
-                    store64i setInstanceCounterAddr (load64i setInstanceCounterAddr + 1L) |> ignore
-                elif perfLen = 11L && Str.get perfName 0L = 105L && Str.get perfName 1L = 110L && Str.get perfName 2L = 105L && Str.get perfName 3L = 116L && Str.get perfName 4L = 105L && Str.get perfName 5L = 97L && Str.get perfName 6L = 108L && Str.get perfName 7L = 105L && Str.get perfName 8L = 122L && Str.get perfName 9L = 101L && Str.get perfName 10L = 100L then
-                    store64i setInitializedCounterAddr (load64i setInitializedCounterAddr + 1L) |> ignore
-                let mutable perfAllDigits = if perfLen > 0L then 1L else 0L
-                let mutable perfI = 0L
-                while perfI < perfLen && perfAllDigits = 1L do
-                    let ch = Str.get perfName perfI
-                    if ch < 48L || ch > 57L then perfAllDigits <- 0L
-                    perfI <- perfI + 1L
-                if perfAllDigits = 1L then
-                    store64i setNumericCounterAddr (load64i setNumericCounterAddr + 1L) |> ignore
             // Accessor/proxy dispatch scratch is per-operation state.
             // Start clean so a later sentinel can only observe data written
             // by this exact property set.
@@ -6832,17 +6479,6 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
     let dynMapSetInsertCounterAddr = dynMapSetInsertAddr
     let dynMapSetGrowCounterAddr = dynMapSetGrowAddr
     let dynMapSetProbesCounterAddr = dynMapSetProbesAddr
-    let clKeysetSetBase = dynKeysetSetAddr
-    let clKeyUnivSetBase = dynKeyUnivSetAddr
-    let clSetMask = dynClusterSetMask
-    let clDistinctKeysetsCtr = dynDistinctKeysetsAddr
-    let clDistinctKeysCtr = dynDistinctKeysAddr
-    let clKeySampleBase = dynKeySampleAddr
-    let insLen2Ctr = dynInsLen2Addr
-    let insLen4Ctr = dynInsLen4Addr
-    let insLen8Ctr = dynInsLen8Addr
-    let insLen16Ctr = dynInsLen16Addr
-    let insLen17Ctr = dynInsLen17Addr
     let insertShapeCountAddr = dynInsertShapeCountAddr
     // Dyn-map aux array (JsDynMapHeader.Reserved1). Property ORDER lives here:
     //   [i]         i < cap : Smi(flags:7 | shapeCountAtInsert << 7), 0 = defaults
@@ -7105,58 +6741,6 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                     if perfEnabled then
                         store64i dynMapSetInsertCounterAddr (load64i dynMapSetInsertCounterAddr + 1L) |> ignore
                         store64i dynMapSetProbesCounterAddr (load64i dynMapSetProbesCounterAddr + probeCount) |> ignore
-                        // Insert-traffic key-length histogram (n = key length): short keys
-                        // are YT-minified app/component props, long keys are framework/config.
-                        if n <= 2L then store64i insLen2Ctr (load64i insLen2Ctr + 1L) |> ignore
-                        elif n <= 4L then store64i insLen4Ctr (load64i insLen4Ctr + 1L) |> ignore
-                        elif n <= 8L then store64i insLen8Ctr (load64i insLen8Ctr + 1L) |> ignore
-                        elif n <= 16L then store64i insLen16Ctr (load64i insLen16Ctr + 1L) |> ignore
-                        else store64i insLen17Ctr (load64i insLen17Ctr + 1L) |> ignore
-                        // Traffic-weighted key sample: every 640th insert (not per-distinct),
-                        // so populations appear in proportion to write volume.
-                        let insN = load64i dynMapSetInsertCounterAddr
-                        let scT = load64i clKeySampleBase
-                        if scT < 256L && (insN % 640L) = 0L then
-                            store64i (clKeySampleBase + 8L + scT * 8L) nameCur |> ignore
-                            store64i clKeySampleBase (scT + 1L) |> ignore
-                        // Clustering: distinct key-name universe (insert this key's hash).
-                        let kuKey = if h = 0L then 1L else h
-                        let mutable kuIdx = kuKey &&& clSetMask
-                        let mutable kuProbing = 1L
-                        while kuProbing = 1L do
-                            let sv = load64i (clKeyUnivSetBase + kuIdx * 8L)
-                            if sv = 0L then
-                                store64i (clKeyUnivSetBase + kuIdx * 8L) kuKey |> ignore
-                                store64i clDistinctKeysCtr (load64i clDistinctKeysCtr + 1L) |> ignore
-                                kuProbing <- 0L
-                            elif sv = kuKey then
-                                kuProbing <- 0L
-                            else
-                                kuIdx <- (kuIdx + 1L) &&& clSetMask
-                        // Clustering: distinct order-independent keysets. XOR the key refs
-                        // of all slots (empty=0 is a no-op). Order-independent signature of
-                        // the keyset; refs are mostly canonical (interned) so same-class maps
-                        // collide. Skip huge maps (>256 cap): genuine maps, not class-like.
-                        if cap <= 256L then
-                            let clEntries = tailArr<JsArrayHeader, JsDynMapEntry> (ptr<JsArrayHeader> bucketsAbs) cap
-                            let mutable ksH = 0L
-                            let mutable ci = 0L
-                            while ci < cap do
-                                ksH <- ksH ^^^ (int64 (((clEntries .@. ci) .*-> fun e -> e.Key) |> deref))
-                                ci <- ci + 1L
-                            let ksKey = if ksH = 0L then 1L else ksH
-                            let mutable ksIdx = ksKey &&& clSetMask
-                            let mutable ksProbing = 1L
-                            while ksProbing = 1L do
-                                let sv2 = load64i (clKeysetSetBase + ksIdx * 8L)
-                                if sv2 = 0L then
-                                    store64i (clKeysetSetBase + ksIdx * 8L) ksKey |> ignore
-                                    store64i clDistinctKeysetsCtr (load64i clDistinctKeysetsCtr + 1L) |> ignore
-                                    ksProbing <- 0L
-                                elif sv2 = ksKey then
-                                    ksProbing <- 0L
-                                else
-                                    ksIdx <- (ksIdx + 1L) &&& clSetMask
                     vCur
     @>
     defineBuiltin "objDictInsert" quot.Raw
@@ -7189,11 +6773,6 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
     let dynMapGetNameHashCounterAddr = dynMapGetNameHashAddr
     let dynMapGetStringHashCounterAddr = dynMapGetStringHashAddr
     let dynMapGetStringEqCounterAddr = dynMapGetStringEqAddr
-    let grRefCacheBase = getRefCacheAddr
-    let grContentCacheBase = getContentCacheAddr
-    let grMask = dynClusterSetMask
-    let grRefRepeatCtr = dynGetKeyRefRepeatAddr
-    let grContentRepeatCtr = dynGetKeyContentRepeatAddr
     let quot = <@
         fun (obj: int64) (nameStr: int64) ->
             let perfEnabled = load64i perfEnabledAddr <> 0L
@@ -7268,20 +6847,6 @@ let createObjDynMapGetBuiltin (ctxAddr: int64) : Builtin =
                             while hi < n do
                                 h <- (h ^^^ (Str.get s hi)) * 0x100000001b3L
                                 hi <- hi + 1L
-                            // Reuse measurement (non-canonical gets only): does the same key
-                            // OBJECT recur (ref cache) vs same CONTENT via fresh objects
-                            // (content cache). Recency caches — last value wins, no fill/hang.
-                            if perfEnabled then
-                                let rSlot = grRefCacheBase + (nameStr &&& grMask) * 8L
-                                if load64i rSlot = nameStr then
-                                    store64i grRefRepeatCtr (load64i grRefRepeatCtr + 1L) |> ignore
-                                else
-                                    store64i rSlot nameStr |> ignore
-                                let cSlot = grContentCacheBase + (h &&& grMask) * 8L
-                                if load64i cSlot = h then
-                                    store64i grContentRepeatCtr (load64i grContentRepeatCtr + 1L) |> ignore
-                                else
-                                    store64i cSlot h |> ignore
                         let mask = cap - 1L
                         let mutable idx = h &&& mask
                         let mutable result = 3L
@@ -8362,32 +7927,7 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
     let maxTransitionsL3 = 0L
     let maxPropsForTransCacheL3 = -1L
     let objGetByNameCounterAddr = builtinPerfAddr 1
-    let getLengthCounterAddr = builtinPerfAddr 4
-    let getYtCounterAddr = builtinPerfAddr 6
-    let getSchedulerCounterAddr = builtinPerfAddr 8
-    let getInstanceCounterAddr = builtinPerfAddr 10
-    let getInitializedCounterAddr = builtinPerfAddr 12
-    let getNumericCounterAddr = builtinPerfAddr 14
     let getReflectCounterAddr = builtinPerfAddr 16
-    let getConstructCounterAddr = builtinPerfAddr 17
-    let getPrototypeCounterAddr = builtinPerfAddr 18
-    let getCallCounterAddr = builtinPerfAddr 19
-    let getApplyCounterAddr = builtinPerfAddr 20
-    let getSetPrototypeOfCounterAddr = builtinPerfAddr 21
-    let getCreateCounterAddr = builtinPerfAddr 22
-    let getDefinePropertyCounterAddr = builtinPerfAddr 23
-    let getDefinePropertiesCounterAddr = builtinPerfAddr 24
-    let getAssignCounterAddr = builtinPerfAddr 25
-    let getNextCounterAddr = builtinPerfAddr 26
-    let getValueCounterAddr = builtinPerfAddr 27
-    let hotName0BitsAddr = builtinPerfAddr 28
-    let hotName0CountAddr = builtinPerfAddr 29
-    let hotName1BitsAddr = builtinPerfAddr 30
-    let hotName1CountAddr = builtinPerfAddr 31
-    let hotName2BitsAddr = builtinPerfAddr 32
-    let hotName2CountAddr = builtinPerfAddr 33
-    let hotName3BitsAddr = builtinPerfAddr 34
-    let hotName3CountAddr = builtinPerfAddr 35
     let perfEnabledAddr = builtinPerfEnabledAddr
 
     let quot = <@
@@ -8405,91 +7945,8 @@ let createObjGetByNameBuiltin (ctxAddr: int64) : Builtin =
                     nameTag <- int64 (load32i nameAbs) &&& 0xFFL
             if perfEnabled then
                 let perfName = Str.open_ (int32 liveNameStr)
-                let perfLen = Str.length perfName
-                if perfLen = 6L && Str.get perfName 0L = 108L && Str.get perfName 1L = 101L && Str.get perfName 2L = 110L && Str.get perfName 3L = 103L && Str.get perfName 4L = 116L && Str.get perfName 5L = 104L then
-                    store64i getLengthCounterAddr (load64i getLengthCounterAddr + 1L) |> ignore
-                elif perfLen = 7L && Str.get perfName 0L = 82L && Str.get perfName 1L = 101L && Str.get perfName 2L = 102L && Str.get perfName 3L = 108L && Str.get perfName 4L = 101L && Str.get perfName 5L = 99L && Str.get perfName 6L = 116L then
+                if Str.length perfName = 7L && Str.get perfName 0L = 82L && Str.get perfName 1L = 101L && Str.get perfName 2L = 102L && Str.get perfName 3L = 108L && Str.get perfName 4L = 101L && Str.get perfName 5L = 99L && Str.get perfName 6L = 116L then
                     store64i getReflectCounterAddr (load64i getReflectCounterAddr + 1L) |> ignore
-                elif perfLen = 9L && Str.get perfName 0L = 99L && Str.get perfName 1L = 111L && Str.get perfName 2L = 110L && Str.get perfName 3L = 115L && Str.get perfName 4L = 116L && Str.get perfName 5L = 114L && Str.get perfName 6L = 117L && Str.get perfName 7L = 99L && Str.get perfName 8L = 116L then
-                    store64i getConstructCounterAddr (load64i getConstructCounterAddr + 1L) |> ignore
-                elif perfLen = 9L && Str.get perfName 0L = 112L && Str.get perfName 1L = 114L && Str.get perfName 2L = 111L && Str.get perfName 3L = 116L && Str.get perfName 4L = 111L && Str.get perfName 5L = 116L && Str.get perfName 6L = 121L && Str.get perfName 7L = 112L && Str.get perfName 8L = 101L then
-                    store64i getPrototypeCounterAddr (load64i getPrototypeCounterAddr + 1L) |> ignore
-                elif perfLen = 4L && Str.get perfName 0L = 99L && Str.get perfName 1L = 97L && Str.get perfName 2L = 108L && Str.get perfName 3L = 108L then
-                    store64i getCallCounterAddr (load64i getCallCounterAddr + 1L) |> ignore
-                elif perfLen = 5L && Str.get perfName 0L = 97L && Str.get perfName 1L = 112L && Str.get perfName 2L = 112L && Str.get perfName 3L = 108L && Str.get perfName 4L = 121L then
-                    store64i getApplyCounterAddr (load64i getApplyCounterAddr + 1L) |> ignore
-                elif perfLen = 14L && Str.get perfName 0L = 115L && Str.get perfName 1L = 101L && Str.get perfName 2L = 116L && Str.get perfName 3L = 80L && Str.get perfName 4L = 114L && Str.get perfName 5L = 111L && Str.get perfName 6L = 116L && Str.get perfName 7L = 111L && Str.get perfName 8L = 116L && Str.get perfName 9L = 121L && Str.get perfName 10L = 112L && Str.get perfName 11L = 101L && Str.get perfName 12L = 79L && Str.get perfName 13L = 102L then
-                    store64i getSetPrototypeOfCounterAddr (load64i getSetPrototypeOfCounterAddr + 1L) |> ignore
-                elif perfLen = 6L && Str.get perfName 0L = 99L && Str.get perfName 1L = 114L && Str.get perfName 2L = 101L && Str.get perfName 3L = 97L && Str.get perfName 4L = 116L && Str.get perfName 5L = 101L then
-                    store64i getCreateCounterAddr (load64i getCreateCounterAddr + 1L) |> ignore
-                elif perfLen = 14L && Str.get perfName 0L = 100L && Str.get perfName 1L = 101L && Str.get perfName 2L = 102L && Str.get perfName 3L = 105L && Str.get perfName 4L = 110L && Str.get perfName 5L = 101L && Str.get perfName 6L = 80L && Str.get perfName 7L = 114L && Str.get perfName 8L = 111L && Str.get perfName 9L = 112L && Str.get perfName 10L = 101L && Str.get perfName 11L = 114L && Str.get perfName 12L = 116L && Str.get perfName 13L = 121L then
-                    store64i getDefinePropertyCounterAddr (load64i getDefinePropertyCounterAddr + 1L) |> ignore
-                elif perfLen = 16L && Str.get perfName 0L = 100L && Str.get perfName 1L = 101L && Str.get perfName 2L = 102L && Str.get perfName 3L = 105L && Str.get perfName 4L = 110L && Str.get perfName 5L = 101L && Str.get perfName 6L = 80L && Str.get perfName 7L = 114L && Str.get perfName 8L = 111L && Str.get perfName 9L = 112L && Str.get perfName 10L = 101L && Str.get perfName 11L = 114L && Str.get perfName 12L = 116L && Str.get perfName 13L = 105L && Str.get perfName 14L = 101L && Str.get perfName 15L = 115L then
-                    store64i getDefinePropertiesCounterAddr (load64i getDefinePropertiesCounterAddr + 1L) |> ignore
-                elif perfLen = 6L && Str.get perfName 0L = 97L && Str.get perfName 1L = 115L && Str.get perfName 2L = 115L && Str.get perfName 3L = 105L && Str.get perfName 4L = 103L && Str.get perfName 5L = 110L then
-                    store64i getAssignCounterAddr (load64i getAssignCounterAddr + 1L) |> ignore
-                elif perfLen = 4L && Str.get perfName 0L = 110L && Str.get perfName 1L = 101L && Str.get perfName 2L = 120L && Str.get perfName 3L = 116L then
-                    store64i getNextCounterAddr (load64i getNextCounterAddr + 1L) |> ignore
-                elif perfLen = 5L && Str.get perfName 0L = 118L && Str.get perfName 1L = 97L && Str.get perfName 2L = 108L && Str.get perfName 3L = 117L && Str.get perfName 4L = 101L then
-                    store64i getValueCounterAddr (load64i getValueCounterAddr + 1L) |> ignore
-                elif perfLen = 2L && Str.get perfName 0L = 121L && Str.get perfName 1L = 116L then
-                    store64i getYtCounterAddr (load64i getYtCounterAddr + 1L) |> ignore
-                elif perfLen = 9L && Str.get perfName 0L = 115L && Str.get perfName 1L = 99L && Str.get perfName 2L = 104L && Str.get perfName 3L = 101L && Str.get perfName 4L = 100L && Str.get perfName 5L = 117L && Str.get perfName 6L = 108L && Str.get perfName 7L = 101L && Str.get perfName 8L = 114L then
-                    store64i getSchedulerCounterAddr (load64i getSchedulerCounterAddr + 1L) |> ignore
-                elif perfLen = 8L && Str.get perfName 0L = 105L && Str.get perfName 1L = 110L && Str.get perfName 2L = 115L && Str.get perfName 3L = 116L && Str.get perfName 4L = 97L && Str.get perfName 5L = 110L && Str.get perfName 6L = 99L && Str.get perfName 7L = 101L then
-                    store64i getInstanceCounterAddr (load64i getInstanceCounterAddr + 1L) |> ignore
-                elif perfLen = 11L && Str.get perfName 0L = 105L && Str.get perfName 1L = 110L && Str.get perfName 2L = 105L && Str.get perfName 3L = 116L && Str.get perfName 4L = 105L && Str.get perfName 5L = 97L && Str.get perfName 6L = 108L && Str.get perfName 7L = 105L && Str.get perfName 8L = 122L && Str.get perfName 9L = 101L && Str.get perfName 10L = 100L then
-                    store64i getInitializedCounterAddr (load64i getInitializedCounterAddr + 1L) |> ignore
-                let mutable perfAllDigits = if perfLen > 0L then 1L else 0L
-                let mutable perfI = 0L
-                while perfI < perfLen && perfAllDigits = 1L do
-                    let ch = Str.get perfName perfI
-                    if ch < 48L || ch > 57L then perfAllDigits <- 0L
-                    perfI <- perfI + 1L
-                if perfAllDigits = 1L then
-                    store64i getNumericCounterAddr (load64i getNumericCounterAddr + 1L) |> ignore
-                let hot0 = load64i hotName0BitsAddr
-                let hot0c = load64i hotName0CountAddr
-                let hot1 = load64i hotName1BitsAddr
-                let hot1c = load64i hotName1CountAddr
-                let hot2 = load64i hotName2BitsAddr
-                let hot2c = load64i hotName2CountAddr
-                let hot3 = load64i hotName3BitsAddr
-                let hot3c = load64i hotName3CountAddr
-                if hot0 = liveNameStr then
-                    store64i hotName0CountAddr (hot0c + 1L) |> ignore
-                elif hot1 = liveNameStr then
-                    store64i hotName1CountAddr (hot1c + 1L) |> ignore
-                elif hot2 = liveNameStr then
-                    store64i hotName2CountAddr (hot2c + 1L) |> ignore
-                elif hot3 = liveNameStr then
-                    store64i hotName3CountAddr (hot3c + 1L) |> ignore
-                elif hot0c = 0L then
-                    store64i hotName0BitsAddr liveNameStr |> ignore
-                    store64i hotName0CountAddr 1L |> ignore
-                elif hot1c = 0L then
-                    store64i hotName1BitsAddr liveNameStr |> ignore
-                    store64i hotName1CountAddr 1L |> ignore
-                elif hot2c = 0L then
-                    store64i hotName2BitsAddr liveNameStr |> ignore
-                    store64i hotName2CountAddr 1L |> ignore
-                elif hot3c = 0L then
-                    store64i hotName3BitsAddr liveNameStr |> ignore
-                    store64i hotName3CountAddr 1L |> ignore
-                else
-                    let dec c = if c > 0L then c - 1L else 0L
-                    let next0 = dec hot0c
-                    let next1 = dec hot1c
-                    let next2 = dec hot2c
-                    let next3 = dec hot3c
-                    store64i hotName0CountAddr next0 |> ignore
-                    store64i hotName1CountAddr next1 |> ignore
-                    store64i hotName2CountAddr next2 |> ignore
-                    store64i hotName3CountAddr next3 |> ignore
-                    if next0 = 0L then store64i hotName0BitsAddr 0L |> ignore
-                    if next1 = 0L then store64i hotName1BitsAddr 0L |> ignore
-                    if next2 = 0L then store64i hotName2BitsAddr 0L |> ignore
-                    if next3 = 0L then store64i hotName3BitsAddr 0L |> ignore
             // Accessor/proxy dispatch scratch is per-operation state.
             // Start clean so any accessor sentinel returned from this lookup
             // always pairs with live getter/proxy context from this exact get.
@@ -12365,18 +11822,6 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
     let maxPB = int64 MaxPropsPerBlock
     let shapeAllocPropFlagsCounterAddr = shapeAllocPropFlagsAddr
     let perfEnabledAddr = builtinPerfEnabledAddr
-    let flagHotName0BitsCounterAddr = flagHotName0BitsAddr
-    let flagHotName0CountCounterAddr = flagHotName0CountAddr
-    let flagHotName1BitsCounterAddr = flagHotName1BitsAddr
-    let flagHotName1CountCounterAddr = flagHotName1CountAddr
-    let flagHotName2BitsCounterAddr = flagHotName2BitsAddr
-    let flagHotName2CountCounterAddr = flagHotName2CountAddr
-    let flagHotName3BitsCounterAddr = flagHotName3BitsAddr
-    let flagHotName3CountCounterAddr = flagHotName3CountAddr
-    let flagHotName0FtIdxCounterAddr = flagHotName0FtIdxAddr
-    let flagHotName1FtIdxCounterAddr = flagHotName1FtIdxAddr
-    let flagHotName2FtIdxCounterAddr = flagHotName2FtIdxAddr
-    let flagHotName3FtIdxCounterAddr = flagHotName3FtIdxAddr
 
     let quot = <@
         fun (obj: int64) (nameStr: int64) (flags: int64) ->
@@ -12492,58 +11937,6 @@ let createObjSetPropFlagsBuiltin (ctxAddr: int64) : Builtin =
                 // Flags are shape-level metadata, so mutating in-place contaminates
                 // other objects sharing the same shape.
                 let cloneBlockCount = 1L + ((curPropCount - 1L) / maxPB)
-                if load64i perfEnabledAddr <> 0L then
-                    let currentFtIdx = load64i (ctxAddr + currentBaselineFtIdxOffset)
-                    let hot0 = load64i flagHotName0BitsCounterAddr
-                    let hot0c = load64i flagHotName0CountCounterAddr
-                    let hot1 = load64i flagHotName1BitsCounterAddr
-                    let hot1c = load64i flagHotName1CountCounterAddr
-                    let hot2 = load64i flagHotName2BitsCounterAddr
-                    let hot2c = load64i flagHotName2CountCounterAddr
-                    let hot3 = load64i flagHotName3BitsCounterAddr
-                    let hot3c = load64i flagHotName3CountCounterAddr
-                    if hot0 = liveNameStr then
-                        store64i flagHotName0CountCounterAddr (hot0c + cloneBlockCount) |> ignore
-                        store64i flagHotName0FtIdxCounterAddr currentFtIdx |> ignore
-                    elif hot1 = liveNameStr then
-                        store64i flagHotName1CountCounterAddr (hot1c + cloneBlockCount) |> ignore
-                        store64i flagHotName1FtIdxCounterAddr currentFtIdx |> ignore
-                    elif hot2 = liveNameStr then
-                        store64i flagHotName2CountCounterAddr (hot2c + cloneBlockCount) |> ignore
-                        store64i flagHotName2FtIdxCounterAddr currentFtIdx |> ignore
-                    elif hot3 = liveNameStr then
-                        store64i flagHotName3CountCounterAddr (hot3c + cloneBlockCount) |> ignore
-                        store64i flagHotName3FtIdxCounterAddr currentFtIdx |> ignore
-                    elif hot0c = 0L then
-                        store64i flagHotName0BitsCounterAddr liveNameStr |> ignore
-                        store64i flagHotName0CountCounterAddr cloneBlockCount |> ignore
-                        store64i flagHotName0FtIdxCounterAddr currentFtIdx |> ignore
-                    elif hot1c = 0L then
-                        store64i flagHotName1BitsCounterAddr liveNameStr |> ignore
-                        store64i flagHotName1CountCounterAddr cloneBlockCount |> ignore
-                        store64i flagHotName1FtIdxCounterAddr currentFtIdx |> ignore
-                    elif hot2c = 0L then
-                        store64i flagHotName2BitsCounterAddr liveNameStr |> ignore
-                        store64i flagHotName2CountCounterAddr cloneBlockCount |> ignore
-                        store64i flagHotName2FtIdxCounterAddr currentFtIdx |> ignore
-                    elif hot3c = 0L then
-                        store64i flagHotName3BitsCounterAddr liveNameStr |> ignore
-                        store64i flagHotName3CountCounterAddr cloneBlockCount |> ignore
-                        store64i flagHotName3FtIdxCounterAddr currentFtIdx |> ignore
-                    else
-                        let dec c = if c > cloneBlockCount then c - cloneBlockCount else 0L
-                        let next0 = dec hot0c
-                        let next1 = dec hot1c
-                        let next2 = dec hot2c
-                        let next3 = dec hot3c
-                        store64i flagHotName0CountCounterAddr next0 |> ignore
-                        store64i flagHotName1CountCounterAddr next1 |> ignore
-                        store64i flagHotName2CountCounterAddr next2 |> ignore
-                        store64i flagHotName3CountCounterAddr next3 |> ignore
-                        if next0 = 0L then store64i flagHotName0BitsCounterAddr 0L |> ignore
-                        if next1 = 0L then store64i flagHotName1BitsCounterAddr 0L |> ignore
-                        if next2 = 0L then store64i flagHotName2BitsCounterAddr 0L |> ignore
-                        if next3 = 0L then store64i flagHotName3BitsCounterAddr 0L |> ignore
                 let newShapeCounter = load64i(ctxAddr + shapeCountOffset)
                 store64i(ctxAddr + shapeCountOffset) (newShapeCounter + 1L) |> ignore
                 store64i shapeAllocPropFlagsCounterAddr (load64i shapeAllocPropFlagsCounterAddr + 1L) |> ignore

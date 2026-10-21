@@ -395,11 +395,8 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.
 /// The clone gets fresh heap/shape bytes; compiled builtins and trampolines remain shared.
 let private cloneRuntimeImage () =
-    // Always drop the global read stub cache on a world reset: shape ids and
-    // validity-cell indices are reused afterwards, and the slow-init (None) path
-    // below skips invalidateAllICSlots, so clearing here covers every reset.
-    Js.Runtime.Builtins.clearGlobalReadStubCache()
-    // Same for the array-iteration pristine check's (shapeId, slot) inline cache.
+    // Shape ids are reused after a world reset: drop the array-iteration
+    // pristine check's (shapeId, slot) inline cache.
     Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
     match runtimeImage with
     | None -> () // Runtime image is created by ensureJitInitialized.
@@ -571,10 +568,6 @@ let resetEngineForTesting () =
     // Shape ids restart with the fresh ShapeRegistry: drop the array-iteration
     // pristine check's (shapeId, slot) inline cache.
     Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
-    // The global read stub cache keys on (shapeId, validity-cell idx); a fresh
-    // ShapeRegistry below restarts shape ids from scratch, so stale entries must
-    // be dropped or they alias the next world's shapes.
-    Js.Runtime.Builtins.clearGlobalReadStubCache()
     Js.Compile.Compile.resetLazyCompilationForTesting()
     Js.Compile.Compile.resetProcessLocalRuntimeAdaptersForTesting()
     Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
@@ -1017,9 +1010,6 @@ let private describeTypeErrorPropertyHash (propHash: int64) =
         | Some name -> name
         | None -> sprintf "hash=0x%X" (uint64 propHash)
 
-/// Public decoder for diagnostics (e.g. perf counter hot-name dumps in the browse path).
-let valueBitsToStringPublic (bits: int64) = valueBitsToString bits
-
 let private describeJsExceptionBits (bits: int64) =
     let jit = ensureJitInitialized()
     let thunk = getProgramExceptionStringThunk jit
@@ -1228,8 +1218,8 @@ let private runBits (code: string) : int64 =
     if countBuiltins then
         let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
         let shapeCountAfter = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
-        eprintfn "[builtin-counters] icSlowGet=%d objGetByName=%d objGetPropFlags=%d objSetProp=%d objSetPropComputed=%d getLength=%d shapeDelta=%d"
-            c.IcSlowGet c.ObjGetByName c.ObjGetPropFlags c.ObjSetProp c.ObjSetPropComputed c.GetLength (shapeCountAfter - shapeCountBefore)
+        eprintfn "[builtin-counters] icSlowGet=%d objGetByName=%d objGetPropFlags=%d objSetProp=%d objSetPropComputed=%d shapeDelta=%d"
+            c.IcSlowGet c.ObjGetByName c.ObjGetPropFlags c.ObjSetProp c.ObjSetPropComputed (shapeCountAfter - shapeCountBefore)
         eprintfn "[lookup-breakdown] icOwnShape=%d icOwnDyn=%d icProtoShape=%d icProtoDyn=%d icAccessor=%d icMissing=%d icNonOrd=%d dynGet=%d dynGetWithMap=%d dynGetNoMap=%d dynGetHit=%d dynGetProbes=%d dynSet=%d dynSetCreated=%d dynSetUpdate=%d dynSetInsert=%d dynSetGrow=%d dynSetProbes=%d"
             c.IcSlowOwnShapeHit c.IcSlowOwnDynHit c.IcSlowProtoShapeHit c.IcSlowProtoDynHit c.IcSlowAccessorHit c.IcSlowMissing c.IcSlowNonOrdinary
             c.DynMapGet c.DynMapGetWithMap c.DynMapGetNoMap c.DynMapGetHit c.DynMapGetProbes
@@ -1253,12 +1243,6 @@ let private runBits (code: string) : int64 =
             c.JsInSmiKey c.JsInStringKey c.JsInSymbolKey c.JsInOtherKey
         eprintfn "[shape-origins] builtin=%d catchup=%d named=%d namedOverflow=%d companion=%d companionOverflow=%d fnPrototype=%d propFlags=%d defineFlags=%d preventExt=%d"
             c.ShapeAllocBuiltin c.ShapeAllocCatchup c.ShapeAllocNamedNew c.ShapeAllocNamedOverflow c.ShapeAllocCompanionNew c.ShapeAllocCompanionOverflow c.ShapeAllocFunctionPrototype c.ShapeAllocPropFlags c.ShapeAllocDefinePropertyFlags c.ShapeAllocPreventExtensions
-        let decode bits = if bits = 0L then "<none>" else try valueBitsToString bits with _ -> sprintf "0x%X" bits
-        eprintfn "[obj-get-by-name hot names] 0:%s=%d 1:%s=%d 2:%s=%d 3:%s=%d"
-            (decode c.HotName0Bits) c.HotName0Count
-            (decode c.HotName1Bits) c.HotName1Count
-            (decode c.HotName2Bits) c.HotName2Count
-            (decode c.HotName3Bits) c.HotName3Count
     (Js.Runtime.Roots.readTemporaryRoots resultRoot 1).[0]
     finally
         Js.Runtime.Roots.popTemporaryRoots resultRoot))

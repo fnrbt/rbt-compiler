@@ -114,9 +114,6 @@ type JsTabContext(heapSize: int) =
             Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) checkpointAllocPtr
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount) checkpointShapeCount
             shapeRegistry.ResetCounter(checkpointShapeCount)
-            // Shape ids and validity-cell indices above the checkpoint are reused
-            // after this reset, so the global read stub cache must be emptied.
-            Js.Runtime.Builtins.clearGlobalReadStubCache()
             Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
             Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.NextValidityCell) checkpointValidityCell
             Js.Runtime.Context.initNativeHiddenShapeTable()
