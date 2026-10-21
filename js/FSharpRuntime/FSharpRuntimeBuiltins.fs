@@ -293,6 +293,59 @@ let private defineAll () =
             Str.finish newStr
     @>
 
+    // String.Replace(old, new): EVERY non-overlapping occurrence, left to right (the JS
+    // `replace` this name used to alias replaces the first only). An empty `old` would throw in
+    // .NET; the front-end passes strings only, and an empty one returns the string unchanged.
+    // Str.create can collect, so all three strings are reopened after it.
+    define "fsharp_string_replace" <@ fun (str: Val) (search: Val) (replacement: Val) ->
+        let s0 = Str.open_ str
+        let sr0 = Str.open_ search
+        let len = Str.length s0
+        let searchLen = Str.length sr0
+        let replLen = Str.length (Str.open_ replacement)
+        // Pass 1 counts the occurrences, pass 2 copies; both scan left to right and skip past a
+        // match, so they see the same occurrences. (Explicit loops: Str.find's temporaries are
+        // not fresh per use.)
+        let mutable count = 0L
+        let mutable pos = 0L
+        if searchLen > 0L then
+            while pos + searchLen <= len do
+                let mutable k = 0L
+                while k < searchLen && Str.get s0 (pos + k) = Str.get sr0 k do
+                    k <- k + 1L
+                if k = searchLen then
+                    count <- count + 1L
+                    pos <- pos + searchLen
+                else
+                    pos <- pos + 1L
+        if count = 0L then
+            str
+        else
+            let newStr = Str.create (len + count * (replLen - searchLen))
+            let s = Str.open_ str
+            let sr = Str.open_ search
+            let r = Str.open_ replacement
+            let mutable src = 0L
+            let mutable out = 0L
+            while src < len do
+                let mutable k = 0L
+                if src + searchLen <= len then
+                    while k < searchLen && Str.get s (src + k) = Str.get sr k do
+                        k <- k + 1L
+                if src + searchLen <= len && k = searchLen then
+                    let mutable m = 0L
+                    while m < replLen do
+                        Str.set newStr (out + m) (Str.get r m)
+                        m <- m + 1L
+                    out <- out + replLen
+                    src <- src + searchLen
+                else
+                    Str.set newStr out (Str.get s src)
+                    out <- out + 1L
+                    src <- src + 1L
+            Str.finish newStr
+    @>
+
     define "fsharp_int64_to_string" <@ fun (num: int64) ->
         let isNeg = num < 0L
         let mutable digitCount = 0L
@@ -1378,7 +1431,6 @@ let private registerAliases () =
     registerAlias "fsharp_string_trim" "method_str_trim"
     registerAlias "fsharp_string_trim_start" "method_str_trimStart"
     registerAlias "fsharp_string_trim_end" "method_str_trimEnd"
-    registerAlias "fsharp_string_replace" "method_str_replace"
     registerAlias "fsharp_string_split_parts" "method_str_split"
     registerAlias "fsharp_string_split_parts_remove_empty" "method_str_split_remove_empty"
     registerAlias "fsharp_resize_array_len_smi" "arr_len_smi"
