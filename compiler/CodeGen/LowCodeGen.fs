@@ -2686,6 +2686,222 @@ let private leaveJsOpSlowPathRootFrame (mapOpt: GcStackMap option) : S =
             yield reloadRootHomes map
         ]
 
+// ---------------------------------------------------------------------------
+// The slow-path frame of a JS operator (and of the IC accessor call)
+//
+// A slow path of a JS operator calls into the runtime - to_primitive_*, a user
+// valueOf / toString through fn_apply, the operator's builtin, a getter - and
+// every one of those calls can collect. One frame makes all of them GC-safe, the
+// same way for every operator (arithmetic, relational, loose equality, negate)
+// and for the getter / proxy-trap call of an inline-cache read:
+//  - the function's live roots (jsOpSlowPathRootFrame, built by the LetPrim of
+//    the operator; for an IC read its own root frame) go to their homes before
+//    and are reloaded from them after;
+//  - the allocatable registers are pushed (raw words: whatever in them is a live
+//    reference is in the function's root frame);
+//  - the operands - original, or converted so far - are in a counted root frame
+//    `[rsp] prev  [rsp+8] n  [rsp+16+8i] operand i`, linked into the context's
+//    root-frame chain; code reads them from their slots after every call
+//    (loadJsOpSlot) and never carries one across a call in a register.
+// Stack parity: the words pushed after the function frame (registers, pad,
+// counted frame) are even, and callInJsOpFrame pads a call with an odd number
+// of stack arguments.
+// ---------------------------------------------------------------------------
+let private jsOpSlotOffset (i: int) = 16 + 8 * i
+
+let private loadJsOpSlot (reg: Reg) (i: int) : S = Instr(movRegMemDisp32 reg Reg.RSP (jsOpSlotOffset i))
+
+let private storeJsOpSlot (i: int) (reg: Reg) : S = Instr(movMemDisp32Reg Reg.RSP (jsOpSlotOffset i) reg)
+
+let private jsOpFramePad (pushedBefore: int) (operandCount: int) = (pushedBefore + 2 + operandCount) % 2
+
+/// Push the counted root frame; `operandPushes` push one word each, operand 0
+/// first in the list (they are emitted last-first, so operand 0 is at rsp+16).
+/// May clobber RDX after the operands are pushed.
+let private pushJsOperandFrame (pushedBefore: int) (operandPushes: S list) : S =
+    seqList [
+        if jsOpFramePad pushedBefore operandPushes.Length = 1 then yield pushStackAlignPad
+        yield! List.rev operandPushes
+        yield pushImm64Best (int64 operandPushes.Length)
+        yield loadContextField Reg.RDX Context.GcRootSpillBase
+        yield Instr(X64.push Reg.RDX)
+        yield Instr(X64.movRegReg Reg.RDX Reg.RSP)
+        yield storeContextField Context.GcRootSpillBase Reg.RDX
+    ]
+
+let private pushRegOperands (regs: Reg list) : S list = regs |> List.map (fun r -> Instr(X64.push r))
+
+/// Unlink and drop the counted root frame. Clobbers RDX only.
+let private popJsOperandFrame (pushedBefore: int) (operandCount: int) : S =
+    seqList [
+        Instr(movRegMem Reg.RDX Reg.RSP)
+        storeContextField Context.GcRootSpillBase Reg.RDX
+        Instr(X64.addImmBest Reg.RSP ((2 + operandCount + jsOpFramePad pushedBefore operandCount) * 8))
+    ]
+
+/// A runtime call made inside the frame: `args` push one word each, in push
+/// order. The result is in RAX (undefined when the callee does not exist).
+let private callInJsOpFrame (addr: int64) (args: S list) : S =
+    if addr = 0L then Instr(X64.movImm64 Reg.RAX 3UL)
+    else
+        let pad = args.Length % 2
+        seqList [
+            yield Context.syncAllocPtr
+            if pad = 1 then yield Instr(X64.subImmBest Reg.RSP 8)
+            yield! args
+            yield CallAddr addr
+            yield Instr(X64.addImmBest Reg.RSP ((args.Length + pad) * 8))
+            yield Context.reloadAllocPtr
+        ]
+
+let private jsOpSavedRegCount = allocatableRegs.Length
+
+/// Enter a JS operator's slow path with its operands in `operands`.
+let private enterJsOpSlowPath (operands: Reg list) : S =
+    seqList [
+        yield Context.syncAllocPtr
+        yield enterJsOpSlowPathRootFrame jsOpSlowPathRootFrame
+        yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
+        yield pushJsOperandFrame jsOpSavedRegCount (pushRegOperands operands)
+    ]
+
+/// Leave it with the result in RAX. Clobbers RDX.
+let private leaveJsOpSlowPath (operandCount: int) : S =
+    seqList [
+        yield popJsOperandFrame jsOpSavedRegCount operandCount
+        yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+        yield leaveJsOpSlowPathRootFrame jsOpSlowPathRootFrame
+        yield Context.reloadAllocPtr
+    ]
+
+/// Blocks: go to `yes` when operand `slot` is an object (a heap value that is not
+/// a number, a string or a symbol), else to `no`. Clobbers RAX, RDX, RSI.
+let private jsOpIfObject (pfx: string) (slot: int) (yes: string) (no: string) : (string * S) list =
+    [
+        (pfx, seqList [
+            loadJsOpSlot Reg.RAX slot
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            Instr(andImmBest Reg.RDX 7)
+            Br(Cond.CNotZero(Reg.RDX), no, pfx + "_ref")
+        ])
+        (pfx + "_ref", Br(Cond.CZero(Reg.RAX), no, pfx + "_tag"))
+        (pfx + "_tag", seqList [
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            Heap.addBase Reg.RDX
+            Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+            Instr(X64.movImm32 Reg.RSI 2u)
+            Br(Cond.CBelow(Reg.RDX, Reg.RSI), no, pfx + "_sym")
+        ])
+        (pfx + "_sym", seqList [
+            Instr(X64.subImmBest Reg.RDX 5)
+            Br(Cond.CZero(Reg.RDX), no, yes)
+        ])
+    ]
+
+/// Blocks: ToPrimitive(operand `slot`, hint number) in place - valueOf, then
+/// toString when there is no valueOf or it returned an object; primitives pass.
+/// Then to `next`.
+let private jsOpToPrimitive (pfx: string) (slot: int) (next: string) : (string * S) list =
+    if not ((toPrimStrAddr <> 0L || toPrimNumAddr <> 0L) && fnApplyAddr <> 0L) then
+        [ (pfx, Goto next) ]
+    else
+        let callFnApplyOnOperand () =
+            // RAX = the conversion function; `this` = the operand.
+            seqList [
+                loadJsOpSlot Reg.RDX slot
+                callInJsOpFrame fnApplyAddr [ pushImm64Best 3L; Instr(X64.push Reg.RDX); Instr(X64.push Reg.RAX) ]
+            ]
+        let tryToString =
+            if toPrimStrAddr <> 0L then
+                seqList [
+                    loadJsOpSlot Reg.RAX slot
+                    callInJsOpFrame toPrimStrAddr [ Instr(X64.push Reg.RAX) ]
+                    Br(Cond.CNotZero(Reg.RAX), pfx + "_toString", next)
+                ]
+            else Goto next
+        jsOpIfObject pfx slot (pfx + "_valueOf") next @
+        [
+            (pfx + "_valueOf",
+                if toPrimNumAddr <> 0L then
+                    seqList [
+                        loadJsOpSlot Reg.RAX slot
+                        callInJsOpFrame toPrimNumAddr [ Instr(X64.push Reg.RAX) ]
+                        Br(Cond.CNotZero(Reg.RAX), pfx + "_callValueOf", pfx + "_tryToString")
+                    ]
+                else Goto (pfx + "_tryToString"))
+            (pfx + "_callValueOf", seqList [
+                callFnApplyOnOperand ()
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Instr(andImmBest Reg.RDX 7)
+                Br(Cond.CNotZero(Reg.RDX), pfx + "_store", pfx + "_vref")
+            ])
+            (pfx + "_vref", Br(Cond.CZero(Reg.RAX), pfx + "_store", pfx + "_vtag"))
+            (pfx + "_vtag", seqList [
+                Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                Heap.addBase Reg.RDX
+                Instr(movzxRegMemByte Reg.RDX Reg.RDX)
+                Instr(X64.movImm32 Reg.RSI 2u)
+                // A number or a string is the primitive; anything else: toString.
+                Br(Cond.CBelow(Reg.RDX, Reg.RSI), pfx + "_store", pfx + "_tryToString")
+            ])
+            (pfx + "_tryToString", tryToString)
+            (pfx + "_toString", seqList [
+                callFnApplyOnOperand ()
+                Goto (pfx + "_store")
+            ])
+            (pfx + "_store", seqList [
+                storeJsOpSlot slot Reg.RAX
+                Goto next
+            ])
+        ]
+
+/// The getter or proxy-trap call of an inline-cache read whose slow path returned
+/// the accessor sentinel; the operands are in context fields (AccessorGetterFn,
+/// AccessorThisObj; for a proxy also ProxyTarget, ProxyPropKey, ProxyReceiver).
+/// Runs with the allocatable registers pushed (`pushedBefore` words) inside the
+/// read's root frame, so it uses the JS-operator frame for its operands. The
+/// proxy trap's argument array is allocated by arr_alloc (a checked allocation).
+/// Leaves the result in RCX.
+let private icAccessorCall (builtins: BuiltinRegistry) (pushedBefore: int) (proxy: bool) : S =
+    let ctxPush field = seqList [ loadContextField Reg.RDX field; Instr(X64.push Reg.RDX) ]
+    if proxy then
+        let arrAllocAddr =
+            if BuiltinRegistry.isRegistered builtins "arr_alloc" then BuiltinRegistry.getAddress builtins "arr_alloc" else 0L
+        seqList [
+            pushJsOperandFrame pushedBefore
+                [ ctxPush Context.AccessorGetterFn; ctxPush Context.AccessorThisObj
+                  ctxPush Context.ProxyTarget; ctxPush Context.ProxyPropKey; ctxPush Context.ProxyReceiver ]
+            // Clear ProxyTarget so the dispatch is not triggered again.
+            Instr(X64.movImm64 Reg.RCX 0UL)
+            storeContextField Context.ProxyTarget Reg.RCX
+            // argsArray = [target, propKey, receiver]
+            callInJsOpFrame arrAllocAddr [ pushImm64Best 25L ]   // Smi 3
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            Heap.addBase Reg.RDX
+            loadJsOpSlot Reg.RCX 2
+            Instr(movMemDisp8Reg32 Reg.RDX 8y Reg.RCX)
+            loadJsOpSlot Reg.RCX 3
+            Instr(movMemDisp8Reg32 Reg.RDX 12y Reg.RCX)
+            loadJsOpSlot Reg.RCX 4
+            Instr(movMemDisp8Reg32 Reg.RDX 16y Reg.RCX)
+            Instr(X64.movRegReg Reg.RDX Reg.RAX)
+            // fn_apply(fn = the trap, thisArg = the handler, argsArray)
+            loadJsOpSlot Reg.RCX 1
+            loadJsOpSlot Reg.RAX 0
+            callInJsOpFrame fnApplyAddr [ Instr(X64.push Reg.RDX); Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
+            popJsOperandFrame pushedBefore 5
+            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+        ]
+    else
+        seqList [
+            pushJsOperandFrame pushedBefore [ ctxPush Context.AccessorGetterFn; ctxPush Context.AccessorThisObj ]
+            loadJsOpSlot Reg.RCX 1
+            loadJsOpSlot Reg.RAX 0
+            callInJsOpFrame fnApplyAddr [ pushImm64Best 3L; Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
+            popJsOperandFrame pushedBefore 2
+            Instr(X64.movRegReg Reg.RCX Reg.RAX)
+        ]
+
 /// Clobbers RDX only. The IC result is already in `resultLoc` (unlike a call,
 /// whose result is stored after the reload), so a root that shared its register -
 /// the object read from, dead after the read - is not reloaded over it.
@@ -5175,139 +5391,20 @@ let rec private genPrimopWithCallerSaved
         ]
         normOne "na" Reg.RAX "nb_chk" @ normOne "nb" Reg.RCX nextLabel
 
-    /// Generate the slow path label blocks for arithmetic operators (sub, mul, div, mod)
-    /// that includes valueOf/toPrimitive conversion before calling the slow builtin.
-    /// Returns label blocks: ("slow", ...), conversion blocks, ("slow_call", ...).
-    /// The slow_call block jumps to doneLabel when finished.
+    /// The slow path of an arithmetic operator (+ - * / %): ToPrimitive on both
+    /// operands, then the operator's builtin, in the JS-operator frame
+    /// (enterJsOpSlowPath). Blocks ("slow", ...); jumps to doneLabel.
     let genArithSlowWithConversion (slowAddr: int64) (doneLabel: string) : (string * S) list =
-        let hasConversion = (toPrimStrAddr <> 0L || toPrimNumAddr <> 0L) && fnApplyAddr <> 0L
-        // GC roots of the slow path. Everything it calls collects: to_primitive_*,
-        // a user valueOf/toString through fn_apply, the slow builtin itself.
-        //  - The function's live references: its root frame brackets the path
-        //    (jsOpSlowPathRootFrame, set by the LetPrim that is being compiled) - they
-        //    go to their homes before the registers are pushed and are reloaded from
-        //    them after the registers are popped.
-        //  - The two operands, original or already converted, live in a counted root
-        //    frame `[rsp] prev  [rsp+8] 2  [rsp+16] a  [rsp+24] b` and are re-read from
-        //    it after every call. (They used to sit in plain pushes: converting one
-        //    operand left the other pointing at where its object had been.)
-        // RSP is at the counted frame at every block boundary; with the seven saved
-        // registers and the (even-sized) function frame every call below is made at
-        // the stack parity the old sequence had.
-        let functionFrame = jsOpSlowPathRootFrame
-        let slotA = 16
-        let slotB = 24
-        let loadSlot reg slot = Instr(movRegMemDisp32 reg Reg.RSP slot)
-        let storeSlot slot reg = Instr(movMemDisp32Reg Reg.RSP slot reg)
-        let callFnApplyOn slot =
-            // rax = the conversion function; `this` = the operand in its slot.
-            [ loadSlot Reg.RDX slot
-              Context.syncAllocPtr
-              Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
-              Instr(X64.push Reg.RSI)          // argsArray = undefined
-              Instr(X64.push Reg.RDX)          // thisArg = the operand
-              Instr(X64.push Reg.RAX)          // fn
-              CallAddr fnApplyAddr
-              Instr(X64.addImmBest Reg.RSP 24)
-              Context.reloadAllocPtr ]
-        let callToPrimStr pfx slot =
-            // rax = the operand (from its slot) -> rax = its toString function or 0.
-            seqList [
-                loadSlot Reg.RAX slot
-                Instr(X64.push Reg.RAX)
-                CallAddr toPrimStrAddr
-                Instr(X64.addImmBest Reg.RSP 8)
-                Context.reloadAllocPtr
-                Br(Cond.CNotZero(Reg.RAX), pfx + "_hasToStr", pfx + "_noToStr")
-            ]
-        let convert (pfx: string) (slot: int) (next: string) : (string * S) list =
-            [
-                (pfx + "_chkTag", seqList [
-                    loadSlot Reg.RAX slot
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), pfx + "_done", pfx + "_chkNull")
-                ])
-                (pfx + "_chkNull", seqList [
-                    if toPrimNumAddr <> 0L then
-                        Br(Cond.CNotZero(Reg.RAX), pfx + "_callPrimNum", pfx + "_done")
-                    else
-                        Br(Cond.CNotZero(Reg.RAX), pfx + "_callPrimStr", pfx + "_done")
-                ])
-                (pfx + "_callPrimNum", seqList [
-                    if toPrimNumAddr <> 0L then
-                        Instr(X64.push Reg.RAX)
-                        CallAddr toPrimNumAddr
-                        Instr(X64.addImmBest Reg.RSP 8)
-                        Context.reloadAllocPtr
-                        Br(Cond.CNotZero(Reg.RAX), pfx + "_hasValOf", pfx + "_noValOf")
-                    else
-                        Goto (pfx + "_done")
-                ])
-                (pfx + "_noValOf",
-                    (if toPrimStrAddr <> 0L then callToPrimStr pfx slot else Goto (pfx + "_done")))
-                (pfx + "_hasValOf", seqList [
-                    yield! callFnApplyOn slot
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), pfx + "_valof_prim", pfx + "_valof_chkobj")
-                ])
-                (pfx + "_valof_chkobj", Br(Cond.CNotZero(Reg.RAX), pfx + "_valof_isobj", pfx + "_valof_prim"))
-                // valueOf returned an object: the operand stays what it was, try toString.
-                (pfx + "_valof_isobj",
-                    (if toPrimStrAddr <> 0L then callToPrimStr pfx slot else Goto (pfx + "_done")))
-                (pfx + "_valof_prim", seqList [
-                    storeSlot slot Reg.RAX
-                    Goto (pfx + "_done")
-                ])
-                (pfx + "_callPrimStr", callToPrimStr pfx slot)
-                (pfx + "_noToStr", Goto (pfx + "_done"))
-                (pfx + "_hasToStr", seqList [
-                    yield! callFnApplyOn slot
-                    storeSlot slot Reg.RAX
-                    Goto (pfx + "_done")
-                ])
-                (pfx + "_done", seqList [
-                    Context.syncAllocPtr
-                    Goto next
-                ])
-            ]
-        [
-            ("slow", seqList [
-                Context.syncAllocPtr
-                enterJsOpSlowPathRootFrame functionFrame
-                yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
-                Instr(X64.push Reg.RCX)   // b
-                Instr(X64.push Reg.RAX)   // a
-                pushImm64Best 2L
-                loadContextField Reg.RDX Context.GcRootSpillBase
-                Instr(X64.push Reg.RDX)
-                Instr(X64.movRegReg Reg.RDX Reg.RSP)
-                storeContextField Context.GcRootSpillBase Reg.RDX
-                Goto (if hasConversion then "conv_a_chkTag" else "slow_call")
-            ])
-        ] @
-        (if hasConversion then convert "conv_a" slotA "conv_b_chkTag" @ convert "conv_b" slotB "slow_call" else []) @
-        [
-            ("slow_call", seqList [
-                loadSlot Reg.RAX slotA
-                loadSlot Reg.RCX slotB
-                // 7 saves + 4 frame words + 2 args = 13 pushes, pad for alignment
-                Instr(X64.subImmBest Reg.RSP 8)
-                Instr(X64.push Reg.RCX)  // b
-                Instr(X64.push Reg.RAX)  // a
-                CallAddr slowAddr
-                Instr(X64.addImmBest Reg.RSP 24)  // 2 args + 8 pad
-                // Unlink and drop the operand frame.
-                Instr(movRegMem Reg.RDX Reg.RSP)
-                storeContextField Context.GcRootSpillBase Reg.RDX
-                Instr(X64.addImmBest Reg.RSP 32)
-                yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-                leaveJsOpSlowPathRootFrame functionFrame
-                Context.reloadAllocPtr
+        [ ("slow", seqList [ enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]; Goto "conv_a" ]) ]
+        @ jsOpToPrimitive "conv_a" 0 "conv_b"
+        @ jsOpToPrimitive "conv_b" 1 "slow_call"
+        @ [ ("slow_call", seqList [
+                loadJsOpSlot Reg.RAX 0
+                loadJsOpSlot Reg.RCX 1
+                callInJsOpFrame slowAddr [ Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
+                leaveJsOpSlowPath 2
                 Goto doneLabel
-            ])
-        ]
+            ]) ]
 
     // Helper: relational operator with Smi, string (lexicographic), and float paths
     let jsRelational a b smiCC strCC strLenCC floatCC =
@@ -5502,103 +5599,21 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.addImmBest Reg.RSP 16)  // discard saved originals
                     Goto "done"
                 ])
-                // Slow path: restore originals, ToPrimitive conversion, then call js_relcmp(a, b)
+                // Slow path: restore the originals; ToPrimitive (hint number) on both,
+                // js_relcmp(a, b) - in the JS-operator frame.
                 ("cmp_slow", seqList [
                     Instr(X64.pop Reg.RCX)   // restore original b
                     Instr(X64.pop Reg.RAX)   // restore original a
-                    Context.syncAllocPtr
-                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
-                    if (toPrimNumAddr <> 0L || toPrimStrAddr <> 0L) && fnApplyAddr <> 0L then
-                        Instr(X64.push Reg.RCX)   // save b
-                        Goto "rel_conv_a_chk"
-                    else
-                        Goto "rel_call"
+                    enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]
+                    Goto "rel_conv_a"
                 ])
-                // --- ToPrimitive conversion for operand A (in RAX) ---
-                ("rel_conv_a_chk", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "rel_conv_a_done", "rel_conv_a_null")
-                ])
-                ("rel_conv_a_null", seqList [
-                    Br(Cond.CNotZero(Reg.RAX), "rel_conv_a_prim", "rel_conv_a_done")
-                ])
-                ("rel_conv_a_prim", seqList [
-                    Instr(X64.push Reg.RAX)   // save original a
-                    Instr(X64.push Reg.RAX)   // arg for to_primitive_number
-                    CallAddr toPrimNumAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "rel_conv_a_call", "rel_conv_a_noval")
-                ])
-                ("rel_conv_a_noval", seqList [
-                    Instr(X64.pop Reg.RAX)   // restore original a
-                    Goto "rel_conv_a_done"
-                ])
-                ("rel_conv_a_call", seqList [
-                    Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
-                    Instr(X64.push Reg.RSI)  // argsArray
-                    Instr(X64.push Reg.RDX)  // thisArg
-                    Instr(X64.push Reg.RAX)  // fn
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    Goto "rel_conv_a_done"
-                ])
-                ("rel_conv_a_done", seqList [
-                    Instr(X64.pop Reg.RCX)    // restore b
-                    Instr(X64.push Reg.RAX)   // save converted a
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                    Context.syncAllocPtr
-                    Goto "rel_conv_b_chk"
-                ])
-                // --- ToPrimitive conversion for operand B (in RAX) ---
-                ("rel_conv_b_chk", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "rel_conv_b_done", "rel_conv_b_null")
-                ])
-                ("rel_conv_b_null", seqList [
-                    Br(Cond.CNotZero(Reg.RAX), "rel_conv_b_prim", "rel_conv_b_done")
-                ])
-                ("rel_conv_b_prim", seqList [
-                    Instr(X64.push Reg.RAX)   // save original b
-                    Instr(X64.push Reg.RAX)   // arg for to_primitive_number
-                    CallAddr toPrimNumAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "rel_conv_b_call", "rel_conv_b_noval")
-                ])
-                ("rel_conv_b_noval", seqList [
-                    Instr(X64.pop Reg.RAX)   // restore original b
-                    Goto "rel_conv_b_done"
-                ])
-                ("rel_conv_b_call", seqList [
-                    Instr(X64.pop Reg.RDX)   // RDX = original b (thisArg)
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)
-                    Instr(X64.push Reg.RSI)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    Goto "rel_conv_b_done"
-                ])
-                ("rel_conv_b_done", seqList [
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)  // RCX = converted b
-                    Instr(X64.pop Reg.RAX)    // RAX = converted a
-                    Goto "rel_call"
-                ])
-                // Call js_relcmp with converted operands
+                yield! jsOpToPrimitive "rel_conv_a" 0 "rel_conv_b"
+                yield! jsOpToPrimitive "rel_conv_b" 1 "rel_call"
                 ("rel_call", seqList [
-                    Instr(X64.push Reg.RCX)   // arg b
-                    Instr(X64.push Reg.RAX)   // arg a
-                    CallAddr relcmpAddr
-                    Instr(X64.addImmBest Reg.RSP 16)   // pop 2 args
-                    Context.reloadAllocPtr
+                    loadJsOpSlot Reg.RAX 0
+                    loadJsOpSlot Reg.RCX 1
+                    callInJsOpFrame relcmpAddr [ Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
+                    leaveJsOpSlowPath 2
                     // Result is tagged: either SMI 0 or heap Number with difference
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
                     Instr(andImmBest Reg.RDX 7)
@@ -5624,7 +5639,6 @@ let rec private genPrimopWithCallerSaved
                     Instr(andRegReg Reg.RAX Reg.RDX) // clear result if NaN
                     Instr(movzxRegByte Reg.RAX Reg.RAX)
                     Instr(X64.addImmBest Reg.RAX 4)
-                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
                     Goto "done"
                 ])
                 ("done", Nil)
@@ -7458,262 +7472,38 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.subImmBest Reg.RDX 2)
                 ])
                 ("eq_nul_b2", Br(Cond.CNotZero(Reg.RDX), "eq_false", "eq_true"))
-                // Save registers before ToPrimitive conversion + loose_eq
+                // Slow path, in the JS-operator frame: an object compared with a
+                // primitive other than null / undefined is converted (ToPrimitive), then
+                // loose_eq(a, b).
                 ("eq_pre_slow", seqList [
-                    Context.syncAllocPtr
-                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
-                    if toPrimStrAddr <> 0L && fnApplyAddr <> 0L then
-                        Goto "eq_conv_a"
-                    else
-                        Goto "eq_slow"
+                    enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]
+                    Goto "eq_ca"
                 ])
-                // ToPrimitive conversion for operand A (RAX=a, RCX=b)
-                ("eq_conv_a", seqList [
+                yield! jsOpIfObject "eq_ca" 0 "eq_ca_other" "eq_cb"
+                ("eq_ca_other", seqList [
+                    loadJsOpSlot Reg.RAX 1
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "eq_conv_b", "eq_conv_a_chknull")
+                    Instr(andImmBest Reg.RDX -2)
+                    Instr(X64.subImmBest Reg.RDX 2)
+                    Br(Cond.CZero(Reg.RDX), "eq_slow", "eq_ca_other_obj")
                 ])
-                ("eq_conv_a_chknull", Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_chkht", "eq_conv_b"))
-                ("eq_conv_a_chkht", seqList [
+                yield! jsOpIfObject "eq_ca_other_obj" 1 "eq_slow" "eq_ca_conv"
+                yield! jsOpToPrimitive "eq_ca_conv" 0 "eq_cb"
+                yield! jsOpIfObject "eq_cb" 1 "eq_cb_other" "eq_slow"
+                ("eq_cb_other", seqList [
+                    loadJsOpSlot Reg.RAX 0
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    // heapTag & 0xFE: 0 for Number(0)/String(1), non-zero for Object/Array/etc.
-                    Instr(andImmBest Reg.RDX 0xFE)
+                    Instr(andImmBest Reg.RDX -2)
+                    Instr(X64.subImmBest Reg.RDX 2)
+                    Br(Cond.CZero(Reg.RDX), "eq_slow", "eq_cb_other_obj")
                 ])
-                ("eq_conv_a_isobj", Br(Cond.CZero(Reg.RDX), "eq_conv_b", "eq_conv_a_chkb"))
-                // a is an object: only convert if b is a primitive
-                ("eq_conv_a_chkb", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "eq_conv_a_call", "eq_conv_a_chkb2")
-                ])
-                ("eq_conv_a_chkb2", seqList [
-                    // b is also tag=0 heap: check if it's a primitive (Number/String)
-                    Br(Cond.CNotZero(Reg.RCX), "eq_conv_a_chkb_ht", "eq_slow")
-                ])
-                ("eq_conv_a_chkb_ht", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(andImmBest Reg.RDX 0xFE)
-                    // 0 = Number/String (primitive) → convert a; nonzero = Object/Array → both objects, skip
-                    Br(Cond.CZero(Reg.RDX), "eq_conv_a_call", "eq_slow")
-                ])
-                ("eq_conv_a_call", seqList [
-                    Instr(X64.push Reg.RCX)   // save b
-                    Instr(X64.push Reg.RAX)   // save original a for thisArg
-                    Context.syncAllocPtr
-                    // Try valueOf first (ToPrimitive default hint = "number" for objects)
-                    if toPrimNumAddr <> 0L then
-                        Instr(X64.push Reg.RAX)   // arg for to_primitive_number
-                        CallAddr toPrimNumAddr
-                        Instr(X64.addImmBest Reg.RSP 8)
-                        Context.reloadAllocPtr
-                        Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_apply", "eq_conv_a_trystr")
-                    else
-                        Goto "eq_conv_a_trystr"
-                ])
-                ("eq_conv_a_trystr", seqList [
-                    // valueOf not found, try toString — original a still on stack top
-                    Instr(X64.pop Reg.RAX)    // pop original a
-                    Instr(X64.push Reg.RAX)   // re-push for later use
-                    Context.syncAllocPtr
-                    Instr(X64.push Reg.RAX)   // arg for to_primitive_string
-                    CallAddr toPrimStrAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_apply", "eq_conv_a_nofn")
-                ])
-                ("eq_conv_a_nofn", seqList [
-                    Instr(X64.pop Reg.RAX)   // restore original a
-                    Instr(X64.pop Reg.RCX)   // restore b
-                    Goto "eq_conv_b"
-                ])
-                ("eq_conv_a_apply", seqList [
-                    // Stack: [original a][b]; RAX = found fn
-                    Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
-                    Instr(X64.push Reg.RDX)  // re-push original a (for toString fallback)
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)  // undefined
-                    Instr(X64.push Reg.RSI)   // argsArray = undefined
-                    Instr(X64.push Reg.RDX)   // thisArg = original a
-                    Instr(X64.push Reg.RAX)   // fn
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    // RAX = result of ToPrimitive call; check if still an object
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "eq_conv_a_prim_ok", "eq_conv_a_chk_result")
-                ])
-                ("eq_conv_a_chk_result", seqList [
-                    // tag=0: could be null(0), HeapNumber(ht=0), HeapString(ht=1), or still an Object
-                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_chk_ht", "eq_conv_a_prim_ok") // null is primitive
-                ])
-                ("eq_conv_a_chk_ht", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    // ht 0=Number, 1=String → primitive; ht >= 2 → still object, try toString
-                    Instr(X64.movImm32 Reg.RSI 2u)
-                    Br(Cond.CBelow(Reg.RDX, Reg.RSI), "eq_conv_a_prim_ok", "eq_conv_a_fallback_str")
-                ])
-                ("eq_conv_a_fallback_str", seqList [
-                    // valueOf returned an object; try toString on original a
-                    Instr(X64.pop Reg.RAX)   // pop original a (re-pushed earlier)
-                    Instr(X64.push Reg.RAX)  // re-push again
-                    Context.syncAllocPtr
-                    Instr(X64.push Reg.RAX)   // arg for to_primitive_string
-                    CallAddr toPrimStrAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_a_apply_str", "eq_conv_a_prim_ok_orig")
-                ])
-                ("eq_conv_a_apply_str", seqList [
-                    Instr(X64.pop Reg.RDX)   // RDX = original a (thisArg)
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)
-                    Instr(X64.push Reg.RSI)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    // RAX = toString result
-                    Instr(X64.pop Reg.RCX)   // restore b
-                    Goto "eq_conv_b"
-                ])
-                ("eq_conv_a_prim_ok_orig", seqList [
-                    // toString not found either; use original a
-                    Instr(X64.pop Reg.RAX)   // pop original a
-                    Instr(X64.pop Reg.RCX)   // pop b
-                    Goto "eq_conv_b"
-                ])
-                ("eq_conv_a_prim_ok", seqList [
-                    // RAX has a primitive result
-                    Instr(X64.addImmBest Reg.RSP 8)  // discard saved original a
-                    Instr(X64.pop Reg.RCX)   // restore b
-                    Goto "eq_conv_b"
-                ])
-                // ToPrimitive conversion for operand B (RAX=a, RCX=b)
-                ("eq_conv_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "eq_slow", "eq_conv_b_chknull")
-                ])
-                ("eq_conv_b_chknull", Br(Cond.CNotZero(Reg.RCX), "eq_conv_b_chkht", "eq_slow"))
-                ("eq_conv_b_chkht", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(andImmBest Reg.RDX 0xFE)
-                ])
-                ("eq_conv_b_isobj", Br(Cond.CZero(Reg.RDX), "eq_slow", "eq_conv_b_call"))
-                ("eq_conv_b_call", seqList [
-                    Instr(X64.push Reg.RAX)   // save converted a
-                    Instr(X64.push Reg.RCX)   // save original b for thisArg
-                    Context.syncAllocPtr
-                    // Try valueOf first (ToPrimitive default hint = "number" for objects)
-                    if toPrimNumAddr <> 0L then
-                        Instr(X64.push Reg.RCX)   // arg for to_primitive_number
-                        CallAddr toPrimNumAddr
-                        Instr(X64.addImmBest Reg.RSP 8)
-                        Context.reloadAllocPtr
-                        Br(Cond.CNotZero(Reg.RAX), "eq_conv_b_apply", "eq_conv_b_trystr")
-                    else
-                        Goto "eq_conv_b_trystr"
-                ])
-                ("eq_conv_b_trystr", seqList [
-                    // valueOf not found, try toString — original b still on stack top
-                    Instr(X64.pop Reg.RCX)    // pop original b
-                    Instr(X64.push Reg.RCX)   // re-push for later use
-                    Context.syncAllocPtr
-                    Instr(X64.push Reg.RCX)   // arg for to_primitive_string
-                    CallAddr toPrimStrAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_b_apply", "eq_conv_b_nofn")
-                ])
-                ("eq_conv_b_nofn", seqList [
-                    Instr(X64.pop Reg.RCX)   // restore original b
-                    Instr(X64.pop Reg.RAX)   // restore converted a
-                    Goto "eq_slow"
-                ])
-                ("eq_conv_b_apply", seqList [
-                    // Stack: [original b][converted a]; RAX = found fn
-                    Instr(X64.pop Reg.RDX)   // RDX = original b (thisArg)
-                    Instr(X64.push Reg.RDX)  // re-push original b (for toString fallback)
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)
-                    Instr(X64.push Reg.RSI)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    // Check if result is still an object
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "eq_conv_b_prim_ok", "eq_conv_b_chk_result")
-                ])
-                ("eq_conv_b_chk_result", seqList [
-                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_b_chk_ht2", "eq_conv_b_prim_ok")
-                ])
-                ("eq_conv_b_chk_ht2", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(X64.movImm32 Reg.RSI 2u)
-                    Br(Cond.CBelow(Reg.RDX, Reg.RSI), "eq_conv_b_prim_ok", "eq_conv_b_fallback_str")
-                ])
-                ("eq_conv_b_fallback_str", seqList [
-                    // valueOf returned object; try toString on original b
-                    Instr(X64.pop Reg.RCX)   // pop original b
-                    Instr(X64.push Reg.RCX)  // re-push
-                    Context.syncAllocPtr
-                    Instr(X64.push Reg.RCX)
-                    CallAddr toPrimStrAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "eq_conv_b_apply_str", "eq_conv_b_prim_ok_orig")
-                ])
-                ("eq_conv_b_apply_str", seqList [
-                    Instr(X64.pop Reg.RDX)   // original b (thisArg)
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)
-                    Instr(X64.push Reg.RSI)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                    Instr(X64.pop Reg.RAX)   // restore converted a
-                    Goto "eq_slow"
-                ])
-                ("eq_conv_b_prim_ok_orig", seqList [
-                    Instr(X64.pop Reg.RCX)   // pop original b (use as-is)
-                    Instr(X64.pop Reg.RAX)   // restore converted a
-                    Goto "eq_slow"
-                ])
-                ("eq_conv_b_prim_ok", seqList [
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)  // b = converted result
-                    Instr(X64.addImmBest Reg.RSP 8)  // discard saved original b
-                    Instr(X64.pop Reg.RAX)   // restore converted a
-                    Goto "eq_slow"
-                ])
-                // Slow path: handles boolean coercion, string-to-number, etc.
-                // allocatableRegs already pushed by eq_pre_slow
+                yield! jsOpIfObject "eq_cb_other_obj" 0 "eq_slow" "eq_cb_conv"
+                yield! jsOpToPrimitive "eq_cb_conv" 1 "eq_slow"
                 ("eq_slow", seqList [
-                    Context.syncAllocPtr
-                    Instr(X64.subImmBest Reg.RSP 8)
-                    Instr(X64.push Reg.RCX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr slowAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-                    Context.reloadAllocPtr
+                    loadJsOpSlot Reg.RAX 0
+                    loadJsOpSlot Reg.RCX 1
+                    callInJsOpFrame slowAddr [ Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
+                    leaveJsOpSlowPath 2
                     Goto "eq_done"
                 ])
                 ("eq_true", seqList [
@@ -7779,246 +7569,38 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.subImmBest Reg.RDX 2)
                 ])
                 ("ne_nul_b2", Br(Cond.CNotZero(Reg.RDX), "ne_true", "ne_false"))
+                // Slow path, in the JS-operator frame: an object compared with a
+                // primitive other than null / undefined is converted (ToPrimitive), then
+                // loose_eq(a, b).
                 ("ne_pre_slow", seqList [
-                    Context.syncAllocPtr
-                    yield! allocatableRegs |> List.map (fun reg -> Instr(X64.push reg))
-                    if toPrimStrAddr <> 0L && fnApplyAddr <> 0L then
-                        Goto "ne_conv_a"
-                    else
-                        Goto "ne_slow"
+                    enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]
+                    Goto "ne_ca"
                 ])
-                // ToPrimitive conversion for operand A
-                ("ne_conv_a", seqList [
+                yield! jsOpIfObject "ne_ca" 0 "ne_ca_other" "ne_cb"
+                ("ne_ca_other", seqList [
+                    loadJsOpSlot Reg.RAX 1
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "ne_conv_b", "ne_conv_a_chknull")
+                    Instr(andImmBest Reg.RDX -2)
+                    Instr(X64.subImmBest Reg.RDX 2)
+                    Br(Cond.CZero(Reg.RDX), "ne_slow", "ne_ca_other_obj")
                 ])
-                ("ne_conv_a_chknull", Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_chkht", "ne_conv_b"))
-                ("ne_conv_a_chkht", seqList [
+                yield! jsOpIfObject "ne_ca_other_obj" 1 "ne_slow" "ne_ca_conv"
+                yield! jsOpToPrimitive "ne_ca_conv" 0 "ne_cb"
+                yield! jsOpIfObject "ne_cb" 1 "ne_cb_other" "ne_slow"
+                ("ne_cb_other", seqList [
+                    loadJsOpSlot Reg.RAX 0
                     Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(andImmBest Reg.RDX 0xFE)
+                    Instr(andImmBest Reg.RDX -2)
+                    Instr(X64.subImmBest Reg.RDX 2)
+                    Br(Cond.CZero(Reg.RDX), "ne_slow", "ne_cb_other_obj")
                 ])
-                ("ne_conv_a_isobj", Br(Cond.CZero(Reg.RDX), "ne_conv_b", "ne_conv_a_chkb"))
-                ("ne_conv_a_chkb", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "ne_conv_a_call", "ne_conv_a_chkb2")
-                ])
-                ("ne_conv_a_chkb2", seqList [
-                    Br(Cond.CNotZero(Reg.RCX), "ne_conv_a_chkb_ht", "ne_slow")
-                ])
-                ("ne_conv_a_chkb_ht", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(andImmBest Reg.RDX 0xFE)
-                    Br(Cond.CZero(Reg.RDX), "ne_conv_a_call", "ne_slow")
-                ])
-                ("ne_conv_a_call", seqList [
-                    Instr(X64.push Reg.RCX)
-                    Instr(X64.push Reg.RAX)
-                    Context.syncAllocPtr
-                    // Try valueOf first (ToPrimitive default hint = "number" for objects)
-                    if toPrimNumAddr <> 0L then
-                        Instr(X64.push Reg.RAX)
-                        CallAddr toPrimNumAddr
-                        Instr(X64.addImmBest Reg.RSP 8)
-                        Context.reloadAllocPtr
-                        Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_apply", "ne_conv_a_trystr")
-                    else
-                        Goto "ne_conv_a_trystr"
-                ])
-                ("ne_conv_a_trystr", seqList [
-                    Instr(X64.pop Reg.RAX)    // pop original a
-                    Instr(X64.push Reg.RAX)   // re-push
-                    Context.syncAllocPtr
-                    Instr(X64.push Reg.RAX)
-                    CallAddr toPrimStrAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_apply", "ne_conv_a_nofn")
-                ])
-                ("ne_conv_a_nofn", seqList [
-                    Instr(X64.pop Reg.RAX)
-                    Instr(X64.pop Reg.RCX)
-                    Goto "ne_conv_b"
-                ])
-                ("ne_conv_a_apply", seqList [
-                    // Stack: [original a][b]; RAX = found fn
-                    Instr(X64.pop Reg.RDX)   // original a
-                    Instr(X64.push Reg.RDX)  // re-push for toString fallback
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)
-                    Instr(X64.push Reg.RSI)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    // Check if result is still an object
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "ne_conv_a_prim_ok", "ne_conv_a_chk_result")
-                ])
-                ("ne_conv_a_chk_result", seqList [
-                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_chk_ht", "ne_conv_a_prim_ok")
-                ])
-                ("ne_conv_a_chk_ht", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(X64.movImm32 Reg.RSI 2u)
-                    Br(Cond.CBelow(Reg.RDX, Reg.RSI), "ne_conv_a_prim_ok", "ne_conv_a_fallback_str")
-                ])
-                ("ne_conv_a_fallback_str", seqList [
-                    Instr(X64.pop Reg.RAX)   // pop original a
-                    Instr(X64.push Reg.RAX)  // re-push
-                    Context.syncAllocPtr
-                    Instr(X64.push Reg.RAX)
-                    CallAddr toPrimStrAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_a_apply_str", "ne_conv_a_prim_ok_orig")
-                ])
-                ("ne_conv_a_apply_str", seqList [
-                    Instr(X64.pop Reg.RDX)
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)
-                    Instr(X64.push Reg.RSI)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    Instr(X64.pop Reg.RCX)
-                    Goto "ne_conv_b"
-                ])
-                ("ne_conv_a_prim_ok_orig", seqList [
-                    Instr(X64.pop Reg.RAX)
-                    Instr(X64.pop Reg.RCX)
-                    Goto "ne_conv_b"
-                ])
-                ("ne_conv_a_prim_ok", seqList [
-                    Instr(X64.addImmBest Reg.RSP 8)  // discard saved original a
-                    Instr(X64.pop Reg.RCX)
-                    Goto "ne_conv_b"
-                ])
-                // ToPrimitive conversion for operand B
-                ("ne_conv_b", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "ne_slow", "ne_conv_b_chknull")
-                ])
-                ("ne_conv_b_chknull", Br(Cond.CNotZero(Reg.RCX), "ne_conv_b_chkht", "ne_slow"))
-                ("ne_conv_b_chkht", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RCX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(andImmBest Reg.RDX 0xFE)
-                ])
-                ("ne_conv_b_isobj", Br(Cond.CZero(Reg.RDX), "ne_slow", "ne_conv_b_call"))
-                ("ne_conv_b_call", seqList [
-                    Instr(X64.push Reg.RAX)
-                    Instr(X64.push Reg.RCX)
-                    Context.syncAllocPtr
-                    // Try valueOf first (ToPrimitive default hint = "number" for objects)
-                    if toPrimNumAddr <> 0L then
-                        Instr(X64.push Reg.RCX)
-                        CallAddr toPrimNumAddr
-                        Instr(X64.addImmBest Reg.RSP 8)
-                        Context.reloadAllocPtr
-                        Br(Cond.CNotZero(Reg.RAX), "ne_conv_b_apply", "ne_conv_b_trystr")
-                    else
-                        Goto "ne_conv_b_trystr"
-                ])
-                ("ne_conv_b_trystr", seqList [
-                    Instr(X64.pop Reg.RCX)    // pop original b
-                    Instr(X64.push Reg.RCX)   // re-push
-                    Context.syncAllocPtr
-                    Instr(X64.push Reg.RCX)
-                    CallAddr toPrimStrAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_b_apply", "ne_conv_b_nofn")
-                ])
-                ("ne_conv_b_nofn", seqList [
-                    Instr(X64.pop Reg.RCX)
-                    Instr(X64.pop Reg.RAX)
-                    Goto "ne_slow"
-                ])
-                ("ne_conv_b_apply", seqList [
-                    // Stack: [original b][converted a]; RAX = found fn
-                    Instr(X64.pop Reg.RDX)   // original b
-                    Instr(X64.push Reg.RDX)  // re-push for toString fallback
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)
-                    Instr(X64.push Reg.RSI)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    // Check if result is still an object
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Br(Cond.CNotZero(Reg.RDX), "ne_conv_b_prim_ok", "ne_conv_b_chk_result")
-                ])
-                ("ne_conv_b_chk_result", seqList [
-                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_b_chk_ht2", "ne_conv_b_prim_ok")
-                ])
-                ("ne_conv_b_chk_ht2", seqList [
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Heap.addBase Reg.RDX
-                    Instr(movzxRegMemByte Reg.RDX Reg.RDX)
-                    Instr(X64.movImm32 Reg.RSI 2u)
-                    Br(Cond.CBelow(Reg.RDX, Reg.RSI), "ne_conv_b_prim_ok", "ne_conv_b_fallback_str")
-                ])
-                ("ne_conv_b_fallback_str", seqList [
-                    Instr(X64.pop Reg.RCX)   // pop original b
-                    Instr(X64.push Reg.RCX)  // re-push
-                    Context.syncAllocPtr
-                    Instr(X64.push Reg.RCX)
-                    CallAddr toPrimStrAddr
-                    Instr(X64.addImmBest Reg.RSP 8)
-                    Context.reloadAllocPtr
-                    Br(Cond.CNotZero(Reg.RAX), "ne_conv_b_apply_str", "ne_conv_b_prim_ok_orig")
-                ])
-                ("ne_conv_b_apply_str", seqList [
-                    Instr(X64.pop Reg.RDX)
-                    Context.syncAllocPtr
-                    Instr(X64.movImm64 Reg.RSI 3UL)
-                    Instr(X64.push Reg.RSI)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr fnApplyAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Context.reloadAllocPtr
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                    Instr(X64.pop Reg.RAX)
-                    Goto "ne_slow"
-                ])
-                ("ne_conv_b_prim_ok_orig", seqList [
-                    Instr(X64.pop Reg.RCX)
-                    Instr(X64.pop Reg.RAX)
-                    Goto "ne_slow"
-                ])
-                ("ne_conv_b_prim_ok", seqList [
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                    Instr(X64.addImmBest Reg.RSP 8)  // discard saved original b
-                    Instr(X64.pop Reg.RAX)
-                    Goto "ne_slow"
-                ])
+                yield! jsOpIfObject "ne_cb_other_obj" 0 "ne_slow" "ne_cb_conv"
+                yield! jsOpToPrimitive "ne_cb_conv" 1 "ne_slow"
                 ("ne_slow", seqList [
-                    Context.syncAllocPtr
-                    Instr(X64.subImmBest Reg.RSP 8)
-                    Instr(X64.push Reg.RCX)
-                    Instr(X64.push Reg.RAX)
-                    CallAddr slowAddr
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    yield! allocatableRegs |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-                    Context.reloadAllocPtr
+                    loadJsOpSlot Reg.RAX 0
+                    loadJsOpSlot Reg.RCX 1
+                    callInJsOpFrame slowAddr [ Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
+                    leaveJsOpSlowPath 2
                     // Invert: loose_eq returns 5(true)/4(false), flip bit 0
                     Instr(X64.movImm32 Reg.RDX 1u)
                     Instr(xorRegReg Reg.RAX Reg.RDX)
@@ -8045,56 +7627,52 @@ let rec private genPrimopWithCallerSaved
     | LowJsOp(JsGe), [a; b] -> jsRelational a b setge seta setae setae
 
     | LowJsOp(JsNeg), [a] ->
-        // Negate: Smi fast path (2 - x) and HeapNumber float path (0.0 - x)
-        // Special case: -0 must produce HeapNumber(-0.0), not Smi(0)
+        // Negate. A small integer other than 0 and the smallest one: 2 - x (tagged).
+        // Everything else - -0, a heap number, a value to convert - is x * -1 by
+        // js_mul_slow after ToPrimitive, in the JS-operator frame (the result is
+        // allocated there, with the checked allocation of the builtin).
+        let slowAddr = BuiltinRegistry.getAddress builtins "js_mul_slow"
+        let smiMinusOne = uint32 ((-1 <<< 3) ||| 1)
+        let smiMin = 0x80000001u
         seqList [
-            loadAtomTo ctx a Reg.RCX
-            Instr(X64.movRegReg Reg.RDX Reg.RCX)
-            Instr(andImmBest Reg.RDX 1)
+            loadAtomTo ctx a Reg.RAX
             LabelBlock [
-                ("smi_chk", Br(Cond.CZero(Reg.RDX), "float", "smi"))
-                ("smi", seqList [
-                    // Check if Smi is 0 (tagged value = 1): -0 must be HeapNumber
-                    // Subtract 1 from copy to check: (val - 1) == 0 means Smi(0)
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                    Instr(X64.addImmBest Reg.RAX -1) // sub 1
-                    LabelBlock [
-                        ("zero_chk", Br(Cond.CZero(Reg.RAX), "neg_zero", "smi_neg"))
-                        ("smi_neg", seqList [
-                            Instr(X64.movImm64 Reg.RAX 2UL)
-                            Instr(subRegReg Reg.RAX Reg.RCX)
-                            Instr(X64.truncate32 Reg.RAX)
-                            Goto "done_inner"
-                        ])
-                        ("neg_zero", seqList [
-                            // Allocate HeapNumber with -0.0 (sign bit set, rest zero)
-                            Instr(X64.xorRegReg Reg.RDX Reg.RDX)
-                            Alloc.storeHeaderWord32 0 Reg.RDX // header: tag=0 (Number)
-                            Instr(X64.movImm64 Reg.RAX 0x8000000000000000UL) // -0.0 bits
-                            Alloc.storeHeaderWord32 4 Reg.RAX
-                            Alloc.takeRef Reg.RAX
-                            Alloc.bump 16
-                            Context.syncAllocPtr
-                            Goto "done_inner"
-                        ])
-                        ("done_inner", Goto "done")
-                    ]
+                ("smi_chk", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImmBest Reg.RDX 7)
+                    Instr(X64.subImmBest Reg.RDX 1)
+                    Br(Cond.CNotZero(Reg.RDX), "slow", "smi_zero")
                 ])
-                ("float", seqList [
-                    // HeapNumber: load float64, negate via 0.0 - x, alloc HeapNumber
-                    Heap.addBase Reg.RCX
-                    Instr(movsdXmmMemDisp8 Xmm.Xmm1 Reg.RCX 4y)
-                    Instr(X64.xorRegReg Reg.RAX Reg.RAX)
-                    Instr(cvtsi2sdXmmReg Xmm.Xmm0 Reg.RAX)
-                    Instr(subsdXmmXmm Xmm.Xmm0 Xmm.Xmm1)
-                    Instr(movqRegXmm Reg.RAX Xmm.Xmm0)
-                    // Allocate HeapNumber
-                    Instr(X64.xorRegReg Reg.RDX Reg.RDX)
-                    Alloc.storeHeaderWord32 0 Reg.RDX
-                    Alloc.storeHeaderWord32 4 Reg.RAX
-                    Alloc.takeRef Reg.RAX
-                    Alloc.bump 16
-                    Context.syncAllocPtr
+                ("smi_zero", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.truncate32 Reg.RDX)
+                    Instr(X64.subImmBest Reg.RDX 1)
+                    Br(Cond.CZero(Reg.RDX), "slow", "smi_min")
+                ])
+                ("smi_min", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(X64.truncate32 Reg.RDX)
+                    Instr(X64.movImm32 Reg.RCX smiMin)
+                    Br(Cond.CEqual(Reg.RDX, Reg.RCX), "slow", "smi")
+                ])
+                ("smi", seqList [
+                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    Instr(X64.movImm64 Reg.RAX 2UL)
+                    Instr(subRegReg Reg.RAX Reg.RCX)
+                    Instr(X64.truncate32 Reg.RAX)
+                    Goto "done"
+                ])
+                ("slow", seqList [
+                    Instr(X64.movImm32 Reg.RCX smiMinusOne)
+                    enterJsOpSlowPath [ Reg.RAX; Reg.RCX ]
+                    Goto "neg_conv"
+                ])
+                yield! jsOpToPrimitive "neg_conv" 0 "neg_call"
+                ("neg_call", seqList [
+                    loadJsOpSlot Reg.RAX 0
+                    loadJsOpSlot Reg.RCX 1
+                    callInJsOpFrame slowAddr [ Instr(X64.push Reg.RCX); Instr(X64.push Reg.RAX) ]
+                    leaveJsOpSlowPath 2
                     Goto "done"
                 ])
                 ("done", Nil)
@@ -9548,42 +9126,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                 ("ic_proxy_chk", Br(Cond.CNotZero(Reg.RDX), "ic_proxy_get", "ic_accessor_normal"))
                 ("ic_proxy_get", seqList (
                     [
-                        // Proxy get: call getTrap(target, propKey, receiver) via fn_apply
-                        // Build args array: [target, propKey, receiver] at heap alloc ptr
-                        loadContextField Reg.RAX Context.AllocPtr   // AllocPtr
-                        // Array header: heapTag=4(Array), magic=0x42, length=3
-                        Instr(X64.movImm64 Reg.RCX (uint64 (4L ||| (0x42L <<< 8) ||| (3L <<< 16))))
-                        Instr(movMemReg32 Reg.RAX Reg.RCX)              // store header at [RAX]
-                        Instr(X64.movImm64 Reg.RCX 0UL)
-                        Instr(movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)      // companion = null(0) at [RAX+4]
-                        // Elements: target at +8, propKey at +12, receiver at +16
-                        loadContextField Reg.RCX Context.ProxyTarget  // ProxyTarget
-                        Instr(movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)
-                        loadContextField Reg.RCX Context.ProxyPropKey  // ProxyPropKey
-                        Instr(movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
-                        loadContextField Reg.RCX Context.ProxyReceiver  // ProxyReceiver
-                        Instr(movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)
-                        // Convert allocPtr to heap offset for args array value
-                        Heap.subBase Reg.RAX
-                        Instr(X64.movRegReg Reg.RDX Reg.RAX)  // RDX = argsArray (heap offset)
-                        // Bump AllocPtr past the array (24 bytes)
-                        loadContextField Reg.RAX Context.AllocPtr
-                        Instr(X64.addImmBest Reg.RAX 24)
-                        storeContextField Context.AllocPtr Reg.RAX
-                        Instr(X64.movRegReg allocPtrReg Reg.RAX)
-                        // Clear ProxyTarget to prevent re-triggering
-                        Instr(X64.movImm64 Reg.RCX 0UL)
-                        storeContextField Context.ProxyTarget Reg.RCX
-                        // Call fn_apply(fn=getTrap, thisArg=handler, argsArray)
-                        loadContextField Reg.RAX Context.AccessorGetterFn   // AccessorGetterFn (getTrap fn)
-                        loadContextField Reg.RCX Context.AccessorThisObj   // AccessorThisObj (handler)
-                        Instr(X64.push Reg.RDX)        // push argsArray
-                        Instr(X64.push Reg.RCX)        // push thisArg (handler)
-                        Instr(X64.push Reg.RAX)        // push fn (getTrap)
-                        if fnApplyAddr <> 0L then CallAddr fnApplyAddr
-                        else Instr(X64.movImm64 Reg.RAX 3UL)
-                        Instr(X64.addImmBest Reg.RSP 24)
-                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        icAccessorCall builtins allocatableRegs.Length true
                     ] @ restoreInstrs @ [
                         Context.reloadAllocPtr
                         Instr(X64.movRegReg Reg.RAX Reg.RCX)
@@ -9592,18 +9135,7 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
                     ]))
                 ("ic_accessor_normal", seqList (
                     [
-                        // Normal accessor: call the getter function
-                        loadContextField Reg.RAX Context.AccessorGetterFn   // AccessorGetterFn offset
-                        loadContextField Reg.RCX Context.AccessorThisObj   // AccessorThisObj offset
-                        Instr(X64.movImm64 Reg.RDX 3UL)  // undefined (no args array)
-                        Instr(X64.push Reg.RDX)        // push argsArray
-                        Instr(X64.push Reg.RCX)        // push thisArg
-                        Instr(X64.push Reg.RAX)        // push fn
-                        if fnApplyAddr <> 0L then CallAddr fnApplyAddr
-                        else Instr(X64.movImm64 Reg.RAX 3UL)  // fallback: undefined
-                        Instr(X64.addImmBest Reg.RSP 24)
-                        // RAX = getter return value
-                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                        icAccessorCall builtins allocatableRegs.Length false
                     ] @ restoreInstrs @ [
                         Context.reloadAllocPtr
                         Instr(X64.movRegReg Reg.RAX Reg.RCX)
@@ -11280,13 +10812,38 @@ and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: Ji
               if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
               else Instr(X64.movImm64 Reg.RAX 3UL)
               Instr(X64.addImmBest Reg.RSP 24)
-              Context.reloadAllocPtr
-              Instr(X64.movRegReg Reg.RCX Reg.RAX) ] @
-            restoreInstrs @
-            [ Instr(X64.movRegReg Reg.RAX Reg.RCX)
-              storeTo ctx loc ])
-    jitFlattenS cfg curBlock safeICGet |> ignore
-    curBlock
+              Context.reloadAllocPtr ])
+    // An accessor (sentinel 7): call the getter or the proxy trap (icAccessorCall).
+    let il = freshGuardLabel "jit_ic_get"
+    let lbl name = il + "_" + name
+    let icS =
+        seqList [
+            safeICGet
+            LabelBlock [
+                (lbl "chk", seqList [
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImmBest Reg.RDX 7)
+                    Instr(X64.subImmBest Reg.RDX 7)
+                    Br(Cond.CZero Reg.RDX, lbl "accessor", lbl "plain")
+                ])
+                (lbl "accessor", seqList [
+                    loadContextField Reg.RDX Context.ProxyTarget
+                    Instr(X64.testRegReg Reg.RDX Reg.RDX)
+                    Br(Cond.CNotZero(Reg.RDX), lbl "proxy", lbl "getter")
+                ])
+                (lbl "proxy", seqList [ icAccessorCall builtins allocatableRegs.Length true; Goto (lbl "tail") ])
+                (lbl "getter", seqList [ icAccessorCall builtins allocatableRegs.Length false; Goto (lbl "tail") ])
+                (lbl "plain", seqList [ Instr(X64.movRegReg Reg.RCX Reg.RAX); Goto (lbl "tail") ])
+                (lbl "tail", seqList (
+                    restoreInstrs @
+                    [ Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                      storeTo ctx loc
+                      Goto (lbl "done") ]))
+                (lbl "done", Instr([| 0x90uy |]))
+            ]
+        ]
+    let _ = jitLowerS cfg curBlock icS
+    cfg.Labels.[jitScopedLabelKey (lbl "done")]
 
 /// JIT compile LowIR to JitCfg blocks — mirrors compile but emits directly.
 /// LetICGet is extracted to jitCompileICGet to reduce stack frame size.
