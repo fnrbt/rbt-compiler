@@ -2574,7 +2574,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 gc_protect_range unprotectFrom ((youngToEnd &&& ~~~4095L) - unprotectFrom) 3L |> ignore
             // The mutator's frontier in the space being evacuated (JS_GC_POISON).
             let fromSpaceUsedEnd = load64i freePtrAddr
-            store64i freePtrAddr (youngToBase + 8L) |> ignore
+            // Where the copies start. In trap mode at the first whole page of the
+            // space: the protection covers whole pages only, and an object copied
+            // into the partial first page would stay readable through a stale
+            // reference after the next collection (not trapped, as it was before).
+            let toSpaceStart = if load64i gcPoisonAddr = 2L then (youngToBase + 4095L) &&& ~~~4095L else youngToBase + 8L
+            store64i freePtrAddr toSpaceStart |> ignore
             store64i (ctxAddr + youngFromBaseOffset) youngToBase |> ignore
             store64i (ctxAddr + youngToBaseOffset) youngFromBase |> ignore
             store64i (ctxAddr + allocEndOffset) youngToEnd |> ignore
@@ -2981,7 +2986,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 shapeIdx <- shapeIdx + 1L
 
             let mutable dirtyScanDone = false
-            let mutable youngScanPtr = youngToBase + 8L
+            let mutable youngScanPtr = toSpaceStart
             let mutable oldScanPtr = oldAllocStart
             while (not dirtyScanDone) || youngScanPtr < load64i freePtrAddr || oldScanPtr < load64i oldAllocPtrAddr do
                 while youngScanPtr < load64i freePtrAddr do

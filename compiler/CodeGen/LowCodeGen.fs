@@ -105,6 +105,55 @@ let private emptyFreeVRegsCache () =
     System.Collections.Generic.Dictionary<Expr, Set<VReg>>(ExprReferenceComparer())
 
 /// Allocation context
+/// The live roots at each safepoint of a function, computed before code
+/// generation. Looked up by the node that is being compiled - the vreg it binds
+/// and its body (the continuation, the same object when a node is rewritten, e.g.
+/// `LetPrim AllocPtr` into `LetAllocPtr`) - never by position: the order in which
+/// the code generator reaches the safepoints is not the order of the pre-pass
+/// (a block after a join label), and a map taken by position belonged to another
+/// safepoint (gc-stress/proto-method-read-on-fresh-objects-across-collections on
+/// the HL tier: the global object held across `Promise.resolve`'s call was in no
+/// root set).
+type SafepointRootTable =
+    { Entries: VReg array array
+      ByBody: System.Collections.Generic.Dictionary<Expr, ResizeArray<VReg * VReg array>> }
+    static member Build (pairs: (Expr * VReg array) array) =
+        let byBody = System.Collections.Generic.Dictionary<Expr, ResizeArray<VReg * VReg array>>(HashIdentity.Reference)
+        for (node, roots) in pairs do
+            match SafepointRootTable.KeyOf node with
+            | Some (v, body) ->
+                match byBody.TryGetValue body with
+                | true, list -> list.Add((v, roots))
+                | _ ->
+                    let list = ResizeArray()
+                    list.Add((v, roots))
+                    byBody.[body] <- list
+            | None -> ()
+        { Entries = pairs |> Array.map snd; ByBody = byBody }
+    static member KeyOf (node: Expr) : (VReg * Expr) option =
+        match node with
+        | LetPrim(v, _, _, b)
+        | LetAllocPtr(v, b)
+        | LetJsNewArray(v, _, b)
+        | LetFSharpPackedAggregate(v, _, _, b)
+        | Call(v, _, _, b)
+        | CallDirect(v, _, _, b)
+        | CallIndirect(v, _, _, b)
+        | JsCall(v, _, _, _, b)
+        | JsCallIndirect(v, _, _, _, b) -> Some (v, b)
+        | _ -> None
+    member this.TryFind (key: (VReg * Expr) option) : VReg array option =
+        match key with
+        | Some (v, body) ->
+            match this.ByBody.TryGetValue body with
+            | true, list ->
+                let mutable found = None
+                for (vv, roots) in list do
+                    if found.IsNone && vv = v then found <- Some roots
+                found
+            | _ -> None
+        | None -> None
+
 type AllocCtx = {
     mutable FreeRegs: Reg list
     mutable FreeStackSlots: int list
@@ -126,9 +175,9 @@ type AllocCtx = {
     FunctionParamRoots: Map<string, bool array>
     FunctionMaySafepoints: Map<string, bool>
     DirectRegCallAbiFunctions: Set<string>
-    AllocSafepointRoots: VReg array array
+    AllocSafepointRoots: SafepointRootTable
     mutable NextAllocSafepoint: int
-    JsCallSafepointRoots: VReg array array
+    JsCallSafepointRoots: SafepointRootTable
     mutable NextJsCallSafepoint: int
     mutable StackOffset: int
     InitialStackOffset: int
@@ -1115,14 +1164,26 @@ let private popGcBitmapRootFrame (map: GcStackMap) =
             yield storeContextField Context.GcRootSpillCount Reg.RDX
     ]
 
+/// The node the code generator is compiling (SafepointRootTable.KeyOf), set by
+/// the linear loops before each node.
+let mutable private currentSafepointKey : (VReg * Expr) option = None
+
+let private noteSafepointNode (node: Expr) =
+    currentSafepointKey <- SafepointRootTable.KeyOf node
+
+/// Safepoints that found no pre-computed root set (JS_GC_ROOT_TRACE_FUNC prints them).
+let mutable private diagSafepointRootMisses = 0
+
 let private consumeAllocSafepointStackMap (ctx: AllocCtx) (kind: string) =
+    ctx.NextAllocSafepoint <- ctx.NextAllocSafepoint + 1
     let liveRoots =
-        if ctx.NextAllocSafepoint < ctx.AllocSafepointRoots.Length then
-            let roots = ctx.AllocSafepointRoots.[ctx.NextAllocSafepoint]
-            ctx.NextAllocSafepoint <- ctx.NextAllocSafepoint + 1
-            roots
-        else
-            [||]
+        match ctx.AllocSafepointRoots.TryFind currentSafepointKey with
+        | Some roots -> roots
+        | None ->
+            diagSafepointRootMisses <- diagSafepointRootMisses + 1
+            if shouldTraceGcRoots () then
+                eprintfn "[gc-root-trace] func=%s kind=%s MISS (no pre-computed roots; all current roots used)" currentCompileFuncName kind
+            currentRootVRegs ctx
     let map = buildGcStackMap ctx liveRoots
     if shouldTraceGcRoots () then
         eprintfn "[gc-root-trace] func=%s kind=%s ap=%d liveRoots=%d stackRootSlots=%d bitmapWords=%d base=%d slots=%d sampleLive=%A"
@@ -1143,12 +1204,12 @@ let private consumeAllocSafepointStackMap (ctx: AllocCtx) (kind: string) =
     map
 
 let private consumeCallSafepointStackMap (ctx: AllocCtx) (kind: string) =
+    ctx.NextJsCallSafepoint <- ctx.NextJsCallSafepoint + 1
     let found, liveRoots =
-        if ctx.NextJsCallSafepoint < ctx.JsCallSafepointRoots.Length then
-            let roots = ctx.JsCallSafepointRoots.[ctx.NextJsCallSafepoint]
-            ctx.NextJsCallSafepoint <- ctx.NextJsCallSafepoint + 1
-            true, roots
-        else
+        match ctx.JsCallSafepointRoots.TryFind currentSafepointKey with
+        | Some roots -> true, roots
+        | None ->
+            diagSafepointRootMisses <- diagSafepointRootMisses + 1
             false, currentRootVRegs ctx
     let map = buildGcStackMap ctx liveRoots
     if shouldTraceGcRoots () then
@@ -3141,9 +3202,11 @@ let private computeSafepointRoots
     (recordSafepoint: Expr -> Set<VReg> -> VReg array option)
     (labelLiveIns: Map<string, Set<VReg>>)
     (expr: Expr)
-    : VReg array array =
+    : (Expr * VReg array) array =
+    let recordSafepoint (node: Expr) (bodyFree: Set<VReg>) =
+        recordSafepoint node bodyFree |> Option.map (fun roots -> (node, roots))
     let work = System.Collections.Generic.Stack<SafepointWorkItem>()
-    let results = System.Collections.Generic.Stack<Set<VReg> * (VReg array list)>()
+    let results = System.Collections.Generic.Stack<Set<VReg> * ((Expr * VReg array) list)>()
 
     let popResult () = results.Pop()
     let mergeLists left right = left @ right
@@ -3380,7 +3443,7 @@ let private computeSafepointRoots
     let (_, safepoints) = results.Pop()
     safepoints |> List.toArray
 
-let private computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr) : VReg array array =
+let private computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr) : SafepointRootTable =
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
@@ -3400,9 +3463,10 @@ let private computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr)
             | _ -> None)
         labelLiveIns
         expr
+    |> SafepointRootTable.Build
 
 let computeAllocSafepointRoots (expr: Expr) : VReg array array =
-    computeAllocSafepointRootsWithLabelLiveIns (computeLabelLiveIns expr) expr
+    (computeAllocSafepointRootsWithLabelLiveIns (computeLabelLiveIns expr) expr).Entries
 
 let computeAllocSafepointRootsForTesting (expr: Expr) : VReg array array =
     computeAllocSafepointRoots expr
@@ -3457,7 +3521,7 @@ let private lowBuiltinEmitsCallSafepoint (builtins: BuiltinRegistry) name args =
         | None when lowBuiltinIsInlineOnlyCodegen name args -> false
         | None -> registeredBuiltinMaySafepoint builtins name
 
-let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry) labelLiveIns (expr: Expr) : VReg array array =
+let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry) labelLiveIns (expr: Expr) : SafepointRootTable =
     computeSafepointRoots
         (fun node bodyFree ->
             match node with
@@ -3471,9 +3535,10 @@ let private computeCallSafepointRootsWithLabelLiveIns (builtins: BuiltinRegistry
             | _ -> None)
         labelLiveIns
         expr
+    |> SafepointRootTable.Build
 
 let computeCallSafepointRoots (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
-    computeCallSafepointRootsWithLabelLiveIns builtins (computeLabelLiveIns expr) expr
+    (computeCallSafepointRootsWithLabelLiveIns builtins (computeLabelLiveIns expr) expr).Entries
 
 let computeCallSafepointRootsForTesting (builtins: BuiltinRegistry) (expr: Expr) : VReg array array =
     computeCallSafepointRoots builtins expr
@@ -4180,6 +4245,18 @@ let private rematerializeAddressesInBody
             | LetFuncAddr(v, name, b) -> line "v%d = funcaddr %s" v name; dump indent b
             | Throw(label, value) -> line "throw %s -> %s" (atom value) label
             | ThrowWithUnwind(_, value) -> line "throw-unwind %s" (atom value)
+            | LetICGet(v, o, _, _, b) -> line "v%d = icget %s" v (atom o); dump indent b
+            | LetJsPropGet(v, o, p, b) -> line "v%d = propget %s.%s" v (atom o) p; dump indent b
+            | LetJsPropGetDyn(v, o, k, b) -> line "v%d = propgetdyn %s[%s]" v (atom o) (atom k); dump indent b
+            | JsPropSet(o, p, x, b) -> line "propset %s.%s <- %s" (atom o) p (atom x); dump indent b
+            | JsPropSetDyn(o, k, x, b) -> line "propsetdyn %s[%s] <- %s" (atom o) (atom k) (atom x); dump indent b
+            | LetJsArrayGet(v, a, i, b) -> line "v%d = arrget %s[%s]" v (atom a) (atom i); dump indent b
+            | JsArraySet(a, i, x, b) -> line "arrset %s[%s] <- %s" (atom a) (atom i) (atom x); dump indent b
+            | LetJsNewArray(v, xs, b) -> line "v%d = newarray(%s)" v (atoms xs); dump indent b
+            | LetJsNewObject(v, props, b) ->
+                line "v%d = newobject(%s)" v (props |> List.map (fun (k, a) -> k + ":" + atom a) |> String.concat ", "); dump indent b
+            | LetJsArgCount(v, b) -> line "v%d = argcount" v; dump indent b
+            | LetJsArgsBase(v, b) -> line "v%d = argsbase" v; dump indent b
             | other ->
                 let text = sprintf "%A" other
                 line "%s" (text.Substring(0, min text.Length 160).Replace("\n", " "))
@@ -8324,6 +8401,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
         releaseDeadAtomUses ctx body used
         current <- body
     while running do
+        noteSafepointNode current
         match current with
         | LetAtom(vr, Vreg src, body) when tryCoalesceCopy ctx vr src ->
             advance body [Vreg src]
@@ -10569,6 +10647,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
         releaseDeadAtomUses ctx body used
         current <- body
     while running do
+        noteSafepointNode current
         match current with
         | LetAtom(vr, Vreg src, body) when tryCoalesceCopy ctx vr src ->
             advance body [Vreg src]
