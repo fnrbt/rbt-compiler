@@ -3466,8 +3466,6 @@ let private compileBaselineV4
                 p.NestedFunctionBytes
                 p.NestedFunctionWriteUs
                 (result.Code.Length + p.NestedFunctionBytes)
-            for line in p.NodeProfileLines do
-                eprintfn "%s" line
         Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(addr))
 
 let private compileBaselineAstOrHl
