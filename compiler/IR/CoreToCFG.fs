@@ -9,14 +9,6 @@ open Js.IR.CfgIR
 open Js.IR.Ident
 open Js.IR.SemanticDomains
 
-let private traceCoreToCfgFunc () =
-    System.Environment.GetEnvironmentVariable("JS_TRACE_CORETOCFG_FUNC")
-
-let private traceCoreToCfgMatches (name: Ident) =
-    match traceCoreToCfgFunc () with
-    | null | "" -> false
-    | target -> Ident.toLabel name |> fun label -> label.Contains target
-
 /// Maps function label → number of lambda-lifted capture params.
 /// Set during CoreToCFG conversion, read by LowerToLowIR to adjust js_arg_count/js_args_base.
 let mutable captureParamCounts: System.Collections.Generic.Dictionary<string, int> = System.Collections.Generic.Dictionary()
@@ -981,13 +973,6 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
             match Map.tryFind f ctx.ClosureExtraCaptures with
             | Some extraCaps -> extraCaps |> List.map (fun c -> AVar c)
             | None -> []
-        if traceCoreToCfgMatches f then
-            eprintfn
-                "[coretocfg-trace] makeClosure target=%s baseCaps=%d extraCaps=%d totalCaps=%d"
-                (Ident.toLabel f)
-                caps.Length
-                extraCapAtoms.Length
-                (caps.Length + extraCapAtoms.Length)
         bb.Emit(SLet([r], EMakeClosure(resolveFunc ctx f, capAtoms @ extraCapAtoms)))
     | C.EEnvGet slot ->
         bb.Emit(SLet([r], EEnvGet slot))
@@ -1463,15 +1448,6 @@ let rec convertTerm (ctx: ConvertCtx) (t: C.Term) : Atom =
             let entryId = innerBb.CurrentBlockId
             // Emit EEnvGet loads for extra captures at entry
             let extraCaps = match Map.tryFind f.Name capExtExtraCaps with Some c -> c | None -> []
-            if traceCoreToCfgMatches f.Name then
-                eprintfn
-                    "[coretocfg-trace] capturableExtractable name=%s unique=%s sharedEnvSize=%d extraCaps=%A maxEnvGet=%d params=%A"
-                    (Ident.toLabel f.Name)
-                    (Ident.toLabel uniqueName)
-                    sharedEnvSize
-                    (extraCaps |> List.map Ident.toLabel)
-                    (maxEnvGetTerm f.Body)
-                    (f.Params |> List.map Ident.toLabel)
             let convWithEnv, paramsWithEnv =
                 if List.isEmpty extraCaps && maxEnvGetTerm f.Body < 0 then f.Conv, f.Params
                 else ensureEnvParam f.Conv f.Params

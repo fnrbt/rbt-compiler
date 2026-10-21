@@ -293,97 +293,11 @@ let mutable private diagGcStackMapMaxBitmapWords = 0
 let mutable private currentCompileFuncName = ""
 let mutable private currentRootTraceFilter : string option = None
 
-[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
-extern nativeint private mmapTracePage(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
-
-let private cpsEntryTraceSlots = 65536
-let private cpsEntryTraceEntryBytes = 16
-let private cpsEntryTraceHeaderBytes = 64
-let private cpsEntryTraceBytes = cpsEntryTraceHeaderBytes + cpsEntryTraceSlots * cpsEntryTraceEntryBytes
-let mutable private cpsEntryTraceFile : System.IO.FileStream option = None
-let mutable private cpsEntryTraceBase = 0L
-
-let private cpsEntryTraceEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_CPS_ENTRY_TRACE") = "1"
-
-let private ensureCpsEntryTracePage () =
-    if cpsEntryTraceBase = 0L && cpsEntryTraceEnabled() then
-        try
-            let fs = new System.IO.FileStream("/tmp/cps-entry-trace.bin", System.IO.FileMode.Create, System.IO.FileAccess.ReadWrite)
-            fs.SetLength(int64 cpsEntryTraceBytes)
-            fs.Flush()
-            cpsEntryTraceFile <- Some fs
-            let fd = int (fs.SafeFileHandle.DangerousGetHandle())
-            let MAP_SHARED = 0x01
-            let PROT_RW = 1 ||| 2
-            let p = mmapTracePage(0n, unativeint cpsEntryTraceBytes, PROT_RW, MAP_SHARED, fd, 0L)
-            if p <> nativeint -1 then
-                cpsEntryTraceBase <- int64 p
-                eprintfn "[cps-entry-trace] recording to /tmp/cps-entry-trace.bin (page @ 0x%X)" cpsEntryTraceBase
-        with e ->
-            eprintfn "[cps-entry-trace] setup failed: %s" e.Message
-    cpsEntryTraceBase
-
-let private writeCpsEntryTraceMap (functions: FunDef list) =
-    if cpsEntryTraceEnabled() then
-        let lines =
-            seq {
-                yield "-1\t<main>"
-                for i = 0 to functions.Length - 1 do
-                    yield sprintf "%d\t%s" i functions.[i].Name
-            }
-        System.IO.File.WriteAllLines("/tmp/cps-entry-trace.map", lines)
-
-let private genCpsEntryTrace (funcId: int) : S =
-    let baseAddr = ensureCpsEntryTracePage()
-    if baseAddr = 0L then Nil
-    else
-        seqList [
-            Instr(X64.movImm64 Reg.R10 (uint64 baseAddr))
-            Instr(movRegMem Reg.R11 Reg.R10)
-            Instr(X64.movRegReg Reg.RAX Reg.R11)
-            Instr(andImm32 Reg.RAX (cpsEntryTraceSlots - 1))
-            Instr(X64.shlImm Reg.RAX 4)
-            Instr(X64.addRegReg Reg.RAX Reg.R10)
-            Instr(X64.addImm32 Reg.RAX cpsEntryTraceHeaderBytes)
-            Instr(X64.movImm64 Reg.RDX (uint64 (int64 funcId)))
-            Instr(movMemReg Reg.RAX Reg.RDX)
-            Instr(movMemDisp8Reg Reg.RAX 8y Reg.RSP)
-            Instr(X64.addImm32 Reg.R11 1)
-            Instr(movMemReg Reg.R10 Reg.R11)
-        ]
-
-let private gcSiteDiagBuf = Js.Asm.Memory.StableAlloc.alloc 8
-let private gcSiteLock = obj()
-let mutable private gcSiteCounter = 0L
-let private gcSiteDescriptions = System.Collections.Generic.Dictionary<int64, string>()
-
-do Marshal.WriteInt64(gcSiteDiagBuf, 0L)
 
 let private shouldTraceGcRoots () =
     match currentRootTraceFilter with
     | Some s when s <> "" -> currentCompileFuncName.Contains(s)
     | _ -> false
-
-let private gcSiteTraceEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_GC_SITE_TRACE") with
-    | "1" | "true" | "TRUE" | "True" -> true
-    | _ -> false
-
-let getLastGcSiteId () =
-    Marshal.ReadInt64(gcSiteDiagBuf)
-
-let describeGcSite (siteId: int64) =
-    lock gcSiteLock (fun () ->
-        match gcSiteDescriptions.TryGetValue siteId with
-        | true, desc -> Some desc
-        | false, _ -> None)
-
-let private registerGcSite (desc: string) =
-    lock gcSiteLock (fun () ->
-        gcSiteCounter <- gcSiteCounter + 1L
-        gcSiteDescriptions.[gcSiteCounter] <- desc
-        gcSiteCounter)
 
 let configureIndirectCallGuard (startAddr: int64) (endAddr: int64) =
     indirectCallGuardStart <- startAddr
@@ -472,17 +386,6 @@ let setICSlowPath (addr: int64) =
 
 /// Get the IC slow path address
 let getICSlowPath () = icSlowPathAddr
-
-/// Polymorphic IC slow path function address (compiled native code)
-/// Set by calling setPolyICSlowPath after compiling the slow path intrinsic
-let mutable private polyICSlowPathAddr : int64 = 0L
-
-/// Set the polymorphic IC slow path address
-let setPolyICSlowPath (addr: int64) =
-    polyICSlowPathAddr <- addr
-
-/// Get the polymorphic IC slow path address
-let getPolyICSlowPath () = polyICSlowPathAddr
 
 /// TypeError throw stub address (compiled native code)
 /// Called when property access is attempted on null/undefined
@@ -707,13 +610,6 @@ let getToPrimNum () = toPrimNumAddr
 
 /// Whether to use polymorphic IC (default: true)
 /// DISABLED for debugging Math.min crash
-let mutable usePolymorphicIC = false
-let mutable disableICGetForDebug = false
-/// Conservative slow-path emission for all JIT-direct ICGet sites (default ON —
-/// the fast-path emitter has an unresolved crash with HlIcSeed-minted function-body
-/// ICs). JS_JIT_IC_CONSERVATIVE=0 restores the fast path for bisection/perf work.
-let private useConservativeJitICGet =
-    System.Environment.GetEnvironmentVariable("JS_JIT_IC_CONSERVATIVE") <> "0"
 
 /// Load 32-bit shape ID from [rax+4]: mov ecx, [rax+4] (after uniform header)
 let icLoadShapeRax () = movReg32MemDisp8 Reg.RCX Reg.RAX 4y
@@ -792,28 +688,6 @@ let private movImmBestU64 (dst: Reg) (value: uint64) =
         X64.movImm32 dst (uint32 value)
     else
         X64.movImm64 dst value
-
-let private storeGcSiteDiagnostic (ctx: AllocCtx) (kind: string) (allocationBytes: int) (map: GcStackMap) =
-    if not (gcSiteTraceEnabled()) then
-        Nil
-    else
-        let desc =
-            sprintf
-                "func=%s kind=%s ap=%d bytes=%d roots=%d bitmapWords=%d base=%d slots=%d"
-                currentCompileFuncName
-                kind
-                ctx.NextAllocSafepoint
-                allocationBytes
-                map.RootSlotCount
-                map.BitmapWords.Length
-                map.BaseOffset
-                map.SlotCount
-        let siteId = registerGcSite desc
-        seqList [
-            Instr(X64.movImm64 Reg.RDX (uint64 (int64 gcSiteDiagBuf)))
-            Instr(movImmBest Reg.RAX siteId)
-            Instr(movMemReg Reg.RDX Reg.RAX)
-        ]
 
 type private RawJumpKind =
     | RawJmp32
@@ -1409,7 +1283,6 @@ let private structuredGcCheckForAllocation (ctx: AllocCtx) (callerSavedRegs: Reg
                 (lblGcTrig, seqList [
                     yield Context.syncAllocPtr
                     yield! saves
-                    yield storeGcSiteDiagnostic ctx "jit-inline-alloc" allocationBytes stackMap
                     yield storeRootHomes stackMap
                     yield pushGcBitmapRootFrame stackMap
                     yield Instr(X64.movRegReg Reg.RBX Reg.RSP)
@@ -5053,7 +4926,6 @@ let private genRegisteredBuiltinCall (ctx: AllocCtx) (builtins: BuiltinRegistry)
             yield Instr(X64.movRegReg allocPtrReg Reg.RCX)
             yield Context.syncAllocPtr
             yield! allocatedCallerSaved |> List.map (fun reg -> Instr(X64.push reg))
-            yield storeGcSiteDiagnostic ctx ("builtin:" + name) 0 stackMap
             yield storeRootHomes stackMap
             yield pushGcBitmapRootFrame stackMap
             yield (if alignPad > 0 then pushStackAlignPad else Nil)
@@ -6472,7 +6344,6 @@ let rec private genPrimopWithCallerSaved
                     (lblGcTrig, seqList [
                         yield Context.syncAllocPtr
                         yield! saves
-                        yield storeGcSiteDiagnostic ctx "alloc-bytes" 0 stackMap
                         yield storeRootHomes stackMap
                         yield pushGcBitmapRootFrame stackMap
                         yield Instr(X64.movRegReg Reg.RBX Reg.RSP)
@@ -6556,7 +6427,6 @@ let rec private genPrimopWithCallerSaved
                     yield ("gc_trig", seqList [
                         Context.syncAllocPtr  // Write R12 to ctx.AllocPtr so GC sees real frontier
                         yield! saves
-                        storeGcSiteDiagnostic ctx "alloc-ptr" 0 stackMap
                         storeRootHomes stackMap
                         pushGcBitmapRootFrame stackMap
                         Instr(X64.movRegReg Reg.RDX Reg.RSP)
@@ -8732,7 +8602,6 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     (lblGcTrig, seqList [
                         yield Context.syncAllocPtr  // Write R12 to ctx.AllocPtr so GC sees real frontier
                         yield! saves
-                        yield storeGcSiteDiagnostic ctx "let-alloc-ptr" 0 stackMap
                         yield storeRootHomes stackMap
                         yield pushGcBitmapRootFrame stackMap
                         yield Instr(X64.movRegReg Reg.RBX Reg.RSP)
@@ -9476,379 +9345,217 @@ let rec compile (ctx: AllocCtx) (builtins: BuiltinRegistry) (expr: Expr) : S =
             // here; this one did not, so the result of a property read was in no stack
             // map at any later safepoint.)
             ctx.RootKinds.[vr] <- true
-            let icRootFrame = if disableICGetForDebug then None else icGetRootFrame ctx vr obj body
+            let icRootFrame = icGetRootFrame ctx vr obj body
             acc.Add(enterICGetRootFrame icRootFrame)
-            if disableICGetForDebug then
-                acc.Add(seqList [
-                    Instr(X64.movImm64 Reg.RAX 3UL)
-                    storeTo ctx loc
-                    compile ctx builtins body
-                ])
-            elif not usePolymorphicIC then
-                // Save ALL allocatable regs unconditionally. In loops, regs allocated
-                // after the IC block (later in the loop body) are live on re-entry.
-                // Only saving currently-allocated regs would miss those later allocations.
-                let regsToSave = allocatableRegs
-                let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
-                let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+            // Save ALL allocatable regs unconditionally. In loops, regs allocated
+            // after the IC block (later in the loop body) are live on re-entry.
+            // Only saving currently-allocated regs would miss those later allocations.
+            let regsToSave = allocatableRegs
+            let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
+            let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
 
-                // Monomorphic IC (but uses PolyICData format for compatibility)
-                // IC data layout: [0:EntryCount][4:State][8:ShapeId(8B)][16:ByteOffset(4B)][20:ProtoValidity(4B)]
-                let validityCellBaseOff = 144  // RuntimeContext.ValidityCellBase offset
-                acc.Add(LabelBlock [
-                    // Guard: if obj is not a heap pointer (tag != 0), return undefined
-                    ("ic_start", seqList (
-                        saveInstrs @ [
-                        loadAtom ctx obj
+            // Monomorphic IC (but uses PolyICData format for compatibility)
+            // IC data layout: [0:EntryCount][4:State][8:ShapeId(8B)][16:ByteOffset(4B)][20:ProtoValidity(4B)]
+            let validityCellBaseOff = 144  // RuntimeContext.ValidityCellBase offset
+            acc.Add(LabelBlock [
+                // Guard: if obj is not a heap pointer (tag != 0), return undefined
+                ("ic_start", seqList (
+                    saveInstrs @ [
+                    loadAtom ctx obj
+                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
+                    Instr(andImmBest Reg.RDX 7)
+                ]))
+                ("ic_guard", Br(Cond.CNotZero(Reg.RDX), "ic_undef", "ic_fast"))
+                ("ic_undef", seqList [
+                    // RDX = tag (obj & 7), RAX = original value
+                    // Check null/undefined: (tag & ~1) == 2 → tag is 2 (null) or 3 (undefined)
+                    Instr(X64.movRegReg Reg.RCX Reg.RDX)
+                    Instr(andImmBest Reg.RCX -2)
+                    Instr(X64.subImmBest Reg.RCX 2)
+                ])
+                ("ic_null_chk", Br(Cond.CZero Reg.RCX, "ic_throw_te", "ic_ret_undef"))
+                ("ic_throw_te", seqList [
+                    // null or undefined → call trampoline which creates TypeError and throws.
+                    // Save property hash to diagBuf, then call trampoline.
+                    // CallAddr is a TERMINAL in S-tree — trampoline either unwinds or returns here.
+                    Instr(X64.movImm64 Reg.RCX (uint64 propHash))
+                    Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
+                    Instr(movMemReg Reg.RDX Reg.RCX)
+                    Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
+                    Instr(X64.movImm64 Reg.RCX 1UL)
+                    Instr(movMemReg Reg.RDX Reg.RCX)
+                    Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
+                    Instr(movMemReg Reg.RDX Reg.RAX)
+                    Instr(X64.push Reg.RAX)  // push original value as arg
+                    if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
+                    else Instr(X64.movImm32 Reg.RAX 3u)
+                ])
+                // Trampoline returned → abort case (no catch handler).
+                // Return undefined as the property value (graceful degradation).
+                ("ic_abort_fallback", seqList (
+                    [Instr(X64.addImmBest Reg.RSP 8)   // pop arg
+                     Instr(X64.movImm64 Reg.RCX 3UL)  // undefined
+                    ] @ restoreInstrs @ [
+                     Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                     storeTo ctx loc
+                     Goto "ic_done"
+                    ]))
+                ("ic_ret_undef", seqList [
+                    // Non-null/undefined primitive (Smi, boolean, symbol)
+                    // Redirect to slow path for prototype lookup
+                    Instr(X64.push Reg.RAX)
+                    Goto "ic_miss"
+                ])
+                ("ic_fast", seqList [
+                    Instr(X64.push Reg.RAX)
+                    Heap.absFromOffset Reg.RAX Reg.RAX
+                    Instr(icLoadShapeRax())
+                    Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))
+                    Instr(icLoadDwordRdx())
+                    Br(Cond.CNotEqual(Reg.RCX, Reg.RDX), "ic_miss", "ic_hit")
+                ])
+                ("ic_hit", seqList [
+                        Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))
+                        Instr(icLoadR11FromR8Disp8 4y)
+                        Instr(icLoadDwordR8())
+                        Br(Cond.CNotZero Reg.R11, "ic_check_cell", "ic_hit_own")
+                    ])
+                ("ic_hit_own", seqList (
+                    [
+                        Instr(X64.pop Reg.RAX)
+                        Heap.absFromOffset Reg.RAX Reg.RAX
+                        Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R8)
+                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    ] @ restoreInstrs @ [
+                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                        storeTo ctx loc
+                        Goto "ic_done"
+                    ]))
+                ("ic_check_cell", seqList [
+                        loadContextField Reg.R9 validityCellBaseOff
+                        Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.R11)
+                        Br(Cond.CZero Reg.R9, "ic_miss", "ic_hit_cached")
+                    ])
+                ("ic_hit_cached", seqList (
+                    [
+                        Instr(X64.pop Reg.RAX)
+                        Instr(X64.movRegReg Reg.RAX Reg.R8)
+                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    ] @ restoreInstrs @ [
+                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                        storeTo ctx loc
+                        Goto "ic_done"
+                    ]))
+                ("ic_miss", seqList [
+                        Instr(X64.pop Reg.RCX)
+                        // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
+                        Instr(X64.push Reg.RCX)
+                        loadContextField Reg.RCX Context.AllocPtr
+                        Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+                        Instr(X64.jleRel32 3)
+                        Instr(X64.movRegReg allocPtrReg Reg.RCX)
+                        Context.syncAllocPtr
+                        Instr(X64.pop Reg.RCX)
+                        Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.movImm64 Reg.RAX (uint64 propHash))
+                        Instr(X64.push Reg.RAX)
+                        Instr(X64.push Reg.RCX)
+                        if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+                        else Instr(X64.movImm64 Reg.RAX 0UL)
+                        Instr(X64.addImmBest Reg.RSP 24)
+                        // Reload R12 from context[0] — the IC slow path is a CPS-compiled
+                        // function that may advance context[0] via store64i (e.g. function
+                        // prototype auto-creation) without updating R12.
+                        Context.reloadAllocPtr
+                        // Check for accessor sentinel (value == 0x7, tag 7 Reserved2)
                         Instr(X64.movRegReg Reg.RDX Reg.RAX)
                         Instr(andImmBest Reg.RDX 7)
+                        Instr(X64.subImmBest Reg.RDX 7)
+                    ])
+                ("ic_sentinel_chk", Br(Cond.CZero Reg.RDX, "ic_accessor", "ic_miss_normal"))
+                ("ic_accessor", seqList [
+                        // Check ProxyTarget — if non-zero, this is a proxy get dispatch
+                        loadContextField Reg.RDX Context.ProxyTarget   // ProxyTarget offset
+                        Instr(X64.testRegReg Reg.RDX Reg.RDX)
+                    ])
+                ("ic_proxy_chk", Br(Cond.CNotZero(Reg.RDX), "ic_proxy_get", "ic_accessor_normal"))
+                ("ic_proxy_get", seqList (
+                    [
+                        // Proxy get: call getTrap(target, propKey, receiver) via fn_apply
+                        // Build args array: [target, propKey, receiver] at heap alloc ptr
+                        loadContextField Reg.RAX Context.AllocPtr   // AllocPtr
+                        // Array header: heapTag=4(Array), magic=0x42, length=3
+                        Instr(X64.movImm64 Reg.RCX (uint64 (4L ||| (0x42L <<< 8) ||| (3L <<< 16))))
+                        Instr(movMemReg32 Reg.RAX Reg.RCX)              // store header at [RAX]
+                        Instr(X64.movImm64 Reg.RCX 0UL)
+                        Instr(movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)      // companion = null(0) at [RAX+4]
+                        // Elements: target at +8, propKey at +12, receiver at +16
+                        loadContextField Reg.RCX Context.ProxyTarget  // ProxyTarget
+                        Instr(movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)
+                        loadContextField Reg.RCX Context.ProxyPropKey  // ProxyPropKey
+                        Instr(movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
+                        loadContextField Reg.RCX Context.ProxyReceiver  // ProxyReceiver
+                        Instr(movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)
+                        // Convert allocPtr to heap offset for args array value
+                        Heap.subBase Reg.RAX
+                        Instr(X64.movRegReg Reg.RDX Reg.RAX)  // RDX = argsArray (heap offset)
+                        // Bump AllocPtr past the array (24 bytes)
+                        loadContextField Reg.RAX Context.AllocPtr
+                        Instr(X64.addImmBest Reg.RAX 24)
+                        storeContextField Context.AllocPtr Reg.RAX
+                        Instr(X64.movRegReg allocPtrReg Reg.RAX)
+                        // Clear ProxyTarget to prevent re-triggering
+                        Instr(X64.movImm64 Reg.RCX 0UL)
+                        storeContextField Context.ProxyTarget Reg.RCX
+                        // Call fn_apply(fn=getTrap, thisArg=handler, argsArray)
+                        loadContextField Reg.RAX Context.AccessorGetterFn   // AccessorGetterFn (getTrap fn)
+                        loadContextField Reg.RCX Context.AccessorThisObj   // AccessorThisObj (handler)
+                        Instr(X64.push Reg.RDX)        // push argsArray
+                        Instr(X64.push Reg.RCX)        // push thisArg (handler)
+                        Instr(X64.push Reg.RAX)        // push fn (getTrap)
+                        if fnApplyAddr <> 0L then CallAddr fnApplyAddr
+                        else Instr(X64.movImm64 Reg.RAX 3UL)
+                        Instr(X64.addImmBest Reg.RSP 24)
+                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    ] @ restoreInstrs @ [
+                        Context.reloadAllocPtr
+                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                        storeTo ctx loc
+                        Goto "ic_done"
                     ]))
-                    ("ic_guard", Br(Cond.CNotZero(Reg.RDX), "ic_undef", "ic_fast"))
-                    ("ic_undef", seqList [
-                        // RDX = tag (obj & 7), RAX = original value
-                        // Check null/undefined: (tag & ~1) == 2 → tag is 2 (null) or 3 (undefined)
-                        Instr(X64.movRegReg Reg.RCX Reg.RDX)
-                        Instr(andImmBest Reg.RCX -2)
-                        Instr(X64.subImmBest Reg.RCX 2)
-                    ])
-                    ("ic_null_chk", Br(Cond.CZero Reg.RCX, "ic_throw_te", "ic_ret_undef"))
-                    ("ic_throw_te", seqList [
-                        // null or undefined → call trampoline which creates TypeError and throws.
-                        // Save property hash to diagBuf, then call trampoline.
-                        // CallAddr is a TERMINAL in S-tree — trampoline either unwinds or returns here.
-                        Instr(X64.movImm64 Reg.RCX (uint64 propHash))
-                        Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
-                        Instr(movMemReg Reg.RDX Reg.RCX)
-                        Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
-                        Instr(X64.movImm64 Reg.RCX 1UL)
-                        Instr(movMemReg Reg.RDX Reg.RCX)
-                        Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
-                        Instr(movMemReg Reg.RDX Reg.RAX)
-                        Instr(X64.push Reg.RAX)  // push original value as arg
-                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
-                        else Instr(X64.movImm32 Reg.RAX 3u)
-                    ])
-                    // Trampoline returned → abort case (no catch handler).
-                    // Return undefined as the property value (graceful degradation).
-                    ("ic_abort_fallback", seqList (
-                        [Instr(X64.addImmBest Reg.RSP 8)   // pop arg
-                         Instr(X64.movImm64 Reg.RCX 3UL)  // undefined
-                        ] @ restoreInstrs @ [
-                         Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                         storeTo ctx loc
-                         Goto "ic_done"
-                        ]))
-                    ("ic_ret_undef", seqList [
-                        // Non-null/undefined primitive (Smi, boolean, symbol)
-                        // Redirect to slow path for prototype lookup
-                        Instr(X64.push Reg.RAX)
-                        Goto "ic_miss"
-                    ])
-                    ("ic_fast", seqList [
-                        Instr(X64.push Reg.RAX)
-                        Heap.absFromOffset Reg.RAX Reg.RAX
-                        Instr(icLoadShapeRax())
-                        Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))
-                        Instr(icLoadDwordRdx())
-                        Br(Cond.CNotEqual(Reg.RCX, Reg.RDX), "ic_miss", "ic_hit")
-                    ])
-                    ("ic_hit", seqList [
-                            Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))
-                            Instr(icLoadR11FromR8Disp8 4y)
-                            Instr(icLoadDwordR8())
-                            Br(Cond.CNotZero Reg.R11, "ic_check_cell", "ic_hit_own")
-                        ])
-                    ("ic_hit_own", seqList (
-                        [
-                            Instr(X64.pop Reg.RAX)
-                            Heap.absFromOffset Reg.RAX Reg.RAX
-                            Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R8)
-                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ restoreInstrs @ [
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                            storeTo ctx loc
-                            Goto "ic_done"
-                        ]))
-                    ("ic_check_cell", seqList [
-                            loadContextField Reg.R9 validityCellBaseOff
-                            Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.R11)
-                            Br(Cond.CZero Reg.R9, "ic_miss", "ic_hit_cached")
-                        ])
-                    ("ic_hit_cached", seqList (
-                        [
-                            Instr(X64.pop Reg.RAX)
-                            Instr(X64.movRegReg Reg.RAX Reg.R8)
-                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ restoreInstrs @ [
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                            storeTo ctx loc
-                            Goto "ic_done"
-                        ]))
-                    ("ic_miss", seqList [
-                            Instr(X64.pop Reg.RCX)
-                            // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
-                            Instr(X64.push Reg.RCX)
-                            loadContextField Reg.RCX Context.AllocPtr
-                            Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
-                            Instr(X64.jleRel32 3)
-                            Instr(X64.movRegReg allocPtrReg Reg.RCX)
-                            Context.syncAllocPtr
-                            Instr(X64.pop Reg.RCX)
-                            Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
-                            Instr(X64.push Reg.RAX)
-                            Instr(X64.movImm64 Reg.RAX (uint64 propHash))
-                            Instr(X64.push Reg.RAX)
-                            Instr(X64.push Reg.RCX)
-                            if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-                            else Instr(X64.movImm64 Reg.RAX 0UL)
-                            Instr(X64.addImmBest Reg.RSP 24)
-                            // Reload R12 from context[0] — the IC slow path is a CPS-compiled
-                            // function that may advance context[0] via store64i (e.g. function
-                            // prototype auto-creation) without updating R12.
-                            Context.reloadAllocPtr
-                            // Check for accessor sentinel (value == 0x7, tag 7 Reserved2)
-                            Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                            Instr(andImmBest Reg.RDX 7)
-                            Instr(X64.subImmBest Reg.RDX 7)
-                        ])
-                    ("ic_sentinel_chk", Br(Cond.CZero Reg.RDX, "ic_accessor", "ic_miss_normal"))
-                    ("ic_accessor", seqList [
-                            // Check ProxyTarget — if non-zero, this is a proxy get dispatch
-                            loadContextField Reg.RDX Context.ProxyTarget   // ProxyTarget offset
-                            Instr(X64.testRegReg Reg.RDX Reg.RDX)
-                        ])
-                    ("ic_proxy_chk", Br(Cond.CNotZero(Reg.RDX), "ic_proxy_get", "ic_accessor_normal"))
-                    ("ic_proxy_get", seqList (
-                        [
-                            // Proxy get: call getTrap(target, propKey, receiver) via fn_apply
-                            // Build args array: [target, propKey, receiver] at heap alloc ptr
-                            loadContextField Reg.RAX Context.AllocPtr   // AllocPtr
-                            // Array header: heapTag=4(Array), magic=0x42, length=3
-                            Instr(X64.movImm64 Reg.RCX (uint64 (4L ||| (0x42L <<< 8) ||| (3L <<< 16))))
-                            Instr(movMemReg32 Reg.RAX Reg.RCX)              // store header at [RAX]
-                            Instr(X64.movImm64 Reg.RCX 0UL)
-                            Instr(movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)      // companion = null(0) at [RAX+4]
-                            // Elements: target at +8, propKey at +12, receiver at +16
-                            loadContextField Reg.RCX Context.ProxyTarget  // ProxyTarget
-                            Instr(movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)
-                            loadContextField Reg.RCX Context.ProxyPropKey  // ProxyPropKey
-                            Instr(movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
-                            loadContextField Reg.RCX Context.ProxyReceiver  // ProxyReceiver
-                            Instr(movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)
-                            // Convert allocPtr to heap offset for args array value
-                            Heap.subBase Reg.RAX
-                            Instr(X64.movRegReg Reg.RDX Reg.RAX)  // RDX = argsArray (heap offset)
-                            // Bump AllocPtr past the array (24 bytes)
-                            loadContextField Reg.RAX Context.AllocPtr
-                            Instr(X64.addImmBest Reg.RAX 24)
-                            storeContextField Context.AllocPtr Reg.RAX
-                            Instr(X64.movRegReg allocPtrReg Reg.RAX)
-                            // Clear ProxyTarget to prevent re-triggering
-                            Instr(X64.movImm64 Reg.RCX 0UL)
-                            storeContextField Context.ProxyTarget Reg.RCX
-                            // Call fn_apply(fn=getTrap, thisArg=handler, argsArray)
-                            loadContextField Reg.RAX Context.AccessorGetterFn   // AccessorGetterFn (getTrap fn)
-                            loadContextField Reg.RCX Context.AccessorThisObj   // AccessorThisObj (handler)
-                            Instr(X64.push Reg.RDX)        // push argsArray
-                            Instr(X64.push Reg.RCX)        // push thisArg (handler)
-                            Instr(X64.push Reg.RAX)        // push fn (getTrap)
-                            if fnApplyAddr <> 0L then CallAddr fnApplyAddr
-                            else Instr(X64.movImm64 Reg.RAX 3UL)
-                            Instr(X64.addImmBest Reg.RSP 24)
-                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ restoreInstrs @ [
-                            Context.reloadAllocPtr
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                            storeTo ctx loc
-                            Goto "ic_done"
-                        ]))
-                    ("ic_accessor_normal", seqList (
-                        [
-                            // Normal accessor: call the getter function
-                            loadContextField Reg.RAX Context.AccessorGetterFn   // AccessorGetterFn offset
-                            loadContextField Reg.RCX Context.AccessorThisObj   // AccessorThisObj offset
-                            Instr(X64.movImm64 Reg.RDX 3UL)  // undefined (no args array)
-                            Instr(X64.push Reg.RDX)        // push argsArray
-                            Instr(X64.push Reg.RCX)        // push thisArg
-                            Instr(X64.push Reg.RAX)        // push fn
-                            if fnApplyAddr <> 0L then CallAddr fnApplyAddr
-                            else Instr(X64.movImm64 Reg.RAX 3UL)  // fallback: undefined
-                            Instr(X64.addImmBest Reg.RSP 24)
-                            // RAX = getter return value
-                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ restoreInstrs @ [
-                            Context.reloadAllocPtr
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                            storeTo ctx loc
-                            Goto "ic_done"
-                        ]))
-                    ("ic_miss_normal", seqList (
-                        [
-                            Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ restoreInstrs @ [
-                            // Reload R12 from context — slow path may have bumped AllocPtr
-                            Context.reloadAllocPtr
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                            storeTo ctx loc
-                            Goto "ic_done"
-                        ]))
-                    ("ic_done", seqList [leaveICGetRootFrame icRootFrame loc; compile ctx builtins body])
-                ])
-            else
-                // Polymorphic IC
-                let picValidityCellBaseOff = 144  // RuntimeContext.ValidityCellBase offset
-                // Save ALL allocatable regs unconditionally (same rationale as mono IC)
-                let picRegsToSave = allocatableRegs
-                let picSaveInstrs = picRegsToSave |> List.map (fun reg -> Instr(X64.push reg))
-                let picRestoreInstrs = picRegsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-                acc.Add(LabelBlock [
-                    // Guard: if obj is not a heap pointer (tag != 0), return undefined
-                    ("pic_start", seqList (
-                        picSaveInstrs @ [
-                        loadAtom ctx obj
-                        Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                        Instr(andImmBest Reg.RDX 7)
+                ("ic_accessor_normal", seqList (
+                    [
+                        // Normal accessor: call the getter function
+                        loadContextField Reg.RAX Context.AccessorGetterFn   // AccessorGetterFn offset
+                        loadContextField Reg.RCX Context.AccessorThisObj   // AccessorThisObj offset
+                        Instr(X64.movImm64 Reg.RDX 3UL)  // undefined (no args array)
+                        Instr(X64.push Reg.RDX)        // push argsArray
+                        Instr(X64.push Reg.RCX)        // push thisArg
+                        Instr(X64.push Reg.RAX)        // push fn
+                        if fnApplyAddr <> 0L then CallAddr fnApplyAddr
+                        else Instr(X64.movImm64 Reg.RAX 3UL)  // fallback: undefined
+                        Instr(X64.addImmBest Reg.RSP 24)
+                        // RAX = getter return value
+                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    ] @ restoreInstrs @ [
+                        Context.reloadAllocPtr
+                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                        storeTo ctx loc
+                        Goto "ic_done"
                     ]))
-                    ("pic_guard", Br(Cond.CNotZero(Reg.RDX), "pic_undef", "pic_fast"))
-                    ("pic_undef", seqList [
-                        // RDX = tag (obj & 7), RAX = original value
-                        // Check null/undefined: (tag & ~1) == 2 → tag is 2 (null) or 3 (undefined)
-                        Instr(X64.movRegReg Reg.RCX Reg.RDX)
-                        Instr(andImmBest Reg.RCX -2)
-                        Instr(X64.subImmBest Reg.RCX 2)
-                    ])
-                    ("pic_null_chk", Br(Cond.CZero Reg.RCX, "pic_throw_te", "pic_ret_undef"))
-                    ("pic_throw_te", seqList [
-                        Instr(X64.movImm64 Reg.RCX (uint64 propHash))
-                        Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
-                        Instr(movMemReg Reg.RDX Reg.RCX)
-                        Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
-                        Instr(X64.movImm64 Reg.RCX 1UL)
-                        Instr(movMemReg Reg.RDX Reg.RCX)
-                        Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
-                        Instr(movMemReg Reg.RDX Reg.RAX)
-                        Instr(X64.push Reg.RAX)
-                        if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
-                        else Instr(X64.movImm32 Reg.RAX 3u)
-                    ])
-                    ("pic_abort_fallback", seqList (
-                        [Instr(X64.addImmBest Reg.RSP 8)
-                         Instr(X64.movImm64 Reg.RCX 3UL)
-                        ] @ picRestoreInstrs @ [
-                         Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                         storeTo ctx loc
-                         Goto "pic_done"
-                        ]))
-                    ("pic_ret_undef", seqList [
-                        // Non-null/undefined primitive (Smi, boolean, symbol)
-                        // Redirect to slow path for prototype lookup
-                        Instr(X64.push Reg.RAX)
-                        Goto "pic_miss"
-                    ])
-                    ("pic_fast", seqList [
-                        Instr(X64.push Reg.RAX)
-                        Heap.absFromOffset Reg.RAX Reg.RAX
-                        Instr(icLoadShapeRax())
-                        Instr(X64.movImm64 Reg.R8 (uint64 icDataAddr))
-                        Instr(icLoadR9FromR8())
-                        Goto "pic_chk0"
-                    ])
-                    ("pic_chk0", seqList [
-                        Instr(icLoadEdxFromR8Disp8 8y)
-                        Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
-                        Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit0", "pic_chk1")
-                    ])
-                    ("pic_hit0", seqList [
-                            Instr(icLoadR11FromR8Disp8 16y)
-                            Instr(icLoadEdxFromR8Disp8 20y)
-                            Br(Cond.CNotZero Reg.RDX, "pic_chkcell", "pic_own0")
-                        ])
-                    ("pic_own0", seqList (
-                        [ Instr(X64.pop Reg.RAX); Heap.absFromOffset Reg.RAX Reg.RAX
-                          Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ picRestoreInstrs @ [
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                            Goto "pic_done" ]))
-                    ("pic_chk1", seqList [
-                        Instr(X64.movImm64 Reg.RDX 2UL); Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
-                        Br(Cond.CLess(Reg.R9, Reg.RDX), "pic_miss", "pic_chk1l") ])
-                    ("pic_chk1l", seqList [
-                        Instr(icLoadEdxFromR8Disp8 24y); Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
-                        Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit1", "pic_chk2") ])
-                    ("pic_hit1", seqList [
-                            Instr(icLoadR11FromR8Disp8 32y); Instr(icLoadEdxFromR8Disp8 36y)
-                            Br(Cond.CNotZero Reg.RDX, "pic_chkcell", "pic_own1") ])
-                    ("pic_own1", seqList (
-                        [ Instr(X64.pop Reg.RAX); Heap.absFromOffset Reg.RAX Reg.RAX
-                          Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ picRestoreInstrs @ [
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                            Goto "pic_done" ]))
-                    ("pic_chk2", seqList [
-                        Instr(X64.movImm64 Reg.RDX 3UL); Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
-                        Br(Cond.CLess(Reg.R9, Reg.RDX), "pic_miss", "pic_chk2l") ])
-                    ("pic_chk2l", seqList [
-                        Instr(icLoadEdxFromR8Disp8 40y); Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
-                        Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit2", "pic_chk3") ])
-                    ("pic_hit2", seqList [
-                            Instr(icLoadR11FromR8Disp8 48y); Instr(icLoadEdxFromR8Disp8 52y)
-                            Br(Cond.CNotZero Reg.RDX, "pic_chkcell", "pic_own2") ])
-                    ("pic_own2", seqList (
-                        [ Instr(X64.pop Reg.RAX); Heap.absFromOffset Reg.RAX Reg.RAX
-                          Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ picRestoreInstrs @ [
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                            Goto "pic_done" ]))
-                    ("pic_chk3", seqList [
-                        Instr(X64.movImm64 Reg.RDX 4UL); Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
-                        Br(Cond.CLess(Reg.R9, Reg.RDX), "pic_miss", "pic_chk3l") ])
-                    ("pic_chk3l", seqList [
-                        Instr(icLoadEdxFromR8Disp8 56y); Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
-                        Br(Cond.CEqual(Reg.RCX, Reg.RDX), "pic_hit3", "pic_miss") ])
-                    ("pic_hit3", seqList [
-                            Instr(icLoadR11FromR8Disp8 64y); Instr(icLoadEdxFromR8Disp8 68y)
-                            Br(Cond.CNotZero Reg.RDX, "pic_chkcell", "pic_own3") ])
-                    ("pic_own3", seqList (
-                        [ Instr(X64.pop Reg.RAX); Heap.absFromOffset Reg.RAX Reg.RAX
-                          Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ picRestoreInstrs @ [
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                            Goto "pic_done" ]))
-                    ("pic_chkcell", seqList [
-                            loadContextField Reg.R9 picValidityCellBaseOff
-                            Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.RDX)
-                            Br(Cond.CZero Reg.R9, "pic_miss", "pic_hitcache") ])
-                    ("pic_hitcache", seqList (
-                        [ Instr(X64.pop Reg.RAX); Instr(X64.movRegReg Reg.RAX Reg.R11)
-                          Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ picRestoreInstrs @ [
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                            Goto "pic_done" ]))
-                    ("pic_miss", seqList (
-                        [ Instr(X64.pop Reg.RCX)
-                          // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
-                          Instr(X64.push Reg.RCX)
-                          loadContextField Reg.RCX Context.AllocPtr
-                          Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
-                          Instr(X64.jleRel32 3)
-                          Instr(X64.movRegReg allocPtrReg Reg.RCX)
-                          Context.syncAllocPtr
-                          Instr(X64.pop Reg.RCX)
-                          Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr)); Instr(X64.push Reg.RAX)
-                          Instr(X64.movImm64 Reg.RAX (uint64 propHash)); Instr(X64.push Reg.RAX)
-                          Instr(X64.push Reg.RCX)
-                          if polyICSlowPathAddr <> 0L then CallAddr polyICSlowPathAddr
-                          elif icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-                          else Instr(X64.movImm64 Reg.RAX 0UL)
-                          Instr(X64.addImmBest Reg.RSP 24)
-                          Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                        ] @ picRestoreInstrs @ [
-                            // Reload R12 from context — slow path may have bumped AllocPtr
-                            Context.reloadAllocPtr
-                            Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                            Goto "pic_done" ]))
-                    ("pic_done", seqList [leaveICGetRootFrame icRootFrame loc; compile ctx builtins body])
-                ])
+                ("ic_miss_normal", seqList (
+                    [
+                        Instr(X64.movRegReg Reg.RCX Reg.RAX)
+                    ] @ restoreInstrs @ [
+                        // Reload R12 from context — slow path may have bumped AllocPtr
+                        Context.reloadAllocPtr
+                        Instr(X64.movRegReg Reg.RAX Reg.RCX)
+                        storeTo ctx loc
+                        Goto "ic_done"
+                    ]))
+                ("ic_done", seqList [leaveICGetRootFrame icRootFrame loc; compile ctx builtins body])
+            ])
 
         | other ->
             failwithf "compileLinear returned unexpected node: %A" other
@@ -10199,7 +9906,6 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
 
     // Compile each function as a labeled block
     let swFuncs = System.Diagnostics.Stopwatch.StartNew()
-    writeCpsEntryTraceMap prog.Functions
     let funcBlocks =
         let out = ResizeArray<_>()
         let totalFuncs = prog.Functions.Length
@@ -10282,7 +9988,6 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
             let prologue = seqList [
                 Frame.enter
                 genStackAlloc func.Name frameSize
-                genCpsEntryTrace i
                 genFrameInit ctx initialStackOffset frameSize
                 saveEntryExnChain ctx
             ]
@@ -10342,7 +10047,6 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         genStackAlloc "<main>" mainFrameSize2
         Context.loadPinnedRegsFrom argReg
         conditionalSetEntryRBP
-        genCpsEntryTrace -1
         genFrameInit mainCtx mainInitialStackOffset2 mainFrameSize2
         saveEntryExnChain mainCtx
     ]
@@ -10739,7 +10443,6 @@ let private jitGcCheckForAllocation (ctx: AllocCtx) (cfg: JitCfg) (block: int) (
         jitFlattenS cfg lblGcTrig (Context.syncAllocPtr) |> ignore
         for r in callerSavedRegs do
             jitEmit cfg lblGcTrig (CRaw (X64.push r))
-        jitFlattenS cfg lblGcTrig (storeGcSiteDiagnostic ctx "jit-inline-alloc" allocationBytes stackMap) |> ignore
         jitFlattenS cfg lblGcTrig (storeRootHomes stackMap) |> ignore
         jitFlattenS cfg lblGcTrig (pushGcBitmapRootFrame stackMap) |> ignore
         jitEmit cfg lblGcTrig (CCallLabel (jitEnsureGcTrampolineHelper cfg))
@@ -11112,7 +10815,6 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                 // Trig: save, GC call, restore
                 jitFlattenS cfg lblGcTrig (Context.syncAllocPtr) |> ignore
                 for r in callerSaved do jitEmit cfg lblGcTrig (CRaw (X64.push r))
-                jitFlattenS cfg lblGcTrig (storeGcSiteDiagnostic ctx "let-alloc-ptr" 0 stackMap) |> ignore
                 jitFlattenS cfg lblGcTrig (storeRootHomes stackMap) |> ignore
                 jitFlattenS cfg lblGcTrig (pushGcBitmapRootFrame stackMap) |> ignore
                 jitEmit cfg lblGcTrig (CCallLabel (jitEnsureGcTrampolineHelper cfg))
@@ -11489,380 +11191,35 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
 
 /// JIT compile LetICGet — builds IC S tree and lowers it, returns the done block index.
 and private jitCompileICGet (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg) (curBlock: int) (loc: Location) (obj: Atom) (propHash: int64) (icDataAddr: int64) : int =
-    if useConservativeJitICGet then
-        let regsToSave = allocatableRegs
-        let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
-        let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-        let safeICGet =
-            seqList (
-                saveInstrs @
-                [ loadAtom ctx obj
-                  Instr(X64.push Reg.RAX)
-                  loadContextField Reg.RCX Context.AllocPtr
-                  Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
-                  Instr(X64.jleRel32 3)
-                  Instr(X64.movRegReg allocPtrReg Reg.RCX)
-                  Context.syncAllocPtr
-                  Instr(X64.pop Reg.RCX)
-                  Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
-                  Instr(X64.push Reg.RAX)
-                  Instr(X64.movImm64 Reg.RAX (uint64 propHash))
-                  Instr(X64.push Reg.RAX)
-                  Instr(X64.push Reg.RCX)
-                  if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-                  else Instr(X64.movImm64 Reg.RAX 3UL)
-                  Instr(X64.addImmBest Reg.RSP 24)
-                  Context.reloadAllocPtr
-                  Instr(X64.movRegReg Reg.RCX Reg.RAX) ] @
-                restoreInstrs @
-                [ Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                  storeTo ctx loc ])
-        jitFlattenS cfg curBlock safeICGet |> ignore
-        curBlock
-    elif disableICGetForDebug then
-        jitEmit cfg curBlock (CRaw (X64.movImm64 Reg.RAX 3UL))
-        jitFlattenS cfg curBlock (storeTo ctx loc) |> ignore
-        curBlock
-    elif not usePolymorphicIC then
-        // Monomorphic IC — build S tree with unique labels, convert via jitLowerS
-        let icId = guardLabelCounter
-        guardLabelCounter <- guardLabelCounter + 1
-        let il name = sprintf "%s_%d" name icId
-        let regsToSave = allocatableRegs
-        let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
-        let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-        let validityCellBaseOff = 144
-        let icS = LabelBlock [
-            (il "ic_start", seqList (
-                saveInstrs @ [
-                loadAtom ctx obj
-                Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                Instr(andImmBest Reg.RDX 7)
-            ]))
-            (il "ic_guard", Br(Cond.CNotZero(Reg.RDX), il "ic_undef", il "ic_fast"))
-            (il "ic_undef", seqList [
-                Instr(X64.movRegReg Reg.RCX Reg.RDX)
-                Instr(andImmBest Reg.RCX -2)
-                Instr(X64.subImmBest Reg.RCX 2)
-            ])
-            (il "ic_null_chk", Br(Cond.CZero Reg.RCX, il "ic_throw_te", il "ic_ret_undef"))
-            (il "ic_throw_te", seqList (
-                // Diagnostic: save property hash to diagBuf+8
-                [Instr(X64.movImm64 Reg.RCX (uint64 propHash))
-                 Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
-                 Instr(movMemReg Reg.RDX Reg.RCX)
-                 Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
-                 Instr(X64.movImm64 Reg.RCX 1UL)
-                 Instr(movMemReg Reg.RDX Reg.RCX)
-                 Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
-                 Instr(movMemReg Reg.RDX Reg.RAX)
-                 Instr(X64.push Reg.RAX)
-                 if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
-                 else Instr(X64.movImm32 Reg.RAX 3u)
-                ]))
-            (il "ic_abort_fb", seqList (
-                [Instr(X64.addImmBest Reg.RSP 8)
-                 Instr(X64.movImm64 Reg.RCX 3UL)
-                ] @ restoreInstrs @ [
-                 Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                 storeTo ctx loc
-                 Goto (il "ic_done")
-                ]))
-            (il "ic_ret_undef", seqList [
-                Instr(X64.push Reg.RAX)
-                Goto (il "ic_miss")
-            ])
-            (il "ic_fast", seqList [
-                Instr(X64.push Reg.RAX)
-                Heap.absFromOffset Reg.RAX Reg.RAX
-                Instr(icLoadShapeRax())
-                Instr(X64.movImm64 Reg.RDX (uint64 (icDataAddr + 8L)))
-                Instr(icLoadDwordRdx())
-                Br(Cond.CNotEqual(Reg.RCX, Reg.RDX), il "ic_miss", il "ic_hit")
-            ])
-            (il "ic_hit", seqList [
-                    Instr(X64.movImm64 Reg.R8 (uint64 (icDataAddr + 16L)))
-                    Instr(icLoadR11FromR8Disp8 4y)
-                    Instr(icLoadDwordR8())
-                    Br(Cond.CNotZero Reg.R11, il "ic_check_cell", il "ic_hit_own")
-                ])
-            (il "ic_hit_own", seqList (
-                [
-                    Instr(X64.pop Reg.RAX)
-                    Heap.absFromOffset Reg.RAX Reg.RAX
-                    Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R8)
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ restoreInstrs @ [
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                    storeTo ctx loc
-                    Goto (il "ic_done")
-                ]))
-            (il "ic_check_cell", seqList [
-                    loadContextField Reg.R9 validityCellBaseOff
-                    Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.R11)
-                    Br(Cond.CZero Reg.R9, il "ic_miss", il "ic_hit_cached")
-                ])
-            (il "ic_hit_cached", seqList (
-                [
-                    Instr(X64.pop Reg.RAX)
-                    Instr(X64.movRegReg Reg.RAX Reg.R8)
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ restoreInstrs @ [
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                    storeTo ctx loc
-                    Goto (il "ic_done")
-                ]))
-            (il "ic_miss", seqList [
-                    Instr(X64.pop Reg.RCX)
-                    // Use MAX(R12, context[0]) — CPS builtins (e.g. obj_create) may
-                    // advance context[0] via store64i without updating R12.
-                    Instr(X64.push Reg.RCX)
-                    loadContextField Reg.RCX Context.AllocPtr
-                    Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
-                    Instr(X64.jleRel32 3)
-                    Instr(X64.movRegReg allocPtrReg Reg.RCX)
-                    Context.syncAllocPtr
-                    Instr(X64.pop Reg.RCX)
-                    Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
-                    Instr(X64.push Reg.RAX)
-                    Instr(X64.movImm64 Reg.RAX (uint64 propHash))
-                    Instr(X64.push Reg.RAX)
-                    Instr(X64.push Reg.RCX)
-                    if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-                    else Instr(X64.movImm64 Reg.RAX 0UL)
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    // Reload R12 from context[0] — IC slow path may advance it
-                    Context.reloadAllocPtr
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    Instr(andImmBest Reg.RDX 7)
-                    Instr(X64.subImmBest Reg.RDX 7)
-                ])
-            (il "ic_sentinel_chk", Br(Cond.CZero Reg.RDX, il "ic_accessor", il "ic_miss_normal"))
-            (il "ic_accessor", seqList [
-                    loadContextField Reg.RDX Context.ProxyTarget
-                    Instr(X64.testRegReg Reg.RDX Reg.RDX)
-                ])
-            (il "ic_proxy_chk", Br(Cond.CNotZero(Reg.RDX), il "ic_proxy_get", il "ic_accessor_normal"))
-            (il "ic_proxy_get", seqList (
-                [
-                    loadContextField Reg.RAX Context.AllocPtr
-                    Instr(X64.movImm64 Reg.RCX (uint64 (4L ||| (0x42L <<< 8) ||| (3L <<< 16))))
-                    Instr(movMemReg32 Reg.RAX Reg.RCX)
-                    Instr(X64.movImm64 Reg.RCX 0UL)
-                    Instr(movMemDisp8Reg32 Reg.RAX 4y Reg.RCX)
-                    loadContextField Reg.RCX Context.ProxyTarget
-                    Instr(movMemDisp8Reg32 Reg.RAX 8y Reg.RCX)
-                    loadContextField Reg.RCX Context.ProxyPropKey
-                    Instr(movMemDisp8Reg32 Reg.RAX 12y Reg.RCX)
-                    loadContextField Reg.RCX Context.ProxyReceiver
-                    Instr(movMemDisp8Reg32 Reg.RAX 16y Reg.RCX)
-                    Heap.subBase Reg.RAX
-                    Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                    loadContextField Reg.RAX Context.AllocPtr
-                    Instr(X64.addImmBest Reg.RAX 24)
-                    storeContextField Context.AllocPtr Reg.RAX
-                    Instr(X64.movRegReg allocPtrReg Reg.RAX)
-                    Instr(X64.movImm64 Reg.RCX 0UL)
-                    storeContextField Context.ProxyTarget Reg.RCX
-                    loadContextField Reg.RAX Context.AccessorGetterFn
-                    loadContextField Reg.RCX Context.AccessorThisObj
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RCX)
-                    Instr(X64.push Reg.RAX)
-                    if fnApplyAddr <> 0L then CallAddr fnApplyAddr
-                    else Instr(X64.movImm64 Reg.RAX 3UL)
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ restoreInstrs @ [
-                    Context.reloadAllocPtr
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                    storeTo ctx loc
-                    Goto (il "ic_done")
-                ]))
-            (il "ic_accessor_normal", seqList (
-                [
-                    loadContextField Reg.RAX Context.AccessorGetterFn
-                    loadContextField Reg.RCX Context.AccessorThisObj
-                    Instr(X64.movImm64 Reg.RDX 3UL)
-                    Instr(X64.push Reg.RDX)
-                    Instr(X64.push Reg.RCX)
-                    Instr(X64.push Reg.RAX)
-                    if fnApplyAddr <> 0L then CallAddr fnApplyAddr
-                    else Instr(X64.movImm64 Reg.RAX 3UL)
-                    Instr(X64.addImmBest Reg.RSP 24)
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ restoreInstrs @ [
-                    Context.reloadAllocPtr
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                    storeTo ctx loc
-                    Goto (il "ic_done")
-                ]))
-            (il "ic_miss_normal", seqList (
-                [
-                    Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ restoreInstrs @ [
-                    Context.reloadAllocPtr
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                    storeTo ctx loc
-                    Goto (il "ic_done")
-                ]))
-            (il "ic_done", Instr([| 0x90uy |]))
-        ]
-        let _ = jitLowerS cfg curBlock icS
-        cfg.Labels.[jitScopedLabelKey (il "ic_done")]
-    else
-        // Polymorphic IC — build S tree with unique labels, convert via jitLowerS
-        let picId = guardLabelCounter
-        guardLabelCounter <- guardLabelCounter + 1
-        let pl name = sprintf "%s_%d" name picId
-        let picRegsToSave = allocatableRegs
-        let picSaveInstrs = picRegsToSave |> List.map (fun reg -> Instr(X64.push reg))
-        let picRestoreInstrs = picRegsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
-        let picValidityCellBaseOff = 144
-        let picS = LabelBlock [
-            (pl "pic_start", seqList (
-                picSaveInstrs @ [
-                loadAtom ctx obj
-                Instr(X64.movRegReg Reg.RDX Reg.RAX)
-                Instr(andImmBest Reg.RDX 7)
-            ]))
-            (pl "pic_guard", Br(Cond.CNotZero(Reg.RDX), pl "pic_undef", pl "pic_fast"))
-            (pl "pic_undef", seqList [
-                Instr(X64.movRegReg Reg.RCX Reg.RDX)
-                Instr(andImmBest Reg.RCX -2)
-                Instr(X64.subImmBest Reg.RCX 2)
-            ])
-            (pl "pic_null_chk", Br(Cond.CZero Reg.RCX, pl "pic_throw_te", pl "pic_ret_undef"))
-            (pl "pic_throw_te", seqList [
-                Instr(X64.movImm64 Reg.RCX (uint64 propHash))
-                Instr(X64.movImm64 Reg.RDX typeErrorDiagPropHashAddr)
-                Instr(movMemReg Reg.RDX Reg.RCX)
-                Instr(X64.movImm64 Reg.RDX typeErrorDiagReasonAddr)
-                Instr(X64.movImm64 Reg.RCX 1UL)
-                Instr(movMemReg Reg.RDX Reg.RCX)
-                Instr(X64.movImm64 Reg.RDX typeErrorDiagAuxAddr)
-                Instr(movMemReg Reg.RDX Reg.RAX)
-                Instr(X64.push Reg.RAX)
-                if typeErrorThrowAddr <> 0L then CallAddr typeErrorThrowAddr
-                else Instr(X64.movImm32 Reg.RAX 3u)
-            ])
-            (pl "pic_abort_fb", seqList (
-                [Instr(X64.addImmBest Reg.RSP 8)
-                 Instr(X64.movImm64 Reg.RCX 3UL)
-                ] @ picRestoreInstrs @ [
-                 Instr(X64.movRegReg Reg.RAX Reg.RCX)
-                 storeTo ctx loc
-                 Goto (pl "pic_done")
-                ]))
-            (pl "pic_ret_undef", seqList [
-                Instr(X64.push Reg.RAX)
-                Goto (pl "pic_miss")
-            ])
-            (pl "pic_fast", seqList [
-                Instr(X64.push Reg.RAX)
-                Heap.absFromOffset Reg.RAX Reg.RAX
-                Instr(icLoadShapeRax())
-                Instr(X64.movImm64 Reg.R8 (uint64 icDataAddr))
-                Instr(icLoadR9FromR8())
-                Goto (pl "pic_chk0")
-            ])
-            (pl "pic_chk0", seqList [
-                Instr(icLoadEdxFromR8Disp8 8y)
-                Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
-                Br(Cond.CEqual(Reg.RCX, Reg.RDX), pl "pic_hit0", pl "pic_chk1")
-            ])
-            (pl "pic_hit0", seqList [
-                    Instr(icLoadR11FromR8Disp8 16y)
-                    Instr(icLoadEdxFromR8Disp8 20y)
-                    Br(Cond.CNotZero Reg.RDX, pl "pic_chkcell", pl "pic_own0")
-                ])
-            (pl "pic_own0", seqList (
-                [ Instr(X64.pop Reg.RAX); Heap.absFromOffset Reg.RAX Reg.RAX
-                  Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ picRestoreInstrs @ [
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                    Goto (pl "pic_done") ]))
-            (pl "pic_chk1", seqList [
-                Instr(X64.movImm64 Reg.RDX 2UL); Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
-                Br(Cond.CLess(Reg.R9, Reg.RDX), pl "pic_miss", pl "pic_chk1l") ])
-            (pl "pic_chk1l", seqList [
-                Instr(icLoadEdxFromR8Disp8 24y); Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
-                Br(Cond.CEqual(Reg.RCX, Reg.RDX), pl "pic_hit1", pl "pic_chk2") ])
-            (pl "pic_hit1", seqList [
-                    Instr(icLoadR11FromR8Disp8 32y); Instr(icLoadEdxFromR8Disp8 36y)
-                    Br(Cond.CNotZero Reg.RDX, pl "pic_chkcell", pl "pic_own1") ])
-            (pl "pic_own1", seqList (
-                [ Instr(X64.pop Reg.RAX); Heap.absFromOffset Reg.RAX Reg.RAX
-                  Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ picRestoreInstrs @ [
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                    Goto (pl "pic_done") ]))
-            (pl "pic_chk2", seqList [
-                Instr(X64.movImm64 Reg.RDX 3UL); Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
-                Br(Cond.CLess(Reg.R9, Reg.RDX), pl "pic_miss", pl "pic_chk2l") ])
-            (pl "pic_chk2l", seqList [
-                Instr(icLoadEdxFromR8Disp8 40y); Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
-                Br(Cond.CEqual(Reg.RCX, Reg.RDX), pl "pic_hit2", pl "pic_chk3") ])
-            (pl "pic_hit2", seqList [
-                    Instr(icLoadR11FromR8Disp8 48y); Instr(icLoadEdxFromR8Disp8 52y)
-                    Br(Cond.CNotZero Reg.RDX, pl "pic_chkcell", pl "pic_own2") ])
-            (pl "pic_own2", seqList (
-                [ Instr(X64.pop Reg.RAX); Heap.absFromOffset Reg.RAX Reg.RAX
-                  Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ picRestoreInstrs @ [
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                    Goto (pl "pic_done") ]))
-            (pl "pic_chk3", seqList [
-                Instr(X64.movImm64 Reg.RDX 4UL); Instr(X64.cmpRegReg Reg.R9 Reg.RDX)
-                Br(Cond.CLess(Reg.R9, Reg.RDX), pl "pic_miss", pl "pic_chk3l") ])
-            (pl "pic_chk3l", seqList [
-                Instr(icLoadEdxFromR8Disp8 56y); Instr(X64.cmpRegReg Reg.RCX Reg.RDX)
-                Br(Cond.CEqual(Reg.RCX, Reg.RDX), pl "pic_hit3", pl "pic_miss") ])
-            (pl "pic_hit3", seqList [
-                    Instr(icLoadR11FromR8Disp8 64y); Instr(icLoadEdxFromR8Disp8 68y)
-                    Br(Cond.CNotZero Reg.RDX, pl "pic_chkcell", pl "pic_own3") ])
-            (pl "pic_own3", seqList (
-                [ Instr(X64.pop Reg.RAX); Heap.absFromOffset Reg.RAX Reg.RAX
-                  Instr(movReg32MemSib Reg.RAX Reg.RAX Reg.R11); Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ picRestoreInstrs @ [
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                    Goto (pl "pic_done") ]))
-            (pl "pic_chkcell", seqList [
-                    loadContextField Reg.R9 picValidityCellBaseOff
-                    Instr(movReg32MemSib Reg.R9 Reg.R9 Reg.RDX)
-                    Br(Cond.CZero Reg.R9, pl "pic_miss", pl "pic_hitcache") ])
-            (pl "pic_hitcache", seqList (
-                [ Instr(X64.pop Reg.RAX); Instr(X64.movRegReg Reg.RAX Reg.R11)
-                  Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ picRestoreInstrs @ [
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                    Goto (pl "pic_done") ]))
-            (pl "pic_miss", seqList (
-                [ Instr(X64.pop Reg.RCX)
-                  // Use MAX(R12, context[0]) — CPS builtins may advance context[0] without updating R12
-                  Instr(X64.push Reg.RCX)
-                  loadContextField Reg.RCX Context.AllocPtr
-                  Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
-                  Instr(X64.jleRel32 3)
-                  Instr(X64.movRegReg allocPtrReg Reg.RCX)
-                  Context.syncAllocPtr
-                  Instr(X64.pop Reg.RCX)
-                  Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr)); Instr(X64.push Reg.RAX)
-                  Instr(X64.movImm64 Reg.RAX (uint64 propHash)); Instr(X64.push Reg.RAX)
-                  Instr(X64.push Reg.RCX)
-                  if polyICSlowPathAddr <> 0L then CallAddr polyICSlowPathAddr
-                  elif icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
-                  else Instr(X64.movImm64 Reg.RAX 0UL)
-                  Instr(X64.addImmBest Reg.RSP 24)
-                  Instr(X64.movRegReg Reg.RCX Reg.RAX)
-                ] @ picRestoreInstrs @ [
-                    Context.reloadAllocPtr
-                    Instr(X64.movRegReg Reg.RAX Reg.RCX); storeTo ctx loc
-                    Goto (pl "pic_done") ]))
-            (pl "pic_done", Instr([| 0x90uy |]))
-        ]
-        let _ = jitLowerS cfg curBlock picS
-        cfg.Labels.[jitScopedLabelKey (pl "pic_done")]
+    let regsToSave = allocatableRegs
+    let saveInstrs = regsToSave |> List.map (fun reg -> Instr(X64.push reg))
+    let restoreInstrs = regsToSave |> List.rev |> List.map (fun reg -> Instr(X64.pop reg))
+    let safeICGet =
+        seqList (
+            saveInstrs @
+            [ loadAtom ctx obj
+              Instr(X64.push Reg.RAX)
+              loadContextField Reg.RCX Context.AllocPtr
+              Instr(X64.cmpRegReg Reg.RCX allocPtrReg)
+              Instr(X64.jleRel32 3)
+              Instr(X64.movRegReg allocPtrReg Reg.RCX)
+              Context.syncAllocPtr
+              Instr(X64.pop Reg.RCX)
+              Instr(X64.movImm64 Reg.RAX (uint64 icDataAddr))
+              Instr(X64.push Reg.RAX)
+              Instr(X64.movImm64 Reg.RAX (uint64 propHash))
+              Instr(X64.push Reg.RAX)
+              Instr(X64.push Reg.RCX)
+              if icSlowPathAddr <> 0L then CallAddr icSlowPathAddr
+              else Instr(X64.movImm64 Reg.RAX 3UL)
+              Instr(X64.addImmBest Reg.RSP 24)
+              Context.reloadAllocPtr
+              Instr(X64.movRegReg Reg.RCX Reg.RAX) ] @
+            restoreInstrs @
+            [ Instr(X64.movRegReg Reg.RAX Reg.RCX)
+              storeTo ctx loc ])
+    jitFlattenS cfg curBlock safeICGet |> ignore
+    curBlock
 
 /// JIT compile LowIR to JitCfg blocks — mirrors compile but emits directly.
 /// LetICGet is extracted to jitCompileICGet to reduce stack frame size.
@@ -12151,7 +11508,7 @@ let private jitCompile (ctx: AllocCtx) (builtins: BuiltinRegistry) (cfg: JitCfg)
                     icPropHashes.[icDataAddr] <- propHash
                     let loc = allocate ctx vr
                     ctx.RootKinds.[vr] <- true
-                    let icRootFrame = if disableICGetForDebug then None else icGetRootFrame ctx vr obj body
+                    let icRootFrame = icGetRootFrame ctx vr obj body
                     let icEntryBlock = jitFlattenS cfg curBlock (enterICGetRootFrame icRootFrame)
                     let icDoneBlock = jitCompileICGet ctx builtins cfg icEntryBlock loc obj propHash icDataAddr
                     let icDoneBlock = jitFlattenS cfg icDoneBlock (leaveICGetRootFrame icRootFrame loc)
@@ -12189,10 +11546,6 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
                     f.Body
         if not jsCallConvention then
             lintUnrootedValuesInBody builtins functionMaySafepoints "<main>" 0 [||] functionRootInfo.MainVRegRoots prog.Main
-    let traceCodegenFuncs =
-        match System.Environment.GetEnvironmentVariable("JS_CODEGEN_FUNC_TRACE") with
-        | "1" | "true" | "TRUE" | "True" -> true
-        | _ -> false
     let codegenPhaseTrace =
         match System.Environment.GetEnvironmentVariable("JS_CODEGEN_PHASE_TRACE") with
         | "1" | "true" | "TRUE" | "True" -> true
@@ -12225,14 +11578,11 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
 
     // Compile each function
     let swFuncs = System.Diagnostics.Stopwatch.StartNew()
-    writeCpsEntryTraceMap dedupedFuncs
     let totalFuncs = dedupedFuncs.Length
     for fi = 0 to totalFuncs - 1 do
         if fi > 0 && fi % 100 = 0 then
             eprintfn "[jit-codegen-funcs] %d/%d (%dms)" fi totalFuncs swFuncs.ElapsedMilliseconds
         let func = dedupedFuncs.[fi]
-        if traceCodegenFuncs then
-            eprintfn "[jit-codegen-func-start] %d/%d '%s'" (fi + 1) totalFuncs func.Name
         let swFuncTotal = System.Diagnostics.Stopwatch.StartNew()
         let markFunc () = swFuncTotal.ElapsedMilliseconds
         currentRootTraceFilter <- System.Environment.GetEnvironmentVariable("JS_GC_ROOT_TRACE_FUNC") |> Option.ofObj
@@ -12250,7 +11600,6 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
                     sprintf "[lowir-dump] func=%s params=%d this=%b env=%b directAbi=%b\n%A\n"
                         func.Name func.Params func.ThisParam func.EnvParam func.DirectCallAbi func.Body)
         | _ -> ()
-        let twuBefore = twuSiteCounter
         let initialStackOffset = Frame.firstInternalSpillSlot
         let exnChainSlot = exnChainSlotFor initialStackOffset func.Body
         let tExn = markFunc ()
@@ -12340,15 +11689,9 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         try jitCompile ctx builtins cfg bodyStartBlock func.Body |> ignore
         with ex -> failwithf "Error compiling function '%s' with %d params: %s" func.Name func.Params ex.Message
         currentCompileFuncName <- ""
-        let twuAfter = twuSiteCounter
         let tFunc = swFunc.ElapsedMilliseconds
         let icCount = icGetCounter - icBefore
         let blocksCreated = cfg.Blocks.Count - blocksBefore
-        match System.Environment.GetEnvironmentVariable("JS_DEBUG_TWU_FUNC_RANGES") with
-        | null | "" -> ()
-        | _ when twuAfter > twuBefore ->
-            eprintfn "[twu-range] func=%s sites=%d..%d frame=%d blocks=%d" func.Name (twuBefore + 1) twuAfter (computeFrameSize ctx initialStackOffset) blocksCreated
-        | _ -> ()
         if tFunc > 500L then
             eprintfn "[jit-codegen-func] '%s' compiled in %dms (frame=%d blocks=%d)" func.Name tFunc (computeFrameSize ctx initialStackOffset) blocksCreated
             eprintfn "  icgets=%d heapload=%d heapstore=%d allocptr=%d callind=%d jscallind=%d" icCount (diagLetHeapLoad-hlBefore) (diagHeapStore-hsBefore) (diagLetAllocPtr-apBefore) (diagCallIndirect-ciBefore) (diagJsCallIndirect-jcBefore)
@@ -12371,7 +11714,6 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         let prologue = seqList [
             Frame.enter
             genStackAlloc func.Name frameSize
-            genCpsEntryTrace fi
             genFrameInit ctx initialStackOffset frameSize
             saveEntryExnChain ctx
         ]
@@ -12473,7 +11815,6 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         genStackAlloc "<main>" mainFrameSize
         Context.loadPinnedRegsFrom argReg
         conditionalSetEntryRBP
-        genCpsEntryTrace -1
         genFrameInit mainCtx mainInitialStackOffset mainFrameSize
         saveEntryExnChain mainCtx
     ]

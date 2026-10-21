@@ -445,13 +445,6 @@ let private dynInsertShapeCountSlot = 169
 // Slot 163: monotone minor-GC counter (incremented at gc_collect_minor entry).
 // Diagnostic: lets crash logs/interval dumps tell whether a collection ever ran.
 let gcMinorCountSlot = 163
-// Slot 164: stub-cache kill switch (JS_STUB_CACHE_OFF=1 sets it at startup);
-// nonzero makes objStubProbe an unconditional miss. Diagnostic A/B lever.
-let stubCacheOffFlagSlot = 164
-// Slot 165: fn_apply flight-recorder base (JS_FNAPPLY_TRACE=1). Points at a
-// file-backed MAP_SHARED page; fn_apply stores (calleeCodeAddr, thisArg, site)
-// there on every dispatch so the last call survives a crash in the file.
-let fnApplyTraceBaseSlot = 165
 let private builtinPerfBuf =
     Js.Asm.Memory.StableAlloc.allocFixed 0x500100800000L (builtinPerfSlotCount * 8)
 do
@@ -593,41 +586,6 @@ let youngAllocLimit (allocPtr: nativeint) (spaceEnd: nativeint) : nativeint =
     let inNoCollectScope = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcNoCollectDepthSlot * 8)) > 0L
     if stress > 0L && not inNoCollectScope && int64 allocPtr + stress - 1L < int64 spaceEnd then nativeint (int64 allocPtr + stress - 1L)
     else spaceEnd
-
-// Stub-cache kill switch (slot 164): JS_STUB_CACHE_OFF=1 makes objStubProbe an
-// unconditional miss. Set once at module init; works with any snapshot because
-// the quotation reads the slot at runtime.
-do
-    if System.Environment.GetEnvironmentVariable("JS_STUB_CACHE_OFF") = "1" then
-        Marshal.WriteInt64(builtinPerfBuf + nativeint (164 * 8), 1L)
-
-// fn_apply flight recorder (slot 165): JS_FNAPPLY_TRACE=1 maps a small
-// file-backed MAP_SHARED page and publishes its address; fn_apply records
-// (calleeCodeAddr, thisArg, site) per dispatch. Dirty page-cache pages
-// survive the process, so the last dispatch is readable after a crash:
-//   /tmp/fnapply-trace.bin: [0]=codeAddr [8]=thisArg [16]=site id
-[<DllImport("libc", EntryPoint = "mmap", SetLastError = true)>]
-extern nativeint private mmapTracePage(nativeint addr, unativeint length, int prot, int flags, int fd, int64 offset)
-let mutable private fnApplyTraceFile : System.IO.FileStream option = None
-do
-    if System.Environment.GetEnvironmentVariable("JS_FNAPPLY_TRACE") = "1" then
-        try
-            let fs = new System.IO.FileStream("/tmp/fnapply-trace.bin", System.IO.FileMode.Create, System.IO.FileAccess.ReadWrite)
-            fs.SetLength(4096L)
-            fs.Flush()
-            fnApplyTraceFile <- Some fs   // keep fd alive for process lifetime
-            let fd = int (fs.SafeFileHandle.DangerousGetHandle())
-            let MAP_SHARED = 0x01
-            let PROT_RW = 1 ||| 2
-            let p = mmapTracePage(0n, 4096un, PROT_RW, MAP_SHARED, fd, 0L)
-            if p <> nativeint -1 then
-                Marshal.WriteInt64(builtinPerfBuf + nativeint (fnApplyTraceBaseSlot * 8), int64 p)
-                eprintfn "[fnapply-trace] recording to /tmp/fnapply-trace.bin (page @ 0x%X)" (int64 p)
-        with e ->
-            eprintfn "[fnapply-trace] setup failed: %s" e.Message
-
-/// Address of the fn_apply flight-recorder base slot (for the JIT emitter).
-let fnApplyTraceSlotAddr () : int64 = int64 (builtinPerfBuf + nativeint (fnApplyTraceBaseSlot * 8))
 
 // --- Dyn-map clustering sets (JS_DYNMAP_STATS) -------------------------------
 // Two process-global open-addressed sets of 64-bit hashes at fixed addresses so
@@ -1968,15 +1926,10 @@ let createObjStubProbeBuiltin (ctxAddr: int64) : Builtin =
     let stubBaseSlotAddr = globalReadStubCacheBaseSlotAddr
     let stubMask = globalReadStubCacheMask
     let stubEntrySize = globalReadStubCacheEntrySizeL
-    // Diagnostic A/B lever: slot 164 nonzero turns the probe into an
-    // unconditional miss (sentinel 7), removing the global read stub cache
-    // from the fast path without touching the IC word shape. Runtime flag
-    // (not an env check here) so it works with any snapshot.
-    let stubOffFlagAddr = builtinPerfAddr stubCacheOffFlagSlot
     let quot = <@
         fun (obj: int64) (propHash: int64) ->
             let objTag = obj &&& 7L
-            if objTag <> 0L || load64i stubOffFlagAddr <> 0L then 7L
+            if objTag <> 0L then 7L
             else
                 let hb = load64i(ctxAddr + heapBaseOffset)
                 let mutable p = obj + hb

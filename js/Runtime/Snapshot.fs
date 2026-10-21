@@ -42,7 +42,6 @@
 ///
 ///   compile-time addresses:
 ///     ic_slow_get     : i64
-///     poly_ic_slow    : i64
 ///     type_error      : i64
 ///     gc_trampoline   : i64
 ///     fn_apply        : i64
@@ -509,7 +508,6 @@ let private locateAddressInSegments (jit: Js.Asm.Jit.JitCompiler) (addr: int64) 
 /// the first dynamic compile fails with "ic_slow_get not yet compiled".
 let private writeCompileTimeAddrs (w: BinaryWriter) =
     writeI64 w (Js.IR.LowCodeGen.getICSlowPath())
-    writeI64 w (Js.IR.LowCodeGen.getPolyICSlowPath())
     writeI64 w (Js.IR.LowCodeGen.getTypeErrorThrow())
     writeI64 w (Js.IR.LowCodeGen.getGcTrampoline())
     writeI64 w (Js.IR.LowCodeGen.getFnApply())
@@ -797,17 +795,15 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
             let execAddr = seg.Write(bytes)
             Js.Asm.Jit.JitCompiler.RegisterExecInterval(int64 execAddr, bytes.Length)
     // Compile-time mutable cells (IC slow path, TypeError throw, GC
-    // trampoline, poly IC).  These addresses live inside the saved JIT
+    // trampoline).  These addresses live inside the saved JIT
     // region, so relocate them through the same segment coordinate system.
     let icSlowAddr = relocateSavedAddress segData segBases (readI64 r)
-    let polyIcSlowAddr = relocateSavedAddress segData segBases (readI64 r)
     let typeErrorAddr = relocateSavedAddress segData segBases (readI64 r)
     let gcTrampAddr = relocateSavedAddress segData segBases (readI64 r)
     let fnApplyAddr = relocateSavedAddress segData segBases (readI64 r)
     let toPrimStrAddr = relocateSavedAddress segData segBases (readI64 r)
     let toPrimNumAddr = relocateSavedAddress segData segBases (readI64 r)
     if icSlowAddr <> 0L then Js.IR.LowCodeGen.setICSlowPath icSlowAddr
-    if polyIcSlowAddr <> 0L then Js.IR.LowCodeGen.setPolyICSlowPath polyIcSlowAddr
     if typeErrorAddr <> 0L then Js.IR.LowCodeGen.setTypeErrorThrow typeErrorAddr
     if gcTrampAddr <> 0L then Js.IR.LowCodeGen.setGcTrampoline gcTrampAddr
     if fnApplyAddr <> 0L then Js.IR.LowCodeGen.setFnApply fnApplyAddr

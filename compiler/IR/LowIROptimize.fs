@@ -2938,13 +2938,7 @@ let private simpleDirectInliningEnabled () =
     | _ -> false
 
 let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (program: Program) : Program * OptimizeStats =
-    let inlineThreshold =
-        match System.Environment.GetEnvironmentVariable("JS_LOWIR_INLINE_DIRECT_MAX_NODES") with
-        | null | "" -> 24
-        | raw ->
-            match System.Int32.TryParse raw with
-            | true, value when value >= 0 -> value
-            | _ -> 24
+    let inlineThreshold = 24
     let allowSimpleOpenWorld = simpleDirectInliningEnabled()
     let inlineables =
         program.Functions

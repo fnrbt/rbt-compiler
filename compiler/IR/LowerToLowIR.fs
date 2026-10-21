@@ -867,22 +867,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                             let payload = (int64 pc <<< 1) ||| (if hasEnv then 1L else 0L)
                             ((-(payload + 1L)) <<< 3) ||| 1L
                         | false, _ -> 3L
-                    if System.Environment.GetEnvironmentVariable("JS_TRACE_CLOSURE_CALL_META") = "1" then
-                        let userParamText =
-                            match funcUserParamCounts.TryGetValue(funcName) with
-                            | true, pc -> string pc
-                            | false, _ -> "-"
-                        let hasEnvText =
-                            match ctx.FuncEnvParams.TryGetValue(funcName) with
-                            | true, value -> string value
-                            | false, _ -> "-"
-                        eprintfn
-                            "[closure-meta] func=%s captures=%d userParams=%s hasEnv=%s callMeta=0x%X"
-                            funcLabel
-                            captures.Length
-                            userParamText
-                            hasEnvText
-                            (uint64 callMetaVal)
                     let nameVal =
                         match funcJsNames.TryGetValue(funcName) with
                         | true, "" -> 3L

@@ -126,10 +126,7 @@ let private phiArgVars (phi: Phi) =
     phi.Args
     |> Seq.fold (fun acc kv -> Set.union acc (atomVars kv.Value)) Set.empty
 
-let private livenessPrunedPhiMinBlocks () =
-    match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_SSA_LIVE_PHI_MIN_BLOCKS")) with
-    | true, value when value >= 0 -> value
-    | _ -> 20000
+let private livenessPrunedPhiMinBlocks () = 20000
 
 let private computeIsLiveIn (cfg: FunCFG) : Var -> BlockId -> bool =
     let blockUseDef (block: Block) =

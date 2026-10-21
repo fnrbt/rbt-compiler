@@ -130,9 +130,6 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
             CpsLetCont(k, [v], OneShot, contBody, CpsLetFuncAddr(v, name, CpsAppCont(k, [CpsVar v])))
         | EICGet(obj, h, ic) ->
             let k = callGen.Fresh("K_stmt")
-            let n = callGen.Counter
-            if System.Environment.GetEnvironmentVariable("JS_CPS_DIAG_ICGET_RANGE") = "1" && n >= 241935 && n <= 241960 then
-                eprintfn "[CPS-DIAG] K_stmt_%d: EICGet obj=%A propHash=0x%X var=%s" n obj h (Ident.toLabel v)
             CpsLetCont(k, [v], OneShot, contBody, CpsLetICGet(v, atomToValue obj, h, ic, CpsAppCont(k, [CpsVar v])))
         | EAllocBox a ->
             let k = callGen.Fresh("K_stmt")

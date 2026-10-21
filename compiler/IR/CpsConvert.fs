@@ -2,7 +2,7 @@
 /// CPS (Continuation-Passing Style) intermediate representation
 ///
 /// CPS is produced by CpsEmit (from SSA) via Pipeline.
-/// Consumed by Contification, Linearity, and LowerToLowIR.
+/// Consumed by Linearity and LowerToLowIR.
 module Js.IR.CpsConvert
 
 open Js.IR.Types

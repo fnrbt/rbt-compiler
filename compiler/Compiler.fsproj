@@ -26,7 +26,6 @@
     <Compile Include="IR\SSA.fs" />
     <Compile Include="IR\CpsEmit.fs" />
     <Compile Include="IR\CpsOptimize.fs" />
-    <Compile Include="IR\Contification.fs" />
     <Compile Include="IR\Pipeline.fs" />
     <Compile Include="IR\Linearity.fs" />
     <Compile Include="IR\LowIR.fs" />

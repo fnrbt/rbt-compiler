@@ -138,10 +138,7 @@ let private residualCleanupProgress s =
     + s.PrimitiveBindingsRemoved
     + s.BranchesFolded
 
-let private minResidualIterationProgress () =
-    match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MIN_ITERATION_PROGRESS")) with
-    | true, n when n >= 0L -> n
-    | _ -> 32L
+let private minResidualIterationProgress () = 32L
 
 let private shouldContinueIteration minResidualProgress iterationStats =
     passStatsChanged iterationStats
@@ -2013,22 +2010,10 @@ let optionsFromEnvironment () =
         match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MAX_ITERATIONS")) with
         | true, n when n > 0 -> n
         | _ -> 6
-      MaxInlineNodes =
-        match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_INLINE_MAX_NODES")) with
-        | true, n when n > 0L -> n
-        | _ -> 80L
-      MaxMultiInlineNodes =
-        match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MULTI_INLINE_MAX_NODES")) with
-        | true, n when n > 0L -> n
-        | _ -> 1L
-      MaxMultiInlineTotalNodes =
-        match System.Int64.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MULTI_INLINE_MAX_TOTAL_NODES")) with
-        | true, n when n > 0L -> n
-        | _ -> 24L
-      MaxMultiInlineUses =
-        match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_CPS_OPT_MULTI_INLINE_MAX_USES")) with
-        | true, n when n > 1 -> n
-        | _ -> 8 }
+      MaxInlineNodes = 80L
+      MaxMultiInlineNodes = 1L
+      MaxMultiInlineTotalNodes = 24L
+      MaxMultiInlineUses = 8 }
 
 let private anyPassEnabled options =
     options.AdminContinuations
@@ -2040,8 +2025,7 @@ let private anyPassEnabled options =
     || options.RemoveUnusedContinuations
 
 let private optTraceEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_TRACE") = "1"
-    || System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1"
+    System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1"
 
 let private eliminateAdminContinuations (program: CpsProgram) =
     let functions, removedFunctions =

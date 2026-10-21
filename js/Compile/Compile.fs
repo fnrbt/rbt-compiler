@@ -4346,37 +4346,6 @@ let compileJsMethodBuiltinAdapter3 (jit: JitCompiler) (builtinAddr: int64) : int
     buf.Emit(X64.ret ())
     writeExternalPerfMappedBuffer jit "compile_compileJsMethodBuiltinAdapter3" buf
 
-/// JS_FNAPPLY_TRACE flight recorder: store (calleeCodeAddr, thisArg, siteId)
-/// to the file-backed trace page just before dispatching a JS callee. Reads
-/// the page base from a perf slot at runtime (zero overhead when unset, and
-/// snapshot-safe — the slot address is fixed, the page address is not).
-/// Requires RSI = callee code address and RCX = thisArg; clobbers RAX (dead
-/// at every instrumented site — the call is about to overwrite it).
-let private emitFnApplyTraceStore (buf: CodeBuffer) (siteId: int) =
-    // Ring layout: [0]=cursor, entries at +64: 64 x 32 bytes of
-    // [code][thisArg][siteId][0]. Newest entry = (cursor-1) & 63.
-    buf.Emit(X64.push Reg.R10)
-    buf.Emit(X64.movImm64 Reg.RAX (uint64 (Js.Runtime.Builtins.fnApplyTraceSlotAddr ())))
-    buf.Emit(movRegMem Reg.RAX Reg.RAX)
-    buf.Emit(X64.testRegReg Reg.RAX Reg.RAX)
-    let jzSkipPos = buf.Position
-    buf.Emit(X64.jeRel32 0)
-    buf.Emit(movRegMem Reg.R10 Reg.RAX)               // r10 = cursor
-    buf.Emit(andImm32 Reg.R10 63)
-    buf.Emit(X64.shlImm Reg.R10 5)
-    buf.Emit(X64.addRegReg Reg.R10 Reg.RAX)
-    buf.Emit(X64.addImm32 Reg.R10 64)                 // r10 = entry addr
-    buf.Emit(movMemReg Reg.R10 Reg.RSI)               // [e]    = callee code addr
-    buf.Emit(movMemDisp8Reg Reg.R10 8y Reg.RCX)       // [e+8]  = thisArg
-    buf.Emit([| 0x49uy; 0xC7uy; 0x42uy; 0x10uy |])    // mov qword [r10+16], siteId
-    buf.Emit(System.BitConverter.GetBytes(int32 siteId))
-    buf.Emit(movRegMem Reg.R10 Reg.RAX)               // cursor++
-    buf.Emit(X64.addImm32 Reg.R10 1)
-    buf.Emit(movMemReg Reg.RAX Reg.R10)
-    let skipPos = buf.Position
-    buf.PatchInt32(jzSkipPos + 2, skipPos - (jzSkipPos + 6))
-    buf.Emit(X64.pop Reg.R10)
-
 let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
     let undefinedValue = uint64 (int64 Js.Value.Tagged.jsUndefined)
     let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
@@ -4564,7 +4533,6 @@ let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RAX)                       // argCount
     buf.Emit(X64.push Reg.RCX)                       // thisArg
 
-    emitFnApplyTraceStore buf 1
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
@@ -5412,7 +5380,6 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.push Reg.RCX)
 
     // Call the function
-    emitFnApplyTraceStore buf 2
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)
@@ -5471,7 +5438,6 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RAX Reg.R15)          // argCount = env
     buf.Emit(X64.push Reg.RAX)
     buf.Emit(X64.push Reg.RCX)                       // thisArg
-    emitFnApplyTraceStore buf 3
     buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
     buf.Emit(callReg Reg.RSI)
     buf.Emit(X64.truncate32 Reg.RAX)

@@ -17,14 +17,6 @@ let private optimizeEnabled () =
 let private optimizeTraceEnabled () =
     traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_OPT_TRACE") = "1"
 
-let private contificationEnabled () =
-    match System.Environment.GetEnvironmentVariable("JS_CPS_CONTIFY") with
-    | "1" | "true" | "TRUE" -> true
-    | _ -> false
-
-let private contificationTraceEnabled () =
-    traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_CONTIFY_TRACE") = "1"
-
 let private cpsPhaseTraceEnabled () =
     traceEnabled() || System.Environment.GetEnvironmentVariable("JS_CPS_PHASE_TRACE") = "1"
 
@@ -208,24 +200,6 @@ let compileCfg (cfg: CfgIR.CoreModule) : CpsProgram =
     let program =
         { Functions = functions
           Main = main }
-
-    let program =
-        if contificationEnabled() then
-            let before = CpsOptimize.measureProgram program
-            let contified =
-                { Functions = program.Functions |> List.map (fun f -> { f with Body = Contification.contify f.Body })
-                  Main = Contification.contify program.Main }
-            if contificationTraceEnabled() then
-                let after = CpsOptimize.measureProgram contified
-                eprintfn
-                    "[cps-contify] nodes=%d->%d conts=%d->%d"
-                    before.Nodes
-                    after.Nodes
-                    before.Continuations
-                    after.Continuations
-            contified
-        else
-            program
 
     if optimizeEnabled() then
         let optimized, stats = CpsOptimize.optimizeProgramWithStats program
