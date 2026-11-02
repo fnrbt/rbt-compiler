@@ -67,8 +67,13 @@ let compileProgramToMachineCode (backend: IBackend) (jit: JitCompiler) (prog: HL
     let linearModule = Linearity.linearizeProgram cpsModule
     let lowModule = LowerToLowIR.lowerProgram linearModule false false
 
-    // LowIR Program -> machine code bytes
-    let code = LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty lowModule false
+    // LowIR Program -> machine code bytes. Wasm stores go to linear memory, not the JS heap:
+    // no write barrier.
+    let barrier = LowCodeGen.storeBarrierEnabled
+    LowCodeGen.storeBarrierEnabled <- false
+    let code =
+        try LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty lowModule false
+        finally LowCodeGen.storeBarrierEnabled <- barrier
 
     // Write to executable memory
     jit.WriteCode(code)

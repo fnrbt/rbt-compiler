@@ -4811,7 +4811,12 @@ let private markCardBytes (b: RawCodeBuilder) (slot: Reg) (tmp: Reg) =
     markOne Context.CardShift Context.CardTableBase
     markOne Context.CardSummaryShift Context.CardSummaryBase
 
+/// Compilation of code that has its own memory (wasm) turns the barrier off; so does
+/// JS_GC_STORE_BARRIER=0 (measurement only: the heap is not correct without it).
+let mutable storeBarrierEnabled = System.Environment.GetEnvironmentVariable "JS_GC_STORE_BARRIER" <> "0"
+
 let storeBarrierBytes (slot: Reg) (value: Reg) (tmp: Reg) : byte[] =
+    if not storeBarrierEnabled then [||] else
     let b = RawCodeBuilder()
     b.Emit(cmpRegCtxBytes slot Context.OldGenBase)
     b.Jcc8(0x72uy, "done")
@@ -4829,6 +4834,7 @@ let storeBarrierBytes (slot: Reg) (value: Reg) (tmp: Reg) : byte[] =
 
 /// A 64-bit store can hold two slots, or anything: only the target is tested.
 let storeBarrierWideBytes (slot: Reg) (tmp: Reg) : byte[] =
+    if not storeBarrierEnabled then [||] else
     let b = RawCodeBuilder()
     b.Emit(cmpRegCtxBytes slot Context.OldGenBase)
     b.Jcc8(0x72uy, "done")
@@ -4838,9 +4844,6 @@ let storeBarrierWideBytes (slot: Reg) (tmp: Reg) : byte[] =
     b.Label "done"
     b.ToArray()
 
-/// Compilation of code that has its own memory (wasm) turns the barrier off; so does
-/// JS_GC_STORE_BARRIER=0 (measurement only: the heap is not correct without it).
-let mutable storeBarrierEnabled = System.Environment.GetEnvironmentVariable "JS_GC_STORE_BARRIER" <> "0"
 
 /// Builtins whose stores need no barrier (the collector rewrites the heap with nothing young left
 /// behind it). Matched on the builtin a function belongs to.

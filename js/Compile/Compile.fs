@@ -6308,7 +6308,11 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_release_range" releaseAddr 2
     registerHeapExhaustedCallback jit
     Js.Runtime.Builtins.registerGcCollectMarkers ()
-    Js.IR.LowCodeGen.declareNoStoreBarrier "gc_collect_minor"
+    // The collector and its local functions: what it writes is the copy of the heap.
+    for name in [ "gc_collect_minor"; "gcForwardVal"; "gcScanObject"; "gcVisitSlot"; "gcRewriteRoot32"; "gcRewriteRoot64"
+                  "gcNoteOldObject"; "gcScanCard"; "gcOldGenBaseOf"; "gcHoldsYoung"; "gcObjectSizeAt"
+                  "gcIsValidForwardableHeader"; "gcPauseStamp" ] do
+        Js.IR.LowCodeGen.declareNoStoreBarrier name
     Js.IR.LowCodeGen.declareNoStoreBarrier "gc_old_alloc"
     compileBatchBuiltins jit
         [ (Js.Runtime.Builtins.createGcCollectBuiltin ctxAddr, 2)
