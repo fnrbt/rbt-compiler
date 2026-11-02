@@ -252,12 +252,12 @@ let private autoSnapshotEnabled () =
 
 /// The runtime builtins are compiled under whatever backend language pack is
 /// installed (Js.IR.Backend), so the pack is part of the snapshot's identity:
-/// the JS engine (generic backend) and a front-end that installs a pack must
-/// never load each other's snapshot.
+/// the JS engine alone and a process with another pack installed must never
+/// load each other's snapshot.
 let private defaultSnapshotPath (repoRoot: string) =
     let fileName =
         match (Js.IR.Backend.current()).Name with
-        | "generic" -> "js-runtime-blv4.snap"
+        | "javascript" -> "js-runtime-blv4.snap"
         | packName -> sprintf "js-runtime-blv4.%s.snap" packName
     System.IO.Path.Combine(repoRoot, ".cache", fileName)
 
@@ -578,6 +578,7 @@ let resetEngineForTesting () =
 
 /// Initialize JIT and heap for tests
 let ensureJitInitialized() =
+    Js.IR.Backend.install Js.JavaScriptBackend.Pack.pack
     // Inject the runtime-context offsets of the pre-built TypeError singletons so
     // the HL/CPS lowering can throw a catchable TypeError on a nullish property
     // read (RequireObjectCoercible). The compiler project cannot reference the

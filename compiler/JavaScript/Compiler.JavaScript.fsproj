@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The JavaScript language pack for the shared JIT backend (see ../Backend.fs).
+       A separate assembly, like compiler/FSharp: compiler/IR and compiler/CodeGen
+       cannot name anything in here. The JS engine (js/) installs it. -->
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="JavaScriptPack.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Compiler.fsproj" />
+  </ItemGroup>
+
+</Project>

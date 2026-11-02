@@ -6,14 +6,13 @@
 /// that front-end produces - is described by a LanguagePack value and handed to
 /// the backend with `install`. Nothing in the generic pipeline names a pack.
 ///
-///   * The JS engine installs nothing: it runs `generic` (no pack builtins, no
-///     pack passes).
-///   * The F# compiler installs Js.FSharpBackend.Pack.pack (compiler/FSharp/).
+///   * The JS engine installs Js.JavaScriptBackend.Pack.pack (compiler/JavaScript/).
+///   * The F# compiler also installs Js.FSharpBackend.Pack.pack (compiler/FSharp/).
 ///
 /// The configuration is process-wide, like the rest of the backend's wiring
-/// (LowerToLowIR.funcTableBaseAddr and friends): install it once, before the
-/// first compilation. It is also part of the identity of the JS runtime snapshot
-/// (the runtime builtins are compiled under whatever pack is installed), so the
+/// (LowerToLowIR.funcTableBaseAddr and friends): install before the first
+/// compilation. The set of packs is also part of the identity of the JS runtime
+/// snapshot (the runtime builtins are compiled under what is installed), so the
 /// snapshot cache is keyed on `current().Name` - see Js.Program.
 module Js.IR.Backend
 
@@ -46,8 +45,7 @@ type LanguagePack = {
     LowIrRules: LowIROptimize.PackRules
 }
 
-/// The generic backend: no pack builtins, no pack passes. This is what the JS
-/// engine runs.
+/// The generic backend: no pack builtins, no pack passes.
 let generic : LanguagePack =
     { Name = "generic"
       SourceInputs = []
@@ -60,19 +58,42 @@ let generic : LanguagePack =
       LowIrPassesAfterCse = []
       LowIrRules = { ForwardPackedAggregateFields = false } }
 
-let mutable private installed : LanguagePack = generic
+let mutable private installed : LanguagePack list = []
 
-/// The installed configuration (`generic` unless a front-end installed a pack).
-let current () : LanguagePack = installed
+/// The installed packs as one configuration: lists in install order, the first
+/// answer of a recognizer or hook. Names are sorted, so the order of install does
+/// not change the snapshot key.
+let private combined (packs: LanguagePack list) : LanguagePack =
+    let firstHook pick = packs |> List.tryPick pick
+    match packs with
+    | [] -> generic
+    | _ ->
+        { Name = packs |> List.map _.Name |> List.sort |> String.concat "+"
+          SourceInputs = packs |> List.collect _.SourceInputs
+          BuiltinFacts = packs |> List.collect _.BuiltinFacts
+          HeapRecords = fun name -> packs |> List.tryPick (fun pack -> pack.HeapRecords name)
+          InlineBuiltins = packs |> List.collect _.InlineBuiltins
+          RawBoxValues = firstHook _.RawBoxValues
+          LinearPasses = packs |> List.collect _.LinearPasses
+          LowIrPassesBeforeCse = packs |> List.collect _.LowIrPassesBeforeCse
+          LowIrPassesAfterCse = packs |> List.collect _.LowIrPassesAfterCse
+          LowIrRules =
+            { ForwardPackedAggregateFields =
+                packs |> List.exists _.LowIrRules.ForwardPackedAggregateFields } }
 
-/// Install a language pack. Call once, before the first compilation.
+/// The installed configuration (`generic` until a front-end installs a pack).
+let current () : LanguagePack = combined installed
+
+/// Add a language pack. Installing one already present does nothing.
 let install (pack: LanguagePack) : unit =
-    installed <- pack
-    BuiltinMetadata.setPackBuiltinFacts pack.BuiltinFacts
-    BuiltinMetadata.setPackHeapRecords pack.HeapRecords
-    LowCodeGen.setPackInlineBuiltins pack.InlineBuiltins
-    ClosureConvert.packRawBoxValueHook <- pack.RawBoxValues
-    Linearity.packProgramPasses <- pack.LinearPasses
-    LowIROptimize.packPassesBeforeCse <- pack.LowIrPassesBeforeCse
-    LowIROptimize.packPassesAfterCse <- pack.LowIrPassesAfterCse
-    LowIROptimize.packRules <- pack.LowIrRules
+    if not (installed |> List.exists (fun other -> other.Name = pack.Name)) then
+        installed <- installed @ [ pack ]
+        let all = combined installed
+        BuiltinMetadata.setPackBuiltinFacts all.BuiltinFacts
+        BuiltinMetadata.setPackHeapRecords all.HeapRecords
+        LowCodeGen.setPackInlineBuiltins all.InlineBuiltins
+        ClosureConvert.packRawBoxValueHook <- all.RawBoxValues
+        Linearity.packProgramPasses <- all.LinearPasses
+        LowIROptimize.packPassesBeforeCse <- all.LowIrPassesBeforeCse
+        LowIROptimize.packPassesAfterCse <- all.LowIrPassesAfterCse
+        LowIROptimize.packRules <- all.LowIrRules

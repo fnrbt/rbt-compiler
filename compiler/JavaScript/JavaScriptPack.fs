@@ -1,0 +1,14 @@
+/// The JavaScript language pack: what the JS engine adds to the generic backend.
+///
+/// The JS engine installs it with `Js.IR.Backend.install` when the runtime starts
+/// (js/Program.fs, ensureJitInitialized); a process running the F# compiler has
+/// both packs installed. Op families move in here from the shared compiler one at
+/// a time: docs/FCS-JS-SEPARATION-AUDIT.md lists what is left.
+module Js.JavaScriptBackend.Pack
+
+open Js.IR
+
+let pack : Backend.LanguagePack =
+    { Backend.generic with
+        Name = "javascript"
+        SourceInputs = [ "compiler/JavaScript" ] }
