@@ -215,10 +215,7 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     | LJsPropSet(_, _, _, body) -> containsAppCont contName body
     | LLetJsPropGetDyn(_, _, _, body) -> containsAppCont contName body
     | LJsPropSetDyn(_, _, _, body) -> containsAppCont contName body
-    | LLetJsArrayGet(_, _, _, body) -> containsAppCont contName body
-    | LJsArraySet(_, _, _, body) -> containsAppCont contName body
     | LLetJsNewArray(_, _, body) -> containsAppCont contName body
-    | LLetJsNewObject(_, _, body) -> containsAppCont contName body
     | LLetFuncAddr(_, _, body) -> containsAppCont contName body
     | LLetICGet(_, _, _, _, body) -> containsAppCont contName body
     | LPushCatch(_, body) -> containsAppCont contName body
@@ -249,8 +246,7 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
     | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
     | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
     | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-    | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
-    | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+    | LLetJsNewArray(_, _, body)
     | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
     | LPushCatch(_, body) | LPopCatch body
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
@@ -279,8 +275,7 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
     | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
     | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
     | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-    | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
-    | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+    | LLetJsNewArray(_, _, body)
     | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
     | LPushCatch(_, body) | LPopCatch body
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
@@ -314,8 +309,7 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
         | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
         | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
-        | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+        | LLetJsNewArray(_, _, body)
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
         | LPushCatch(_, body) | LPopCatch body
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
@@ -362,8 +356,7 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
         | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
-        | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+        | LLetJsNewArray(_, _, body)
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
         | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
@@ -532,9 +525,9 @@ let private containsEnvGetL (expr: LExpr) : bool =
         | LLetAllocBox(_, _, body) | LLetLoadBox(_, _, body) | LStoreBox(_, _, body)
         | LLetMakeClosure(_, _, _, body) | LLetJsPropGet(_, _, _, body)
         | LJsPropSet(_, _, _, body) | LLetJsPropGetDyn(_, _, _, body)
-        | LJsPropSetDyn(_, _, _, body) | LLetJsArrayGet(_, _, _, body)
-        | LJsArraySet(_, _, _, body) | LLetJsNewArray(_, _, body)
-        | LLetJsNewObject(_, _, body) | LLetFuncAddr(_, _, body)
+        | LJsPropSetDyn(_, _, _, body)
+        | LLetJsNewArray(_, _, body)
+        | LLetFuncAddr(_, _, body)
         | LLetICGet(_, _, _, _, body) | LCall(_, _, _, body)
         | LPushCatch(_, body) | LPopCatch body
         | LCallIndirect(_, _, _, body)
@@ -575,8 +568,7 @@ let private collectAddressTakenFunctions (prog: LProgram) =
         | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
         | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
-        | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+        | LLetJsNewArray(_, _, body)
         | LLetICGet(_, _, _, _, body)
         | LPushCatch(_, body) | LPopCatch body
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
@@ -621,8 +613,7 @@ let private collectDirectCallArgCounts (prog: LProgram) =
         | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
         | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
         | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-        | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
-        | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+        | LLetJsNewArray(_, _, body)
         | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
         | LPushCatch(_, body) | LPopCatch body
         | LCallIndirect(_, _, _, body)
@@ -662,8 +653,7 @@ let private containsJsArgumentsBuiltin (expr: LExpr) =
             | LLetMakeClosure(_, _, _, body) | LLetEnvGet(_, _, _, body)
             | LLetJsPropGet(_, _, _, body) | LJsPropSet(_, _, _, body)
             | LLetJsPropGetDyn(_, _, _, body) | LJsPropSetDyn(_, _, _, body)
-            | LLetJsArrayGet(_, _, _, body) | LJsArraySet(_, _, _, body)
-            | LLetJsNewArray(_, _, body) | LLetJsNewObject(_, _, body)
+            | LLetJsNewArray(_, _, body)
             | LLetFuncAddr(_, _, body) | LLetICGet(_, _, _, _, body)
             | LPushCatch(_, body) | LPopCatch body
             | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
@@ -935,28 +925,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let keyAtom = lowerValue ctx key
                     let valAtom = lowerValue ctx value
                     frames.Add(fun b -> Low.LetPrim(fresh ctx, Low.javaScriptLowBuiltin "obj_set_by_val", [objAtom; keyAtom; valAtom], b)); cur <- body
-                | LLetJsArrayGet(var, arr, idx, body) ->
-                    clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
-                    let arrAtom = lowerValue ctx arr
-                    let idxAtom = lowerValue ctx idx
-                    frames.Add(fun b -> Low.LetJsArrayGet(vreg, arrAtom, idxAtom, b)); cur <- body
-                | LJsArraySet(arr, idx, value, body) ->
-                    clearLinearPrimCse cse
-                    let arrAtom = lowerValue ctx arr
-                    let idxAtom = lowerValue ctx idx
-                    let valAtom = lowerValue ctx value
-                    frames.Add(fun b -> Low.JsArraySet(arrAtom, idxAtom, valAtom, b)); cur <- body
                 | LLetJsNewArray(var, elems, body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let elemAtoms = lowerValues ctx elems
                     frames.Add(fun b -> Low.LetJsNewArray(vreg, elemAtoms, b)); cur <- body
-                | LLetJsNewObject(var, props, body) ->
-                    clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
-                    let propAtoms = props |> List.map (fun (k, v) -> (k, lowerValue ctx v))
-                    frames.Add(fun b -> Low.LetJsNewObject(vreg, propAtoms, b)); cur <- body
                 | LLetFuncAddr(var, funcName, body) ->
                     let vreg = bindVar ctx var
                     frames.Add(fun b -> Low.LetFuncAddr(vreg, Ident.toLabel funcName, b)); cur <- body
@@ -1465,8 +1438,7 @@ let lowerProgramWithOptimizationContract
             | Linearity.LLetMakeClosure(_, _, _, body) | Linearity.LLetEnvGet(_, _, _, body)
             | Linearity.LLetJsPropGet(_, _, _, body) | Linearity.LJsPropSet(_, _, _, body)
             | Linearity.LLetJsPropGetDyn(_, _, _, body) | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body) | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body) | Linearity.LLetJsNewObject(_, _, body)
+            | Linearity.LLetJsNewArray(_, _, body)
             | Linearity.LLetFuncAddr(_, _, body) | Linearity.LLetICGet(_, _, _, _, body)
             | Linearity.LCall(_, _, _, body) | Linearity.LCallIndirect(_, _, _, body)
             | Linearity.LJsCall(_, _, _, body) | Linearity.LJsCallIndirect(_, _, _, body)

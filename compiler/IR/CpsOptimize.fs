@@ -182,14 +182,8 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
             valueUses name obj || valueUses name key || (v <> name && go body)
         | CpsJsPropSetDyn(obj, key, value, body) ->
             valueUses name obj || valueUses name key || valueUses name value || go body
-        | CpsLetJsArrayGet(v, arr, idx, body) ->
-            valueUses name arr || valueUses name idx || (v <> name && go body)
-        | CpsJsArraySet(arr, idx, value, body) ->
-            valueUses name arr || valueUses name idx || valueUses name value || go body
         | CpsLetJsNewArray(v, elems, body) ->
             valuesUse name elems || (v <> name && go body)
-        | CpsLetJsNewObject(v, props, body) ->
-            (props |> List.exists (snd >> valueUses name)) || (v <> name && go body)
         | CpsLetFuncAddr(v, funcName, body) ->
             funcName = name || (v <> name && go body)
         | CpsLetICGet(v, obj, _, _, body) ->
@@ -263,10 +257,7 @@ let measureExpr (expr: CpsExpr) : ProgramMetrics =
         | CpsJsPropSet(_, _, _, body)
         | CpsLetJsPropGetDyn(_, _, _, body)
         | CpsJsPropSetDyn(_, _, _, body)
-        | CpsLetJsArrayGet(_, _, _, body)
-        | CpsJsArraySet(_, _, _, body)
         | CpsLetJsNewArray(_, _, body)
-        | CpsLetJsNewObject(_, _, body)
         | CpsLetFuncAddr(_, _, body)
         | CpsLetICGet(_, _, _, _, body)
         | CpsPushCatch(_, body)
@@ -395,20 +386,8 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
             markValue key
             markValue value
             go body
-        | CpsLetJsArrayGet(v, arr, idx, body) ->
-            markValue arr
-            markValue idx
-            withInactive v (fun () -> go body)
-        | CpsJsArraySet(arr, idx, value, body) ->
-            markValue arr
-            markValue idx
-            markValue value
-            go body
         | CpsLetJsNewArray(v, elems, body) ->
             markValues elems
-            withInactive v (fun () -> go body)
-        | CpsLetJsNewObject(v, props, body) ->
-            props |> List.iter (snd >> markValue)
             withInactive v (fun () -> go body)
         | CpsLetFuncAddr(v, funcName, body) ->
             markIdent funcName
@@ -505,15 +484,9 @@ let private tryRewriteAdminCont name pars kind contBody body adminSafe =
     | OneShot, [p], CpsLetJsPropGetDyn(v, obj, key, CpsAppCont(k, [CpsVar arg]))
         when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetJsPropGetDyn(v, obj, key, contBody))
-    | OneShot, [p], CpsLetJsArrayGet(v, arr, idx, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetJsArrayGet(v, arr, idx, contBody))
     | OneShot, [p], CpsLetJsNewArray(v, elems, CpsAppCont(k, [CpsVar arg]))
         when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetJsNewArray(v, elems, contBody))
-    | OneShot, [p], CpsLetJsNewObject(v, props, CpsAppCont(k, [CpsVar arg]))
-        when k = name && v = p && arg = p && adminSafe ->
-        Some(CpsLetJsNewObject(v, props, contBody))
     | OneShot, [p], CpsLetFuncAddr(v, funcName, CpsAppCont(k, [CpsVar arg]))
         when k = name && v = p && arg = p && adminSafe ->
         Some(CpsLetFuncAddr(v, funcName, contBody))
@@ -532,9 +505,6 @@ let private tryRewriteAdminCont name pars kind contBody body adminSafe =
     | OneShot, [], CpsJsPropSetDyn(obj, key, value, CpsAppCont(k, []))
         when k = name && adminSafe ->
         Some(CpsJsPropSetDyn(obj, key, value, contBody))
-    | OneShot, [], CpsJsArraySet(arr, idx, value, CpsAppCont(k, []))
-        when k = name && adminSafe ->
-        Some(CpsJsArraySet(arr, idx, value, contBody))
     | _ ->
         None
 
@@ -557,10 +527,7 @@ let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
         | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
         | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
         | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsArrayGet(v, arr, idx, body) -> CpsLetJsArrayGet(v, arr, idx, go body)
-        | CpsJsArraySet(arr, idx, value, body) -> CpsJsArraySet(arr, idx, value, go body)
         | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
@@ -648,10 +615,7 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsJsPropSet(_, _, _, body)
         | CpsLetJsPropGetDyn(_, _, _, body)
         | CpsJsPropSetDyn(_, _, _, body)
-        | CpsLetJsArrayGet(_, _, _, body)
-        | CpsJsArraySet(_, _, _, body)
         | CpsLetJsNewArray(_, _, body)
-        | CpsLetJsNewObject(_, _, body)
         | CpsLetFuncAddr(_, _, body)
         | CpsLetICGet(_, _, _, _, body)
         | CpsPushCatch(_, body)
@@ -744,20 +708,8 @@ let private collectContinuationFacts (program: CpsProgram) =
             markValue key
             markValue value
             collectUnsafe body
-        | CpsLetJsArrayGet(_, arr, idx, body) ->
-            markValue arr
-            markValue idx
-            collectUnsafe body
-        | CpsJsArraySet(arr, idx, value, body) ->
-            markValue arr
-            markValue idx
-            markValue value
-            collectUnsafe body
         | CpsLetJsNewArray(_, elems, body) ->
             markValues elems
-            collectUnsafe body
-        | CpsLetJsNewObject(_, props, body) ->
-            props |> List.iter (snd >> markValue)
             collectUnsafe body
         | CpsLetFuncAddr(_, funcName, body) ->
             markFuncName funcName
@@ -838,10 +790,7 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsJsPropSet(_, _, _, body)
         | CpsLetJsPropGetDyn(_, _, _, body)
         | CpsJsPropSetDyn(_, _, _, body)
-        | CpsLetJsArrayGet(_, _, _, body)
-        | CpsJsArraySet(_, _, _, body)
         | CpsLetJsNewArray(_, _, body)
-        | CpsLetJsNewObject(_, _, body)
         | CpsLetFuncAddr(_, _, body)
         | CpsLetICGet(_, _, _, _, body)
         | CpsPushCatch(_, body)
@@ -934,10 +883,7 @@ let private pruneContinuationParams (program: CpsProgram) =
         | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
         | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
         | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsArrayGet(v, arr, idx, body) -> CpsLetJsArrayGet(v, arr, idx, go body)
-        | CpsJsArraySet(arr, idx, value, body) -> CpsJsArraySet(arr, idx, value, go body)
         | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
@@ -1033,15 +979,8 @@ let private substituteExpr subst expr =
                 CpsLetJsPropGetDyn(v, substituteValue subst obj, substituteValue subst key, go (removeSubst v subst) body)
             | CpsJsPropSetDyn(obj, key, value, body) ->
                 CpsJsPropSetDyn(substituteValue subst obj, substituteValue subst key, substituteValue subst value, go subst body)
-            | CpsLetJsArrayGet(v, arr, idx, body) ->
-                CpsLetJsArrayGet(v, substituteValue subst arr, substituteValue subst idx, go (removeSubst v subst) body)
-            | CpsJsArraySet(arr, idx, value, body) ->
-                CpsJsArraySet(substituteValue subst arr, substituteValue subst idx, substituteValue subst value, go subst body)
             | CpsLetJsNewArray(v, elems, body) ->
                 CpsLetJsNewArray(v, elems |> List.map (substituteValue subst), go (removeSubst v subst) body)
-            | CpsLetJsNewObject(v, props, body) ->
-                let props' = props |> List.map (fun (name, value) -> name, substituteValue subst value)
-                CpsLetJsNewObject(v, props', go (removeSubst v subst) body)
             | CpsLetFuncAddr(v, funcName, body) ->
                 CpsLetFuncAddr(v, funcName, go (removeSubst v subst) body)
             | CpsLetICGet(v, obj, propHash, icDataAddr, body) ->
@@ -1146,20 +1085,8 @@ let private collectValueUseCounts (program: CpsProgram) =
             addValue key
             addValue value
             go body
-        | CpsLetJsArrayGet(_, arr, idx, body) ->
-            addValue arr
-            addValue idx
-            go body
-        | CpsJsArraySet(arr, idx, value, body) ->
-            addValue arr
-            addValue idx
-            addValue value
-            go body
         | CpsLetJsNewArray(_, elems, body) ->
             addValues elems
-            go body
-        | CpsLetJsNewObject(_, props, body) ->
-            props |> List.iter (snd >> addValue)
             go body
         | CpsLetFuncAddr(_, _, body) ->
             go body
@@ -1256,10 +1183,7 @@ let private forwardJumpContinuations (program: CpsProgram) =
         | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, retarget name pars target targetArgs body)
         | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, retarget name pars target targetArgs body)
         | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, retarget name pars target targetArgs body)
-        | CpsLetJsArrayGet(v, arr, idx, body) -> CpsLetJsArrayGet(v, arr, idx, retarget name pars target targetArgs body)
-        | CpsJsArraySet(arr, idx, value, body) -> CpsJsArraySet(arr, idx, value, retarget name pars target targetArgs body)
         | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, retarget name pars target targetArgs body)
-        | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, retarget name pars target targetArgs body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, retarget name pars target targetArgs body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, retarget name pars target targetArgs body)
         | CpsPushCatch(handler, body) -> CpsPushCatch(handler, retarget name pars target targetArgs body)
@@ -1324,10 +1248,7 @@ let private forwardJumpContinuations (program: CpsProgram) =
         | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
         | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
         | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsArrayGet(v, arr, idx, body) -> CpsLetJsArrayGet(v, arr, idx, go body)
-        | CpsJsArraySet(arr, idx, value, body) -> CpsJsArraySet(arr, idx, value, go body)
         | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
@@ -1384,10 +1305,7 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
         | CpsJsPropSet(obj, prop, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsJsPropSet(obj, prop, value, body'))
         | CpsLetJsPropGetDyn(v, obj, key, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetJsPropGetDyn(v, obj, key, body'))
         | CpsJsPropSetDyn(obj, key, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsJsPropSetDyn(obj, key, value, body'))
-        | CpsLetJsArrayGet(v, arr, idx, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetJsArrayGet(v, arr, idx, body'))
-        | CpsJsArraySet(arr, idx, value, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsJsArraySet(arr, idx, value, body'))
         | CpsLetJsNewArray(v, elems, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetJsNewArray(v, elems, body'))
-        | CpsLetJsNewObject(v, props, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetJsNewObject(v, props, body'))
         | CpsLetFuncAddr(v, funcName, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetFuncAddr(v, funcName, body'))
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> replaceCall name pars contBody body |> Option.map (fun body' -> CpsLetICGet(v, obj, propHash, icDataAddr, body'))
         | CpsPushCatch(handler, body) ->
@@ -1480,10 +1398,7 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
         | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
         | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
         | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsArrayGet(v, arr, idx, body) -> CpsLetJsArrayGet(v, arr, idx, go body)
-        | CpsJsArraySet(arr, idx, value, body) -> CpsJsArraySet(arr, idx, value, go body)
         | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
@@ -1543,10 +1458,7 @@ let private continuationBodyCanDuplicate expr =
         | CpsJsPropSet _
         | CpsLetJsPropGetDyn _
         | CpsJsPropSetDyn _
-        | CpsLetJsArrayGet _
-        | CpsJsArraySet _
         | CpsLetJsNewArray _
-        | CpsLetJsNewObject _
         | CpsLetFuncAddr _
         | CpsLetICGet _
         | CpsPushCatch _
@@ -1610,18 +1522,9 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsJsPropSetDyn(obj, key, value, body) ->
             let count, body' = replaceCalls name pars contBody body
             count, CpsJsPropSetDyn(obj, key, value, body')
-        | CpsLetJsArrayGet(v, arr, idx, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetJsArrayGet(v, arr, idx, body')
-        | CpsJsArraySet(arr, idx, value, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsJsArraySet(arr, idx, value, body')
         | CpsLetJsNewArray(v, elems, body) ->
             let count, body' = replaceCalls name pars contBody body
             count, CpsLetJsNewArray(v, elems, body')
-        | CpsLetJsNewObject(v, props, body) ->
-            let count, body' = replaceCalls name pars contBody body
-            count, CpsLetJsNewObject(v, props, body')
         | CpsLetFuncAddr(v, funcName, body) ->
             let count, body' = replaceCalls name pars contBody body
             count, CpsLetFuncAddr(v, funcName, body')
@@ -1723,10 +1626,7 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
         | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
         | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsArrayGet(v, arr, idx, body) -> CpsLetJsArrayGet(v, arr, idx, go body)
-        | CpsJsArraySet(arr, idx, value, body) -> CpsJsArraySet(arr, idx, value, go body)
         | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
@@ -1782,10 +1682,7 @@ let private removeUnusedContinuations (program: CpsProgram) =
         | CpsJsPropSet(obj, prop, value, body) -> CpsJsPropSet(obj, prop, value, go body)
         | CpsLetJsPropGetDyn(v, obj, key, body) -> CpsLetJsPropGetDyn(v, obj, key, go body)
         | CpsJsPropSetDyn(obj, key, value, body) -> CpsJsPropSetDyn(obj, key, value, go body)
-        | CpsLetJsArrayGet(v, arr, idx, body) -> CpsLetJsArrayGet(v, arr, idx, go body)
-        | CpsJsArraySet(arr, idx, value, body) -> CpsJsArraySet(arr, idx, value, go body)
         | CpsLetJsNewArray(v, elems, body) -> CpsLetJsNewArray(v, elems, go body)
-        | CpsLetJsNewObject(v, props, body) -> CpsLetJsNewObject(v, props, go body)
         | CpsLetFuncAddr(v, funcName, body) -> CpsLetFuncAddr(v, funcName, go body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) -> CpsLetICGet(v, obj, propHash, icDataAddr, go body)
         | CpsPushCatch(handler, body) -> CpsPushCatch(handler, go body)
@@ -1888,15 +1785,8 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
             CpsLetJsPropGetDyn(v, substituteValue subst obj, substituteValue subst key, go (removeSubst v subst) body)
         | CpsJsPropSetDyn(obj, key, value, body) ->
             CpsJsPropSetDyn(substituteValue subst obj, substituteValue subst key, substituteValue subst value, go subst body)
-        | CpsLetJsArrayGet(v, arr, idx, body) ->
-            CpsLetJsArrayGet(v, substituteValue subst arr, substituteValue subst idx, go (removeSubst v subst) body)
-        | CpsJsArraySet(arr, idx, value, body) ->
-            CpsJsArraySet(substituteValue subst arr, substituteValue subst idx, substituteValue subst value, go subst body)
         | CpsLetJsNewArray(v, elems, body) ->
             CpsLetJsNewArray(v, elems |> List.map (substituteValue subst), go (removeSubst v subst) body)
-        | CpsLetJsNewObject(v, props, body) ->
-            let props' = props |> List.map (fun (name, value) -> name, substituteValue subst value)
-            CpsLetJsNewObject(v, props', go (removeSubst v subst) body)
         | CpsLetFuncAddr(v, funcName, body) ->
             CpsLetFuncAddr(v, funcName, go (removeSubst v subst) body)
         | CpsLetICGet(v, obj, propHash, icDataAddr, body) ->

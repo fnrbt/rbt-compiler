@@ -164,18 +164,15 @@ let rec private exprBindsVReg target expr =
     | CallDirect(v, _, _, body)
     | JsCall(v, _, _, _, body)
     | JsCallIndirect(v, _, _, _, body)
-    | LetJsArrayGet(v, _, _, body)
     | LetJsNewArray(v, _, body)
-    | LetFSharpPackedAggregate(v, _, _, body)
-    | LetJsNewObject(v, _, body) ->
+    | LetFSharpPackedAggregate(v, _, _, body) ->
         v = target || exprBindsVReg target body
     | Store(_, _, _, body)
     | HeapStore(_, _, _, _, body)
     | SetAllocPtr(_, body)
     | PushCatch(_, body)
     | PopCatch body
-    | Label(_, body)
-    | JsArraySet(_, _, _, body) ->
+    | Label(_, body) ->
         exprBindsVReg target body
     | CaseJsBool(_, thn, els)
     | CaseRawBool(_, thn, els) ->
@@ -280,21 +277,12 @@ let private substituteVReg target replacement expr =
             PopCatch(go body)
         | ThrowWithUnwind(ctxAddr, value) ->
             ThrowWithUnwind(replaceAtom target replacement ctxAddr, replaceAtom target replacement value)
-        | LetJsArrayGet(v, arr, idx, body) ->
-            let arr' = replaceAtom target replacement arr
-            let idx' = replaceAtom target replacement idx
-            if v = target then LetJsArrayGet(v, arr', idx', body) else LetJsArrayGet(v, arr', idx', go body)
-        | JsArraySet(arr, idx, value, body) ->
-            JsArraySet(replaceAtom target replacement arr, replaceAtom target replacement idx, replaceAtom target replacement value, go body)
         | LetJsNewArray(v, elems, body) ->
             let elems' = elems |> List.map (replaceAtom target replacement)
             if v = target then LetJsNewArray(v, elems', body) else LetJsNewArray(v, elems', go body)
         | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
             let elems' = elems |> List.map (replaceAtom target replacement)
             if v = target then LetFSharpPackedAggregate(v, ctorName, elems', body) else LetFSharpPackedAggregate(v, ctorName, elems', go body)
-        | LetJsNewObject(v, props, body) ->
-            let props' = props |> List.map (fun (name, value) -> name, replaceAtom target replacement value)
-            if v = target then LetJsNewObject(v, props', body) else LetJsNewObject(v, props', go body)
     go expr
 
 let private purePrimitiveCanDrop = function
@@ -423,11 +411,8 @@ let rec private exprPreservesLocalFacts =
     | CallDirect _
     | JsCall _
     | JsCallIndirect _
-    | LetJsArrayGet _
-    | JsArraySet _
     | LetJsNewArray _
     | LetFSharpPackedAggregate _
-    | LetJsNewObject _
     | Loop _
     | Throw _
     | PushCatchFrame _
@@ -722,11 +707,8 @@ let private inferMultiLabelParamRanges blocks =
         | CallDirect _
         | JsCall _
         | JsCallIndirect _
-        | LetJsArrayGet _
-        | JsArraySet _
         | LetJsNewArray _
         | LetFSharpPackedAggregate _
-        | LetJsNewObject _
         | Loop _
         | Return _
         | ThrowWithUnwind _ ->
@@ -977,17 +959,10 @@ let rec smiFoldExprUsesVReg target expr =
         atomUsesTarget ctxAddr || smiFoldExprUsesVReg target body || smiFoldExprUsesVReg target afterBody
     | ThrowWithUnwind(ctxAddr, value) ->
         atomUsesTarget ctxAddr || atomUsesTarget value
-    | LetJsArrayGet(v, arr, idx, body) ->
-        atomUsesTarget arr || atomUsesTarget idx || (v <> target && smiFoldExprUsesVReg target body)
-    | JsArraySet(arr, idx, value, body) ->
-        atomUsesTarget arr || atomUsesTarget idx || atomUsesTarget value || smiFoldExprUsesVReg target body
     | LetJsNewArray(v, elems, body) ->
         atomsUseTarget elems || (v <> target && smiFoldExprUsesVReg target body)
     | LetFSharpPackedAggregate(v, _, elems, body) ->
         atomsUseTarget elems || (v <> target && smiFoldExprUsesVReg target body)
-    | LetJsNewObject(v, props, body) ->
-        (props |> List.exists (fun (_, value) -> atomUsesTarget value))
-        || (v <> target && smiFoldExprUsesVReg target body)
 
 let private copyAliases (aliases: System.Collections.Generic.Dictionary<VReg, Atom>) =
     System.Collections.Generic.Dictionary<VReg, Atom>(aliases)
@@ -1427,21 +1402,7 @@ let private cseExpr expr =
 
 
 
-            | LetJsArrayGet(v, arr, idx, body) ->
-                let arr' = subst arr
-                let idx' = subst idx
-                bind v
-                clearEffectFacts()
-                frames.Add(fun b -> LetJsArrayGet(v, arr', idx', b))
-                current <- body
 
-            | JsArraySet(arr, idx, value, body) ->
-                let arr' = subst arr
-                let idx' = subst idx
-                let value' = subst value
-                clearEffectFacts()
-                frames.Add(fun b -> JsArraySet(arr', idx', value', b))
-                current <- body
 
             | LetJsNewArray(v, elems, body) ->
                 let elems' = substList elems
@@ -1461,12 +1422,6 @@ let private cseExpr expr =
                 frames.Add(fun b -> LetFSharpPackedAggregate(v, ctorName, elems', b))
                 current <- body
 
-            | LetJsNewObject(v, props, body) ->
-                let props' = props |> List.map (fun (name, value) -> name, subst value)
-                bind v
-                clearEffectFacts()
-                frames.Add(fun b -> LetJsNewObject(v, props', b))
-                current <- body
 
             | PushCatch(handlerLabel, body) ->
                 clearEffectFacts()
@@ -1616,11 +1571,8 @@ let private collectProtectedLabels expr =
         | JsCallIndirect(_, _, _, _, body)
         | Label(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             work.Push body
         | PushCatch(handlerLabel, body) ->
             labels.Add handlerLabel |> ignore
@@ -1684,11 +1636,8 @@ let private simplifyJumpLabels expr =
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
         | PopCatch body -> PopCatch(go body)
         | ThrowWithUnwind _ -> e
-        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
-        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
         | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
-        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
 
     and simplifyMultiLabel blocks =
         match blocks with
@@ -1781,11 +1730,8 @@ let private simplifyJumpLabels expr =
                         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, retargetGotos body)
                         | PopCatch body -> PopCatch(retargetGotos body)
                         | ThrowWithUnwind _ -> e
-                        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, retargetGotos body)
-                        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, retargetGotos body)
                         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, retargetGotos body)
                         | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, retargetGotos body)
-                        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, retargetGotos body)
 
                     let blocks' =
                         blocks
@@ -1853,11 +1799,8 @@ let private computeLabelRefCounts expr =
         | JsCallIndirect(_, _, _, _, body)
         | Label(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             work.Push body
         | PushCatch(handlerLabel, body) ->
             add handlerLabel
@@ -1923,11 +1866,8 @@ let private specializeConstantLabelParams expr =
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
         | PopCatch body -> PopCatch(go body)
-        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
-        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
         | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
-        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
         | Return _
         | Goto _
         | GotoArgs _
@@ -1998,11 +1938,8 @@ let private specializeConstantLabelParams expr =
             | Label(_, body)
             | PushCatch(_, body)
             | PopCatch body
-            | LetJsArrayGet(_, _, _, body)
-            | JsArraySet(_, _, _, body)
             | LetJsNewArray(_, _, body)
-            | LetFSharpPackedAggregate(_, _, _, body)
-            | LetJsNewObject(_, _, body) ->
+            | LetFSharpPackedAggregate(_, _, _, body) ->
                 collectSites body
             | CaseJsBool(_, thn, els)
             | CaseRawBool(_, thn, els) ->
@@ -2131,11 +2068,8 @@ let private specializeConstantLabelParams expr =
                 | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, rewriteSites body, rewriteSites afterBody)
                 | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
                 | PopCatch body -> PopCatch(rewriteSites body)
-                | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, rewriteSites body)
-                | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, rewriteSites body)
                 | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
                 | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, rewriteSites body)
-                | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, rewriteSites body)
                 | Goto _
                 | GotoArgs _ ->
                     rewriteChain [] e
@@ -2229,17 +2163,10 @@ let private exprUsesVReg target expr =
             atomUsesVReg target ctxAddr || go body || go afterBody
         | ThrowWithUnwind(ctxAddr, value) ->
             atomUsesVReg target ctxAddr || atomUsesVReg target value
-        | LetJsArrayGet(v, arr, idx, body) ->
-            atomUsesVReg target arr || atomUsesVReg target idx || (v <> target && go body)
-        | JsArraySet(arr, idx, value, body) ->
-            atomUsesVReg target arr || atomUsesVReg target idx || atomUsesVReg target value || go body
         | LetJsNewArray(v, elems, body) ->
             atomsUseVReg target elems || (v <> target && go body)
         | LetFSharpPackedAggregate(v, _, elems, body) ->
             atomsUseVReg target elems || (v <> target && go body)
-        | LetJsNewObject(v, props, body) ->
-            (props |> List.exists (fun (_, value) -> atomUsesVReg target value))
-            || (v <> target && go body)
     go expr
 
 let private labelBoolParamSpecializationEnabled () =
@@ -2289,11 +2216,8 @@ let private specializeBoolLabelParams expr =
             | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
             | PopCatch body -> PopCatch(go body)
-            | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
-            | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
             | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
-            | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
             | Return _
             | Goto _
             | GotoArgs _
@@ -2403,11 +2327,8 @@ let private specializeBoolLabelParams expr =
                         | Label(_, body)
                         | PushCatch(_, body)
                         | PopCatch body
-                        | LetJsArrayGet(_, _, _, body)
-                        | JsArraySet(_, _, _, body)
                         | LetJsNewArray(_, _, body)
-                        | LetFSharpPackedAggregate(_, _, _, body)
-                        | LetJsNewObject(_, _, body) ->
+                        | LetFSharpPackedAggregate(_, _, _, body) ->
                             collectSites body
                         | CaseJsBool(_, thn, els)
                         | CaseRawBool(_, thn, els) ->
@@ -2515,11 +2436,8 @@ let private specializeBoolLabelParams expr =
                             | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, rewriteSites body, rewriteSites afterBody)
                             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
                             | PopCatch body -> PopCatch(rewriteSites body)
-                            | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, rewriteSites body)
-                            | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, rewriteSites body)
                             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
                             | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, rewriteSites body)
-                            | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, rewriteSites body)
                             | Goto _
                             | GotoArgs _ ->
                                 rewriteChain [] e
@@ -2642,11 +2560,8 @@ let private exposeCompareBranches expr =
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
             | PopCatch body -> PopCatch(go body)
             | ThrowWithUnwind _ -> e
-            | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
-            | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
             | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
-            | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
 
         go expr, { emptyStats with CompareBranchesExposed = exposed; BranchesFolded = folded }
 
@@ -2670,11 +2585,8 @@ let rec private exprSize expr =
     | CallDirect(_, _, _, body)
     | JsCall(_, _, _, _, body)
     | JsCallIndirect(_, _, _, _, body)
-    | LetJsArrayGet(_, _, _, body)
-    | JsArraySet(_, _, _, body)
     | LetJsNewArray(_, _, body)
     | LetFSharpPackedAggregate(_, _, _, body)
-    | LetJsNewObject(_, _, body)
     | PushCatch(_, body)
     | PopCatch body
     | Label(_, body) ->
@@ -2757,17 +2669,10 @@ let rec private exprMaxVReg expr =
         max (atomMax ctxAddr) (max (exprMaxVReg body) (exprMaxVReg afterBody))
     | ThrowWithUnwind(ctxAddr, value) ->
         max (atomMax ctxAddr) (atomMax value)
-    | LetJsArrayGet(v, arr, idx, body) ->
-        max v (max (atomMax arr) (max (atomMax idx) (exprMaxVReg body)))
-    | JsArraySet(arr, idx, value, body) ->
-        max (atomMax arr) (max (atomMax idx) (max (atomMax value) (exprMaxVReg body)))
     | LetJsNewArray(v, elems, body) ->
         max v (max (atomsMax elems) (exprMaxVReg body))
     | LetFSharpPackedAggregate(v, _, elems, body) ->
         max v (max (atomsMax elems) (exprMaxVReg body))
-    | LetJsNewObject(v, props, body) ->
-        let propMax = props |> List.fold (fun acc (_, value) -> max acc (atomMax value)) -1
-        max v (max propMax (exprMaxVReg body))
 
 let rec private pureInlineableBody expr =
     match expr with
@@ -2911,11 +2816,8 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                 PushCatchFrame(ctxAddr, handlerLabel, rewriteExpr next body, rewriteExpr next afterBody)
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteExpr next body)
             | PopCatch body -> PopCatch(rewriteExpr next body)
-            | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, rewriteExpr next body)
-            | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, rewriteExpr next body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteExpr next body)
             | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, rewriteExpr next body)
-            | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, rewriteExpr next body)
             | Return _
             | Goto _
             | GotoArgs _
@@ -2956,10 +2858,8 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
             | CallIndirect(_, _, _, body) | CallDirect(_, _, _, body)
             | JsCallIndirect(_, _, _, _, body) | Label(_, body)
             | PushCatch(_, body) | PopCatch body
-            | LetJsArrayGet(_, _, _, body)
-            | JsArraySet(_, _, _, body) | LetJsNewArray(_, _, body)
-            | LetFSharpPackedAggregate(_, _, _, body)
-            | LetJsNewObject(_, _, body) ->
+            | LetJsNewArray(_, _, body)
+            | LetFSharpPackedAggregate(_, _, _, body) ->
                 collectRefs body
             | CaseJsBool(_, thn, els)
             | CaseRawBool(_, thn, els) ->
@@ -3018,11 +2918,8 @@ let private collectProtectedVRegs expr =
         | CallDirect(_, _, _, b)
         | JsCall(_, _, _, _, b)
         | JsCallIndirect(_, _, _, _, b)
-        | LetJsArrayGet(_, _, _, b)
-        | JsArraySet(_, _, _, b)
         | LetJsNewArray(_, _, b)
-        | LetFSharpPackedAggregate(_, _, _, b)
-        | LetJsNewObject(_, _, b) ->
+        | LetFSharpPackedAggregate(_, _, _, b) ->
             work.Push b
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -3103,11 +3000,8 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
             | PopCatch body -> PopCatch(go body)
-            | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
-            | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
             | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
-            | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
             | Return _
             | Goto _
             | Throw _
@@ -3276,18 +3170,6 @@ let private optimizeExpr foldBranches purePrimDce expr =
             | PopCatch body ->
                 frames.Add(fun (body', bodyFree) -> PopCatch body', bodyFree)
                 current <- body
-            | LetJsArrayGet(v, arr, idx, body) ->
-                let arr' = subst arr
-                let idx' = subst idx
-                bind v
-                frames.Add(fun (body', bodyFree) -> LetJsArrayGet(v, arr', idx', body'), Set.unionMany [ atomUses arr'; atomUses idx'; Set.remove v bodyFree ])
-                current <- body
-            | JsArraySet(arr, idx, value, body) ->
-                let arr' = subst arr
-                let idx' = subst idx
-                let value' = subst value
-                frames.Add(fun (body', bodyFree) -> JsArraySet(arr', idx', value', body'), Set.unionMany [ atomUses arr'; atomUses idx'; atomUses value'; bodyFree ])
-                current <- body
             | LetJsNewArray(v, elems, body) ->
                 let elems' = substList elems
                 bind v
@@ -3302,13 +3184,6 @@ let private optimizeExpr foldBranches purePrimDce expr =
                         body', bodyFree
                     else
                         LetFSharpPackedAggregate(v, ctorName, elems', body'), Set.union (atomsUse elems') (Set.remove v bodyFree))
-                current <- body
-            | LetJsNewObject(v, props, body) ->
-                let props' = props |> List.map (fun (name, value) -> name, subst value)
-                bind v
-                frames.Add(fun (body', bodyFree) ->
-                    let propFree = props' |> List.fold (fun acc (_, value) -> Set.union acc (atomUses value)) Set.empty
-                    LetJsNewObject(v, props', body'), Set.union propFree (Set.remove v bodyFree))
                 current <- body
             | _ ->
                 scanning <- false

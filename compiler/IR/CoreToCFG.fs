@@ -91,8 +91,6 @@ let rec private freeVarsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr acc
     | C.EJsPropGet(obj, _) -> freeVarsExpr obj acc
     | C.EJsPropGetDyn(obj, key) -> freeVarsExpr key (freeVarsExpr obj acc)
-    | C.EJsArrayGet(arr, idx) -> freeVarsExpr idx (freeVarsExpr arr acc)
-    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> freeVarsExpr v a) acc
     | C.EFuncAddr _ | C.EEnvGet _ -> acc
     | C.EICGet(obj, _, _) -> freeVarsExpr obj acc
     | C.ECall(f, args)
@@ -115,7 +113,6 @@ let private freeVarsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> * Set<Ident>
     | C.SStore(_, ptr, v) -> (freeVarsExpr v (freeVarsExpr ptr acc), Set.empty)
     | C.SJsPropSet(obj, _, v) -> (freeVarsExpr v (freeVarsExpr obj acc), Set.empty)
     | C.SJsPropSetDyn(obj, key, v) -> (freeVarsExpr v (freeVarsExpr key (freeVarsExpr obj acc)), Set.empty)
-    | C.SJsArraySet(arr, idx, v) -> (freeVarsExpr v (freeVarsExpr idx (freeVarsExpr arr acc)), Set.empty)
     | C.SStoreBox(b, v) -> (freeVarsExpr v (freeVarsExpr b acc), Set.empty)
 
 /// Collect all variables defined (SLet/SSet targets) in a term (conservative over-approximation)
@@ -221,8 +218,6 @@ let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> 
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectFuncAddrsExpr ptr acc
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectFuncAddrsExpr obj acc
     | C.EJsPropGetDyn(obj, key) -> collectFuncAddrsExpr key (collectFuncAddrsExpr obj acc)
-    | C.EJsArrayGet(arr, idx) -> collectFuncAddrsExpr idx (collectFuncAddrsExpr arr acc)
-    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> collectFuncAddrsExpr v a) acc
     | C.EMakeClosure(name, caps) -> caps |> List.fold (fun a e -> collectFuncAddrsExpr e a) (Set.add name acc)
     | _ -> acc
 
@@ -233,7 +228,6 @@ let private collectFuncAddrsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
     | C.SStore(_, p, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr p acc)
     | C.SJsPropSet(o, _, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr o acc)
     | C.SJsPropSetDyn(o, k, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr k (collectFuncAddrsExpr o acc))
-    | C.SJsArraySet(arr, i, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr i (collectFuncAddrsExpr arr acc))
     | C.SStoreBox(b, v) -> collectFuncAddrsExpr v (collectFuncAddrsExpr b acc)
 
 /// Collect all EFuncAddr name references in a Core.Term
@@ -355,9 +349,7 @@ let rec private renameExpr (m: Map<Ident, Ident>) (e: C.Expr) : C.Expr =
     | C.ELoad(w, ptr) -> C.ELoad(w, re ptr)
     | C.EJsPropGet(obj, prop) -> C.EJsPropGet(re obj, prop)
     | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(re obj, re key)
-    | C.EJsArrayGet(arr, idx) -> C.EJsArrayGet(re arr, re idx)
     | C.EJsNewArray elems -> C.EJsNewArray(List.map re elems)
-    | C.EJsNewObject props -> C.EJsNewObject(props |> List.map (fun (k, v) -> (k, re v)))
     | C.EICGet(obj, h, ic) -> C.EICGet(re obj, h, ic)
     | C.ECall(f, args) -> C.ECall(re f, List.map re args)
     | C.ERuntimeCall(f, args) -> C.ERuntimeCall(re f, List.map re args)
@@ -383,7 +375,6 @@ let private renameStmt (m: Map<Ident, Ident>) (s: C.Stmt) : C.Stmt =
     | C.SStore(w, p, v) -> C.SStore(w, re p, re v)
     | C.SJsPropSet(obj, prop, v) -> C.SJsPropSet(re obj, prop, re v)
     | C.SJsPropSetDyn(obj, key, v) -> C.SJsPropSetDyn(re obj, re key, re v)
-    | C.SJsArraySet(arr, idx, v) -> C.SJsArraySet(re arr, re idx, re v)
     | C.SStoreBox(b, v) -> C.SStoreBox(re b, re v)
 
 /// Rename variables in a Core.Term
@@ -432,8 +423,6 @@ let rec private maxEnvGetExpr (e: C.Expr) : int =
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> maxEnvGetExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> maxEnvGetExpr obj
     | C.EJsPropGetDyn(obj, key) -> max (maxEnvGetExpr obj) (maxEnvGetExpr key)
-    | C.EJsArrayGet(arr, idx) -> max (maxEnvGetExpr arr) (maxEnvGetExpr idx)
-    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> max a (maxEnvGetExpr v)) -1
     | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a x -> max a (maxEnvGetExpr x)) -1
     | _ -> -1
 
@@ -443,7 +432,6 @@ let private maxEnvGetStmt (s: C.Stmt) : int =
     | C.SStore(_, p, v) -> max (maxEnvGetExpr p) (maxEnvGetExpr v)
     | C.SJsPropSet(o, _, v) -> max (maxEnvGetExpr o) (maxEnvGetExpr v)
     | C.SJsPropSetDyn(o, k, v) -> max (maxEnvGetExpr o) (max (maxEnvGetExpr k) (maxEnvGetExpr v))
-    | C.SJsArraySet(a, i, v) -> max (maxEnvGetExpr a) (max (maxEnvGetExpr i) (maxEnvGetExpr v))
     | C.SStoreBox(b, v) -> max (maxEnvGetExpr b) (maxEnvGetExpr v)
 
 let rec private maxEnvGetTerm (t: C.Term) : int =
@@ -484,7 +472,6 @@ let private maxMakeClosureCapsStmt (names: Set<Ident>) (s: C.Stmt) : int =
     | C.SStore(_, p, v) -> max (maxMakeClosureCapsExpr names p) (maxMakeClosureCapsExpr names v)
     | C.SJsPropSet(o, _, v) -> max (maxMakeClosureCapsExpr names o) (maxMakeClosureCapsExpr names v)
     | C.SJsPropSetDyn(o, k, v) -> max (maxMakeClosureCapsExpr names o) (max (maxMakeClosureCapsExpr names k) (maxMakeClosureCapsExpr names v))
-    | C.SJsArraySet(a, i, v) -> max (maxMakeClosureCapsExpr names a) (max (maxMakeClosureCapsExpr names i) (maxMakeClosureCapsExpr names v))
     | C.SStoreBox(b, v) -> max (maxMakeClosureCapsExpr names b) (maxMakeClosureCapsExpr names v)
 let rec private maxMakeClosureCapsTerm (names: Set<Ident>) (t: C.Term) : int =
     match t with
@@ -530,13 +517,11 @@ let private formatCoreExpr (e: C.Expr) : string =
     | C.EIntrinsic(_, args) -> sprintf "EIntrinsic(%d args)" args.Length
     | C.EPrim(_, args) -> sprintf "EPrim(%d args)" args.Length
     | C.EJsPrim(_, args) -> sprintf "EJsPrim(%d args)" args.Length
-    | C.EJsNewObject props -> sprintf "EJsNewObject(%d props)" props.Length
     | C.EJsNewArray elems -> sprintf "EJsNewArray(%d elems)" elems.Length
     | C.ELoad(_, _) -> "ELoad"
     | C.EAllocBox _ -> "EAllocBox"
     | C.ELoadBox _ -> "ELoadBox"
     | C.EJsPropGetDyn(_, _) -> "EJsPropGetDyn"
-    | C.EJsArrayGet(_, _) -> "EJsArrayGet"
     | C.ELit n -> sprintf "ELit(%d)" n
     | C.EFloat _ -> "EFloat"
     | C.EString s -> sprintf "EString(%d)" s.Length
@@ -552,7 +537,6 @@ let private formatCoreStmt (s: C.Stmt) : string =
     | C.SStore(_, _, v) -> sprintf "SStore(%s)" (formatCoreExpr v)
     | C.SJsPropSet(_, p, v) -> sprintf "SJsPropSet(%s,%s)" p (formatCoreExpr v)
     | C.SJsPropSetDyn(_, _, v) -> sprintf "SJsPropSetDyn(%s)" (formatCoreExpr v)
-    | C.SJsArraySet(_, _, v) -> sprintf "SJsArraySet(%s)" (formatCoreExpr v)
     | C.SStoreBox(_, v) -> sprintf "SStoreBox(%s)" (formatCoreExpr v)
 
 let private dumpCoreTermEnvGetStmts (prefix: string) (t: C.Term) =
@@ -591,8 +575,6 @@ let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Id
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectClosureTargetsExpr ptr acc
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectClosureTargetsExpr obj acc
     | C.EJsPropGetDyn(obj, key) -> collectClosureTargetsExpr key (collectClosureTargetsExpr obj acc)
-    | C.EJsArrayGet(arr, idx) -> collectClosureTargetsExpr idx (collectClosureTargetsExpr arr acc)
-    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> collectClosureTargetsExpr v a) acc
     | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
     | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> acc
 
@@ -603,7 +585,6 @@ let private collectClosureTargetsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident>
     | C.SStore(_, p, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr p acc)
     | C.SJsPropSet(o, _, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr o acc)
     | C.SJsPropSetDyn(o, k, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr k (collectClosureTargetsExpr o acc))
-    | C.SJsArraySet(arr, i, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr i (collectClosureTargetsExpr arr acc))
     | C.SStoreBox(b, v) -> collectClosureTargetsExpr v (collectClosureTargetsExpr b acc)
 
 /// Collect all EMakeClosure target names in a Core.Term
@@ -656,8 +637,6 @@ let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> collectDirectCallsExpr ptr acc
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> collectDirectCallsExpr obj acc
     | C.EJsPropGetDyn(obj, key) -> collectDirectCallsExpr key (collectDirectCallsExpr obj acc)
-    | C.EJsArrayGet(arr, idx) -> collectDirectCallsExpr idx (collectDirectCallsExpr arr acc)
-    | C.EJsNewObject props -> props |> List.fold (fun a (_, v) -> collectDirectCallsExpr v a) acc
     | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a x -> collectDirectCallsExpr x a) acc
     | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined
     | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ -> acc
@@ -668,7 +647,6 @@ let private collectDirectCallsStmt (s: C.Stmt) (acc: Set<Ident>) : Set<Ident> =
     | C.SStore(_, p, v) -> collectDirectCallsExpr v (collectDirectCallsExpr p acc)
     | C.SJsPropSet(o, _, v) -> collectDirectCallsExpr v (collectDirectCallsExpr o acc)
     | C.SJsPropSetDyn(o, k, v) -> collectDirectCallsExpr v (collectDirectCallsExpr k (collectDirectCallsExpr o acc))
-    | C.SJsArraySet(arr, i, v) -> collectDirectCallsExpr v (collectDirectCallsExpr i (collectDirectCallsExpr arr acc))
     | C.SStoreBox(b, v) -> collectDirectCallsExpr v (collectDirectCallsExpr b acc)
 
 let rec private collectDirectCallsTerm (t: C.Term) (acc: Set<Ident>) : Set<Ident> =
@@ -830,16 +808,9 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
         let o = exprToAtom ctx obj
         let k = exprToAtom ctx key
         bb.Emit(SLet([r], EJsPropGetDyn(o, k)))
-    | C.EJsArrayGet(arr, idx) ->
-        let a = exprToAtom ctx arr
-        let i = exprToAtom ctx idx
-        bb.Emit(SLet([r], EJsArrayGet(a, i)))
     | C.EJsNewArray elems ->
         let es = elems |> List.map (exprToAtom ctx)
         bb.Emit(SLet([r], EJsNewArray es))
-    | C.EJsNewObject props ->
-        let ps = props |> List.map (fun (k, v) -> (k, exprToAtom ctx v))
-        bb.Emit(SLet([r], EJsNewObject ps))
     | C.EFuncAddr name ->
         bb.Emit(SLet([r], EFuncAddr(resolveFunc ctx name)))
     | C.EICGet(obj, h, ic) ->
@@ -1000,11 +971,6 @@ let emitStmt (ctx: ConvertCtx) (s: C.Stmt) : unit =
         let k = exprToAtom ctx key
         let v = exprToAtom ctx value
         bb.Emit(SJsPropSetDyn(o, k, v))
-    | C.SJsArraySet(arr, idx, value) ->
-        let a = exprToAtom ctx arr
-        let i = exprToAtom ctx idx
-        let v = exprToAtom ctx value
-        bb.Emit(SJsArraySet(a, i, v))
     | C.SStoreBox(b, v) ->
         let bAtom = exprToAtom ctx b
         let vAtom = exprToAtom ctx v

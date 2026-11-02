@@ -79,10 +79,7 @@ type CpsExpr =
     | CpsJsPropSet of obj: CpsValue * prop: string * value: CpsValue * body: CpsExpr
     | CpsLetJsPropGetDyn of var: Ident * obj: CpsValue * key: CpsValue * body: CpsExpr
     | CpsJsPropSetDyn of obj: CpsValue * key: CpsValue * value: CpsValue * body: CpsExpr
-    | CpsLetJsArrayGet of var: Ident * arr: CpsValue * idx: CpsValue * body: CpsExpr
-    | CpsJsArraySet of arr: CpsValue * idx: CpsValue * value: CpsValue * body: CpsExpr
     | CpsLetJsNewArray of var: Ident * elems: CpsValue list * body: CpsExpr
-    | CpsLetJsNewObject of var: Ident * props: (string * CpsValue) list * body: CpsExpr
     | CpsLetFuncAddr of var: Ident * funcName: Ident * body: CpsExpr
     | CpsLetICGet of var: Ident * obj: CpsValue * propHash: int64 * icDataAddr: int64 * body: CpsExpr
 
@@ -194,9 +191,6 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%slet %s = closure(%s, [%s])\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (caps |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
     | CpsLetFuncAddr(x, funcName, body) ->
         sprintf "%slet %s = &%s\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (prettyExpr indent body)
-    | CpsLetJsNewObject(x, props, body) ->
-        let propsStr = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyValue v)) |> String.concat ", "
-        sprintf "%slet %s = { %s }\n%s" indent (Ident.toLabel x) propsStr (prettyExpr indent body)
     | CpsLetJsNewArray(x, elems, body) ->
         let elemsStr = elems |> List.map prettyValue |> String.concat ", "
         sprintf "%slet %s = [%s]\n%s" indent (Ident.toLabel x) elemsStr (prettyExpr indent body)
@@ -212,10 +206,6 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%s%s.%s = %s\n%s" indent (prettyValue obj) prop (prettyValue v) (prettyExpr indent body)
     | CpsJsPropSetDyn(obj, key, v, body) ->
         sprintf "%s%s[%s] = %s\n%s" indent (prettyValue obj) (prettyValue key) (prettyValue v) (prettyExpr indent body)
-    | CpsLetJsArrayGet(x, arr, idx, body) ->
-        sprintf "%slet %s = %s[%s]\n%s" indent (Ident.toLabel x) (prettyValue arr) (prettyValue idx) (prettyExpr indent body)
-    | CpsJsArraySet(arr, idx, v, body) ->
-        sprintf "%s%s[%s] = %s\n%s" indent (prettyValue arr) (prettyValue idx) (prettyValue v) (prettyExpr indent body)
     | CpsLetICGet(x, obj, hash, _, body) ->
         sprintf "%slet %s = ic_get(%s, 0x%X)\n%s" indent (Ident.toLabel x) (prettyValue obj) hash (prettyExpr indent body)
     | CpsLetAllocBox(x, init, body) ->

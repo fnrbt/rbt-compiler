@@ -96,10 +96,7 @@ type LExpr =
     | LJsPropSet of obj: LValue * prop: string * value: LValue * body: LExpr
     | LLetJsPropGetDyn of var: Ident * obj: LValue * key: LValue * body: LExpr
     | LJsPropSetDyn of obj: LValue * key: LValue * value: LValue * body: LExpr
-    | LLetJsArrayGet of var: Ident * arr: LValue * idx: LValue * body: LExpr
-    | LJsArraySet of arr: LValue * idx: LValue * value: LValue * body: LExpr
     | LLetJsNewArray of var: Ident * elems: LValue list * body: LExpr
-    | LLetJsNewObject of var: Ident * props: (string * LValue) list * body: LExpr
     | LLetFuncAddr of var: Ident * funcName: Ident * body: LExpr
     | LLetICGet of var: Ident * obj: LValue * propHash: int64 * icDataAddr: int64 * body: LExpr
 
@@ -214,18 +211,11 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
     | LJsPropSetDyn(obj, key, value, body) ->
         Set.unionMany [freeValue obj; freeValue key; freeValue value; freeVarsL body]
 
-    | LLetJsArrayGet(var, arr, idx, body) ->
-        Set.unionMany [freeValue arr; freeValue idx; Set.remove var (freeVarsL body)]
 
-    | LJsArraySet(arr, idx, value, body) ->
-        Set.unionMany [freeValue arr; freeValue idx; freeValue value; freeVarsL body]
 
     | LLetJsNewArray(var, elems, body) ->
         Set.union (freeValues elems) (Set.remove var (freeVarsL body))
 
-    | LLetJsNewObject(var, props, body) ->
-        let propFvs = props |> List.map (snd >> freeValue) |> Set.unionMany
-        Set.union propFvs (Set.remove var (freeVarsL body))
 
     | LLetFuncAddr(var, _, body) ->
         Set.remove var (freeVarsL body)
@@ -297,10 +287,7 @@ let rec private containsEnvGet (e: LExpr) : bool =
     | LJsPropSet(_, _, _, body)
     | LLetJsPropGetDyn(_, _, _, body)
     | LJsPropSetDyn(_, _, _, body)
-    | LLetJsArrayGet(_, _, _, body)
-    | LJsArraySet(_, _, _, body)
     | LLetJsNewArray(_, _, body)
-    | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body)
     | LLetICGet(_, _, _, _, body)
     | LCall(_, _, _, body)
@@ -345,10 +332,7 @@ let private readsClosureEnv (expr: LExpr) : bool =
         | LJsPropSet(_, _, _, body)
         | LLetJsPropGetDyn(_, _, _, body)
         | LJsPropSetDyn(_, _, _, body)
-        | LLetJsArrayGet(_, _, _, body)
-        | LJsArraySet(_, _, _, body)
         | LLetJsNewArray(_, _, body)
-        | LLetJsNewObject(_, _, body)
         | LLetFuncAddr(_, _, body)
         | LLetICGet(_, _, _, _, body)
         | LCall(_, _, _, body)
@@ -535,24 +519,9 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
                 let lvalue = linearizeValue value
                 curStack <- (fun result -> LJsPropSetDyn(lobj, lkey, lvalue, result)) :: curStack
                 curExpr <- body
-            | CpsLetJsArrayGet(var, arr, idx, body) ->
-                let larr = linearizeValue arr
-                let lidx = linearizeValue idx
-                curStack <- (fun result -> LLetJsArrayGet(var, larr, lidx, result)) :: curStack
-                curExpr <- body
-            | CpsJsArraySet(arr, idx, value, body) ->
-                let larr = linearizeValue arr
-                let lidx = linearizeValue idx
-                let lvalue = linearizeValue value
-                curStack <- (fun result -> LJsArraySet(larr, lidx, lvalue, result)) :: curStack
-                curExpr <- body
             | CpsLetJsNewArray(var, elems, body) ->
                 let lelems = linearizeValues elems
                 curStack <- (fun result -> LLetJsNewArray(var, lelems, result)) :: curStack
-                curExpr <- body
-            | CpsLetJsNewObject(var, props, body) ->
-                let lprops = props |> List.map (fun (name, v) -> (name, linearizeValue v))
-                curStack <- (fun result -> LLetJsNewObject(var, lprops, result)) :: curStack
                 curExpr <- body
             | CpsLetFuncAddr(var, funcName, body) ->
                 curStack <- (fun result -> LLetFuncAddr(var, funcName, result)) :: curStack
@@ -799,9 +768,6 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%slet %s = &%s\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (prettyExpr indent body)
     | LLetMakeClosure(x, funcName, caps, body) ->
         sprintf "%slet %s = closure(%s, [%s])\n%s" indent (Ident.toLabel x) (Ident.toLabel funcName) (caps |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
-    | LLetJsNewObject(x, props, body) ->
-        let propsStr = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyValue v)) |> String.concat ", "
-        sprintf "%slet %s = { %s }\n%s" indent (Ident.toLabel x) propsStr (prettyExpr indent body)
     | LLetJsPropGet(x, obj, prop, body) ->
         sprintf "%slet %s = %s.%s\n%s" indent (Ident.toLabel x) (prettyValue obj) prop (prettyExpr indent body)
     | LLetJsPropGetDyn(x, obj, key, body) ->
@@ -810,10 +776,6 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%s%s.%s = %s\n%s" indent (prettyValue obj) prop (prettyValue v) (prettyExpr indent body)
     | LJsPropSetDyn(obj, key, v, body) ->
         sprintf "%s%s[%s] = %s\n%s" indent (prettyValue obj) (prettyValue key) (prettyValue v) (prettyExpr indent body)
-    | LLetJsArrayGet(x, arr, idx, body) ->
-        sprintf "%slet %s = %s[%s]\n%s" indent (Ident.toLabel x) (prettyValue arr) (prettyValue idx) (prettyExpr indent body)
-    | LJsArraySet(arr, idx, v, body) ->
-        sprintf "%s%s[%s] = %s\n%s" indent (prettyValue arr) (prettyValue idx) (prettyValue v) (prettyExpr indent body)
     | LLetJsNewArray(x, elems, body) ->
         sprintf "%slet %s = [%s]\n%s" indent (Ident.toLabel x) (elems |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
     | LLetICGet(x, obj, propHash, _, body) ->

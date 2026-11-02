@@ -130,22 +130,17 @@ let rec private exprMentionsAliases aliases expr =
             valueUsesAny aliases obj
             || valueUsesAny aliases value
             || exprMentionsAliases aliases body
-        | LLetJsPropGetDyn(var, obj, key, body)
-        | LLetJsArrayGet(var, obj, key, body) ->
+        | LLetJsPropGetDyn(var, obj, key, body) ->
             valueUsesAny aliases obj
             || valueUsesAny aliases key
             || exprMentionsAliases (Set.remove var aliases) body
-        | LJsPropSetDyn(obj, key, value, body)
-        | LJsArraySet(obj, key, value, body) ->
+        | LJsPropSetDyn(obj, key, value, body) ->
             valueUsesAny aliases obj
             || valueUsesAny aliases key
             || valueUsesAny aliases value
             || exprMentionsAliases aliases body
         | LLetJsNewArray(var, elems, body) ->
             many elems
-            || exprMentionsAliases (Set.remove var aliases) body
-        | LLetJsNewObject(var, props, body) ->
-            propsUseAny aliases props
             || exprMentionsAliases (Set.remove var aliases) body
         | LLetFuncAddr(var, _, body) ->
             exprMentionsAliases (Set.remove var aliases) body
@@ -330,18 +325,9 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             | LJsPropSetDyn(obj, key, value, body) ->
                 let body', stats = optExpr body
                 LJsPropSetDyn(obj, key, value, body'), stats
-            | LLetJsArrayGet(var, arr, idx, body) ->
-                let body', stats = optExpr body
-                LLetJsArrayGet(var, arr, idx, body'), stats
-            | LJsArraySet(arr, idx, value, body) ->
-                let body', stats = optExpr body
-                LJsArraySet(arr, idx, value, body'), stats
             | LLetJsNewArray(var, elems, body) ->
                 let body', stats = optExpr body
                 LLetJsNewArray(var, elems, body'), stats
-            | LLetJsNewObject(var, props, body) ->
-                let body', stats = optExpr body
-                LLetJsNewObject(var, props, body'), stats
             | LLetFuncAddr(var, funcName, body) ->
                 let body', stats = optExpr body
                 LLetFuncAddr(var, funcName, body'), stats
@@ -464,17 +450,8 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 | LJsPropSetDyn(obj, key, value, body) ->
                     if valueUsesAny aliases obj || valueUsesAny aliases key || valueUsesAny aliases value then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
-                | LLetJsArrayGet(var, arr, idx, body) ->
-                    if Set.contains var aliases || valueUsesAny aliases arr || valueUsesAny aliases idx then None
-                    else tryAnalyzeFreshAggregate aliases elems plan body
-                | LJsArraySet(arr, idx, value, body) ->
-                    if valueUsesAny aliases arr || valueUsesAny aliases idx || valueUsesAny aliases value then None
-                    else tryAnalyzeFreshAggregate aliases elems plan body
                 | LLetJsNewArray(var, arrayElems, body) ->
                     if Set.contains var aliases || valuesUseAny aliases arrayElems then None
-                    else tryAnalyzeFreshAggregate aliases elems plan body
-                | LLetJsNewObject(var, props, body) ->
-                    if Set.contains var aliases || propsUseAny aliases props then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
                 | LLetFuncAddr(var, _, body) ->
                     if Set.contains var aliases then None
@@ -574,18 +551,9 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 | LJsPropSetDyn(obj, key, value, body) ->
                     let body', stats = rewriteFreshAggregateUses aliases elems body
                     LJsPropSetDyn(obj, key, value, body'), stats
-                | LLetJsArrayGet(var, arr, idx, body) ->
-                    let body', stats = rewriteFreshAggregateUses aliases elems body
-                    LLetJsArrayGet(var, arr, idx, body'), stats
-                | LJsArraySet(arr, idx, value, body) ->
-                    let body', stats = rewriteFreshAggregateUses aliases elems body
-                    LJsArraySet(arr, idx, value, body'), stats
                 | LLetJsNewArray(var, arrayElems, body) ->
                     let body', stats = rewriteFreshAggregateUses aliases elems body
                     LLetJsNewArray(var, arrayElems, body'), stats
-                | LLetJsNewObject(var, props, body) ->
-                    let body', stats = rewriteFreshAggregateUses aliases elems body
-                    LLetJsNewObject(var, props, body'), stats
                 | LLetFuncAddr(var, funcName, body) ->
                     let body', stats = rewriteFreshAggregateUses aliases elems body
                     LLetFuncAddr(var, funcName, body'), stats

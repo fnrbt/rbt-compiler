@@ -194,12 +194,9 @@ and private computeFreeVars expr =
     | HL.Store(_, ptr, value) -> Set.union (freeVars ptr) (freeVars value)
     | HL.JsPropGet(obj, _) -> freeVars obj
     | HL.JsPropSet(obj, _, value) -> Set.union (freeVars obj) (freeVars value)
-    | HL.JsPropGetDyn(obj, key)
-    | HL.JsArrayGet(obj, key) -> Set.union (freeVars obj) (freeVars key)
-    | HL.JsPropSetDyn(obj, key, value)
-    | HL.JsArraySet(obj, key, value) -> Set.unionMany [freeVars obj; freeVars key; freeVars value]
+    | HL.JsPropGetDyn(obj, key) -> Set.union (freeVars obj) (freeVars key)
+    | HL.JsPropSetDyn(obj, key, value) -> Set.unionMany [freeVars obj; freeVars key; freeVars value]
     | HL.JsNewArray elems -> many elems
-    | HL.JsNewObject props -> props |> List.map snd |> many
     | HL.Throw(_, payload) -> many payload
     | HL.Try(body, catches, catchAll) ->
         let catchVars =
@@ -259,12 +256,9 @@ let rec private nodeCount expr =
     | HL.Store(_, ptr, value) -> 1 + nodeCount ptr + nodeCount value
     | HL.JsPropGet(obj, _) -> 1 + nodeCount obj
     | HL.JsPropSet(obj, _, value) -> 1 + nodeCount obj + nodeCount value
-    | HL.JsPropGetDyn(obj, key)
-    | HL.JsArrayGet(obj, key) -> 1 + nodeCount obj + nodeCount key
-    | HL.JsPropSetDyn(obj, key, value)
-    | HL.JsArraySet(obj, key, value) -> 1 + nodeCount obj + nodeCount key + nodeCount value
+    | HL.JsPropGetDyn(obj, key) -> 1 + nodeCount obj + nodeCount key
+    | HL.JsPropSetDyn(obj, key, value) -> 1 + nodeCount obj + nodeCount key + nodeCount value
     | HL.JsNewArray elems -> 1 + many elems
-    | HL.JsNewObject props -> 1 + (props |> List.map snd |> many)
     | HL.Throw(_, payload) -> 1 + many payload
     | HL.Try(body, catches, catchAll) ->
         1
@@ -307,12 +301,9 @@ let rec private hasHeavyControl expr =
     | HL.Store(_, ptr, value) -> hasHeavyControl ptr || hasHeavyControl value
     | HL.JsPropGet(obj, _) -> hasHeavyControl obj
     | HL.JsPropSet(obj, _, value) -> hasHeavyControl obj || hasHeavyControl value
-    | HL.JsPropGetDyn(obj, key)
-    | HL.JsArrayGet(obj, key) -> hasHeavyControl obj || hasHeavyControl key
-    | HL.JsPropSetDyn(obj, key, value)
-    | HL.JsArraySet(obj, key, value) -> hasHeavyControl obj || hasHeavyControl key || hasHeavyControl value
+    | HL.JsPropGetDyn(obj, key) -> hasHeavyControl obj || hasHeavyControl key
+    | HL.JsPropSetDyn(obj, key, value) -> hasHeavyControl obj || hasHeavyControl key || hasHeavyControl value
     | HL.JsNewArray elems -> elems |> List.exists hasHeavyControl
-    | HL.JsNewObject props -> props |> List.exists (snd >> hasHeavyControl)
     | HL.ICGet(obj, _, _) -> hasHeavyControl obj
 
 let rec private modifiedVars expr =
@@ -347,12 +338,9 @@ let rec private modifiedVars expr =
     | HL.Store(_, ptr, value) -> Set.union (modifiedVars ptr) (modifiedVars value)
     | HL.JsPropGet(obj, _) -> modifiedVars obj
     | HL.JsPropSet(obj, _, value) -> Set.union (modifiedVars obj) (modifiedVars value)
-    | HL.JsPropGetDyn(obj, key)
-    | HL.JsArrayGet(obj, key) -> Set.union (modifiedVars obj) (modifiedVars key)
-    | HL.JsPropSetDyn(obj, key, value)
-    | HL.JsArraySet(obj, key, value) -> Set.unionMany [modifiedVars obj; modifiedVars key; modifiedVars value]
+    | HL.JsPropGetDyn(obj, key) -> Set.union (modifiedVars obj) (modifiedVars key)
+    | HL.JsPropSetDyn(obj, key, value) -> Set.unionMany [modifiedVars obj; modifiedVars key; modifiedVars value]
     | HL.JsNewArray elems -> many elems
-    | HL.JsNewObject props -> props |> List.map snd |> many
     | HL.Throw(_, payload) -> many payload
     | HL.Try(body, catches, catchAll) ->
         Set.unionMany [
@@ -410,12 +398,9 @@ let rec private boundVars expr =
     | HL.Store(_, ptr, value) -> Set.union (boundVars ptr) (boundVars value)
     | HL.JsPropGet(obj, _) -> boundVars obj
     | HL.JsPropSet(obj, _, value) -> Set.union (boundVars obj) (boundVars value)
-    | HL.JsPropGetDyn(obj, key)
-    | HL.JsArrayGet(obj, key) -> Set.union (boundVars obj) (boundVars key)
-    | HL.JsPropSetDyn(obj, key, value)
-    | HL.JsArraySet(obj, key, value) -> Set.unionMany [boundVars obj; boundVars key; boundVars value]
+    | HL.JsPropGetDyn(obj, key) -> Set.union (boundVars obj) (boundVars key)
+    | HL.JsPropSetDyn(obj, key, value) -> Set.unionMany [boundVars obj; boundVars key; boundVars value]
     | HL.JsNewArray elems -> many elems
-    | HL.JsNewObject props -> props |> List.map snd |> many
     | HL.Throw(_, payload) -> many payload
     | HL.Try(body, catches, catchAll) ->
         Set.unionMany [
@@ -488,10 +473,7 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
         | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
         | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
         | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-        | HL.JsArrayGet(arr, idx) -> HL.JsArrayGet(go arr, go idx)
-        | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
         | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-        | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
         | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
         | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
         | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
@@ -592,10 +574,7 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
     | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
     | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
     | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-    | HL.JsArrayGet(arr, idx) -> HL.JsArrayGet(go arr, go idx)
-    | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
     | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-    | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
     | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
     | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
     | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
@@ -701,10 +680,7 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
     | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
     | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
     | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-    | HL.JsArrayGet(arr, idx) -> HL.JsArrayGet(go arr, go idx)
-    | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
     | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-    | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
     | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
     | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
     | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
@@ -905,10 +881,7 @@ let rec private optimizeExprPass expr =
     | HL.JsPropSet(obj, prop, value) -> HL.JsPropSet(go obj, prop, go value)
     | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(go obj, go key)
     | HL.JsPropSetDyn(obj, key, value) -> HL.JsPropSetDyn(go obj, go key, go value)
-    | HL.JsArrayGet(arr, idx) -> HL.JsArrayGet(go arr, go idx)
-    | HL.JsArraySet(arr, idx, value) -> HL.JsArraySet(go arr, go idx, go value)
     | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
-    | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, go v))
     | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
     | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
     | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
@@ -1012,12 +985,7 @@ let rec private orderOperands (expr: HL.Expr) : HL.Expr =
     | HL.JsPropGetDyn(obj, key) -> node [ obj; key ] (function [ o; k ] -> HL.JsPropGetDyn(o, k) | _ -> expr)
     | HL.JsPropSetDyn(obj, key, value) ->
         node [ obj; key; value ] (function [ o; k; v ] -> HL.JsPropSetDyn(o, k, v) | _ -> expr)
-    | HL.JsArrayGet(arr, idx) -> node [ arr; idx ] (function [ a; i ] -> HL.JsArrayGet(a, i) | _ -> expr)
-    | HL.JsArraySet(arr, idx, value) ->
-        node [ arr; idx; value ] (function [ a; i; v ] -> HL.JsArraySet(a, i, v) | _ -> expr)
     | HL.JsNewArray elems -> node elems HL.JsNewArray
-    | HL.JsNewObject props ->
-        node (props |> List.map snd) (fun values -> HL.JsNewObject(List.map2 (fun (key, _) value -> key, value) props values))
     | HL.RuntimeCall(func, args) -> node (func :: args) (function f :: rest -> HL.RuntimeCall(f, rest) | [] -> expr)
     | HL.JsCall(func, args) -> node (func :: args) (function f :: rest -> HL.JsCall(f, rest) | [] -> expr)
     | HL.FSharpCall(func, args) -> node (func :: args) (function f :: rest -> HL.FSharpCall(f, rest) | [] -> expr)

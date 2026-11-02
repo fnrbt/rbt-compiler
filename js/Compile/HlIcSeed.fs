@@ -131,15 +131,8 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             HL.JsPropGetDyn(go allowRewrite inLoop obj, go allowRewrite inLoop key)
         | HL.JsPropSetDyn(obj, key, value) ->
             HL.JsPropSetDyn(go allowRewrite inLoop obj, go allowRewrite inLoop key, go allowRewrite inLoop value)
-        | HL.JsArrayGet(arr, idx) ->
-            HL.JsArrayGet(go allowRewrite inLoop arr, go allowRewrite inLoop idx)
-        | HL.JsArraySet(arr, idx, value) ->
-            HL.JsArraySet(go allowRewrite inLoop arr, go allowRewrite inLoop idx, go allowRewrite inLoop value)
         | HL.JsNewArray elems ->
             HL.JsNewArray(List.map (go allowRewrite inLoop) elems)
-        | HL.JsNewObject props ->
-            registerShape shapeRegistry (props |> List.map fst)
-            HL.JsNewObject(props |> List.map (fun (name, value) -> name, go allowRewrite inLoop value))
         | HL.RuntimeCall(func, args) ->
             HL.RuntimeCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
         | HL.JsCall(func, args) ->

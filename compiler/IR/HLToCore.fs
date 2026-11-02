@@ -115,8 +115,6 @@ let rec isSimple (e: HL.Expr) : bool =
     | HL.Load(_, ptr) -> isSimple ptr
     | HL.JsPropGet(obj, _) -> isSimple obj
     | HL.JsPropGetDyn(obj, key) -> isSimple obj && isSimple key
-    | HL.JsArrayGet(arr, idx) -> isSimple arr && isSimple idx
-    | HL.JsNewObject props -> props |> List.forall (snd >> isSimple)
     | HL.ICGet(obj, _, _) -> isSimple obj
     | HL.Let _ | HL.Set _ | HL.Seq _ -> false
     | _ -> false
@@ -358,19 +356,9 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let obj', b1 = liftArg gen obj
         let key', b2 = liftArg gen key
         wrapBinds (b1 @ b2) (HL.JsPropGetDyn(obj', key'))
-    | HL.JsArrayGet(arr, idx) ->
-        let arr', b1 = liftArg gen arr
-        let idx', b2 = liftArg gen idx
-        wrapBinds (b1 @ b2) (HL.JsArrayGet(arr', idx'))
     | HL.JsNewArray elems ->
         let elems', binds = liftArgs gen elems
         wrapBinds binds (HL.JsNewArray elems')
-    | HL.JsNewObject props ->
-        let props', binds =
-            props |> List.fold (fun (ps, bs) (k, v) ->
-                let v', b = liftArg gen v
-                (ps @ [(k, v')], bs @ b)) ([], [])
-        wrapBinds binds (HL.JsNewObject props')
     | HL.ICGet(obj, h, ic) ->
         let obj', binds = liftArg gen obj
         wrapBinds binds (HL.ICGet(obj', h, ic))
@@ -418,11 +406,6 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let key', b2 = liftArg gen key
         let value', b3 = liftArg gen value
         wrapBinds (b1 @ b2 @ b3) (HL.JsPropSetDyn(obj', key', value'))
-    | HL.JsArraySet(arr, idx, value) ->
-        let arr', b1 = liftArg gen arr
-        let idx', b2 = liftArg gen idx
-        let value', b3 = liftArg gen value
-        wrapBinds (b1 @ b2 @ b3) (HL.JsArraySet(arr', idx', value'))
     // Structural — recurse into sub-structures
     | HL.Let(names, rhs, body) ->
         HL.Let(names, liftCF gen rhs, liftCF gen body)
@@ -517,18 +500,9 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         let s1, o = exprOf gen obj
         let s2, k = exprOf gen key
         s1 @ s2, C.EJsPropGetDyn(o, k)
-    | HL.JsArrayGet(arr, idx) ->
-        let s1, a = exprOf gen arr
-        let s2, i = exprOf gen idx
-        s1 @ s2, C.EJsArrayGet(a, i)
     | HL.JsNewArray elems ->
         let ss, es = argsOf gen elems
         ss, C.EJsNewArray es
-    | HL.JsNewObject props ->
-        let pairs = props |> List.map (fun (k, v) -> let s, e = exprOf gen v in (s, (k, e)))
-        let ss = pairs |> List.collect fst
-        let ps = pairs |> List.map snd
-        ss, C.EJsNewObject ps
     | HL.ICGet(obj, h, ic) ->
         let ss, o = exprOf gen obj
         ss, C.EICGet(o, h, ic)
@@ -617,12 +591,6 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         let tmp = gen.Fresh("_v")
         s1 @ s2 @ s3 @ [C.SLet(tmp, v); C.SJsPropSetDyn(o, k, C.EVar tmp)], C.EVar tmp
 
-    | HL.JsArraySet(arr, idx, value) ->
-        let s1, a = exprOf gen arr
-        let s2, i = exprOf gen idx
-        let s3, v = exprOf gen value
-        let tmp = gen.Fresh("_v")
-        s1 @ s2 @ s3 @ [C.SLet(tmp, v); C.SJsArraySet(a, i, C.EVar tmp)], C.EVar tmp
 
     // Control flow in value position: compile as term with result variable.
     // This arises when control-flow HL expressions are nested in non-tail positions.
@@ -672,11 +640,6 @@ and stmtsOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list =
         let s2, k = exprOf gen key
         let s3, v = exprOf gen value
         s1 @ s2 @ s3 @ [C.SJsPropSetDyn(o, k, v)]
-    | HL.JsArraySet(arr, idx, value) ->
-        let s1, a = exprOf gen arr
-        let s2, i = exprOf gen idx
-        let s3, v = exprOf gen value
-        s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]
     | _ when not (hasControlFlow e) ->
         let ss, expr = exprOf gen e
         match expr with
@@ -695,7 +658,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
     // Values in tail position → THalt
     | HL.Lit _ | HL.Var _
     | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
-    | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
+    | HL.JsNewArray _ | HL.ICGet _
     | HL.RuntimeCall _ | HL.JsCall _ | HL.FSharpCall _ | HL.WasmCall _
     | HL.SemanticBuiltin _ | HL.FSharpFieldGet _ | HL.FSharpFieldSet _ | HL.Intrinsic _ ->
         let ss, expr = exprOf gen e
@@ -857,11 +820,6 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
         let s3, v = exprOf gen value
         wrapStmts (s1 @ s2 @ s3 @ [C.SJsPropSetDyn(o, k, v)]) (C.THalt v)
 
-    | HL.JsArraySet(arr, idx, value) ->
-        let s1, a = exprOf gen arr
-        let s2, i = exprOf gen idx
-        let s3, v = exprOf gen value
-        wrapStmts (s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]) (C.THalt v)
 
 
     | HL.Lambda _ -> failwith "Lambda should be closure-converted before HLToCore"
@@ -873,7 +831,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
     // Expressions that would normally fall through → TContinue(0) instead
     | HL.Lit _ | HL.Var _
     | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
-    | HL.JsArrayGet _ | HL.JsNewArray _ | HL.JsNewObject _ | HL.ICGet _
+    | HL.JsNewArray _ | HL.ICGet _
     | HL.RuntimeCall _ | HL.JsCall _ | HL.FSharpCall _ | HL.WasmCall _
     | HL.SemanticBuiltin _ | HL.FSharpFieldGet _ | HL.FSharpFieldSet _ | HL.Intrinsic _ ->
         let ss, _ = exprOf gen e
@@ -979,11 +937,6 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
         let s3, v = exprOf gen value
         wrapStmts (s1 @ s2 @ s3 @ [C.SJsPropSetDyn(o, k, v)]) (C.TContinue(0, []))
 
-    | HL.JsArraySet(arr, idx, value) ->
-        let s1, a = exprOf gen arr
-        let s2, i = exprOf gen idx
-        let s3, v = exprOf gen value
-        wrapStmts (s1 @ s2 @ s3 @ [C.SJsArraySet(a, i, v)]) (C.TContinue(0, []))
 
     // Control flow: these don't fall through, so delegate to convertTerm
     | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _

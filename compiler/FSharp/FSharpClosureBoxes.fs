@@ -82,8 +82,7 @@ let rec private collectRawFloatExpr (seeds: System.Collections.Generic.HashSet<C
         args |> List.iter (collectRawFloatExpr seeds)
     | C.ELoad(_, p) | C.EAllocBox p | C.ELoadBox p -> collectRawFloatExpr seeds p
     | C.EJsPropGet(o, _) | C.EICGet(o, _, _) -> collectRawFloatExpr seeds o
-    | C.EJsPropGetDyn(o, k) | C.EJsArrayGet(o, k) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds k
-    | C.EJsNewObject props -> props |> List.iter (snd >> collectRawFloatExpr seeds)
+    | C.EJsPropGetDyn(o, k) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds k
     | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args)
     | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
         collectRawFloatExpr seeds f; args |> List.iter (collectRawFloatExpr seeds)
@@ -112,7 +111,6 @@ let rec private collectRawFloatTerm
         | C.SStore(_, p, v) -> collectRawFloatExpr seeds p; collectRawFloatExpr seeds v
         | C.SJsPropSet(o, _, v) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds v
         | C.SJsPropSetDyn(o, k, v) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds k; collectRawFloatExpr seeds v
-        | C.SJsArraySet(a, i, v) -> collectRawFloatExpr seeds a; collectRawFloatExpr seeds i; collectRawFloatExpr seeds v
         | C.SStoreBox(b, v) -> collectRawFloatExpr seeds b; collectRawFloatExpr seeds v
     let work = System.Collections.Generic.Stack<C.Term>()
     work.Push t

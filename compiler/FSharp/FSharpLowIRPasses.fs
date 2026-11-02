@@ -227,11 +227,8 @@ let private foldByteArrayLaneReads expr =
         | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
         | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
-        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
         | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
-        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
         | Return _
         | Goto _
         | GotoArgs _
@@ -347,20 +344,11 @@ let private foldSmiRepacks expr =
             | PopCatch body ->
                 frames.Add(fun b -> PopCatch b)
                 cur <- body
-            | LetJsArrayGet(v, arr, idx, body) ->
-                frames.Add(fun b -> LetJsArrayGet(v, arr, idx, b))
-                cur <- body
-            | JsArraySet(arr, idx, value, body) ->
-                frames.Add(fun b -> JsArraySet(arr, idx, value, b))
-                cur <- body
             | LetJsNewArray(v, elems, body) ->
                 frames.Add(fun b -> LetJsNewArray(v, elems, b))
                 cur <- body
             | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
                 frames.Add(fun b -> LetFSharpPackedAggregate(v, ctorName, elems, b))
-                cur <- body
-            | LetJsNewObject(v, props, body) ->
-                frames.Add(fun b -> LetJsNewObject(v, props, b))
                 cur <- body
             | _ ->
                 linear <- false
@@ -504,20 +492,11 @@ let private foldSmiFieldUpdates expr =
             | PopCatch body ->
                 frames.Add(fun b -> PopCatch b)
                 cur <- body
-            | LetJsArrayGet(v, arr, idx, body) ->
-                frames.Add(fun b -> LetJsArrayGet(v, arr, idx, b))
-                cur <- body
-            | JsArraySet(arr, idx, value, body) ->
-                frames.Add(fun b -> JsArraySet(arr, idx, value, b))
-                cur <- body
             | LetJsNewArray(v, elems, body) ->
                 frames.Add(fun b -> LetJsNewArray(v, elems, b))
                 cur <- body
             | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
                 frames.Add(fun b -> LetFSharpPackedAggregate(v, ctorName, elems, b))
-                cur <- body
-            | LetJsNewObject(v, props, body) ->
-                frames.Add(fun b -> LetJsNewObject(v, props, b))
                 cur <- body
             | _ ->
                 linear <- false

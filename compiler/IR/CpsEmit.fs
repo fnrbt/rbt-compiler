@@ -115,16 +115,9 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
         | EJsPropGetDyn(obj, key) ->
             let k = callGen.Fresh("K_stmt")
             CpsLetCont(k, [v], OneShot, contBody, CpsLetJsPropGetDyn(v, atomToValue obj, atomToValue key, CpsAppCont(k, [CpsVar v])))
-        | EJsArrayGet(arr, idx) ->
-            let k = callGen.Fresh("K_stmt")
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsArrayGet(v, atomToValue arr, atomToValue idx, CpsAppCont(k, [CpsVar v])))
         | EJsNewArray elems ->
             let k = callGen.Fresh("K_stmt")
             CpsLetCont(k, [v], OneShot, contBody, CpsLetJsNewArray(v, atomsToValues elems, CpsAppCont(k, [CpsVar v])))
-        | EJsNewObject props ->
-            let k = callGen.Fresh("K_stmt")
-            let ps = props |> List.map (fun (k, a) -> (k, atomToValue a))
-            CpsLetCont(k, [v], OneShot, contBody, CpsLetJsNewObject(v, ps, CpsAppCont(k, [CpsVar v])))
         | EFuncAddr name ->
             let k = callGen.Fresh("K_stmt")
             CpsLetCont(k, [v], OneShot, contBody, CpsLetFuncAddr(v, name, CpsAppCont(k, [CpsVar v])))
@@ -152,9 +145,6 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
     | SJsPropSetDyn(obj, key, v) ->
         let k = callGen.Fresh("K_stmt")
         CpsLetCont(k, [], OneShot, body, CpsJsPropSetDyn(atomToValue obj, atomToValue key, atomToValue v, CpsAppCont(k, [])))
-    | SJsArraySet(arr, idx, v) ->
-        let k = callGen.Fresh("K_stmt")
-        CpsLetCont(k, [], OneShot, body, CpsJsArraySet(atomToValue arr, atomToValue idx, atomToValue v, CpsAppCont(k, [])))
     | SStoreBox(b, v) ->
         let k = callGen.Fresh("K_stmt")
         CpsLetCont(k, [], OneShot, body, CpsStoreBox(atomToValue b, atomToValue v, CpsAppCont(k, [])))
@@ -265,8 +255,7 @@ let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ide
             | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
             | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
             | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
-            | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
-            | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
+            | CpsLetJsNewArray(_, _, body)
             | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
             | CpsPushCatch(_, body) | CpsPopCatch body ->
                 cur <- body
@@ -303,8 +292,7 @@ let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
             | CpsLetMakeClosure(_, _, _, body) | CpsLetEnvGet(_, _, body)
             | CpsLetJsPropGet(_, _, _, body) | CpsJsPropSet(_, _, _, body)
             | CpsLetJsPropGetDyn(_, _, _, body) | CpsJsPropSetDyn(_, _, _, body)
-            | CpsLetJsArrayGet(_, _, _, body) | CpsJsArraySet(_, _, _, body)
-            | CpsLetJsNewArray(_, _, body) | CpsLetJsNewObject(_, _, body)
+            | CpsLetJsNewArray(_, _, body)
             | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
             | CpsPushCatch(_, body) | CpsPopCatch body ->
                 cur <- body
@@ -350,8 +338,7 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
                             | CpsLetMakeClosure(_, _, _, b) | CpsLetEnvGet(_, _, b)
                             | CpsLetJsPropGet(_, _, _, b) | CpsJsPropSet(_, _, _, b)
                             | CpsLetJsPropGetDyn(_, _, _, b) | CpsJsPropSetDyn(_, _, _, b)
-                            | CpsLetJsArrayGet(_, _, _, b) | CpsJsArraySet(_, _, _, b)
-                            | CpsLetJsNewArray(_, _, b) | CpsLetJsNewObject(_, _, b)
+                            | CpsLetJsNewArray(_, _, b)
                             | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
                             | CpsPushCatch(_, b) | CpsPopCatch b ->
                                 cur <- b
@@ -402,10 +389,7 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
         | CpsJsPropSet(obj, p, v, body) -> frames.Add(fun b -> CpsJsPropSet(obj, p, v, b)); cur <- body
         | CpsLetJsPropGetDyn(v, obj, k, body) -> frames.Add(fun b -> CpsLetJsPropGetDyn(v, obj, k, b)); cur <- body
         | CpsJsPropSetDyn(obj, k, v, body) -> frames.Add(fun b -> CpsJsPropSetDyn(obj, k, v, b)); cur <- body
-        | CpsLetJsArrayGet(v, arr, idx, body) -> frames.Add(fun b -> CpsLetJsArrayGet(v, arr, idx, b)); cur <- body
-        | CpsJsArraySet(arr, idx, v, body) -> frames.Add(fun b -> CpsJsArraySet(arr, idx, v, b)); cur <- body
         | CpsLetJsNewArray(v, elems, body) -> frames.Add(fun b -> CpsLetJsNewArray(v, elems, b)); cur <- body
-        | CpsLetJsNewObject(v, props, body) -> frames.Add(fun b -> CpsLetJsNewObject(v, props, b)); cur <- body
         | CpsLetFuncAddr(v, f, body) -> frames.Add(fun b -> CpsLetFuncAddr(v, f, b)); cur <- body
         | CpsLetICGet(v, obj, h, ic, body) -> frames.Add(fun b -> CpsLetICGet(v, obj, h, ic, b)); cur <- body
         | CpsPushCatch(handler, body) -> frames.Add(fun b -> CpsPushCatch(handler, b)); cur <- body

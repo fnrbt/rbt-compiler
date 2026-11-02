@@ -155,14 +155,11 @@ type Expr =
     | ThrowWithUnwind of ctxAddr:Atom * value:Atom
 
     // JS structural operations (first-class IR nodes)
-    | LetJsArrayGet of VReg * arr:Atom * idx:Atom * body:Expr
-    | JsArraySet of arr:Atom * idx:Atom * value:Atom * body:Expr
     | LetJsNewArray of VReg * elems:Atom list * body:Expr
     // F# private aggregate/vector constructors. The current backend may share a
     // compact physical allocation path with JS arrays, but this node preserves
     // F# semantics so later passes cannot treat normal F# data as JS arrays.
     | LetFSharpPackedAggregate of VReg * ctorName:string * elems:Atom list * body:Expr
-    | LetJsNewObject of VReg * props:(string * Atom) list * body:Expr
 
 /// Function definition
 type FunDef = {
@@ -246,15 +243,9 @@ let rec private exprMaxVReg expr =
         exprMaxVReg body
     | ThrowWithUnwind(ctxAddr, value) ->
         max (atomMaxVReg ctxAddr) (atomMaxVReg value)
-    | LetJsArrayGet(v, obj, key, body) ->
-        max v (max (atomMaxVReg obj) (max (atomMaxVReg key) (exprMaxVReg body)))
-    | JsArraySet(obj, key, value, body) ->
-        max (atomMaxVReg obj) (max (atomMaxVReg key) (max (atomMaxVReg value) (exprMaxVReg body)))
     | LetJsNewArray(v, elems, body)
     | LetFSharpPackedAggregate(v, _, elems, body) ->
         max v (max (atomsMaxVReg elems) (exprMaxVReg body))
-    | LetJsNewObject(v, props, body) ->
-        max v (max (props |> List.map snd |> atomsMaxVReg) (exprMaxVReg body))
 
 let lowerGotoArgsToAssignments (expr: Expr) : Expr =
     let mutable nextVReg = exprMaxVReg expr + 1
@@ -332,11 +323,8 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go labelParams body)
         | PopCatch body -> PopCatch(go labelParams body)
         | ThrowWithUnwind _ -> expr
-        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go labelParams body)
-        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go labelParams body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go labelParams body)
         | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go labelParams body)
-        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go labelParams body)
 
     go Map.empty expr
 
@@ -380,11 +368,8 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             go (sprintf "%s.body" path) body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -452,11 +437,8 @@ let normalizeSemanticBuiltins (expr: Expr) : Expr =
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
         | PopCatch body -> PopCatch(go body)
         | ThrowWithUnwind _ -> expr
-        | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
-        | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
         | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
-        | LetJsNewObject(v, props, body) -> LetJsNewObject(v, props, go body)
 
     go expr
 

@@ -211,10 +211,7 @@ type Expr =
     | JsPropSet of obj:Expr * prop:string * value:Expr
     | JsPropGetDyn of obj:Expr * key:Expr
     | JsPropSetDyn of obj:Expr * key:Expr * value:Expr
-    | JsArrayGet of arr:Expr * idx:Expr
-    | JsArraySet of arr:Expr * idx:Expr * value:Expr
     | JsNewArray of elems:Expr list
-    | JsNewObject of props:(string * Expr) list
 
     // Calls. HighLang calls must carry their source/ABI semantics explicitly.
     | RuntimeCall of func:Expr * args:Expr list
@@ -520,10 +517,7 @@ let exprNodeSemanticDomain = function
     | JsPropSet _
     | JsPropGetDyn _
     | JsPropSetDyn _
-    | JsArrayGet _
-    | JsArraySet _
     | JsNewArray _
-    | JsNewObject _
     | ICGet _ -> JavaScriptSemantics
 
     | SemanticBuiltin(builtin, _) -> builtin.Domain
@@ -621,14 +615,10 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
     | FSharpFieldSet(_, receiver, slot, value) -> ["receiver", receiver; "slot", slot; "value", value]
     | JsPropGet(obj, _) | ICGet(obj, _, _) -> ["obj", obj]
     | JsPropSet(obj, _, value) -> ["obj", obj; "value", value]
-    | JsPropGetDyn(obj, key)
-    | JsArrayGet(obj, key) -> ["obj", obj; "key", key]
-    | JsPropSetDyn(obj, key, value)
-    | JsArraySet(obj, key, value) -> ["obj", obj; "key", key; "value", value]
+    | JsPropGetDyn(obj, key) -> ["obj", obj; "key", key]
+    | JsPropSetDyn(obj, key, value) -> ["obj", obj; "key", key; "value", value]
     | JsNewArray elems ->
         elems |> List.mapi (fun i elem -> sprintf "elem%d" i, elem)
-    | JsNewObject props ->
-        props |> List.mapi (fun i (_, value) -> sprintf "prop%d" i, value)
     | RuntimeCall(func, args)
     | JsCall(func, args)
     | FSharpCall(func, args)
@@ -678,10 +668,7 @@ let semanticNodeName = function
     | JsPropSet(_, prop, _) -> sprintf "JsPropSet(%s)" prop
     | JsPropGetDyn _ -> "JsPropGetDyn"
     | JsPropSetDyn _ -> "JsPropSetDyn"
-    | JsArrayGet _ -> "JsArrayGet"
-    | JsArraySet _ -> "JsArraySet"
     | JsNewArray _ -> "JsNewArray"
-    | JsNewObject _ -> "JsNewObject"
     | RuntimeCall _ -> "RuntimeCall"
     | JsCall _ -> "JsCall"
     | FSharpCall _ -> "FSharpCall"
@@ -862,14 +849,8 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "%s[%s]" (prettyPrint obj) (prettyPrint key)
     | JsPropSetDyn(obj, key, v) ->
         sprintf "%s[%s] = %s" (prettyPrint obj) (prettyPrint key) (prettyPrint v)
-    | JsArrayGet(arr, idx) ->
-        sprintf "%s[%s]" (prettyPrint arr) (prettyPrint idx)
-    | JsArraySet(arr, idx, v) ->
-        sprintf "%s[%s] = %s" (prettyPrint arr) (prettyPrint idx) (prettyPrint v)
     | JsNewArray elems ->
         sprintf "[%s]" (elems |> List.map prettyPrint |> String.concat ", ")
-    | JsNewObject props ->
-        sprintf "{ %s }" (props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyPrint v)) |> String.concat ", ")
     | RuntimeCall(f, args) ->
         sprintf "runtime_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
     | JsCall(f, args) ->
@@ -927,10 +908,7 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
     | JsPropSet(obj, _, v) -> Set.union (modifiedVars obj) (modifiedVars v)
     | JsPropGetDyn(obj, key) -> Set.union (modifiedVars obj) (modifiedVars key)
     | JsPropSetDyn(obj, key, v) -> Set.unionMany [modifiedVars obj; modifiedVars key; modifiedVars v]
-    | JsArrayGet(arr, idx) -> Set.union (modifiedVars arr) (modifiedVars idx)
-    | JsArraySet(arr, idx, v) -> Set.unionMany [modifiedVars arr; modifiedVars idx; modifiedVars v]
     | JsNewArray elems -> elems |> List.map modifiedVars |> Set.unionMany
-    | JsNewObject props -> props |> List.map (snd >> modifiedVars) |> Set.unionMany
     | RuntimeCall(f, args)
     | JsCall(f, args)
     | FSharpCall(f, args)
@@ -1016,17 +994,15 @@ let freeVars (expr: Expr) : Set<Ident> =
         | JsPropSet(obj, _, v) ->
             work.Push(v, bound)
             work.Push(obj, bound)
-        | JsPropGetDyn(obj, key) | JsArrayGet(obj, key) ->
+        | JsPropGetDyn(obj, key) ->
             work.Push(key, bound)
             work.Push(obj, bound)
-        | JsPropSetDyn(obj, key, v) | JsArraySet(obj, key, v) ->
+        | JsPropSetDyn(obj, key, v) ->
             work.Push(v, bound)
             work.Push(key, bound)
             work.Push(obj, bound)
         | JsNewArray elems ->
             for e in elems do work.Push(e, bound)
-        | JsNewObject props ->
-            for (_, v) in props do work.Push(v, bound)
         | RuntimeCall(f, args)
         | JsCall(f, args)
         | FSharpCall(f, args)

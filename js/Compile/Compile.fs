@@ -1186,9 +1186,7 @@ let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
             | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
-            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
-            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) ->
@@ -1228,9 +1226,7 @@ let private collectActuallyCalledLowExpr (expr: Low.Expr) : Set<string> =
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
             | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
-            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
-            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
@@ -1268,9 +1264,7 @@ let private lowExprNodeCount (expr: Low.Expr) : int =
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
             | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
-            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
-            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
             | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
@@ -1312,9 +1306,7 @@ let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
             | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
-            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
-            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
@@ -1352,9 +1344,7 @@ let private lowExprJsCalliSamples (expr: Low.Expr) : string list =
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
             | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
-            | Low.LetJsArrayGet(_, _, _, b) | Low.JsArraySet(_, _, _, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetFSharpPackedAggregate(_, _, _, b)
-            | Low.LetJsNewObject(_, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
@@ -1555,14 +1545,8 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(key); work.Push(obj)
         | HL.JsPropSetDyn(obj, key, v) ->
             work.Push(v); work.Push(key); work.Push(obj)
-        | HL.JsArrayGet(arr, idx) ->
-            work.Push(idx); work.Push(arr)
-        | HL.JsArraySet(arr, idx, v) ->
-            work.Push(v); work.Push(idx); work.Push(arr)
         | HL.JsNewArray elems ->
             for e in elems do work.Push(e)
-        | HL.JsNewObject props ->
-            for (_, v) in props do work.Push(v)
         | HL.Throw(_, payload) ->
             for p in payload do work.Push(p)
         | HL.Try(body, catches, catchAll) ->
@@ -1627,14 +1611,8 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(key); work.Push(obj)
         | HL.JsPropSetDyn(obj, key, v) ->
             work.Push(v); work.Push(key); work.Push(obj)
-        | HL.JsArrayGet(arr, idx) ->
-            work.Push(idx); work.Push(arr)
-        | HL.JsArraySet(arr, idx, v) ->
-            work.Push(v); work.Push(idx); work.Push(arr)
         | HL.JsNewArray elems ->
             for e in elems do work.Push(e)
-        | HL.JsNewObject props ->
-            for (_, v) in props do work.Push(v)
         | HL.Throw(_, payload) ->
             for p in payload do work.Push(p)
         | HL.Try(body, catches, catchAll) ->

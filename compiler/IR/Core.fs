@@ -22,9 +22,7 @@ type Expr =
     | ELoad of Width * Expr
     | EJsPropGet of Expr * string
     | EJsPropGetDyn of Expr * Expr
-    | EJsArrayGet of Expr * Expr
     | EJsNewArray of Expr list
-    | EJsNewObject of (string * Expr) list
     | EFuncAddr of Ident
     | EICGet of Expr * int64 * int64
     | ECall of Expr * Expr list
@@ -64,7 +62,6 @@ type Stmt =
     | SStore of Width * Expr * Expr
     | SJsPropSet of Expr * string * Expr
     | SJsPropSetDyn of Expr * Expr * Expr
-    | SJsArraySet of Expr * Expr * Expr
     | SStoreBox of Expr * Expr
 
 /// Control — tail position
@@ -119,11 +116,7 @@ let rec prettyExpr (e: Expr) : string =
     | ELoad(w, ptr) -> sprintf "load[%A](%s)" w (prettyExpr ptr)
     | EJsPropGet(obj, prop) -> sprintf "%s.%s" (prettyExpr obj) prop
     | EJsPropGetDyn(obj, key) -> sprintf "%s[%s]" (prettyExpr obj) (prettyExpr key)
-    | EJsArrayGet(arr, idx) -> sprintf "%s[%s]" (prettyExpr arr) (prettyExpr idx)
     | EJsNewArray elems -> sprintf "[%s]" (exprs elems)
-    | EJsNewObject props ->
-        let ps = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyExpr v)) |> String.concat ", "
-        sprintf "{ %s }" ps
     | EFuncAddr name -> sprintf "&%s" (Ident.toLabel name)
     | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyExpr obj) h ic
     | ECall(f, args) -> sprintf "(%s)(%s)" (prettyExpr f) (exprs args)
@@ -148,7 +141,6 @@ let prettyStmt (s: Stmt) : string =
     | SStore(w, ptr, v) -> sprintf "store[%A](%s, %s)" w (prettyExpr ptr) (prettyExpr v)
     | SJsPropSet(obj, prop, v) -> sprintf "%s.%s = %s" (prettyExpr obj) prop (prettyExpr v)
     | SJsPropSetDyn(obj, key, v) -> sprintf "%s[%s] = %s" (prettyExpr obj) (prettyExpr key) (prettyExpr v)
-    | SJsArraySet(arr, idx, v) -> sprintf "%s[%s] = %s" (prettyExpr arr) (prettyExpr idx) (prettyExpr v)
     | SStoreBox(b, v) -> sprintf "store_box(%s, %s)" (prettyExpr b) (prettyExpr v)
 
 let rec prettyTerm (indent: string) (t: Term) : string =

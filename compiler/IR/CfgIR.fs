@@ -42,9 +42,7 @@ type Expr =
     | ELoad of Width * Atom
     | EJsPropGet of Atom * string
     | EJsPropGetDyn of Atom * Atom
-    | EJsArrayGet of Atom * Atom
     | EJsNewArray of Atom list
-    | EJsNewObject of (string * Atom) list
     | EFuncAddr of Ident
     | EICGet of Atom * int64 * int64
     | EAllocBox of Atom               // after boxing decision
@@ -62,7 +60,6 @@ type Stmt =
     | SStore of Width * Atom * Atom
     | SJsPropSet of Atom * string * Atom
     | SJsPropSetDyn of Atom * Atom * Atom
-    | SJsArraySet of Atom * Atom * Atom
     | SStoreBox of Atom * Atom
     | SCall of Var * Ident * Atom list
     | SCallIndirect of Var * Atom * Atom list
@@ -157,11 +154,7 @@ let prettyExpr (e: Expr) : string =
     | ELoad(w, ptr) -> sprintf "load[%A](%s)" w (prettyAtom ptr)
     | EJsPropGet(obj, prop) -> sprintf "%s.%s" (prettyAtom obj) prop
     | EJsPropGetDyn(obj, key) -> sprintf "%s[%s]" (prettyAtom obj) (prettyAtom key)
-    | EJsArrayGet(arr, idx) -> sprintf "%s[%s]" (prettyAtom arr) (prettyAtom idx)
     | EJsNewArray elems -> sprintf "[%s]" (atoms elems)
-    | EJsNewObject props ->
-        let ps = props |> List.map (fun (k, v) -> sprintf "%s: %s" k (prettyAtom v)) |> String.concat ", "
-        sprintf "{ %s }" ps
     | EFuncAddr name -> sprintf "&%s" (Ident.toLabel name)
     | EICGet(obj, h, ic) -> sprintf "ic_get(%s, 0x%X, 0x%X)" (prettyAtom obj) h ic
     | EAllocBox a -> sprintf "alloc_box(%s)" (prettyAtom a)
@@ -178,7 +171,6 @@ let prettyStmt (s: Stmt) : string =
     | SStore(w, ptr, v) -> sprintf "store[%A](%s, %s)" w (prettyAtom ptr) (prettyAtom v)
     | SJsPropSet(obj, prop, v) -> sprintf "%s.%s = %s" (prettyAtom obj) prop (prettyAtom v)
     | SJsPropSetDyn(obj, key, v) -> sprintf "%s[%s] = %s" (prettyAtom obj) (prettyAtom key) (prettyAtom v)
-    | SJsArraySet(arr, idx, v) -> sprintf "%s[%s] = %s" (prettyAtom arr) (prettyAtom idx) (prettyAtom v)
     | SStoreBox(b, v) -> sprintf "store_box(%s, %s)" (prettyAtom b) (prettyAtom v)
     | SCall(r, f, args) -> sprintf "let %s = call %s(%s)" (Ident.toLabel r) (Ident.toLabel f) (atoms args)
     | SCallIndirect(r, addr, args) -> sprintf "let %s = call_indirect(%s)(%s)" (Ident.toLabel r) (prettyAtom addr) (atoms args)

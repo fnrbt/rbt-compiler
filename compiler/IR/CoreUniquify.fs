@@ -47,10 +47,8 @@ let rec private maxNsExpr (e: C.Expr) : int =
         maxExprs args
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr
     | C.EJsPropGet(ptr, _) | C.EICGet(ptr, _, _) -> maxNsExpr ptr
-    | C.EJsPropGetDyn(obj, key) | C.EJsArrayGet(obj, key) ->
+    | C.EJsPropGetDyn(obj, key) ->
         max (maxNsExpr obj) (maxNsExpr key)
-    | C.EJsNewObject props ->
-        props |> List.fold (fun acc (_, v) -> max acc (maxNsExpr v)) 0
     | C.EFuncAddr f -> Ident.ns f
     | C.EEnvGet _ -> 0
 
@@ -60,7 +58,7 @@ let private maxNsStmt (s: C.Stmt) : int =
     | C.SDo e -> maxNsExpr e
     | C.SStore(_, a, b) | C.SJsPropSet(a, _, b) | C.SStoreBox(a, b) ->
         max (maxNsExpr a) (maxNsExpr b)
-    | C.SJsPropSetDyn(a, b, c) | C.SJsArraySet(a, b, c) ->
+    | C.SJsPropSetDyn(a, b, c) ->
         max (maxNsExpr a) (max (maxNsExpr b) (maxNsExpr c))
 
 let rec private maxNsTerm (t: C.Term) : int =
@@ -94,9 +92,7 @@ let rec private rewriteExpr (gen: FreshGen) (env: Env) (e: C.Expr) : C.Expr =
     | C.ELoad(w, ptr) -> C.ELoad(w, rewriteExpr gen env ptr)
     | C.EJsPropGet(obj, prop) -> C.EJsPropGet(rewriteExpr gen env obj, prop)
     | C.EJsPropGetDyn(obj, key) -> C.EJsPropGetDyn(rewriteExpr gen env obj, rewriteExpr gen env key)
-    | C.EJsArrayGet(arr, idx) -> C.EJsArrayGet(rewriteExpr gen env arr, rewriteExpr gen env idx)
     | C.EJsNewArray elems -> C.EJsNewArray(elems |> List.map (rewriteExpr gen env))
-    | C.EJsNewObject props -> C.EJsNewObject(props |> List.map (fun (k, v) -> k, rewriteExpr gen env v))
     | C.EFuncAddr f -> C.EFuncAddr(lookup env f)
     | C.EICGet(obj, h, ic) -> C.EICGet(rewriteExpr gen env obj, h, ic)
     | C.ECall(f, args) -> C.ECall(rewriteExpr gen env f, args |> List.map (rewriteExpr gen env))
@@ -125,8 +121,6 @@ let private rewriteStmt (gen: FreshGen) (env: Env) (s: C.Stmt) : C.Stmt * Env =
     | C.SJsPropSet(a, p, b) -> C.SJsPropSet(rewriteExpr gen env a, p, rewriteExpr gen env b), env
     | C.SJsPropSetDyn(a, b, c) ->
         C.SJsPropSetDyn(rewriteExpr gen env a, rewriteExpr gen env b, rewriteExpr gen env c), env
-    | C.SJsArraySet(a, b, c) ->
-        C.SJsArraySet(rewriteExpr gen env a, rewriteExpr gen env b, rewriteExpr gen env c), env
     | C.SStoreBox(a, b) -> C.SStoreBox(rewriteExpr gen env a, rewriteExpr gen env b), env
 
 let rec private rewriteTerm (gen: FreshGen) (env: Env) (t: C.Term) : C.Term =

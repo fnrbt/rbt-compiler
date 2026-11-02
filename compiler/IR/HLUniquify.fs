@@ -85,11 +85,9 @@ let rec private maxNs (e: HL.Expr) : int =
     | HL.Store(_, ptr, v) -> max (maxNs ptr) (maxNs v)
     | HL.JsPropGet(obj, _) | HL.ICGet(obj, _, _) -> maxNs obj
     | HL.JsPropSet(obj, _, v) -> max (maxNs obj) (maxNs v)
-    | HL.JsPropGetDyn(obj, key) | HL.JsArrayGet(obj, key) -> max (maxNs obj) (maxNs key)
-    | HL.JsPropSetDyn(obj, key, v) | HL.JsArraySet(obj, key, v) ->
+    | HL.JsPropGetDyn(obj, key) -> max (maxNs obj) (maxNs key)
+    | HL.JsPropSetDyn(obj, key, v) ->
         max (maxNs obj) (max (maxNs key) (maxNs v))
-    | HL.JsNewObject props ->
-        props |> List.fold (fun acc (_, v) -> max acc (maxNs v)) 0
     | HL.RuntimeCall(f, args)
     | HL.JsCall(f, args)
     | HL.FSharpCall(f, args)
@@ -176,10 +174,7 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
     | HL.JsPropSet(obj, prop, v) -> HL.JsPropSet(rewrite gen env obj, prop, rewrite gen env v)
     | HL.JsPropGetDyn(obj, key) -> HL.JsPropGetDyn(rewrite gen env obj, rewrite gen env key)
     | HL.JsPropSetDyn(obj, key, v) -> HL.JsPropSetDyn(rewrite gen env obj, rewrite gen env key, rewrite gen env v)
-    | HL.JsArrayGet(arr, idx) -> HL.JsArrayGet(rewrite gen env arr, rewrite gen env idx)
-    | HL.JsArraySet(arr, idx, v) -> HL.JsArraySet(rewrite gen env arr, rewrite gen env idx, rewrite gen env v)
     | HL.JsNewArray elems -> HL.JsNewArray(elems |> List.map (rewrite gen env))
-    | HL.JsNewObject props -> HL.JsNewObject(props |> List.map (fun (k, v) -> k, rewrite gen env v))
     | HL.RuntimeCall(f, args) -> HL.RuntimeCall(rewrite gen env f, args |> List.map (rewrite gen env))
     | HL.JsCall(f, args) -> HL.JsCall(rewrite gen env f, args |> List.map (rewrite gen env))
     | HL.FSharpCall(f, args) -> HL.FSharpCall(rewrite gen env f, args |> List.map (rewrite gen env))

@@ -64,9 +64,7 @@ let private exprVars = function
     | EICGet(ptr, _, _)
     | EAllocBox ptr
     | ELoadBox ptr -> atomVars ptr
-    | EJsPropGetDyn(obj, key)
-    | EJsArrayGet(obj, key) -> atomsVars [obj; key]
-    | EJsNewObject props -> props |> List.map snd |> atomsVars
+    | EJsPropGetDyn(obj, key) -> atomsVars [obj; key]
     | EFuncAddr _
     | EEnvGet _ -> Set.empty
 
@@ -75,7 +73,6 @@ let private stmtUseVars = function
     | SSet(_, atom) -> atomVars atom
     | SStore(_, ptr, value)
     | SStoreBox(ptr, value) -> atomsVars [ptr; value]
-    | SJsArraySet(arr, idx, value) -> atomsVars [arr; idx; value]
     | SJsPropSet(obj, _, value) -> atomsVars [obj; value]
     | SJsPropSetDyn(obj, key, value) -> atomsVars [obj; key; value]
     | SCall(_, _, args)
@@ -116,7 +113,6 @@ let private stmtDefVars = function
         legacyBuiltinError "SSA.stmtDefVars" name
     | SStore _
     | SStoreBox _
-    | SJsArraySet _
     | SJsPropSet _
     | SJsPropSetDyn _
     | SPushCatch _
@@ -308,9 +304,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
         | ELoad(w, a) -> ELoad(w, renameAtom a)
         | EJsPropGet(a, p) -> EJsPropGet(renameAtom a, p)
         | EJsPropGetDyn(a, b) -> EJsPropGetDyn(renameAtom a, renameAtom b)
-        | EJsArrayGet(a, b) -> EJsArrayGet(renameAtom a, renameAtom b)
         | EJsNewArray args -> EJsNewArray(args |> List.map renameAtom)
-        | EJsNewObject props -> EJsNewObject(props |> List.map (fun (k, v) -> (k, renameAtom v)))
         | EFuncAddr _ | EEnvGet _ -> e
         | EICGet(a, h, ic) -> EICGet(renameAtom a, h, ic)
         | EAllocBox a -> EAllocBox(renameAtom a)
@@ -336,7 +330,6 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
         | SStore(w, p, v) -> SStore(w, renameAtom p, renameAtom v), []
         | SJsPropSet(o, p, v) -> SJsPropSet(renameAtom o, p, renameAtom v), []
         | SJsPropSetDyn(o, k, v) -> SJsPropSetDyn(renameAtom o, renameAtom k, renameAtom v), []
-        | SJsArraySet(a, i, v) -> SJsArraySet(renameAtom a, renameAtom i, renameAtom v), []
         | SStoreBox(b, v) -> SStoreBox(renameAtom b, renameAtom v), []
         | SCall(r, f, args) ->
             let args' = args |> List.map renameAtom

@@ -69,7 +69,7 @@ let blockDefs (b: CoreBlock) : Var list =
         | SBuiltin(_, name, _) ->
             legacyBuiltinError "CFG.blockDefs" name
         | SStore _ | SJsPropSet _ | SJsPropSetDyn _
-        | SJsArraySet _ | SStoreBox _
+        | SStoreBox _
         | SPushCatch _ | SPopCatch -> [])
 
 // ============================================================================
