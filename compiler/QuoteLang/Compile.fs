@@ -413,118 +413,6 @@ let private registeredBuiltin name args =
     | Js.IR.SemanticDomains.UnknownSemantics ->
         failwithf "registered builtin marker has no semantic domain: %s" name
 
-let private gcArrayWriteBarrierExpr (arrayAbs: HL.Expr) (value: HL.Expr) =
-    let ctxId = freshIdent "__arr_wb_ctx"
-    let heapBaseId = freshIdent "__arr_wb_heap"
-    let oldBaseId = freshIdent "__arr_wb_old_base"
-    let oldEndId = freshIdent "__arr_wb_old_end"
-    let childAbsId = freshIdent "__arr_wb_child"
-    let youngBaseId = freshIdent "__arr_wb_young_base"
-    let youngSizeId = freshIdent "__arr_wb_young_size"
-    let cardBaseId = freshIdent "__arr_wb_card_base"
-    let cardIdxId = freshIdent "__arr_wb_card_idx"
-    let oldMinId = freshIdent "__arr_wb_old_min"
-    let oldMaxId = freshIdent "__arr_wb_old_max"
-
-    let ctx = HL.Var ctxId
-    let heapBase = HL.Var heapBaseId
-    let oldBase = HL.Var oldBaseId
-    let oldEnd = HL.Var oldEndId
-    let childAbs = HL.Var childAbsId
-    let youngBase = HL.Var youngBaseId
-    let youngSize = HL.Var youngSizeId
-    let cardBase = HL.Var cardBaseId
-    let cardIdx = HL.Var cardIdxId
-    let oldMin = HL.Var oldMinId
-    let oldMax = HL.Var oldMaxId
-
-    let ctxAddr offset = HL.Op(IAdd W64, [ctx; intLit offset])
-    let loadCtx offset = HL.Load(W64, ctxAddr offset)
-    let eq a b = HL.Op(ICmp(W64, Eq), [a; b])
-    let ne a b = HL.Op(ICmp(W64, Ne), [a; b])
-    let lt a b = HL.Op(ICmp(W64, Lt), [a; b])
-    let ge a b = HL.Op(ICmp(W64, Ge), [a; b])
-    let gt a b = HL.Op(ICmp(W64, Gt), [a; b])
-    let orElse a b = HL.IfRawBool(a, intLit 1L, b)
-    let ctxCardTableBase = 40L
-    let ctxYoungFromBase = 64L
-    let ctxYoungSize = 80L
-    let ctxOldGenBase = 88L
-    let ctxOldGenEnd = 104L
-    let ctxDirtyCardMin = 376L
-    let ctxDirtyCardMax = 384L
-
-    let nonHeapValue =
-        orElse
-            (eq value (intLit 0L))
-            (ne (HL.Op(IAnd W64, [value; intLit Tag.Mask])) (intLit Tag.Heap))
-
-    let notOldTarget =
-        orElse (lt arrayAbs oldBase) (ge arrayAbs oldEnd)
-
-    let notYoungChild =
-        orElse
-            (lt childAbs youngBase)
-            (ge childAbs (HL.Op(IAdd W64, [youngBase; youngSize])))
-
-    let dirtyMinAddr = ctxAddr ctxDirtyCardMin
-    let dirtyMaxAddr = ctxAddr ctxDirtyCardMax
-    let cardAddr = HL.Op(IAdd W64, [cardBase; cardIdx])
-    let markCard = HL.Store(W8, cardAddr, intLit 1L)
-    let updateMin =
-        HL.Let(
-            [oldMinId],
-            HL.Load(W64, dirtyMinAddr),
-            HL.IfRawBool(
-                orElse (lt oldMin (intLit 0L)) (lt cardIdx oldMin),
-                HL.Store(W64, dirtyMinAddr, cardIdx),
-                intLit 0L))
-    let updateMax =
-        HL.Let(
-            [oldMaxId],
-            HL.Load(W64, dirtyMaxAddr),
-            HL.IfRawBool(
-                orElse (lt oldMax (intLit 0L)) (gt cardIdx oldMax),
-                HL.Store(W64, dirtyMaxAddr, cardIdx),
-                intLit 0L))
-    let mark =
-        HL.Let(
-            [cardBaseId],
-            loadCtx ctxCardTableBase,
-            HL.Let(
-                [cardIdxId],
-                HL.Op(IShrU W64, [HL.Op(ISub W64, [arrayAbs; heapBase]); intLit 9L]),
-                HL.seqList [markCard; updateMin; updateMax; intLit 0L]))
-
-    HL.IfRawBool(
-        nonHeapValue,
-        intLit 0L,
-        HL.Let(
-            [ctxId],
-            runtimeBuiltin "CtxPtr" [],
-            HL.Let(
-                [heapBaseId],
-                runtimeBuiltin "HeapBase" [],
-                HL.Let(
-                    [oldBaseId],
-                    loadCtx ctxOldGenBase,
-                    HL.Let(
-                        [oldEndId],
-                        loadCtx ctxOldGenEnd,
-                        HL.IfRawBool(
-                            notOldTarget,
-                            intLit 0L,
-                            HL.Let(
-                                [childAbsId],
-                                HL.Op(IAdd W64, [heapBase; value]),
-                                HL.Let(
-                                    [youngBaseId],
-                                    loadCtx ctxYoungFromBase,
-                                    HL.Let(
-                                        [youngSizeId],
-                                        loadCtx ctxYoungSize,
-                                        HL.IfRawBool(notYoungChild, intLit 0L, mark))))))))))
-
 let private mkSmiExpr (value: HL.Expr) =
     HL.Op(IOr W64, [HL.Op(IShl W64, [value; intLit 3L]); intLit Tag.Smi])
 
@@ -1842,7 +1730,14 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         requireTypedPointerMemory mi.Name
         let (targetImp, _, env') = compileExpr env targetExpr
         let (valueImp, _, env'') = compileExpr env' valueExpr
-        (gcArrayWriteBarrierExpr targetImp valueImp, TInt64, env'')
+        // The store that follows carries the write barrier (LowCodeGen). What remains is
+        // the value: it is a reference (it is about to be stored into an object), and the
+        // backend roots a value by its uses; a 64-bit store into a context root slot is one
+        // (the slot of markReferenceParameters, never read).
+        let markSlot =
+            ctxAddrExpr (Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+                         + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L)
+        (HL.seqList [targetImp; HL.Store(W64, markSlot, valueImp); intLit 0L], TInt64, env'')
 
     // ptrAdd: int64 -> Ptr<'T> -> Ptr<'T> (pointer arithmetic, offset in bytes)
     | Call(None, mi, [offsetExpr; ptrExpr]) when mi.Name = "ptrAdd" ->
@@ -4770,6 +4665,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let byteLen = HL.Op(IShl W64, [len; HL.Lit (HL.LInt 1L)])
         let total = HL.Op(IAdd W64, [HL.Lit (HL.LInt 4L); byteLen])
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
+        // (AllocPtrSet ignores the end of a string in old space.)
         let bump = runtimeBuiltin "AllocPtrSet" [HL.Op(IAdd W64, [sImp; aligned])]
         let offset = HL.Op(ISub W64, [sImp; runtimeBuiltin "HeapBase" []])
         (HL.Seq(bump, offset), TInt64, env')
@@ -5131,7 +5027,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 HL.Let(
                     [vId],
                     vImp,
-                    HL.Seq(gcArrayWriteBarrierExpr aRef vRef, HL.Store(W32, addr, vRef))))),
+                    HL.Store(W32, addr, vRef)))),
          TInt64,
          env''')
 
@@ -5235,6 +5131,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let total = HL.IfRawBool(isLarge, largeTotal, smallTotal)
         let aligned = HL.Op(IAnd W64, [HL.Op(IAdd W64, [total; HL.Lit (HL.LInt 7L)]); HL.Lit (HL.LInt -8L)])
         let newEnd = HL.Op(IAdd W64, [aRef; aligned])
+        // (AllocPtrSet ignores the end of an array in old space.)
         let bump = HL.Let([curVar], runtimeBuiltin "AllocPtr" [],
             HL.IfRawBool(HL.Op(ICmp(W64, Gt), [newEnd; HL.Var curVar]),
                 runtimeBuiltin "AllocPtrSet" [newEnd],

@@ -122,6 +122,7 @@ let private genFSharpPrivateFieldSetUnchecked (ctx: AllocCtx) writeResult arr in
         loadAtomTo ctx value Reg.RCX
         Instr(leaRegSib Reg.RAX heapBaseReg Reg.RAX 1)
         Instr(movMemDisp32Reg32 Reg.RAX disp Reg.RCX)
+        Instr(X64.addImmBest Reg.RAX disp)
         genHeapWriteBarrierFromRaxRcx "fsharp_ref_field_wb" writeResult
     ]
 
@@ -945,7 +946,9 @@ let private genFSharpArraySetRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) (valu
 
     emit (loadAtomToBytes ctx value Reg.RCX)
     emit (movMemSibDisp8Reg32 Reg.RDX Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData) Reg.RCX)
-    emit (X64.movRegReg Reg.RAX Reg.RDX)
+    emit (X64.shlImm Reg.RAX 2)
+    emit (X64.addRegReg Reg.RAX Reg.RDX)
+    emit (X64.addImmBest Reg.RAX (int Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData))
     appendHeapWriteBarrierFromRaxRcxRaw b
     jmpNear "done"
 

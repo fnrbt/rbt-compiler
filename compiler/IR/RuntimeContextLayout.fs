@@ -1,7 +1,7 @@
 module Js.IR.RuntimeContextLayout
 
 [<Literal>]
-let ContextSize = 1424
+let ContextSize = 1488
 
 [<Literal>]
 let ShapeTransitionBucketsBase = 680L
@@ -92,6 +92,33 @@ let CurrentBaselineSite = 904L
 
 [<Literal>]
 let RuntimeContextHeapSlotsBase = 912L
+
+// Collector state after the generic heap slots (912 + 64 * 8).
+/// The old semispace in use. OldGenBase / OldGenEnd are the whole reservation.
+[<Literal>]
+let GcOldCurBase = 1424L
+/// Size of each old semispace.
+[<Literal>]
+let GcOldSpaceSize = 1432L
+/// A nursery collection that would take old space past this runs as a full one.
+[<Literal>]
+let GcOldLimit = 1440L
+/// Object-start bitmap of the reservation: a bit per 8 bytes.
+[<Literal>]
+let GcObjectBitsBase = 1448L
+/// Per card, the reference of the object over the card's first byte (32 bits).
+[<Literal>]
+let GcObjectCoverBase = 1456L
+/// Bytes a large allocation will ask of old space after the coming collection.
+[<Literal>]
+let GcPendingLarge = 1464L
+
+/// Card size: 512 bytes.
+[<Literal>]
+let CardShift = 9
+/// A byte of the card summary covers 2 MiB of heap.
+[<Literal>]
+let CardSummaryShift = 21
 
 [<Literal>]
 let RuntimeContextHeapSlotCount = 64L

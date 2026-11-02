@@ -212,6 +212,13 @@ let private computeSourceHash (repoRoot: string) : byte[] =
     use ms = new MemoryStream()
     let binId = binaryIdentity ()
     ms.Write(binId, 0, binId.Length)
+    // The image's references depend on where old space starts.
+    let geometry =
+        Encoding.UTF8.GetBytes(
+            sprintf "heap=%s nursery=%s"
+                (Environment.GetEnvironmentVariable "JS_HEAP_SIZE_MB")
+                (Environment.GetEnvironmentVariable "JS_GC_NURSERY_KB"))
+    ms.Write(geometry, 0, geometry.Length)
     // Include the file path in the hash so that adding/removing a file
     // from a hashed directory causes a fresh hash even if total bytes
     // happen to match.
@@ -565,6 +572,9 @@ let private writeRuntimeImage (w: BinaryWriter) (image: Js.Runtime.RuntimeImageD
     writeByteArray w image.ContextBytes
     writeI64 w image.HeapBytesOffset
     writeByteArray w image.HeapBytes
+    writeByteArray w image.ObjectBitsBytes
+    writeByteArray w image.ObjectCoverBytes
+    writeI64 w image.OldUsedBytes
     writeI64 w image.PermanentBytesOffset
     writeByteArray w image.PermanentBytes
     writeByteArray w image.ShapeBytes
@@ -700,6 +710,9 @@ let private readRuntimeImage (r: BinaryReader) : Js.Runtime.RuntimeImageData.Ima
       ContextBytes = readByteArray r
       HeapBytesOffset = readI64 r
       HeapBytes = readByteArray r
+      ObjectBitsBytes = readByteArray r
+      ObjectCoverBytes = readByteArray r
+      OldUsedBytes = readI64 r
       PermanentBytesOffset = readI64 r
       PermanentBytes = readByteArray r
       ShapeBytes = readByteArray r

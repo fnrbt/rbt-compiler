@@ -422,6 +422,11 @@ let getGcTrampoline () = gcTrampolineAddr
 /// Address of `gc_heap_exhausted(reason)` (0 = none): called when an allocation
 /// does not fit even right after a collection. It does not return.
 let mutable private heapExhaustedAddr : int64 = 0L
+/// gc_old_alloc: a block larger than the nursery. 0 until the collector is compiled.
+let mutable private oldAllocAddr = 0L
+let setOldAllocHandler (addr: int64) = oldAllocAddr <- addr
+let mutable private exhaustedObjectAddr = 0L
+let setExhaustedObjectAddr (addr: int64) = exhaustedObjectAddr <- addr
 let setHeapExhaustedHandler (addr: int64) = heapExhaustedAddr <- addr
 
 /// IC slow path function address (compiled native code) - monomorphic
@@ -4760,166 +4765,111 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
 /// Address of normalizeArgs intrinsic (set during init)
 let mutable normalizeArgsAddr : int64 = 0L
 
-let genHeapWriteBarrierFromRaxRcx prefix writeResult =
-    let ctxCardTableBase = 40
-    let ctxYoungFromBase = 64
-    let ctxYoungSize = 80
-    let ctxOldGenBase = 88
-    let ctxOldGenEnd = 104
-    let ctxDirtyCardMin = 376
-    let ctxDirtyCardMax = 384
-    let p = freshGuardLabel prefix
-    let entry = p + "_entry"
-    let nonZero = p + "_non_zero"
-    let oldEnd = p + "_old_end"
-    let childBase = p + "_child_base"
-    let childDelta = p + "_child_delta"
-    let mark = p + "_mark"
-    let minCheck = p + "_min_check"
-    let minCompare = p + "_min_compare"
-    let updateMin = p + "_update_min"
-    let maxLoad = p + "_max_load"
-    let maxCompare = p + "_max_compare"
-    let updateMax = p + "_update_max"
-    let doneLabel = p + "_done"
-    let doneBlock =
-        if writeResult then
-            Instr(X64.movImm64 Reg.RAX 3UL)
-        else
-            Nil
-    LabelBlock [
-        (entry, seqList [
-            Instr(X64.testRegReg Reg.RCX Reg.RCX)
-            Br(Cond.CZero Reg.RCX, doneLabel, nonZero)
-        ])
-        (nonZero, seqList [
-            Instr(X64.movRegReg Reg.RDX Reg.RCX)
-            Instr(andImmBest Reg.RDX 7)
-            Br(Cond.CNotZero Reg.RDX, doneLabel, oldEnd)
-        ])
-        (oldEnd, seqList [
-            loadContextField Reg.RDX ctxOldGenBase
-            Br(Cond.CBelow(Reg.RAX, Reg.RDX), doneLabel, childBase)
-        ])
-        (childBase, seqList [
-            loadContextField Reg.RDX ctxOldGenEnd
-            Br(Cond.CBelow(Reg.RAX, Reg.RDX), childDelta, doneLabel)
-        ])
-        (childDelta, seqList [
-            Instr(X64.addRegReg Reg.RCX heapBaseReg)
-            loadContextField Reg.RDX ctxYoungFromBase
-            Br(Cond.CBelow(Reg.RCX, Reg.RDX), doneLabel, mark)
-        ])
-        (mark, seqList [
-            Instr(subRegReg Reg.RCX Reg.RDX)
-            loadContextField Reg.RDX ctxYoungSize
-            Br(Cond.CBelow(Reg.RCX, Reg.RDX), minCheck, doneLabel)
-        ])
-        (minCheck, seqList [
-            Instr(subRegReg Reg.RAX heapBaseReg)
-            Instr(X64.shrImm Reg.RAX 9)
-            loadContextField Reg.RDX ctxCardTableBase
-            Instr(X64.addRegReg Reg.RDX Reg.RAX)
-            Instr(X64.movImm64 Reg.RCX 1UL)
-            Instr(movMemReg8 Reg.RDX Reg.RCX)
-            loadContextField Reg.RDX ctxDirtyCardMin
-            Instr(X64.xorRegReg Reg.RCX Reg.RCX)
-            Br(Cond.CLess(Reg.RDX, Reg.RCX), updateMin, minCompare)
-        ])
-        (minCompare, seqList [
-            Br(Cond.CBelow(Reg.RAX, Reg.RDX), updateMin, maxLoad)
-        ])
-        (updateMin, seqList [
-            storeContextField ctxDirtyCardMin Reg.RAX
-            Goto maxLoad
-        ])
-        (maxLoad, seqList [
-            loadContextField Reg.RDX ctxDirtyCardMax
-            Instr(X64.xorRegReg Reg.RCX Reg.RCX)
-            Br(Cond.CLess(Reg.RDX, Reg.RCX), updateMax, maxCompare)
-        ])
-        (maxCompare, seqList [
-            Br(Cond.CBelow(Reg.RDX, Reg.RAX), updateMax, doneLabel)
-        ])
-        (updateMax, seqList [
-            storeContextField ctxDirtyCardMax Reg.RAX
-            Goto doneLabel
-        ])
-        (doneLabel, doneBlock)
+// ---------------------------------------------------------------------------
+// The write barrier
+//
+// A store of a heap reference into an old object must be remembered: a nursery
+// collection does not walk the old generation. `storeBarrierBytes` marks the card of
+// the slot written, and every store of 32 or 64 bits the code generator emits for
+// Store / HeapStore carries it, so a new store path in a runtime builtin cannot
+// forget it. Stores it does not see (hand-assembled code) call it themselves.
+// The test is on values, not types: an integer that looks like a young reference
+// dirties a card, which costs a scan and is otherwise harmless, because the collector
+// reads a dirty card through the object maps.
+//
+// slot = absolute address of the slot, value = the 32-bit value zero- or sign-extended,
+// tmp = a free register, or the value register when the value is not needed after the store
+// (then it is clobbered). slot is preserved; flags are clobbered.
+// ---------------------------------------------------------------------------
+/// op reg, [heapBase + context field]: REX.W, op, modrm with disp32.
+let private regCtxOp (op: byte) (reg: Reg) (field: int) =
+    let r = int reg
+    let disp = System.BitConverter.GetBytes(int32 (field - Context.size))
+    Array.append
+        [| 0x48uy ||| (if r >= 8 then 4uy else 0uy) ||| (if int heapBaseReg >= 8 then 1uy else 0uy)
+           op
+           0x80uy ||| (byte (r &&& 7) <<< 3) ||| byte (int heapBaseReg &&& 7) |]
+        disp
+
+let private cmpRegCtxBytes (reg: Reg) (field: int) = regCtxOp 0x3Buy reg field
+
+let private addRegCtxBytes (reg: Reg) (field: int) = regCtxOp 0x03uy reg field
+
+/// mov byte [reg], 1. RSP and R12 as a base would need a SIB byte: never a barrier register.
+let private movByteMemOne (reg: Reg) =
+    let r = int reg
+    if (r &&& 7) = 4 || (r &&& 7) = 5 then failwith "movByteMemOne: register needs SIB or disp"
+    if r >= 8 then [| 0x41uy; 0xC6uy; byte (r &&& 7); 1uy |] else [| 0xC6uy; byte r; 1uy |]
+
+let private markCardBytes (b: RawCodeBuilder) (slot: Reg) (tmp: Reg) =
+    let markOne (shift: int) (tableField: int) =
+        b.Emit(X64.movRegReg tmp slot)
+        b.Emit(subRegReg tmp heapBaseReg)
+        b.Emit(X64.shrImm tmp shift)
+        b.Emit(addRegCtxBytes tmp tableField)
+        b.Emit(movByteMemOne tmp)
+    markOne Context.CardShift Context.CardTableBase
+    markOne Context.CardSummaryShift Context.CardSummaryBase
+
+let storeBarrierBytes (slot: Reg) (value: Reg) (tmp: Reg) : byte[] =
+    let b = RawCodeBuilder()
+    b.Emit(cmpRegCtxBytes slot Context.OldGenBase)
+    b.Jcc8(0x72uy, "done")
+    b.Emit(cmpRegCtxBytes slot Context.OldGenEnd)
+    b.Jcc8(0x73uy, "done")
+    b.Emit(cmpRegCtxBytes value Context.YoungLimit)
+    b.Jcc8(0x73uy, "done")
+    // From here the value is no longer needed: tmp may be the value register.
+    if tmp <> value then b.Emit(X64.movRegReg tmp value)
+    b.Emit(andImmBest tmp 7)
+    b.Jcc8(0x75uy, "done")
+    markCardBytes b slot tmp
+    b.Label "done"
+    b.ToArray()
+
+/// A 64-bit store can hold two slots, or anything: only the target is tested.
+let storeBarrierWideBytes (slot: Reg) (tmp: Reg) : byte[] =
+    let b = RawCodeBuilder()
+    b.Emit(cmpRegCtxBytes slot Context.OldGenBase)
+    b.Jcc8(0x72uy, "done")
+    b.Emit(cmpRegCtxBytes slot Context.OldGenEnd)
+    b.Jcc8(0x73uy, "done")
+    markCardBytes b slot tmp
+    b.Label "done"
+    b.ToArray()
+
+/// Compilation of code that has its own memory (wasm) turns the barrier off; so does
+/// JS_GC_STORE_BARRIER=0 (measurement only: the heap is not correct without it).
+let mutable storeBarrierEnabled = System.Environment.GetEnvironmentVariable "JS_GC_STORE_BARRIER" <> "0"
+
+/// Builtins whose stores need no barrier (the collector rewrites the heap with nothing young left
+/// behind it). Matched on the builtin a function belongs to.
+let private noStoreBarrierBuiltins = System.Collections.Generic.HashSet<string>()
+let declareNoStoreBarrier (name: string) = noStoreBarrierBuiltins.Add name |> ignore
+
+/// The barrier of a store just emitted: RAX = the slot, RCX = the value (clobbered).
+let private storeBarrierAfter (ctx: AllocCtx) (width: Width) (ptr: Atom) (value: Atom) : byte[] =
+    let provablyNoReference =
+        (match width with W8 | W16 -> true | _ -> false)
+        || (match value with Lit _ -> true | _ -> false)
+        || (match ptr with Lit _ -> true | _ -> false)
+        || atomIsKnownAllocPtr ctx ptr
+    if provablyNoReference || not storeBarrierEnabled then [||]
+    elif noStoreBarrierBuiltins.Contains (builtinNameOfFunction currentCompileFuncName) then [||]
+    else
+        match width with
+        | W64 -> storeBarrierWideBytes Reg.RAX Reg.RCX
+        | _ -> storeBarrierBytes Reg.RAX Reg.RCX Reg.RCX
+
+/// Compatibility of the F# pack's field and array stores: RAX = slot, RCX = value.
+let genHeapWriteBarrierFromRaxRcx (_prefix: string) writeResult =
+    seqList [
+        Instr(storeBarrierBytes Reg.RAX Reg.RCX Reg.RDX)
+        if writeResult then Instr(X64.movImm64 Reg.RAX 3UL) else Nil
     ]
 
 let appendHeapWriteBarrierFromRaxRcxRaw (b: RawCodeBuilder) =
-    let ctxCardTableBase = 40
-    let ctxYoungFromBase = 64
-    let ctxYoungSize = 80
-    let ctxOldGenBase = 88
-    let ctxOldGenEnd = 104
-    let ctxDirtyCardMin = 376
-    let ctxDirtyCardMax = 384
-    let p = freshGuardLabel "fsharp_array_wb"
-    let emit bytes = b.Emit(bytes)
-    let label suffix = b.Label(p + "_" + suffix)
-    let jmpNear suffix = b.Jmp(p + "_" + suffix)
-    let jeNear suffix = b.Jcc(0x84uy, p + "_" + suffix)
-    let jneNear suffix = b.Jcc(0x85uy, p + "_" + suffix)
-    let jbNear suffix = b.Jcc(0x82uy, p + "_" + suffix)
-    let jaeNear suffix = b.Jcc(0x83uy, p + "_" + suffix)
-    let jlNear suffix = b.Jcc(0x8Cuy, p + "_" + suffix)
-
-    emit (X64.testRegReg Reg.RCX Reg.RCX)
-    jeNear "done"
-    emit (X64.movRegReg Reg.RDX Reg.RCX)
-    emit (andImmBest Reg.RDX 7)
-    jneNear "done"
-
-    emit (loadContextFieldBytes Reg.RDX ctxOldGenBase)
-    emit (X64.cmpRegReg Reg.RAX Reg.RDX)
-    jbNear "done"
-    emit (loadContextFieldBytes Reg.RDX ctxOldGenEnd)
-    emit (X64.cmpRegReg Reg.RAX Reg.RDX)
-    jaeNear "done"
-
-    emit (X64.addRegReg Reg.RCX heapBaseReg)
-    emit (loadContextFieldBytes Reg.RDX ctxYoungFromBase)
-    emit (X64.cmpRegReg Reg.RCX Reg.RDX)
-    jbNear "done"
-    emit (subRegReg Reg.RCX Reg.RDX)
-    emit (loadContextFieldBytes Reg.RDX ctxYoungSize)
-    emit (X64.cmpRegReg Reg.RCX Reg.RDX)
-    jbNear "mark"
-    jmpNear "done"
-
-    label "mark"
-    emit (subRegReg Reg.RAX heapBaseReg)
-    emit (X64.shrImm Reg.RAX 9)
-    emit (loadContextFieldBytes Reg.RDX ctxCardTableBase)
-    emit (X64.addRegReg Reg.RDX Reg.RAX)
-    emit (movImmBest Reg.RCX 1L)
-    emit (movMemReg8 Reg.RDX Reg.RCX)
-    emit (loadContextFieldBytes Reg.RDX ctxDirtyCardMin)
-    emit (X64.xorRegReg Reg.RCX Reg.RCX)
-    emit (X64.cmpRegReg Reg.RDX Reg.RCX)
-    jlNear "update_min"
-    emit (X64.cmpRegReg Reg.RAX Reg.RDX)
-    jbNear "update_min"
-    jmpNear "max_load"
-
-    label "update_min"
-    emit (storeContextFieldBytes ctxDirtyCardMin Reg.RAX)
-
-    label "max_load"
-    emit (loadContextFieldBytes Reg.RDX ctxDirtyCardMax)
-    emit (X64.xorRegReg Reg.RCX Reg.RCX)
-    emit (X64.cmpRegReg Reg.RDX Reg.RCX)
-    jlNear "update_max"
-    emit (X64.cmpRegReg Reg.RDX Reg.RAX)
-    jbNear "update_max"
-    jmpNear "done"
-
-    label "update_max"
-    emit (storeContextFieldBytes ctxDirtyCardMax Reg.RAX)
-
-    label "done"
+    b.Emit(storeBarrierBytes Reg.RAX Reg.RCX Reg.RDX)
 
 let private genArrGetIndexRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) =
     let b = RawCodeBuilder()
@@ -6260,6 +6210,8 @@ let rec private genPrimopWithCallerSaved
             let lblGcTrig = freshGuardLabel "gc_alloc_bytes_trig"
             let lblGcOk = freshGuardLabel "gc_alloc_bytes_ok"
             let lblGcFull = freshGuardLabel "gc_alloc_bytes_full"
+            let lblNoRoom = freshGuardLabel "gc_alloc_bytes_no_room"
+            let lblOldDone = freshGuardLabel "gc_alloc_bytes_done"
             let stackMap = consumeAllocSafepointStackMap ctx "alloc-bytes"
             let saves =
                 [ Instr(X64.push Reg.RBX) ] @
@@ -6272,6 +6224,9 @@ let rec private genPrimopWithCallerSaved
                 LabelBlock [
                     (lblGcCheck, Br(Cond.CLess(Reg.RCX, Reg.RAX), lblGcOk, lblGcTrig))
                     (lblGcTrig, seqList [
+                        // A block that may go to old space after this collection counts
+                        // when the collector decides whether old space needs collecting.
+                        yield storeContextField Context.GcPendingLarge Reg.RDX
                         yield Context.syncAllocPtr
                         yield! saves
                         yield storeRootHomes stackMap
@@ -6302,6 +6257,24 @@ let rec private genPrimopWithCallerSaved
                             yield Goto lblGcOk
                     ])
                     (lblGcFull, seqList [
+                        // Larger than the nursery: it goes straight to old space.
+                        if oldAllocAddr <> 0L then
+                            yield! saves
+                            yield Instr(X64.movRegReg Reg.RBX Reg.RSP)
+                            yield loadAtomTo ctx byteLen Reg.RDX
+                            yield Instr(andImmBest Reg.RSP -16)
+                            yield pushImm64Best 0L
+                            yield Instr(X64.push Reg.RDX)
+                            yield CallAddr oldAllocAddr
+                            yield Instr(X64.movRegReg Reg.RSP Reg.RBX)
+                            yield! (allocatedCallerSaved |> List.rev |> List.map (fun r -> Instr(X64.pop r)))
+                            yield Instr(X64.pop Reg.RBX)
+                            yield Context.reloadAllocPtr
+                            yield Br(Cond.CNotZero Reg.RAX, lblOldDone, lblNoRoom)
+                        else
+                            yield Goto lblNoRoom
+                    ])
+                    (lblNoRoom, seqList [
                         // Nothing has been written and the heap is consistent (the
                         // collection is over): the request is simply larger than the
                         // heap can hold, which is the program's error, not the
@@ -6317,7 +6290,8 @@ let rec private genPrimopWithCallerSaved
                         CallAddr heapExhaustedAddr
                         Goto lblGcOk
                     ])
-                    (lblGcOk, allocateFromCurrent)
+                    (lblGcOk, seqList [ allocateFromCurrent; Goto lblOldDone ])
+                    (lblOldDone, Nil)
                 ]
             ]
         else
@@ -6393,8 +6367,13 @@ let rec private genPrimopWithCallerSaved
         // semispace by the time its end is committed here. That cannot be undone;
         // it is at least not survived: a new allocation pointer beyond the limit is
         // compared with the real end, and beyond that the heap is exhausted.
+        //
+        // The end of an object in old space (allocated there because it did not fit the
+        // nursery, or an old array that grew in place) is above the nursery, which lies
+        // at the bottom of the heap: it is not the frontier either, and is ignored too.
         let p = freshGuardLabel "alloc_set"
         let entry = p + "_entry"
+        let notOld = p + "_not_old"
         let forward = p + "_forward"
         let beyondLimit = p + "_beyond_limit"
         let full = p + "_full"
@@ -6402,7 +6381,11 @@ let rec private genPrimopWithCallerSaved
         LabelBlock [
             yield (entry, seqList [
                 loadAtomTo ctx newValue Reg.RAX
-                Br(Cond.CLess(Reg.RAX, allocPtrReg), doneLabel, forward)
+                Br(Cond.CLess(Reg.RAX, allocPtrReg), doneLabel, notOld)
+            ])
+            yield (notOld, seqList [
+                loadContextField Reg.RCX Context.OldGenBase
+                Br(Cond.CBelow(Reg.RAX, Reg.RCX), forward, doneLabel)
             ])
             if heapExhaustedAddr <> 0L then
                 yield (forward, seqList [
@@ -6418,6 +6401,10 @@ let rec private genPrimopWithCallerSaved
                     Br(Cond.CLess(Reg.RCX, Reg.RAX), full, doneLabel)
                 ])
                 yield (full, seqList [
+                    // The pointer that ran past the space, for the report.
+                    if exhaustedObjectAddr <> 0L then
+                        Instr(X64.movImm64 Reg.RCX (uint64 exhaustedObjectAddr))
+                        Instr(movMemReg Reg.RCX Reg.RAX)
                     Instr(andImmBest Reg.RSP -16)
                     pushImm64Best 3L
                     pushImm64Best 3L
@@ -6472,16 +6459,27 @@ let rec private genPrimopWithCallerSaved
         ]
 
     | LowBuiltin("gc_addr_to_ref"), [addr] ->
-        // rax = addr < allocPtr ? addr - heapBase : 0
+        // rax = addr < allocPtr (the nursery) or addr in old space ? addr - heapBase : 0.
+        // Old space lies above the nursery: a full collection moves its objects too.
         let p = freshGuardLabel "gc_a2r"
         let entry = p + "_entry"
         let allocated = p + "_allocated"
+        let oldLow = p + "_old_low"
+        let oldHigh = p + "_old_high"
         let notAllocated = p + "_frontier"
         let doneLabel = p + "_done"
         LabelBlock [
             (entry, seqList [
                 loadAtomTo ctx addr Reg.RAX
-                Br(Cond.CLess(Reg.RAX, allocPtrReg), allocated, notAllocated)
+                Br(Cond.CLess(Reg.RAX, allocPtrReg), allocated, oldLow)
+            ])
+            (oldLow, seqList [
+                loadContextField Reg.RDX Context.OldGenBase
+                Br(Cond.CBelow(Reg.RAX, Reg.RDX), notAllocated, oldHigh)
+            ])
+            (oldHigh, seqList [
+                loadContextField Reg.RDX Context.OldGenEnd
+                Br(Cond.CBelow(Reg.RAX, Reg.RDX), allocated, notAllocated)
             ])
             (allocated, seqList [
                 Instr(subRegReg Reg.RAX heapBaseReg)
@@ -7922,6 +7920,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     | W16 -> Instr(movMemReg16 Reg.RAX Reg.RCX)
                     | W32 -> Instr(movMemReg32 Reg.RAX Reg.RCX)
                     | W64 -> Instr(movMemReg Reg.RAX Reg.RCX))
+            acc.Add(Instr(storeBarrierAfter ctx width ptr value))
             advance body [ptr; value]
         | LetPtrAdd(vr, ptr, offset, body) ->
             let loc = allocate ctx vr
@@ -8073,6 +8072,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     ])
                     (lblDone, Nil)
                 ])
+            acc.Add(Instr(storeBarrierAfter ctx width ptr value))
             advance body [ptr; value]
         | LetAllocPtr(vr, body) ->
             ctx.RootKinds.[vr] <- false
@@ -10075,6 +10075,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             block <- jitFlattenS cfg block (loadAtomTo ctx value Reg.RCX)
             let widthInstr = match width with | W8 -> movMemReg8 Reg.RAX Reg.RCX | W16 -> movMemReg16 Reg.RAX Reg.RCX | W32 -> movMemReg32 Reg.RAX Reg.RCX | W64 -> movMemReg Reg.RAX Reg.RCX
             jitEmit cfg block (CRaw widthInstr)
+            jitEmit cfg block (CRaw (storeBarrierAfter ctx width ptr value))
             advance body [ptr; value]
         | LetPtrAdd(vr, ptr, offset, body) ->
             let loc = allocate ctx vr
@@ -10206,6 +10207,9 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                             storeOp
                         |]
             jitEmit cfg block (CRaw guardBytes)
+            // Every path leaves RAX = the slot and RCX = the value, or skipped the store with
+            // a tagged value in RAX, which is no address of old space.
+            jitEmit cfg block (CRaw (storeBarrierAfter ctx width ptr value))
             advance body [ptr; value]
         | LetAllocPtr(vr, body) ->
             diagLetAllocPtr <- diagLetAllocPtr + 1

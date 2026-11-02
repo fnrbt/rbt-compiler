@@ -4371,7 +4371,7 @@ let compileJsFunctionCallMethodAdapter (jit: JitCompiler) : int64 =
 
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)
-    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 allocPtrDisp)
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 (int ContextOffsets.OldGenEnd - ContextSize))
     buf.Emit(X64.cmpRegReg Reg.RSI Reg.R14)
     let jbBadFnAbsPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |])
@@ -5124,7 +5124,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     let funcTableBase = uint64 (Js.Runtime.FuncTable.baseAddress())
     buf.Emit(X64.movRegReg Reg.RSI Reg.RBX)          // RSI = fn heap offset
     buf.Emit(X64.addRegReg Reg.RSI Reg.R14)           // RSI = absolute closure address
-    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 allocPtrDisp) // R11 = allocPtr
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 (int ContextOffsets.OldGenEnd - ContextSize)) // R11 = end of the heap (old space lies above the nursery)
     buf.Emit(X64.cmpRegReg Reg.RSI Reg.R14)
     let jbBadFnAbsPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |]) // JB .bad_fn
@@ -5246,7 +5246,7 @@ let private compileFnApply (jit: JitCompiler) : int64 =
     // argsArray is valid. Get absolute address and length
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDX)
     buf.Emit(X64.addRegReg Reg.RAX Reg.R14)           // RAX = absolute array addr
-    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 allocPtrDisp) // R11 = allocPtr
+    buf.Emit(movRegMemDisp32 Reg.R11 Reg.R14 (int ContextOffsets.OldGenEnd - ContextSize)) // R11 = end of the heap (old space lies above the nursery)
     buf.Emit(X64.cmpRegReg Reg.RAX Reg.R14)
     let jbNoArgsAbsPos = buf.Position
     buf.Emit([| 0x0Fuy; 0x82uy; 0uy; 0uy; 0uy; 0uy |]) // JB .no_args
@@ -5714,10 +5714,10 @@ let private compileInvokeAccessorSetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)              // RAX = args array absolute addr
     let setterArgsHeader = 4L ||| (0x42L <<< 8) ||| (1L <<< 16)
     buf.Emit(X64.movImm32 Reg.RSI (uint32 setterArgsHeader))
-    buf.Emit(movMemReg32 Reg.RAX Reg.RSI)
+    buf.Emit(movMemReg32 Reg.RAX Reg.RSI)  // gc-store: fresh
     buf.Emit(X64.movImm32 Reg.RSI 0u)
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 4y Reg.RSI)
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 8y Reg.RDX)        // elem0 = setter value
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 4y Reg.RSI)  // gc-store: fresh
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 8y Reg.RDX)        // elem0 = setter value // gc-store: fresh
     buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
     buf.Emit(subRegReg Reg.RDX Reg.R14)                  // RDX = args array heap offset
     buf.Emit(X64.addImm32 Reg.R12 16)
@@ -5850,12 +5850,12 @@ let private compileInvokeAccessorGetter (jit: JitCompiler) : int64 =
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)                  // RAX = array absolute addr
     let arrHeader = 4L ||| (0x42L <<< 8) ||| (3L <<< 16)
     buf.Emit(X64.movImm32 Reg.RDX (uint32 arrHeader))
-    buf.Emit(movMemReg32 Reg.RAX Reg.RDX)
+    buf.Emit(movMemReg32 Reg.RAX Reg.RDX)  // gc-store: fresh
     buf.Emit(X64.movImm32 Reg.RDX 0u)
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 4y Reg.RDX)
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 8y Reg.R8)
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 12y Reg.R9)
-    buf.Emit(movMemDisp8Reg32 Reg.RAX 16y Reg.R10)
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 4y Reg.RDX)  // gc-store: fresh
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 8y Reg.R8)  // gc-store: fresh
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 12y Reg.R9)  // gc-store: fresh
+    buf.Emit(movMemDisp8Reg32 Reg.RAX 16y Reg.R10)  // gc-store: fresh
     buf.Emit(X64.movRegReg Reg.RDX Reg.RAX)
     buf.Emit(subRegReg Reg.RDX Reg.R14)                      // RDX = args array heap offset
     buf.Emit(X64.addImm32 Reg.R12 24)
@@ -6209,22 +6209,32 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                 let heap = Js.Runtime.Heap.get()
                 let why =
                     match reason with
-                    | 1L -> "the live data does not fit in a semispace"
+                    | 1L -> "the live data does not fit in old space"
                     | 2L -> "an allocation does not fit in the nursery even after a collection"
-                    | 4L -> "the live data does not fit in a semispace (less than the nursery reserve is free after a collection)"
-                    | 3L -> "an object built at the allocation pointer without a size check ran past the end of the semispace"
+                    | 4L -> "the nursery has less than its reserve free after a collection"
+                    | 3L -> "an object built at the allocation pointer without a size check ran past the end of the nursery"
                     | 5L ->
                         sprintf "a collection was needed inside the no-collection scope '%s', where managed code holds JS references in locals (the nursery is too small for that scope)"
                             (Js.Runtime.Builtins.noCollectionScopeLabel ())
                     | 7L -> "heap verifier: the walk of old space reached a word that is no object header"
+                    | 9L -> "heap verifier: a root points into the nursery evacuated by the previous collection"
+                    | 8L -> "heap verifier: an object being promoted holds a reference into the nursery evacuated by the previous collection"
                     | 6L -> "heap verifier: an old object holds a reference into the evacuated nursery"
                     | _ -> "unknown reason"
-                eprintfn "FATAL: JS heap out of memory: %s (semispace %d MB, %d collections; JS_HEAP_SIZE_MB sets the heap size)"
-                    why (heap.SpaceSize / (1024 * 1024)) (Js.Runtime.Builtins.gcMinorCount())
+                eprintfn "FATAL: JS heap out of memory: %s (nursery %d KB, old space %d MB, %d collections, %d full; JS_HEAP_SIZE_MB sets the heap size)"
+                    why (heap.SpaceSize / 1024) (heap.OldSpaceSize / (1024 * 1024)) (Js.Runtime.Builtins.gcMinorCount()) (Js.Runtime.Builtins.gcFullCount())
                 // Which object did not fit: its first words tell a large object from a
                 // header that was overwritten.
                 let obj = Js.Runtime.Builtins.gcExhaustedObject ()
-                if reason = 6L then
+                if reason = 3L then
+                    let at = Js.Runtime.Builtins.gcExhaustedObject ()
+                    eprintfn "  allocation pointer 0x%X (heap offset 0x%X), nursery from 0x%X" at (at - int64 heap.HeapBase)
+                        (Js.Runtime.Context.readCtx64 (int ContextOffsets.YoungFromBase) - int64 heap.HeapBase)
+                if reason = 9L then
+                    let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
+                    eprintfn "  root at 0x%X holds 0x%X (root frame chain head 0x%X)" slot value
+                        (Js.Runtime.Context.readCtx64 (int ContextOffsets.GcRootSpillBase))
+                if reason = 6L || reason = 8L then
                     let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
                     let hdr (a: int64) (i: int) = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint a + nativeint (i * 4))
                     eprintfn "  object 0x%X header %08X %08X, slot +%d holds 0x%X"
@@ -6235,7 +6245,7 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                     if prev <> 0L then
                         eprintfn "  previous object 0x%X, size %d: words %08X %08X %08X %08X %08X %08X"
                             (prev - int64 heap.HeapBase) size (w prev 0) (w prev 1) (w prev 2) (w prev 3) (w prev 4) (w prev 5)
-                if (reason = 1L || reason = 6L || reason = 7L) && obj <> 0L then
+                if (reason = 1L || reason = 6L || reason = 7L || reason = 8L) && obj <> 0L then
                     let word (i: int) = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint obj + nativeint (i * 4))
                     eprintfn "  object at heap offset 0x%X: words %08X %08X %08X %08X"
                         (obj - int64 heap.HeapBase) (word 0) (word 1) (word 2) (word 3)
@@ -6284,10 +6294,26 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     clockBuf.Emit(X64.ret ())
     let clockAddr = int64 (jit.WriteCode(clockBuf.ToArray()))
     Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_clock" clockAddr 1
+    // gc_release_range(addr, len): madvise(MADV_DONTNEED), same conventions.
+    let releaseBuf = CodeBuffer()
+    for r in [ Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R11 ] do releaseBuf.Emit(X64.push r)
+    releaseBuf.Emit(movRegMemDisp8 Reg.RDI Reg.RSP 48y)
+    releaseBuf.Emit(movRegMemDisp8 Reg.RSI Reg.RSP 56y)
+    releaseBuf.Emit(X64.movImm64 Reg.RDX 4UL)
+    releaseBuf.Emit(X64.movImm64 Reg.RAX 28UL)
+    releaseBuf.Emit([| 0x0Fuy; 0x05uy |])
+    for r in [ Reg.R11; Reg.RCX; Reg.RDX; Reg.RSI; Reg.RDI ] do releaseBuf.Emit(X64.pop r)
+    releaseBuf.Emit(X64.ret ())
+    let releaseAddr = int64 (jit.WriteCode(releaseBuf.ToArray()))
+    Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_release_range" releaseAddr 2
     registerHeapExhaustedCallback jit
     Js.Runtime.Builtins.registerGcCollectMarkers ()
+    Js.IR.LowCodeGen.declareNoStoreBarrier "gc_collect_minor"
+    Js.IR.LowCodeGen.declareNoStoreBarrier "gc_old_alloc"
     compileBatchBuiltins jit
-        [ (Js.Runtime.Builtins.createGcCollectBuiltin ctxAddr, 2) ]
+        [ (Js.Runtime.Builtins.createGcCollectBuiltin ctxAddr, 2)
+          (Js.Runtime.Builtins.createGcOldAllocBuiltin ctxAddr, 1) ]
+    Js.IR.LowCodeGen.setOldAllocHandler (Js.Runtime.BuiltinRegistry.getAddress "gc_old_alloc")
     let gcCollectAddr = Js.Runtime.BuiltinRegistry.getAddress "gc_collect_minor"
     let buf = CodeBuffer()
     buf.Emit(X64.push Reg.RBX)
@@ -6329,6 +6355,12 @@ let forceMinorGcForTesting () =
             readCtx(int ContextOffsets.AllocPtr))
         result
     else 0L
+
+/// Everything live moves to the other old space, and the nursery is empty afterwards.
+/// Called with no JIT frame on the stack.
+let forceFullCollection () =
+    Js.Runtime.Builtins.requestFullCollection ()
+    forceMinorGcForTesting ()
 
 /// Initialize IC slow paths - must be called after heap is initialized and before any IC usage
 let initializeIC (jit: JitCompiler) =

@@ -801,7 +801,7 @@ let private emitPopValueStackRootFrame (buf: CodeBuffer) =
     buf.Emit(X64.jleRel32 0)
     let valueDonePatch = buf.Position - 4
     buf.Emit(movReg32MemSibDisp8 Reg.RCX Reg.RSP Reg.R9 8 32y)
-    buf.Emit(movMemSibDisp8Reg32 Reg.R11 Reg.R9 8 0y Reg.RCX)
+    buf.Emit(movMemSibDisp8Reg32 Reg.R11 Reg.R9 8 0y Reg.RCX)  // gc-store: native
     buf.Emit(X64.addImm32 Reg.R9 1)
     let valueBackPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -3023,12 +3023,12 @@ let private compileFunctionObjectWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
     buf.Emit(subRegReg Reg.RAX Reg.R14)
     buf.Emit(X64.movImm64 Reg.RCX (uint64 headerBits))
-    buf.Emit(movMemDisp32Reg32 Reg.R12 0 Reg.RCX)
-    buf.Emit(movMemDisp32Reg32 Reg.R12 4 Reg.R15)
+    buf.Emit(movMemDisp32Reg32 Reg.R12 0 Reg.RCX)  // gc-store: fresh
+    buf.Emit(movMemDisp32Reg32 Reg.R12 4 Reg.R15)  // gc-store: fresh
     buf.Emit(X64.movImm64 Reg.RCX (uint64 Js.Value.Tagged.jsUndefined))
-    buf.Emit(movMemDisp32Reg32 Reg.R12 8 Reg.RCX)
-    buf.Emit(movMemDisp32Reg32 Reg.R12 12 Reg.RDX)
-    buf.Emit(movMemDisp32Reg32 Reg.R12 16 Reg.R11)
+    buf.Emit(movMemDisp32Reg32 Reg.R12 8 Reg.RCX)  // gc-store: fresh
+    buf.Emit(movMemDisp32Reg32 Reg.R12 12 Reg.RDX)  // gc-store: fresh
+    buf.Emit(movMemDisp32Reg32 Reg.R12 16 Reg.R11)  // gc-store: fresh
     buf.Emit(X64.addImm32 Reg.R12 objectSize)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -4934,6 +4934,8 @@ let private compileGlobalNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.addRegReg Reg.RAX Reg.R14)
     buf.Emit(X64.subImm32 Reg.R11 4)
     buf.Emit(movMemSibDisp8Reg32 Reg.RAX Reg.R11 1 0y Reg.RDX)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R11)
+    buf.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RAX Reg.RDX Reg.R11)
     // Push value as the assignment result.
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -5080,6 +5082,8 @@ let private compileNamedWriteICWord (jit: JitCompiler) =
     buf.Emit(X64.addRegReg Reg.RAX Reg.R14)               // props abs
     buf.Emit(X64.subImm32 Reg.R11 4)                      // props slot offset = 4 + slot*4
     buf.Emit(movMemSibDisp8Reg32 Reg.RAX Reg.R11 1 0y Reg.RDX)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R11)
+    buf.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RAX Reg.RDX Reg.R11)
     // Push value as the assignment result.
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -5537,6 +5541,10 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
     // Store 32-bit value at R8 + RAX*4 + 8
     buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.RAX 4 8y Reg.RDX)
+    buf.Emit(X64.shlImm Reg.RAX 2)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R8)
+    buf.Emit(X64.addImm32 Reg.RAX 8)
+    buf.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RAX Reg.RDX Reg.R11)
     // Push value as the assignment result.
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
@@ -5551,6 +5559,10 @@ let private compilePropertyWriteWordCore (jit: JitCompiler) (computedStringIC: b
     buf.Emit(X64.cmpRegReg Reg.RAX Reg.RCX)
     buf.Emit(X64.jgeRel32 0); slowPatches.Add(buf.Position - 4)
     buf.Emit(movMemSibDisp8Reg32 Reg.R8 Reg.RAX 4 (sbyte Js.QuoteLang.TypedPtr.Offsets.LargeArrayData) Reg.RDX)
+    buf.Emit(X64.shlImm Reg.RAX 2)
+    buf.Emit(X64.addRegReg Reg.RAX Reg.R8)
+    buf.Emit(X64.addImm32 Reg.RAX (int Js.QuoteLang.TypedPtr.Offsets.LargeArrayData))
+    buf.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RAX Reg.RDX Reg.R11)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
@@ -5703,26 +5715,26 @@ let private compileCreateObjectWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
     buf.Emit(subRegReg Reg.RAX Reg.R14)                          // RAX = objOff
     buf.Emit(X64.movImm64 Reg.RCX (uint64 objectHeader))
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)  // gc-store: fresh
     buf.Emit(X64.movImm64 Reg.RCX (uint64 protoBaseShapeId))
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)  // gc-store: fresh
     // Props = objOff + 24
     buf.Emit(X64.movRegReg Reg.RCX Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RCX 24)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 8 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 8 Reg.RCX)  // gc-store: fresh
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 12 Reg.RCX)               // DynMap = 0
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 16 Reg.RCX)               // Hidden = 0
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 12 Reg.RCX)               // DynMap = 0 // gc-store: fresh
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 16 Reg.RCX)               // Hidden = 0 // gc-store: fresh
     buf.Emit(X64.movImm64 Reg.RCX (uint64 propsHeader))
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 24 Reg.RCX)               // props array header
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 24 Reg.RCX)               // props array header // gc-store: fresh
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
     for offset in 28 .. 4 .. (24 + propsBytes - 4) do
-        buf.Emit(movMemDisp32Reg32 Reg.RDX offset Reg.RCX)       // zero props slots
+        buf.Emit(movMemDisp32Reg32 Reg.RDX offset Reg.RCX)       // zero props slots // gc-store: fresh
     buf.Emit(movRegMemDisp32 Reg.RCX Reg.R14 objectProtoDisp)
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     buf.Emit(X64.movImm64 Reg.R11 (uint64 Js.Value.Tagged.jsNull))
     buf.Emit(X64.cmove Reg.RCX Reg.R11)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 28 Reg.RCX)               // props[0] = proto
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 28 Reg.RCX)               // props[0] = proto // gc-store: fresh
     buf.Emit(X64.addImm32 Reg.R12 totalSize)
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
@@ -5768,11 +5780,11 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RCX Reg.R8)
     buf.Emit(X64.shlImm Reg.RCX 16)
     buf.Emit(X64.orImm32 Reg.RCX 0x4204)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)  // gc-store: fresh
     buf.Emit(X64.movRegReg Reg.RCX Reg.R9)
     buf.Emit(X64.shlImm Reg.RCX 3)
     buf.Emit(X64.orImm32 Reg.RCX 1)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)  // gc-store: fresh
 
     buf.Emit(X64.movRegReg Reg.RAX Reg.R8)
     buf.Emit(X64.shlImm Reg.RAX 3)
@@ -5784,7 +5796,7 @@ let private compileArrayFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.jleRel32 0)
     let donePatch = buf.Position - 4
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R11 Reg.RCX 8 0y)
-    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RAX)
+    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RAX)  // gc-store: fresh
     buf.Emit(X64.addImm32 Reg.RCX 1)
     let backPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -5856,9 +5868,9 @@ let private compileCallFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RCX Reg.R8)
     buf.Emit(X64.shlImm Reg.RCX 16)
     buf.Emit(X64.orImm32 Reg.RCX 0x4204)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)  // gc-store: fresh
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)  // gc-store: fresh
 
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
     let loopPos = buf.Position
@@ -5866,7 +5878,7 @@ let private compileCallFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.jleRel32 0)
     let donePatch = buf.Position - 4
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R11 Reg.RCX 8 0y)
-    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RAX)
+    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RAX)  // gc-store: fresh
     buf.Emit(X64.addImm32 Reg.RCX 1)
     let backPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -5964,9 +5976,9 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RCX Reg.R8)
     buf.Emit(X64.shlImm Reg.RCX 16)
     buf.Emit(X64.orImm32 Reg.RCX 0x4204)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)  // gc-store: fresh
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)  // gc-store: fresh
 
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
     let loopPos = buf.Position
@@ -5974,7 +5986,7 @@ let private compileCallNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.jleRel32 0)
     let donePatch = buf.Position - 4
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R11 Reg.RCX 8 0y)
-    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RAX)
+    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RAX)  // gc-store: fresh
     buf.Emit(X64.addImm32 Reg.RCX 1)
     let backPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -6058,9 +6070,9 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RCX Reg.R8)
     buf.Emit(X64.shlImm Reg.RCX 16)
     buf.Emit(X64.orImm32 Reg.RCX 0x4204)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)  // gc-store: fresh
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RCX)  // gc-store: fresh
 
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
     let loopPos = buf.Position
@@ -6068,7 +6080,7 @@ let private compileConstructNoThisFromStackWord (jit: JitCompiler) =
     buf.Emit(X64.jleRel32 0)
     let donePatch = buf.Position - 4
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R11 Reg.RCX 8 0y)
-    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RAX)
+    buf.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RAX)  // gc-store: fresh
     buf.Emit(X64.addImm32 Reg.RCX 1)
     let backPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -6138,22 +6150,22 @@ let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     buf.Emit(X64.movRegReg Reg.RAX Reg.R12)
     buf.Emit(subRegReg Reg.RAX Reg.R14)
     buf.Emit(X64.movImm64 Reg.RCX (uint64 objectHeader))
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RCX)  // gc-store: fresh
     buf.Emit(mov32RegMemDisp32 Reg.R11 Reg.R8 0)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.R11)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.R11)  // gc-store: fresh
     buf.Emit(X64.movRegReg Reg.RCX Reg.RAX)
     buf.Emit(X64.addImm32 Reg.RCX 24)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 8 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 8 Reg.RCX)  // gc-store: fresh
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 12 Reg.RCX)
-    buf.Emit(movMemDisp32Reg32 Reg.RDX 16 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 12 Reg.RCX)  // gc-store: fresh
+    buf.Emit(movMemDisp32Reg32 Reg.RDX 16 Reg.RCX)  // gc-store: fresh
 
     buf.Emit(X64.movRegReg Reg.R10 Reg.RDX)
     buf.Emit(X64.addImm32 Reg.R10 24)
     buf.Emit(X64.movRegReg Reg.RCX Reg.R9)
     buf.Emit(X64.shlImm Reg.RCX 16)
     buf.Emit(X64.orImm32 Reg.RCX (int propsHeaderBase))
-    buf.Emit(movMemDisp32Reg32 Reg.R10 0 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.R10 0 Reg.RCX)  // gc-store: fresh
 
     // Initialize props slots to undefined.
     buf.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
@@ -6162,7 +6174,7 @@ let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     buf.Emit(X64.cmpRegReg Reg.R9 Reg.RCX)
     buf.Emit(X64.jleRel32 0)
     let zeroDonePatch = buf.Position - 4
-    buf.Emit(movMemSibDisp8Reg32 Reg.R10 Reg.RCX 4 4y Reg.R15)
+    buf.Emit(movMemSibDisp8Reg32 Reg.R10 Reg.RCX 4 4y Reg.R15)  // gc-store: fresh
     buf.Emit(X64.addImm32 Reg.RCX 1)
     let zeroBackPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -6173,7 +6185,7 @@ let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     buf.Emit(X64.cmpImm32 Reg.RCX 0)
     buf.Emit(X64.movImm64 Reg.R15 (uint64 Js.Value.Tagged.jsNull))
     buf.Emit(X64.cmove Reg.RCX Reg.R15)
-    buf.Emit(movMemDisp32Reg32 Reg.R10 4 Reg.RCX)
+    buf.Emit(movMemDisp32Reg32 Reg.R10 4 Reg.RCX)  // gc-store: fresh
 
     buf.Emit(mov32RegMemDisp32 Reg.R15 Reg.R8 8)
     buf.Emit(X64.movRegReg Reg.RSI Reg.R13)
@@ -6187,7 +6199,7 @@ let private compileObjectLiteralStaticWord (jit: JitCompiler) =
     let fillDonePatch = buf.Position - 4
     buf.Emit(movReg32MemSibDisp8 Reg.RAX Reg.R8 Reg.RCX 4 16y)
     buf.Emit(movReg32MemSibDisp8 Reg.RDI Reg.RSI Reg.RCX 8 0y)
-    buf.Emit(movMemSibDisp8Reg32 Reg.R10 Reg.RAX 4 4y Reg.RDI)
+    buf.Emit(movMemSibDisp8Reg32 Reg.R10 Reg.RAX 4 4y Reg.RDI)  // gc-store: fresh
     buf.Emit(X64.addImm32 Reg.RCX 1)
     let fillBackPatch = buf.Position
     buf.Emit(X64.jmpRel32 0)
@@ -7903,11 +7915,15 @@ let private emitStoreRaxToBinding emitter name =
         emitLoadEnvToRDX emitter 0
         emitter.Buffer.Emit(X64.addRegReg Reg.RDX Reg.R14)
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX (8 + slot * 4) Reg.R15)
+        emitter.Buffer.Emit(X64.addImm32 Reg.RDX (8 + slot * 4))
+        emitter.Buffer.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RDX Reg.R15 Reg.R15)
     | ParentEnv(depth, slot) ->
         emitter.Buffer.Emit(X64.movRegReg Reg.R15 Reg.RAX)
         emitLoadEnvToRDX emitter depth
         emitter.Buffer.Emit(X64.addRegReg Reg.RDX Reg.R14)
         emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX (8 + slot * 4) Reg.R15)
+        emitter.Buffer.Emit(X64.addImm32 Reg.RDX (8 + slot * 4))
+        emitter.Buffer.Emit(Js.IR.LowCodeGen.storeBarrierBytes Reg.RDX Reg.R15 Reg.R15)
     | Global -> ()
 
 let private emitInitializeStackLocalsInline emitter =
@@ -8097,12 +8113,12 @@ let private emitAllocateEnvInline emitter =
         emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R12)
         emitter.Buffer.Emit(subRegReg Reg.RAX Reg.R14)
         emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 (b4EnvHeaderBits objectSlots)))
-        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 0 Reg.RCX)
+        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 0 Reg.RCX)  // gc-store: fresh
         emitter.Buffer.Emit(movRegMemDisp32 Reg.RCX Reg.RBP envFrameDisp)
-        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 4 Reg.RCX)
+        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 4 Reg.RCX)  // gc-store: fresh
         for i = 0 to slotCount - 1 do
             emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 Js.Value.Tagged.jsUndefined))
-            emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 (8 + i * 4) Reg.RCX)
+            emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 (8 + i * 4) Reg.RCX)  // gc-store: fresh
         emitter.Buffer.Emit(X64.addImm32 Reg.R12 objectSize)
         emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
         emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP envFrameDisp Reg.RAX)
@@ -8121,12 +8137,12 @@ let private emitCloneEnvInline emitter =
         emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R12)
         emitter.Buffer.Emit(subRegReg Reg.RAX Reg.R14)
         emitter.Buffer.Emit(X64.movImm64 Reg.RCX (uint64 (b4EnvHeaderBits objectSlots)))
-        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 0 Reg.RCX)
+        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 0 Reg.RCX)  // gc-store: fresh
         emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 4)
-        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 4 Reg.RCX)
+        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 4 Reg.RCX)  // gc-store: fresh
         for i = 0 to slotCount - 1 do
             emitter.Buffer.Emit(mov32RegMemDisp32 Reg.RCX Reg.R11 (8 + i * 4))
-            emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 (8 + i * 4) Reg.RCX)
+            emitter.Buffer.Emit(movMemDisp32Reg32 Reg.R12 (8 + i * 4) Reg.RCX)  // gc-store: fresh
         emitter.Buffer.Emit(X64.addImm32 Reg.R12 objectSize)
         emitter.Buffer.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
         emitter.Buffer.Emit(movMemDisp32Reg Reg.RBP envFrameDisp Reg.RAX)
@@ -8167,12 +8183,12 @@ let private emitInitializeRestParameterInline emitter fixedArgCount restName =
     emitter.Buffer.Emit(X64.shlImm Reg.RAX 16)
     emitter.Buffer.Emit(X64.movImm64 Reg.R9 0x4204UL)
     emitter.Buffer.Emit(orRegReg Reg.RAX Reg.R9)
-    emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RAX)
+    emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX 0 Reg.RAX)  // gc-store: fresh
     emitter.Buffer.Emit(X64.movRegReg Reg.RAX Reg.R8)
     emitter.Buffer.Emit(X64.shlImm Reg.RAX 3)
     emitter.Buffer.Emit(X64.movImm64 Reg.R9 1UL)
     emitter.Buffer.Emit(orRegReg Reg.RAX Reg.R9)
-    emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RAX)
+    emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RDX 4 Reg.RAX)  // gc-store: fresh
 
     emitter.Buffer.Emit(X64.xorRegReg Reg.RCX Reg.RCX)
     let loopPos = emitter.Buffer.Position
@@ -8185,7 +8201,7 @@ let private emitInitializeRestParameterInline emitter fixedArgCount restName =
     emitter.Buffer.Emit(X64.addRegReg Reg.R9 Reg.RBP)
     emitter.Buffer.Emit(X64.addImm32 Reg.R9 40)
     emitter.Buffer.Emit(movRegMem Reg.RSI Reg.R9)
-    emitter.Buffer.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RSI)
+    emitter.Buffer.Emit(movMemSibDisp8Reg32 Reg.RDX Reg.RCX 4 8y Reg.RSI)  // gc-store: fresh
     emitter.Buffer.Emit(X64.addImm32 Reg.RCX 1)
     let backPatch = emitter.Buffer.Position
     emitter.Buffer.Emit(X64.jmpRel32 0)
@@ -8619,7 +8635,7 @@ let private emitSuspendTail
     buf.Emit([| 0x72uy; 0x02uy |])  // jb +2
     buf.Emit([| 0x0Fuy; 0x0Buy |])  // ud2
     buf.Emit(X64.movImm64 Reg.RDX (uint64 (uint32 (Js.Value.Tagged.mkSmi (int CoroLayout.stateExecuting)))))
-    buf.Emit(movMemDisp32Reg32 Reg.RAX (coroSlotDisp CoroLayout.state) Reg.RDX)
+    buf.Emit(movMemDisp32Reg32 Reg.RAX (coroSlotDisp CoroLayout.state) Reg.RDX)  // gc-store: smi
     let tablePatch = emitLeaRipRel32Placeholder buf Reg.R11
     buf.Emit(movsxdRegMemSibDisp8 Reg.RCX Reg.R11 Reg.RCX 4 0y)
     buf.Emit(X64.addRegReg Reg.R11 Reg.RCX)
@@ -9086,7 +9102,7 @@ and private emitSuspendSave (jit: JitCompiler) (emitter: ThreadedEmitter) (suspe
         emitLoadTempToRegInline emitter coroActTemp Reg.RCX
         emitter.Buffer.Emit(X64.addRegReg Reg.RCX Reg.R14)
         emitter.Buffer.Emit(X64.movImm64 Reg.RDX (uint64 (uint32 (Js.Value.Tagged.mkSmi (int kind)))))
-        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.suspendKind) Reg.RDX)
+        emitter.Buffer.Emit(movMemDisp32Reg32 Reg.RCX (coroSlotDisp CoroLayout.suspendKind) Reg.RDX)  // gc-store: smi
     emitForceMinorGcForStress jit emitter
     emitPopActiveExceptionHandlersInline emitter
     emitter.ReturnPatches.Add(emitJumpInline emitter)

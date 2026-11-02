@@ -1,4 +1,4 @@
-/// Two-space copying collector heap for JavaScript objects
+/// The JavaScript heap: two nursery spaces and two old spaces, all copied by the collector
 module Js.Runtime.Heap
 
 open System
@@ -9,9 +9,10 @@ open Js.Object.JsObject
 
 module Tagged = Js.Value.Tagged
 
-/// Default heap size (1 GB total).
+/// Default heap size: address space, touched as used. A reference is a signed 32-bit offset,
+/// so heap and permanent space together stay under 2 GiB plus the context.
 [<Literal>]
-let DEFAULT_HEAP_SIZE = 1024 * 1024 * 1024
+let DEFAULT_HEAP_SIZE = 1960 * 1024 * 1024
 
 /// Size of RuntimeContext struct (must match Context.fs)
 /// Context is allocated immediately before heap memory so R14 can serve
@@ -24,8 +25,10 @@ let CONTEXT_SIZE = Js.Runtime.Context.ContextSize
 /// This lets JIT code access context fields at [R14 - CONTEXT_SIZE + fieldOffset]
 /// while R14 points to heap base.
 
-/// Heap allocator with two young semispaces plus a reserved old generation.
-/// Memory layout: [Context][Young space 0][Young space 1][Old generation][Permanent]
+/// Memory layout: [Context][Nursery 0][Nursery 1][Old 0][Old 1][Permanent]. Everything live
+/// in the nursery is promoted at a nursery collection; a full collection copies the old
+/// space in use to the other one. A nursery space is in use at a time, its twin is only
+/// there for poisoning and the trap mode.
 // Snapshot reload requires the heap's absolute base address to be stable
 // across processes — compiled-builtin closures capture
 // `ctxAddr` (= rawMemory) as an int64 immediate inside their JIT bytes.
@@ -69,7 +72,7 @@ let private installGcFaultReporter (ctx: nativeint) (heapLo: nativeint) (heapHi:
 
 type Heap(size: int) =
     // Permanent space for property name strings (never collected)
-    let permSize = max 32768 (size / 10)
+    let permSize = max 32768 (min (size / 10) (80 * 1024 * 1024))
     // Allocate extra space for context prefix + permanent space
     let totalAlloc = CONTEXT_SIZE + size + permSize
     let rawMemory = allocFixedHeap (nativeint 0x500000000000L) totalAlloc
@@ -78,20 +81,16 @@ type Heap(size: int) =
     // Heap memory starts after context
     let memory = rawMemory + nativeint CONTEXT_SIZE
     do installGcFaultReporter rawMemory memory (memory + nativeint size)
-    // Baseline YouTube bring-up still runs mostly collection-free. Use the
-    // configured heap as two large semispaces instead of reserving old-gen
-    // space that is not useful until GC promotion is fully hardened.
-    // JS_GC_PAUSE_LOG=<file>,young=<MB> (measurement only, docs/GC-RENDERING-MEASUREMENT.md):
-    // semispaces of that size, the rest of the heap is old generation, so the collector's
-    // dormant promotion path runs: every survivor moves to the old generation, which is
-    // never collected. Needs JS_SNAPSHOT_AUTO=0 (a snapshot holds the default layout).
+    // JS_GC_NURSERY_KB sets the size of a nursery space. The default is 16 MiB, or a
+    // sixteenth of a small heap. Whole pages, for the trap mode.
     let youngSpaceSize =
-        let pauseLog = Environment.GetEnvironmentVariable "JS_GC_PAUSE_LOG"
-        let marker = ",young="
-        let at = if String.IsNullOrEmpty pauseLog then -1 else pauseLog.IndexOf marker
-        if at >= 0 then min (size / 2) (int (pauseLog.Substring(at + marker.Length)) * 1024 * 1024)
-        else max 4096 (size / 2)
-    let oldGenSize = size - (youngSpaceSize * 2)
+        let requested =
+            match Environment.GetEnvironmentVariable "JS_GC_NURSERY_KB" with
+            | null | "" -> min (16 * 1024 * 1024) (size / 16)
+            | raw -> int raw * 1024
+        (max 8192 (min requested (size / 4))) &&& ~~~4095
+    // Both old spaces, same size. The second is untouched memory until a full collection.
+    let oldGenSize = ((size - (youngSpaceSize * 2)) / 2 &&& ~~~4095) * 2
 
     // Permanent space starts after both semispaces
     let permBase = memory + nativeint size
@@ -131,6 +130,9 @@ type Heap(size: int) =
     member _.FromSpaceLimit() =
         memory + nativeint ((currentSpace + 1) * youngSpaceSize)
 
+    /// Bytes reserved for one old space.
+    member _.OldSpaceSize = oldGenSize / 2
+
     /// Get base of to-space
     member _.ToSpaceBase() =
         memory + nativeint ((1 - currentSpace) * youngSpaceSize)
@@ -159,12 +161,34 @@ type Heap(size: int) =
     member _.SpaceSize = youngSpaceSize
     member _.OldGenSize = oldGenSize
 
+    /// Managed code cannot collect: an allocation the nursery has no room for goes to old
+    /// space, with the object maps updated (gc_old_alloc is the same for JIT code).
+    member private _.AllocOld(aligned: int) : nativeint =
+        let ctx = rawMemory
+        let read (off: int64) = Marshal.ReadInt64(ctx + nativeint off)
+        let write (off: int64) (v: int64) = Marshal.WriteInt64(ctx + nativeint off, v)
+        let at = read Js.Runtime.Context.ContextOffsets.OldAllocPtr
+        let oldEnd = read Js.IR.RuntimeContextLayout.GcOldCurBase + read Js.IR.RuntimeContextLayout.GcOldSpaceSize
+        if at + int64 aligned > oldEnd then failwith "Heap overflow: old space is full"
+        write Js.Runtime.Context.ContextOffsets.OldAllocPtr (at + int64 aligned)
+        let off = at - read Js.Runtime.Context.ContextOffsets.OldGenBase
+        let bits = nativeint (read Js.IR.RuntimeContextLayout.GcObjectBitsBase) + nativeint (off >>> 6)
+        Marshal.WriteByte(bits, Marshal.ReadByte bits ||| (1uy <<< int ((off >>> 3) &&& 7L)))
+        let cover = nativeint (read Js.IR.RuntimeContextLayout.GcObjectCoverBase)
+        let shift = Js.IR.RuntimeContextLayout.CardShift
+        let firstCard = off >>> shift
+        let reference = int32 (at - int64 memory)
+        if (off &&& ((1L <<< shift) - 1L)) = 0L then
+            Marshal.WriteInt32(cover + nativeint (firstCard * 4L), reference)
+        for c in firstCard + 1L .. (off + int64 aligned - 1L) >>> shift do
+            Marshal.WriteInt32(cover + nativeint (c * 4L), reference)
+        nativeint at
+
     /// Allocate raw bytes, returns pointer
     member this.AllocRaw(bytes: int) : nativeint =
         // Align to 8 bytes
         let aligned = (bytes + 7) &&& ~~~7
-        if nextFree + aligned > youngSpaceSize then
-            failwith "Heap overflow - need GC"
+        if nextFree + aligned > youngSpaceSize then this.AllocOld aligned else
         let ptr = this.FromSpaceBase() + nativeint nextFree
         nextFree <- nextFree + aligned
         ptr

@@ -1363,7 +1363,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
                     let cap = if storedCap > len then storedCap else len
                     let withinReservedCapacity = newLen <= cap
-                    if (writePos < cur && not withinReservedCapacity) || aligned > allocEnd then
+                    if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
+                // (An array in old space grows in place within its capacity and is relocated
+                // only past it.)
                         // Collision or nursery-end growth: relocate array through Arr.create.
                         store64i (contextBase() + plainCtxValueOff) (int64 value) |> ignore
                         let newLen = i + 1L
@@ -1458,7 +1460,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
                     let cap = if storedCap > len then storedCap else len
                     let withinReservedCapacity = newLen <= cap
-                    if (writePos < cur && not withinReservedCapacity) || aligned > allocEnd then
+                    if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
+                // (An array in old space grows in place within its capacity and is relocated
+                // only past it.)
                         // Small-layout offsets below, as in arr_set: stay under the sentinel.
                         let newCap = if newLen < 4L then 8L elif newLen * 2L >= 0xFFFFL && newLen < 0xFFFFL then 0xFFFEL else newLen * 2L
                         let newArr = Arr.create newCap
@@ -1587,7 +1591,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
             let cap = if storedCap > oldLen then storedCap else oldLen
             let withinReservedCapacity = newLen <= cap
-            if (writePos < cur && not withinReservedCapacity) || aligned > allocEnd then
+            if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
+                // (An array in old space grows in place within its capacity and is relocated
+                // only past it.)
                 // Collision or nursery-end growth: relocate array.
                 store64i (contextBase() + plainCtxValueOff) (int64 valueLive) |> ignore
                 let newCap = if oldLen < 4L then 8L else oldLen * 2L
@@ -1756,7 +1762,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
             let cap = if storedCap > oldLen then storedCap else oldLen
             let withinReservedCapacity = newLen <= cap
-            if (writePos < cur && not withinReservedCapacity) || aligned > allocEnd then
+            if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
+                // (An array in old space grows in place within its capacity and is relocated
+                // only past it.)
                 // Collision or nursery-end growth: relocate to a fresh array.
                 store64i (contextBase() + plainCtxValueOff) (int64 valueLive) |> ignore
                 let newCap = if oldLen < 4L then 8L else oldLen * 2L
@@ -1861,7 +1869,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
             let cap = if storedCap > oldLen then storedCap else oldLen
             let withinReservedCapacity = newLen <= cap
-            if (writePos < cur && not withinReservedCapacity) || aligned > allocEnd then
+            if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
+                // (An array in old space grows in place within its capacity and is relocated
+                // only past it.)
                 let newCap = if oldLen < 4L then 8L else oldLen * 2L
                 let newArr = Arr.create newCap
                 let oldArr = Arr.open_ arrLive
@@ -1954,7 +1964,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             let storedCap = if (storedCapRaw &&& 7) = 1 then int64 (decodeSmi storedCapRaw) else 0L
             let cap = if storedCap > oldLen then storedCap else oldLen
             let withinReservedCapacity = newLen <= cap
-            if (writePos < cur && not withinReservedCapacity) || aligned > allocEnd then
+            if (a < load64i (contextBase() + ContextOffsets.OldGenBase) && ((writePos < cur && not withinReservedCapacity) || aligned > allocEnd)) || (a >= load64i (contextBase() + ContextOffsets.OldGenBase) && not withinReservedCapacity) then
+                // (An array in old space grows in place within its capacity and is relocated
+                // only past it.)
                 // Collision: relocate to a new array at the allocation frontier
                 store64i (contextBase() + closureRoot0Off) (int64 arrLive) |> ignore
                 store64i (contextBase() + plainCtxValueOff) (int64 valueLive) |> ignore

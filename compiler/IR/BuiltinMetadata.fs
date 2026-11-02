@@ -1561,6 +1561,7 @@ let resultRootKind (name: string) =
     | "gc_ref_to_addr"
     | "gc_protect_range"
     | "gc_clock"
+    | "gc_release_range"
     | "gc_heap_exhausted"
     // The new slot index: an integer held across the collecting property-array growth.
     // As a root, a multiple of 8 reads as a heap offset and the collector rewrites it.
@@ -1657,6 +1658,7 @@ let semanticDomain (name: string) =
     | "MemCopy"
     | "gc_protect_range"
     | "gc_clock"
+    | "gc_release_range"
     | "gc_heap_exhausted"
     | "heap_ref_from_abs_ptr"
     | "heap_abs_from_ref"

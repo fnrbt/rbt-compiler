@@ -208,9 +208,10 @@ type RuntimeContext =
     // Native GC root table (64-bit tagged values)
     val mutable NativeRootTableBase: int64     // [360:8] Base address of native root table
     val mutable NativeRootCount: int64         // [368:8] Number of live native roots
-    // Dirty-card bounds for exact old-to-young remembered-set scans (-1 = none dirty)
-    val mutable DirtyCardMin: int64            // [376:8] Lowest dirty card index
-    val mutable DirtyCardMax: int64            // [384:8] Highest dirty card index
+    // Remembered set: a byte per 2 MiB of heap, set with the card; and the first heap
+    // offset that is not nursery (a reference below it is young).
+    val mutable CardSummaryBase: int64         // [376:8] Base address of the card summary
+    val mutable YoungLimit: int64              // [384:8] End of the two nursery spaces, as a heap offset
     // Exact GC root spill buffer for current safepoint
     val mutable GcRootSpillBase: int64         // [392:8] Base address of exact root spill buffer
     val mutable GcRootSpillCount: int64        // [400:8] Number of 64-bit root entries in spill buffer
@@ -367,9 +368,8 @@ module ContextOffsets =
     // Native GC root table (64-bit tagged values)
     let NativeRootTableBase = 360L
     let NativeRootCount = 368L
-    // Dirty-card bounds for exact old-to-young remembered-set scans (-1 = none dirty)
-    let DirtyCardMin = 376L
-    let DirtyCardMax = 384L
+    let CardSummaryBase = 376L
+    let YoungLimit = 384L
     // Exact GC root spill buffer for current safepoint
     let GcRootSpillBase = 392L
     let GcRootSpillCount = 400L

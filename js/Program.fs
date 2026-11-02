@@ -306,17 +306,26 @@ let private restorePropNameStringCache (entries: (string * int32)[]) =
 let private captureRuntimeImageFromCurrentWorld () =
     let heap = Js.Runtime.Heap.get()
     heap.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
+    // The image is old space: everything live in one contiguous run, the nursery empty.
+    // The bootstrap is over when the image is captured: nothing managed holds its objects.
+    Js.Runtime.Builtins.withCollectionAllowed Js.Compile.Compile.forceFullCollection |> ignore
     let imageAllocPtr = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr)
     let imageAllocPtrOffset = int64 imageAllocPtr - int64 heap.HeapBase
     let imageShapeCount = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.ShapeCount)
     let imageValidityCell = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.NextValidityCell)
     let imageNameSymbols = Js.Runtime.NameSymbols.snapshot()
     let imagePropNameStringCache = snapshotPropNameStringCache()
-    let imageHeapBytesBase = Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.YoungFromBase)
+    let imageHeapBytesBase = nativeint (Js.Runtime.Context.readCtx64 (int Js.IR.RuntimeContextLayout.GcOldCurBase))
     let imageHeapBytesOffset = int64 imageHeapBytesBase - int64 Js.Value.Tagged.heapBase
-    let imageHeapBytesLen = int (imageAllocPtr - imageHeapBytesBase)
+    let imageOldEnd = nativeint (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.OldAllocPtr))
+    let imageHeapBytesLen = int (imageOldEnd - imageHeapBytesBase)
     let imageHeapBytes = Array.zeroCreate<byte> imageHeapBytesLen
     Marshal.Copy(imageHeapBytesBase, imageHeapBytes, 0, imageHeapBytesLen)
+    let imageMapOffset = int64 (imageHeapBytesBase - heap.OldGenBase())
+    let imageBits = Array.zeroCreate<byte> ((imageHeapBytesLen >>> 6) + 8)
+    Marshal.Copy(Js.Runtime.Gc.objectBitsBase + nativeint (imageMapOffset >>> 6), imageBits, 0, imageBits.Length)
+    let imageCover = Array.zeroCreate<byte> (((imageHeapBytesLen >>> Js.IR.RuntimeContextLayout.CardShift) + 1) * 4)
+    Marshal.Copy(Js.Runtime.Gc.objectCoverBase + nativeint ((imageMapOffset >>> Js.IR.RuntimeContextLayout.CardShift) * 4L), imageCover, 0, imageCover.Length)
     let imagePermanentBytesBase = heap.PermanentBase
     let imagePermanentBytesOffset = int64 imagePermanentBytesBase - int64 Js.Value.Tagged.heapBase
     let imagePermanentBytesLen = heap.PermanentUsed
@@ -350,6 +359,9 @@ let private captureRuntimeImageFromCurrentWorld () =
           ContextBytes = imageContextBytes
           HeapBytesOffset = imageHeapBytesOffset
           HeapBytes = imageHeapBytes
+          ObjectBitsBytes = imageBits
+          ObjectCoverBytes = imageCover
+          OldUsedBytes = int64 imageHeapBytesLen
           PermanentBytesOffset = imagePermanentBytesOffset
           PermanentBytes = imagePermanentBytes
           ShapeBytes = imageShapeBytes
@@ -364,10 +376,10 @@ let private syncCoreGlobalsToGlobalThis () =
 let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     let heap = Js.Runtime.Heap.get()
     let imageAllocPtr = heap.HeapBase + nativeint image.AllocPtrOffset
-    let youngFromBase = heap.HeapBase + nativeint image.HeapBytesOffset
-    let youngToBase =
-        if youngFromBase = heap.FromSpaceBase() then heap.ToSpaceBase()
-        else heap.FromSpaceBase()
+    let oldCurBase = heap.HeapBase + nativeint image.HeapBytesOffset
+    let space1 = heap.HeapBase + nativeint heap.SpaceSize
+    let youngFromBase = if imageAllocPtr >= space1 then space1 else heap.HeapBase
+    let youngToBase = if imageAllocPtr >= space1 then heap.HeapBase else space1
     Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) imageAllocPtr
     Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocEnd) (Js.Runtime.Context.nurseryAllocLimit youngFromBase (int64 heap.SpaceSize))
     Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.HeapBase) heap.HeapBase
@@ -375,12 +387,23 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungToBase) (int64 youngToBase)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungSize) (int64 heap.SpaceSize)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldGenBase) (int64 (heap.OldGenBase()))
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldAllocPtr) (int64 (heap.OldGenBase()))
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldAllocPtr) (int64 oldCurBase + image.OldUsedBytes)
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.OldGenEnd) (int64 (heap.OldGenEnd()))
+    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.YoungLimit) (int64 (heap.OldGenBase() - heap.HeapBase))
+    Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcOldCurBase) (int64 oldCurBase)
+    Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcOldSpaceSize) (int64 heap.OldSpaceSize)
+    Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcOldLimit)
+        (min (int64 oldCurBase + int64 heap.OldSpaceSize) (int64 oldCurBase + image.OldUsedBytes + 33554432L))
+    Js.Runtime.Context.writeCtx64 (int Js.IR.RuntimeContextLayout.GcPendingLarge) 0L
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase) (Js.Compile.Compile.getShapeTableBase())
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase) (Js.Compile.IcSlots.getICDataBase())
     Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.ValidityCellBase) (int64 Js.Runtime.Context.validityCellPtr)
-    Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CardTableBase) (int64 Js.Runtime.Gc.cardTableBase)
+    // A new world starts with clean cards and only the image in the object maps.
+    Js.Runtime.Gc.initTables (int64 (heap.OldGenEnd() - heap.HeapBase)) (int64 heap.OldGenSize)
+    Js.Runtime.Gc.publishTables ()
+    let mapOffset = int64 (oldCurBase - heap.OldGenBase())
+    Marshal.Copy(image.ObjectBitsBytes, 0, Js.Runtime.Gc.objectBitsBase + nativeint (mapOffset >>> 6), image.ObjectBitsBytes.Length)
+    Marshal.Copy(image.ObjectCoverBytes, 0, Js.Runtime.Gc.objectCoverBase + nativeint ((mapOffset >>> Js.IR.RuntimeContextLayout.CardShift) * 4L), image.ObjectCoverBytes.Length)
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()

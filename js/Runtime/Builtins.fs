@@ -238,7 +238,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 176
+let private builtinPerfSlotCount = 178
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -439,6 +439,7 @@ let setGcPoison (enabled: bool) : bool =
 /// a full heap, and the report says which one.
 let gcExhaustedObjectSlot = 170
 let gcExhaustedObject () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcExhaustedObjectSlot * 8))
+do Js.IR.LowCodeGen.setExhaustedObjectAddr (int64 (builtinPerfBuf + nativeint (gcExhaustedObjectSlot * 8)))
 
 // Heap verifier: JS_GC_VERIFY=1 (slot 173).
 //
@@ -454,6 +455,13 @@ do
     match System.Environment.GetEnvironmentVariable "JS_GC_VERIFY" with
     | "1" -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcVerifyFlagSlot * 8), 1L)
     | _ -> ()
+
+// A full collection: slot 176 asks for one (the collector clears it), slot 177 counts them.
+let gcForceFullSlot = 176
+let gcFullCountSlot = 177
+let requestFullCollection () = Marshal.WriteInt64(builtinPerfBuf + nativeint (gcForceFullSlot * 8), 1L)
+let gcFullCount () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcFullCountSlot * 8))
+
 let gcVerifyFailure () : int64 * int64 =
     Marshal.ReadInt64(builtinPerfBuf + nativeint (gcVerifySlotSlot * 8)),
     Marshal.ReadInt64(builtinPerfBuf + nativeint (gcVerifyValueSlot * 8))
@@ -474,7 +482,9 @@ let GcPauseRecordCapacity = 4096
 /// Record words: 0..6 = clock at entry / roots done / copy done / weak table done /
 /// inline caches done / cards done / exit; 7..8 = thread CPU clock at entry and exit;
 /// 9 = from-space bytes in use at entry; 10 = bytes live in to-space at exit;
-/// 11 = cards in the dirty range; 12 = old-generation bytes after the collection.
+/// 11 = dirty cards; 12 = old-generation bytes after the collection; 13 = 1 for a full
+/// collection; 14 = clock when the dirty cards were done (between 1 and 2).
+/// Word 10 = bytes promoted (or, on a full collection, copied).
 /// Word 0 of the ring is the running count; records start at word 16.
 let private gcPauseRing =
     Js.Asm.Memory.StableAlloc.allocFixed 0x500120000000L ((GcPauseRecordCapacity + 1) * GcPauseRecordWords * 8)
@@ -489,7 +499,7 @@ let gcPauseLogRecords () : int64[][] =
 
 let gcPauseLogWrite (path: string) =
     use out = new System.IO.StreamWriter(path)
-    out.WriteLine "index\tt_roots_us\tt_copy_us\tt_weak_us\tt_ic_us\tt_cards_us\tt_tail_us\ttotal_us\tcpu_us\tfrom_used\tlive\tdirty_cards\told_used\tt_entry_ns"
+    out.WriteLine "index\tt_roots_us\tt_copy_us\tt_weak_us\tt_ic_us\tt_cards_us\tt_tail_us\ttotal_us\tcpu_us\tfrom_used\tpromoted\tdirty_cards\told_used\tt_entry_ns\tfull"
     let records = gcPauseLogRecords ()
     let dropped = Marshal.ReadInt64 gcPauseRing - int64 records.Length
     records |> Array.iteri (fun i r ->
@@ -497,9 +507,9 @@ let gcPauseLogWrite (path: string) =
         out.WriteLine(
             System.String.Join("\t",
                 [ string (dropped + int64 i)
-                  sprintf "%.1f" (us 0 1); sprintf "%.1f" (us 1 2); sprintf "%.1f" (us 2 3); sprintf "%.1f" (us 3 4)
-                  sprintf "%.1f" (us 4 5); sprintf "%.1f" (us 5 6); sprintf "%.1f" (us 0 6); sprintf "%.1f" (us 7 8)
-                  string r.[9]; string r.[10]; string r.[11]; string r.[12]; string r.[0] ])))
+                  sprintf "%.1f" (us 0 1); sprintf "%.1f" (us 14 2); sprintf "%.1f" (us 2 3); sprintf "%.1f" (us 3 4)
+                  sprintf "%.1f" (us 1 14); sprintf "%.1f" (us 5 6); sprintf "%.1f" (us 0 6); sprintf "%.1f" (us 7 8)
+                  string r.[9]; string r.[10]; string r.[11]; string r.[12]; string r.[0]; string r.[13] ])))
 
 do
     match System.Environment.GetEnvironmentVariable "JS_GC_PAUSE_LOG" with
@@ -554,6 +564,16 @@ let withNoCollection (label: string) (body: unit -> 'T) : 'T =
     finally
         Marshal.WriteInt64(slot, Marshal.ReadInt64 slot - 1L)
         lock noCollectLabels (fun () -> noCollectLabels.Pop() |> ignore)
+
+/// Run `body` with collections allowed again inside a no-collection scope: for the end of
+/// the runtime bootstrap, when its objects are complete and managed code no longer holds
+/// any of them (the image capture, which collects so the image is old space).
+let withCollectionAllowed (body: unit -> 'T) : 'T =
+    let slot = builtinPerfBuf + nativeint (gcNoCollectDepthSlot * 8)
+    let depth = Marshal.ReadInt64 slot
+    Marshal.WriteInt64(slot, 0L)
+    try body ()
+    finally Marshal.WriteInt64(slot, depth)
 
 /// The allocation limit for a nursery whose bump pointer is `allocPtr` and whose
 /// semispace ends at `spaceEnd`: the end of the space, or the stress limit (not
@@ -2447,6 +2467,7 @@ let referenceParameterDeclarations : (string * int list) list =
       "objSetNamedObjectPropProtoSetter", [ 0; 1; 2 ]
       "obj_assign", [ 0; 1 ]                    // target, source
       "obj_keys_enum_proto", [ 0 ]              // obj
+      "js_object_get_own_property_descriptor", [ 0; 1; 2 ] // this, obj, nameStr
       "js_dataview_get_uint8", [ 0; 1 ]
       "js_dataview_get_int8", [ 0; 1 ]
       "js_dataview_get_int16", [ 0; 1; 2 ]      // thisArg, offsetValue, littleEndian (any JS value)
@@ -2502,16 +2523,20 @@ let gc_protect_range (addr: int64) (len: int64) (prot: int64) : int64 = builtinS
 /// `clock_gettime(clockId)` in nanoseconds, issued from JIT code (hand-assembled next
 /// to gc_protect_range). Only called with JS_GC_PAUSE_LOG on.
 let gc_clock (clockId: int64) : int64 = builtinStub "gc_clock"
+/// `madvise(addr, len, MADV_DONTNEED)` issued from JIT code: gives an evacuated old space
+/// back to the system, which also zeroes it.
+let gc_release_range (addr: int64) (len: int64) : int64 = builtinStub "gc_release_range"
 /// The heap is exhausted: prints why and ends the process (a managed callback,
 /// Js.Compile.Compile.registerHeapExhaustedCallback). Never returns.
-///   1 = the live data does not fit in a semispace (found during a collection)
+///   1 = the live data does not fit in old space (found during a collection)
 ///   2 = an allocation does not fit in the nursery even right after a collection
 ///   3 = an unchecked allocation (AllocPtrSet) has already written past the semispace
-///   4 = the live data fits, but leaves less than the nursery reserve free
+///   4 = (unused: a collection leaves the nursery empty)
 let gc_heap_exhausted (reason: int64) : int64 = builtinStub "gc_heap_exhausted"
 let registerGcCollectMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_protect_range @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_clock @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_release_range @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_heap_exhausted @>)
 
 let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
@@ -2528,8 +2553,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let oldAllocPtrOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldAllocPtr"))
     let oldGenEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenEnd"))
     let cardTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CardTableBase"))
-    let dirtyCardMinOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMin"))
-    let dirtyCardMaxOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMax"))
+    let cardSummaryBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CardSummaryBase"))
     let gcRootSpillBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GcRootSpillBase"))
     let gcRootSpillCountOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GcRootSpillCount"))
     let microtaskQueueHeadOffset = int64 (Marshal.OffsetOf<RuntimeContext>("MicrotaskQueueHead"))
@@ -2628,6 +2652,17 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcVerifyValueAddr = builtinPerfAddr gcVerifyValueSlot
     let gcNoCollectAddr = builtinPerfAddr gcNoCollectDepthSlot
     let gcPauseFlagAddr = builtinPerfAddr gcPauseLogFlagSlot
+    let gcForceFullAddr = builtinPerfAddr gcForceFullSlot
+    let gcFullCountAddr = builtinPerfAddr gcFullCountSlot
+    let oldCurBaseOffset = Js.IR.RuntimeContextLayout.GcOldCurBase
+    let oldSpaceSizeOffset = Js.IR.RuntimeContextLayout.GcOldSpaceSize
+    let oldLimitOffset = Js.IR.RuntimeContextLayout.GcOldLimit
+    let objectBitsOffset = Js.IR.RuntimeContextLayout.GcObjectBitsBase
+    let objectCoverOffset = Js.IR.RuntimeContextLayout.GcObjectCoverBase
+    let pendingLargeOffset = Js.IR.RuntimeContextLayout.GcPendingLarge
+    let cardShift = Js.IR.RuntimeContextLayout.CardShift
+    let summaryShift = Js.IR.RuntimeContextLayout.CardSummaryShift
+    let icPayloadOff = int64 (Marshal.OffsetOf<NamedICData>("Payload"))
     let gcPauseRingBase = gcPauseRingAddr
     let gcPauseRecordBytes = int64 (GcPauseRecordWords * 8)
     let gcPauseCapacity = int64 GcPauseRecordCapacity
@@ -2654,42 +2689,69 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let youngToEnd = youngToBase + youngSize
             let heapBase = load64i (ctxAddr + heapBaseOffset)
             let oldGenBase = load64i (ctxAddr + oldGenBaseOffset)
-            let oldGenEnd = load64i (ctxAddr + oldGenEndOffset)
+            let oldCurBase0 = load64i (ctxAddr + oldCurBaseOffset)
+            let oldSpaceSize = load64i (ctxAddr + oldSpaceSizeOffset)
             let oldAllocPtrAddr = ctxAddr + oldAllocPtrOffset
-            let oldAllocStart = load64i oldAllocPtrAddr
+            let oldUsedEnd = load64i oldAllocPtrAddr
             let cardTableBase = load64i (ctxAddr + cardTableBaseOffset)
-            let dirtyCardMin = load64i (ctxAddr + dirtyCardMinOffset)
-            let dirtyCardMax = load64i (ctxAddr + dirtyCardMaxOffset)
+            let cardSummaryBase = load64i (ctxAddr + cardSummaryBaseOffset)
             let freePtrAddr = ctxAddr + allocPtrOffset
-            // JS_GC_POISON=2: the space about to be copied into was made inaccessible
-            // at the end of the previous collection. (A builtin call writes the
-            // allocation-pointer register to the context first, like any call from
-            // runtime code; here the two are still equal, so this must come before
-            // the free pointer is moved to to-space.)
-            if load64i gcPoisonAddr = 2L then
+            let trapMode = load64i gcPoisonAddr = 2L
+            // JS_GC_POISON=2: the space the mutator allocates in next was made
+            // inaccessible at the end of the previous collection. (A builtin call writes
+            // the allocation-pointer register to the context first, like any call from
+            // runtime code; the pointer is stored for good at the end.)
+            let fromSpaceUsedEnd = load64i freePtrAddr
+            if trapMode then
                 let unprotectFrom = (youngToBase + 4095L) &&& ~~~4095L
                 gc_protect_range unprotectFrom ((youngToEnd &&& ~~~4095L) - unprotectFrom) 3L |> ignore
-            // The mutator's frontier in the space being evacuated (JS_GC_POISON).
-            let fromSpaceUsedEnd = load64i freePtrAddr
+            let youngUsed = fromSpaceUsedEnd - youngFromBase
             if pauseRecord <> 0L then
-                store64i (pauseRecord + 72L) (fromSpaceUsedEnd - youngFromBase) |> ignore
-                store64i (pauseRecord + 88L) (if dirtyCardMin >= 0L && dirtyCardMax >= dirtyCardMin then dirtyCardMax + 1L - dirtyCardMin else 0L) |> ignore
-            // Where the copies start. In trap mode at the first whole page of the
-            // space: the protection covers whole pages only, and an object copied
-            // into the partial first page would stay readable through a stale
-            // reference after the next collection (not trapped, as it was before).
-            let toSpaceStart = if load64i gcPoisonAddr = 2L then (youngToBase + 4095L) &&& ~~~4095L else youngToBase + 8L
-            store64i freePtrAddr toSpaceStart |> ignore
+                store64i (pauseRecord + 72L) youngUsed |> ignore
+            // The kind of this collection. A nursery collection promotes everything live
+            // in the nursery; the old space must have room for all of it (and for the
+            // large object the caller is about to ask for). When it has not, or a full
+            // collection was asked for (runtime image, Heap.requestFullCollection), the
+            // old space is condemned too and everything live goes to the other half.
+            let pendingLarge = load64i (ctxAddr + pendingLargeOffset)
+            store64i (ctxAddr + pendingLargeOffset) 0L |> ignore
+            let isFull =
+                load64i gcForceFullAddr <> 0L
+
+                || oldUsedEnd + youngUsed + pendingLarge > load64i (ctxAddr + oldLimitOffset)
+            store64i gcForceFullAddr 0L |> ignore
+            let oldCurBase =
+                if not isFull then oldCurBase0
+                elif oldCurBase0 = oldGenBase then oldGenBase + oldSpaceSize
+                else oldGenBase
+            let oldCurEnd = oldCurBase + oldSpaceSize
+            // Condemned: the nursery in use, and on a full collection the old space.
+            let c0Lo = youngFromBase
+            let c0Hi = youngFromEnd
+            let c1Lo = if isFull then oldCurBase0 else 0L
+            let c1Hi = if isFull then oldUsedEnd else 0L
+            if isFull then
+                store64i gcFullCountAddr (load64i gcFullCountAddr + 1L) |> ignore
+                let toStart =
+                    if trapMode then
+                        let protectedFrom = (oldCurBase + 4095L) &&& ~~~4095L
+                        gc_protect_range protectedFrom ((oldCurEnd &&& ~~~4095L) - protectedFrom) 3L |> ignore
+                        protectedFrom
+                    else oldCurBase
+                store64i oldAllocPtrAddr toStart |> ignore
+                store64i (ctxAddr + oldCurBaseOffset) oldCurBase |> ignore
+            let oldScanStart = load64i oldAllocPtrAddr
+            // The mutator's next nursery. In trap mode at the first whole page: the
+            // protection covers whole pages only, and an object in the partial first page
+            // would stay readable through a stale reference.
+            let toSpaceStart =
+                if trapMode then (youngToBase + 4095L) &&& ~~~4095L
+                else youngToBase + 8L
             store64i (ctxAddr + youngFromBaseOffset) youngToBase |> ignore
             store64i (ctxAddr + youngToBaseOffset) youngFromBase |> ignore
-            store64i (ctxAddr + allocEndOffset) youngToEnd |> ignore
 
-            // A builtin call stores the allocation-pointer register into the context,
-            // and during a collection that field is the copy frontier: keep it.
-            let rec pauseStamp (freePtrAddr: int64) (slotAddr: int64) =
-                let frontier = load64i freePtrAddr
+            let rec pauseStamp (slotAddr: int64) =
                 store64i slotAddr (gc_clock 1L) |> ignore
-                store64i freePtrAddr frontier |> ignore
 
             let rec objectSizeAt (absPtr: int64) : int64 =
                 let header = int64 (load32i absPtr)
@@ -2746,37 +2808,47 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     || tag = dynMapTag
                     || (tag = forwardMarker && slotCount <> 0L))
 
-            let rec forwardVal (heapBase: int64) (youngFromBase: int64) (youngFromEnd: int64) (freePtrAddr: int64) (youngToEnd: int64) (oldAllocPtrAddr: int64) (oldGenEnd: int64) (oldVal: int64) : int64 =
+            // An object was just written at `absPtr` in old space: the object maps.
+            // A bit per 8 bytes says where objects start (it does not depend on an
+            // object's size staying readable: an array's length changes in old space).
+            // The cover table gives, per card, the object over the card's first byte.
+            let rec noteOldObject (heapBase: int64) (absPtr: int64) (objSize: int64) =
+                let off = absPtr - load64i (ctxAddr + oldGenBaseOffset)
+                let bitsAddr = load64i (ctxAddr + objectBitsOffset) + (off >>> 6)
+                store8i bitsAddr (load8i bitsAddr ||| (1L <<< int ((off >>> 3) &&& 7L))) |> ignore
+                let cover = load64i (ctxAddr + objectCoverOffset)
+                let firstCard = off >>> cardShift
+                let lastCard = (off + objSize - 1L) >>> cardShift
+                if (off &&& ((1L <<< cardShift) - 1L)) = 0L then
+                    store32i (cover + firstCard * 4L) (int32 (absPtr - heapBase)) |> ignore
+                let mutable c = firstCard + 1L
+                while c <= lastCard do
+                    store32i (cover + c * 4L) (int32 (absPtr - heapBase)) |> ignore
+                    c <- c + 1L
+
+            let rec forwardVal (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (oldVal: int64) : int64 =
                 if oldVal = 0L || (oldVal &&& 7L) <> 0L then oldVal
                 else
                     let absPtr = oldVal + heapBase
-                    if absPtr < youngFromBase || absPtr >= youngFromEnd then oldVal
+                    if (absPtr < c0Lo || absPtr >= c0Hi) && (absPtr < c1Lo || absPtr >= c1Hi) then oldVal
                     else
                         let header = int64 (load32i absPtr)
                         let htag = header &&& 0xFFL
                         if htag = forwardMarker then
                             let forwarded = int64 (load32i (absPtr + 4L))
-                            let forwardedAbs = forwarded + heapBase
-                            if forwarded <> oldVal && forwardedAbs >= youngFromBase && forwardedAbs < youngFromEnd then
-                                forwardVal heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd forwarded
+                            if forwarded <> oldVal then
+                                forwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd forwarded
                             else
                                 forwarded
                         elif not (isValidForwardableHeader header) then
                             oldVal
                         else
                             let objSize = objectSizeAt absPtr
-                            let oldDest = load64i oldAllocPtrAddr
-                            let youngDest = load64i freePtrAddr
-                            let canPromote = objSize > 0L && oldDest + objSize <= oldGenEnd
-                            let canCopyYoung = objSize > 0L && youngDest + objSize <= youngToEnd
-                            let newAbsPtr =
-                                if canPromote then oldDest
-                                elif canCopyYoung then youngDest
-                                else 0L
-                            if newAbsPtr = 0L then
-                                // To-space is full: the live data does not fit. There
-                                // is no way to go on (the object would stay behind
-                                // in the space the next collection overwrites).
+                            let newAbsPtr = load64i oldAllocPtrAddr
+                            if objSize <= 0L || newAbsPtr + objSize > oldCurEnd then
+                                // Old space is full: the live data does not fit. There is
+                                // no way to go on (the object would stay behind in the
+                                // space the mutator overwrites).
                                 store64i gcExhaustedObjectAddr absPtr |> ignore
                                 gc_heap_exhausted 1L |> ignore
                                 oldVal
@@ -2790,55 +2862,85 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 while i < objSize do
                                     store8i (newAbsPtr + i) (load8i (absPtr + i)) |> ignore
                                     i <- i + 1L
-                                let newFree = newAbsPtr + objSize
-                                if canPromote then store64i oldAllocPtrAddr newFree |> ignore
-                                else store64i freePtrAddr newFree |> ignore
+                                store64i oldAllocPtrAddr (newAbsPtr + objSize) |> ignore
+                                noteOldObject heapBase newAbsPtr objSize
                                 store32i absPtr (int32 forwardMarker) |> ignore
                                 let newCompressed = newAbsPtr - heapBase
                                 store32i (absPtr + 4L) (int32 newCompressed) |> ignore
                                 newCompressed
 
-            let rec rewriteRoot32 (heapBase: int64) (youngFromBase: int64) (youngFromEnd: int64) (freePtrAddr: int64) (youngToEnd: int64) (oldAllocPtrAddr: int64) (oldGenEnd: int64) (slotAddr: int64) =
+            let rec oldGenBaseOf (heapBase: int64) : int64 = load64i (ctxAddr + oldGenBaseOffset)
+
+            let rec rewriteRoot32 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
                 let oldVal = int64 (load32i slotAddr)
-                let newVal = forwardVal heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldVal
+                let newVal = forwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldVal
                 if newVal <> oldVal then store32i slotAddr (int32 newVal) |> ignore
 
-            let rec rewriteRoot64 (heapBase: int64) (youngFromBase: int64) (youngFromEnd: int64) (freePtrAddr: int64) (youngToEnd: int64) (oldAllocPtrAddr: int64) (oldGenEnd: int64) (slotAddr: int64) =
+            let rec rewriteRoot64 (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
                 let oldVal = load64i slotAddr
-                let newVal = forwardVal heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldVal
+                // JS_GC_VERIFY: a root that points into the nursery evacuated by the previous
+                // collection was not updated by it (reason 9: the root's address is reported).
+                if load64i gcVerifyAddr <> 0L && oldVal <> 0L && (oldVal &&& 7L) = 0L then
+                    let staleLo = load64i (ctxAddr + youngFromBaseOffset)
+                    if oldVal + heapBase >= staleLo && oldVal + heapBase < staleLo + load64i (ctxAddr + youngSizeOffset) then
+                        store64i gcExhaustedObjectAddr 0L |> ignore
+                        store64i gcVerifySlotAddr slotAddr |> ignore
+                        store64i gcVerifyValueAddr oldVal |> ignore
+                        gc_heap_exhausted 9L |> ignore
+                let newVal = forwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldVal
                 if newVal <> oldVal then store64i slotAddr newVal |> ignore
 
             // Mode 0 updates a slot; mode 1 is the verifier: nothing may still point
-            // into the evacuated space.
-            let rec visitSlot (mode: int64) (objPtr: int64) (heapBase: int64) (youngFromBase: int64) (youngFromEnd: int64) (freePtrAddr: int64) (youngToEnd: int64) (oldAllocPtrAddr: int64) (oldGenEnd: int64) (slotAddr: int64) =
+            // into a condemned space, or into the nursery the mutator is about to fill.
+            let rec visitSlot (mode: int64) (objPtr: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (slotAddr: int64) =
                 if mode = 0L then
-                    rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd slotAddr
+                    // JS_GC_VERIFY: a slot of an object being promoted that points into the
+                    // nursery evacuated by the previous collection was written after that
+                    // collection with a value it had made stale.
+                    if load64i gcVerifyAddr <> 0L then
+                        let v0 = int64 (load32i slotAddr)
+                        let staleLo = load64i (ctxAddr + youngFromBaseOffset)
+                        if v0 <> 0L && (v0 &&& 7L) = 0L && v0 + heapBase >= staleLo && v0 + heapBase < staleLo + load64i (ctxAddr + youngSizeOffset) then
+                            store64i gcExhaustedObjectAddr objPtr |> ignore
+                            store64i gcVerifySlotAddr slotAddr |> ignore
+                            store64i gcVerifyValueAddr v0 |> ignore
+                            gc_heap_exhausted 8L |> ignore
+                    rewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
                 else
                     let v = int64 (load32i slotAddr)
-                    if v <> 0L && (v &&& 7L) = 0L && v + heapBase >= youngFromBase && v + heapBase < youngFromEnd then
-                        store64i gcExhaustedObjectAddr objPtr |> ignore
-                        store64i gcVerifySlotAddr slotAddr |> ignore
-                        store64i gcVerifyValueAddr v |> ignore
-                        gc_heap_exhausted 6L |> ignore
+                    if v <> 0L && (v &&& 7L) = 0L then
+                        let a = v + heapBase
+                        if (a >= heapBase && a < oldGenBaseOf heapBase) || (a >= c1Lo && a < c1Hi) then
+                            store64i gcExhaustedObjectAddr objPtr |> ignore
+                            store64i gcVerifySlotAddr slotAddr |> ignore
+                            store64i gcVerifyValueAddr v |> ignore
+                            gc_heap_exhausted 6L |> ignore
 
-            let rec scanObject (mode: int64) (heapBase: int64) (youngFromBase: int64) (youngFromEnd: int64) (freePtrAddr: int64) (youngToEnd: int64) (oldAllocPtrAddr: int64) (oldGenEnd: int64) (scanPtr: int64) =
+            let rec scanObject (mode: int64) (clipLo: int64) (clipHi: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (scanPtr: int64) =
                 let header = int64 (load32i scanPtr)
                 let tag = header &&& 0xFFL
                 let magic = (header >>> 8) &&& 0xFFL
                 let slotCount = (header >>> 16) &&& 0xFFFFL
                 if tag = forwardMarker then
-                    visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 4L)
+                    if scanPtr + 4L >= clipLo && scanPtr + 4L < clipHi then
+                        visitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (scanPtr + 4L)
                 elif tag = 6L then
-                    visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 12L)
+                    if scanPtr + 12L >= clipLo && scanPtr + 12L < clipHi then
+                        visitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (scanPtr + 12L)
+                    // The expando slot after the bytecode.
                     let bcLen = int64 (load32i (scanPtr + 8L))
-                    visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + ((16L + bcLen + 7L) &&& ~~~7L))
+                    let expandoSlot = scanPtr + ((16L + bcLen + 7L) &&& ~~~7L)
+                    if expandoSlot >= clipLo && expandoSlot < clipHi then
+                        visitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd expandoSlot
                 elif tag = 2L && magic = 0x43L then
                     // Baseline env object (BaselineV4.b4EnvHeaderBits): the parent env
                     // link at +4, then the captured-variable slots. slotCount counts
                     // the parent link plus the value slots.
                     let mutable envSlot = 0L
                     while envSlot < slotCount do
-                        visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 4L + envSlot * 4L)
+                        let slotAddr = scanPtr + 4L + envSlot * 4L
+                        if slotAddr >= clipLo && slotAddr < clipHi then
+                            visitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
                         envSlot <- envSlot + 1L
                 elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
                     let mutable startOff = 0L
@@ -2886,8 +2988,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         let mutable fieldIndex = 0L
                         let mutable bit = 1L
                         while fieldIndex < fieldCount do
-                            if scanAll || (rootMask &&& bit) <> 0L then
-                                visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + fsharpAggregateDataOff + fieldIndex * 4L)
+                            let slotAddr = scanPtr + fsharpAggregateDataOff + fieldIndex * 4L
+                            if (scanAll || (rootMask &&& bit) <> 0L) && slotAddr >= clipLo && slotAddr < clipHi then
+                                visitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
                             fieldIndex <- fieldIndex + 1L
                             bit <- bit <<< 1
                     elif tag = fsharpByteArrayTag then
@@ -2904,30 +3007,38 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         // Scan optional flags array, count/capacity smis, and buckets ref.
                         startOff <- dynMapFlagsOff
                         scanCount <- 4L
-                    let mutable i = 0L
-                    while i < scanCount do
-                        visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + startOff + i * 4L)
+                    // Only the slots inside the clip: a large array is not walked for
+                    // one dirty card.
+                    let first = scanPtr + startOff
+                    let mutable i = if clipLo > first then (clipLo - first + 3L) >>> 2 else 0L
+                    let scanEnd =
+                        if clipHi < first + scanCount * 4L then (clipHi - first + 3L) >>> 2 else scanCount
+                    while i < scanEnd do
+                        visitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (first + i * 4L)
                         i <- i + 1L
 
-            let rec cardIndexFor (heapBase: int64) (absPtr: int64) : int64 =
-                (absPtr - heapBase) >>> 9
+            // One card through the object maps: the object over the card's first byte,
+            // then every object that starts in it, clipped to the card.
+            let rec scanCard (mode: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (cardAbs: int64) (limit: int64) =
+                let clipHi = if cardAbs + (1L <<< cardShift) < limit then cardAbs + (1L <<< cardShift) else limit
+                let off = cardAbs - load64i (ctxAddr + oldGenBaseOffset)
+                let bits = load64i (load64i (ctxAddr + objectBitsOffset) + (off >>> 6))
+                if (bits &&& 1L) = 0L then
+                    let covering = int64 (load32i (load64i (ctxAddr + objectCoverOffset) + (off >>> cardShift) * 4L))
+                    if covering <> 0L then
+                        scanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (covering + heapBase)
+                if bits <> 0L then
+                    let mutable bitIdx = 0L
+                    while bitIdx < 64L do
+                        if ((bits >>> int bitIdx) &&& 1L) <> 0L then
+                            let objAbs = cardAbs + bitIdx * 8L
+                            if objAbs < clipHi then
+                                scanObject mode cardAbs clipHi heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd objAbs
+                        bitIdx <- bitIdx + 1L
 
-            let rec isCardDirty (cardTableBase: int64) (cardIdx: int64) : bool =
-                load8i (cardTableBase + cardIdx) <> 0L
-
-            let rec objectTouchesDirtyCard (heapBase: int64) (cardTableBase: int64) (objPtr: int64) (objSize: int64) : bool =
-                let firstCard = cardIndexFor heapBase objPtr
-                let lastCard = cardIndexFor heapBase (objPtr + objSize - 1L)
-                let mutable ci = firstCard
-                let mutable dirty = false
-                while ci <= lastCard && not dirty do
-                    if isCardDirty cardTableBase ci then dirty <- true
-                    ci <- ci + 1L
-                dirty
-
-            rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + globalThisOffset)
-            rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + microtaskQueueHeadOffset)
-            rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + microtaskQueueTailOffset)
+            rewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + globalThisOffset)
+            rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + microtaskQueueHeadOffset)
+            rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + microtaskQueueTailOffset)
 
             let mutable protoIdx = 0L
             while protoIdx < 11L do
@@ -2943,7 +3054,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif protoIdx = 8L then accessorGetterFnOffset
                     elif protoIdx = 9L then accessorThisObjOffset
                     else regexpProtoOffset
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
                 protoIdx <- protoIdx + 1L
 
             let mutable accIdx = 0L
@@ -2952,7 +3063,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     if accIdx = 0L then accessorSetterFnOffset
                     elif accIdx = 1L then accessorSetterThisObjOffset
                     else accessorSetterValueOffset
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
                 accIdx <- accIdx + 1L
 
             let mutable proxyIdx = 0L
@@ -2961,7 +3072,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     if proxyIdx = 0L then proxyTargetOffset
                     elif proxyIdx = 1L then proxyPropKeyOffset
                     else proxyReceiverOffset
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
                 proxyIdx <- proxyIdx + 1L
 
             let mutable scratchIdx = 0L
@@ -2974,13 +3085,13 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif scratchIdx = 4L then runtimeScratchRoot4Offset
                     elif scratchIdx = 5L then runtimeScratchRoot5Offset
                     else runtimeScratchRoot6Offset
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
                 scratchIdx <- scratchIdx + 1L
 
-            rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + rangeErrorValueOffset)
-            rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySetFnOffset)
-            rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySubarrayFnOffset)
-            rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + typedArraySliceFnOffset)
+            rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + rangeErrorValueOffset)
+            rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + typedArraySetFnOffset)
+            rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + typedArraySubarrayFnOffset)
+            rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + typedArraySliceFnOffset)
 
             // Every context slot holding a JS value MUST be in one of these
             // lists. A missed slot is not an immediate crash: the stale ref
@@ -3004,7 +3115,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif bridgeCallbackIdx = 10L then bridgeSymbolCeUpOffset
                     elif bridgeCallbackIdx = 11L then bridgeSymbolHostHandleOffset
                     else bridgeSymbolAttrStoreOffset
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
                 bridgeCallbackIdx <- bridgeCallbackIdx + 1L
 
             let mutable symbolSlotIdx = 0L
@@ -3015,19 +3126,19 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     elif symbolSlotIdx = 2L then symbolToPrimitiveValueOffset
                     elif symbolSlotIdx = 3L then symbolToStringTagValueOffset
                     else symbolHasInstanceValueOffset
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (ctxAddr + off)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
                 symbolSlotIdx <- symbolSlotIdx + 1L
 
             let mutable contextSlotIdx = 0L
             while contextSlotIdx < runtimeContextHeapSlotCount do
                 rewriteRoot64
                     heapBase
-                    youngFromBase
-                    youngFromEnd
-                    freePtrAddr
-                    youngToEnd
+                    c0Lo
+                    c0Hi
+                    c1Lo
+                    c1Hi
                     oldAllocPtrAddr
-                    oldGenEnd
+                    oldCurEnd
                     (ctxAddr + runtimeContextHeapSlotsBaseOffset + contextSlotIdx * 8L)
                 contextSlotIdx <- contextSlotIdx + 1L
 
@@ -3035,7 +3146,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let nativeRootCount = load64i (ctxAddr + nativeRootCountOffset)
             let mutable nri = 0L
             while nri < nativeRootCount do
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (nativeRootBase + nri * 8L)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (nativeRootBase + nri * 8L)
                 nri <- nri + 1L
 
             let accessorSetterOverflowEntriesBase = load64i (ctxAddr + accessorSetterOverflowEntriesBaseOffset)
@@ -3043,9 +3154,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let mutable accessorSetterOverflowIdx = 0L
             while accessorSetterOverflowIdx < accessorSetterOverflowCount do
                 let entry = accessorSetterOverflowEntriesBase + accessorSetterOverflowIdx * int64 NativeAccessorSetterOverflowEntrySize
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (entry + 8L)
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (entry + 16L)
-                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (entry + 24L)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (entry + 8L)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (entry + 16L)
+                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (entry + 24L)
                 accessorSetterOverflowIdx <- accessorSetterOverflowIdx + 1L
 
             let mutable rootFrame = load64i (ctxAddr + gcRootSpillBaseOffset)
@@ -3065,7 +3176,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         while bit < 64L do
                             let slotIndex = wi * 64L + bit
                             if slotIndex < slotCount && (word &&& mask) <> 0L then
-                                rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (frameRbp + baseOffset - slotIndex * 8L)
+                                rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (frameRbp + baseOffset - slotIndex * 8L)
                             mask <- mask <<< 1
                             bit <- bit + 1L
                         wi <- wi + 1L
@@ -3075,15 +3186,15 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     // caller pushed, so `this` and the arguments are updated in place.
                     let frameRbp = load64i (rootFrame + 16L)
                     let argCount = load64i (rootFrame + 24L)
-                    rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (frameRbp + 16L)
+                    rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (frameRbp + 16L)
                     let mutable ai = 0L
                     while ai < argCount do
-                        rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (frameRbp + 32L + ai * 8L)
+                        rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (frameRbp + 32L + ai * 8L)
                         ai <- ai + 1L
                 else
                     let mutable gri = 0L
                     while gri < rootCount do
-                        rewriteRoot64 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (rootFrame + 16L + gri * 8L)
+                        rewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (rootFrame + 16L + gri * 8L)
                         gri <- gri + 1L
                 rootFrame <- prevFrame
 
@@ -3094,50 +3205,58 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let blockBase = shapeTableBase + shapeIdx * shapeDescSize
                 let mutable descIdx = 0L
                 while descIdx < descSlotsPerShapeBlock do
-                    rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (blockBase + shapeHeaderSize + descIdx * propDescSize + descNameStrOffset)
+                    rewriteRoot32 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (blockBase + shapeHeaderSize + descIdx * propDescSize + descNameStrOffset)
                     descIdx <- descIdx + 1L
                 shapeIdx <- shapeIdx + 1L
 
-            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 8L)
-            let mutable dirtyScanDone = false
-            let mutable youngScanPtr = toSpaceStart
-            let mutable oldScanPtr = oldAllocStart
-            while (not dirtyScanDone) || youngScanPtr < load64i freePtrAddr || oldScanPtr < load64i oldAllocPtrAddr do
-                while youngScanPtr < load64i freePtrAddr do
-                    let objSize = objectSizeAt youngScanPtr
-                    scanObject 0L heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd youngScanPtr
-                    youngScanPtr <- youngScanPtr + objSize
-                while oldScanPtr < load64i oldAllocPtrAddr do
-                    let objSize = objectSizeAt oldScanPtr
-                    scanObject 0L heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldScanPtr
-                    oldScanPtr <- oldScanPtr + objSize
-                if not dirtyScanDone then
-                    if dirtyCardMin >= 0L && dirtyCardMax >= dirtyCardMin then
-                        let dirtyAbsStart = heapBase + (dirtyCardMin <<< 9)
-                        let dirtyAbsEnd = heapBase + ((dirtyCardMax + 1L) <<< 9)
-                        let mutable oldPtr = oldGenBase
-                        while oldPtr < oldAllocStart && oldPtr < dirtyAbsEnd do
-                            let objSize = objectSizeAt oldPtr
-                            let objEnd = oldPtr + objSize
-                            if objSize > 0L && objEnd > dirtyAbsStart && objectTouchesDirtyCard heapBase cardTableBase oldPtr objSize then
-                                scanObject 0L heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldPtr
-                            oldPtr <- objEnd
-                    dirtyScanDone <- true
+            if pauseRecord <> 0L then pauseStamp (pauseRecord + 8L)
+            let cardsInHeap = (oldGenBase + 2L * oldSpaceSize - heapBase) >>> cardShift
+            let summaryEnd = cardsInHeap >>> (summaryShift - cardShift)
+            // The dirty cards, through the summary (a byte per 2 MiB of heap), so the cost
+            // follows them and not the size of old space. On a nursery collection they
+            // are scanned; on a full one every live object is copied and scanned anyway.
+            // Either way no card stays dirty: nothing is young afterwards.
+            let mutable dirtyCards = 0L
+            let mutable summaryIdx = 0L
+            while summaryIdx <= summaryEnd do
+                if (summaryIdx &&& 7L) = 0L && load64i (cardSummaryBase + summaryIdx) = 0L then
+                    summaryIdx <- summaryIdx + 8L
+                else
+                    if load8i (cardSummaryBase + summaryIdx) <> 0L then
+                        store8i (cardSummaryBase + summaryIdx) 0L |> ignore
+                        let firstCard = summaryIdx <<< (summaryShift - cardShift)
+                        let endCard = firstCard + (1L <<< (summaryShift - cardShift))
+                        let mutable card = firstCard
+                        while card < endCard do
+                            if load64i (cardTableBase + card) = 0L then card <- card + 8L
+                            else
+                                let cardStop = card + 8L
+                                while card < cardStop do
+                                    if load8i (cardTableBase + card) <> 0L then
+                                        store8i (cardTableBase + card) 0L |> ignore
+                                        dirtyCards <- dirtyCards + 1L
+                                        let cardAbs = heapBase + (card <<< cardShift)
+                                        if (not isFull) && cardAbs < oldUsedEnd then
+                                            scanCard 0L heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd cardAbs oldUsedEnd
+                                    card <- card + 1L
+                    summaryIdx <- summaryIdx + 1L
+            if pauseRecord <> 0L then
+                store64i (pauseRecord + 88L) dirtyCards |> ignore
+                pauseStamp (pauseRecord + 112L)
+            // Cheney over what this collection copied.
+            let mutable oldScanPtr = oldScanStart
+            while oldScanPtr < load64i oldAllocPtrAddr do
+                let objSize = objectSizeAt oldScanPtr
+                scanObject 0L 0L 0x7FFFFFFFFFFFFFFFL heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldScanPtr
+                oldScanPtr <- oldScanPtr + objSize
 
-            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 16L)
+            if pauseRecord <> 0L then pauseStamp (pauseRecord + 16L)
             if load64i gcVerifyAddr <> 0L then
-                let mutable verifyPtr = oldGenBase
-                let mutable verifyPrev = 0L
-                while verifyPtr < load64i oldAllocPtrAddr do
-                    let objSize = objectSizeAt verifyPtr
-                    if not (isValidForwardableHeader (int64 (load32i verifyPtr))) || objSize <= 0L then
-                        store64i gcExhaustedObjectAddr verifyPtr |> ignore
-                        store64i gcVerifySlotAddr verifyPrev |> ignore
-                        store64i gcVerifyValueAddr (objectSizeAt verifyPrev) |> ignore
-                        gc_heap_exhausted 7L |> ignore
-                    scanObject 1L heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd verifyPtr
-                    verifyPrev <- verifyPtr
-                    verifyPtr <- verifyPtr + objSize
+                let verifyEnd = load64i oldAllocPtrAddr
+                let mutable verifyCard = oldCurBase
+                while verifyCard < verifyEnd do
+                    scanCard 1L heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd verifyCard verifyEnd
+                    verifyCard <- verifyCard + (1L <<< cardShift)
             // Thin-DOM weak wrapper table cleaner (no finalizer, no revive; see
             // docs/DOM-BATCHED-BOUNDARY-DESIGN.md §6). After evacuation settles,
             // walk the weak table: refs into from-space either forwarded (update
@@ -3160,7 +3279,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             let mutable guard = 0L
                             while resolved = 0L && guard < 64L do
                                 let absPtr = cur + heapBase
-                                if absPtr >= youngFromBase && absPtr < youngFromEnd then
+                                if (absPtr >= c0Lo && absPtr < c0Hi) || (absPtr >= c1Lo && absPtr < c1Hi) then
                                     let hdr = int64 (load32i absPtr)
                                     if (hdr &&& 0xFFL) = forwardMarker then
                                         cur <- int64 (load32i (absPtr + 4L))
@@ -3181,7 +3300,14 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 store64i (entryAddr + 8L) cur |> ignore
                     dwi <- dwi + 1L
 
-            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 24L)
+            if pauseRecord <> 0L then pauseStamp (pauseRecord + 24L)
+            // An inline cache holds shape ids and offsets, which do not move, and for an
+            // inherited property the value itself. A nursery collection clears a cache only
+            // if such a value was in the nursery; a full one clears them all.
+            let youngLimit = oldGenBase - heapBase
+            let rec holdsYoung (entryAddr: int64) (youngLimit: int64) : bool =
+                let cached = int64 (load32i (entryAddr + 8L))
+                load32i (entryAddr + 12L) <> 0 && cached > 0L && (cached &&& 7L) = 0L && cached < youngLimit
             let icDataBase = load64i (ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i (ctxAddr + icSlotCountOffset)
             let mutable ici = 0L
@@ -3189,45 +3315,57 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let icAddr = icDataBase + ici * int64 ICDataSlotSize
                 let icData = ptr<NamedICData> icAddr
                 let payload = icData .*-> fun ic -> ic.Payload
-                (payload .*-> fun p -> p.EntryCount) *<- 0
-                (payload .*-> fun p -> p.State) *<- 0
-                let clearEntry (entry: Ptr<PolyICEntry>) =
-                    (entry .*-> fun e -> e.ShapeId) *<- invalidICShapeId
-                    (entry .*-> fun e -> e.ByteOffset) *<- 0
-                    (entry .*-> fun e -> e.ProtoValidity) *<- 0
-                clearEntry (payload .*-> fun p -> p.Entry0)
-                clearEntry (payload .*-> fun p -> p.Entry1)
-                clearEntry (payload .*-> fun p -> p.Entry2)
-                clearEntry (payload .*-> fun p -> p.Entry3)
+                let payloadAddr = icAddr + icPayloadOff
+                if int64 (load32i (payloadAddr + 4L)) <> 0L then
+                    if isFull
+                       || holdsYoung (payloadAddr + 8L) youngLimit
+                       || holdsYoung (payloadAddr + 24L) youngLimit
+                       || holdsYoung (payloadAddr + 40L) youngLimit
+                       || holdsYoung (payloadAddr + 56L) youngLimit then
+                        (payload .*-> fun p -> p.EntryCount) *<- 0
+                        (payload .*-> fun p -> p.State) *<- 0
+                        let clearEntry (entry: Ptr<PolyICEntry>) =
+                            (entry .*-> fun e -> e.ShapeId) *<- invalidICShapeId
+                            (entry .*-> fun e -> e.ByteOffset) *<- 0
+                            (entry .*-> fun e -> e.ProtoValidity) *<- 0
+                        clearEntry (payload .*-> fun p -> p.Entry0)
+                        clearEntry (payload .*-> fun p -> p.Entry1)
+                        clearEntry (payload .*-> fun p -> p.Entry2)
+                        clearEntry (payload .*-> fun p -> p.Entry3)
                 ici <- ici + 1L
 
-            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 32L)
-            // Only the dirty range: every write barrier that marks a card also widens
-            // [DirtyCardMin, DirtyCardMax], so no card outside it is set. (Clearing the
-            // whole table cost one store per 512 bytes of heap RESERVATION - two million
-            // per collection for the default heap - whatever the live set was.)
-            if dirtyCardMin >= 0L && dirtyCardMax >= dirtyCardMin then
-                let clearCardCount = ((oldGenEnd - heapBase) + 511L) >>> 9
-                let clearCardEnd = if dirtyCardMax + 1L < clearCardCount then dirtyCardMax + 1L else clearCardCount
-                let mutable clearCard = dirtyCardMin
-                while clearCard < clearCardEnd do
-                    store8i (cardTableBase + clearCard) 0L |> ignore
-                    clearCard <- clearCard + 1L
-            store64i (ctxAddr + dirtyCardMinOffset) -1L |> ignore
-            store64i (ctxAddr + dirtyCardMaxOffset) -1L |> ignore
-            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 40L)
-
-            let freePtr = load64i freePtrAddr
-            // JS_GC_POISON: nothing may refer to the evacuated space any more.
+            if pauseRecord <> 0L then
+                pauseStamp (pauseRecord + 32L)
+                pauseStamp (pauseRecord + 40L)
+            // After a full collection: the evacuated old space and its object maps.
             let gcPoisonMode = load64i gcPoisonAddr
+            if isFull then
+                let bitsBase = load64i (ctxAddr + objectBitsOffset)
+                let mutable bitAddr = bitsBase + ((oldCurBase0 - oldGenBase) >>> 6)
+                let bitEnd = bitsBase + ((oldUsedEnd - oldGenBase + 63L) >>> 6)
+                while bitAddr < bitEnd do
+                    store64i bitAddr 0L |> ignore
+                    bitAddr <- bitAddr + 8L
+                let live = load64i oldAllocPtrAddr - oldCurBase
+                let headroom = if live > 33554432L then live else 33554432L
+                let next = oldCurBase + live + headroom
+                store64i (ctxAddr + oldLimitOffset) (if next < oldCurEnd then next else oldCurEnd) |> ignore
+                let protectFrom = (oldCurBase0 + 4095L) &&& ~~~4095L
+                let protectEnd = (oldUsedEnd + 4095L) &&& ~~~4095L
+                if gcPoisonMode = 2L then
+                    gc_protect_range protectFrom (((oldCurBase0 + oldSpaceSize) &&& ~~~4095L) - protectFrom) 0L |> ignore
+                elif gcPoisonMode = 1L then
+                    let mutable poisonAt = oldCurBase0
+                    while poisonAt + 8L <= oldUsedEnd do
+                        store64i poisonAt 0xFFFFFFF8FFFFFFF8L |> ignore
+                        poisonAt <- poisonAt + 8L
+                else
+                    gc_release_range protectFrom (protectEnd - protectFrom) |> ignore
+            // JS_GC_POISON: nothing may refer to the evacuated nursery any more.
             if gcPoisonMode = 2L then
                 // Trap mode: the whole evacuated semispace (whole pages inside it).
-                // The call overwrites the context's allocation pointer with the
-                // stale register (see above); it is stored again right below.
                 let protectFrom = (youngFromBase + 4095L) &&& ~~~4095L
                 gc_protect_range protectFrom ((youngFromEnd &&& ~~~4095L) - protectFrom) 0L |> ignore
-            store64i freePtrAddr freePtr |> ignore
-            store64i (ctxAddr + allocPtrOffset) freePtr |> ignore
             if gcPoisonMode = 1L then
                 let poisonEnd = if fromSpaceUsedEnd < youngFromEnd then fromSpaceUsedEnd else youngFromEnd
                 let mutable poisonAt = youngFromBase + 8L
@@ -3235,26 +3373,66 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     store64i poisonAt 0xFFFFFFF8FFFFFFF8L |> ignore
                     poisonAt <- poisonAt + 8L
             // The allocation limit is the nursery reserve below the end of the space
-            // (Context.nurseryReserveBytes). Less than the reserve free right after a
-            // collection means the heap is exhausted: the next allocation check would
-            // collect again, for ever.
+            // (Context.nurseryReserveBytes).
             let reserve = if youngSize >= 8L * 65536L then 65536L else youngSize / 8L
             let allocLimit = youngToEnd - reserve
-            if freePtr >= allocLimit then gc_heap_exhausted 4L |> ignore
             store64i (ctxAddr + allocEndOffset) allocLimit |> ignore
             // JS_GC_STRESS: the next collection is `stress` bytes of allocation away.
             let stress = load64i gcStressAddr
-            if stress > 0L && freePtr + stress - 1L < allocLimit then
-                store64i (ctxAddr + allocEndOffset) (freePtr + stress - 1L) |> ignore
+            if stress > 0L && toSpaceStart + stress - 1L < allocLimit then
+                store64i (ctxAddr + allocEndOffset) (toSpaceStart + stress - 1L) |> ignore
             if pauseRecord <> 0L then
-                store64i (pauseRecord + 80L) (freePtr - youngToBase) |> ignore
-                store64i (pauseRecord + 96L) (load64i oldAllocPtrAddr - oldGenBase) |> ignore
-                pauseStamp freePtrAddr (pauseRecord + 48L)
+                store64i (pauseRecord + 80L) (load64i oldAllocPtrAddr - oldScanStart) |> ignore
+                store64i (pauseRecord + 96L) (load64i oldAllocPtrAddr - oldCurBase) |> ignore
+                store64i (pauseRecord + 104L) (if isFull then 1L else 0L) |> ignore
+                pauseStamp (pauseRecord + 48L)
                 store64i (pauseRecord + 64L) (gc_clock 3L) |> ignore
-                store64i freePtrAddr freePtr |> ignore
-            freePtr - youngToBase
+            // Last: every builtin call above stored the stale allocation-pointer register.
+            store64i freePtrAddr toSpaceStart |> ignore
+            0L
     @>
     defineBuiltin "gc_collect_minor" quot.Raw
+
+/// An object that does not fit the nursery goes straight to old space: `gc_old_alloc size`
+/// returns its zeroed block (absolute address) with the object maps updated, or 0 when
+/// old space has no room. No collection here: the caller has just run one.
+let createGcOldAllocBuiltin (ctxAddr: int64) : Builtin =
+    let oldAllocPtrOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldAllocPtr"))
+    let oldGenBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenBase"))
+    let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
+    let oldCurBaseOffset = Js.IR.RuntimeContextLayout.GcOldCurBase
+    let oldSpaceSizeOffset = Js.IR.RuntimeContextLayout.GcOldSpaceSize
+    let objectBitsOffset = Js.IR.RuntimeContextLayout.GcObjectBitsBase
+    let objectCoverOffset = Js.IR.RuntimeContextLayout.GcObjectCoverBase
+    let cardShift = Js.IR.RuntimeContextLayout.CardShift
+    let quot = <@
+        fun (rawSize: int64) ->
+            let size = (rawSize + 7L) &&& ~~~7L
+            let newAbs = load64i (ctxAddr + oldAllocPtrOffset)
+            let oldEnd = load64i (ctxAddr + oldCurBaseOffset) + load64i (ctxAddr + oldSpaceSizeOffset)
+            if newAbs + size > oldEnd then 0L
+            else
+                store64i (ctxAddr + oldAllocPtrOffset) (newAbs + size) |> ignore
+                let mutable i = 0L
+                while i < size do
+                    store64i (newAbs + i) 0L |> ignore
+                    i <- i + 8L
+                let reference = newAbs - load64i (ctxAddr + heapBaseOffset)
+                let off = newAbs - load64i (ctxAddr + oldGenBaseOffset)
+                let bitsAddr = load64i (ctxAddr + objectBitsOffset) + (off >>> 6)
+                store8i bitsAddr (load8i bitsAddr ||| (1L <<< int ((off >>> 3) &&& 7L))) |> ignore
+                let cover = load64i (ctxAddr + objectCoverOffset)
+                let firstCard = off >>> cardShift
+                let lastCard = (off + size - 1L) >>> cardShift
+                if (off &&& ((1L <<< cardShift) - 1L)) = 0L then
+                    store32i (cover + firstCard * 4L) (int32 reference) |> ignore
+                let mutable c = firstCard + 1L
+                while c <= lastCard do
+                    store32i (cover + c * 4L) (int32 reference) |> ignore
+                    c <- c + 1L
+                newAbs
+    @>
+    defineBuiltin "gc_old_alloc" quot.Raw
 
 // Dictionary-mode builtins. A "dict-mode" object is an ordinary heap object
 // (tag 2) whose ShapeId field carries the dict marker bit (value 4) instead of
@@ -3361,8 +3539,6 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
     let youngSizeOffset = int64 (Marshal.OffsetOf<RuntimeContext>("YoungSize"))
     let oldGenBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenBase"))
     let oldGenEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenEnd"))
-    let dirtyCardMinOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMin"))
-    let dirtyCardMaxOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMax"))
     let computedFlagAddr = computedKeyWriteFlagAddr
     let objSetPropCounterAddr = builtinPerfAddr 3
     let perfEnabledAddr = builtinPerfEnabledAddr
@@ -3464,29 +3640,8 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                 value
             else
             let mutable liveObjOff = rawAbsPtr - QMarkers.heapBase()
-            let rec maybeMarkWrite (targetAbsPtr: int64) (storedVal: int64) : int64 =
-                if storedVal = 0L || (storedVal &&& 7L) <> 0L then 0L
-                else
-                    let oldGenBase = load64i(ctxAddr + oldGenBaseOffset)
-                    let oldGenEnd = load64i(ctxAddr + oldGenEndOffset)
-                    if targetAbsPtr < oldGenBase || targetAbsPtr >= oldGenEnd then 0L
-                    else
-                        let heapBase2 = load64i(ctxAddr + heapBaseOffset)
-                        let childAbs = heapBase2 + storedVal
-                        let youngFromBase = load64i(ctxAddr + youngFromBaseOffset)
-                        let youngSize = load64i(ctxAddr + youngSizeOffset)
-                        if childAbs < youngFromBase || childAbs >= youngFromBase + youngSize then 0L
-                        else
-                            let cardBase = load64i(ctxAddr + cardTableBaseOffset)
-                            let cardIdx = (targetAbsPtr - heapBase2) >>> 9
-                            store8i (cardBase + cardIdx) 1 |> ignore
-                            let oldMin = load64i(ctxAddr + dirtyCardMinOffset)
-                            if oldMin < 0L || cardIdx < oldMin then
-                                store64i (ctxAddr + dirtyCardMinOffset) cardIdx |> ignore
-                            let oldMax = load64i(ctxAddr + dirtyCardMaxOffset)
-                            if oldMax < 0L || cardIdx > oldMax then
-                                store64i (ctxAddr + dirtyCardMaxOffset) cardIdx |> ignore
-                            0L
+            // The store itself carries the write barrier (LowCodeGen storeBarrierBytes).
+            let rec maybeMarkWrite (_targetAbsPtr: int64) (_storedVal: int64) : int64 = 0L
             let currentGlobalOff = int64 (load32i(ctxAddr + globalThisOffset))
             let mutable currentGlobalLiveOff = currentGlobalOff
             if currentGlobalLiveOff <> 0L && (currentGlobalLiveOff &&& 7L) = 0L then
@@ -3546,8 +3701,8 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             store32i (rawAbsPtr + 4L) (int32 newLen) |> ignore
                         else
                             store32i rawAbsPtr (int32 ((oldHeader &&& 0xFFFFL) ||| (newLen <<< 16))) |> ignore
-                    elif (value &&& 7L) <> 1L || newLen * 4L > load64i(ctxAddr + youngSizeOffset) / 4L then
-                        // More elements than a semispace can hold next to the array it is
+                    elif (value &&& 7L) <> 1L || newLen * 4L > load64i(ctxAddr + Js.IR.RuntimeContextLayout.GcOldSpaceSize) / 2L then
+                        // More elements than an old space can hold next to the array it is
                         // copied from: a clean error instead of an allocation that cannot
                         // succeed.
                         js_throw_range_error () |> ignore
@@ -3607,7 +3762,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             Arr.setLength newArrL newLenL
                             let newEndL = newArrL + 12L + newCapL * 4L
                             let newAlignedL = (newEndL + 7L) &&& -8L
-                            store64i (ctxAddr + allocPtrOffset) newAlignedL |> ignore
+                            (if newAlignedL < load64i(ctxAddr + oldGenBaseOffset) then store64i(ctxAddr + allocPtrOffset) newAlignedL |> ignore)
                             let oldHeaderL = int64 (load32i rawAbsPtr)
                             store32i rawAbsPtr (int32 ((oldHeaderL &&& ~~~0xFFL) ||| 7L)) |> ignore
                             let newOffsetL = newArrL - QMarkers.heapBase()
@@ -3628,7 +3783,9 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                         let arrEnd = rawAbsPtr + 8L + arrLen * 4L
                         let arrEndAligned = (arrEnd + 7L) &&& ~~~7L
                         let cur = load64i(ctxAddr + allocPtrOffset)
-                        if arrEndAligned < cur then
+                        // An array in old space is never at the frontier (old space lies above
+                        // the nursery): extending it in place would overwrite the next object.
+                        if arrEndAligned < cur || rawAbsPtr >= load64i(ctxAddr + oldGenBaseOffset) then
                             // Collision: relocate array to allocation frontier and forward old header.
                             let newLen = idx + 1L
                             let newCap = if newLen < 4L then 8L else newLen * 2L
@@ -3647,7 +3804,7 @@ let createObjSetPropBuiltin (ctxAddr: int64) : Builtin =
                             Arr.setLength newArr newLen
                             let newEnd = newArr + 8L + newCap * 4L
                             let newAligned = (newEnd + 7L) &&& -8L
-                            store64i(ctxAddr + allocPtrOffset) newAligned |> ignore
+                            (if newAligned < load64i(ctxAddr + oldGenBaseOffset) then store64i(ctxAddr + allocPtrOffset) newAligned |> ignore)
                             let oldHeader = int64 (load32i rawAbsPtr)
                             store32i rawAbsPtr (int32 ((oldHeader &&& ~~~0xFFL) ||| 7L)) |> ignore
                             let newOffset = int32 (newArr - QMarkers.heapBase())
@@ -5810,8 +5967,6 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
     let oldAllocPtrOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldAllocPtr"))
     let oldGenEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenEnd"))
     let cardTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CardTableBase"))
-    let dirtyCardMinOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMin"))
-    let dirtyCardMaxOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMax"))
     let prototypeHash = hashPropertyName "prototype"
     let protoNameHash = hashPropertyName "__proto__"
     let heapTagObject = 2L
@@ -5994,22 +6149,8 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
                     let isWritableObjectAbsC (candidate: int64) =
                         (candidate >= youngFromBaseC && candidate < heapAllocEndC) ||
                         (candidate >= oldGenBaseC && candidate < oldAllocPtrC)
-                    let maybeMarkWriteC (targetAbsPtr: int64) (storedVal: int64) =
-                        if storedVal <> 0L && (storedVal &&& 7L) = 0L then
-                            let oldGenEndC = load64i(ctxAddr + oldGenEndOffset)
-                            if targetAbsPtr >= oldGenBaseC && targetAbsPtr < oldGenEndC then
-                                let childAbs = heapBaseC + storedVal
-                                let youngSizeC = load64i(ctxAddr + youngSizeOffset)
-                                if childAbs >= youngFromBaseC && childAbs < youngFromBaseC + youngSizeC then
-                                    let cardBaseC = load64i(ctxAddr + cardTableBaseOffset)
-                                    let cardIdxC = (targetAbsPtr - heapBaseC) >>> 9
-                                    store8i (cardBaseC + cardIdxC) 1 |> ignore
-                                    let oldMinC = load64i(ctxAddr + dirtyCardMinOffset)
-                                    if oldMinC < 0L || cardIdxC < oldMinC then
-                                        store64i(ctxAddr + dirtyCardMinOffset) cardIdxC |> ignore
-                                    let oldMaxC = load64i(ctxAddr + dirtyCardMaxOffset)
-                                    if oldMaxC < 0L || cardIdxC > oldMaxC then
-                                        store64i(ctxAddr + dirtyCardMaxOffset) cardIdxC |> ignore
+                    // The store itself carries the write barrier (LowCodeGen storeBarrierBytes).
+                    let maybeMarkWriteC (_targetAbsPtr: int64) (_storedVal: int64) = ()
                     let mutable absPtrWriteC = liveObjOff + heapBaseC
                     if not (isWritableObjectAbsC absPtrWriteC) then
                         let mutable retryAbsC = obj + heapBaseC
@@ -6303,8 +6444,6 @@ let createObjSetNamedObjectPropCommitBuiltin (ctxAddr: int64) : Builtin =
     let oldAllocPtrOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldAllocPtr"))
     let oldGenEndOffset = int64 (Marshal.OffsetOf<RuntimeContext>("OldGenEnd"))
     let cardTableBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("CardTableBase"))
-    let dirtyCardMinOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMin"))
-    let dirtyCardMaxOffset = int64 (Marshal.OffsetOf<RuntimeContext>("DirtyCardMax"))
     let quot = <@
         fun (value: int64) (obj: int64) (liveObjOff: int64) (newShapeId: int64) (newSlotIdx: int64) ->
             let liveValue = value
@@ -6316,22 +6455,8 @@ let createObjSetNamedObjectPropCommitBuiltin (ctxAddr: int64) : Builtin =
             let isWritableObjectAbsN (candidate: int64) =
                 (candidate >= youngFromBaseN && candidate < allocPtrN) ||
                 (candidate >= oldGenBaseN && candidate < oldAllocPtrN)
-            let maybeMarkWriteN (targetAbsPtr: int64) (storedVal: int64) =
-                if storedVal <> 0L && (storedVal &&& 7L) = 0L then
-                    let oldGenEndN = load64i(ctxAddr + oldGenEndOffset)
-                    if targetAbsPtr >= oldGenBaseN && targetAbsPtr < oldGenEndN then
-                        let childAbs = heapBaseN + storedVal
-                        let youngSizeN = load64i(ctxAddr + youngSizeOffset)
-                        if childAbs >= youngFromBaseN && childAbs < youngFromBaseN + youngSizeN then
-                            let cardBaseN = load64i(ctxAddr + cardTableBaseOffset)
-                            let cardIdxN = (targetAbsPtr - heapBaseN) >>> 9
-                            store8i (cardBaseN + cardIdxN) 1 |> ignore
-                            let oldMinN = load64i(ctxAddr + dirtyCardMinOffset)
-                            if oldMinN < 0L || cardIdxN < oldMinN then
-                                store64i(ctxAddr + dirtyCardMinOffset) cardIdxN |> ignore
-                            let oldMaxN = load64i(ctxAddr + dirtyCardMaxOffset)
-                            if oldMaxN < 0L || cardIdxN > oldMaxN then
-                                store64i(ctxAddr + dirtyCardMaxOffset) cardIdxN |> ignore
+            // The store itself carries the write barrier (LowCodeGen storeBarrierBytes).
+            let maybeMarkWriteN (_targetAbsPtr: int64) (_storedVal: int64) = ()
             let mutable absPtrWriteN = liveObjOff + heapBaseN
             if not (isWritableObjectAbsN absPtrWriteN) then
                 let mutable retryAbsN = obj + heapBaseN
@@ -10070,7 +10195,7 @@ let createObjSetByValBuiltin (ctxAddr: int64) : Builtin =
                         store32i (arrAbs + 4L) (int32 newLen) |> ignore
                     else
                         store32i arrAbs (int32 ((oldHeader &&& 0xFFFFL) ||| (newLen <<< 16))) |> ignore
-                elif (newValue &&& 7L) <> 1L || newLen * 4L > load64i (ctxAddr + Js.Runtime.Context.ContextOffsets.YoungSize) / 4L then
+                elif (newValue &&& 7L) <> 1L || newLen * 4L > load64i (ctxAddr + Js.IR.RuntimeContextLayout.GcOldSpaceSize) / 2L then
                     js_throw_range_error () |> ignore
                 else
                     arr_set objBits (((newLen - 1L) <<< 3) ||| 1L) 7L |> ignore
@@ -12743,11 +12868,19 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                     let hasGetter = (foundFlags &&& 8L) <> 0L
                     let hasSetter = (foundFlags &&& 16L) <> 0L
                     let hasAccessor = hasGetter || hasSetter
+                    // The setter is read before the descriptor is built: the read can collect,
+                    // and the descriptor below is built at the allocation pointer with no
+                    // safepoint until it is returned.
+                    let setterVal0 =
+                        if hasSetter then obj_get_accessor_setter targetObj liveNameStr else int64 jsUndefined
                     let heapBase = QMarkers.heapBase()
                     let rawAlloc = QMarkers.allocPtr()
                     let objMinEnd = heapBase + targetObj + 512L
+                    // (Only a target in the nursery can lie near the allocation pointer: an old
+                    // one lies above the nursery, and the descriptor must not be built there.)
+                    let targetInNursery = heapBase + targetObj < load64i (ctxAddr + Js.Runtime.Context.ContextOffsets.OldGenBase)
                     let objAddr0 =
-                        if rawAlloc <= heapBase || rawAlloc < objMinEnd then objMinEnd
+                        if targetInNursery && (rawAlloc <= heapBase || rawAlloc < objMinEnd) then objMinEnd
                         else rawAlloc
                     let objAddr = objAddr0
                     let propsAddr = objAddr + descriptorObjectBytes
@@ -12786,8 +12919,7 @@ let createJsObjectGetOwnPropertyDescriptorBuiltin (ctxAddr: int64) : Builtin =
                         let undefinedVal = int64 jsUndefined
                         let getterVal =
                             if hasGetter then foundValue else undefinedVal
-                        let setterVal =
-                            if hasSetter then obj_get_accessor_setter targetObj liveNameStr else undefinedVal
+                        let setterVal = setterVal0
                         let getterSlot = JsPropsArray.slotPtr propsHdr 3L
                         let setterSlot = JsPropsArray.slotPtr propsHdr 4L
                         writeBarrier propsHdr getterVal
@@ -13571,12 +13703,33 @@ let createJsObjectDescriptorBuiltins
                     let hasGetter = (foundFlags &&& 8L) <> 0L
                     let hasSetter = (foundFlags &&& 16L) <> 0L
                     let hasAccessor = hasGetter || hasSetter
-
+                    // Every value the descriptor holds is read first: the reads call builtins
+                    // that can collect, and the descriptor below is built at the allocation
+                    // pointer with no safepoint until it is returned (it used to be built first,
+                    // and a collection in the reads left it, unrooted, in the evacuated nursery).
+                    let missingSlot = -0x4000000000000000L
+                    let undefinedVal = int64 jsUndefined
+                    let getterVal =
+                        if hasAccessor && hasGetter then
+                            let mainGetter = readOwnRawSlotValue targetObj targetName
+                            if mainGetter <> missingSlot then mainGetter else undefinedVal
+                        else
+                            undefinedVal
+                    let setterVal =
+                        if hasAccessor && hasSetter then obj_get_accessor_setter targetObj targetName else undefinedVal
+                    let foundValue =
+                        if hasAccessor then undefinedVal
+                        else
+                            let rawValue = readOwnRawSlotValue targetObj targetName
+                            if rawValue <> missingSlot then rawValue else undefinedVal
                     let heapBase = QMarkers.heapBase()
                     let rawAlloc = QMarkers.allocPtr()
                     let objMinEnd = heapBase + targetObj + 512L
+                    // (Only a target in the nursery can lie near the allocation pointer: an old
+                    // one lies above the nursery, and the descriptor must not be built there.)
+                    let targetInNursery = heapBase + targetObj < load64i (ctxAddr + Js.Runtime.Context.ContextOffsets.OldGenBase)
                     let objAddr0 =
-                        if rawAlloc <= heapBase || rawAlloc < objMinEnd then objMinEnd
+                        if targetInNursery && (rawAlloc <= heapBase || rawAlloc < objMinEnd) then objMinEnd
                         else rawAlloc
                     let objAddr = objAddr0
                     let propsAddr = objAddr + descriptorObjectBytes
@@ -13612,16 +13765,6 @@ let createJsObjectDescriptorBuiltins
                     (enumerableSlot .*-> fun s -> s.Value) *<- int32 enumerableVal
                     (configurableSlot .*-> fun s -> s.Value) *<- int32 configurableVal
                     if hasAccessor then
-                        let undefinedVal = int64 jsUndefined
-                        let getterVal =
-                            if hasGetter then
-                                let missingSlot = -0x4000000000000000L
-                                let mainGetter = readOwnRawSlotValue targetObj targetName
-                                if mainGetter <> missingSlot then mainGetter else undefinedVal
-                            else
-                                undefinedVal
-                        let setterVal =
-                            if hasSetter then obj_get_accessor_setter targetObj targetName else undefinedVal
                         let getterSlot = JsPropsArray.slotPtr propsHdr 3L
                         let setterSlot = JsPropsArray.slotPtr propsHdr 4L
                         writeBarrier propsHdr getterVal
@@ -13629,10 +13772,6 @@ let createJsObjectDescriptorBuiltins
                         (getterSlot .*-> fun s -> s.Value) *<- int32 getterVal
                         (setterSlot .*-> fun s -> s.Value) *<- int32 setterVal
                     else
-                        let missingSlot = -0x4000000000000000L
-                        let rawValue = readOwnRawSlotValue targetObj targetName
-                        let foundValue =
-                            if rawValue <> missingSlot then rawValue else int64 jsUndefined
                         let writableVal = if (foundFlags &&& 1L) <> 0L then 5L else 4L
                         let valueSlot = JsPropsArray.slotPtr propsHdr 3L
                         let writableSlot = JsPropsArray.slotPtr propsHdr 4L

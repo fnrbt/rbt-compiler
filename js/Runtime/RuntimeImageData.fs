@@ -12,6 +12,10 @@ type Image =
       ContextBytes: byte[]
       HeapBytesOffset: int64
       HeapBytes: byte[]
+      /// The collector's object maps of those bytes (heap bytes are old space).
+      ObjectBitsBytes: byte[]
+      ObjectCoverBytes: byte[]
+      OldUsedBytes: int64
       PermanentBytesOffset: int64
       PermanentBytes: byte[]
       ShapeBytes: byte[]
