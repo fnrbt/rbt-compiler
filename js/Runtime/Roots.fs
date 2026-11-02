@@ -82,6 +82,20 @@ let popTemporaryRoots (start: int) =
         globalRootCount <- max start pinnedRootFloor
         writeGlobalRootContext ())
 
+/// JS values held by managed code for the length of `body`: `body` gets a reader, and
+/// each read returns the value as it is NOW (the collector updates the table). This is
+/// the way to hold a JS value across anything that can reach JIT code or the compiler:
+/// a value copied out of the scope is a plain number again, and the collector does not
+/// see it. The roots are popped when `body` returns or throws.
+let withRoots (values: int64 array) (body: (int -> int64) -> 'a) : 'a =
+    let start = pushTemporaryRoots values
+    try
+        body (fun index ->
+            if index < 0 || index >= values.Length then invalidArg (nameof index) "no such root"
+            lock globalRootTableLock (fun () -> readGlobalRootValueByIndex (start + index)))
+    finally
+        popTemporaryRoots start
+
 let getPersistentRootActiveCount () =
     lock globalRootTableLock (fun () -> persistentRootActiveCount)
 

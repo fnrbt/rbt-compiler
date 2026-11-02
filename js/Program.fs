@@ -998,9 +998,11 @@ let private runProgramEffectThunk (label: string) (thunk: Js.Compile.Compile.Com
         Js.Runtime.Roots.popTemporaryRoots rootStart
 
 let private valueBitsToString (bits: int64) =
-    let jit = ensureJitInitialized()
-    let thunk = getProgramValueStringThunk jit
-    runProgramStringThunk "program-value-to-string" thunk [| bits |]
+    // Getting the thunk can compile it, which can collect: rooted from here on.
+    Js.Runtime.Roots.withRoots [| bits |] (fun rooted ->
+        let jit = ensureJitInitialized()
+        let thunk = getProgramValueStringThunk jit
+        runProgramStringThunk "program-value-to-string" thunk [| rooted 0 |])
 
 let private describeTypeErrorPropertyHash (propHash: int64) =
     if propHash = 0L then
@@ -1011,9 +1013,10 @@ let private describeTypeErrorPropertyHash (propHash: int64) =
         | None -> sprintf "hash=0x%X" (uint64 propHash)
 
 let private describeJsExceptionBits (bits: int64) =
-    let jit = ensureJitInitialized()
-    let thunk = getProgramExceptionStringThunk jit
-    runProgramStringThunk "program-exception-to-string" thunk [| bits |]
+    Js.Runtime.Roots.withRoots [| bits |] (fun rooted ->
+        let jit = ensureJitInitialized()
+        let thunk = getProgramExceptionStringThunk jit
+        runProgramStringThunk "program-exception-to-string" thunk [| rooted 0 |])
 
 describeJsExceptionBitsImpl <- Some describeJsExceptionBits
 
@@ -1198,6 +1201,10 @@ let private runBits (code: string) : int64 =
             let auxValue =
                 if aux = 0L then
                     "<none>"
+                elif (aux &&& 7L) = 0L then
+                    // A reference from before any number of collections: no root holds
+                    // it, so it may no longer point at an object. Never dereferenced.
+                    sprintf "0x%X" (uint64 aux)
                 else
                     try valueBitsToString aux
                     with _ -> sprintf "0x%X" (uint64 aux)
