@@ -37,16 +37,16 @@ compiler knows neither language.
 | Layer | Now | Target |
 |---|---|---|
 | HighLang, Core | Control flow and closures, plus `FSharpOp`, `fsharp_string_*` and other language ops | Shared; the ops move out |
-| CPS and optimizer | Generic core; `CpsOptimize.fs` has about 283 JS-related mentions | Shared; JS knowledge moves into the JS pack |
+| CPS and optimizer | Generic: CpsOptimize holds no JS knowledge (its language names were traversal arms of IR nodes) | Shared; the arms go when the nodes go |
 | LowIR | Machine-level ops, plus JS ops and `LetFSharpPackedAggregate` | Machine-level only |
 | LowCodeGen | F# aggregate emitters, JS slow paths | Generic emission; language parts through hooks |
 | Builtin metadata | Fixed F# tables in the shared file | Registered by each pack |
 
-(Mention counts are grep counts. Real ones, and corrections to this table, are in `docs/FCS-JS-SEPARATION-AUDIT.md`.)
+Real counts, findings and the remaining order: `docs/FCS-JS-SEPARATION-AUDIT.md`; `tools/lang-name-gate.py` is the gate.
 
 1. Do not fork HighLang. Its structure is shared control flow; the problem is its op sets. Separate IRs would duplicate
    HLToCore and CPS conversion for no gain.
-2. Replace language op cases with one generic form, roughly `Prim(opId, args)`. Each pack describes its ops: purity,
+2. Replace language op cases with one generic form: `SemanticBuiltin`, which already runs from HighLang to code generation, extended with static operands. Each pack describes its ops: purity,
    effects, whether they can collect, folding rules, lowering. The CPS optimizer reads only those descriptions.
 3. Make JS a pack.
 4. Generalize data shapes rather than moving them: `LetFSharpPackedAggregate` is a heap record with a root mask. Layout
@@ -61,8 +61,8 @@ How to do it:
 - Each mechanical step produces byte-identical compiled output.
 - A gate fails if `compiler/IR` or `compiler/CodeGen` references a pack, or if the count of language names there rises.
 
-Risk: an optimization in `CpsOptimize.fs` may depend on JS meaning that a descriptor cannot express. Such a pass moves
-into the JS pack and runs through a hook; it is not forced into the generic form.
+Risk: the F# rewrites inside the LowIR CSE walk (about 170 lines) depend on that walk's state and need a hook; the JS
+operator slow paths and inline caches in LowCodeGen carry the GC guarantees and move last.
 
 ## Rules until cutover
 
