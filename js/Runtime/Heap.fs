@@ -40,6 +40,9 @@ extern nativeint private mmapHeap(nativeint addr, unativeint length, int prot, i
 [<DllImport("libc", EntryPoint = "mprotect", SetLastError = true)>]
 extern int private mprotectHeap(nativeint addr, unativeint length, int prot)
 
+[<DllImport("libc", EntryPoint = "madvise", SetLastError = true)>]
+extern int private madviseHeap(nativeint addr, unativeint length, int advice)
+
 let private allocFixedHeap (preferredBase: nativeint) (size: int) : nativeint =
     let pageSize = 4096
     let padded = ((size + pageSize - 1) / pageSize) * pageSize
@@ -51,6 +54,9 @@ let private allocFixedHeap (preferredBase: nativeint) (size: int) : nativeint =
             ignore (mmapHeap(p, unativeint padded, 0, 0, -1, 0L))
         Marshal.AllocHGlobal(size)
     else
+        // Transparent huge pages for the heap: a promotion touches old space for the first time, and a
+        // 4 KiB fault per page is a large part of its cost. (MADV_HUGEPAGE = 14; JS_HEAP_THP=0 turns it off.)
+        if Environment.GetEnvironmentVariable "JS_HEAP_THP" <> "0" then ignore (madviseHeap(p, unativeint padded, 14))
         p
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]

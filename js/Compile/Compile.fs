@@ -6306,11 +6306,137 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     releaseBuf.Emit(X64.ret ())
     let releaseAddr = int64 (jit.WriteCode(releaseBuf.ToArray()))
     Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_release_range" releaseAddr 2
+    // The collector's two slot helpers, hand-assembled (the code generator spills every intermediate
+    // to the frame, and the collector's slot loops are what a promotion spends its time in). Same
+    // conventions as gc_protect_range: arguments on the stack, every register touched restored, the
+    // result in RAX. Both read 32-bit slots; a reference is a non-zero value with the low three bits
+    // clear, `heapBase` added, inside [c0Lo, c0Hi) or [c1Lo, c1Hi) (condemned space).
+    //   gc_next_ref(p, end, heapBase, c0Lo, c0Hi, c1Lo, c1Hi, mask, base): the address of the first
+    //     slot in [p, end) that holds such a reference, or `end`. Slot i = (address - base) / 4 is looked
+    //     at only if bit i of `mask` is set (-1: all), the F# aggregates' root mask.
+    //   gc_prefetch_range(p, end, heapBase, c0Lo, c0Hi, c1Lo, c1Hi): prefetcht0 of the object each such
+    //     slot refers to, for every slot in [p, end); returns 0.
+    let assembleRoutine (pushes: byte[] list) (argRegs: int list) (body: (string * byte[] * string) list) (pops: byte[] list) =
+        // Argument k is at [rsp + 8 * pushes + 8 + 8k]; mov r64, [rsp + disp32] with the register number r.
+        let loadArg (reg: int) (k: int) =
+            let disp = 8 * pushes.Length + 8 + 8 * k
+            [| yield 0x48uy ||| (if reg >= 8 then 0x04uy else 0uy)
+               yield 0x8Buy
+               yield 0x80uy ||| (byte (reg &&& 7) <<< 3) ||| 0x04uy
+               yield 0x24uy
+               yield byte disp; yield byte (disp >>> 8); yield 0uy; yield 0uy |]
+        let items =
+            List.concat [
+                [ for r in pushes -> ("b", r, "") ]
+                [ for (k, reg) in List.indexed argRegs -> ("b", loadArg reg k, "") ]
+                body
+                [ for r in pops -> ("b", r, "") ]
+                [ ("b", [| 0xC3uy |], "") ] ]
+        let labelAt = System.Collections.Generic.Dictionary<string, int>()
+        let mutable pos = 0
+        for (kind, bytes, label) in items do
+            match kind with
+            | "b" -> pos <- pos + bytes.Length
+            | "j" -> pos <- pos + 2
+            | _ -> labelAt.[label] <- pos
+        let buf = CodeBuffer()
+        pos <- 0
+        for (kind, bytes, label) in items do
+            match kind with
+            | "b" -> buf.Emit(bytes); pos <- pos + bytes.Length
+            | "j" ->
+                let rel = labelAt.[label] - (pos + 2)
+                if rel < -128 || rel > 127 then failwithf "gc slot helper: jump to %s out of short range" label
+                buf.Emit([| bytes.[0]; byte (sbyte rel) |]); pos <- pos + 2
+            | _ -> ()
+        int64 (jit.WriteCode(buf.ToArray()))
+    // register numbers: rax 0, rcx 1, rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7, r8..r15 8..15
+    let pushRsi, pushRdi, pushRdx, pushRcx = [| 0x56uy |], [| 0x57uy |], [| 0x52uy |], [| 0x51uy |]
+    let pushR n = [| 0x41uy; byte (0x50 + n) |]
+    let popR n = [| 0x41uy; byte (0x58 + n) |]
+    // The reference test, from "rax = the slot's 32-bit value" to "hit" (rax = the referent's address),
+    // falling to "loop" otherwise. rdx = heapBase, r8..r11 = the two spaces.
+    let refTest =
+        [ ("b", [| 0x85uy; 0xC0uy |], "")                         // test eax, eax
+          ("j", [| 0x74uy |], "loop")                             // jz loop
+          ("b", [| 0xA8uy; 0x07uy |], "")                         // test al, 7
+          ("j", [| 0x75uy |], "loop")                             // jnz loop
+          ("b", [| 0x48uy; 0x01uy; 0xD0uy |], "")                 // add rax, rdx
+          ("b", [| 0x4Cuy; 0x39uy; 0xC0uy |], "")                 // cmp rax, r8
+          ("j", [| 0x7Cuy |], "try1")                             // jl try1
+          ("b", [| 0x4Cuy; 0x39uy; 0xC8uy |], "")                 // cmp rax, r9
+          ("j", [| 0x7Cuy |], "hit")                              // jl hit
+          ("l", [||], "try1")
+          ("b", [| 0x4Cuy; 0x39uy; 0xD0uy |], "")                 // cmp rax, r10
+          ("j", [| 0x7Cuy |], "loop")                             // jl loop
+          ("b", [| 0x4Cuy; 0x39uy; 0xD8uy |], "")                 // cmp rax, r11
+          ("j", [| 0x7Duy |], "loop")                             // jge loop
+          ("l", [||], "hit") ]
+    // gc_next_ref: rsi = p, rdi = end, rdx = heapBase, r8/r9 = c0, r10/r11 = c1, r12 = mask, r13 = base, rcx = index
+    let nextRefAddr =
+        assembleRoutine
+            [ pushRsi; pushRdi; pushRdx; pushRcx; pushR 0; pushR 1; pushR 2; pushR 3; pushR 4; pushR 5 ]
+            [ 6; 7; 2; 8; 9; 10; 11; 12; 13 ]
+            (List.concat [
+                [ ("l", [||], "loop")
+                  ("b", [| 0x48uy; 0x39uy; 0xFEuy |], "")             // cmp rsi, rdi
+                  ("j", [| 0x73uy |], "none")                         // jae none
+                  ("b", [| 0x8Buy; 0x06uy |], "")                     // mov eax, [rsi]
+                  ("b", [| 0x48uy; 0x83uy; 0xC6uy; 0x04uy |], "")     // add rsi, 4
+                  ("b", [| 0x48uy; 0x8Duy; 0x4Euy; 0xFCuy |], "")     // lea rcx, [rsi-4]
+                  ("b", [| 0x4Cuy; 0x29uy; 0xE9uy |], "")             // sub rcx, r13
+                  ("b", [| 0x48uy; 0xC1uy; 0xE9uy; 0x02uy |], "")     // shr rcx, 2
+                  ("b", [| 0x49uy; 0x0Fuy; 0xA3uy; 0xCCuy |], "")     // bt r12, rcx
+                  ("j", [| 0x73uy |], "loop") ]                       // jnc loop
+                refTest
+                [ ("b", [| 0x48uy; 0x8Duy; 0x46uy; 0xFCuy |], "")     // lea rax, [rsi-4]
+                  ("j", [| 0xEBuy |], "out")                          // jmp out
+                  ("l", [||], "none")
+                  ("b", [| 0x48uy; 0x89uy; 0xF8uy |], "")             // mov rax, rdi
+                  ("l", [||], "out") ] ])
+            [ popR 5; popR 4; popR 3; popR 2; popR 1; popR 0; [| 0x59uy |]; [| 0x5Auy |]; [| 0x5Fuy |]; [| 0x5Euy |] ]
+    Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_next_ref" nextRefAddr 9
+    // gc_prefetch_range: same registers, no mask
+    let prefetchRangeAddr =
+        assembleRoutine
+            [ pushRsi; pushRdi; pushRdx; pushR 0; pushR 1; pushR 2; pushR 3 ]
+            [ 6; 7; 2; 8; 9; 10; 11 ]
+            (List.concat [
+                [ ("l", [||], "loop")
+                  ("b", [| 0x48uy; 0x39uy; 0xFEuy |], "")             // cmp rsi, rdi
+                  ("j", [| 0x73uy |], "out")                          // jae out
+                  ("b", [| 0x8Buy; 0x06uy |], "")                     // mov eax, [rsi]
+                  ("b", [| 0x48uy; 0x83uy; 0xC6uy; 0x04uy |], "") ]   // add rsi, 4
+                refTest
+                [ ("b", [| 0x0Fuy; 0x18uy; 0x08uy |], "")             // prefetcht0 [rax]
+                  ("j", [| 0xEBuy |], "loop")                         // jmp loop
+                  ("l", [||], "out")
+                  ("b", [| 0x31uy; 0xC0uy |], "") ] ])                // xor eax, eax
+            [ popR 3; popR 2; popR 1; popR 0; [| 0x5Auy |]; [| 0x5Fuy |]; [| 0x5Euy |] ]
+    Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_prefetch_range" prefetchRangeAddr 7
+    // gc_copy(dst, src, bytes): bytes / 8 words, the ranges not overlapping (a collection's object copy).
+    let copyAddr =
+        assembleRoutine
+            [ pushRsi; pushRdi; pushRcx; pushR 3 ]
+            [ 7; 6; 1 ]
+            [ ("b", [| 0x48uy; 0xC1uy; 0xE9uy; 0x03uy |], "")        // shr rcx, 3
+              ("j", [| 0x74uy |], "out")                              // jz out
+              ("l", [||], "loop")
+              ("b", [| 0x4Cuy; 0x8Buy; 0x1Euy |], "")                 // mov r11, [rsi]
+              ("b", [| 0x4Cuy; 0x89uy; 0x1Fuy |], "")                 // mov [rdi], r11
+              ("b", [| 0x48uy; 0x83uy; 0xC6uy; 0x08uy |], "")         // add rsi, 8
+              ("b", [| 0x48uy; 0x83uy; 0xC7uy; 0x08uy |], "")         // add rdi, 8
+              ("b", [| 0x48uy; 0xFFuy; 0xC9uy |], "")                 // dec rcx
+              ("j", [| 0x75uy |], "loop")                             // jnz loop
+              ("l", [||], "out")
+              ("b", [| 0x31uy; 0xC0uy |], "") ]                       // xor eax, eax
+            [ popR 3; [| 0x59uy |]; [| 0x5Fuy |]; [| 0x5Euy |] ]
+    Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_copy" copyAddr 3
     registerHeapExhaustedCallback jit
     Js.Runtime.Builtins.registerGcCollectMarkers ()
     // The collector and its local functions: what it writes is the copy of the heap.
     for name in [ "gc_collect_minor"; "gcForwardVal"; "gcScanObject"; "gcVisitSlot"; "gcRewriteRoot32"; "gcRewriteRoot64"
-                  "gcNoteOldObject"; "gcScanCard"; "gcOldGenBaseOf"; "gcHoldsYoung"; "gcObjectSizeAt"
+                  "gcScanCard"; "gcOldGenBaseOf"; "gcHoldsYoung"; "gcObjectSizeAt"
                   "gcIsValidForwardableHeader"; "gcPauseStamp" ] do
         Js.IR.LowCodeGen.declareNoStoreBarrier name
     Js.IR.LowCodeGen.declareNoStoreBarrier "gc_old_alloc"
