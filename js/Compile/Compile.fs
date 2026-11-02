@@ -6270,6 +6270,23 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
     protectBuf.Emit(X64.ret ())
     let protectAddr = int64 (jit.WriteCode(protectBuf.ToArray()))
     Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_protect_range" protectAddr 3
+    // gc_clock(clockId): clock_gettime as a raw system call, nanoseconds in RAX, for
+    // JS_GC_PAUSE_LOG. Same conventions as gc_protect_range.
+    let clockBuf = CodeBuffer()
+    for r in [ Reg.RDI; Reg.RSI; Reg.RDX; Reg.RCX; Reg.R11 ] do clockBuf.Emit(X64.push r)
+    clockBuf.Emit(movRegMemDisp8 Reg.RDI Reg.RSP 48y)
+    clockBuf.Emit([| 0x48uy; 0x83uy; 0xECuy; 0x10uy |]) // sub rsp, 16
+    clockBuf.Emit(X64.movRegReg Reg.RSI Reg.RSP)
+    clockBuf.Emit(X64.movImm64 Reg.RAX 228UL)
+    clockBuf.Emit([| 0x0Fuy; 0x05uy |])
+    clockBuf.Emit([| 0x48uy; 0x8Buy; 0x04uy; 0x24uy |]) // mov rax, [rsp]
+    clockBuf.Emit([| 0x48uy; 0x69uy; 0xC0uy; 0x00uy; 0xCAuy; 0x9Auy; 0x3Buy |]) // imul rax, rax, 1000000000
+    clockBuf.Emit([| 0x48uy; 0x03uy; 0x44uy; 0x24uy; 0x08uy |]) // add rax, [rsp+8]
+    clockBuf.Emit([| 0x48uy; 0x83uy; 0xC4uy; 0x10uy |]) // add rsp, 16
+    for r in [ Reg.R11; Reg.RCX; Reg.RDX; Reg.RSI; Reg.RDI ] do clockBuf.Emit(X64.pop r)
+    clockBuf.Emit(X64.ret ())
+    let clockAddr = int64 (jit.WriteCode(clockBuf.ToArray()))
+    Js.Runtime.BuiltinRegistry.registerByAddressWithMode (Some Js.QuoteLang.Compile.LowLevelNoGc) "gc_clock" clockAddr 1
     registerHeapExhaustedCallback jit
     Js.Runtime.Builtins.registerGcCollectMarkers ()
     compileBatchBuiltins jit

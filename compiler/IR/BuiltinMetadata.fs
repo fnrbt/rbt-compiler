@@ -1561,6 +1561,7 @@ let resultRootKind (name: string) =
     | "MemCopy"
     | "gc_ref_to_addr"
     | "gc_protect_range"
+    | "gc_clock"
     | "gc_heap_exhausted"
     | "heap_abs_from_ref" -> ResultIsNonRoot
     | _ when Set.contains name knownNonRootDomResultBuiltinNames -> ResultIsNonRoot
@@ -1654,6 +1655,7 @@ let semanticDomain (name: string) =
     | "CtxPtr"
     | "MemCopy"
     | "gc_protect_range"
+    | "gc_clock"
     | "gc_heap_exhausted"
     | "heap_ref_from_abs_ptr"
     | "heap_abs_from_ref"

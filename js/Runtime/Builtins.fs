@@ -238,7 +238,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 172
+let private builtinPerfSlotCount = 173
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -437,6 +437,57 @@ let setGcPoison (enabled: bool) : bool =
 /// a full heap, and the report says which one.
 let gcExhaustedObjectSlot = 170
 let gcExhaustedObject () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcExhaustedObjectSlot * 8))
+
+// Pause log: JS_GC_PAUSE_LOG=<file>[,young=<MB>] (slot 172, docs/GC-RENDERING-MEASUREMENT.md;
+// `young` is read in Heap.fs).
+//
+// A measurement hook, off by default (one load per stamp site when off). The collector
+// stamps the monotonic clock at the end of each phase into a ring of fixed records,
+// and the ring is written to <file> as TSV at process exit (or by gcPauseLogWrite).
+// The stamps are the raw clock_gettime system call (`gc_clock`, hand-assembled next
+// to gc_protect_range, so nothing here depends on managed code during a collection).
+let gcPauseLogFlagSlot = 172
+[<Literal>]
+let GcPauseRecordWords = 16
+[<Literal>]
+let GcPauseRecordCapacity = 4096
+/// Record words: 0..6 = clock at entry / roots done / copy done / weak table done /
+/// inline caches done / cards done / exit; 7..8 = thread CPU clock at entry and exit;
+/// 9 = from-space bytes in use at entry; 10 = bytes live in to-space at exit;
+/// 11 = cards in the dirty range; 12 = old-generation bytes after the collection.
+/// Word 0 of the ring is the running count; records start at word 16.
+let private gcPauseRing =
+    Js.Asm.Memory.StableAlloc.allocFixed 0x500120000000L ((GcPauseRecordCapacity + 1) * GcPauseRecordWords * 8)
+let gcPauseRingAddr = int64 gcPauseRing
+
+let gcPauseLogRecords () : int64[][] =
+    let count = Marshal.ReadInt64 gcPauseRing
+    let first = max 0L (count - int64 GcPauseRecordCapacity)
+    [| for n in first .. count - 1L ->
+        let at = gcPauseRing + nativeint (((n % int64 GcPauseRecordCapacity) + 1L) * int64 GcPauseRecordWords * 8L)
+        Array.init GcPauseRecordWords (fun w -> Marshal.ReadInt64(at + nativeint (w * 8))) |]
+
+let gcPauseLogWrite (path: string) =
+    use out = new System.IO.StreamWriter(path)
+    out.WriteLine "index\tt_roots_us\tt_copy_us\tt_weak_us\tt_ic_us\tt_cards_us\tt_tail_us\ttotal_us\tcpu_us\tfrom_used\tlive\tdirty_cards\told_used\tt_entry_ns"
+    let records = gcPauseLogRecords ()
+    let dropped = Marshal.ReadInt64 gcPauseRing - int64 records.Length
+    records |> Array.iteri (fun i r ->
+        let us (a: int) (b: int) = float (r.[b] - r.[a]) / 1000.0
+        out.WriteLine(
+            System.String.Join("\t",
+                [ string (dropped + int64 i)
+                  sprintf "%.1f" (us 0 1); sprintf "%.1f" (us 1 2); sprintf "%.1f" (us 2 3); sprintf "%.1f" (us 3 4)
+                  sprintf "%.1f" (us 4 5); sprintf "%.1f" (us 5 6); sprintf "%.1f" (us 0 6); sprintf "%.1f" (us 7 8)
+                  string r.[9]; string r.[10]; string r.[11]; string r.[12]; string r.[0] ])))
+
+do
+    match System.Environment.GetEnvironmentVariable "JS_GC_PAUSE_LOG" with
+    | null | "" -> ()
+    | path ->
+        Marshal.WriteInt64(builtinPerfBuf + nativeint (gcPauseLogFlagSlot * 8), 1L)
+        let file = path.Split(',').[0]
+        System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> try gcPauseLogWrite file with _ -> ())
 
 /// Bytes of allocation between forced collections; 0 when JS_GC_STRESS is off.
 let gcStressInterval () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcStressIntervalSlot * 8))
@@ -2421,6 +2472,9 @@ do
 /// Js.Compile.Compile, registered before the collector is compiled). Only called
 /// in the trap mode of JS_GC_POISON.
 let gc_protect_range (addr: int64) (len: int64) (prot: int64) : int64 = builtinStub "gc_protect_range"
+/// `clock_gettime(clockId)` in nanoseconds, issued from JIT code (hand-assembled next
+/// to gc_protect_range). Only called with JS_GC_PAUSE_LOG on.
+let gc_clock (clockId: int64) : int64 = builtinStub "gc_clock"
 /// The heap is exhausted: prints why and ends the process (a managed callback,
 /// Js.Compile.Compile.registerHeapExhaustedCallback). Never returns.
 ///   1 = the live data does not fit in a semispace (found during a collection)
@@ -2430,6 +2484,7 @@ let gc_protect_range (addr: int64) (len: int64) (prot: int64) : int64 = builtinS
 let gc_heap_exhausted (reason: int64) : int64 = builtinStub "gc_heap_exhausted"
 let registerGcCollectMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_protect_range @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_clock @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_heap_exhausted @>)
 
 let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
@@ -2544,8 +2599,22 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcPoisonAddr = builtinPerfAddr gcPoisonFlagSlot
     let gcExhaustedObjectAddr = builtinPerfAddr gcExhaustedObjectSlot
     let gcNoCollectAddr = builtinPerfAddr gcNoCollectDepthSlot
+    let gcPauseFlagAddr = builtinPerfAddr gcPauseLogFlagSlot
+    let gcPauseRingBase = gcPauseRingAddr
+    let gcPauseRecordBytes = int64 (GcPauseRecordWords * 8)
+    let gcPauseCapacity = int64 GcPauseRecordCapacity
     let quot = <@
         fun (_currentRbp: int64) (_currentRsp: int64) ->
+            // JS_GC_PAUSE_LOG: the record of this collection (0 = logging off).
+            let pauseRecord =
+                if load64i gcPauseFlagAddr <> 0L then
+                    let n = load64i gcPauseRingBase
+                    store64i gcPauseRingBase (n + 1L) |> ignore
+                    gcPauseRingBase + ((n % gcPauseCapacity) + 1L) * gcPauseRecordBytes
+                else 0L
+            if pauseRecord <> 0L then
+                store64i pauseRecord (gc_clock 1L) |> ignore
+                store64i (pauseRecord + 56L) (gc_clock 3L) |> ignore
             // Managed code that holds raw references is running (withNoCollection):
             // moving objects now would leave them stale. Report and stop.
             if load64i gcNoCollectAddr <> 0L then gc_heap_exhausted 5L |> ignore
@@ -2574,6 +2643,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 gc_protect_range unprotectFrom ((youngToEnd &&& ~~~4095L) - unprotectFrom) 3L |> ignore
             // The mutator's frontier in the space being evacuated (JS_GC_POISON).
             let fromSpaceUsedEnd = load64i freePtrAddr
+            if pauseRecord <> 0L then
+                store64i (pauseRecord + 72L) (fromSpaceUsedEnd - youngFromBase) |> ignore
+                store64i (pauseRecord + 88L) (if dirtyCardMin >= 0L && dirtyCardMax >= dirtyCardMin then dirtyCardMax + 1L - dirtyCardMin else 0L) |> ignore
             // Where the copies start. In trap mode at the first whole page of the
             // space: the protection covers whole pages only, and an object copied
             // into the partial first page would stay readable through a stale
@@ -2583,6 +2655,13 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             store64i (ctxAddr + youngFromBaseOffset) youngToBase |> ignore
             store64i (ctxAddr + youngToBaseOffset) youngFromBase |> ignore
             store64i (ctxAddr + allocEndOffset) youngToEnd |> ignore
+
+            // A builtin call stores the allocation-pointer register into the context,
+            // and during a collection that field is the copy frontier: keep it.
+            let rec pauseStamp (freePtrAddr: int64) (slotAddr: int64) =
+                let frontier = load64i freePtrAddr
+                store64i slotAddr (gc_clock 1L) |> ignore
+                store64i freePtrAddr frontier |> ignore
 
             let rec objectSizeAt (absPtr: int64) : int64 =
                 let header = int64 (load32i absPtr)
@@ -2985,6 +3064,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     descIdx <- descIdx + 1L
                 shapeIdx <- shapeIdx + 1L
 
+            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 8L)
             let mutable dirtyScanDone = false
             let mutable youngScanPtr = toSpaceStart
             let mutable oldScanPtr = oldAllocStart
@@ -3010,6 +3090,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             oldPtr <- objEnd
                     dirtyScanDone <- true
 
+            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 16L)
             // Thin-DOM weak wrapper table cleaner (no finalizer, no revive; see
             // docs/DOM-BATCHED-BOUNDARY-DESIGN.md §6). After evacuation settles,
             // walk the weak table: refs into from-space either forwarded (update
@@ -3053,6 +3134,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 store64i (entryAddr + 8L) cur |> ignore
                     dwi <- dwi + 1L
 
+            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 24L)
             let icDataBase = load64i (ctxAddr + icDataBaseOffset)
             let icSlotCount = load64i (ctxAddr + icSlotCountOffset)
             let mutable ici = 0L
@@ -3072,6 +3154,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 clearEntry (payload .*-> fun p -> p.Entry3)
                 ici <- ici + 1L
 
+            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 32L)
             // Only the dirty range: every write barrier that marks a card also widens
             // [DirtyCardMin, DirtyCardMax], so no card outside it is set. (Clearing the
             // whole table cost one store per 512 bytes of heap RESERVATION - two million
@@ -3085,6 +3168,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     clearCard <- clearCard + 1L
             store64i (ctxAddr + dirtyCardMinOffset) -1L |> ignore
             store64i (ctxAddr + dirtyCardMaxOffset) -1L |> ignore
+            if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 40L)
 
             let freePtr = load64i freePtrAddr
             // JS_GC_POISON: nothing may refer to the evacuated space any more.
@@ -3115,6 +3199,12 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             let stress = load64i gcStressAddr
             if stress > 0L && freePtr + stress - 1L < allocLimit then
                 store64i (ctxAddr + allocEndOffset) (freePtr + stress - 1L) |> ignore
+            if pauseRecord <> 0L then
+                store64i (pauseRecord + 80L) (freePtr - youngToBase) |> ignore
+                store64i (pauseRecord + 96L) (load64i oldAllocPtrAddr - oldGenBase) |> ignore
+                pauseStamp freePtrAddr (pauseRecord + 48L)
+                store64i (pauseRecord + 64L) (gc_clock 3L) |> ignore
+                store64i freePtrAddr freePtr |> ignore
             freePtr - youngToBase
     @>
     defineBuiltin "gc_collect_minor" quot.Raw

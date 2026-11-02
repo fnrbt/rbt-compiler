@@ -81,7 +81,16 @@ type Heap(size: int) =
     // Baseline YouTube bring-up still runs mostly collection-free. Use the
     // configured heap as two large semispaces instead of reserving old-gen
     // space that is not useful until GC promotion is fully hardened.
-    let youngSpaceSize = max 4096 (size / 2)
+    // JS_GC_PAUSE_LOG=<file>,young=<MB> (measurement only, docs/GC-RENDERING-MEASUREMENT.md):
+    // semispaces of that size, the rest of the heap is old generation, so the collector's
+    // dormant promotion path runs: every survivor moves to the old generation, which is
+    // never collected. Needs JS_SNAPSHOT_AUTO=0 (a snapshot holds the default layout).
+    let youngSpaceSize =
+        let pauseLog = Environment.GetEnvironmentVariable "JS_GC_PAUSE_LOG"
+        let marker = ",young="
+        let at = if String.IsNullOrEmpty pauseLog then -1 else pauseLog.IndexOf marker
+        if at >= 0 then min (size / 2) (int (pauseLog.Substring(at + marker.Length)) * 1024 * 1024)
+        else max 4096 (size / 2)
     let oldGenSize = size - (youngSpaceSize * 2)
 
     // Permanent space starts after both semispaces
