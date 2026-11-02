@@ -27,6 +27,13 @@ let private defineAll () =
     let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
     let objectProtoOffset = Js.Runtime.Context.ContextOffsets.ObjectProtoAddr
 
+    // System.Diagnostics.Stopwatch: the monotonic host clock, in milliseconds.
+    define "fsharp_clock_ms" <@ fun () -> Js.QuoteLang.HostClock.nowMs() @>
+
+    // The number of collections so far: an address-keyed table goes stale when it changes.
+    let gcCountAddr = Js.Runtime.Builtins.gcMinorCountAddr
+    define "fsharp_gc_count" <@ fun () -> load64i gcCountAddr @>
+
     // Allocate a compact F# array as an F# aggregate: [packed][root-mask][items...].
     // Length is Smi-encoded to match arr_alloc's ABI. Root arrays use the
     // all-root bitmap sentinel so arrays longer than 32 fields remain precise

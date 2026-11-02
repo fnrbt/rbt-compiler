@@ -358,6 +358,8 @@ do
         Marshal.WriteInt64(builtinPerfBuf + nativeint (i * 8), 0L)
 
 let private builtinPerfAddr (slot: int) = int64 (builtinPerfBuf + nativeint (slot * 8))
+/// The collection counter's address, for a pack that must notice that objects moved.
+let gcMinorCountAddr = builtinPerfAddr gcMinorCountSlot
 let private builtinPerfEnabledAddr = builtinPerfAddr builtinPerfEnabledSlot
 let private dynInsertShapeCountAddr = builtinPerfAddr dynInsertShapeCountSlot
 

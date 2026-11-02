@@ -16,4 +16,8 @@ let private referenceResult (rootArgs: int list) : PackBuiltinFacts =
 
 let facts : (string * PackBuiltinFacts) list =
     [ // String(char[]): argument 0 is the compact code-unit array, the result a string.
-      "fsharp_string_from_char_array", referenceResult [ 0 ] ]
+      "fsharp_string_from_char_array", referenceResult [ 0 ]
+      // The clock behind Stopwatch: no arguments, a raw integer.
+      "fsharp_clock_ms", { Domain = FSharpSemantics; RootArgs = []; Result = ResultIsNonRoot }
+      // The collection count, behind the identity table.
+      "fsharp_gc_count", { Domain = FSharpSemantics; RootArgs = []; Result = ResultIsNonRoot } ]
