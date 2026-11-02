@@ -6216,13 +6216,26 @@ let registerHeapExhaustedCallback (jit: JitCompiler) =
                     | 5L ->
                         sprintf "a collection was needed inside the no-collection scope '%s', where managed code holds JS references in locals (the nursery is too small for that scope)"
                             (Js.Runtime.Builtins.noCollectionScopeLabel ())
+                    | 7L -> "heap verifier: the walk of old space reached a word that is no object header"
+                    | 6L -> "heap verifier: an old object holds a reference into the evacuated nursery"
                     | _ -> "unknown reason"
                 eprintfn "FATAL: JS heap out of memory: %s (semispace %d MB, %d collections; JS_HEAP_SIZE_MB sets the heap size)"
                     why (heap.SpaceSize / (1024 * 1024)) (Js.Runtime.Builtins.gcMinorCount())
                 // Which object did not fit: its first words tell a large object from a
                 // header that was overwritten.
                 let obj = Js.Runtime.Builtins.gcExhaustedObject ()
-                if reason = 1L && obj <> 0L then
+                if reason = 6L then
+                    let slot, value = Js.Runtime.Builtins.gcVerifyFailure ()
+                    let hdr (a: int64) (i: int) = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint a + nativeint (i * 4))
+                    eprintfn "  object 0x%X header %08X %08X, slot +%d holds 0x%X"
+                        (obj - int64 heap.HeapBase) (hdr obj 0) (hdr obj 1) (slot - obj) value
+                if reason = 7L then
+                    let prev, size = Js.Runtime.Builtins.gcVerifyFailure ()
+                    let w (a: int64) (i: int) = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint a + nativeint (i * 4))
+                    if prev <> 0L then
+                        eprintfn "  previous object 0x%X, size %d: words %08X %08X %08X %08X %08X %08X"
+                            (prev - int64 heap.HeapBase) size (w prev 0) (w prev 1) (w prev 2) (w prev 3) (w prev 4) (w prev 5)
+                if (reason = 1L || reason = 6L || reason = 7L) && obj <> 0L then
                     let word (i: int) = System.Runtime.InteropServices.Marshal.ReadInt32(nativeint obj + nativeint (i * 4))
                     eprintfn "  object at heap offset 0x%X: words %08X %08X %08X %08X"
                         (obj - int64 heap.HeapBase) (word 0) (word 1) (word 2) (word 3)

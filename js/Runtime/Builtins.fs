@@ -238,7 +238,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 173
+let private builtinPerfSlotCount = 176
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -439,6 +439,24 @@ let setGcPoison (enabled: bool) : bool =
 /// a full heap, and the report says which one.
 let gcExhaustedObjectSlot = 170
 let gcExhaustedObject () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcExhaustedObjectSlot * 8))
+
+// Heap verifier: JS_GC_VERIFY=1 (slot 173).
+//
+// At the end of every collection the collector walks the old generation and checks
+// every reference an object holds: one that points into the space just evacuated was
+// not found (an old-to-young store without a write barrier). The report names the
+// object, the slot and the value (slots 174, 175), through gc_heap_exhausted 6, at the
+// collection that first sees it, not at the read that would have faulted later.
+let gcVerifyFlagSlot = 173
+let gcVerifySlotSlot = 174
+let gcVerifyValueSlot = 175
+do
+    match System.Environment.GetEnvironmentVariable "JS_GC_VERIFY" with
+    | "1" -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcVerifyFlagSlot * 8), 1L)
+    | _ -> ()
+let gcVerifyFailure () : int64 * int64 =
+    Marshal.ReadInt64(builtinPerfBuf + nativeint (gcVerifySlotSlot * 8)),
+    Marshal.ReadInt64(builtinPerfBuf + nativeint (gcVerifyValueSlot * 8))
 
 // Pause log: JS_GC_PAUSE_LOG=<file>[,young=<MB>] (slot 172, docs/GC-RENDERING-MEASUREMENT.md;
 // `young` is read in Heap.fs).
@@ -2605,6 +2623,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcStressAddr = builtinPerfAddr gcStressIntervalSlot
     let gcPoisonAddr = builtinPerfAddr gcPoisonFlagSlot
     let gcExhaustedObjectAddr = builtinPerfAddr gcExhaustedObjectSlot
+    let gcVerifyAddr = builtinPerfAddr gcVerifyFlagSlot
+    let gcVerifySlotAddr = builtinPerfAddr gcVerifySlotSlot
+    let gcVerifyValueAddr = builtinPerfAddr gcVerifyValueSlot
     let gcNoCollectAddr = builtinPerfAddr gcNoCollectDepthSlot
     let gcPauseFlagAddr = builtinPerfAddr gcPauseLogFlagSlot
     let gcPauseRingBase = gcPauseRingAddr
@@ -2787,24 +2808,37 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let newVal = forwardVal heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldVal
                 if newVal <> oldVal then store64i slotAddr newVal |> ignore
 
-            let rec scanObject (heapBase: int64) (youngFromBase: int64) (youngFromEnd: int64) (freePtrAddr: int64) (youngToEnd: int64) (oldAllocPtrAddr: int64) (oldGenEnd: int64) (scanPtr: int64) =
+            // Mode 0 updates a slot; mode 1 is the verifier: nothing may still point
+            // into the evacuated space.
+            let rec visitSlot (mode: int64) (objPtr: int64) (heapBase: int64) (youngFromBase: int64) (youngFromEnd: int64) (freePtrAddr: int64) (youngToEnd: int64) (oldAllocPtrAddr: int64) (oldGenEnd: int64) (slotAddr: int64) =
+                if mode = 0L then
+                    rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd slotAddr
+                else
+                    let v = int64 (load32i slotAddr)
+                    if v <> 0L && (v &&& 7L) = 0L && v + heapBase >= youngFromBase && v + heapBase < youngFromEnd then
+                        store64i gcExhaustedObjectAddr objPtr |> ignore
+                        store64i gcVerifySlotAddr slotAddr |> ignore
+                        store64i gcVerifyValueAddr v |> ignore
+                        gc_heap_exhausted 6L |> ignore
+
+            let rec scanObject (mode: int64) (heapBase: int64) (youngFromBase: int64) (youngFromEnd: int64) (freePtrAddr: int64) (youngToEnd: int64) (oldAllocPtrAddr: int64) (oldGenEnd: int64) (scanPtr: int64) =
                 let header = int64 (load32i scanPtr)
                 let tag = header &&& 0xFFL
                 let magic = (header >>> 8) &&& 0xFFL
                 let slotCount = (header >>> 16) &&& 0xFFFFL
                 if tag = forwardMarker then
-                    rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 4L)
+                    visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 4L)
                 elif tag = 6L then
-                    rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 12L)
+                    visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 12L)
                     let bcLen = int64 (load32i (scanPtr + 8L))
-                    rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + ((16L + bcLen + 7L) &&& ~~~7L))
+                    visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + ((16L + bcLen + 7L) &&& ~~~7L))
                 elif tag = 2L && magic = 0x43L then
                     // Baseline env object (BaselineV4.b4EnvHeaderBits): the parent env
                     // link at +4, then the captured-variable slots. slotCount counts
                     // the parent link plus the value slots.
                     let mutable envSlot = 0L
                     while envSlot < slotCount do
-                        rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 4L + envSlot * 4L)
+                        visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + 4L + envSlot * 4L)
                         envSlot <- envSlot + 1L
                 elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
                     let mutable startOff = 0L
@@ -2853,7 +2887,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         let mutable bit = 1L
                         while fieldIndex < fieldCount do
                             if scanAll || (rootMask &&& bit) <> 0L then
-                                rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + fsharpAggregateDataOff + fieldIndex * 4L)
+                                visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + fsharpAggregateDataOff + fieldIndex * 4L)
                             fieldIndex <- fieldIndex + 1L
                             bit <- bit <<< 1
                     elif tag = fsharpByteArrayTag then
@@ -2872,7 +2906,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         scanCount <- 4L
                     let mutable i = 0L
                     while i < scanCount do
-                        rewriteRoot32 heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + startOff + i * 4L)
+                        visitSlot mode scanPtr heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd (scanPtr + startOff + i * 4L)
                         i <- i + 1L
 
             let rec cardIndexFor (heapBase: int64) (absPtr: int64) : int64 =
@@ -3071,11 +3105,11 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             while (not dirtyScanDone) || youngScanPtr < load64i freePtrAddr || oldScanPtr < load64i oldAllocPtrAddr do
                 while youngScanPtr < load64i freePtrAddr do
                     let objSize = objectSizeAt youngScanPtr
-                    scanObject heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd youngScanPtr
+                    scanObject 0L heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd youngScanPtr
                     youngScanPtr <- youngScanPtr + objSize
                 while oldScanPtr < load64i oldAllocPtrAddr do
                     let objSize = objectSizeAt oldScanPtr
-                    scanObject heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldScanPtr
+                    scanObject 0L heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldScanPtr
                     oldScanPtr <- oldScanPtr + objSize
                 if not dirtyScanDone then
                     if dirtyCardMin >= 0L && dirtyCardMax >= dirtyCardMin then
@@ -3086,11 +3120,24 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                             let objSize = objectSizeAt oldPtr
                             let objEnd = oldPtr + objSize
                             if objSize > 0L && objEnd > dirtyAbsStart && objectTouchesDirtyCard heapBase cardTableBase oldPtr objSize then
-                                scanObject heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldPtr
+                                scanObject 0L heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd oldPtr
                             oldPtr <- objEnd
                     dirtyScanDone <- true
 
             if pauseRecord <> 0L then pauseStamp freePtrAddr (pauseRecord + 16L)
+            if load64i gcVerifyAddr <> 0L then
+                let mutable verifyPtr = oldGenBase
+                let mutable verifyPrev = 0L
+                while verifyPtr < load64i oldAllocPtrAddr do
+                    let objSize = objectSizeAt verifyPtr
+                    if not (isValidForwardableHeader (int64 (load32i verifyPtr))) || objSize <= 0L then
+                        store64i gcExhaustedObjectAddr verifyPtr |> ignore
+                        store64i gcVerifySlotAddr verifyPrev |> ignore
+                        store64i gcVerifyValueAddr (objectSizeAt verifyPrev) |> ignore
+                        gc_heap_exhausted 7L |> ignore
+                    scanObject 1L heapBase youngFromBase youngFromEnd freePtrAddr youngToEnd oldAllocPtrAddr oldGenEnd verifyPtr
+                    verifyPrev <- verifyPtr
+                    verifyPtr <- verifyPtr + objSize
             // Thin-DOM weak wrapper table cleaner (no finalizer, no revive; see
             // docs/DOM-BATCHED-BOUNDARY-DESIGN.md §6). After evacuation settles,
             // walk the weak table: refs into from-space either forwarded (update
