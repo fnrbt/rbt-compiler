@@ -135,7 +135,7 @@ type SafepointRootTable =
         | LetPrim(v, _, _, b)
         | LetAllocPtr(v, b)
         | LetJsNewArray(v, _, b)
-        | LetFSharpPackedAggregate(v, _, _, b)
+        | LetHeapRecord(v, _, _, b)
         | Call(v, _, _, b)
         | CallDirect(v, _, _, b)
         | CallIndirect(v, _, _, b)
@@ -556,53 +556,46 @@ let private smallArrayAllocSize (length: int) =
 let private smallArrayHeader (length: int) =
     int64 (0x4204L ||| (int64 length <<< 16))
 
-let fsharpAggregateTag = int Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateTag
-let fsharpByteArrayTag = int Js.QuoteLang.TypedPtr.Offsets.FSharpByteArrayTag
-let fsharpAggregateDataOffset = int Js.QuoteLang.TypedPtr.Offsets.FSharpAggregateData
+let heapRecordTag = int Js.QuoteLang.TypedPtr.Offsets.HeapRecordTag
+let heapBytesTag = int Js.QuoteLang.TypedPtr.Offsets.HeapBytesTag
+let heapRecordDataOffset = int Js.QuoteLang.TypedPtr.Offsets.HeapRecordData
 
-let private fsharpAggregateAllocSize (fieldCount: int) =
-    align8 (fsharpAggregateDataOffset + fieldCount * 4)
+let private heapRecordAllocSize (fieldCount: int) =
+    align8 (heapRecordDataOffset + fieldCount * 4)
 
-let private fsharpByteArrayAllocSize (byteCount: int) =
-    align8 (fsharpAggregateDataOffset + byteCount)
+let private heapBytesAllocSize (byteCount: int) =
+    align8 (heapRecordDataOffset + byteCount)
 
-let private fsharpAggregateHeader (fieldCount: int) =
+let private heapRecordHeader (fieldCount: int) =
     let gcSlotCount = fieldCount + 1
     if gcSlotCount >= smallArrayLengthSentinel then
-        failwithf "F# aggregate has too many fields for compact header: %d" fieldCount
-    int64 (fsharpAggregateTag ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16))
+        failwithf "heap record has too many fields for compact header: %d" fieldCount
+    int64 (heapRecordTag ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16))
 
-let private fsharpByteArrayHeader (byteCount: int) =
+let private heapBytesHeader (byteCount: int) =
     if byteCount >= smallArrayLengthSentinel then
-        failwithf "F# byte array has too many elements for compact header: %d" byteCount
-    int64 (fsharpByteArrayTag ||| (0x42 <<< 8) ||| (byteCount <<< 16))
+        failwithf "byte record has too many elements for compact header: %d" byteCount
+    int64 (heapBytesTag ||| (0x42 <<< 8) ||| (byteCount <<< 16))
 
-let private fsharpAggregateAllRootMask = 0xFFFFFFFFL
+let private heapRecordAllRootMask = 0xFFFFFFFFL
 
-let private fsharpAggregateRootMask (ctorName: string) (fieldCount: int) =
-    let marker = ":gc="
-    let markerIndex = ctorName.LastIndexOf(marker, System.StringComparison.Ordinal)
-    if markerIndex >= 0 then
-        let text = ctorName.Substring(markerIndex + marker.Length)
-        match System.UInt32.TryParse(text, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) with
-        | true, mask -> int64 mask
-        | false, _ -> fsharpAggregateAllRootMask
-    elif fieldCount >= 32 then
-        fsharpAggregateAllRootMask
-    else
-        (1L <<< fieldCount) - 1L
+let private heapRecordRootMask (record: HeapRecord) (fieldCount: int) =
+    match record.RootMask with
+    | Some mask -> mask
+    | None when fieldCount >= 32 -> heapRecordAllRootMask
+    | None -> (1L <<< fieldCount) - 1L
 
-/// Which constructor operands of a packed aggregate are JS values / references: the
+/// Which constructor operands of a heap record are JS values / references: the
 /// fields the collector traces (the constructor's root mask). The others are raw
 /// slots - an int, a char, half a float - and an operand stored there is not a JS
 /// value: it must not become a GC root because of the store. `raise (ParseFailure(i,
 /// "five"))` made the loop counter `i` a root of the whole function, and the first
 /// collection that found i = 56 "forwarded" it (heap offset 56 is an object).
-let private fsharpAggregateOperandRoots (ctorName: string) (operandCount: int) : bool array =
-    if LowIR.isFSharpByteArrayConstructorName ctorName then Array.create operandCount false
+let private heapRecordOperandRoots (record: HeapRecord) (operandCount: int) : bool array =
+    if record.Kind = BuiltinMetadata.RecordBytes then Array.create operandCount false
     else
-        let mask = fsharpAggregateRootMask ctorName operandCount
-        Array.init operandCount (fun i -> mask = fsharpAggregateAllRootMask || i >= 32 || ((mask >>> i) &&& 1L) <> 0L)
+        let mask = heapRecordRootMask record operandCount
+        Array.init operandCount (fun i -> mask = heapRecordAllRootMask || i >= 32 || ((mask >>> i) &&& 1L) <> 0L)
 
 let private directCompareBranchEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_DIRECT_COMPARE_BRANCH") with
@@ -628,9 +621,6 @@ let private directCallRegisterArgsEnabled () =
     match System.Environment.GetEnvironmentVariable("JS_CODEGEN_DIRECT_CALL_REG_ARGS") with
     | "0" | "false" | "FALSE" -> false
     | _ -> true
-
-let private isFSharpAggregateAllocationConstructor name =
-    isFSharpAggregateAllocationConstructorName name
 
 let resetTypeErrorDiagnostics () =
     clearTypeErrorDiagRecord ()
@@ -1557,7 +1547,7 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
         | LetJsArgCount(v, body)
         | LetJsArgsBase(v, body)
         | LetJsNewArray(v, _, body)
-        | LetFSharpPackedAggregate(v, _, _, body)
+        | LetHeapRecord(v, _, _, body)
         | LetICGet(v, _, _, _, body)
         | Call(v, _, _, body)
         | CallIndirect(v, _, _, body)
@@ -1596,7 +1586,7 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
             | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetPtrAdd(_, _, _, b)
             | LetHeapLoad(_, _, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetJsArgCount(_, b)
             | LetJsArgsBase(_, b)
-            | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
+            | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
             | LetICGet(_, _, _, _, b) | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
             | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
             | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b)
@@ -1639,8 +1629,8 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
     let primitiveRootArgMask (prim: Primop) (argCount: int) =
         let none () = Array.create argCount false
         match prim with
-        | LowBuiltin name when LowIR.isFSharpAggregateAllocationConstructorName name ->
-            fsharpAggregateOperandRoots name argCount
+        | LowBuiltin name when isHeapRecordConstructorName name ->
+            heapRecordOperandRoots (heapRecord name) argCount
         | LowBuiltin name ->
             let mask = BuiltinMetadata.builtinRootArgMask name argCount
             match externalBuiltinParamRoots.TryGetValue name with
@@ -1778,8 +1768,8 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
                 let argsChanged = markAtomsRoot elems
                 let changed = assign v true
                 scan body || changed || argsChanged
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
-                let argsChanged = markAtomsRequiredByMask (fsharpAggregateOperandRoots ctorName elems.Length) elems
+            | LetHeapRecord(v, record, elems, body) ->
+                let argsChanged = markAtomsRequiredByMask (heapRecordOperandRoots record elems.Length) elems
                 let changed = assign v true
                 scan body || changed || argsChanged
             | Call(v, name, args, body) ->
@@ -2033,7 +2023,7 @@ let rec private mutatesExceptionChain expr =
     | JsCallIndirect(_, _, _, _, body)
     | Label(_, body)
     | LetJsNewArray(_, _, body)
-    | LetFSharpPackedAggregate(_, _, _, body) ->
+    | LetHeapRecord(_, _, _, body) ->
         mutatesExceptionChain body
     | CaseJsBool(_, thn, els)
     | CaseRawBool(_, thn, els)
@@ -2079,7 +2069,7 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
     | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
     | LetAllocPtr(_, b) | SetAllocPtr(_, b)
     | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-    | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
+    | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
     | LetICGet(_, _, _, _, b)
     | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
     | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
@@ -2113,7 +2103,7 @@ let private exprReadsJsArgsArea (expr: Expr) : bool =
         | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
         | LetAllocPtr(_, b) | SetAllocPtr(_, b)
         | LetJsArgCount(_, b)
-        | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
+        | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
         | LetICGet(_, _, _, _, b)
         | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
         | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
@@ -2153,7 +2143,7 @@ let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
         | Label(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             work.Push body
         | PushCatch(handlerLabel, body) ->
             add handlerLabel
@@ -2279,7 +2269,7 @@ let rec private freeVRegsWithLabelsCached
                 Set.union (atomUses ctxAddr) (atomUses value)
             | LetJsNewArray(v, elems, b) ->
                 Set.union (atomsUse elems) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | LetFSharpPackedAggregate(v, _, elems, b) ->
+            | LetHeapRecord(v, _, elems, b) ->
                 Set.union (atomsUse elems) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
         cache.[expr] <- live
         live
@@ -2356,7 +2346,7 @@ let rec private freeVRegsCached (ctx: AllocCtx) (expr: Expr) : Set<VReg> =
             | ThrowWithUnwind(ctxAddr, value) ->
                 Set.union (atomUses ctxAddr) (atomUses value)
             | LetJsNewArray(v, elems, b)
-            | LetFSharpPackedAggregate(v, _, elems, b) ->
+            | LetHeapRecord(v, _, elems, b) ->
                 Set.union (atomsUse elems) (Set.remove v (freeVRegsCached ctx b))
         ctx.FreeVRegsCache.[expr] <- live
         live
@@ -2392,7 +2382,7 @@ let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
             | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
             | LetAllocPtr(_, b) | SetAllocPtr(_, b)
             | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-            | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
+            | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
             | LetICGet(_, _, _, _, b)
             | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
             | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
@@ -3293,7 +3283,7 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
             | LetJsArgCount(v, body)
             | LetJsArgsBase(v, body)
             | LetJsNewArray(v, _, body)
-            | LetFSharpPackedAggregate(v, _, _, body)
+            | LetHeapRecord(v, _, _, body)
             | LetICGet(v, _, _, _, body)
             | Call(v, _, _, body)
             | CallIndirect(v, _, _, body)
@@ -3379,7 +3369,7 @@ let private computeSafepointRoots
             | PushCatch(_, b)
             | PopCatch(b)
             | LetJsNewArray(_, _, b)
-            | LetFSharpPackedAggregate(_, _, _, b) ->
+            | LetHeapRecord(_, _, _, b) ->
                 work.Push(VisitSafepoint b)
             | CaseJsBool(_, thn, els)
             | CaseRawBool(_, thn, els) ->
@@ -3545,7 +3535,7 @@ let private computeSafepointRoots
                     | Some roots -> roots :: safepoints
                     | None -> safepoints
                 results.Push(free, safepoints)
-            | LetFSharpPackedAggregate(v, _, elems, _) ->
+            | LetHeapRecord(v, _, elems, _) ->
                 let (bodyFree, safepoints) = popResult ()
                 let free = Set.union (atomsUse elems) (Set.remove v bodyFree)
                 let safepoints =
@@ -3567,12 +3557,12 @@ let private computeAllocSafepointRootsWithLabelLiveIns labelLiveIns (expr: Expr)
                 Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetAllocPtr(v, _) -> Some (Set.remove v bodyFree |> Set.toArray)
             | LetPrim(v, LowBuiltin name, args, _)
-                when isFSharpAggregateAllocationConstructor name ->
+                when isHeapRecordConstructorName name ->
                 Some (Set.union (atomsUse args) (Set.remove v bodyFree) |> Set.toArray)
             | LetJsNewArray(v, elems, _)
                 when elems.Length < smallArrayLengthSentinel ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
-            | LetFSharpPackedAggregate(v, _, elems, _) ->
+            | LetHeapRecord(v, _, elems, _) ->
                 Some (Set.union (atomsUse elems) (Set.remove v bodyFree) |> Set.toArray)
             | _ -> None)
         labelLiveIns
@@ -3762,8 +3752,8 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
             | LowBuiltin "HeapBase" -> heapBase.Add v |> ignore
             | LowBuiltin ("AllocBytes" | "AllocPtrSet" | "MemCopy" | "AllocPtr" | "gc_addr_to_ref" | "heap_ref_from_abs_ptr") -> ()
             | LowBuiltin "gc_ref_to_addr" -> (match args with r :: _ -> mark r | [] -> ())
-            | LowBuiltin name when LowIR.isFSharpAggregateAllocationConstructorName name ->
-                let roots = fsharpAggregateOperandRoots name args.Length
+            | LowBuiltin name when isHeapRecordConstructorName name ->
+                let roots = heapRecordOperandRoots (heapRecord name) args.Length
                 args |> List.iteri (fun i a -> if roots.[i] then mark a)
             | _ -> markAll args
             work.Push b
@@ -3783,9 +3773,9 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
         | JsCall(v, _, t, args, b) -> defined.Add v |> ignore; mark t; markAll args; work.Push b
         | JsCallIndirect(v, addr, t, args, b) -> defined.Add v |> ignore; mark addr; mark t; markAll args; work.Push b
         | LetJsNewArray(v, elems, b) -> defined.Add v |> ignore; markAll elems; work.Push b
-        | LetFSharpPackedAggregate(v, ctorName, elems, b) ->
+        | LetHeapRecord(v, record, elems, b) ->
             defined.Add v |> ignore
-            let roots = fsharpAggregateOperandRoots ctorName elems.Length
+            let roots = heapRecordOperandRoots record elems.Length
             elems |> List.iteri (fun i a -> if roots.[i] then mark a)
             work.Push b
         | Label(_, b) | PushCatch(_, b) | PopCatch b -> work.Push b
@@ -3978,7 +3968,7 @@ let private analyseRawHeapAddresses (paramClasses: AddrClass option array) (expr
             work.Push b
         | LetICGet(v, _, _, _, b)
         | LetFuncAddr(v, _, b) | LetJsArgCount(v, b) | LetJsArgsBase(v, b)
-        | LetJsNewArray(v, _, b) | LetFSharpPackedAggregate(v, _, _, b)
+        | LetJsNewArray(v, _, b) | LetHeapRecord(v, _, _, b)
         | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b)
         | JsCall(v, _, _, _, b) | JsCallIndirect(v, _, _, _, b) -> countPlain v; work.Push b
         | Label(_, b) | SetAllocPtr(_, b) | Store(_, _, _, b)
@@ -4246,12 +4236,12 @@ let private safepointOfNode (builtins: BuiltinRegistry) (functionMaySafepoints: 
     | LetPrim(v, prim, args, _) ->
         match normalizeSemanticPrimop prim with
         | LowBuiltin ("AllocPtr" | "AllocBytes" as name) -> Some (v, name)
-        | LowBuiltin name when isFSharpAggregateAllocationConstructor name || lowBuiltinEmitsCallSafepoint builtins name args ->
+        | LowBuiltin name when isHeapRecordConstructorName name || lowBuiltinEmitsCallSafepoint builtins name args ->
             Some (v, "call " + name)
         | LowJsOp op -> Some (v, sprintf "jsop %A" op)
         | _ -> None
     | LetAllocPtr(v, _) -> Some (v, "AllocPtr")
-    | LetJsNewArray(v, _, _) | LetFSharpPackedAggregate(v, _, _, _) -> Some (v, "new-array")
+    | LetJsNewArray(v, _, _) | LetHeapRecord(v, _, _, _) -> Some (v, "new-array")
     | Call(v, name, _, _) ->
         if Map.tryFind name functionMaySafepoints |> Option.defaultValue true then Some (v, "call-fn " + name) else None
     | CallDirect(v, _, _, _) -> Some (v, "call-direct")
@@ -4458,7 +4448,7 @@ let private rematerializeAddressesInBody
                     | PushCatch(h, b) -> linear node b (fun b' -> PushCatch(h, b'))
                     | PopCatch b -> linear node b (fun b' -> PopCatch b')
                     | LetJsNewArray(v, elems, b) -> linear node b (fun b' -> LetJsNewArray(v, elems, b'))
-                    | LetFSharpPackedAggregate(v, c, elems, b) -> linear node b (fun b' -> LetFSharpPackedAggregate(v, c, elems, b'))
+                    | LetHeapRecord(v, c, elems, b) -> linear node b (fun b' -> LetHeapRecord(v, c, elems, b'))
                     | CaseJsBool(c, t, e) ->
                         let t' = rewrite t
                         frames.Push(fun e' -> CaseJsBool(c, t', e'))
@@ -4638,7 +4628,7 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
             // safepoint was an Arr.create / Str.create was called without a root frame.
             || name = "AllocBytes"
             || lowBuiltinEmitsCallSafepoint builtins name args
-            || isFSharpAggregateAllocationConstructor name
+            || isHeapRecordConstructorName name
             || (match tryPackInlineBuiltin name with Some entry -> entry.Allocates | None -> false)
             || exprMaySafepoint known body
         | LetPrim(_, _, _, body) ->
@@ -4649,7 +4639,7 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
             true
         | LetJsNewArray _ ->
             true
-        | LetFSharpPackedAggregate _ ->
+        | LetHeapRecord _ ->
             true
         | Call(_, name, _, body)
         | JsCall(_, name, _, _, body) ->
@@ -4721,7 +4711,7 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
     | LetJsArgCount(v, b) -> LetJsArgCount(v, ensurePopCatchOnNormalExit localLabels b)
     | LetJsArgsBase(v, b) -> LetJsArgsBase(v, ensurePopCatchOnNormalExit localLabels b)
     | LetJsNewArray(v, elems, b) -> LetJsNewArray(v, elems, ensurePopCatchOnNormalExit localLabels b)
-    | LetFSharpPackedAggregate(v, ctorName, elems, b) -> LetFSharpPackedAggregate(v, ctorName, elems, ensurePopCatchOnNormalExit localLabels b)
+    | LetHeapRecord(v, record, elems, b) -> LetHeapRecord(v, record, elems, ensurePopCatchOnNormalExit localLabels b)
     | LetICGet(v, o, h, d, b) -> LetICGet(v, o, h, d, ensurePopCatchOnNormalExit localLabels b)
     | Call(v, f, args, b) -> Call(v, f, args, ensurePopCatchOnNormalExit localLabels b)
     | CallIndirect(v, addr, args, b) -> CallIndirect(v, addr, args, ensurePopCatchOnNormalExit localLabels b)
@@ -7853,8 +7843,8 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             advance body [atom]
         | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
             current <- LetAllocPtr(vr, body)
-        | LetPrim(vr, LowBuiltin name, args, body) when isFSharpAggregateAllocationConstructor name ->
-            current <- LetFSharpPackedAggregate(vr, name, args, body)
+        | LetPrim(vr, LowBuiltin name, args, body) when isHeapRecordConstructorName name ->
+            current <- LetHeapRecord(vr, heapRecord name, args, body)
         | LetPrim(vr, primop, args, CaseJsBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
             let body = CaseJsBool(Vreg condVr, thn, els)
@@ -8209,16 +8199,16 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         Instr(movMemDisp32Reg32 Reg.RAX (elementBase + i * 4) Reg.RCX)
                     ])
             advance body elems
-        | LetFSharpPackedAggregate(vr, ctorName, elems, body) ->
+        | LetHeapRecord(vr, record, elems, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
-            if isFSharpByteArrayConstructorName ctorName then
-                let allocationBytes = fsharpByteArrayAllocSize elems.Length
+            if record.Kind = BuiltinMetadata.RecordBytes then
+                let allocationBytes = heapBytesAllocSize elems.Length
                 let callerSaved = callerSavedRegsForAllocation ctx vr elems body
                 acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
                 acc.Add(seqList [
                     Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpByteArrayHeader elems.Length))
+                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (heapBytesHeader elems.Length))
                     storeImm32ToMemOffsetBest Reg.RDX 4 0
                 ])
                 for i = 0 to elems.Length - 1 do
@@ -8226,7 +8216,7 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                         loadAtomTo ctx elems.[i] Reg.RCX
                         Instr(andImmBest Reg.RCX 0xFF)
                         Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                        Instr(X64.addImmBest Reg.RAX (fsharpAggregateDataOffset + i))
+                        Instr(X64.addImmBest Reg.RAX (heapRecordDataOffset + i))
                         Instr(movMemReg8 Reg.RAX Reg.RCX)
                     ])
                 acc.Add(seqList [
@@ -8237,19 +8227,19 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
                     storeTo ctx loc
                 ])
             else
-                let allocationBytes = fsharpAggregateAllocSize elems.Length
-                let rootMask = fsharpAggregateRootMask ctorName elems.Length
+                let allocationBytes = heapRecordAllocSize elems.Length
+                let rootMask = heapRecordRootMask record elems.Length
                 let callerSaved = callerSavedRegsForAllocation ctx vr elems body
                 acc.Add(structuredGcCheckForAllocation ctx callerSaved allocationBytes)
                 acc.Add(seqList [
                     Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpAggregateHeader elems.Length))
+                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (heapRecordHeader elems.Length))
                     storeImm32ToMemOffsetBest Reg.RDX 4 (int32 rootMask)
                 ])
                 for i = 0 to elems.Length - 1 do
                     acc.Add(seqList [
                         loadAtomTo ctx elems.[i] Reg.RCX
-                        Instr(movMemDisp32Reg32 Reg.RDX (fsharpAggregateDataOffset + i * 4) Reg.RCX)
+                        Instr(movMemDisp32Reg32 Reg.RDX (heapRecordDataOffset + i * 4) Reg.RCX)
                     ])
                 acc.Add(seqList [
                     Instr(X64.addImmBest allocPtrReg allocationBytes)
@@ -9296,7 +9286,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
                 | LetAllocPtr(_, b) | SetAllocPtr(_, b)
                 | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-                | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
+                | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
                 | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
                 | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
                 | PushCatch(_, b) | PopCatch(b) ->
@@ -9506,7 +9496,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                     | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
                     | LetAllocPtr(_, b) | SetAllocPtr(_, b)
                     | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-                    | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
+                    | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
                     | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
                     | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
                     | PushCatch(_, b) | PopCatch(b) | Label(_, b) ->
@@ -10012,8 +10002,8 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             advance body [atom]
         | LetPrim(vr, LowBuiltin("AllocPtr"), [], body) ->
             current <- LetAllocPtr(vr, body)
-        | LetPrim(vr, LowBuiltin name, args, body) when isFSharpAggregateAllocationConstructor name ->
-            current <- LetFSharpPackedAggregate(vr, name, args, body)
+        | LetPrim(vr, LowBuiltin name, args, body) when isHeapRecordConstructorName name ->
+            current <- LetHeapRecord(vr, heapRecord name, args, body)
         | LetPrim(vr, primop, args, CaseJsBool(Vreg condVr, thn, els))
             when condVr = vr && canBranchOnFreshPrimResult ctx vr thn els ->
             let body = CaseJsBool(Vreg condVr, thn, els)
@@ -10329,16 +10319,16 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                         Instr(movMemDisp32Reg32 Reg.RAX (elementBase + i * 4) Reg.RCX)
                     ])
             advance body elems
-        | LetFSharpPackedAggregate(vr, ctorName, elems, body) ->
+        | LetHeapRecord(vr, record, elems, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
-            if isFSharpByteArrayConstructorName ctorName then
-                let allocationBytes = fsharpByteArrayAllocSize elems.Length
+            if record.Kind = BuiltinMetadata.RecordBytes then
+                let allocationBytes = heapBytesAllocSize elems.Length
                 let callerSaved = callerSavedRegsForAllocation ctx vr elems body
                 block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
                 block <- jitFlattenS cfg block (seqList [
                     Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpByteArrayHeader elems.Length))
+                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (heapBytesHeader elems.Length))
                     storeImm32ToMemOffsetBest Reg.RDX 4 0
                 ])
                 for i = 0 to elems.Length - 1 do
@@ -10346,7 +10336,7 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                         loadAtomTo ctx elems.[i] Reg.RCX
                         Instr(andImmBest Reg.RCX 0xFF)
                         Instr(X64.movRegReg Reg.RAX Reg.RDX)
-                        Instr(X64.addImmBest Reg.RAX (fsharpAggregateDataOffset + i))
+                        Instr(X64.addImmBest Reg.RAX (heapRecordDataOffset + i))
                         Instr(movMemReg8 Reg.RAX Reg.RCX)
                     ])
                 block <- jitFlattenS cfg block (seqList [
@@ -10357,19 +10347,19 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
                     storeTo ctx loc
                 ])
             else
-                let allocationBytes = fsharpAggregateAllocSize elems.Length
-                let rootMask = fsharpAggregateRootMask ctorName elems.Length
+                let allocationBytes = heapRecordAllocSize elems.Length
+                let rootMask = heapRecordRootMask record elems.Length
                 let callerSaved = callerSavedRegsForAllocation ctx vr elems body
                 block <- jitGcCheckForAllocation ctx cfg block callerSaved allocationBytes
                 block <- jitFlattenS cfg block (seqList [
                     Instr(X64.movRegReg Reg.RDX allocPtrReg)
-                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (fsharpAggregateHeader elems.Length))
+                    storeImm32ToMemOffsetBest Reg.RDX 0 (int32 (heapRecordHeader elems.Length))
                     storeImm32ToMemOffsetBest Reg.RDX 4 (int32 rootMask)
                 ])
                 for i = 0 to elems.Length - 1 do
                     block <- jitFlattenS cfg block (seqList [
                         loadAtomTo ctx elems.[i] Reg.RCX
-                        Instr(movMemDisp32Reg32 Reg.RDX (fsharpAggregateDataOffset + i * 4) Reg.RCX)
+                        Instr(movMemDisp32Reg32 Reg.RDX (heapRecordDataOffset + i * 4) Reg.RCX)
                     ])
                 block <- jitFlattenS cfg block (seqList [
                     Instr(X64.addImmBest allocPtrReg allocationBytes)

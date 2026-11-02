@@ -165,6 +165,27 @@ let private tryPackBuiltinFacts (name: string) =
     | true, fact -> Some fact
     | false, _ -> None
 
+/// How a heap record holds its operands: in traced-or-raw 32-bit slots (the root mask says which), or as raw bytes.
+/// The two forms have their own heap tag; the collector knows both.
+type HeapRecordKind =
+    | RecordSlots
+    | RecordBytes
+
+/// What a pack says about a constructor that allocates a heap record.
+type PackHeapRecord = {
+    Domain: SemanticDomain
+    Kind: HeapRecordKind
+}
+
+let mutable private packHeapRecords : string -> PackHeapRecord option = fun _ -> None
+
+/// Replace the installed recognizer of heap-record constructors. Called by Js.IR.Backend.install.
+let setPackHeapRecords (recognize: string -> PackHeapRecord option) =
+    packHeapRecords <- recognize
+
+/// The heap record this constructor name allocates, if it is one.
+let tryHeapRecordConstructor (name: string) = packHeapRecords name
+
 let private hasPrefix (prefix: string) (value: string) =
     value.StartsWith(prefix, StringComparison.Ordinal)
 
@@ -737,16 +758,6 @@ let private knownNonRootDomResultBuiltinNames =
         "dom_weak_set"
     ]
 
-let isFSharpPackedAggregateConstructorName (name: string) =
-    name = "fsharp_array_new"
-    || hasPrefix "fsharp_array_new:" name
-    || name = "fsharp_tuple_new"
-    || hasPrefix "fsharp_tuple_new:" name
-    || name = "fsharp_list_cons"
-    || hasPrefix "fsharp_list_cons:" name
-    || hasPrefix "fsharp_record_new:" name
-    || hasPrefix "fsharp_union_new:" name
-
 let tryFreshAggregateProjectionShape =
     function
     | "fsharp_list_head" -> Some(FixedSlotProjection 0L)
@@ -773,17 +784,6 @@ let isFreshAggregateLengthReadBuiltinName =
     | "arr_len_smi"
     | "fsharp_array_len_smi" -> true
     | _ -> false
-
-let isFSharpLinearAggregateConstructorName (name: string) =
-    isFSharpPackedAggregateConstructorName name
-    || name = "fsharp_resize_array_new"
-
-let isFSharpByteArrayConstructorName (name: string) =
-    name = "fsharp_byte_array_new"
-
-let isFSharpAggregateAllocationConstructorName (name: string) =
-    isFSharpPackedAggregateConstructorName name
-    || isFSharpByteArrayConstructorName name
 
 let tryFSharpCharPredicateBuiltinName =
     function
@@ -1634,8 +1634,7 @@ let semanticDomain (name: string) =
     match name with
     | _ when packBuiltinFacts.Count > 0 && packBuiltinFacts.ContainsKey name -> packBuiltinFacts.[name].Domain
     | _ when Set.contains name knownFSharpBuiltinNames -> FSharpSemantics
-    | _ when isFSharpPackedAggregateConstructorName name -> FSharpSemantics
-    | _ when isFSharpByteArrayConstructorName name -> FSharpSemantics
+    | _ when (tryHeapRecordConstructor name).IsSome -> (tryHeapRecordConstructor name).Value.Domain
     | "NewArray"
     | "ArrayGet"
     | "ArraySet"

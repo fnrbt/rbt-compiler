@@ -44,7 +44,7 @@ let private shouldTraceLinearFSharpAggregateOptimize () =
     | _ -> false
 
 let private isFSharpAggregateConstructorName name =
-    BuiltinMetadata.isFSharpLinearAggregateConstructorName name
+    HeapRecords.isLinearAggregateConstructorName name
 
 let private isFSharpAggregateConstructorPrim prim =
     match lprimBuiltinName prim with

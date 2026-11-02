@@ -27,6 +27,8 @@ type LanguagePack = {
     /// BuiltinMetadata would otherwise have to name: semantic domain, which
     /// arguments are heap references, whether the result is one.
     BuiltinFacts: (string * BuiltinMetadata.PackBuiltinFacts) list
+    /// The builtin names that allocate a heap record, and of which kind.
+    HeapRecords: string -> BuiltinMetadata.PackHeapRecord option
     /// Inline code generators (and the codegen facts that go with them) for the
     /// pack's builtins. LowCodeGen has no name-keyed arm for any of them.
     InlineBuiltins: LowCodeGen.InlineBuiltin list
@@ -50,6 +52,7 @@ let generic : LanguagePack =
     { Name = "generic"
       SourceInputs = []
       BuiltinFacts = []
+      HeapRecords = fun _ -> None
       InlineBuiltins = []
       RawBoxValues = None
       LinearPasses = []
@@ -66,6 +69,7 @@ let current () : LanguagePack = installed
 let install (pack: LanguagePack) : unit =
     installed <- pack
     BuiltinMetadata.setPackBuiltinFacts pack.BuiltinFacts
+    BuiltinMetadata.setPackHeapRecords pack.HeapRecords
     LowCodeGen.setPackInlineBuiltins pack.InlineBuiltins
     ClosureConvert.packRawBoxValueHook <- pack.RawBoxValues
     Linearity.packProgramPasses <- pack.LinearPasses

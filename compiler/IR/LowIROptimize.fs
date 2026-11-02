@@ -114,7 +114,7 @@ let mutable packPassesAfterCse : FunctionPass list = []
 /// only act on pack-specific IR, and are switched on by the pack that emits it.
 type PackRules = {
     /// Forward fields / lengths / proven-in-range reads of a fresh packed
-    /// aggregate (LetFSharpPackedAggregate) to its constructor operands.
+    /// aggregate (LetHeapRecord) to its constructor operands.
     ForwardPackedAggregateFields: bool
 }
 
@@ -165,7 +165,7 @@ let rec private exprBindsVReg target expr =
     | JsCall(v, _, _, _, body)
     | JsCallIndirect(v, _, _, _, body)
     | LetJsNewArray(v, _, body)
-    | LetFSharpPackedAggregate(v, _, _, body) ->
+    | LetHeapRecord(v, _, _, body) ->
         v = target || exprBindsVReg target body
     | Store(_, _, _, body)
     | HeapStore(_, _, _, _, body)
@@ -280,9 +280,9 @@ let private substituteVReg target replacement expr =
         | LetJsNewArray(v, elems, body) ->
             let elems' = elems |> List.map (replaceAtom target replacement)
             if v = target then LetJsNewArray(v, elems', body) else LetJsNewArray(v, elems', go body)
-        | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
+        | LetHeapRecord(v, record, elems, body) ->
             let elems' = elems |> List.map (replaceAtom target replacement)
-            if v = target then LetFSharpPackedAggregate(v, ctorName, elems', body) else LetFSharpPackedAggregate(v, ctorName, elems', go body)
+            if v = target then LetHeapRecord(v, record, elems', body) else LetHeapRecord(v, record, elems', go body)
     go expr
 
 let private purePrimitiveCanDrop = function
@@ -412,7 +412,7 @@ let rec private exprPreservesLocalFacts =
     | JsCall _
     | JsCallIndirect _
     | LetJsNewArray _
-    | LetFSharpPackedAggregate _
+    | LetHeapRecord _
     | Loop _
     | Throw _
     | PushCatchFrame _
@@ -708,7 +708,7 @@ let private inferMultiLabelParamRanges blocks =
         | JsCall _
         | JsCallIndirect _
         | LetJsNewArray _
-        | LetFSharpPackedAggregate _
+        | LetHeapRecord _
         | Loop _
         | Return _
         | ThrowWithUnwind _ ->
@@ -771,32 +771,9 @@ let private fsharpAggregateFieldForwardEnabled () =
     packRules.ForwardPackedAggregateFields
     && System.Environment.GetEnvironmentVariable("JS_LOWIR_OPT_FSHARP_AGG_FIELD_FORWARD") <> "0"
 
-let private fsharpAggregateRootMask (ctorName: string) =
-    let marker = ":gc="
-    let idx = ctorName.LastIndexOf(marker, System.StringComparison.Ordinal)
-    if idx < 0 then
-        None
-    else
-        let raw = ctorName.Substring(idx + marker.Length)
-        let mutable mask = 0L
-        let parsed =
-            System.Int64.TryParse(
-                raw,
-                System.Globalization.NumberStyles.HexNumber,
-                System.Globalization.CultureInfo.InvariantCulture,
-                &mask)
-        if parsed then
-            Some mask
-        else
-            None
-
-let private canRemoveDeadFSharpAggregate (ctorName: string) =
-    if isFSharpByteArrayConstructorName ctorName then
-        true
-    else
-        match fsharpAggregateRootMask ctorName with
-        | Some 0L -> true
-        | _ -> false
+/// A record no collector-visible slot depends on can go when nothing reads it.
+let private canRemoveDeadHeapRecord (record: HeapRecord) =
+    record.Kind = BuiltinMetadata.RecordBytes || record.RootMask = Some 0L
 
 let private atomMentionsVReg target = function
     | Lit _ -> false
@@ -961,7 +938,7 @@ let rec smiFoldExprUsesVReg target expr =
         atomUsesTarget ctxAddr || atomUsesTarget value
     | LetJsNewArray(v, elems, body) ->
         atomsUseTarget elems || (v <> target && smiFoldExprUsesVReg target body)
-    | LetFSharpPackedAggregate(v, _, elems, body) ->
+    | LetHeapRecord(v, _, elems, body) ->
         atomsUseTarget elems || (v <> target && smiFoldExprUsesVReg target body)
 
 let private copyAliases (aliases: System.Collections.Generic.Dictionary<VReg, Atom>) =
@@ -1411,15 +1388,13 @@ let private cseExpr expr =
                 frames.Add(fun b -> LetJsNewArray(v, elems', b))
                 current <- body
 
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
+            | LetHeapRecord(v, record, elems, body) ->
                 let elems' = substList elems
                 clearEffectFacts()
                 bind v
-                if forwardFSharpAggregateFields
-                   && (isFSharpPackedAggregateConstructorName ctorName
-                       || isFSharpByteArrayConstructorName ctorName) then
+                if forwardFSharpAggregateFields then
                     aggregateFields.[v] <- elems' |> List.toArray
-                frames.Add(fun b -> LetFSharpPackedAggregate(v, ctorName, elems', b))
+                frames.Add(fun b -> LetHeapRecord(v, record, elems', b))
                 current <- body
 
 
@@ -1572,7 +1547,7 @@ let private collectProtectedLabels expr =
         | Label(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             work.Push body
         | PushCatch(handlerLabel, body) ->
             labels.Add handlerLabel |> ignore
@@ -1637,7 +1612,7 @@ let private simplifyJumpLabels expr =
         | PopCatch body -> PopCatch(go body)
         | ThrowWithUnwind _ -> e
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
 
     and simplifyMultiLabel blocks =
         match blocks with
@@ -1731,7 +1706,7 @@ let private simplifyJumpLabels expr =
                         | PopCatch body -> PopCatch(retargetGotos body)
                         | ThrowWithUnwind _ -> e
                         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, retargetGotos body)
-                        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, retargetGotos body)
+                        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, retargetGotos body)
 
                     let blocks' =
                         blocks
@@ -1800,7 +1775,7 @@ let private computeLabelRefCounts expr =
         | Label(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             work.Push body
         | PushCatch(handlerLabel, body) ->
             add handlerLabel
@@ -1867,7 +1842,7 @@ let private specializeConstantLabelParams expr =
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
         | PopCatch body -> PopCatch(go body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
         | Return _
         | Goto _
         | GotoArgs _
@@ -1939,7 +1914,7 @@ let private specializeConstantLabelParams expr =
             | PushCatch(_, body)
             | PopCatch body
             | LetJsNewArray(_, _, body)
-            | LetFSharpPackedAggregate(_, _, _, body) ->
+            | LetHeapRecord(_, _, _, body) ->
                 collectSites body
             | CaseJsBool(_, thn, els)
             | CaseRawBool(_, thn, els) ->
@@ -2069,7 +2044,7 @@ let private specializeConstantLabelParams expr =
                 | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
                 | PopCatch body -> PopCatch(rewriteSites body)
                 | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
-                | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, rewriteSites body)
+                | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, rewriteSites body)
                 | Goto _
                 | GotoArgs _ ->
                     rewriteChain [] e
@@ -2165,7 +2140,7 @@ let private exprUsesVReg target expr =
             atomUsesVReg target ctxAddr || atomUsesVReg target value
         | LetJsNewArray(v, elems, body) ->
             atomsUseVReg target elems || (v <> target && go body)
-        | LetFSharpPackedAggregate(v, _, elems, body) ->
+        | LetHeapRecord(v, _, elems, body) ->
             atomsUseVReg target elems || (v <> target && go body)
     go expr
 
@@ -2217,7 +2192,7 @@ let private specializeBoolLabelParams expr =
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
             | PopCatch body -> PopCatch(go body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
             | Return _
             | Goto _
             | GotoArgs _
@@ -2328,7 +2303,7 @@ let private specializeBoolLabelParams expr =
                         | PushCatch(_, body)
                         | PopCatch body
                         | LetJsNewArray(_, _, body)
-                        | LetFSharpPackedAggregate(_, _, _, body) ->
+                        | LetHeapRecord(_, _, _, body) ->
                             collectSites body
                         | CaseJsBool(_, thn, els)
                         | CaseRawBool(_, thn, els) ->
@@ -2437,7 +2412,7 @@ let private specializeBoolLabelParams expr =
                             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
                             | PopCatch body -> PopCatch(rewriteSites body)
                             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
-                            | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, rewriteSites body)
+                            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, rewriteSites body)
                             | Goto _
                             | GotoArgs _ ->
                                 rewriteChain [] e
@@ -2561,7 +2536,7 @@ let private exposeCompareBranches expr =
             | PopCatch body -> PopCatch(go body)
             | ThrowWithUnwind _ -> e
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
 
         go expr, { emptyStats with CompareBranchesExposed = exposed; BranchesFolded = folded }
 
@@ -2586,7 +2561,7 @@ let rec private exprSize expr =
     | JsCall(_, _, _, _, body)
     | JsCallIndirect(_, _, _, _, body)
     | LetJsNewArray(_, _, body)
-    | LetFSharpPackedAggregate(_, _, _, body)
+    | LetHeapRecord(_, _, _, body)
     | PushCatch(_, body)
     | PopCatch body
     | Label(_, body) ->
@@ -2671,7 +2646,7 @@ let rec private exprMaxVReg expr =
         max (atomMax ctxAddr) (atomMax value)
     | LetJsNewArray(v, elems, body) ->
         max v (max (atomsMax elems) (exprMaxVReg body))
-    | LetFSharpPackedAggregate(v, _, elems, body) ->
+    | LetHeapRecord(v, _, elems, body) ->
         max v (max (atomsMax elems) (exprMaxVReg body))
 
 let rec private pureInlineableBody expr =
@@ -2817,7 +2792,7 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteExpr next body)
             | PopCatch body -> PopCatch(rewriteExpr next body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteExpr next body)
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, rewriteExpr next body)
+            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, rewriteExpr next body)
             | Return _
             | Goto _
             | GotoArgs _
@@ -2859,7 +2834,7 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
             | JsCallIndirect(_, _, _, _, body) | Label(_, body)
             | PushCatch(_, body) | PopCatch body
             | LetJsNewArray(_, _, body)
-            | LetFSharpPackedAggregate(_, _, _, body) ->
+            | LetHeapRecord(_, _, _, body) ->
                 collectRefs body
             | CaseJsBool(_, thn, els)
             | CaseRawBool(_, thn, els) ->
@@ -2919,7 +2894,7 @@ let private collectProtectedVRegs expr =
         | JsCall(_, _, _, _, b)
         | JsCallIndirect(_, _, _, _, b)
         | LetJsNewArray(_, _, b)
-        | LetFSharpPackedAggregate(_, _, _, b) ->
+        | LetHeapRecord(_, _, _, b) ->
             work.Push b
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -3001,7 +2976,7 @@ let private optimizeExpr foldBranches purePrimDce expr =
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
             | PopCatch body -> PopCatch(go body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+            | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
             | Return _
             | Goto _
             | Throw _
@@ -3175,15 +3150,15 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 bind v
                 frames.Add(fun (body', bodyFree) -> LetJsNewArray(v, elems', body'), Set.union (atomsUse elems') (Set.remove v bodyFree))
                 current <- body
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
+            | LetHeapRecord(v, record, elems, body) ->
                 let elems' = substList elems
                 bind v
                 frames.Add(fun (body', bodyFree) ->
-                    if canRemoveDeadFSharpAggregate ctorName && bindingIsDead v bodyFree then
+                    if canRemoveDeadHeapRecord record && bindingIsDead v bodyFree then
                         stats <- { stats with DeadFSharpAggregatesRemoved = stats.DeadFSharpAggregatesRemoved + 1L }
                         body', bodyFree
                     else
-                        LetFSharpPackedAggregate(v, ctorName, elems', body'), Set.union (atomsUse elems') (Set.remove v bodyFree))
+                        LetHeapRecord(v, record, elems', body'), Set.union (atomsUse elems') (Set.remove v bodyFree))
                 current <- body
             | _ ->
                 scanning <- false

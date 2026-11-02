@@ -782,11 +782,11 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let vreg = bindVar ctx var
                     frames.Add(fun b -> Low.LetPrim(vreg, Low.javaScriptLowBuiltin "arr_alloc_empty_capacity", [Low.Lit (smi 4L)], b))
                     cur <- body
-                | LLetPrim(var, LinearBuiltinName name, args, body) when Low.isFSharpAggregateAllocationConstructorName name ->
+                | LLetPrim(var, LinearBuiltinName name, args, body) when Low.isHeapRecordConstructorName name ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
                     let elemAtoms = lowerValues ctx args
-                    frames.Add(fun b -> Low.LetFSharpPackedAggregate(vreg, name, elemAtoms, b))
+                    frames.Add(fun b -> Low.LetHeapRecord(vreg, Low.heapRecord name, elemAtoms, b))
                     cur <- body
                 | LLetPrim(var, prim, args, body) ->
                     let prim' = lowerPrim prim

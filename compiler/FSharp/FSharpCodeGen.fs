@@ -521,7 +521,7 @@ let private genFSharpArrayLenSmiRaw (ctx: AllocCtx) (arr: Atom) =
     emit (movzxRegMemByte Reg.RCX Reg.RDX)
     emit (X64.cmpImmBest Reg.RCX 7)
     je "forwarded"
-    emit (X64.cmpImmBest Reg.RCX fsharpAggregateTag)
+    emit (X64.cmpImmBest Reg.RCX heapRecordTag)
     jne "zero"
 
     emit (movReg32Mem Reg.RAX Reg.RDX)
@@ -570,7 +570,7 @@ let private genFSharpArrayGetIndexRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) 
     emit (movzxRegMemByte Reg.RCX Reg.RDX)
     emit (X64.cmpImmBest Reg.RCX 7)
     jeNear "forwarded"
-    emit (X64.cmpImmBest Reg.RCX fsharpAggregateTag)
+    emit (X64.cmpImmBest Reg.RCX heapRecordTag)
     jneNear "undef"
 
     emit (loadAtomToBytes ctx index Reg.RAX)
@@ -698,7 +698,7 @@ let private genFSharpByteArrayLenSmiRaw (ctx: AllocCtx) (arr: Atom) =
     emit (movzxRegMemByte Reg.RCX Reg.RDX)
     emit (X64.cmpImmBest Reg.RCX 7)
     je "forwarded"
-    emit (X64.cmpImmBest Reg.RCX fsharpByteArrayTag)
+    emit (X64.cmpImmBest Reg.RCX heapBytesTag)
     jne "zero"
 
     emit (movReg32Mem Reg.RAX Reg.RDX)
@@ -741,7 +741,7 @@ let private genFSharpByteArrayGetU8Raw (ctx: AllocCtx) (arr: Atom) (index: Atom)
     emit (movzxRegMemByte Reg.RCX Reg.RDX)
     emit (X64.cmpImmBest Reg.RCX 7)
     jeNear "forwarded"
-    emit (X64.cmpImmBest Reg.RCX fsharpByteArrayTag)
+    emit (X64.cmpImmBest Reg.RCX heapBytesTag)
     jneNear "undef"
 
     emit (loadAtomToBytes ctx index Reg.RAX)
@@ -754,7 +754,7 @@ let private genFSharpByteArrayGetU8Raw (ctx: AllocCtx) (arr: Atom) (index: Atom)
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
     jaeNear "undef"
 
-    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     jmpNear "done"
@@ -786,7 +786,7 @@ let private genFSharpByteArrayGetU8KnownLength (ctx: AllocCtx) (arr: Atom) (inde
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
     jaeNear "undef"
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     jmp "done"
@@ -804,7 +804,7 @@ let private genFSharpByteArrayGetU8Unchecked (ctx: AllocCtx) (arr: Atom) (index:
     emit (loadAtomToBytes ctx arr Reg.RDX)
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     b.ToArray()
@@ -816,7 +816,7 @@ let private genFSharpByteArrayGetU16BEUnchecked (ctx: AllocCtx) (arr: Atom) (ind
     emit (loadAtomToBytes ctx arr Reg.RDX)
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     emit (X64.shlImm Reg.RAX 8)
@@ -832,7 +832,7 @@ let private genFSharpByteArrayGetU32BEUnchecked (ctx: AllocCtx) (arr: Atom) (ind
     emit (loadAtomToBytes ctx arr Reg.RDX)
     emit (loadAtomToBytes ctx index Reg.RAX)
     emit (leaRegSib Reg.RDX heapBaseReg Reg.RDX 1)
-    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (movzxRegMemByte Reg.RAX Reg.RDX)
     emit (X64.shlImm Reg.RAX 24)
@@ -871,7 +871,7 @@ let private genFSharpByteArraySetU8 (ctx: AllocCtx) (arr: Atom) (index: Atom) (v
     emit (movzxRegMemByte Reg.RCX Reg.RDX)
     emit (X64.cmpImmBest Reg.RCX 7)
     jeNear "forwarded"
-    emit (X64.cmpImmBest Reg.RCX fsharpByteArrayTag)
+    emit (X64.cmpImmBest Reg.RCX heapBytesTag)
     jneNear "done"
 
     emit (loadAtomToBytes ctx index Reg.RAX)
@@ -884,7 +884,7 @@ let private genFSharpByteArraySetU8 (ctx: AllocCtx) (arr: Atom) (index: Atom) (v
     emit (X64.cmpRegReg Reg.RAX Reg.RCX)
     jaeNear "done"
 
-    emit (X64.addImmBest Reg.RDX fsharpAggregateDataOffset)
+    emit (X64.addImmBest Reg.RDX heapRecordDataOffset)
     emit (leaRegSib Reg.RDX Reg.RDX Reg.RAX 1)
     emit (loadAtomToBytes ctx value Reg.RCX)
     emit (andImmBest Reg.RCX 0xFF)
@@ -924,7 +924,7 @@ let private genFSharpArraySetRaw (ctx: AllocCtx) (arr: Atom) (index: Atom) (valu
     emit (movzxRegMemByte Reg.RCX Reg.RDX)
     emit (X64.cmpImmBest Reg.RCX 7)
     jeNear "forwarded"
-    emit (X64.cmpImmBest Reg.RCX fsharpAggregateTag)
+    emit (X64.cmpImmBest Reg.RCX heapRecordTag)
     jneNear "done"
 
     emit (loadAtomToBytes ctx index Reg.RAX)

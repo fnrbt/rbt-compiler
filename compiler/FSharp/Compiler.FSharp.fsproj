@@ -10,6 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="FSharpHeapRecords.fs" />
     <Compile Include="HighLangOptimize.fs" />
     <Compile Include="FSharpLowIRPasses.fs" />
     <Compile Include="FSharpLinearPasses.fs" />

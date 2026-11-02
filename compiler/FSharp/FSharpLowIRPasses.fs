@@ -228,7 +228,7 @@ let private foldByteArrayLaneReads expr =
         | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
         | Return _
         | Goto _
         | GotoArgs _
@@ -347,8 +347,8 @@ let private foldSmiRepacks expr =
             | LetJsNewArray(v, elems, body) ->
                 frames.Add(fun b -> LetJsNewArray(v, elems, b))
                 cur <- body
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
-                frames.Add(fun b -> LetFSharpPackedAggregate(v, ctorName, elems, b))
+            | LetHeapRecord(v, record, elems, body) ->
+                frames.Add(fun b -> LetHeapRecord(v, record, elems, b))
                 cur <- body
             | _ ->
                 linear <- false
@@ -495,8 +495,8 @@ let private foldSmiFieldUpdates expr =
             | LetJsNewArray(v, elems, body) ->
                 frames.Add(fun b -> LetJsNewArray(v, elems, b))
                 cur <- body
-            | LetFSharpPackedAggregate(v, ctorName, elems, body) ->
-                frames.Add(fun b -> LetFSharpPackedAggregate(v, ctorName, elems, b))
+            | LetHeapRecord(v, record, elems, body) ->
+                frames.Add(fun b -> LetHeapRecord(v, record, elems, b))
                 cur <- body
             | _ ->
                 linear <- false

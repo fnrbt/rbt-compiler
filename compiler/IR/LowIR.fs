@@ -63,14 +63,36 @@ let private primopSemanticDomainMismatches path prim =
         (function LowSemanticBuiltin builtin -> Some builtin | _ -> None)
         prim
 
-let isFSharpPackedAggregateConstructorName (name: string) =
-    BuiltinMetadata.isFSharpPackedAggregateConstructorName name
+/// A record on the heap: the header, then one slot per operand or one byte per operand. Layout boxes, style records and
+/// any front-end's aggregates share this form. The constructor name stays for diagnostics and for pack rules.
+type HeapRecord = {
+    Ctor: string
+    Kind: BuiltinMetadata.HeapRecordKind
+    /// Which slots the collector traces; None: all of them. A ":gc=<hex>" suffix of the name states it.
+    RootMask: int64 option
+}
 
-let isFSharpByteArrayConstructorName (name: string) =
-    BuiltinMetadata.isFSharpByteArrayConstructorName name
+let private parseRootMask (ctor: string) =
+    let marker = ":gc="
+    let idx = ctor.LastIndexOf(marker, System.StringComparison.Ordinal)
+    if idx < 0 then
+        None
+    else
+        match System.UInt32.TryParse(
+                ctor.Substring(idx + marker.Length),
+                System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture) with
+        | true, mask -> Some(int64 mask)
+        | false, _ -> None
 
-let isFSharpAggregateAllocationConstructorName (name: string) =
-    BuiltinMetadata.isFSharpAggregateAllocationConstructorName name
+let isHeapRecordConstructorName (name: string) =
+    (BuiltinMetadata.tryHeapRecordConstructor name).IsSome
+
+/// The record allocated by a constructor name the installed packs recognize.
+let heapRecord (ctor: string) : HeapRecord =
+    match BuiltinMetadata.tryHeapRecordConstructor ctor with
+    | Some record -> { Ctor = ctor; Kind = record.Kind; RootMask = parseRootMask ctor }
+    | None -> failwithf "'%s' is not a heap record constructor" ctor
 
 /// Low-level expression (nested, like STG)
 type Expr =
@@ -156,10 +178,7 @@ type Expr =
 
     // JS structural operations (first-class IR nodes)
     | LetJsNewArray of VReg * elems:Atom list * body:Expr
-    // F# private aggregate/vector constructors. The current backend may share a
-    // compact physical allocation path with JS arrays, but this node preserves
-    // F# semantics so later passes cannot treat normal F# data as JS arrays.
-    | LetFSharpPackedAggregate of VReg * ctorName:string * elems:Atom list * body:Expr
+    | LetHeapRecord of VReg * record:HeapRecord * elems:Atom list * body:Expr
 
 /// Function definition
 type FunDef = {
@@ -244,7 +263,7 @@ let rec private exprMaxVReg expr =
     | ThrowWithUnwind(ctxAddr, value) ->
         max (atomMaxVReg ctxAddr) (atomMaxVReg value)
     | LetJsNewArray(v, elems, body)
-    | LetFSharpPackedAggregate(v, _, elems, body) ->
+    | LetHeapRecord(v, _, elems, body) ->
         max v (max (atomsMaxVReg elems) (exprMaxVReg body))
 
 let lowerGotoArgsToAssignments (expr: Expr) : Expr =
@@ -324,7 +343,7 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
         | PopCatch body -> PopCatch(go labelParams body)
         | ThrowWithUnwind _ -> expr
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go labelParams body)
-        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go labelParams body)
+        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go labelParams body)
 
     go Map.empty expr
 
@@ -369,7 +388,7 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | PushCatch(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go (sprintf "%s.body" path) body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -438,7 +457,7 @@ let normalizeSemanticBuiltins (expr: Expr) : Expr =
         | PopCatch body -> PopCatch(go body)
         | ThrowWithUnwind _ -> expr
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
-        | LetFSharpPackedAggregate(v, ctorName, elems, body) -> LetFSharpPackedAggregate(v, ctorName, elems, go body)
+        | LetHeapRecord(v, record, elems, body) -> LetHeapRecord(v, record, elems, go body)
 
     go expr
 
