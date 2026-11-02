@@ -238,7 +238,7 @@ type BuiltinPerfSnapshot = {
 // across processes (baked into compiled-builtin JIT bytes as int64
 // immediates).  Allocate from the StableAlloc fixed-address pool instead
 // of AllocHGlobal so addresses are consistent across runs.
-let private builtinPerfSlotCount = 178
+let private builtinPerfSlotCount = 179
 let private builtinPerfEnabledSlot = 36
 // Slot 38: "current write is syntactically computed" flag (1 = computed o[expr],
 // 0 = named o.foo). Set by the BaselineV4 by-val write word at the computed-write
@@ -466,6 +466,11 @@ let gcForceFullSlot = 176
 let gcFullCountSlot = 177
 let requestFullCollection () = Marshal.WriteInt64(builtinPerfBuf + nativeint (gcForceFullSlot * 8), 1L)
 let gcFullCount () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcFullCountSlot * 8))
+// Slot 178: how many array elements the collector has read as possible references (gcScanObject, counted
+// once per array). A raw payload (an ArrayBuffer's backing store) adds nothing; the small-heap gate bounds
+// it per script (tests/gc-small-heap/*.max-slots).
+let gcArraySlotsScannedSlot = 178
+let gcArraySlotsScanned () : int64 = Marshal.ReadInt64(builtinPerfBuf + nativeint (gcArraySlotsScannedSlot * 8))
 
 let gcVerifyFailure () : int64 * int64 =
     Marshal.ReadInt64(builtinPerfBuf + nativeint (gcVerifySlotSlot * 8)),
@@ -2659,6 +2664,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcPauseFlagAddr = builtinPerfAddr gcPauseLogFlagSlot
     let gcForceFullAddr = builtinPerfAddr gcForceFullSlot
     let gcFullCountAddr = builtinPerfAddr gcFullCountSlot
+    let gcArraySlotsScannedAddr = builtinPerfAddr gcArraySlotsScannedSlot
     let oldCurBaseOffset = Js.IR.RuntimeContextLayout.GcOldCurBase
     let oldSpaceSizeOffset = Js.IR.RuntimeContextLayout.GcOldSpaceSize
     let oldLimitOffset = Js.IR.RuntimeContextLayout.GcOldLimit
@@ -3025,6 +3031,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     let mutable i = if clipLo > first then (clipLo - first + 3L) >>> 2 else 0L
                     let scanEnd =
                         if clipHi < first + scanCount * 4L then (clipHi - first + 3L) >>> 2 else scanCount
+                    if mode = 0L && tag = 4L && scanEnd > i then
+                        store64i gcArraySlotsScannedAddr (load64i gcArraySlotsScannedAddr + (scanEnd - i)) |> ignore
                     while i < scanEnd do
                         gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (first + i * 4L)
                         i <- i + 1L
