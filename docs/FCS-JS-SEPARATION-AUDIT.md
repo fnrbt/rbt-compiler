@@ -4,6 +4,12 @@ Audit of commit 991f3cd3 for roadmap step 3 of `docs/ARCHITECTURE-BOUNDARY.md`. 
 count comes from `tools/lang-name-gate.py`, which tokenizes the source (comments and the `Js.*` namespace do not count,
 hits are split by kind). `--lines <file>` shows each hit.
 
+## Status
+
+Branch `fcs-js-separation`. Done, each with identical compiled output: families 0-3, family 4, and family 5 below HighLang.
+`HL.IfJsBool` and `IfFSharpBool` stay for now: the semantic validators check those names, so they move with the op families.
+Next: family 6. The counts below are those of the audit's commit; `tools/lang-name-gate.py` prints the current ones.
+
 ## Result in brief
 
 1. **The problem is smaller and in a different place than the plan's table says.** `CpsOptimize.fs` holds no JS knowledge.

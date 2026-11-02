@@ -42,7 +42,7 @@ compiler knows neither language.
 | LowCodeGen | F# aggregate emitters, JS slow paths | Generic emission; language parts through hooks |
 | Builtin metadata | Fixed F# tables in the shared file | Registered by each pack |
 
-(Mention counts are grep counts; the audit replaces them with real ones.)
+(Mention counts are grep counts. Real ones, and corrections to this table, are in `docs/FCS-JS-SEPARATION-AUDIT.md`.)
 
 1. Do not fork HighLang. Its structure is shared control flow; the problem is its op sets. Separate IRs would duplicate
    HLToCore and CPS conversion for no gain.
