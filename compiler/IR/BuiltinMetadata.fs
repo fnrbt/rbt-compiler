@@ -205,41 +205,18 @@ let private knownFSharpBuiltinNames =
         "fsharp_compact_field_get"
         "fsharp_compact_field_get_smi"
         "fsharp_compact_field_set_smi"
-        "fsharp_float_abs"
-        "fsharp_float_acos"
         "fsharp_float_arith"
-        "fsharp_float_asin"
-        "fsharp_float_atan"
-        "fsharp_float_atan2"
         "fsharp_float_box_raw"
-        "fsharp_float_cbrt"
-        "fsharp_float_ceil"
         "fsharp_float_compare_raw"
-        "fsharp_float_cos"
-        "fsharp_float_exp"
-        "fsharp_float_floor"
         "fsharp_float_from_value_raw"
-        "fsharp_float_log"
-        "fsharp_float_log10"
-        "fsharp_float_log2"
         "fsharp_float_parse_ok_raw"
-        "fsharp_float_pow"
-        "fsharp_float_round"
-        "fsharp_float_sin"
-        "fsharp_float_sqrt"
-        "fsharp_float_tan"
         "fsharp_float_to_string"
         "fsharp_float_unbox_raw"
-        "fsharp_float_to_int_raw"
-        "fsharp_float_trunc"
-        "fsharp_future_helper"
         "fsharp_int64_to_string"
         "fsharp_int64_parse_ok_raw"
         "fsharp_int64_parse_radix_ok_raw"
         "fsharp_int64_parse_radix_raw"
         "fsharp_int64_parse_raw"
-        "fsharp_object_new"
-        "fsharp_regex_empty_match"
         "fsharp_uint64_parse_ok_raw"
         "fsharp_uint64_parse_radix_ok_raw"
         "fsharp_list_cons"
@@ -258,11 +235,8 @@ let private knownFSharpBuiltinNames =
         "fsharp_private_union_tag"
         "fsharp_ref_field_wb"
         "fsharp_resize_array_get_index"
-        "fsharp_resize_array_index_of"
-        "fsharp_resize_array_index_of_from"
         "fsharp_resize_array_len_smi"
         "fsharp_resize_array_new"
-        "fsharp_resize_array_pop"
         "fsharp_resize_array_push"
         "fsharp_resize_array_set"
         "fsharp_resize_array_splice"
@@ -811,19 +785,6 @@ let isFSharpAggregateAllocationConstructorName (name: string) =
     isFSharpPackedAggregateConstructorName name
     || isFSharpByteArrayConstructorName name
 
-let private fsharpStaticStringPairSetContainsPrefix = "fsharp_static_string_pair_set_contains:"
-let private fsharpStaticStringStringMapTryFindPrefix = "fsharp_static_string_string_map_tryfind:"
-
-let isFSharpStaticStringPairSetContainsName (name: string) =
-    hasPrefix fsharpStaticStringPairSetContainsPrefix name
-
-let isFSharpStaticStringStringMapTryFindName (name: string) =
-    hasPrefix fsharpStaticStringStringMapTryFindPrefix name
-
-let isFSharpStaticStringLookupName (name: string) =
-    isFSharpStaticStringPairSetContainsName name
-    || isFSharpStaticStringStringMapTryFindName name
-
 let tryFSharpCharPredicateBuiltinName =
     function
     | "fsharp_char_is_whitespace_ascii" -> Some CharIsWhitespaceAscii
@@ -1217,30 +1178,9 @@ let isFSharpStringBuiltinName name =
 
 let tryFSharpFloatBuiltinName =
     function
-    | "fsharp_float_abs"
-    | "fsharp_float_acos"
-    | "fsharp_float_asin"
-    | "fsharp_float_atan"
-    | "fsharp_float_cbrt"
-    | "fsharp_float_ceil"
-    | "fsharp_float_cos"
-    | "fsharp_float_exp"
-    | "fsharp_float_floor"
     | "fsharp_float_from_value_raw"
-    | "fsharp_float_log"
-    | "fsharp_float_log10"
-    | "fsharp_float_log2"
-    | "fsharp_float_round"
-    | "fsharp_float_sin"
-    | "fsharp_float_sqrt"
-    | "fsharp_float_tan"
-    | "fsharp_float_unbox_raw"
-    | "fsharp_float_to_int_raw"
-    | "fsharp_float_trunc" ->
+    | "fsharp_float_unbox_raw" ->
         Some FSharpFloatUnary
-    | "fsharp_float_atan2"
-    | "fsharp_float_pow" ->
-        Some FSharpFloatBinary
     | "fsharp_float_arith"
     | "fsharp_float_compare_raw" ->
         Some FSharpFloatOpcodeBinary
@@ -1355,7 +1295,6 @@ let isSimpleDirectInlineEffectBuiltinName =
 
 let isLinearCseBuiltinName (name: string) =
     match name with
-    | _ when isFSharpStaticStringLookupName name -> true
     | _ when isFSharpCharPredicateName name -> true
     | "fsharp_list_head"
     | "fsharp_list_tail"
@@ -1578,11 +1517,7 @@ let builtinRootArgMask (name: string) (argCount: int) =
             Some(only [0])
         | "fsharp_resize_array_push" ->
             Some(only [0; 1])
-        | "fsharp_resize_array_index_of"
-        | "fsharp_resize_array_index_of_from" ->
-            Some(only [0; 1])
-        | "fsharp_array_backed_pop"
-        | "fsharp_resize_array_pop" ->
+        | "fsharp_array_backed_pop" ->
             Some(only [0])
         | "fsharp_resize_array_splice" ->
             Some(only [0])
@@ -1629,7 +1564,6 @@ let resultRootKind (name: string) =
     | "gc_heap_exhausted"
     | "heap_abs_from_ref" -> ResultIsNonRoot
     | _ when Set.contains name knownNonRootDomResultBuiltinNames -> ResultIsNonRoot
-    | _ when isFSharpStaticStringPairSetContainsName name -> ResultIsNonRoot
     | _ when isFSharpCharPredicateName name -> ResultIsNonRoot
     | _ when isStringScalarAccessBuiltinName name -> ResultIsNonRoot
     | "js_value_kind"
@@ -1649,8 +1583,6 @@ let resultRootKind (name: string) =
     | "arr_len"
     | "arr_len_smi"
     | "fsharp_resize_array_len_smi"
-    | "fsharp_resize_array_index_of"
-    | "fsharp_resize_array_index_of_from"
     | "fsharp_array_len_smi"
     | "fsharp_array_get_index_raw"
     | "fsharp_array_get_index_raw_known_length"
@@ -1677,7 +1609,6 @@ let resultRootKind (name: string) =
     | "fsharp_float_from_value_raw"
     | "fsharp_float_parse_ok_raw"
     | "fsharp_float_unbox_raw"
-    | "fsharp_float_to_int_raw"
     | "fsharp_float_compare_raw"
     | "js_array_length_value"
     | "fsharp_union_tag"
@@ -1704,7 +1635,6 @@ let semanticDomain (name: string) =
     | _ when Set.contains name knownFSharpBuiltinNames -> FSharpSemantics
     | _ when isFSharpPackedAggregateConstructorName name -> FSharpSemantics
     | _ when isFSharpByteArrayConstructorName name -> FSharpSemantics
-    | _ when isFSharpStaticStringLookupName name -> FSharpSemantics
     | "NewArray"
     | "ArrayGet"
     | "ArraySet"

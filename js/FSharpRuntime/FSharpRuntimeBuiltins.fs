@@ -1061,51 +1061,6 @@ let private defineAll () =
                 if cmp >= 0L then 1L else 0L
     @>
 
-    // __fsharp_regex_empty_match: create the runtime representation used for a failed
-    // F# Regex.Match value. It is an empty capture array: Success=false,
-    // Value="", Groups.Count=0 under the F# Regex lowering rules.
-    define "fsharp_regex_empty_match" <@ fun () ->
-        let result = Arr.create 0L
-        Arr.finish result
-    @>
-
-    // fsharp_object_new: F# obj() value construction. This intentionally
-    // shares the object heap representation with JavaScript objects while
-    // keeping the F# frontend out of raw JsNewObject syntax.
-    define "fsharp_object_new" <@ fun () ->
-        let cap = 16L
-        let propsBytes = (4L + cap * 4L + 7L) &&& ~~~7L
-        let totalBytes = 24L + propsBytes
-        let objAddr0 = allocPtr()
-        let objEnd0 = objAddr0 + totalBytes
-        let allocEnd0 = load64i(contextBase() + allocEndOffset)
-        let objAddr =
-            if objEnd0 > allocEnd0 then
-                allocPtrSet objEnd0 |> ignore
-                allocPtr()
-            else
-                objAddr0
-        let objEnd = objAddr + totalBytes
-        let propsAddr = objAddr + 24L
-        store32i objAddr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
-        store32i (objAddr + 4L) protoBaseShapeId |> ignore
-        store32i (objAddr + 8L) (int32 (toOffset propsAddr)) |> ignore
-        store32i (objAddr + 12L) 0 |> ignore
-        store32i (objAddr + 16L) 0 |> ignore
-        store32i propsAddr (int32 (8L ||| (0x42L <<< 8) ||| (cap <<< 16))) |> ignore
-        let mutable zi2 = 4L
-        while zi2 < 4L + cap * 4L do
-            store32i (propsAddr + zi2) 0 |> ignore
-            zi2 <- zi2 + 4L
-        let objProto = load64i(contextBase() + objectProtoOffset)
-        if objProto <> 0L then
-            store32i (propsAddr + 4L) (int32 objProto) |> ignore
-        else
-            store32i (propsAddr + 4L) 2 |> ignore
-        allocPtrSet objEnd |> ignore
-        toOffset objAddr
-    @>
-
     defineBuiltins <@
         let fsharp_ucd_data_length (_dummy: int64) =
             let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
@@ -1435,34 +1390,12 @@ let private registerAliases () =
     registerAlias "fsharp_string_split_parts_remove_empty" "method_str_split_remove_empty"
     registerAlias "fsharp_resize_array_len_smi" "arr_len_smi"
     registerAlias "fsharp_resize_array_get_index" "arr_get_index"
-    registerAlias "fsharp_resize_array_index_of" "method_arr_indexOf"
-    registerAlias "fsharp_resize_array_index_of_from" "method_arr_indexOf_from"
     registerAlias "fsharp_resize_array_set" "arr_set"
     registerAlias "fsharp_resize_array_push" "method_arr_push"
     registerAlias "fsharp_array_backed_pop" "method_arr_pop"
-    registerAlias "fsharp_resize_array_pop" "method_arr_pop"
     registerAlias "fsharp_resize_array_splice" "method_arr_splice"
     registerAlias "fsharp_float_box_raw" "num_from_f64_bits"
-    registerAlias "fsharp_float_to_int_raw" "number_to_int_raw"
     registerAlias "fsharp_float_to_string" "to_string"
-    registerAlias "fsharp_float_abs" "math_abs"
-    registerAlias "fsharp_float_floor" "math_floor"
-    registerAlias "fsharp_float_ceil" "math_ceil"
-    registerAlias "fsharp_float_round" "math_round"
-    registerAlias "fsharp_float_sqrt" "math_sqrt"
-    registerAlias "fsharp_float_sin" "math_sin"
-    registerAlias "fsharp_float_cos" "math_cos"
-    registerAlias "fsharp_float_tan" "math_tan"
-    registerAlias "fsharp_float_asin" "math_asin"
-    registerAlias "fsharp_float_acos" "math_acos"
-    registerAlias "fsharp_float_atan" "math_atan"
-    registerAlias "fsharp_float_log" "math_log"
-    registerAlias "fsharp_float_log2" "math_log2"
-    registerAlias "fsharp_float_log10" "math_log10"
-    registerAlias "fsharp_float_exp" "math_exp"
-    registerAlias "fsharp_float_cbrt" "math_cbrt"
-    registerAlias "fsharp_float_pow" "math_pow"
-    registerAlias "fsharp_float_atan2" "math_atan2"
 
 /// Install everything the F# front-end needs from the backend and the runtime:
 /// the F# language pack (compiler/FSharp/) and these runtime builtins. Call once,

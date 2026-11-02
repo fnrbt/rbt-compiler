@@ -57,7 +57,7 @@ let private intrinsicArgsAreF64 (i: Intrinsic) : bool =
 let private rawFloatArgBuiltin (name: string) : bool =
     match name with
     | "fsharp_float_box_raw" | "fsharp_float_compare_raw" | "fsharp_float_arith"
-    | "fsharp_float_to_string" | "fsharp_float_to_int_raw" -> true
+    | "fsharp_float_to_string" -> true
     | _ -> false
 
 let private rawFloatResultBuiltin (name: string) : bool =
