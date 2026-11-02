@@ -84,8 +84,7 @@ let private stmtUseVars = function
     | SCallIndirect(_, addr, args)
     | SJsCallIndirect(_, addr, args)
     | SJsClosureCall(_, addr, args)
-    | SInternalClosureCall(_, addr, args)
-    | SFSharpClosureCall(_, addr, args) -> Set.union (atomVars addr) (atomsVars args)
+    | SInternalClosureCall(_, addr, args) -> Set.union (atomVars addr) (atomsVars args)
     | SPushCatch _
     | SPopCatch -> Set.empty
 
@@ -106,7 +105,6 @@ let private stmtDefVars = function
     | SJsCallIndirect(r, _, _)
     | SJsClosureCall(r, _, _)
     | SInternalClosureCall(r, _, _)
-    | SFSharpClosureCall(r, _, _)
     | SSemanticBuiltin(r, _, _)
     | SIntrinsic(r, _, _) -> Set.singleton r
     | SBuiltin(_, name, _) ->
@@ -215,7 +213,7 @@ let placePhis (cfg: FunCFG) (dom: DomInfo) : Map<BlockId, Phi list> =
                     | SCall(r, _, _) | SCallIndirect(r, _, _)
                     | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
                     | SJsClosureCall(r, _, _)
-                    | SInternalClosureCall(r, _, _) | SFSharpClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
+                    | SInternalClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
                     | SIntrinsic(r, _, _) -> [(r, [bid])]
                     | SBuiltin(_, name, _) ->
                         legacyBuiltinError "SSA.defBlocks" name
@@ -365,12 +363,6 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             let n = freshSSA r
             pushVar r n
             SInternalClosureCall(n, clo', args'), [n]
-        | SFSharpClosureCall(r, clo, args) ->
-            let clo' = renameAtom clo
-            let args' = args |> List.map renameAtom
-            let n = freshSSA r
-            pushVar r n
-            SFSharpClosureCall(n, clo', args'), [n]
         | SBuiltin(_, name, _) ->
             legacyBuiltinError "SSA" name
         | SSemanticBuiltin(r, builtin, args) ->
@@ -430,7 +422,7 @@ let rename (cfg: FunCFG) (dom: DomInfo) (phiMap: Map<BlockId, Phi list>) : SSACF
             | SCall(r, _, _) | SCallIndirect(r, _, _)
             | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
             | SJsClosureCall(r, _, _)
-            | SInternalClosureCall(r, _, _) | SFSharpClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
+            | SInternalClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
             | SIntrinsic(r, _, _) -> [r]
             | SBuiltin(_, name, _) ->
                 legacyBuiltinError "SSA.stmtDefs" name

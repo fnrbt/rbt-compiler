@@ -98,7 +98,7 @@ let rec private freeVarsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     | C.EJsCall(f, args)
     | C.EJsClosureCall(f, args)
     | C.EInternalClosureCall(f, args)
-    | C.EFSharpClosureCall(f, args) -> args |> List.fold (fun a e -> freeVarsExpr e a) (freeVarsExpr f acc)
+    | C.EPlainClosureCall(f, args) -> args |> List.fold (fun a e -> freeVarsExpr e a) (freeVarsExpr f acc)
     | C.EMakeClosure(_, caps) -> caps |> List.fold (fun a e -> freeVarsExpr e a) acc
 
 /// Collect free variables in a Core.Stmt, returning (freeVars, definedVars)
@@ -210,7 +210,7 @@ let rec private freeVarsTerm (t: C.Term) (bound: Set<Ident>) : Set<Ident> =
 let rec private collectFuncAddrsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident> =
     match e with
     | C.EFuncAddr name -> Set.add name acc
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
         args |> List.fold (fun a e -> collectFuncAddrsExpr e a) (collectFuncAddrsExpr f acc)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -356,7 +356,7 @@ let rec private renameExpr (m: Map<Ident, Ident>) (e: C.Expr) : C.Expr =
     | C.EJsCall(f, args) -> C.EJsCall(re f, List.map re args)
     | C.EJsClosureCall(f, args) -> C.EJsClosureCall(re f, List.map re args)
     | C.EInternalClosureCall(f, args) -> C.EInternalClosureCall(re f, List.map re args)
-    | C.EFSharpClosureCall(f, args) -> C.EFSharpClosureCall(re f, List.map re args)
+    | C.EPlainClosureCall(f, args) -> C.EPlainClosureCall(re f, List.map re args)
     | C.EBuiltin(name, args) -> C.EBuiltin(name, List.map re args)
     | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, List.map re args)
     | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, List.map re args)
@@ -415,7 +415,7 @@ let private prefixLocalVars (gen: FreshGen) (excludeVars: Set<Ident>) (body: C.T
 let rec private maxEnvGetExpr (e: C.Expr) : int =
     match e with
     | C.EEnvGet slot -> slot
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EFSharpClosureCall(f, args) | C.EInternalClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EPlainClosureCall(f, args) | C.EInternalClosureCall(f, args) ->
         args |> List.fold (fun a x -> max a (maxEnvGetExpr x)) (maxEnvGetExpr f)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -459,7 +459,7 @@ let rec private maxMakeClosureCapsExpr (names: Set<Ident>) (e: C.Expr) : int =
     | C.EMakeClosure(name, caps) when Set.contains name names -> List.length caps
     | C.EMakeClosure(_, caps) ->
         caps |> List.fold (fun a c -> max a (maxMakeClosureCapsExpr names c)) 0
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
         args |> List.fold (fun a x -> max a (maxMakeClosureCapsExpr names x)) (maxMakeClosureCapsExpr names f)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -509,7 +509,7 @@ let private formatCoreExpr (e: C.Expr) : string =
     | C.EJsCall(_, args) -> sprintf "EJsCall(%d args)" args.Length
     | C.EJsClosureCall(_, args) -> sprintf "EJsClosureCall(%d args)" args.Length
     | C.EInternalClosureCall(_, args) -> sprintf "EInternalClosureCall(%d args)" args.Length
-    | C.EFSharpClosureCall(_, args) -> sprintf "EFSharpClosureCall(%d args)" args.Length
+    | C.EPlainClosureCall(_, args) -> sprintf "EPlainClosureCall(%d args)" args.Length
     | C.EJsPropGet(_, p) -> sprintf "EJsPropGet(%s)" p
     | C.EICGet(_, _, _) -> "EICGet"
     | C.EBuiltin(name, args) -> sprintf "EBuiltin(%s,%d args)" name args.Length
@@ -567,7 +567,7 @@ let rec private collectClosureTargetsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Id
     match e with
     | C.EMakeClosure(name, caps) ->
         caps |> List.fold (fun a x -> collectClosureTargetsExpr x a) (Set.add name acc)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
         args |> List.fold (fun a x -> collectClosureTargetsExpr x a) (collectClosureTargetsExpr f acc)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -629,7 +629,7 @@ let rec private collectDirectCallsExpr (e: C.Expr) (acc: Set<Ident>) : Set<Ident
     | C.ERuntimeCall(C.EFuncAddr name, args)
     | C.EJsCall(C.EFuncAddr name, args) ->
         args |> List.fold (fun a x -> collectDirectCallsExpr x a) (Set.add name acc)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
         args |> List.fold (fun a x -> collectDirectCallsExpr x a) (collectDirectCallsExpr f acc)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -910,10 +910,10 @@ and emitExprAsStmt (ctx: ConvertCtx) (r: Ident) (e: C.Expr) : unit =
         let c = exprToAtom ctx clo
         let argAtoms = args |> List.map (exprToAtom ctx)
         bb.Emit(SInternalClosureCall(r, c, argAtoms))
-    | C.EFSharpClosureCall(clo, args) ->
+    | C.EPlainClosureCall(clo, args) ->
         let c = exprToAtom ctx clo
         let argAtoms = args |> List.map (exprToAtom ctx)
-        bb.Emit(SFSharpClosureCall(r, c, argAtoms))
+        bb.Emit(SInternalClosureCall(r, c, argAtoms))
     | C.EBuiltin(name, _) ->
         failwithf
             "CoreToCFG requires explicit ESemanticBuiltin nodes before lowering; found legacy builtin '%s'"

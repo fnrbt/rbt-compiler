@@ -1428,7 +1428,6 @@ let private collectActuallyCalledCfgBlocks (blocks: Cfg.CoreBlock list) : Set<st
                 calls.Add(Id.toLabel callee) |> ignore
             | Cfg.SJsClosureCall(_, Cfg.AVar fnVar, _)
             | Cfg.SInternalClosureCall(_, Cfg.AVar fnVar, _)
-            | Cfg.SFSharpClosureCall(_, Cfg.AVar fnVar, _)
             | Cfg.SCallIndirect(_, Cfg.AVar fnVar, _) ->
                 match aliases.TryGetValue(fnVar) with
                 | true, fn -> calls.Add(fn) |> ignore
@@ -1496,13 +1495,13 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
         match work.Pop() with
         | HL.RuntimeCall(HL.Var fn, args)
         | HL.JsCall(HL.Var fn, args)
-        | HL.FSharpCall(HL.Var fn, args)
+        | HL.PlainClosureCall(HL.Var fn, args)
         | HL.WasmCall(HL.Var fn, args) ->
             calls.Add(Id.toLabel fn) |> ignore
             for a in args do work.Push(a)
         | HL.RuntimeCall(fnExpr, args)
         | HL.JsCall(fnExpr, args)
-        | HL.FSharpCall(fnExpr, args)
+        | HL.PlainClosureCall(fnExpr, args)
         | HL.WasmCall(fnExpr, args) ->
             work.Push(fnExpr)
             for a in args do work.Push(a)
@@ -1569,7 +1568,7 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             refs.Add(Id.toLabel v) |> ignore
         | HL.RuntimeCall(fnExpr, args)
         | HL.JsCall(fnExpr, args)
-        | HL.FSharpCall(fnExpr, args)
+        | HL.PlainClosureCall(fnExpr, args)
         | HL.WasmCall(fnExpr, args) ->
             work.Push(fnExpr)
             for a in args do work.Push(a)

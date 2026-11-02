@@ -216,7 +216,7 @@ type Expr =
     // Calls. HighLang calls must carry their source/ABI semantics explicitly.
     | RuntimeCall of func:Expr * args:Expr list
     | JsCall of func:Expr * args:Expr list
-    | FSharpCall of func:Expr * args:Expr list
+    | PlainClosureCall of func:Expr * args:Expr list
     | WasmCall of func:Expr * args:Expr list
     | SemanticBuiltin of builtin:SemanticBuiltinRef * args:Expr list
     | Intrinsic of Intrinsic * args:Expr list           // CPU-level (MemBarrier)
@@ -497,7 +497,7 @@ let exprNodeSemanticDomain = function
     | RuntimeCall _ -> RuntimeSemantics
     | JsCall _ -> JavaScriptSemantics
     | WasmCall _ -> WasmSemantics
-    | FSharpCall _
+    | PlainClosureCall _
     | IfFSharpBool _
     | FSharpOp _
     | FSharpFieldGet _
@@ -621,7 +621,7 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
         elems |> List.mapi (fun i elem -> sprintf "elem%d" i, elem)
     | RuntimeCall(func, args)
     | JsCall(func, args)
-    | FSharpCall(func, args)
+    | PlainClosureCall(func, args)
     | WasmCall(func, args) ->
         ("func", func) :: (args |> List.mapi (fun i arg -> sprintf "arg%d" i, arg))
     | Throw(_, payload) ->
@@ -671,7 +671,7 @@ let semanticNodeName = function
     | JsNewArray _ -> "JsNewArray"
     | RuntimeCall _ -> "RuntimeCall"
     | JsCall _ -> "JsCall"
-    | FSharpCall _ -> "FSharpCall"
+    | PlainClosureCall _ -> "PlainClosureCall"
     | WasmCall _ -> "WasmCall"
     | SemanticBuiltin(builtin, _) -> sprintf "SemanticBuiltin(%s,%s)" (semanticDomainName builtin.Domain) builtin.Name
     | Intrinsic(intrinsic, _) -> sprintf "Intrinsic(%A)" intrinsic
@@ -855,7 +855,7 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "runtime_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
     | JsCall(f, args) ->
         sprintf "js_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
-    | FSharpCall(f, args) ->
+    | PlainClosureCall(f, args) ->
         sprintf "fsharp_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
     | WasmCall(f, args) ->
         sprintf "wasm_call(%s)(%s)" (prettyPrint f) (args |> List.map prettyPrint |> String.concat ", ")
@@ -911,7 +911,7 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
     | JsNewArray elems -> elems |> List.map modifiedVars |> Set.unionMany
     | RuntimeCall(f, args)
     | JsCall(f, args)
-    | FSharpCall(f, args)
+    | PlainClosureCall(f, args)
     | WasmCall(f, args) -> Set.union (modifiedVars f) (args |> List.map modifiedVars |> Set.unionMany)
     | SemanticBuiltin(_, args) -> args |> List.map modifiedVars |> Set.unionMany
     | Intrinsic(_, args) -> args |> List.map modifiedVars |> Set.unionMany
@@ -1005,7 +1005,7 @@ let freeVars (expr: Expr) : Set<Ident> =
             for e in elems do work.Push(e, bound)
         | RuntimeCall(f, args)
         | JsCall(f, args)
-        | FSharpCall(f, args)
+        | PlainClosureCall(f, args)
         | WasmCall(f, args) ->
             for a in args do work.Push(a, bound)
             work.Push(f, bound)

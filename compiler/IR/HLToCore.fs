@@ -110,7 +110,7 @@ let rec isSimple (e: HL.Expr) : bool =
     | HL.FSharpFieldSet(_, receiver, slot, value) -> isSimple receiver && isSimple slot && isSimple value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
-    | HL.FSharpCall(func, args)
+    | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> isSimple func && args |> List.forall isSimple
     | HL.Load(_, ptr) -> isSimple ptr
     | HL.JsPropGet(obj, _) -> isSimple obj
@@ -370,10 +370,10 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let func', b0 = liftArg gen func
         let args', b1 = liftArgs gen args
         wrapBinds (b0 @ b1) (HL.JsCall(func', args'))
-    | HL.FSharpCall(func, args) ->
+    | HL.PlainClosureCall(func, args) ->
         let func', b0 = liftArg gen func
         let args', b1 = liftArgs gen args
-        wrapBinds (b0 @ b1) (HL.FSharpCall(func', args'))
+        wrapBinds (b0 @ b1) (HL.PlainClosureCall(func', args'))
     | HL.WasmCall(func, args) ->
         let func', b0 = liftArg gen func
         let args', b1 = liftArgs gen args
@@ -521,13 +521,13 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         let s1, f = exprOf gen func
         let s2, es = argsOf gen args
         s1 @ s2, C.EJsClosureCall(f, es)
-    | HL.FSharpCall(HL.Var name, args) when gen.KnownFunctions.Contains name ->
+    | HL.PlainClosureCall(HL.Var name, args) when gen.KnownFunctions.Contains name ->
         let ss, es = argsOf gen args
-        ss, C.EFSharpClosureCall(C.EFuncAddr name, es)
-    | HL.FSharpCall(func, args) ->
+        ss, C.EPlainClosureCall(C.EFuncAddr name, es)
+    | HL.PlainClosureCall(func, args) ->
         let s1, f = exprOf gen func
         let s2, es = argsOf gen args
-        s1 @ s2, C.EFSharpClosureCall(f, es)
+        s1 @ s2, C.EPlainClosureCall(f, es)
     | HL.WasmCall(HL.Var name, args) when gen.KnownFunctions.Contains name ->
         let ss, es = argsOf gen args
         ss, C.ECall(C.EFuncAddr name, es)
@@ -659,7 +659,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
     | HL.Lit _ | HL.Var _
     | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsNewArray _ | HL.ICGet _
-    | HL.RuntimeCall _ | HL.JsCall _ | HL.FSharpCall _ | HL.WasmCall _
+    | HL.RuntimeCall _ | HL.JsCall _ | HL.PlainClosureCall _ | HL.WasmCall _
     | HL.SemanticBuiltin _ | HL.FSharpFieldGet _ | HL.FSharpFieldSet _ | HL.Intrinsic _ ->
         let ss, expr = exprOf gen e
         wrapStmts ss (C.THalt expr)
@@ -832,7 +832,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
     | HL.Lit _ | HL.Var _
     | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsNewArray _ | HL.ICGet _
-    | HL.RuntimeCall _ | HL.JsCall _ | HL.FSharpCall _ | HL.WasmCall _
+    | HL.RuntimeCall _ | HL.JsCall _ | HL.PlainClosureCall _ | HL.WasmCall _
     | HL.SemanticBuiltin _ | HL.FSharpFieldGet _ | HL.FSharpFieldSet _ | HL.Intrinsic _ ->
         let ss, _ = exprOf gen e
         wrapStmts ss (C.TContinue(0, []))

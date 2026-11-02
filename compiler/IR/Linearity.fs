@@ -115,7 +115,6 @@ type LExpr =
     | LJsCallIndirect of var: Ident * addr: LValue * args: LValue list * body: LExpr
     | LJsClosureCall of var: Ident * closure: LValue * args: LValue list * body: LExpr
     | LInternalClosureCall of var: Ident * closure: LValue * args: LValue list * body: LExpr
-    | LFSharpClosureCall of var: Ident * closure: LValue * args: LValue list * body: LExpr
 
     // Exception handling
     | LPushCatch of handler: Ident * body: LExpr
@@ -255,8 +254,6 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
         Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
     | LInternalClosureCall(var, closure, args, body) ->
         Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
-    | LFSharpClosureCall(var, closure, args, body) ->
-        Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
 
     | LTry(body, catches, catchAll) ->
         let bodyFv = freeVarsL body
@@ -296,7 +293,6 @@ let rec private containsEnvGet (e: LExpr) : bool =
     | LJsCallIndirect(_, _, _, body)
     | LJsClosureCall(_, _, _, body)
     | LInternalClosureCall(_, _, _, body)
-    | LFSharpClosureCall(_, _, _, body)
     | LPushCatch(_, body)
     | LPopCatch body
     | LLetCont(_, _, _, _, body) -> containsEnvGet body
@@ -340,8 +336,7 @@ let private readsClosureEnv (expr: LExpr) : bool =
         | LJsCall(_, _, _, body)
         | LJsCallIndirect(_, _, _, body)
         | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body)
-        | LFSharpClosureCall(_, _, _, body) ->
+        | LInternalClosureCall(_, _, _, body) ->
             work.Push(body)
         | LPushCatch(_, body)
         | LPopCatch body ->
@@ -568,11 +563,6 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
             let largs = linearizeValues args
             let tmp = curCtx.Fresh.Fresh "clo"
             item.Cont (applyStack (LInternalClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
-        | CpsAppFSharpClosure(closure, args, cont) ->
-            let lclosure = linearizeValue closure
-            let largs = linearizeValues args
-            let tmp = curCtx.Fresh.Fresh "fsharp_clo"
-            item.Cont (applyStack (LFSharpClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
         | CpsIfJsBool(cond, thn, els) ->
             let lcond = linearizeValue cond
             push curCtx thn [] (fun lthn ->
@@ -793,8 +783,6 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%stry =\n%s\n%s%s" indent (prettyExpr i body) catchesStr catchAllStr
     | LInternalClosureCall(x, clo, args, body) ->
         sprintf "%slet %s = internal_closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
-    | LFSharpClosureCall(x, clo, args, body) ->
-        sprintf "%slet %s = fsharp_closure_call %s(%s)\n%s" indent (Ident.toLabel x) (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (prettyExpr indent body)
     | LLetEnvGet(x, env, slot, body) ->
         sprintf "%slet %s = %s[%d]\n%s" indent (Ident.toLabel x) (Ident.toLabel env) slot (prettyExpr indent body)
     | LPushCatch(handler, body) ->

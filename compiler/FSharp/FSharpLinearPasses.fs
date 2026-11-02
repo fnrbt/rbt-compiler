@@ -191,10 +191,6 @@ let rec private exprMentionsAliases aliases expr =
             valueUsesAny aliases closure
             || many args
             || exprMentionsAliases (Set.remove var aliases) body
-        | LFSharpClosureCall(var, closure, args, body) ->
-            valueUsesAny aliases closure
-            || many args
-            || exprMentionsAliases (Set.remove var aliases) body
         | LTry(body, catches, catchAll) ->
             exprMentionsAliases aliases body
             || (catches
@@ -368,9 +364,6 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
             | LInternalClosureCall(var, closure, args, body) ->
                 let body', stats = optExpr body
                 LInternalClosureCall(var, closure, args, body'), stats
-            | LFSharpClosureCall(var, closure, args, body) ->
-                let body', stats = optExpr body
-                LFSharpClosureCall(var, closure, args, body'), stats
             | LTry(body, catches, catchAll) ->
                 let body', bodyStats = optExpr body
                 let catches', catchStats =
@@ -480,9 +473,6 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 | LInternalClosureCall(var, closure, args, body) ->
                     if Set.contains var aliases || valueUsesAny aliases closure || valuesUseAny aliases args then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
-                | LFSharpClosureCall(var, closure, args, body) ->
-                    if Set.contains var aliases || valueUsesAny aliases closure || valuesUseAny aliases args then None
-                    else tryAnalyzeFreshAggregate aliases elems plan body
                 | LLetCont _
                 | LIfJsBool _
                 | LIfRawBool _
@@ -572,9 +562,6 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 | LInternalClosureCall(var, closure, args, body) ->
                     let body', stats = rewriteFreshAggregateUses aliases elems body
                     LInternalClosureCall(var, closure, args, body'), stats
-                | LFSharpClosureCall(var, closure, args, body) ->
-                    let body', stats = rewriteFreshAggregateUses aliases elems body
-                    LFSharpClosureCall(var, closure, args, body'), stats
                 | _ ->
                     if exprMentionsAliases aliases expr then
                         failwith "unexpected escaping use while rewriting fresh F# aggregate"

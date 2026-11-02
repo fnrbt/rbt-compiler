@@ -67,7 +67,6 @@ type Stmt =
     | SJsCallIndirect of Var * Atom * Atom list
     | SJsClosureCall of Var * Atom * Atom list
     | SInternalClosureCall of Var * Atom * Atom list
-    | SFSharpClosureCall of Var * Atom * Atom list
     | SBuiltin of Var * string * Atom list
     | SSemanticBuiltin of Var * HighLang.SemanticBuiltinRef * Atom list
     | SIntrinsic of Var * Intrinsic * Atom list
@@ -178,7 +177,6 @@ let prettyStmt (s: Stmt) : string =
     | SJsCallIndirect(r, addr, args) -> sprintf "let %s = js_call_indirect(%s)(%s)" (Ident.toLabel r) (prettyAtom addr) (atoms args)
     | SJsClosureCall(r, clo, args) -> sprintf "let %s = js_closure_call(%s)(%s)" (Ident.toLabel r) (prettyAtom clo) (atoms args)
     | SInternalClosureCall(r, clo, args) -> sprintf "let %s = internal_closure_call(%s)(%s)" (Ident.toLabel r) (prettyAtom clo) (atoms args)
-    | SFSharpClosureCall(r, clo, args) -> sprintf "let %s = fsharp_closure_call(%s)(%s)" (Ident.toLabel r) (prettyAtom clo) (atoms args)
     | SBuiltin(r, name, args) -> sprintf "let %s = @%s(%s)" (Ident.toLabel r) name (atoms args)
     | SSemanticBuiltin(r, builtin, args) -> sprintf "let %s = @%s:%s(%s)" (Ident.toLabel r) (HighLang.semanticDomainName builtin.Domain) builtin.Name (atoms args)
     | SIntrinsic(r, intr, args) -> sprintf "let %s = %%%A(%s)" (Ident.toLabel r) intr (atoms args)

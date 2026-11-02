@@ -131,7 +131,7 @@ let rec private freeVarsExpr (e: C.Expr) : Set<C.Var> =
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> freeVarsExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> freeVarsExpr obj
     | C.EJsPropGetDyn(obj, key) -> Set.union (freeVarsExpr obj) (freeVarsExpr key)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
         args |> List.fold (fun acc a -> Set.union acc (freeVarsExpr a)) (freeVarsExpr f)
     | C.EMakeClosure(_, caps) -> caps |> List.fold (fun acc e -> Set.union acc (freeVarsExpr e)) Set.empty
 
@@ -145,7 +145,7 @@ let rec private containsEnvGetExpr (e: C.Expr) : bool =
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> containsEnvGetExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> containsEnvGetExpr obj
     | C.EJsPropGetDyn(obj, key) -> containsEnvGetExpr obj || containsEnvGetExpr key
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
         containsEnvGetExpr f || (args |> List.exists containsEnvGetExpr)
     | C.EMakeClosure(_, caps) -> caps |> List.exists containsEnvGetExpr
 
@@ -402,8 +402,8 @@ let rec private escapingAddrsExpr (e: C.Expr) : Set<Ident> =
     | C.EJsCall(C.EFuncAddr _, args) ->
         // Callee is NOT escaping — but args might contain escaping refs
         args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) Set.empty
-    | C.EFSharpClosureCall(C.EFuncAddr _, args) ->
-        // F# direct calls are initially represented as EFSharpClosureCall so
+    | C.EPlainClosureCall(C.EFuncAddr _, args) ->
+        // F# direct calls are initially represented as EPlainClosureCall so
         // first-class F# function values can use the F# calling convention.
         // A literal EFuncAddr callee is still a direct call, not a value escape.
         args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) Set.empty
@@ -426,7 +426,7 @@ let rec private escapingAddrsExpr (e: C.Expr) : Set<Ident> =
         args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr clo)
     | C.EInternalClosureCall(clo, args) ->
         args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr clo)
-    | C.EFSharpClosureCall(clo, args) ->
+    | C.EPlainClosureCall(clo, args) ->
         args |> List.fold (fun acc a -> Set.union acc (escapingAddrsExpr a)) (escapingAddrsExpr clo)
     | C.EMakeClosure(_, caps) ->
         caps |> List.fold (fun acc e -> Set.union acc (escapingAddrsExpr e)) Set.empty
@@ -474,7 +474,7 @@ let rec private nonTailCallAddrsExpr (e: C.Expr) : Set<Ident> =
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (Set.singleton name)
     | C.EJsCall(C.EFuncAddr name, args) ->
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (Set.singleton name)
-    | C.EFSharpClosureCall(C.EFuncAddr name, args) ->
+    | C.EPlainClosureCall(C.EFuncAddr name, args) ->
         // Same direct-call shape as ECall(EFuncAddr, ...) once closure conversion
         // lowers it, so preserve the non-tail promotion rule for capturable locals.
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (Set.singleton name)
@@ -488,7 +488,7 @@ let rec private nonTailCallAddrsExpr (e: C.Expr) : Set<Ident> =
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr clo)
     | C.EInternalClosureCall(clo, args) ->
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr clo)
-    | C.EFSharpClosureCall(clo, args) ->
+    | C.EPlainClosureCall(clo, args) ->
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) (nonTailCallAddrsExpr clo)
     | C.EPrim(_, args) | C.EJsPrim(_, args) | C.EJsNewArray args
     | C.EBuiltin(_, args) | C.ESemanticBuiltin(_, args) | C.EIntrinsic(_, args) ->
@@ -511,7 +511,7 @@ let rec private nonTailCallAddrsTerm (t: C.Term) : Set<Ident> =
     match t with
     | C.THalt(C.ECall(C.EFuncAddr _, args))
     | C.THalt(C.ERuntimeCall(C.EFuncAddr _, args))
-    | C.THalt(C.EFSharpClosureCall(C.EFuncAddr _, args)) ->
+    | C.THalt(C.EPlainClosureCall(C.EFuncAddr _, args)) ->
         // Tail call — the callee name is NOT added, only recurse into args
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) Set.empty
     | C.THalt e -> nonTailCallAddrsExpr e
@@ -546,7 +546,7 @@ let rec private allFuncAddrsExpr (e: C.Expr) : Set<Ident> =
     | C.ELoad(_, ptr) | C.EAllocBox ptr | C.ELoadBox ptr -> allFuncAddrsExpr ptr
     | C.EJsPropGet(obj, _) | C.EICGet(obj, _, _) -> allFuncAddrsExpr obj
     | C.EJsPropGetDyn(obj, key) -> Set.union (allFuncAddrsExpr obj) (allFuncAddrsExpr key)
-    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+    | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
         args |> List.fold (fun acc a -> Set.union acc (allFuncAddrsExpr a)) (allFuncAddrsExpr f)
     | C.EMakeClosure(name, caps) ->
         caps |> List.fold (fun acc e -> Set.union acc (allFuncAddrsExpr e)) (Set.singleton name)
@@ -690,7 +690,7 @@ let private insertEnvArgExpr (ctx: RewriteCtx) (name: Ident) (envExpr: C.Expr) (
 /// lowering never has to recover the callee of a closure call.
 let private namedClosureCall (ctx: RewriteCtx) (name: Ident) (clo: C.Expr) (args: C.Expr list) : C.Expr =
     if (declaredConv ctx name).HasThis then C.EJsClosureCall(clo, args)
-    else C.EFSharpClosureCall(clo, args)
+    else C.EPlainClosureCall(clo, args)
 
 /// Every (var, box) boxing decision made during the current rewrite round,
 /// including inside nested function-body scopes whose BoxAccum is private.
@@ -720,7 +720,7 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
             | C.EJsPropGetDyn(obj, key) ->
                 validateExpr boxedSet false obj
                 validateExpr boxedSet false key
-            | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+            | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args) | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
                 validateExpr boxedSet false f
                 args |> List.iter (validateExpr boxedSet false)
             | _ -> ()
@@ -905,7 +905,7 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
         C.EJsClosureCall(rewriteExpr ctx clo, args |> List.map (rewriteExpr ctx))
     | C.EInternalClosureCall(clo, args) ->
         C.EInternalClosureCall(rewriteExpr ctx clo, args |> List.map (rewriteExpr ctx))
-    | C.EFSharpClosureCall(clo, args) ->
+    | C.EPlainClosureCall(clo, args) ->
         let args' = args |> List.map (rewriteExpr ctx)
         match clo with
         | C.EFuncAddr name ->
@@ -925,7 +925,7 @@ let rec private rewriteExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
                     | None ->
                         C.ECall(C.EFuncAddr name, args')
         | _ ->
-            C.EFSharpClosureCall(rewriteExpr ctx clo, args')
+            C.EPlainClosureCall(rewriteExpr ctx clo, args')
     | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
     | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map (rewriteExpr ctx))
     | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map (rewriteExpr ctx))
@@ -1000,7 +1000,7 @@ let rec private rewriteSelfOnlyExpr (selfName: Ident) (selfConv: FunConv) (e: C.
         C.EJsClosureCall(rewriteSelfOnlyExpr selfName selfConv clo, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
     | C.EInternalClosureCall(clo, args) ->
         C.EInternalClosureCall(rewriteSelfOnlyExpr selfName selfConv clo, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
-    | C.EFSharpClosureCall(clo, args) ->
+    | C.EPlainClosureCall(clo, args) ->
         let args' = args |> List.map (rewriteSelfOnlyExpr selfName selfConv)
         match clo with
         | C.EFuncAddr name when name = selfName ->
@@ -1008,7 +1008,7 @@ let rec private rewriteSelfOnlyExpr (selfName: Ident) (selfConv: FunConv) (e: C.
         | C.EFuncAddr name ->
             C.ECall(C.EFuncAddr name, args')
         | _ ->
-            C.EFSharpClosureCall(rewriteSelfOnlyExpr selfName selfConv clo, args')
+            C.EPlainClosureCall(rewriteSelfOnlyExpr selfName selfConv clo, args')
     | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
     | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
     | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map (rewriteSelfOnlyExpr selfName selfConv))
@@ -1040,13 +1040,13 @@ let rec private preSibExpr (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (e: C.Expr) 
     | C.ERuntimeCall(f, args) -> C.ERuntimeCall(r f, List.map r args)
     | C.EJsCall(C.EFuncAddr name, args) when Map.containsKey name m ->
         C.EJsClosureCall(C.EVar(Map.find name m), List.map r args)
-    | C.EFSharpClosureCall(C.EFuncAddr name, args) when Map.containsKey name m ->
+    | C.EPlainClosureCall(C.EFuncAddr name, args) when Map.containsKey name m ->
         namedClosureCall ctx name (C.EVar(Map.find name m)) (List.map r args)
     | C.ECall(f, args) -> C.ECall(r f, List.map r args)
     | C.EJsCall(f, args) -> C.EJsCall(r f, List.map r args)
     | C.EJsClosureCall(f, args) -> C.EJsClosureCall(r f, List.map r args)
     | C.EInternalClosureCall(f, args) -> C.EInternalClosureCall(r f, List.map r args)
-    | C.EFSharpClosureCall(f, args) -> C.EFSharpClosureCall(r f, List.map r args)
+    | C.EPlainClosureCall(f, args) -> C.EPlainClosureCall(r f, List.map r args)
     | C.EPrim(op, args) -> C.EPrim(op, List.map r args)
     | C.EJsPrim(op, args) -> C.EJsPrim(op, List.map r args)
     | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
@@ -2026,7 +2026,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                                 C.EJsClosureCall(rewriteFastExpr callee, args')
                         | C.EJsClosureCall(clo, args) -> C.EJsClosureCall(rewriteFastExpr clo, args |> List.map rewriteFastExpr)
                         | C.EInternalClosureCall(clo, args) -> C.EInternalClosureCall(rewriteFastExpr clo, args |> List.map rewriteFastExpr)
-                        | C.EFSharpClosureCall(clo, args) ->
+                        | C.EPlainClosureCall(clo, args) ->
                             let args' = args |> List.map rewriteFastExpr
                             match clo with
                             | C.EFuncAddr name when name = f.Name ->
@@ -2034,7 +2034,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                             | C.EFuncAddr name ->
                                 C.ECall(C.EFuncAddr name, args')
                             | _ ->
-                                C.EFSharpClosureCall(rewriteFastExpr clo, args')
+                                C.EPlainClosureCall(rewriteFastExpr clo, args')
                         | C.EBuiltin(name, _) -> legacyBuiltinError "ClosureConvert" name
                         | C.ESemanticBuiltin(builtin, args) -> C.ESemanticBuiltin(builtin, args |> List.map rewriteFastExpr)
                         | C.EIntrinsic(intr, args) -> C.EIntrinsic(intr, args |> List.map rewriteFastExpr)

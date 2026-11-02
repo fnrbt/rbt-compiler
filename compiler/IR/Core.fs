@@ -30,7 +30,7 @@ type Expr =
     | EJsCall of Expr * Expr list
     | EJsClosureCall of Expr * Expr list
     | EInternalClosureCall of Expr * Expr list
-    | EFSharpClosureCall of Expr * Expr list
+    | EPlainClosureCall of Expr * Expr list
     | EBuiltin of string * Expr list
     | ESemanticBuiltin of HighLang.SemanticBuiltinRef * Expr list
     | EIntrinsic of Intrinsic * Expr list
@@ -124,7 +124,7 @@ let rec prettyExpr (e: Expr) : string =
     | EJsCall(f, args) -> sprintf "js_call(%s)(%s)" (prettyExpr f) (exprs args)
     | EJsClosureCall(clo, args) -> sprintf "js_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
     | EInternalClosureCall(clo, args) -> sprintf "internal_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
-    | EFSharpClosureCall(clo, args) -> sprintf "fsharp_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
+    | EPlainClosureCall(clo, args) -> sprintf "plain_closure_call(%s)(%s)" (prettyExpr clo) (exprs args)
     | EBuiltin(name, args) -> sprintf "@%s(%s)" name (exprs args)
     | ESemanticBuiltin(builtin, args) -> sprintf "@%s:%s(%s)" (HighLang.semanticDomainName builtin.Domain) builtin.Name (exprs args)
     | EIntrinsic(intr, args) -> sprintf "%%%A(%s)" intr (exprs args)

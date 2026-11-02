@@ -228,8 +228,7 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     | LJsCall(_, _, _, body) -> containsAppCont contName body
     | LJsCallIndirect(_, _, _, body) -> containsAppCont contName body
     | LJsClosureCall(_, _, _, body) -> containsAppCont contName body
-    | LInternalClosureCall(_, _, _, body)
-    | LFSharpClosureCall(_, _, _, body) -> containsAppCont contName body
+    | LInternalClosureCall(_, _, _, body) -> containsAppCont contName body
     | LTry(body, catches, catchAll) ->
         containsAppCont contName body ||
         catches |> List.exists (fun (_, _, h) -> containsAppCont contName h) ||
@@ -252,8 +251,7 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
     | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
     | LJsClosureCall(_, _, _, body)
-    | LInternalClosureCall(_, _, _, body)
-    | LFSharpClosureCall(_, _, _, body) ->
+    | LInternalClosureCall(_, _, _, body) ->
         countAppCont contName body
     | LLetCont(_, _, _, contBody, body) ->
         countAppCont contName contBody + countAppCont contName body
@@ -281,8 +279,7 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
     | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
     | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
     | LJsClosureCall(_, _, _, body)
-    | LInternalClosureCall(_, _, _, body)
-    | LFSharpClosureCall(_, _, _, body) ->
+    | LInternalClosureCall(_, _, _, body) ->
         countAppContInCurrentContinuation contName body
     | LLetCont(_, _, _, _nestedContBody, body) ->
         countAppContInCurrentContinuation contName body
@@ -316,7 +313,6 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
         | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
         | LJsClosureCall(_, _, _, body)
         | LInternalClosureCall(_, _, _, body)
-        | LFSharpClosureCall(_, _, _, body)
         | LPopCatch body -> scan body
         | LLetCont(_, _, _, contBody, body) -> scan contBody; scan body
         | LIfJsBool(_, thn, els)
@@ -362,7 +358,6 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
         | LJsClosureCall(_, _, _, body)
         | LInternalClosureCall(_, _, _, body)
-        | LFSharpClosureCall(_, _, _, body)
         | LPushCatch(_, body)
         | LPopCatch body -> scan body
         | LIfJsBool(_, thn, els)
@@ -534,8 +529,7 @@ let private containsEnvGetL (expr: LExpr) : bool =
         | LJsCall(_, _, _, body)
         | LJsCallIndirect(_, _, _, body)
         | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body)
-        | LFSharpClosureCall(_, _, _, body) ->
+        | LInternalClosureCall(_, _, _, body) ->
             work.Push(body)
         | LLetCont(_, _, _, contBody, body) ->
             work.Push(body)
@@ -574,8 +568,7 @@ let private collectAddressTakenFunctions (prog: LProgram) =
         | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
         | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
         | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body)
-        | LFSharpClosureCall(_, _, _, body) ->
+        | LInternalClosureCall(_, _, _, body) ->
             walk body
         | LLetCont(_, _, _, contBody, body) ->
             walk contBody
@@ -620,8 +613,7 @@ let private collectDirectCallArgCounts (prog: LProgram) =
         | LJsCall(_, _, _, body)
         | LJsCallIndirect(_, _, _, body)
         | LJsClosureCall(_, _, _, body)
-        | LInternalClosureCall(_, _, _, body)
-        | LFSharpClosureCall(_, _, _, body) ->
+        | LInternalClosureCall(_, _, _, body) ->
             walk body
         | LLetCont(_, _, _, contBody, body) ->
             walk contBody
@@ -659,8 +651,7 @@ let private containsJsArgumentsBuiltin (expr: LExpr) =
             | LCall(_, _, _, body) | LCallIndirect(_, _, _, body)
             | LJsCall(_, _, _, body) | LJsCallIndirect(_, _, _, body)
             | LJsClosureCall(_, _, _, body)
-            | LInternalClosureCall(_, _, _, body)
-            | LFSharpClosureCall(_, _, _, body) ->
+            | LInternalClosureCall(_, _, _, body) ->
                 walk body
             | LLetCont(_, _, _, contBody, body) ->
                 walk contBody
@@ -1050,33 +1041,6 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                         callBody b)))))
                     clearLinearPrimCse cse
                     cur <- body
-                | LFSharpClosureCall(var, closure, args, body) ->
-                    clearLinearPrimCse cse
-                    let vreg = bindVar ctx var
-                    let closureAtom = lowerValue ctx closure
-                    let argAtoms = lowerValues ctx args
-                    let fIdxReg = fresh ctx
-                    let idxReg = fresh ctx
-                    let entryAddrReg = fresh ctx
-                    let funcPtrReg = fresh ctx
-                    let funcTableBase = funcTableBaseAddr
-                    // The plain closure protocol: closure first, then the arguments,
-                    // all positional. It is the ONE convention of an F# closure call,
-                    // whatever the callee, so no callee has to be recovered here. A
-                    // receiver-taking function is never reached this way: closure
-                    // conversion turns a named call to one into LJsClosureCall, and no
-                    // front-end lets one become an F# function value (QuoteLang
-                    // rejects it at compile time; the F# front-ends create none).
-                    let fsharpCallBody b =
-                        Low.CallIndirect(vreg, Low.Vreg funcPtrReg, closureAtom :: argAtoms, b)
-                    frames.Add(fun b ->
-                        Low.LetHeapLoad(fIdxReg, W32, closureAtom, ClosureLayout.FuncIdxOffset,
-                            Low.LetPrim(idxReg, Low.LowOp(IAnd W64), [Low.Vreg fIdxReg; Low.Lit ~~~7L],
-                                Low.LetPrim(entryAddrReg, Low.LowOp(IAdd W64), [Low.Lit funcTableBase; Low.Vreg idxReg],
-                                    Low.LetLoad(funcPtrReg, W64, Low.Vreg entryAddrReg,
-                                        fsharpCallBody b)))))
-                    clearLinearPrimCse cse
-                    cur <- body
                 | LIfJsBool _ | LIfRawBool _ | LHalt _ ->
                     keepGoing <- false
                 | LLetCont _ | LAppCont _ | LTry _ | LThrow _ ->
@@ -1443,8 +1407,7 @@ let lowerProgramWithOptimizationContract
             | Linearity.LCall(_, _, _, body) | Linearity.LCallIndirect(_, _, _, body)
             | Linearity.LJsCall(_, _, _, body) | Linearity.LJsCallIndirect(_, _, _, body)
             | Linearity.LJsClosureCall(_, _, _, body)
-            | Linearity.LInternalClosureCall(_, _, _, body)
-            | Linearity.LFSharpClosureCall(_, _, _, body) -> countStack.Push(body)
+            | Linearity.LInternalClosureCall(_, _, _, body) -> countStack.Push(body)
             | Linearity.LLetCont(_, _, _, contBody, body) -> countStack.Push(body); countStack.Push(contBody)
             | Linearity.LIfJsBool(_, thn, els)
             | Linearity.LIfRawBool(_, thn, els) -> countStack.Push(thn); countStack.Push(els)

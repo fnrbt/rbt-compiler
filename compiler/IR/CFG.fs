@@ -64,7 +64,7 @@ let blockDefs (b: CoreBlock) : Var list =
         | SCall(r, _, _) | SCallIndirect(r, _, _)
         | SJsCall(r, _, _) | SJsCallIndirect(r, _, _)
         | SJsClosureCall(r, _, _)
-        | SInternalClosureCall(r, _, _) | SFSharpClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
+        | SInternalClosureCall(r, _, _) | SSemanticBuiltin(r, _, _)
         | SIntrinsic(r, _, _) -> [r]
         | SBuiltin(_, name, _) ->
             legacyBuiltinError "CFG.blockDefs" name

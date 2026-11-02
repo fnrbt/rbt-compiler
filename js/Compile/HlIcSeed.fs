@@ -137,8 +137,8 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             HL.RuntimeCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
         | HL.JsCall(func, args) ->
             HL.JsCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
-        | HL.FSharpCall(func, args) ->
-            HL.FSharpCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
+        | HL.PlainClosureCall(func, args) ->
+            HL.PlainClosureCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
         | HL.WasmCall(func, args) ->
             HL.WasmCall(go allowRewrite inLoop func, List.map (go allowRewrite inLoop) args)
         | HL.SemanticBuiltin(builtin, args) ->

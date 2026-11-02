@@ -98,7 +98,6 @@ type CpsExpr =
     | CpsAppJsFunIndirect of addr: CpsValue * args: CpsValue list * cont: Ident
     | CpsAppJsClosure of closure: CpsValue * args: CpsValue list * cont: Ident
     | CpsAppInternalClosure of closure: CpsValue * args: CpsValue list * cont: Ident
-    | CpsAppFSharpClosure of closure: CpsValue * args: CpsValue list * cont: Ident
 
     // Exception handling (regions, not edges)
     | CpsPushCatch of handler: Ident * body: CpsExpr
@@ -226,6 +225,4 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
         sprintf "%sjs_closure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
     | CpsAppInternalClosure(clo, args, k) ->
         sprintf "%sinternal_closure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
-    | CpsAppFSharpClosure(clo, args, k) ->
-        sprintf "%sfsharp_closure_call %s(%s) -> %s" indent (prettyValue clo) (args |> List.map prettyValue |> String.concat ", ") (Ident.toLabel k)
     | _ -> sprintf "%s<unhandled>" indent

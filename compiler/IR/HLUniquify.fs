@@ -90,7 +90,7 @@ let rec private maxNs (e: HL.Expr) : int =
         max (maxNs obj) (max (maxNs key) (maxNs v))
     | HL.RuntimeCall(f, args)
     | HL.JsCall(f, args)
-    | HL.FSharpCall(f, args)
+    | HL.PlainClosureCall(f, args)
     | HL.WasmCall(f, args) -> max (maxNs f) (maxExprs args)
     | HL.Throw(_, payload) -> maxExprs payload
     | HL.Try(body, catches, catchAll) ->
@@ -177,7 +177,7 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
     | HL.JsNewArray elems -> HL.JsNewArray(elems |> List.map (rewrite gen env))
     | HL.RuntimeCall(f, args) -> HL.RuntimeCall(rewrite gen env f, args |> List.map (rewrite gen env))
     | HL.JsCall(f, args) -> HL.JsCall(rewrite gen env f, args |> List.map (rewrite gen env))
-    | HL.FSharpCall(f, args) -> HL.FSharpCall(rewrite gen env f, args |> List.map (rewrite gen env))
+    | HL.PlainClosureCall(f, args) -> HL.PlainClosureCall(rewrite gen env f, args |> List.map (rewrite gen env))
     | HL.WasmCall(f, args) -> HL.WasmCall(rewrite gen env f, args |> List.map (rewrite gen env))
     | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, args |> List.map (rewrite gen env))
     | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, args |> List.map (rewrite gen env))

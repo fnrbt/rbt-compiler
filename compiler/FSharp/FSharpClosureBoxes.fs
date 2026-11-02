@@ -84,7 +84,7 @@ let rec private collectRawFloatExpr (seeds: System.Collections.Generic.HashSet<C
     | C.EJsPropGet(o, _) | C.EICGet(o, _, _) -> collectRawFloatExpr seeds o
     | C.EJsPropGetDyn(o, k) -> collectRawFloatExpr seeds o; collectRawFloatExpr seeds k
     | C.ECall(f, args) | C.ERuntimeCall(f, args) | C.EJsCall(f, args)
-    | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EFSharpClosureCall(f, args) ->
+    | C.EJsClosureCall(f, args) | C.EInternalClosureCall(f, args) | C.EPlainClosureCall(f, args) ->
         collectRawFloatExpr seeds f; args |> List.iter (collectRawFloatExpr seeds)
     | C.EMakeClosure(_, caps) -> caps |> List.iter (collectRawFloatExpr seeds)
 

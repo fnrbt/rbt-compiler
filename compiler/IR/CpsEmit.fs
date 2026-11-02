@@ -166,9 +166,6 @@ let private emitStmt (s: Stmt) (body: CpsExpr) : CpsExpr =
     | SInternalClosureCall(r, clo, args) ->
         let k = callGen.Fresh("K_clo")
         CpsLetCont(k, [r], OneShot, body, CpsAppInternalClosure(atomToValue clo, atomsToValues args, k))
-    | SFSharpClosureCall(r, clo, args) ->
-        let k = callGen.Fresh("K_fsharp_clo")
-        CpsLetCont(k, [r], OneShot, body, CpsAppFSharpClosure(atomToValue clo, atomsToValues args, k))
     | SBuiltin(_, name, _) ->
         failwithf
             "CpsEmit requires explicit SSemanticBuiltin nodes before lowering; found legacy builtin '%s'"
@@ -259,7 +256,7 @@ let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ide
             | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
             | CpsPushCatch(_, body) | CpsPopCatch body ->
                 cur <- body
-            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _ ->
+            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
                 linear <- false
             | CpsIfJsBool(_, thn, els)
             | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
@@ -296,7 +293,7 @@ let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
             | CpsLetFuncAddr(_, _, body) | CpsLetICGet(_, _, _, _, body)
             | CpsPushCatch(_, body) | CpsPopCatch body ->
                 cur <- body
-            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _ ->
+            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
                 linear <- false
             | CpsIfJsBool(_, thn, els)
             | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
@@ -342,7 +339,7 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
                             | CpsLetFuncAddr(_, _, b) | CpsLetICGet(_, _, _, _, b)
                             | CpsPushCatch(_, b) | CpsPopCatch b ->
                                 cur <- b
-                            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _ ->
+                            | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
                                 lin <- false
                             | CpsIfJsBool(_, t, e)
                             | CpsIfRawBool(_, t, e) -> wl.Push(e); cur <- t
@@ -394,7 +391,7 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
         | CpsLetICGet(v, obj, h, ic, body) -> frames.Add(fun b -> CpsLetICGet(v, obj, h, ic, b)); cur <- body
         | CpsPushCatch(handler, body) -> frames.Add(fun b -> CpsPushCatch(handler, b)); cur <- body
         | CpsPopCatch body -> frames.Add(fun b -> CpsPopCatch b); cur <- body
-        | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ | CpsAppFSharpClosure _ ->
+        | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
             iterating <- false
         | _ -> iterating <- false
     // Handle the tail (non-linear) node

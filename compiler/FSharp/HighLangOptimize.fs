@@ -188,7 +188,7 @@ and private computeFreeVars expr =
     | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [freeVars receiver; freeVars slot; freeVars value]
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
-    | HL.FSharpCall(func, args)
+    | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> Set.union (freeVars func) (many args)
     | HL.Load(_, ptr) -> freeVars ptr
     | HL.Store(_, ptr, value) -> Set.union (freeVars ptr) (freeVars value)
@@ -250,7 +250,7 @@ let rec private nodeCount expr =
     | HL.FSharpFieldSet(_, receiver, slot, value) -> 1 + nodeCount receiver + nodeCount slot + nodeCount value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
-    | HL.FSharpCall(func, args)
+    | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> 1 + nodeCount func + many args
     | HL.Load(_, ptr) -> 1 + nodeCount ptr
     | HL.Store(_, ptr, value) -> 1 + nodeCount ptr + nodeCount value
@@ -295,7 +295,7 @@ let rec private hasHeavyControl expr =
     | HL.FSharpFieldSet(_, receiver, slot, value) -> hasHeavyControl receiver || hasHeavyControl slot || hasHeavyControl value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
-    | HL.FSharpCall(func, args)
+    | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> hasHeavyControl func || (args |> List.exists hasHeavyControl)
     | HL.Load(_, ptr) -> hasHeavyControl ptr
     | HL.Store(_, ptr, value) -> hasHeavyControl ptr || hasHeavyControl value
@@ -332,7 +332,7 @@ let rec private modifiedVars expr =
     | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [modifiedVars receiver; modifiedVars slot; modifiedVars value]
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
-    | HL.FSharpCall(func, args)
+    | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> Set.union (modifiedVars func) (many args)
     | HL.Load(_, ptr) -> modifiedVars ptr
     | HL.Store(_, ptr, value) -> Set.union (modifiedVars ptr) (modifiedVars value)
@@ -392,7 +392,7 @@ let rec private boundVars expr =
     | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [boundVars receiver; boundVars slot; boundVars value]
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
-    | HL.FSharpCall(func, args)
+    | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> Set.union (boundVars func) (many args)
     | HL.Load(_, ptr) -> boundVars ptr
     | HL.Store(_, ptr, value) -> Set.union (boundVars ptr) (boundVars value)
@@ -476,7 +476,7 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
         | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
         | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
         | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
-        | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
+        | HL.PlainClosureCall(func, args) -> HL.PlainClosureCall(go func, List.map go args)
         | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
         | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map go args)
         | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, List.map go args)
@@ -510,7 +510,7 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
                 HL.RuntimeCall(HL.Var name, args')
         | _ ->
             HL.RuntimeCall(HL.Var name, args')
-    | HL.FSharpCall(HL.Var name, args) ->
+    | HL.PlainClosureCall(HL.Var name, args) ->
         let args' = List.map go args
         match Map.tryFind name candidates with
         | Some(ps, body)
@@ -525,9 +525,9 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
                 |> Map.ofList
                 |> fun subst -> substitute subst body
             else
-                HL.FSharpCall(HL.Var name, args')
+                HL.PlainClosureCall(HL.Var name, args')
         | _ ->
-            HL.FSharpCall(HL.Var name, args')
+            HL.PlainClosureCall(HL.Var name, args')
     | HL.WasmCall(HL.Var name, args) ->
         let args' = List.map go args
         match Map.tryFind name candidates with
@@ -577,7 +577,7 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
     | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
     | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
     | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
-    | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
+    | HL.PlainClosureCall(func, args) -> HL.PlainClosureCall(go func, List.map go args)
     | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
     | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map go args)
     | HL.Intrinsic(intr, args) -> HL.Intrinsic(intr, List.map go args)
@@ -683,7 +683,7 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
     | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
     | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
     | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
-    | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
+    | HL.PlainClosureCall(func, args) -> HL.PlainClosureCall(go func, List.map go args)
     | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
     | HL.SemanticBuiltin(builtin, args) ->
         rewriteBuiltin builtin (args |> List.map go)
@@ -884,7 +884,7 @@ let rec private optimizeExprPass expr =
     | HL.JsNewArray elems -> HL.JsNewArray(List.map go elems)
     | HL.RuntimeCall(func, args) -> HL.RuntimeCall(go func, List.map go args)
     | HL.JsCall(func, args) -> HL.JsCall(go func, List.map go args)
-    | HL.FSharpCall(func, args) -> HL.FSharpCall(go func, List.map go args)
+    | HL.PlainClosureCall(func, args) -> HL.PlainClosureCall(go func, List.map go args)
     | HL.WasmCall(func, args) -> HL.WasmCall(go func, List.map go args)
     | HL.SemanticBuiltin(builtin, args) -> HL.SemanticBuiltin(builtin, List.map go args)
     | HL.Intrinsic(intrinsic, args) -> HL.Intrinsic(intrinsic, List.map go args)
@@ -988,7 +988,7 @@ let rec private orderOperands (expr: HL.Expr) : HL.Expr =
     | HL.JsNewArray elems -> node elems HL.JsNewArray
     | HL.RuntimeCall(func, args) -> node (func :: args) (function f :: rest -> HL.RuntimeCall(f, rest) | [] -> expr)
     | HL.JsCall(func, args) -> node (func :: args) (function f :: rest -> HL.JsCall(f, rest) | [] -> expr)
-    | HL.FSharpCall(func, args) -> node (func :: args) (function f :: rest -> HL.FSharpCall(f, rest) | [] -> expr)
+    | HL.PlainClosureCall(func, args) -> node (func :: args) (function f :: rest -> HL.PlainClosureCall(f, rest) | [] -> expr)
     | HL.WasmCall(func, args) -> node (func :: args) (function f :: rest -> HL.WasmCall(f, rest) | [] -> expr)
     | HL.SemanticBuiltin(builtin, args) -> node args (fun args' -> HL.SemanticBuiltin(builtin, args'))
     | HL.Intrinsic(intrinsic, args) -> node args (fun args' -> HL.Intrinsic(intrinsic, args'))

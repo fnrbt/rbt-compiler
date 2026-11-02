@@ -212,8 +212,6 @@ let private recExprUsesContOrValue (name: Ident) (expr: CpsExpr) =
             valueUses name closure || cont = name || valuesUse name args
         | CpsAppInternalClosure(closure, args, cont) ->
             valueUses name closure || cont = name || valuesUse name args
-        | CpsAppFSharpClosure(closure, args, cont) ->
-            valueUses name closure || cont = name || valuesUse name args
         | CpsTry(body, catches, catchAll) ->
             go body
             || (catches |> List.exists (fun (_, pars, h) -> not (List.contains name pars) && go h))
@@ -280,7 +278,6 @@ let measureExpr (expr: CpsExpr) : ProgramMetrics =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
         | CpsHalt _ ->
@@ -435,10 +432,6 @@ let private collectContinuationSelfUses (expr: CpsExpr) =
             markValue closure
             markIdent cont
             markValues args
-        | CpsAppFSharpClosure(closure, args, cont) ->
-            markValue closure
-            markIdent cont
-            markValues args
         | CpsTry(body, catches, catchAll) ->
             go body
             catches |> List.iter (fun (_, pars, h) -> withInactiveMany pars (fun () -> go h))
@@ -559,7 +552,6 @@ let optimizeExpr (expr: CpsExpr) : CpsExpr * int64 =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
         | CpsHalt _ ->
@@ -638,7 +630,6 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
         | CpsHalt _ ->
@@ -756,10 +747,6 @@ let private collectContinuationFacts (program: CpsProgram) =
             markValue closure
             markValues args
             if defs.ContainsKey cont then unsafe.Add cont |> ignore
-        | CpsAppFSharpClosure(closure, args, cont) ->
-            markValue closure
-            markValues args
-            if defs.ContainsKey cont then unsafe.Add cont |> ignore
         | CpsTry(body, catches, catchAll) ->
             collectUnsafe body
             catches |> List.iter (fun (_, _, h) -> collectUnsafe h)
@@ -815,7 +802,6 @@ let private collectContinuationFacts (program: CpsProgram) =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsThrow _
         | CpsHalt _ ->
             ()
@@ -918,7 +904,6 @@ let private pruneContinuationParams (program: CpsProgram) =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsThrow _
         | CpsHalt _ ->
             e
@@ -1009,8 +994,6 @@ let private substituteExpr subst expr =
                 CpsAppJsClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont)
             | CpsAppInternalClosure(closure, args, cont) ->
                 CpsAppInternalClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont)
-            | CpsAppFSharpClosure(closure, args, cont) ->
-                CpsAppFSharpClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont)
             | CpsTry(body, catches, catchAll) ->
                 let catches' =
                     catches
@@ -1122,9 +1105,6 @@ let private collectValueUseCounts (program: CpsProgram) =
         | CpsAppInternalClosure(closure, args, _) ->
             addValue closure
             addValues args
-        | CpsAppFSharpClosure(closure, args, _) ->
-            addValue closure
-            addValues args
         | CpsTry(body, catches, catchAll) ->
             go body
             catches |> List.iter (fun (_, _, handler) -> go handler)
@@ -1211,7 +1191,6 @@ let private forwardJumpContinuations (program: CpsProgram) =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsThrow _
         | CpsHalt _ ->
             e
@@ -1268,7 +1247,6 @@ let private forwardJumpContinuations (program: CpsProgram) =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
         | CpsHalt _ ->
@@ -1362,7 +1340,6 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsThrow _
         | CpsHalt _ ->
             None
@@ -1418,7 +1395,6 @@ let private inlineSingleUseContinuations maxInlineNodes (program: CpsProgram) =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
         | CpsHalt _ ->
@@ -1440,7 +1416,6 @@ let private continuationBodyCanDuplicate expr =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
         | CpsHalt _ ->
@@ -1584,7 +1559,6 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsThrow _
         | CpsHalt _ ->
             0, e
@@ -1646,7 +1620,6 @@ let private inlineSmallMultiUseContinuations maxInlineNodes maxTotalNodes maxUse
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
         | CpsHalt _ ->
@@ -1702,7 +1675,6 @@ let private removeUnusedContinuations (program: CpsProgram) =
         | CpsAppJsFunIndirect _
         | CpsAppJsClosure _
         | CpsAppInternalClosure _
-        | CpsAppFSharpClosure _
         | CpsAppCont _
         | CpsThrow _
         | CpsHalt _ ->
@@ -1848,8 +1820,6 @@ let private cleanupExprs foldBranches purePrimDce (program: CpsProgram) =
             CpsAppJsClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont)
         | CpsAppInternalClosure(closure, args, cont) ->
             CpsAppInternalClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont)
-        | CpsAppFSharpClosure(closure, args, cont) ->
-            CpsAppFSharpClosure(substituteValue subst closure, args |> List.map (substituteValue subst), cont)
         | CpsAppCont(cont, args) ->
             CpsAppCont(cont, args |> List.map (substituteValue subst))
         | CpsThrow(tag, payload) ->

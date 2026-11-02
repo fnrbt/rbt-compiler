@@ -1638,7 +1638,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                 // Non-lambda function - compile arg and func, then use CallIndirect
                 let (argImp, _argType, env') = compileExpr env arg
                 let (funcImp, _, env'') = compileExpr env' func
-                (HL.FSharpCall(funcImp, [argImp]), TInt64, env'')
+                (HL.PlainClosureCall(funcImp, [argImp]), TInt64, env'')
 
     // int64: 'T -> int64 (type conversion)
     | Call(None, mi, [arg]) when mi.Name = "ToInt64" || (mi.Name = "op_Explicit" && mi.ReturnType = typeof<int64>) ->
@@ -5355,10 +5355,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             let compiledArgs = args |> List.map (fun a -> let (imp, _, _) = compileExpr env a in imp)
             match func with
             | Var v ->
-                (HL.FSharpCall(HL.Var (identForVar env v), compiledArgs), TInt64, env)
+                (HL.PlainClosureCall(HL.Var (identForVar env v), compiledArgs), TInt64, env)
             | _ ->
                 let (funcImp, _, _) = compileExpr env func
-                (HL.FSharpCall(funcImp, compiledArgs), TInt64, env)
+                (HL.PlainClosureCall(funcImp, compiledArgs), TInt64, env)
 
     // ========================================================================
     // For loops: for i = start to end_ do body
@@ -5771,7 +5771,7 @@ let rec compileExprWithCtx (ctx: CompileCtx) (expr: Expr) : HL.Expr * TrackedTyp
                 |> Map.tryFind v.Name
                 |> Option.defaultValue []
                 |> List.map (fun n -> HL.Var (identForName ctx.TypeEnv n))
-            (HL.FSharpCall(HL.Var (identForVar ctx.TypeEnv v), argImps @ extraArgs), TInt64, ctx')
+            (HL.PlainClosureCall(HL.Var (identForVar ctx.TypeEnv v), argImps @ extraArgs), TInt64, ctx')
         | _ ->
             failwithf "Unsupported application: %A" expr
 
