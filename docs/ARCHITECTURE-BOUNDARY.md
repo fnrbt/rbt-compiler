@@ -64,6 +64,15 @@ How to do it:
 Risk: the F# rewrites inside the LowIR CSE walk (about 170 lines) depend on that walk's state and need a hook; the JS
 operator slow paths and inline caches in LowCodeGen carry the GC guarantees and move last.
 
+### Heap layouts belong to the backend
+
+No two object layouts may do the same thing without a stated reason. Storage (a raw byte block the collector never
+scans, a slot block it scans by a reference mask, and so on) is a backend/collector primitive with one allocator, which is
+checked and collects. Languages add semantics on top: JS typed-array views and detach, JS array growth and holes, F#
+fixed-length arrays. Today F# `byte[]` (packed) and the JS ArrayBuffer store (a raw-marked JS array, 4 bytes per byte)
+are two encodings of one thing, with separate allocators and scan cases. The audit and the unification are in
+`docs/HEAP-LAYOUTS.md` (to be written).
+
 ## Rules until cutover
 
 - A change to `engine/` must compile on the typed front-end and give the same result as .NET. A layout fix adds a sweep row.
