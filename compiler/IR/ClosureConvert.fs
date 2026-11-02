@@ -507,28 +507,34 @@ let private nonTailCallAddrsStmt (s: C.Stmt) : Set<Ident> =
     | C.SJsPropSetDyn(o, k, v) -> Set.unionMany [nonTailCallAddrsExpr o; nonTailCallAddrsExpr k; nonTailCallAddrsExpr v]
     | C.SStoreBox(b, v) -> Set.union (nonTailCallAddrsExpr b) (nonTailCallAddrsExpr v)
 
-let rec private nonTailCallAddrsTerm (t: C.Term) : Set<Ident> =
+/// `tail`: is this term the last thing its function does? A THalt is a tail call only there. The
+/// left of a TSeqTerm runs for its effects and the program goes on; a loop body runs again; a
+/// protected body has a handler to return through.
+let rec private nonTailCallAddrsTermIn (tail: bool) (t: C.Term) : Set<Ident> =
     match t with
     | C.THalt(C.ECall(C.EFuncAddr _, args))
     | C.THalt(C.ERuntimeCall(C.EFuncAddr _, args))
-    | C.THalt(C.EPlainClosureCall(C.EFuncAddr _, args)) ->
+    | C.THalt(C.EFSharpClosureCall(C.EFuncAddr _, args)) when tail ->
         // Tail call — the callee name is NOT added, only recurse into args
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) Set.empty
     | C.THalt e -> nonTailCallAddrsExpr e
     | C.TSeq(stmts, term) ->
         let ss = stmts |> List.fold (fun acc s -> Set.union acc (nonTailCallAddrsStmt s)) Set.empty
-        Set.union ss (nonTailCallAddrsTerm term)
-    | C.TSeqTerm(t1, t2) -> Set.union (nonTailCallAddrsTerm t1) (nonTailCallAddrsTerm t2)
-    | (C.TIfTaggedBool(cond, thn, els)
+        Set.union ss (nonTailCallAddrsTermIn tail term)
+    | C.TSeqTerm(t1, t2) -> Set.union (nonTailCallAddrsTermIn false t1) (nonTailCallAddrsTermIn tail t2)
+    | (C.TIfJsBool(cond, thn, els)
       | C.TIfRawBool(cond, thn, els)) as term ->
-        Set.unionMany [nonTailCallAddrsExpr cond; nonTailCallAddrsTerm thn; nonTailCallAddrsTerm els]
-    | C.TBlock body | C.TLoop body -> nonTailCallAddrsTerm body
+        Set.unionMany [nonTailCallAddrsExpr cond; nonTailCallAddrsTermIn tail thn; nonTailCallAddrsTermIn tail els]
+    | C.TBlock body -> nonTailCallAddrsTermIn tail body
+    | C.TLoop body -> nonTailCallAddrsTermIn false body
     | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
         vs |> List.fold (fun acc e -> Set.union acc (nonTailCallAddrsExpr e)) Set.empty
     | C.TLetRec(funs, body) ->
-        let fe = funs |> List.fold (fun acc f -> Set.union acc (nonTailCallAddrsTerm f.Body)) Set.empty
-        Set.union fe (nonTailCallAddrsTerm body)
-    | C.TTry(body, _, handler) -> Set.union (nonTailCallAddrsTerm body) (nonTailCallAddrsTerm handler)
+        let fe = funs |> List.fold (fun acc f -> Set.union acc (nonTailCallAddrsTermIn true f.Body)) Set.empty
+        Set.union fe (nonTailCallAddrsTermIn tail body)
+    | C.TTry(body, _, handler) -> Set.union (nonTailCallAddrsTermIn false body) (nonTailCallAddrsTermIn false handler)
+
+let private nonTailCallAddrsTerm (t: C.Term) : Set<Ident> = nonTailCallAddrsTermIn true t
 
 // ============================================================================
 // Nested function body EFuncAddr collection
@@ -1190,8 +1196,13 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     if hasPendingBoxesAtEntry then parts.Count
                     // A box introduced by a later sibling can affect any earlier sibling.
                     // Siblings after the last new box already saw the final boxed context.
-                    elif lastNewBoxPart <= 0 then 0
-                    else lastNewBoxPart
+                    // The sibling that introduced the box is rewritten too: its first-pass
+                    // form allocates the box itself, from the variable's unboxed value, and
+                    // the box hoisted below would be shadowed by that second, stale one
+                    // (a closure captured `undefined` instead of what the earlier siblings
+                    // stored).
+                    elif lastNewBoxPart < 0 then 0
+                    else lastNewBoxPart + 1
                 if rewritePrefixCount = 0 then
                     firstPass
                 else
