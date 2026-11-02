@@ -680,18 +680,19 @@ let semanticNodeName = function
     | ICGet(_, prop, _) -> sprintf "ICGet(%A)" prop
 
 let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
-    let appendPath parent child =
-        if String.IsNullOrEmpty parent then child else parent + "." + child
-
-    let rec loop path expr =
+    // The path and the node name are only formatted for a warning: built for every node, they made
+    // validation quadratic in the depth of the tree (a path string per node) and slow per node
+    // (`%A` formatting), which on a whole-engine program never finished.
+    let rec loop (pathRev: string list) expr =
         let domain = exprNodeSemanticDomain expr
-        let node = semanticNodeName expr
+        let path = lazy (String.concat "." (List.rev pathRev))
+        let node = lazy (semanticNodeName expr)
         let domainWarnings =
             [ if not (Set.contains domain options.AllowedDomains) then
                   yield {
                       Kind = DisallowedSemanticDomain
-                      Path = path
-                      Node = node
+                      Path = path.Value
+                      Node = node.Value
                       Domain = Some domain
                       Message = sprintf "node has %s semantics outside the allowed semantic set" (semanticDomainName domain)
                   }
@@ -699,8 +700,8 @@ let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
               | SemanticBuiltin(builtin, _) when options.WarnOnUnknownBuiltin && domain = UnknownSemantics ->
                   yield {
                       Kind = UnknownBuiltinSemanticDomain
-                      Path = path
-                      Node = node
+                      Path = path.Value
+                      Node = node.Value
                       Domain = Some domain
                       Message = sprintf "builtin '%s' has explicit unknown semantic domain" builtin.Name
                   }
@@ -711,8 +712,8 @@ let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
                   if classifiedDomain <> UnknownSemantics && classifiedDomain <> domain then
                       yield {
                           Kind = BuiltinSemanticDomainMismatch
-                          Path = path
-                          Node = node
+                          Path = path.Value
+                          Node = node.Value
                           Domain = Some domain
                           Message =
                               sprintf
@@ -726,26 +727,26 @@ let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
               | IfJsBool _ when options.WarnOnJsBoolValueIf ->
                   yield {
                       Kind = JsBoolValueConditionWarning
-                      Path = path
-                      Node = node
+                      Path = path.Value
+                      Node = node.Value
                       Domain = Some JavaScriptSemantics
                       Message = "JS bool-value branch in this semantic context; use IfFSharpBool for F# source booleans, IfRawBool for helper/machine scalar booleans, or IfJsTruthy for raw JS conditions"
                   }
               | RuntimeCall _ when options.WarnOnRuntimeCall ->
                   yield {
                       Kind = RuntimeCallSemanticWarning
-                      Path = path
-                      Node = node
+                      Path = path.Value
+                      Node = node.Value
                       Domain = Some RuntimeSemantics
                       Message = "RuntimeCall is an internal ABI call and is not valid source-language call semantics"
                   }
               | _ -> () ]
         let childWarnings =
             semanticChildren expr
-            |> List.collect (fun (label, child) -> loop (appendPath path label) child)
+            |> List.collect (fun (label, child) -> loop (label :: pathRev) child)
         domainWarnings @ childWarnings
 
-    loop "root" expr
+    loop [ "root" ] expr
 
 let formatSemanticWarning (warning: SemanticWarning) =
     let domain =
