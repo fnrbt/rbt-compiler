@@ -2417,6 +2417,7 @@ let referenceParameterDeclarations : (string * int list) list =
       "objGetShapeChain", [ 2; 3 ]              // receiver, nameStr
       "objSetNamedObjectPropEnsureCapacity", [ 0 ] // the object (re-read after its allocation)
       "objDictInsert", [ 0; 1; 2 ]              // map, nameStr, value
+      "objDefineOwnPropertyByNameFlags", [ 0; 1; 2; 3 ] // obj, nameStr, value, setter
       "objDynMapSet", [ 0; 1; 2 ]               // obj, nameStr, value
       "objDynMapSetFlags", [ 0; 1 ]             // obj, nameStr
       "objSetNamedObjectPropCachedChild", [ 0; 1; 2 ]

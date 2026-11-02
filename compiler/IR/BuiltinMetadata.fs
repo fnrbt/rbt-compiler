@@ -1562,6 +1562,9 @@ let resultRootKind (name: string) =
     | "gc_protect_range"
     | "gc_clock"
     | "gc_heap_exhausted"
+    // The new slot index: an integer held across the collecting property-array growth.
+    // As a root, a multiple of 8 reads as a heap offset and the collector rewrites it.
+    | "objSetNamedObjectPropFillNewShape"
     | "heap_abs_from_ref" -> ResultIsNonRoot
     | _ when Set.contains name knownNonRootDomResultBuiltinNames -> ResultIsNonRoot
     | _ when isFSharpCharPredicateName name -> ResultIsNonRoot
