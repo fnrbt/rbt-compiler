@@ -514,7 +514,7 @@ let rec private nonTailCallAddrsTermIn (tail: bool) (t: C.Term) : Set<Ident> =
     match t with
     | C.THalt(C.ECall(C.EFuncAddr _, args))
     | C.THalt(C.ERuntimeCall(C.EFuncAddr _, args))
-    | C.THalt(C.EFSharpClosureCall(C.EFuncAddr _, args)) when tail ->
+    | C.THalt(C.EPlainClosureCall(C.EFuncAddr _, args)) when tail ->
         // Tail call — the callee name is NOT added, only recurse into args
         args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) Set.empty
     | C.THalt e -> nonTailCallAddrsExpr e
@@ -522,7 +522,7 @@ let rec private nonTailCallAddrsTermIn (tail: bool) (t: C.Term) : Set<Ident> =
         let ss = stmts |> List.fold (fun acc s -> Set.union acc (nonTailCallAddrsStmt s)) Set.empty
         Set.union ss (nonTailCallAddrsTermIn tail term)
     | C.TSeqTerm(t1, t2) -> Set.union (nonTailCallAddrsTermIn false t1) (nonTailCallAddrsTermIn tail t2)
-    | (C.TIfJsBool(cond, thn, els)
+    | (C.TIfTaggedBool(cond, thn, els)
       | C.TIfRawBool(cond, thn, els)) as term ->
         Set.unionMany [nonTailCallAddrsExpr cond; nonTailCallAddrsTermIn tail thn; nonTailCallAddrsTermIn tail els]
     | C.TBlock body -> nonTailCallAddrsTermIn tail body
