@@ -77,6 +77,8 @@ operator slow paths and inline caches in LowCodeGen carry the GC guarantees and 
 1. Collector measurement: pause times with a realistic DOM and layout tree on the heap. The collector copies the live set,
    so this decides whether generations or an old space are required first.
    Done: `docs/GC-RENDERING-MEASUREMENT.md`. A nursery plus old space is required before step 5.
+   Built on branch `gc-generational` (same doc, "The generational collector"): churn pauses 0.6 ms p99 with 500 MiB old.
+   Still open for step 5: promotion cost per MiB, full collections of a large old space.
 2. FCS text throughput: a hashing `Dictionary`, Unicode table lookups, why the full-stack row is at 2.4% of .NET.
 3. FCS / JS separation, per the plan above: HighLang and Core stay shared, language ops and JS knowledge move into packs.
 4. Rendering fixes under the rules above (lobste.rs inline layout, the CSS layout failures, react.dev layout time).
