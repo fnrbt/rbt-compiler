@@ -2882,7 +2882,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 // collection was not updated by it (reason 9: the root's address is reported).
                 if load64i gcVerifyAddr <> 0L && oldVal <> 0L && (oldVal &&& 7L) = 0L then
                     let staleLo = load64i (ctxAddr + youngFromBaseOffset)
-                    if oldVal + heapBase >= staleLo && oldVal + heapBase < staleLo + load64i (ctxAddr + youngSizeOffset) then
+                    // (Only a value that points at an evacuated object - its forwarding marker is
+                    // still there without poisoning - is a reference: raw data can look like one.)
+                    if oldVal + heapBase >= staleLo && oldVal + heapBase < staleLo + load64i (ctxAddr + youngSizeOffset)
+                       && load64i gcPoisonAddr = 0L && load8i (oldVal + heapBase) = 7L then
                         store64i gcExhaustedObjectAddr 0L |> ignore
                         store64i gcVerifySlotAddr slotAddr |> ignore
                         store64i gcVerifyValueAddr oldVal |> ignore
@@ -2900,7 +2903,8 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     if load64i gcVerifyAddr <> 0L then
                         let v0 = int64 (load32i slotAddr)
                         let staleLo = load64i (ctxAddr + youngFromBaseOffset)
-                        if v0 <> 0L && (v0 &&& 7L) = 0L && v0 + heapBase >= staleLo && v0 + heapBase < staleLo + load64i (ctxAddr + youngSizeOffset) then
+                        if v0 <> 0L && (v0 &&& 7L) = 0L && v0 + heapBase >= staleLo && v0 + heapBase < staleLo + load64i (ctxAddr + youngSizeOffset)
+                           && load64i gcPoisonAddr = 0L && load8i (v0 + heapBase) = 7L then
                             store64i gcExhaustedObjectAddr objPtr |> ignore
                             store64i gcVerifySlotAddr slotAddr |> ignore
                             store64i gcVerifyValueAddr v0 |> ignore
@@ -2910,7 +2914,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     let v = int64 (load32i slotAddr)
                     if v <> 0L && (v &&& 7L) = 0L then
                         let a = v + heapBase
-                        if (a >= heapBase && a < gcOldGenBaseOf heapBase) || (a >= c1Lo && a < c1Hi) then
+                        // A reference to an object this collection evacuated: its forwarding marker
+                        // (the verifier runs before poisoning). Raw data that looks like a reference
+                        // points at anything else.
+                        if ((a >= c0Lo && a < c0Hi) || (a >= c1Lo && a < c1Hi)) && load8i a = 7L then
                             store64i gcExhaustedObjectAddr objPtr |> ignore
                             store64i gcVerifySlotAddr slotAddr |> ignore
                             store64i gcVerifyValueAddr v |> ignore
