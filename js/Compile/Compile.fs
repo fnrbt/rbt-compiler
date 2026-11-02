@@ -6363,11 +6363,11 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createDomRingReadBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createDomWeakGetBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createDomWeakSetBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createObjSetNamedObjectPropEnsureCapacityBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropCachedChildBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropCommitBuiltin ctxAddr) 5 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropFillNewShapeBuiltin ctxAddr) 5 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropRecordTransitionBuiltin ctxAddr) 5 |> ignore
-    compileSingleBuiltin jit (createObjSetNamedObjectPropEnsureCapacityBuiltin ctxAddr) 5 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropInitPropCountBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropInitObjectSizeBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjSetNamedObjectPropInitFlagsBuiltin ctxAddr) 2 |> ignore

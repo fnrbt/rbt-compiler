@@ -1380,6 +1380,12 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (valueImp, _, env') = compileExpr env valueExpr
         (runtimeBuiltin "AllocPtrSet" [valueImp], TInt64, env')
 
+    // allocBytes(n) - checked allocation of n bytes, returns the absolute address
+    | Call(None, mi, [bytesExpr]) when mi.Name = "allocBytes" ->
+        requireRawMemory mi.Name
+        let (bytesImp, _, env') = compileExpr env bytesExpr
+        (runtimeBuiltin "AllocBytes" [bytesImp], TInt64, env')
+
     // heapBase() - get heap base register (R14)
     | Call(None, mi, []) when mi.Name = "heapBase" ->
         requireRawMemory mi.Name

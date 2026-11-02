@@ -106,6 +106,12 @@ let allocPtr () : int64 = 0L
 /// Set allocation pointer, returns old value
 let allocPtrSet (value: int64) : int64 = 0L
 
+/// Allocate `bytes` (zero-filled, committed) and return the absolute address:
+/// the checked allocation - collects when the nursery is full, and a block that
+/// still does not fit throws RangeError (or ends the process). For a block of
+/// unbounded size, which must not be written at allocPtr() unchecked.
+let allocBytes (bytes: int64) : int64 = 0L
+
 /// Read heap base (R14 register)
 let heapBase () : int64 = 0L
 

@@ -4021,9 +4021,38 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                     Str.finish newStr
                 elif heapTag = 4L then
                     // Array default stringification follows Array#join(",")
+                    // Its length first: the string is allocated with its size
+                    // (Str.create checks a long one against the heap and collects),
+                    // not written at the allocation pointer as it grows.
+                    let a0 = Arr.open_ value
+                    let len = Arr.length a0
+                    let mutable total = 0L
+                    let mutable li = 0L
+                    while li < len do
+                        if li > 0L then total <- total + 1L
+                        let elem = Arr.get a0 li
+                        let elemTag = elem &&& 7
+                        if elemTag = 1 then
+                            let mutable n = int64 (decodeSmi elem)
+                            if n = 0L then total <- total + 1L
+                            else
+                                if n < 0L then
+                                    total <- total + 1L
+                                    n <- 0L - n
+                                while n > 0L do
+                                    total <- total + 1L
+                                    n <- n / 10L
+                        elif elemTag = 5 then total <- total + 4L
+                        elif elemTag = 4 then total <- total + 5L
+                        elif elemTag = 0 && elem <> 0 then
+                            let absElem = toAbsolute elem
+                            let elemHeapTag = load8i absElem
+                            if elemHeapTag = 1L then total <- total + Str.length absElem
+                            elif elemHeapTag = 0L then
+                                total <- total + callIndirect3 (load64i Js.QuoteLang.JsHeap.numFormatCellAddress) (Num.bits absElem) 0L 0L
+                        li <- li + 1L
+                    let strAddr = Str.create total
                     let a = Arr.open_ value
-                    let len = Arr.length a
-                    let strAddr = allocPtr()
                     let mutable writePos = 0L
                     let mutable i = 0L
                     while i < len do
@@ -9061,7 +9090,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let newObjSize = (8L + (newValueCap + 1L) * 4L + 7L) &&& ~~~7L
                             let newGcSlotCount = (newObjSize - 4L) / 4L
                             let oldObjSize = 4L + curGcSlotCount * 4L
-                            let newAbs = allocPtr()
+                            let newAbs = allocBytes newObjSize
                             let mutable copyI = 0L
                             while copyI < oldObjSize do
                                 store32i(newAbs + copyI) (load32i(absObj + copyI)) |> ignore
@@ -9077,7 +9106,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i(absObj + 4L) newOff |> ignore
                             if load32i(contextBase() + globalThisOffset2) = oldOff then
                                 store32i(contextBase() + globalThisOffset2) newOff |> ignore
-                            allocPtrSet (newAbs + newObjSize) |> ignore
                             absObj <- newAbs
                         let mutable shiftI = curPropCount
                         while shiftI > 0L do
@@ -9240,7 +9268,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             let newObjSize = (8L + (newValueCap + 1L) * 4L + 7L) &&& ~~~7L
                             let newGcSlotCount = (newObjSize - 4L) / 4L
                             let oldObjSize = 4L + curGcSlotCount * 4L
-                            let newAbs = allocPtr()
+                            let newAbs = allocBytes newObjSize
                             let mutable copyI = 0L
                             while copyI < oldObjSize do
                                 store32i(newAbs + copyI) (load32i(absObj + copyI)) |> ignore
@@ -9256,7 +9284,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                             store32i(absObj + 4L) newOff |> ignore
                             if load32i(contextBase() + globalThisOffset2) = oldOff then
                                 store32i(contextBase() + globalThisOffset2) newOff |> ignore
-                            allocPtrSet (newAbs + newObjSize) |> ignore
                             absObj <- newAbs
                         let mutable shiftI = curPropCount
                         while shiftI > 0L do
@@ -9500,7 +9527,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         let oldPropsHdr = JsObject.propsArray objHdr
                         let newCap = curPropCount + 17L
                         let newPropsBytes = (4L + newCap * 4L + 7L) &&& ~~~7L
-                        let newPropsAbs = allocPtr()
+                        let newPropsAbs = allocBytes newPropsBytes
                         let newPropsHdr = JsPropsArray.header newPropsAbs
                         (newPropsHdr .*-> fun h -> h.Packed) *<- uint32 (8L ||| (0x42L <<< 8) ||| (newCap <<< 16))
                         let mutable slotI = 0L
@@ -9519,7 +9546,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         writeBarrier newPropsHdr (int64 proto)
                         let protoSlot = newSlots .@. 0L
                         (protoSlot .*-> fun s -> s.Value) *<- proto
-                        allocPtrSet (newPropsAbs + newPropsBytes) |> ignore
                         JsObject.propsRefPtr objHdr *<- int32 (toOffset newPropsAbs)
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
                         store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore
@@ -9636,7 +9662,7 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         if newSlotIdx >= curCap then
                             let newCap = if curCap * 2L > newSlotIdx + 1L then curCap * 2L else newSlotIdx + 17L
                             let newPropsBytes = (4L + newCap * 4L + 7L) &&& ~~~7L
-                            let newPropsAbs = allocPtr()
+                            let newPropsAbs = allocBytes newPropsBytes
                             let newPropsHdr = JsPropsArray.header newPropsAbs
                             (newPropsHdr .*-> fun h -> h.Packed) *<- uint32 (8L ||| (0x42L <<< 8) ||| (newCap <<< 16))
                             let mutable slotI = 0L
@@ -9651,7 +9677,6 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                                 let dstSlot = JsPropsArray.slotPtr newPropsHdr slotI
                                 (dstSlot .*-> fun s -> s.Value) *<- 0
                                 slotI <- slotI + 1L
-                            allocPtrSet (newPropsAbs + newPropsBytes) |> ignore
                             JsObject.propsRefPtr compHdr *<- int32 (toOffset newPropsAbs)
                         let newShapeCounter = load64i(contextBase() + shapeCountOffset2)
                         store64i(contextBase() + shapeCountOffset2) (newShapeCounter + 1L) |> ignore

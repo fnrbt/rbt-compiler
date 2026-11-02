@@ -2415,6 +2415,12 @@ let referenceParameterDeclarations : (string * int list) list =
     [ "baseline_named_get", [ 0; 1 ]            // receiver, nameStr
       "baseline_named_set", [ 0; 1; 2 ]         // receiver, nameStr, value (returned)
       "objGetShapeChain", [ 2; 3 ]              // receiver, nameStr
+      "objSetNamedObjectPropEnsureCapacity", [ 0 ] // the object (re-read after its allocation)
+      "objDictInsert", [ 0; 1; 2 ]              // map, nameStr, value
+      "objDynMapSet", [ 0; 1; 2 ]               // obj, nameStr, value
+      "objDynMapSetFlags", [ 0; 1 ]             // obj, nameStr
+      "objGetFunctionPrototype", [ 0 ]          // the function
+      "objSetNamedObjectPropCachedChild", [ 0; 1; 2 ]
       "objSetNamedObjectPropNewShape", [ 0; 1; 2 ]
       "objSetNamedObjectPropStructNewShape", [ 0; 1; 2 ]
       "objSetNamedObjectPropProtoSetter", [ 0; 1; 2 ]
@@ -3910,7 +3916,7 @@ let objSetNamedObjectPropCachedChild (obj: int64) (nameStr: int64) (value: int64
 let objSetNamedObjectPropCommit (value: int64) (obj: int64) (liveObjOff: int64) (newShapeId: int64) (newSlotIdx: int64) : int64 = builtinStub "objSetNamedObjectPropCommit"
 let objSetNamedObjectPropFillNewShape (curDescAddr: int64) (newDescAddr: int64) (curPropCount: int64) (hash: int64) (nameStr: int64) : int64 = builtinStub "objSetNamedObjectPropFillNewShape"
 let objSetNamedObjectPropRecordTransition (curDescAddr: int64) (transCount: int64) (curPropCount: int64) (hash: int64) (newShapeCounter: int64) : int64 = builtinStub "objSetNamedObjectPropRecordTransition"
-let objSetNamedObjectPropEnsureCapacity (obj: int64) (absPtr: int64) (liveObjOff: int64) (newSlotIdx: int64) (isGlobalThis: int64) (relocate2: int64) : int64 = builtinStub "objSetNamedObjectPropEnsureCapacity"
+let objSetNamedObjectPropEnsureCapacity (liveObjOff: int64) (newSlotIdx: int64) : int64 = builtinStub "objSetNamedObjectPropEnsureCapacity"
 let objSetNamedObjectPropInitNewShape (curDescAddr: int64) (newDescAddr: int64) (curPropCount: int64) : int64 = builtinStub "objSetNamedObjectPropInitNewShape"
 let objSetNamedObjectPropInitNewShapeHeader (curDescAddr: int64) (newDescAddr: int64) (curPropCount: int64) : int64 = builtinStub "objSetNamedObjectPropInitNewShapeHeader"
 let objSetNamedObjectPropInitPropCount (newDescAddr: int64) (curPropCount: int64) : int64 = builtinStub "objSetNamedObjectPropInitPropCount"
@@ -4742,6 +4748,11 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                     else
                         false
                 if existingProtoIsSelfNameString then
+                    let pcap = 16L
+                    let ppropsBytes = (4L + pcap * 4L + 7L) &&& ~~~7L
+                    let protoTotal = 24L + ppropsBytes
+                    // Checked. It can collect: nothing is read from the heap before it.
+                    let protoAllocPtr = allocBytes protoTotal
                     let objProtoVal = load64i(ctxAddr + objectProtoOffset)
                     let mutable ctorAbs = obj + hb
                     let mutable ctorTag = int64 (load32i ctorAbs) &&& 0xFFL
@@ -4750,10 +4761,6 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                         ctorAbs <- fwd + hb
                         ctorTag <- int64 (load32i ctorAbs) &&& 0xFFL
                     let ctorObj = ctorAbs - hb
-                    let pcap = 16L
-                    let ppropsBytes = (4L + pcap * 4L + 7L) &&& ~~~7L
-                    let protoTotal = 24L + ppropsBytes
-                    let protoAllocPtr = load64i(ctxAddr + allocPtrOffset)
                     let protoPropsAddr = protoAllocPtr + 24L
                     store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
                     store32i (protoAllocPtr + 4L) (int32 protoCtorShapeId) |> ignore
@@ -4770,7 +4777,6 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                     else
                         store32i (protoPropsAddr + 4L) 2 |> ignore
                     store32i (protoPropsAddr + 8L) (int32 ctorObj) |> ignore  // props[1] = constructor
-                    store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + protoTotal) |> ignore
                     let protoObj = protoAllocPtr - hb
                     store64i(ctxAddr + prototypeRootOffset) protoObj |> ignore
                     let liveProtoObj = load64i(ctxAddr + prototypeRootOffset)
@@ -4809,6 +4815,15 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                 else
                     existingProtoLive
             else
+                let pcap = 16L
+                let ppropsBytes = (4L + pcap * 4L + 7L) &&& ~~~7L
+                let protoTotal = 24L + ppropsBytes
+                let ccap = 16L
+                let cpropsBytes = (4L + ccap * 4L + 7L) &&& ~~~7L
+                let needsCompanion = (companionRaw &&& 7L) <> 0L || companionRaw = 0L
+                // Checked, the prototype and (when there is none) the companion in one
+                // block. It can collect: nothing is read from the heap before it.
+                let protoAllocPtr = allocBytes (if needsCompanion then protoTotal + 24L + cpropsBytes else protoTotal)
                 let objProtoVal = load64i(ctxAddr + objectProtoOffset)
                 let mutable ctorAbs = obj + hb
                 let mutable ctorTag = int64 (load32i ctorAbs) &&& 0xFFL
@@ -4817,10 +4832,6 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                     ctorAbs <- fwd + hb
                     ctorTag <- int64 (load32i ctorAbs) &&& 0xFFL
                 let ctorObj = ctorAbs - hb
-                let pcap = 16L
-                let ppropsBytes = (4L + pcap * 4L + 7L) &&& ~~~7L
-                let protoTotal = 24L + ppropsBytes
-                let protoAllocPtr = load64i(ctxAddr + allocPtrOffset)
                 let protoPropsAddr = protoAllocPtr + 24L
                 store32i protoAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
                 store32i (protoAllocPtr + 4L) (int32 protoCtorShapeId) |> ignore
@@ -4842,13 +4853,9 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                 let companionObj =
                     let existingCompanion = companionRaw
                     if (existingCompanion &&& 7L) = 0L && existingCompanion <> 0L then
-                        store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + protoTotal) |> ignore
                         existingCompanion
                     else
-                        store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + protoTotal) |> ignore
-                        let ccap = 16L
-                        let cpropsBytes = (4L + ccap * 4L + 7L) &&& ~~~7L
-                        let compAllocPtr = load64i(ctxAddr + allocPtrOffset)
+                        let compAllocPtr = protoAllocPtr + protoTotal
                         let compPropsAddr = compAllocPtr + 24L
                         store32i compAllocPtr (int32 (2L ||| (0x42L <<< 8) ||| (4L <<< 16))) |> ignore
                         store32i (compAllocPtr + 4L) (int32 funcProtoCompShapeId) |> ignore
@@ -4861,7 +4868,6 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                             store32i (compPropsAddr + czi) 0 |> ignore
                             czi <- czi + 4L
                         store32i (compPropsAddr + 4L) (int32 protoObj) |> ignore
-                        store64i(ctxAddr + allocPtrOffset) (compAllocPtr + 24L + cpropsBytes) |> ignore
                         let compObj = compAllocPtr - hb
                         store32i(ctorAbs + 8L) (int32 compObj) |> ignore
                         compObj
@@ -4895,7 +4901,7 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                                 companionPropCount
                                 prototypeHash
                                 prototypeName
-                        companionLive <- objSetNamedObjectPropEnsureCapacity companionLive companionLiveAbs companionLive newSlotIdx 0L 0L
+                        companionLive <- objSetNamedObjectPropEnsureCapacity companionLive newSlotIdx
                         if companionLive <> companionObj then
                             store32i(ctorAbs + 8L) (int32 companionLive) |> ignore
                         let liveProtoObj = load64i(ctxAddr + prototypeRootOffset)
@@ -5936,26 +5942,8 @@ let createObjSetNamedObjectPropCachedChildBuiltin (ctxAddr: int64) : Builtin =
                     if oldCellIdxC > 0L then
                         store32i(load64i(ctxAddr + validityCellBaseOffset) + oldCellIdxC) 0 |> ignore
                     // New layout: grow the out-of-line props array (object stays put).
-                    let hbC = load64i(ctxAddr + heapBaseOffset)
-                    let propsOffC = int64 (load32i(absPtr + 8L))
-                    let propsAbsC0 = propsOffC + hbC
-                    let curCapC = if propsOffC = 0L || (propsOffC &&& 7L) <> 0L then 0L else (int64 (load32i propsAbsC0) >>> 16) &&& 0xFFFFL
-                    if slotIdxC >= curCapC then
-                        let newCapC = if curCapC * 2L > slotIdxC + 1L then curCapC * 2L else slotIdxC + 17L
-                        let newPropsBytesC = (4L + newCapC * 4L + 7L) &&& ~~~7L
-                        let newPropsAbsC = load64i(ctxAddr + allocPtrOffset)
-                        store32i newPropsAbsC (int32 (8L ||| (0x42L <<< 8) ||| (newCapC <<< 16))) |> ignore
-                        let mutable rci = 0L
-                        while rci < curCapC do
-                            store32i(newPropsAbsC + 4L + rci * 4L) (load32i(propsAbsC0 + 4L + rci * 4L)) |> ignore
-                            rci <- rci + 1L
-                        while rci < newCapC do
-                            store32i(newPropsAbsC + 4L + rci * 4L) 0 |> ignore
-                            rci <- rci + 1L
-                        store64i(ctxAddr + allocPtrOffset) (newPropsAbsC + newPropsBytesC) |> ignore
-                        let objHdrC = JsObject.header absPtr
-                        writeBarrier objHdrC (newPropsAbsC - hbC)
-                        JsObject.propsRefPtr objHdrC *<- int32 (newPropsAbsC - hbC)
+                    // This can collect: everything below is read after it.
+                    liveObjOff <- objSetNamedObjectPropEnsureCapacity liveObjOff slotIdxC
                     let heapBaseC = load64i(ctxAddr + heapBaseOffset)
                     let youngFromBaseC = load64i(ctxAddr + youngFromBaseOffset)
                     let heapAllocEndC = load64i(ctxAddr + allocPtrOffset)
@@ -6166,7 +6154,7 @@ let createObjSetNamedObjectPropNewShapeBuiltin (ctxAddr: int64) : Builtin =
                 let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
                 objSetNamedObjectPropInitNewShape (raw curHdr) newDescAddr curPropCount |> ignore
                 let newSlotIdx = objSetNamedObjectPropFillNewShape curDescAddr newDescAddr curPropCount hash nameStr
-                liveObjOff <- objSetNamedObjectPropEnsureCapacity liveObjOff absPtr liveObjOff newSlotIdx (if isGlobalThis then 1L else 0L) 1L
+                liveObjOff <- objSetNamedObjectPropEnsureCapacity liveObjOff newSlotIdx
                 objSetNamedObjectPropCommit liveValue liveObjOff liveObjOff newShapeId newSlotIdx |> ignore
                 objSetNamedObjectPropRecordTransition (raw curHdr) 0L curPropCount hash newShapeCounter |> ignore
                 namedParentFanoutRecord curTableIdx |> ignore
@@ -6242,7 +6230,7 @@ let createObjSetNamedObjectPropStructNewShapeBuiltin (ctxAddr: int64) : Builtin 
                     let newDescAddr = shapeTableBase + newShapeCounter * shapeDescSize
                     objSetNamedObjectPropInitNewShape (raw curHdr) newDescAddr curPropCount |> ignore
                     let newSlotIdx = objSetNamedObjectPropFillNewShape curDescAddr newDescAddr curPropCount hash nameStr
-                    liveObjOff <- objSetNamedObjectPropEnsureCapacity liveObjOff rawAbsPtr liveObjOff newSlotIdx (if isGlobalThis then 1L else 0L) 1L
+                    liveObjOff <- objSetNamedObjectPropEnsureCapacity liveObjOff newSlotIdx
                     objSetNamedObjectPropCommit liveValue liveObjOff liveObjOff newShapeId newSlotIdx |> ignore
                     objSetNamedObjectPropRecordTransition (raw curHdr) 0L curPropCount hash newShapeCounter |> ignore
                     liveValue
@@ -6447,31 +6435,30 @@ let createObjSetNamedObjectPropRecordTransitionBuiltin (ctxAddr: int64) : Builti
     defineBuiltin "objSetNamedObjectPropRecordTransition" quot.Raw
 
 let createObjSetNamedObjectPropEnsureCapacityBuiltin (ctxAddr: int64) : Builtin =
-    let globalThisOffset = int64 (Marshal.OffsetOf<RuntimeContext>("GlobalThis"))
-    let allocPtrOffset = 0L
     let heapBaseOffset = int64 (Marshal.OffsetOf<RuntimeContext>("HeapBase"))
     let quot = <@
-        fun (obj: int64) (absPtr: int64) (liveObjOff: int64) (newSlotIdx: int64) (isGlobalThis: int64) (relocate2: int64) ->
+        fun (liveObjOff: int64) (newSlotIdx: int64) ->
             // New layout: the OBJECT never moves. Ensure its out-of-line props array
-            // (at absPtr+8) has room for slot newSlotIdx; if not, allocate a bigger
-            // props array, copy slots, and repoint obj.Props. (Lazy: Props=0 -> alloc.)
-            let hb = load64i(ctxAddr + heapBaseOffset)
-            let propsOff = int64 (load32i(absPtr + 8L))
-            let propsAbs = propsOff + hb
-            let curCap = if propsOff = 0L || (propsOff &&& 7L) <> 0L then 0L else (int64 (load32i propsAbs) >>> 16) &&& 0xFFFFL
+            // (at +8) has room for slot newSlotIdx; if not, allocate a bigger props
+            // array, copy slots, and repoint obj.Props. (Lazy: Props=0 -> alloc.)
+            // allocBytes can collect: the object and its property array are read from
+            // the reference after it, and the caller keeps no address across this call.
+            let curPropsOff = int64 (load32i(liveObjOff + load64i(ctxAddr + heapBaseOffset) + 8L))
+            let curCap =
+                if curPropsOff = 0L || (curPropsOff &&& 7L) <> 0L then 0L
+                else (int64 (load32i (curPropsOff + load64i(ctxAddr + heapBaseOffset))) >>> 16) &&& 0xFFFFL
             if newSlotIdx >= curCap then
                 let newCap = if curCap * 2L > newSlotIdx + 1L then curCap * 2L else newSlotIdx + 17L
                 let newPropsBytes = (4L + newCap * 4L + 7L) &&& ~~~7L
-                let newPropsAbs = load64i(ctxAddr + allocPtrOffset)
+                let newPropsAbs = allocBytes newPropsBytes
+                let hb = load64i(ctxAddr + heapBaseOffset)
+                let absPtr = liveObjOff + hb
+                let propsAbs = int64 (load32i(absPtr + 8L)) + hb
                 store32i newPropsAbs (int32 (8L ||| (0x42L <<< 8) ||| (newCap <<< 16))) |> ignore
                 let mutable i = 0L
                 while i < curCap do
                     store32i(newPropsAbs + 4L + i * 4L) (load32i(propsAbs + 4L + i * 4L)) |> ignore
                     i <- i + 1L
-                while i < newCap do
-                    store32i(newPropsAbs + 4L + i * 4L) 0 |> ignore
-                    i <- i + 1L
-                store64i(ctxAddr + allocPtrOffset) (newPropsAbs + newPropsBytes) |> ignore
                 let objHdr = JsObject.header absPtr
                 writeBarrier objHdr (newPropsAbs - hb)
                 JsObject.propsRefPtr objHdr *<- int32 (newPropsAbs - hb)
@@ -6709,31 +6696,31 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                 else
                     let mutable vCur = value
                     let mutable nameCur = canonicalNameStr
-                    // Grow when the load factor would exceed 0.5. Raw-bump the new
-                    // bucket buffer (no GC, so dictAbs/value/nameStr stay valid).
+                    // Grow when the load factor would exceed 0.5. The new bucket and aux
+                    // arrays are one checked allocation (zero-filled; of unbounded size:
+                    // the map is an object's or a table's whole key set). It can collect:
+                    // the map and its arrays are read again after it.
                     if (count + 1L) * 2L > cap then
                         if perfEnabled then
                             store64i dynMapSetGrowCounterAddr (load64i dynMapSetGrowCounterAddr + 1L) |> ignore
                         let newCap = cap * 2L
                         let nnb = newCap * 2L
-                        let newBucketsAbs = load64i(ctxAddr + allocPtrOffset)
-                        let ndataOff =
-                            if nnb <= 65534L then
-                                store32i newBucketsAbs (int32 (4L ||| (0x42L <<< 8) ||| (nnb <<< 16))) |> ignore
-                                store32i (newBucketsAbs + smallBucketCompanionOff) (int32 ((nnb <<< 3) ||| 1L)) |> ignore
-                                smallBucketDataOff
-                            else
-                                store32i newBucketsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
-                                store32i (newBucketsAbs + largeBucketLengthOff) (int32 nnb) |> ignore
-                                store32i (newBucketsAbs + largeBucketCapacityOff) (int32 nnb) |> ignore
-                                store32i (newBucketsAbs + largeBucketMapRefOff) 0 |> ignore
-                                largeBucketDataOff
-                        let mutable zi = 0L
-                        while zi < nnb do
-                            store32i (newBucketsAbs + ndataOff + zi * 4L) 0 |> ignore
-                            zi <- zi + 1L
-                        let nend = newBucketsAbs + ndataOff + nnb * 4L
-                        store64i(ctxAddr + allocPtrOffset) ((nend + 7L) &&& -8L) |> ignore
+                        let newAuxLen = newCap * 2L + 1L
+                        let ndataOff = if nnb <= 65534L then smallBucketDataOff else largeBucketDataOff
+                        let flagsDataOff = if newAuxLen <= 65534L then smallBucketDataOff else largeBucketDataOff
+                        let bucketBytes = (ndataOff + nnb * 4L + 7L) &&& -8L
+                        let auxBytes = (flagsDataOff + newAuxLen * 4L + 7L) &&& -8L
+                        let newBucketsAbs = allocBytes (bucketBytes + auxBytes)
+                        dictHdr <- heapPtr<JsDynMapHeader> dictRef
+                        bucketsAbs <- Arr.open_ ((dictHdr .*-> fun h -> h.Buckets) |> deref)
+                        flagsRef <- int64 ((dictHdr .*-> fun h -> h.Reserved1) |> deref)
+                        if nnb <= 65534L then
+                            store32i newBucketsAbs (int32 (4L ||| (0x42L <<< 8) ||| (nnb <<< 16))) |> ignore
+                            store32i (newBucketsAbs + smallBucketCompanionOff) (int32 ((nnb <<< 3) ||| 1L)) |> ignore
+                        else
+                            store32i newBucketsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
+                            store32i (newBucketsAbs + largeBucketLengthOff) (int32 nnb) |> ignore
+                            store32i (newBucketsAbs + largeBucketCapacityOff) (int32 nnb) |> ignore
                         let newMask = newCap - 1L
                         let oldFlagsAbs =
                             if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
@@ -6743,27 +6730,15 @@ let createObjDictInsertBuiltin (ctxAddr: int64) : Builtin =
                         // The old aux array carries order words only when it has the
                         // [flags | seq | nextSeq] layout.
                         let oldHasOrder = oldFlagsAbs <> 0L && Arr.length oldFlagsAbs > cap * 2L
-                        let newAuxLen = newCap * 2L + 1L
-                        let newFlagsRef =
-                            let flagsAbs = load64i(ctxAddr + allocPtrOffset)
-                            let flagsDataOff =
-                                if newAuxLen <= 65534L then
-                                    store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (newAuxLen <<< 16))) |> ignore
-                                    store32i (flagsAbs + smallBucketCompanionOff) (int32 ((newAuxLen <<< 3) ||| 1L)) |> ignore
-                                    smallBucketDataOff
-                                else
-                                    store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
-                                    store32i (flagsAbs + largeBucketLengthOff) (int32 newAuxLen) |> ignore
-                                    store32i (flagsAbs + largeBucketCapacityOff) (int32 newAuxLen) |> ignore
-                                    store32i (flagsAbs + largeBucketMapRefOff) 0 |> ignore
-                                    largeBucketDataOff
-                            let mutable fi = 0L
-                            while fi < newAuxLen do
-                                store32i (flagsAbs + flagsDataOff + fi * 4L) 0 |> ignore
-                                fi <- fi + 1L
-                            let flagsEnd = flagsAbs + flagsDataOff + newAuxLen * 4L
-                            store64i(ctxAddr + allocPtrOffset) ((flagsEnd + 7L) &&& -8L) |> ignore
-                            flagsAbs - hb
+                        let flagsAbs = newBucketsAbs + bucketBytes
+                        if newAuxLen <= 65534L then
+                            store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (newAuxLen <<< 16))) |> ignore
+                            store32i (flagsAbs + smallBucketCompanionOff) (int32 ((newAuxLen <<< 3) ||| 1L)) |> ignore
+                        else
+                            store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
+                            store32i (flagsAbs + largeBucketLengthOff) (int32 newAuxLen) |> ignore
+                            store32i (flagsAbs + largeBucketCapacityOff) (int32 newAuxLen) |> ignore
+                        let newFlagsRef = flagsAbs - hb
                         let newFlagsAbs = Arr.open_ (int32 newFlagsRef)
                         Arr.set newFlagsAbs (newCap * 2L)
                             (if oldHasOrder then Arr.get oldFlagsAbs (cap * 2L) else 1)
@@ -7318,32 +7293,26 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
                         // bucket-memory saving. Mask needs a power of 2, so 8 or 16 only.
                         let cap = 16L
                         let nb = cap * 2L
-                        let bAbs = load64i(ctxAddr + allocPtrOffset)
+                        // Aux array [flags | seq | nextSeq] (see objDictInsert).
+                        let auxLen = cap * 2L + 1L
+                        let bucketBytes = (8L + nb * 4L + 7L) &&& -8L
+                        let auxBytes = (8L + auxLen * 4L + 7L) &&& -8L
+                        // One checked allocation (zero-filled). It can collect: the
+                        // object is read again after it.
+                        let bAbs = allocBytes (bucketBytes + auxBytes + dynMapSize)
+                        abs <- obj + load64i(ctxAddr + heapBaseOffset)
+                        while (int64 (load32i abs) &&& 0xFFL) = 7L do
+                            abs <- (int64 (load32i(abs + 4L))) + hb
                         let bHdr = ptr<JsArrayHeader> bAbs
                         (bHdr .*-> fun h -> h.Packed) *<- uint32 (4L ||| (0x42L <<< 8) ||| (nb <<< 16))
                         (bHdr .*-> fun h -> h.Companion) *<- int32 ((nb <<< 3) ||| 1L)
-                        let bElems = tailArr<JsArrayHeader, JsArrayElem> bHdr nb
-                        let mutable zi = 0L
-                        while zi < nb do
-                            ((bElems .@. zi) .*-> fun e -> e.Value) *<- 0
-                            zi <- zi + 1L
-                        let bEnd = bAbs + 8L + nb * 4L
-                        store64i(ctxAddr + allocPtrOffset) ((bEnd + 7L) &&& -8L) |> ignore
-                        // Aux array [flags | seq | nextSeq] (see objDictInsert): zero filled.
-                        let auxLen = cap * 2L + 1L
-                        let xAbs = load64i(ctxAddr + allocPtrOffset)
+                        let xAbs = bAbs + bucketBytes
                         let xHdr = ptr<JsArrayHeader> xAbs
                         (xHdr .*-> fun h -> h.Packed) *<- uint32 (4L ||| (0x42L <<< 8) ||| (auxLen <<< 16))
                         (xHdr .*-> fun h -> h.Companion) *<- int32 ((auxLen <<< 3) ||| 1L)
                         let xElems = tailArr<JsArrayHeader, JsArrayElem> xHdr auxLen
-                        let mutable xi = 0L
-                        while xi < auxLen do
-                            ((xElems .@. xi) .*-> fun e -> e.Value) *<- 0
-                            xi <- xi + 1L
                         ((xElems .@. (cap * 2L)) .*-> fun e -> e.Value) *<- 1
-                        let xEnd = xAbs + 8L + auxLen * 4L
-                        store64i(ctxAddr + allocPtrOffset) ((xEnd + 7L) &&& -8L) |> ignore
-                        let mAbs = load64i(ctxAddr + allocPtrOffset)
+                        let mAbs = xAbs + auxBytes
                         let mHdr = ptr<JsDynMapHeader> mAbs
                         (mHdr .*-> fun h -> h.Packed) *<- uint32 (dynMapTag ||| (0x42L <<< 8))
                         (mHdr .*-> fun h -> h.Reserved0) *<- int32 1L
@@ -7351,7 +7320,6 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
                         (mHdr .*-> fun h -> h.CountSmi) *<- int32 1L
                         (mHdr .*-> fun h -> h.CapacitySmi) *<- int32 ((cap <<< 3) ||| 1L)
                         (mHdr .*-> fun h -> h.Buckets) *<- int32 (bAbs - hb)
-                        store64i(ctxAddr + allocPtrOffset) (mAbs + dynMapSize) |> ignore
                         let newRef = mAbs - hb
                         if t = 2L then
                             let objHdrNow = ptr<JsObjectHeader> abs
@@ -7500,28 +7468,22 @@ let createObjDynMapSetFlagsBuiltin (ctxAddr: int64) : Builtin =
                             if desiredFlags <> 7L && (flagsRef = 0L || (flagsRef &&& 7L) <> 0L) then
                                 // Aux array layout [flags | seq | nextSeq]; see objDictInsert.
                                 let auxLen = cap * 2L + 1L
-                                let flagsAbs = load64i(ctxAddr + allocPtrOffset)
-                                let flagsDataOff =
-                                    if auxLen <= 65534L then
-                                        store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (auxLen <<< 16))) |> ignore
-                                        store32i (flagsAbs + smallArrayCompanionOff) (int32 ((auxLen <<< 3) ||| 1L)) |> ignore
-                                        smallArrayDataOff
-                                    else
-                                        store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
-                                        store32i (flagsAbs + largeArrayLengthOff) (int32 auxLen) |> ignore
-                                        store32i (flagsAbs + largeArrayCapacityOff) (int32 auxLen) |> ignore
-                                        store32i (flagsAbs + largeArrayMapRefOff) 0 |> ignore
-                                        largeArrayDataOff
-                                let mutable zi = 0L
-                                while zi < auxLen do
-                                    store32i (flagsAbs + flagsDataOff + zi * 4L) 0 |> ignore
-                                    zi <- zi + 1L
+                                let flagsDataOff = if auxLen <= 65534L then smallArrayDataOff else largeArrayDataOff
+                                // Checked and zero-filled. It can collect: the map is read
+                                // again from its reference after it.
+                                let flagsAbs = allocBytes ((flagsDataOff + auxLen * 4L + 7L) &&& -8L)
+                                if auxLen <= 65534L then
+                                    store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (auxLen <<< 16))) |> ignore
+                                    store32i (flagsAbs + smallArrayCompanionOff) (int32 ((auxLen <<< 3) ||| 1L)) |> ignore
+                                else
+                                    store32i flagsAbs (int32 (4L ||| (0x42L <<< 8) ||| (0xFFFFL <<< 16))) |> ignore
+                                    store32i (flagsAbs + largeArrayLengthOff) (int32 auxLen) |> ignore
+                                    store32i (flagsAbs + largeArrayCapacityOff) (int32 auxLen) |> ignore
                                 store32i (flagsAbs + flagsDataOff + cap * 2L * 4L) 1 |> ignore
-                                let flagsEnd = flagsAbs + flagsDataOff + auxLen * 4L
-                                store64i(ctxAddr + allocPtrOffset) ((flagsEnd + 7L) &&& -8L) |> ignore
                                 flagsRef <- flagsAbs - hb
-                                writeBarrier mapHdr flagsRef
-                                (mapHdr .*-> fun h -> h.Reserved1) *<- int32 flagsRef
+                                let mapHdrNow = heapPtr<JsDynMapHeader> mapRef
+                                writeBarrier mapHdrNow flagsRef
+                                (mapHdrNow .*-> fun h -> h.Reserved1) *<- int32 flagsRef
                             if flagsRef <> 0L && (flagsRef &&& 7L) = 0L then
                                 let flagsAbs = Arr.open_ (int32 flagsRef)
                                 // Keep the shapeCountAtInsert bits above the 7 flag bits.
@@ -12280,13 +12242,7 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                                            && childEffectiveFlags = descriptorFlags then
                                             let childShapeId = (cachedChildIdx <<< 8) ||| 2L
                                             let liveForWrite =
-                                                objSetNamedObjectPropEnsureCapacity
-                                                    liveObjOff
-                                                    rawAbsPtr
-                                                    liveObjOff
-                                                    childSlotIdx
-                                                    (if isGlobalThis then 1L else 0L)
-                                                    1L
+                                                objSetNamedObjectPropEnsureCapacity liveObjOff childSlotIdx
                                             objSetNamedObjectPropCommit value liveForWrite liveForWrite childShapeId childSlotIdx |> ignore
                                             cachedLiveForWrite <- liveForWrite
                                 if cachedLiveForWrite <> 0L then
@@ -12314,13 +12270,7 @@ let createObjDefineOwnPropertyByNameFlagsBuiltin (ctxAddr: int64) : Builtin =
                                     ShapeProp.slotIndexPtr newDesc *<- int32 (slotIndex ||| (rawFlags <<< 16))
 
                                     let liveForWrite =
-                                        objSetNamedObjectPropEnsureCapacity
-                                            liveObjOff
-                                            rawAbsPtr
-                                            liveObjOff
-                                            newSlotIdx
-                                            (if isGlobalThis then 1L else 0L)
-                                            1L
+                                        objSetNamedObjectPropEnsureCapacity liveObjOff newSlotIdx
                                     objSetNamedObjectPropCommit value liveForWrite liveForWrite newShapeId newSlotIdx |> ignore
                                     objSetNamedObjectPropRecordTransition (raw curHdr) 0L curPropCount descriptorTransitionHash newShapeCounter |> ignore
                                     if (descriptorFlags &&& 0x10L) <> 0L then
