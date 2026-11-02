@@ -459,7 +459,8 @@ let private extractBuiltinGroupDefs (expr: Expr) : (string * Expr) list =
 
 /// Register a quotation group containing sibling let-bound non-capturing functions.
 /// Functions in the group can call each other directly by name.
-let private registerBuiltinGroupWithMode (mode: QLang.BuiltinMode option) (quotation: Expr) =
+/// `compileMode` is how the group is compiled, `mode` what is recorded for its callers.
+let private registerBuiltinGroupCompiledAs (compileMode: QLang.BuiltinMode option) (mode: QLang.BuiltinMode option) (quotation: Expr) =
     let defs = extractBuiltinGroupDefs quotation
     if List.isEmpty defs then
         failwithf "Expected let-bound function definitions in builtin group, got: %A" quotation
@@ -479,7 +480,7 @@ let private registerBuiltinGroupWithMode (mode: QLang.BuiltinMode option) (quota
               LocalFuncs = localFuncNames
               FuncFreeVars = funcFreeVars }
         let (stmt, _) =
-            match mode with
+            match compileMode with
             | Some mode -> QLang.compileStmtWithCtxOnCompilerStackWithMode mode name ctx body
             | None -> QLang.compileStmtWithCtxOnCompilerStack name ctx body
         if profile then
@@ -496,6 +497,9 @@ let private registerBuiltinGroupWithMode (mode: QLang.BuiltinMode option) (quota
                 sw.ElapsedMilliseconds
         pendingBuiltins.Add((name, parameters, stmt, None, mode))
 
+let private registerBuiltinGroupWithMode (mode: QLang.BuiltinMode option) (quotation: Expr) =
+    registerBuiltinGroupCompiledAs mode mode quotation
+
 let private registerBuiltinGroup (quotation: Expr) =
     registerBuiltinGroupWithMode None quotation
 
@@ -503,6 +507,11 @@ let private registerBuiltinGroup (quotation: Expr) =
 /// Functions in the group can reference each other directly by name.
 let defineBuiltins (quotation: Expr) =
     registerBuiltinGroup quotation
+
+/// `defineBuiltins` for functions over raw memory that never allocate or collect: a call has no
+/// safepoint.
+let defineBuiltinsNoGc (quotation: Expr) =
+    registerBuiltinGroupCompiledAs None (Some QLang.LowLevelNoGc) quotation
 
 // ============================================================================
 // Public API - MethodInfo-based Registration
