@@ -4638,7 +4638,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
 
         // __regex_compile: pattern (JsVal offset) -> flags (JsVal offset) -> RegExp (JsVal offset)
         // Parses pattern string into bytecode, builds RegExp heap object.
-        // RegExp layout: [tag=6:1][flags:1][numGroups:2][lastIndex:4][bytecodeLen:4][sourceOff:4] = 16 bytes header
+        // RegExp layout: [tag=6:1][flags:1][numGroups:2][lastIndex:4][bytecodeLen:4][sourceOff:4] = 16 bytes header,
+        // the bytecode, padding to 8, then the expando slot (a reference, 4 bytes) and 4 bytes of padding
         // Bytecode follows immediately after header.
         //
         // Bytecode format (byte-oriented):
@@ -5765,9 +5766,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             store32i (regexpAddr + 4L) 0 |> ignore     // lastIndex = 0
             store32i (regexpAddr + 8L) (int32 bcLen) |> ignore   // bytecodeLen
             store32i (regexpAddr + 12L) (toOffset patStr) |> ignore  // sourceOffset (as compressed ptr)
+            // The expando slot after the bytecode: the RegExp's own properties
+            // (internal_prop_set), 0 until the first one is written.
+            let expandoSlot = (bpos + 7L) &&& ~~~7L
+            store64i (regexpAddr + expandoSlot) 0L |> ignore
 
             // Finalize: align and bump alloc pointer
-            let totalSize = (bpos + 7L) &&& ~~~7L
+            let totalSize = expandoSlot + 8L
             allocPtrSet (regexpAddr + totalSize) |> ignore
 
             toOffset regexpAddr  // return as heap offset

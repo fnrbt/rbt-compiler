@@ -56,6 +56,7 @@ type ArrayHeader =
     val mutable Length: int32
 
 /// RegExp header: [tag=6][flags][numGroups:u16][lastIndex:i32][bytecodeLen:i32][sourceOffset:i32]
+/// then the bytecode, padding to 8, and the expando slot (a reference, 4 bytes + 4 of padding)
 /// Bytecode bytes follow immediately after header (16 bytes).
 /// Flags byte: g=0x01, i=0x02, m=0x04, s=0x08
 [<Struct; StructLayout(LayoutKind.Sequential, Pack=1)>]

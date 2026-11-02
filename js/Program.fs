@@ -327,12 +327,11 @@ let private captureRuntimeImageFromCurrentWorld () =
     Marshal.Copy(Js.Runtime.Context.contextPtr, imageContextBytes, 0, imageContextBytes.Length)
     if System.Environment.GetEnvironmentVariable "JS_RUNTIME_IMAGE_STATS" = "1" then
         let c (off: int64) = Js.Runtime.Context.readCtx64 (int off)
-        eprintfn "[runtime-image] capture: heap=%d bytes shapes=%d hidden-shapes=%d hidden-transitions=%d shape-transitions=%d dyn-props=%d accessor-overflow=%d native-roots=%d"
+        eprintfn "[runtime-image] capture: heap=%d bytes shapes=%d hidden-shapes=%d hidden-transitions=%d shape-transitions=%d accessor-overflow=%d native-roots=%d"
             imageHeapBytesLen imageShapeCount
             (c Js.Runtime.Context.ContextOffsets.HiddenShapeCount)
             (c Js.Runtime.Context.ContextOffsets.HiddenShapeTransitionCount)
             (c Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
-            (c Js.Runtime.Context.ContextOffsets.DynPropCount)
             (c Js.Runtime.Context.ContextOffsets.AccessorSetterOverflowCount)
             (c Js.Runtime.Context.ContextOffsets.NativeRootCount)
     let imageShapeBytesLen = int (imageShapeCount * int64 Js.Runtime.Context.ShapeDescriptorSize)
@@ -408,7 +407,7 @@ let private cloneRuntimeImage () =
         Js.Runtime.ObjectDef.clearPerWorldCaches()
         let oldShapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
         Marshal.Copy(image.ContextBytes, 0, Js.Runtime.Context.contextPtr, image.ContextBytes.Length)
-        Js.Runtime.Context.initNativeDynamicPropertyTable()
+        Js.Runtime.Context.initNativeSideTables()
         Js.Runtime.Context.initNativeHiddenShapeTable()
         Js.Runtime.Context.initNativeShapeTransitionTable()
         Js.Runtime.Builtins.resetNamedShapeFanoutTable()
@@ -447,7 +446,7 @@ let newWorldFromRuntimeImage () =
     cloneRuntimeImage ()
 
 /// Entry counts of the native side tables (hidden shapes, hidden-shape transitions,
-/// shape transitions, dyn-props, accessor-setter overflow): in the runtime image and
+/// shape transitions, accessor-setter overflow): in the runtime image and
 /// in the current world. A world fresh from the image must have the image's.
 let nativeTableCountsForTesting () : string =
     let world = Js.Runtime.Context.captureNativeSideTables () |> Array.map (fun t -> string t.Count) |> String.concat ","

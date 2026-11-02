@@ -2592,24 +2592,24 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [objExpr; nameExpr]) when isModuleCall "JsHeap" mi && mi.Name = "internalGet" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (nameImp, _, env'') = compileExpr env' nameExpr
-        (jsBuiltin "dyn_prop_get" [objImp; nameImp], TInt64, env'')
+        (jsBuiltin "internal_prop_get" [objImp; nameImp], TInt64, env'')
 
     | Call(None, mi, [objExpr; nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "internalSet" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (nameImp, _, env'') = compileExpr env' nameExpr
         let (valueImp, _, env''') = compileExpr env'' valueExpr
-        (jsBuiltin "dyn_prop_set_direct" [objImp; nameImp; valueImp], TInt64, env''')
+        (jsBuiltin "internal_prop_set" [objImp; nameImp; valueImp], TInt64, env''')
 
     | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "internalGetByValue" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (keyImp, _, env'') = compileExpr env' keyExpr
-        (jsBuiltin "dyn_prop_get" [objImp; keyImp], TInt64, env'')
+        (jsBuiltin "internal_prop_get" [objImp; keyImp], TInt64, env'')
 
     | Call(None, mi, [objExpr; keyExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "internalSetByValue" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (keyImp, _, env'') = compileExpr env' keyExpr
         let (valueImp, _, env''') = compileExpr env'' valueExpr
-        (jsBuiltin "dyn_prop_set_direct" [objImp; keyImp; valueImp], TInt64, env''')
+        (jsBuiltin "internal_prop_set" [objImp; keyImp; valueImp], TInt64, env''')
 
     | Call(None, mi, [objExpr; nameExpr; valueExpr]) when isModuleCall "JsHeap" mi && mi.Name = "defineOwnData" ->
         let (objImp, _, env') = compileExpr env objExpr

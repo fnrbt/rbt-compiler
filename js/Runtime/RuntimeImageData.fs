@@ -16,6 +16,6 @@ type Image =
       PermanentBytes: byte[]
       ShapeBytes: byte[]
       ValidityBytes: byte[]
-      /// Hidden shapes and transitions, shape transitions, dyn-props, accessor-setter
+      /// Hidden shapes and transitions, shape transitions, accessor-setter
       /// overflow: native tables the heap bytes refer to (Context.captureNativeSideTables).
       NativeTables: Js.Runtime.Context.NativeTableImage[] }

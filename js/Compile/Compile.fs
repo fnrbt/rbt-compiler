@@ -6324,8 +6324,6 @@ let initializeIC (jit: JitCompiler) =
     registerObjGetByNameMarkers()
     compileSingleBuiltin jit (createShapeTransitionLookupBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createShapeTransitionRecordBuiltin ctxAddr) 3 |> ignore
-    compileSingleBuiltin jit (createDynPropGetBuiltin ctxAddr) 2 |> ignore
-    compileSingleBuiltin jit (createDynPropSetDirectBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createHiddenSlotGetBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createHiddenSlotGetIcBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createHiddenSlotSetBuiltin ctxAddr) 3 |> ignore
@@ -6343,6 +6341,8 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjDynMapSetFlagsBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjDynMapLiveCountBuiltin ctxAddr) 1 |> ignore
     compileSingleBuiltin jit (createObjDynMapEntryAtBuiltin ctxAddr) 3 |> ignore
+    compileSingleBuiltin jit (createInternalPropGetBuiltin ctxAddr) 2 |> ignore
+    compileSingleBuiltin jit (createInternalPropSetBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetShapeChainBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjGetShapeOwnBuiltin ctxAddr) 4 |> ignore
     compileSingleBuiltin jit (createObjGetProtoByNameBuiltin ctxAddr) 3 |> ignore
@@ -6390,7 +6390,6 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createNameSymbolTryFindByStringBuiltin ctxAddr) 1 |> ignore
     let objGetByNameAddr = compileSingleBuiltin jit (createObjGetByNameBuiltin ctxAddr) 2
     compileSingleBuiltin jit (createComputedStringDynMapGetICBuiltin ctxAddr) 3 |> ignore
-    compileSingleBuiltin jit (createDynPropSetBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createObjGetByValBuiltin ctxAddr) 2 |> ignore
     compileSingleBuiltin jit (createJsArrayBufferMaterializeHostDataBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createJsInBuiltin ctxAddr) 2 |> ignore
@@ -6630,7 +6629,7 @@ let initHeapState () =
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
     clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()
-    Js.Runtime.Context.initNativeDynamicPropertyTable()
+    Js.Runtime.Context.initNativeSideTables()
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()
@@ -6671,7 +6670,7 @@ let initHeapStateForTab (heap: Js.Runtime.Heap.Heap) (stBase: int64) =
     writeCtx64 (int ContextOffsets.ShapeCount) 0L
     clearHeapWorldContextSlots()
     Js.Runtime.NameSymbols.installInContext()
-    Js.Runtime.Context.initNativeDynamicPropertyTable()
+    Js.Runtime.Context.initNativeSideTables()
     Js.Runtime.Context.initNativeHiddenShapeTable()
     Js.Runtime.Context.initNativeShapeTransitionTable()
     Js.Runtime.Builtins.resetNamedShapeFanoutTable()

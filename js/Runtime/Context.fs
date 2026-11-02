@@ -233,13 +233,11 @@ type RuntimeContext =
     val mutable NameMapBase: int64               // [536:8] Native name interning map base
     val mutable NameMapCapacity: int64           // [544:8] Native name interning map capacity
     val mutable CurrentNameSymbol: int64         // [552:8] Last named-property symbol operand
-    // Native dynamic-property side table. Shape/prototype lookup is authoritative;
-    // this table is consulted only after an explicit miss.
-    val mutable DynPropBucketsBase: int64         // [560:8] int64 bucket heads (1-based entry indexes)
-    val mutable DynPropBucketCapacity: int64      // [568:8] power-of-two bucket count
-    val mutable DynPropEntriesBase: int64         // [576:8] dense DynamicPropEntry array
-    val mutable DynPropEntryCapacity: int64       // [584:8] entry capacity
-    val mutable DynPropCount: int64               // [592:8] used entry count
+    val mutable Unused560: int64                  // [560:8] unused
+    val mutable Unused568: int64                  // [568:8] unused
+    val mutable Unused576: int64                  // [576:8] unused
+    val mutable Unused584: int64                  // [584:8] unused
+    val mutable Unused592: int64                  // [592:8] unused
     val mutable JsonParseNext: int64              // [600:8] next input offset from JSON parser helpers
     val mutable JsonParseSourceSlot: int64        // [608:8] native root slot for active JSON source string
     val mutable FetchResponseFactory: int64       // [616:8] bridge-private function value for fetch response construction
@@ -279,7 +277,7 @@ type RuntimeContext =
     // Engine-private overflow for accessor setters that do not fit in hidden slots.
     val mutable AccessorSetterOverflowBucketsBase: int64 // [864:8] int64 bucket heads
     val mutable AccessorSetterOverflowBucketCapacity: int64 // [872:8] power-of-two bucket count
-    val mutable AccessorSetterOverflowEntriesBase: int64 // [880:8] dense DynamicPropEntry-style array
+    val mutable AccessorSetterOverflowEntriesBase: int64 // [880:8] dense entry array
     val mutable AccessorSetterOverflowEntryCapacity: int64 // [888:8] entry capacity
     val mutable AccessorSetterOverflowCount: int64 // [896:8] used entry count
     val mutable CurrentBaselineSite: int64 // [904:8] opt-in baseline statement-site marker
@@ -396,11 +394,6 @@ module ContextOffsets =
     let NameMapBase = 536L
     let NameMapCapacity = 544L
     let CurrentNameSymbol = 552L
-    let DynPropBucketsBase = 560L
-    let DynPropBucketCapacity = 568L
-    let DynPropEntriesBase = 576L
-    let DynPropEntryCapacity = 584L
-    let DynPropCount = 592L
     let JsonParseNext = 600L
     let JsonParseSourceSlot = 608L
     let FetchResponseFactory = 616L
@@ -460,16 +453,10 @@ module CatchFrameOffsets =
 let ContextSize = Js.IR.RuntimeContextLayout.ContextSize
 
 [<Literal>]
-let NativeDynamicPropBucketCapacity = 1 <<< 22
+let NativeSideTableBucketSize = 8
 
 [<Literal>]
-let NativeDynamicPropEntryCapacity = 1 <<< 24
-
-[<Literal>]
-let NativeDynamicPropBucketSize = 8
-
-[<Literal>]
-let NativeDynamicPropEntrySize = 40
+let NativeSideTableEntrySize = 40
 
 [<Literal>]
 let NativeAccessorSetterOverflowBucketCapacity = 1 <<< 18
@@ -478,10 +465,10 @@ let NativeAccessorSetterOverflowBucketCapacity = 1 <<< 18
 let NativeAccessorSetterOverflowEntryCapacity = 1 <<< 20
 
 [<Literal>]
-let NativeAccessorSetterOverflowBucketSize = NativeDynamicPropBucketSize
+let NativeAccessorSetterOverflowBucketSize = NativeSideTableBucketSize
 
 [<Literal>]
-let NativeAccessorSetterOverflowEntrySize = NativeDynamicPropEntrySize
+let NativeAccessorSetterOverflowEntrySize = NativeSideTableEntrySize
 
 [<Literal>]
 let NativeShapeTransitionBucketCapacity = 1 <<< 20
@@ -584,8 +571,6 @@ let migrateContextToHeap (heapContextBase: nativeint) =
         contextPtr <- heapContextBase
         Marshal.FreeHGlobal(oldPtr)
 
-let mutable private nativeDynPropBuckets = 0n
-let mutable private nativeDynPropEntries = 0n
 let mutable private nativeAccessorSetterOverflowBuckets = 0n
 let mutable private nativeAccessorSetterOverflowEntries = 0n
 let mutable private nativeShapeTransitionBuckets = 0n
@@ -594,27 +579,7 @@ let mutable private nativeHiddenShapeTransitionBuckets = 0n
 let mutable private nativeHiddenShapeEntries = 0n
 let mutable private nativeHiddenSlotICEntries = 0n
 
-let initNativeDynamicPropertyTable () =
-    if nativeDynPropBuckets = 0n then
-        nativeDynPropBuckets <-
-            NativeVirtualMemory.allocateZeroed
-                (int64 NativeDynamicPropBucketCapacity * int64 NativeDynamicPropBucketSize)
-    else
-        NativeVirtualMemory.clear
-            nativeDynPropBuckets
-            (int64 NativeDynamicPropBucketCapacity * int64 NativeDynamicPropBucketSize)
-
-    if nativeDynPropEntries = 0n then
-        nativeDynPropEntries <-
-            NativeVirtualMemory.allocateZeroed
-                (int64 NativeDynamicPropEntryCapacity * int64 NativeDynamicPropEntrySize)
-
-    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropBucketsBase), int64 nativeDynPropBuckets)
-    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropBucketCapacity), int64 NativeDynamicPropBucketCapacity)
-    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropEntriesBase), int64 nativeDynPropEntries)
-    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropEntryCapacity), int64 NativeDynamicPropEntryCapacity)
-    Marshal.WriteInt64(contextPtr + nativeint (int ContextOffsets.DynPropCount), 0L)
-
+let initNativeSideTables () =
     if nativeAccessorSetterOverflowBuckets = 0n then
         nativeAccessorSetterOverflowBuckets <-
             NativeVirtualMemory.allocateZeroed
@@ -707,7 +672,7 @@ type NativeTableImage =
 
 /// The native tables heap objects refer to by index: hidden shapes (an object's
 /// hidden storage holds a hidden-shape id), hidden-shape transitions, shape
-/// transitions, dyn-props and the accessor-setter overflow. They live outside the JS
+/// transitions and the accessor-setter overflow. They live outside the JS
 /// heap, so a runtime image that restores heap bytes must restore them with it: a
 /// cloned world whose tables start empty reads no hidden slot of any image object
 /// (ids at or above the count are "unknown"), and once the page has created as many
@@ -719,8 +684,6 @@ let private nativeSideTables () =
        NativeHiddenShapeTransitionEntrySize, nativeHiddenShapeTransitionBuckets, NativeHiddenShapeTransitionBucketCapacity
        int ContextOffsets.ShapeTransitionCount, nativeShapeTransitionEntries, NativeShapeTransitionEntrySize,
        nativeShapeTransitionBuckets, NativeShapeTransitionBucketCapacity
-       int ContextOffsets.DynPropCount, nativeDynPropEntries, NativeDynamicPropEntrySize,
-       nativeDynPropBuckets, NativeDynamicPropBucketCapacity
        int ContextOffsets.AccessorSetterOverflowCount, nativeAccessorSetterOverflowEntries, NativeAccessorSetterOverflowEntrySize,
        nativeAccessorSetterOverflowBuckets, NativeAccessorSetterOverflowBucketCapacity |]
 
