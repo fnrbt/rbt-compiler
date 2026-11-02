@@ -717,6 +717,22 @@ let private validateFuncTableState (phase: string) (entries: (string * int) list
 
 /// Compile HL.Expr through full pipeline to machine code using the supplied
 /// optimization contract. Default callers should use the open-world wrapper.
+/// The code with the native pointers among its 64-bit immediates zeroed (`mov r64, imm64` whose value lies in the
+/// user address range above 4 GiB). Such a value is a malloc'd address: it moves between two runs of one binary when
+/// allocation order does, so tools/output-hash.sh compares this hash for compiles made in a multi-threaded process.
+let private maskNativeAddresses (code: byte[]) =
+    let masked = Array.copy code
+    let mutable i = 0
+    while i + 10 <= masked.Length do
+        if (masked.[i] = 0x48uy || masked.[i] = 0x49uy) && masked.[i + 1] >= 0xB8uy && masked.[i + 1] <= 0xBFuy then
+            let value = BitConverter.ToUInt64(masked, i + 2)
+            if value >= 0x1_0000_0000UL && value < 0x8000_0000_0000UL then
+                Array.fill masked (i + 2) 8 0uy
+            i <- i + 10
+        else
+            i <- i + 1
+    masked
+
 let compileIRToMachineCodeWithOptimizationContractAndConvention
     (optimizationContract: ProgramOptimizationContract)
     (backend: IBackend)
@@ -788,7 +804,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
         let t4 = sw.ElapsedMilliseconds
         if t4 > 500L || System.Environment.GetEnvironmentVariable("JS_COMPILE_IR_TIMING") = "1" then
             eprintfn
-                "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d codeHash=%s"
+                "[compile-ir] timing: cps=%dms linearity=%dms lower=%dms codegen=%dms total=%dms code=%d labels=%d codeHash=%s maskedHash=%s"
                 t1
                 (t2 - t1)
                 (t3 - t2)
@@ -797,6 +813,7 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
                 code.Length
                 labelOffsets.Count
                 (BitConverter.ToString(SHA256.HashData(code)).Replace("-", "").Substring(0, 16))
+                (BitConverter.ToString(SHA256.HashData(maskNativeAddresses code)).Replace("-", "").Substring(0, 16))
         compileCount <- compileCount + 1
         timeCps <- timeCps + t1; timeLinearity <- timeLinearity + (t2-t1)
         timeLower <- timeLower + (t3-t2); timeCodegen <- timeCodegen + (t4-t3)
