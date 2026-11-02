@@ -232,6 +232,10 @@ module Arr =
     let setLength (a: int64) (n: int64) : unit = ()
     /// Allocate a new array of given count (header pre-written, returns absolute ptr)
     let create (count: int64) : int64 = 0L
+    /// Like `create`, for a payload of raw data (the backing store of an ArrayBuffer): the header
+    /// carries the raw-payload magic, so the collector, its card scan and the verifier do not read
+    /// the elements as references. Only Smis and zero may be stored in it.
+    let createRaw (count: int64) : int64 = 0L
     /// Finalize: bump alloc pointer, return as JsVal (heap offset)
     let finish (a: int64) : Val = 0
     /// Copy len elements: src[srcIdx..] → dst[dstIdx..]

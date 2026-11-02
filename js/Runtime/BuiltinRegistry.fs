@@ -1127,9 +1127,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Allocate small array with Smi-encoded length
         define "small_arr_alloc" <@ fun (len: int32) ->
             let rawLen = int64 (decodeSmi len)
+            // Arr.create writes the length and the capacity (do NOT re-write +4: for a large array it is
+            // the raw Length field, see arr_alloc).
             let a = Arr.create rawLen
-            let cap = if rawLen = 0L then 4L else rawLen
-            store32i (a + 4L) (mkSmi (int32 cap)) |> ignore
             // Initialize element slots to the array-hole sentinel. Reads map it to
             // undefined, while iteration helpers can still distinguish holes from
             // explicit undefined elements.

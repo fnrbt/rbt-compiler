@@ -2665,6 +2665,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcForceFullAddr = builtinPerfAddr gcForceFullSlot
     let gcFullCountAddr = builtinPerfAddr gcFullCountSlot
     let gcArraySlotsScannedAddr = builtinPerfAddr gcArraySlotsScannedSlot
+    let rawPayloadMagic = Js.QuoteLang.TypedPtr.Offsets.RawPayloadMagic
     let oldCurBaseOffset = Js.IR.RuntimeContextLayout.GcOldCurBase
     let oldSpaceSizeOffset = Js.IR.RuntimeContextLayout.GcOldSpaceSize
     let oldLimitOffset = Js.IR.RuntimeContextLayout.GcOldLimit
@@ -2813,6 +2814,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     (tag = 0L && magic = 0x42L)
                     || tag = 1L
                     || ((tag = 2L || tag = 3L || tag = 4L || tag = 5L || tag = 8L) && (magic = 0x42L || magic = 0x43L))
+                    || (tag = 4L && magic = rawPayloadMagic)
                     || tag = 6L
                     || tag = fsharpAggregateTag
                     || tag = fsharpByteArrayTag
@@ -2960,6 +2962,11 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         if slotAddr >= clipLo && slotAddr < clipHi then
                             gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
                         envSlot <- envSlot + 1L
+                elif tag = 4L && magic = rawPayloadMagic then
+                    // Raw data (Arr.createRaw, the backing store of an ArrayBuffer): the elements are bytes,
+                    // not references. Nothing in it is read as a slot, by a collection, a dirty card or the
+                    // verifier; its size is that of any array.
+                    ()
                 elif magic = 0x42L || (tag = 3L && magic = 0x43L) then
                     let mutable startOff = 0L
                     let mutable scanCount = 0L
@@ -4266,7 +4273,7 @@ let createJsArrayBufferMaterializeHostDataBuiltin () : Builtin =
                         if byteLength > 0L then byteLength
                         elif hostLength > 0L then hostLength
                         else 0L
-                    let dataArr = Arr.create materializedLength
+                    let dataArr = Arr.createRaw materializedLength
                     Arr.setLength dataArr materializedLength
                     let mutable i = 0L
                     while i < materializedLength do
@@ -14282,9 +14289,11 @@ let createJsTypedArrayConstructorBootstrapBuiltin (ctxAddr: int64) (ctorName: st
                         obj_get_by_name ctor (int64 (Str.literal "prototype"))
                     else
                         int64 jsUndefined
+            // The backing store of an ArrayBuffer is raw data: createRaw marks the header so the collector
+            // never reads its elements as references. Arr.create writes the length and the capacity; for a
+            // large array (65535 elements or more) +4 is the raw Length, so no Smi may be written there.
             let allocBackingArray (byteLength: int64) =
-                let data = Arr.create byteLength
-                store32i (data + 4L) (mkSmi (int32 byteLength)) |> ignore
+                let data = Arr.createRaw byteLength
                 let mutable i = 0L
                 while i < byteLength do
                     Arr.set data i 7
@@ -14450,9 +14459,11 @@ let createJsArrayBufferConstructorBuiltin (ctxAddr: int64) : Builtin =
                     if int64 (load8i abs) = 0L then FloatI.toInt (Num.bits abs) else 0L
                 else
                     0L
+            // The backing store of an ArrayBuffer is raw data: createRaw marks the header so the collector
+            // never reads its elements as references. Arr.create writes the length and the capacity; for a
+            // large array (65535 elements or more) +4 is the raw Length, so no Smi may be written there.
             let allocBackingArray (byteLength: int64) =
-                let data = Arr.create byteLength
-                store32i (data + 4L) (mkSmi (int32 byteLength)) |> ignore
+                let data = Arr.createRaw byteLength
                 let mutable i = 0L
                 while i < byteLength do
                     Arr.set data i 7
@@ -14520,7 +14531,7 @@ let createJsArrayBufferSliceBuiltin (ctxAddr: int64) : Builtin =
                 elif idx > length then length
                 else idx
             let allocBackingArray (byteLength: int64) =
-                let data = Arr.create byteLength
+                let data = Arr.createRaw byteLength
                 Arr.setLength data byteLength
                 let mutable i = 0L
                 while i < byteLength do
@@ -16004,9 +16015,11 @@ let createJsTypedArraySliceBuiltin (ctxAddr: int64) : Builtin =
                         obj_get_by_name ctor (int64 (Str.literal "prototype"))
                     else
                         int64 jsUndefined
+            // The backing store of an ArrayBuffer is raw data: createRaw marks the header so the collector
+            // never reads its elements as references. Arr.create writes the length and the capacity; for a
+            // large array (65535 elements or more) +4 is the raw Length, so no Smi may be written there.
             let allocBackingArray (byteLength: int64) =
-                let data = Arr.create byteLength
-                store32i (data + 4L) (mkSmi (int32 byteLength)) |> ignore
+                let data = Arr.createRaw byteLength
                 let mutable i = 0L
                 while i < byteLength do
                     Arr.set data i 7

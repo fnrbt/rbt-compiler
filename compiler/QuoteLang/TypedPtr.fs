@@ -466,6 +466,9 @@ module Offsets =
     // field == LargeArrayLengthSentinel): [packed:4][length:4 full-32-bit]
     // [capacity:4][elements...]. Used once an array passes the 16-bit small cap.
     // Single source of truth so the layout lives in one place.
+    // Header magic of an array whose elements are raw data (Arr.createRaw: the backing store of an
+    // ArrayBuffer). The collector sizes and moves it like any array but never reads its elements as references.
+    let RawPayloadMagic = 0x44L
     let LargeArrayLengthSentinel = 0xFFFFL  // packed bits 16-31 == this => large
     // Derived from JsLargeArrayHeader's struct layout — never hand-maintained.
     // Adding/moving a field re-derives these automatically.

@@ -5057,7 +5057,8 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
                       largeStore, smallStore))), TInt64, env'')
 
     // Arr.create: int64 → int64 (alloc + write uniform header + capacity, return absolute ptr)
-    | Call(None, mi, [countExpr]) when mi.Name = "create" && mi.DeclaringType.Name = "Arr" ->
+    | Call(None, mi, [countExpr]) when (mi.Name = "create" || mi.Name = "createRaw") && mi.DeclaringType.Name = "Arr" ->
+        let arrayMagic = if mi.Name = "createRaw" then Js.QuoteLang.TypedPtr.Offsets.RawPayloadMagic else 0x42L
         let (countImp, _, env') = compileExpr env countExpr
         let v = Ident.gen "__arr_alloc"
         let countVar = Ident.gen "__arr_count"
@@ -5087,13 +5088,13 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let isLarge = HL.Op(ICmp(W64, Ge), [countRef; HL.Lit (HL.LInt sentinel)])
         let allocBytes = HL.IfRawBool(isLarge, largeBytes, smallBytes)
         // Small: header = tag(4)|magic(0x42<<8)|(count<<16); companion@+4 = capSmi.
-        let smallHeader = HL.Op(IOr W64, [HL.Lit (HL.LInt 0x4204L); HL.Op(IShl W64, [countRef; HL.Lit (HL.LInt 16L)])])
+        let smallHeader = HL.Op(IOr W64, [HL.Lit (HL.LInt (4L ||| (arrayMagic <<< 8))); HL.Op(IShl W64, [countRef; HL.Lit (HL.LInt 16L)])])
         let smallInit =
             HL.Seq(HL.Store(W32, vRef, smallHeader),
                 HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt 4L)]), capSmi), vRef))
         // Large (count >= sentinel): header length bits = sentinel; full len32@+4,
         // raw capacity@+8, map ref@+12, elements at LargeArrayData.
-        let largeHeader = HL.Lit (HL.LInt (0x4204L ||| (sentinel <<< 16)))
+        let largeHeader = HL.Lit (HL.LInt (4L ||| (arrayMagic <<< 8) ||| (sentinel <<< 16)))
         let largeInit =
             HL.Seq(HL.Store(W32, vRef, largeHeader),
                 HL.Seq(HL.Store(W32, HL.Op(IAdd W64, [vRef; HL.Lit (HL.LInt Js.QuoteLang.TypedPtr.Offsets.LargeArrayLength)]), countRef),
