@@ -7290,12 +7290,16 @@ let createObjDynMapSetBuiltin (ctxAddr: int64) : Builtin =
                         let auxLen = cap * 2L + 1L
                         let bucketBytes = (8L + nb * 4L + 7L) &&& -8L
                         let auxBytes = (8L + auxLen * 4L + 7L) &&& -8L
-                        // One checked allocation (zero-filled). It can collect: the
-                        // object is read again after it.
-                        let bAbs = allocBytes (bucketBytes + auxBytes + dynMapSize)
-                        abs <- obj + load64i(ctxAddr + heapBaseOffset)
-                        while (int64 (load32i abs) &&& 0xFFL) = 7L do
-                            abs <- (int64 (load32i(abs + 4L))) + hb
+                        // Bounded (about 300 bytes) and unchecked, inside the nursery
+                        // reserve: objDynMapSet sits under ordinary writes whose callers
+                        // do not expect a collection here. Zero-filled by hand.
+                        let bAbs = load64i(ctxAddr + allocPtrOffset)
+                        let totalBytes = bucketBytes + auxBytes + dynMapSize
+                        let mutable zi = 0L
+                        while zi < totalBytes do
+                            store64i (bAbs + zi) 0L |> ignore
+                            zi <- zi + 8L
+                        store64i(ctxAddr + allocPtrOffset) (bAbs + totalBytes) |> ignore
                         let bHdr = ptr<JsArrayHeader> bAbs
                         (bHdr .*-> fun h -> h.Packed) *<- uint32 (4L ||| (0x42L <<< 8) ||| (nb <<< 16))
                         (bHdr .*-> fun h -> h.Companion) *<- int32 ((nb <<< 3) ||| 1L)
