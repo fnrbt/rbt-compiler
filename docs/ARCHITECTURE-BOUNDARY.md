@@ -29,6 +29,41 @@ about half done: the language pack exists (`compiler/FSharp`, `js/FSharpRuntime`
 and LowCodeGen 83 F#-related ones (grep counts, not an audit). The CPS pipeline is the standout feature and is shared: the shared backend runs from the CPS IR and its optimizer down to x64. Each language lowers into it from its own front-end; language-specific passes plug in from the language's pack.
 Do not add language-specific code to shared IR or backend files, and do not treat a shared IR as intended to stay.
 
+### Plan for the separation
+
+One pipeline from HighLang to x64; the differences between languages are plug-ins. JS becomes a pack like F#: the shared
+compiler knows neither language.
+
+| Layer | Now | Target |
+|---|---|---|
+| HighLang, Core | Control flow and closures, plus `FSharpOp`, `fsharp_string_*` and other language ops | Shared; the ops move out |
+| CPS and optimizer | Generic core; `CpsOptimize.fs` has about 283 JS-related mentions | Shared; JS knowledge moves into the JS pack |
+| LowIR | Machine-level ops, plus JS ops and `LetFSharpPackedAggregate` | Machine-level only |
+| LowCodeGen | F# aggregate emitters, JS slow paths | Generic emission; language parts through hooks |
+| Builtin metadata | Fixed F# tables in the shared file | Registered by each pack |
+
+(Mention counts are grep counts; the audit replaces them with real ones.)
+
+1. Do not fork HighLang. Its structure is shared control flow; the problem is its op sets. Separate IRs would duplicate
+   HLToCore and CPS conversion for no gain.
+2. Replace language op cases with one generic form, roughly `Prim(opId, args)`. Each pack describes its ops: purity,
+   effects, whether they can collect, folding rules, lowering. The CPS optimizer reads only those descriptions.
+3. Make JS a pack.
+4. Generalize data shapes rather than moving them: `LetFSharpPackedAggregate` is a heap record with a root mask. Layout
+   boxes and style records will live on the same heap as JS objects, so this form is shared.
+5. Header tags, root masks and allocation are what the collector needs and stay shared. What objects mean (shapes,
+   prototypes) belongs to the JS pack.
+
+How to do it:
+
+- Start after the legacy F# front-end is deleted.
+- One op family per commit.
+- Each mechanical step produces byte-identical compiled output.
+- A gate fails if `compiler/IR` or `compiler/CodeGen` references a pack, or if the count of language names there rises.
+
+Risk: an optimization in `CpsOptimize.fs` may depend on JS meaning that a descriptor cannot express. Such a pass moves
+into the JS pack and runs through a hook; it is not forced into the generic form.
+
 ## Rules until cutover
 
 - A change to `engine/` must compile on the typed front-end and give the same result as .NET. A layout fix adds a sweep row.
@@ -37,13 +72,12 @@ Do not add language-specific code to shared IR or backend files, and do not trea
 - Performance work on the engine is measured on both builds.
 - The engine ships as a precompiled image with the runtime snapshot; FCS does not run at start-up.
 
-## Order
+## Roadmap
 
 1. Collector measurement: pause times with a realistic DOM and layout tree on the heap. The collector copies the live set,
    so this decides whether generations or an old space are required first.
 2. FCS text throughput: a hashing `Dictionary`, Unicode table lookups, why the full-stack row is at 2.4% of .NET.
-3. Audit and finish the FCS / JS separation: decide what happens to HighLang and Core above the CPS IR, then move
-   language-specific code out of the shared pipeline.
+3. FCS / JS separation, per the plan above: HighLang and Core stay shared, language ops and JS knowledge move into packs.
 4. Rendering fixes under the rules above (lobste.rs inline layout, the CSS layout failures, react.dev layout time; the
    WOFF2 gap is in rbt-renderer).
 5. Move DOM, style and layout behind the switch.
