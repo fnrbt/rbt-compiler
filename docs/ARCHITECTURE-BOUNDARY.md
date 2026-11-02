@@ -23,10 +23,10 @@ experiment's harness. The .NET build is a development build and a correctness or
 ## FCS and JS share only the backend and the collector
 
 The two began very connected, on the same IRs, and are being separated because they turned out to need it. In the VM
-they share a heap, a collector and a backend; the language front-ends and their IRs should not be shared. This is
+they share a heap, a collector and a backend that includes the CPS pipeline; the language front-ends and their IRs should not be shared. This is
 about half done: the language pack exists (`compiler/FSharp`, `js/FSharpRuntime`), but `compiler/IR` still has about
 1,090 F#-related mentions (BuiltinMetadata 616, HighLang 150, LowIROptimize 120, HLToCore 56) and 441 JS-related ones,
-and LowCodeGen 83 F#-related ones (grep counts, not an audit). Where the shared backend starts is not decided yet.
+and LowCodeGen 83 F#-related ones (grep counts, not an audit). The CPS pipeline is the standout feature and is shared: the shared backend runs from the CPS IR and its optimizer down to x64. Each language lowers into it from its own front-end; language-specific passes plug in from the language's pack.
 Do not add language-specific code to shared IR or backend files, and do not treat a shared IR as intended to stay.
 
 ## Rules until cutover
@@ -42,8 +42,8 @@ Do not add language-specific code to shared IR or backend files, and do not trea
 1. Collector measurement: pause times with a realistic DOM and layout tree on the heap. The collector copies the live set,
    so this decides whether generations or an old space are required first.
 2. FCS text throughput: a hashing `Dictionary`, Unicode table lookups, why the full-stack row is at 2.4% of .NET.
-3. Audit and finish the FCS / JS separation: decide where the shared backend starts, then move language-specific code
-   out of it.
+3. Audit and finish the FCS / JS separation: decide what happens to HighLang and Core above the CPS IR, then move
+   language-specific code out of the shared pipeline.
 4. Rendering fixes under the rules above (lobste.rs inline layout, the CSS layout failures, react.dev layout time; the
    WOFF2 gap is in rbt-renderer).
 5. Move DOM, style and layout behind the switch.
