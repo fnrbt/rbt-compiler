@@ -2419,7 +2419,6 @@ let referenceParameterDeclarations : (string * int list) list =
       "objDictInsert", [ 0; 1; 2 ]              // map, nameStr, value
       "objDynMapSet", [ 0; 1; 2 ]               // obj, nameStr, value
       "objDynMapSetFlags", [ 0; 1 ]             // obj, nameStr
-      "objGetFunctionPrototype", [ 0 ]          // the function
       "objSetNamedObjectPropCachedChild", [ 0; 1; 2 ]
       "objSetNamedObjectPropNewShape", [ 0; 1; 2 ]
       "internal_prop_set", [ 0; 1; 2 ]          // obj, key, value (passed on across obj_create)
@@ -4738,11 +4737,13 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                     else
                         false
                 if existingProtoIsSelfNameString then
+                    // Bounded and unchecked: this builtin sits under ordinary property
+                    // reads, which must not collect. The nursery reserve covers it.
                     let pcap = 16L
                     let ppropsBytes = (4L + pcap * 4L + 7L) &&& ~~~7L
                     let protoTotal = 24L + ppropsBytes
-                    // Checked. It can collect: nothing is read from the heap before it.
-                    let protoAllocPtr = allocBytes protoTotal
+                    let protoAllocPtr = load64i(ctxAddr + allocPtrOffset)
+                    store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + protoTotal) |> ignore
                     let objProtoVal = load64i(ctxAddr + objectProtoOffset)
                     let mutable ctorAbs = obj + hb
                     let mutable ctorTag = int64 (load32i ctorAbs) &&& 0xFFL
@@ -4811,9 +4812,10 @@ let createObjGetFunctionPrototypeBuiltin (ctxAddr: int64) : Builtin =
                 let ccap = 16L
                 let cpropsBytes = (4L + ccap * 4L + 7L) &&& ~~~7L
                 let needsCompanion = (companionRaw &&& 7L) <> 0L || companionRaw = 0L
-                // Checked, the prototype and (when there is none) the companion in one
-                // block. It can collect: nothing is read from the heap before it.
-                let protoAllocPtr = allocBytes (if needsCompanion then protoTotal + 24L + cpropsBytes else protoTotal)
+                // Bounded and unchecked, like the branch above: the prototype and (when
+                // there is none) the companion, one block.
+                let protoAllocPtr = load64i(ctxAddr + allocPtrOffset)
+                store64i(ctxAddr + allocPtrOffset) (protoAllocPtr + (if needsCompanion then protoTotal + 24L + cpropsBytes else protoTotal)) |> ignore
                 let objProtoVal = load64i(ctxAddr + objectProtoOffset)
                 let mutable ctorAbs = obj + hb
                 let mutable ctorTag = int64 (load32i ctorAbs) &&& 0xFFL
