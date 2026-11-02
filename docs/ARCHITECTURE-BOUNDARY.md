@@ -79,7 +79,9 @@ into the JS pack and runs through a hook; it is not forced into the generic form
 2. FCS text throughput: a hashing `Dictionary`, Unicode table lookups, why the full-stack row is at 2.4% of .NET.
 3. FCS / JS separation, per the plan above: HighLang and Core stay shared, language ops and JS knowledge move into packs.
 4. Rendering fixes under the rules above (lobste.rs inline layout, the CSS layout failures, react.dev layout time; the
-   WOFF2 gap is in rbt-renderer).
+   WOFF2 gap is in rbt-renderer). `Regex` leaves Cascade.fs and Paint.fs for small hand-written parsers: code in the VM does
+   not call a regex engine. If it ever must, the JS backtracking engine becomes a neutral runtime piece. Adblock and image
+   code stay in .NET and keep .NET `Regex`.
 5. Move DOM, style and layout behind the switch.
 
 Risk taken on knowingly: a JIT or collector bug takes rendering down with the page. A process per tab contains it.
