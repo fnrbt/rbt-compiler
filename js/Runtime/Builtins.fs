@@ -452,9 +452,14 @@ let gcVerifyFlagSlot = 173
 let gcVerifySlotSlot = 174
 let gcVerifyValueSlot = 175
 do
+    // JS_GC_VERIFY=<n>: the walk of old space after every n-th collection (1: every one; the
+    // walk costs time proportional to old space). The per-slot checks run at every collection.
     match System.Environment.GetEnvironmentVariable "JS_GC_VERIFY" with
-    | "1" -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcVerifyFlagSlot * 8), 1L)
-    | _ -> ()
+    | null | "" | "0" -> ()
+    | raw ->
+        match System.Int64.TryParse raw with
+        | true, n when n > 0L -> Marshal.WriteInt64(builtinPerfBuf + nativeint (gcVerifyFlagSlot * 8), n)
+        | _ -> failwithf "Invalid JS_GC_VERIFY value: %s (expected a collection count >= 1)" raw
 
 // A full collection: slot 176 asks for one (the collector clears it), slot 177 counts them.
 let gcForceFullSlot = 176
@@ -3258,7 +3263,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 oldScanPtr <- oldScanPtr + objSize
 
             if pauseRecord <> 0L then gcPauseStamp (pauseRecord + 16L)
-            if load64i gcVerifyAddr <> 0L then
+            if load64i gcVerifyAddr <> 0L && (load64i gcCountAddr % load64i gcVerifyAddr) = 0L then
                 let verifyEnd = load64i oldAllocPtrAddr
                 let mutable verifyCard = oldCurBase
                 while verifyCard < verifyEnd do
