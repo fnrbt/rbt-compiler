@@ -13,7 +13,7 @@ open Js.IR.SemanticDomains
 open Js.IR.Linearity
 
 let private rebuildIfLike raw cond thn els =
-    if raw then LIfRawBool(cond, thn, els) else LIfJsBool(cond, thn, els)
+    if raw then LIfRawBool(cond, thn, els) else LIfTaggedBool(cond, thn, els)
 
 type private LinearFSharpAggregateStats = {
     ConstructorsRemoved: int64
@@ -162,7 +162,7 @@ let rec private exprMentionsAliases aliases expr =
             || exprMentionsAliases aliasesForBody body
         | LAppCont(cont, args) ->
             Set.contains cont aliases || many args
-        | LIfJsBool(cond, thn, els)
+        | LIfTaggedBool(cond, thn, els)
         | LIfRawBool(cond, thn, els) ->
             valueUsesAny aliases cond
             || exprMentionsAliases aliases thn
@@ -340,7 +340,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                 let contBody', contStats = optExpr contBody
                 let body', bodyStats = optExpr body
                 LLetCont(name, pars, kind, contBody', body'), addLinearFSharpAggregateStats contStats bodyStats
-            | LIfJsBool(cond, thn, els)
+            | LIfTaggedBool(cond, thn, els)
             | LIfRawBool(cond, thn, els) ->
                 let raw = match expr with LIfRawBool _ -> true | _ -> false
                 let thn', thnStats = optExpr thn
@@ -474,7 +474,7 @@ let private optimizeLinearFSharpAggregates (prog: LProgram) =
                     if Set.contains var aliases || valueUsesAny aliases closure || valuesUseAny aliases args then None
                     else tryAnalyzeFreshAggregate aliases elems plan body
                 | LLetCont _
-                | LIfJsBool _
+                | LIfTaggedBool _
                 | LIfRawBool _
                 | LTry _
                 | LAppCont _

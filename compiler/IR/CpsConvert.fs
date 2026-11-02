@@ -88,7 +88,7 @@ type CpsExpr =
     | CpsAppCont of cont: Ident * args: CpsValue list
 
     // Conditional
-    | CpsIfJsBool of cond: CpsValue * thn: CpsExpr * els: CpsExpr
+    | CpsIfTaggedBool of cond: CpsValue * thn: CpsExpr * els: CpsExpr
     | CpsIfRawBool of cond: CpsValue * thn: CpsExpr * els: CpsExpr
 
     // Calls (no return; continuation is explicit)
@@ -159,7 +159,7 @@ let rec prettyExpr (indent: string) (e: CpsExpr) : string =
     | CpsAppCont(cont, args) ->
         let argsStr = args |> List.map prettyValue |> String.concat ", "
         sprintf "%s%s(%s)" indent (Ident.toLabel cont) argsStr
-    | CpsIfJsBool(c, t, e) ->
+    | CpsIfTaggedBool(c, t, e) ->
         sprintf "%sif[js-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
     | CpsIfRawBool(c, t, e) ->
         sprintf "%sif[raw-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)

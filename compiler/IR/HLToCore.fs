@@ -141,7 +141,7 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
     | C.THalt(expr) -> cont expr
     | C.TSeq(stmts, inner) -> C.TSeq(stmts, replaceHalt cont inner)
     | C.TSeqTerm(t1, t2) -> C.TSeqTerm(t1, replaceHalt cont t2)
-    | C.TIfJsBool(cond, thn, els) -> C.TIfJsBool(cond, replaceHalt cont thn, replaceHalt cont els)
+    | C.TIfTaggedBool(cond, thn, els) -> C.TIfTaggedBool(cond, replaceHalt cont thn, replaceHalt cont els)
     | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(cond, replaceHalt cont thn, replaceHalt cont els)
     | C.TLetRec(funs, body) -> C.TLetRec(funs, replaceHalt cont body)
     | C.TTry(body, exn, handler) -> C.TTry(replaceHalt cont body, exn, replaceHalt cont handler)
@@ -741,7 +741,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.IfJsBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
-        wrapStmts ss (C.TIfJsBool(condE, convertTerm gen thn, convertTerm gen els))
+        wrapStmts ss (C.TIfTaggedBool(condE, convertTerm gen thn, convertTerm gen els))
 
     | HL.IfFSharpBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
@@ -753,7 +753,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.IfJsTruthy(cond, thn, els) ->
         let ss, condE = exprOf gen (jsTruthyAsBoolValue cond)
-        wrapStmts ss (C.TIfJsBool(condE, convertTerm gen thn, convertTerm gen els))
+        wrapStmts ss (C.TIfTaggedBool(condE, convertTerm gen thn, convertTerm gen els))
 
     | HL.Block(body) -> C.TBlock(convertTerm gen body)
 
@@ -907,7 +907,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.IfJsBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
-        wrapStmts ss (C.TIfJsBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
+        wrapStmts ss (C.TIfTaggedBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
     | HL.IfFSharpBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
@@ -919,7 +919,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
 
     | HL.IfJsTruthy(cond, thn, els) ->
         let ss, condE = exprOf gen (jsTruthyAsBoolValue cond)
-        wrapStmts ss (C.TIfJsBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
+        wrapStmts ss (C.TIfTaggedBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
     | HL.Store(w, ptr, value) ->
         let s1, p = exprOf gen ptr

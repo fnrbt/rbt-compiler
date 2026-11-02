@@ -48,7 +48,7 @@ type FunCFG = {
 let termSuccs (t: Term) : BlockId list =
     match t with
     | TGoto bid -> [bid]
-    | TIfJsBool(_, t, e)
+    | TIfTaggedBool(_, t, e)
     | TIfRawBool(_, t, e) -> [t; e]
     | TReturn _ | THalt _ | TThrow _ -> []
 

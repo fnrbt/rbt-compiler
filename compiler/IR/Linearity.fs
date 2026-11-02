@@ -105,7 +105,7 @@ type LExpr =
     | LAppCont of cont: Ident * args: LValue list
 
     // Conditional
-    | LIfJsBool of cond: LValue * thn: LExpr * els: LExpr
+    | LIfTaggedBool of cond: LValue * thn: LExpr * els: LExpr
     | LIfRawBool of cond: LValue * thn: LExpr * els: LExpr
 
     // Calls
@@ -234,7 +234,7 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
     | LAppCont(_, args) ->
         freeValues args
 
-    | LIfJsBool(cond, thn, els)
+    | LIfTaggedBool(cond, thn, els)
     | LIfRawBool(cond, thn, els) ->
         Set.unionMany [freeValue cond; freeVarsL thn; freeVarsL els]
 
@@ -297,7 +297,7 @@ let rec private containsEnvGet (e: LExpr) : bool =
     | LPopCatch body
     | LLetCont(_, _, _, _, body) -> containsEnvGet body
     | LAppCont _ | LThrow _ | LHalt _ -> false
-    | LIfJsBool(_, thn, els)
+    | LIfTaggedBool(_, thn, els)
     | LIfRawBool(_, thn, els) -> containsEnvGet thn || containsEnvGet els
     | LTry(body, catches, catchAll) ->
         containsEnvGet body
@@ -344,7 +344,7 @@ let private readsClosureEnv (expr: LExpr) : bool =
         | LLetCont(_, _, _, contBody, body) ->
             work.Push(body)
             work.Push(contBody)
-        | LIfJsBool(_, thn, els)
+        | LIfTaggedBool(_, thn, els)
         | LIfRawBool(_, thn, els) ->
             work.Push(els)
             work.Push(thn)
@@ -563,11 +563,11 @@ let linearize (ctx: LinearCtx) (e: CpsExpr) : LExpr =
             let largs = linearizeValues args
             let tmp = curCtx.Fresh.Fresh "clo"
             item.Cont (applyStack (LInternalClosureCall(tmp, lclosure, largs, LAppCont(cont, [LVar tmp]))) curStack)
-        | CpsIfJsBool(cond, thn, els) ->
+        | CpsIfTaggedBool(cond, thn, els) ->
             let lcond = linearizeValue cond
             push curCtx thn [] (fun lthn ->
                 push curCtx els [] (fun lels ->
-                    item.Cont (applyStack (LIfJsBool(lcond, lthn, lels)) curStack)))
+                    item.Cont (applyStack (LIfTaggedBool(lcond, lthn, lels)) curStack)))
         | CpsIfRawBool(cond, thn, els) ->
             let lcond = linearizeValue cond
             push curCtx thn [] (fun lthn ->
@@ -723,7 +723,7 @@ let rec prettyExpr (indent: string) (e: LExpr) : string =
         sprintf "%sletcont[%s] %s(%s) =\n%s%sin\n%s" indent kindStr (Ident.toLabel name) (pars |> List.map Ident.toLabel |> String.concat ", ") (prettyExpr i contBody) indent (prettyExpr indent body)
     | LAppCont(cont, args) ->
         sprintf "%s%s(%s)" indent (Ident.toLabel cont) (args |> List.map prettyValue |> String.concat ", ")
-    | LIfJsBool(c, t, e) ->
+    | LIfTaggedBool(c, t, e) ->
         sprintf "%sif[js-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)
     | LIfRawBool(c, t, e) ->
         sprintf "%sif[raw-bool] %s then\n%s%selse\n%s" indent (prettyValue c) (prettyExpr i t) indent (prettyExpr i e)

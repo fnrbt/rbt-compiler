@@ -95,7 +95,7 @@ let requireStmtSemanticDomain context stmt =
 
 type Term =
     | TGoto of BlockId
-    | TIfJsBool of Atom * BlockId * BlockId
+    | TIfTaggedBool of Atom * BlockId * BlockId
     | TIfRawBool of Atom * BlockId * BlockId
     | TReturn of Atom
     | TThrow of int * Atom list
@@ -187,7 +187,7 @@ let prettyTerm (t: Term) : string =
     let atoms xs = xs |> List.map prettyAtom |> String.concat ", "
     match t with
     | TGoto bid -> sprintf "goto B%d" bid
-    | TIfJsBool(c, t, e) -> sprintf "if[js-bool] %s then B%d else B%d" (prettyAtom c) t e
+    | TIfTaggedBool(c, t, e) -> sprintf "if[js-bool] %s then B%d else B%d" (prettyAtom c) t e
     | TIfRawBool(c, t, e) -> sprintf "if[raw-bool] %s then B%d else B%d" (prettyAtom c) t e
     | TReturn a -> sprintf "return %s" (prettyAtom a)
     | TThrow(tag, payload) -> sprintf "throw #%d(%s)" tag (atoms payload)

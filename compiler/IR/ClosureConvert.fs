@@ -163,7 +163,7 @@ let rec private containsEnvGetTerm (t: C.Term) : bool =
     | C.TSeq(stmts, term) ->
         (stmts |> List.exists containsEnvGetStmt) || containsEnvGetTerm term
     | C.TSeqTerm(t1, t2) -> containsEnvGetTerm t1 || containsEnvGetTerm t2
-    | (C.TIfJsBool(cond, thn, els)
+    | (C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els)) as term ->
         containsEnvGetExpr cond || containsEnvGetTerm thn || containsEnvGetTerm els
     | C.TBlock body | C.TLoop body -> containsEnvGetTerm body
@@ -184,7 +184,7 @@ let private containsNestedLetRecTerm (t: C.Term) : bool =
         | C.TSeqTerm(t1, t2) ->
             work.Push(t2)
             work.Push(t1)
-        | C.TIfJsBool(_, thn, els)
+        | C.TIfTaggedBool(_, thn, els)
         | C.TIfRawBool(_, thn, els) ->
             work.Push(els)
             work.Push(thn)
@@ -211,7 +211,7 @@ let private termNodeCount (t: C.Term) : int =
         | C.TSeqTerm(t1, t2) ->
             work.Push(t2)
             work.Push(t1)
-        | C.TIfJsBool(_, thn, els)
+        | C.TIfTaggedBool(_, thn, els)
         | C.TIfRawBool(_, thn, els) ->
             work.Push(els)
             work.Push(thn)
@@ -245,7 +245,7 @@ let rec private definedVarsTerm (t: C.Term) : Set<C.Var> =
                 match s with C.SLet(v, _) -> Set.add v acc | _ -> acc) Set.empty
             Set.union stmtDefs (definedVarsTerm term)
         | C.TSeqTerm(t1, t2) -> Set.union (definedVarsTerm t1) (definedVarsTerm t2)
-        | C.TIfJsBool(_, t, e)
+        | C.TIfTaggedBool(_, t, e)
         | C.TIfRawBool(_, t, e) -> Set.union (definedVarsTerm t) (definedVarsTerm e)
         | C.TBlock body | C.TLoop body -> definedVarsTerm body
         | C.TLetRec(funs, body) ->
@@ -287,7 +287,7 @@ let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
                 free <- Set.union free (Set.difference (freeVarsTerm part) defined)
                 defined <- Set.union defined (definedVarsTerm part)
             free
-        | C.TIfJsBool(cond, thn, els)
+        | C.TIfTaggedBool(cond, thn, els)
         | C.TIfRawBool(cond, thn, els) ->
             Set.unionMany [freeVarsExpr cond; freeVarsTerm thn; freeVarsTerm els]
         | C.TBlock body | C.TLoop body -> freeVarsTerm body
@@ -337,7 +337,7 @@ let rec private shallowFreeVarsTerm (t: C.Term) : Set<C.Var> =
             free <- Set.union free (Set.difference (shallowFreeVarsTerm part) defined)
             defined <- Set.union defined (definedVarsTerm part)
         free
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) ->
         Set.unionMany [freeVarsExpr cond; shallowFreeVarsTerm thn; shallowFreeVarsTerm els]
     | C.TBlock body | C.TLoop body -> shallowFreeVarsTerm body
@@ -375,7 +375,7 @@ let rec private mutatedVarsTerm (t: C.Term) : Set<C.Var> =
                 | _ -> acc) Set.empty
         Set.union stmtMuts (mutatedVarsTerm term)
     | C.TSeqTerm(t1, t2) -> Set.union (mutatedVarsTerm t1) (mutatedVarsTerm t2)
-    | C.TIfJsBool(_, thn, els)
+    | C.TIfTaggedBool(_, thn, els)
     | C.TIfRawBool(_, thn, els) -> Set.union (mutatedVarsTerm thn) (mutatedVarsTerm els)
     | C.TBlock body | C.TLoop body -> mutatedVarsTerm body
     | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> Set.empty
@@ -447,7 +447,7 @@ let rec private escapingAddrsTerm (t: C.Term) : Set<Ident> =
         let ss = stmts |> List.fold (fun acc s -> Set.union acc (escapingAddrsStmt s)) Set.empty
         Set.union ss (escapingAddrsTerm term)
     | C.TSeqTerm(t1, t2) -> Set.union (escapingAddrsTerm t1) (escapingAddrsTerm t2)
-    | (C.TIfJsBool(cond, thn, els)
+    | (C.TIfTaggedBool(cond, thn, els)
       | C.TIfRawBool(cond, thn, els)) as term ->
         Set.unionMany [escapingAddrsExpr cond; escapingAddrsTerm thn; escapingAddrsTerm els]
     | C.TBlock body | C.TLoop body -> escapingAddrsTerm body
@@ -519,7 +519,7 @@ let rec private nonTailCallAddrsTerm (t: C.Term) : Set<Ident> =
         let ss = stmts |> List.fold (fun acc s -> Set.union acc (nonTailCallAddrsStmt s)) Set.empty
         Set.union ss (nonTailCallAddrsTerm term)
     | C.TSeqTerm(t1, t2) -> Set.union (nonTailCallAddrsTerm t1) (nonTailCallAddrsTerm t2)
-    | (C.TIfJsBool(cond, thn, els)
+    | (C.TIfTaggedBool(cond, thn, els)
       | C.TIfRawBool(cond, thn, els)) as term ->
         Set.unionMany [nonTailCallAddrsExpr cond; nonTailCallAddrsTerm thn; nonTailCallAddrsTerm els]
     | C.TBlock body | C.TLoop body -> nonTailCallAddrsTerm body
@@ -567,7 +567,7 @@ let rec private allFuncAddrsTerm (t: C.Term) : Set<Ident> =
         let ss = stmts |> List.fold (fun acc s -> Set.union acc (allFuncAddrsStmt s)) Set.empty
         Set.union ss (allFuncAddrsTerm term)
     | C.TSeqTerm(t1, t2) -> Set.union (allFuncAddrsTerm t1) (allFuncAddrsTerm t2)
-    | (C.TIfJsBool(cond, thn, els)
+    | (C.TIfTaggedBool(cond, thn, els)
       | C.TIfRawBool(cond, thn, els)) as term ->
         Set.unionMany [allFuncAddrsExpr cond; allFuncAddrsTerm thn; allFuncAddrsTerm els]
     | C.TBlock body | C.TLoop body -> allFuncAddrsTerm body
@@ -589,7 +589,7 @@ let rec private funcAddrsInNestedFunBodies (t: C.Term) : Set<Ident> =
         Set.union inFunBodies (funcAddrsInNestedFunBodies body)
     | C.TSeq(_, term) -> funcAddrsInNestedFunBodies term
     | C.TSeqTerm(t1, t2) -> Set.union (funcAddrsInNestedFunBodies t1) (funcAddrsInNestedFunBodies t2)
-    | C.TIfJsBool(_, thn, els)
+    | C.TIfTaggedBool(_, thn, els)
     | C.TIfRawBool(_, thn, els) -> Set.union (funcAddrsInNestedFunBodies thn) (funcAddrsInNestedFunBodies els)
     | C.TBlock body | C.TLoop body -> funcAddrsInNestedFunBodies body
     | C.TTry(body, _, handler) -> Set.union (funcAddrsInNestedFunBodies body) (funcAddrsInNestedFunBodies handler)
@@ -755,7 +755,7 @@ let private validateNoStaleBoxedAccess (boxedVars: Map<C.Var, C.Var>) (t: C.Term
                 | C.TSeqTerm(t1, t2) ->
                     validateTerm boxedSet boxNameSet t1
                     validateTerm boxedSet boxNameSet t2
-                | C.TIfJsBool(cond, thn, els)
+                | C.TIfTaggedBool(cond, thn, els)
                 | C.TIfRawBool(cond, thn, els) ->
                     validateExpr boxedSet false cond
                     validateTerm boxedSet boxNameSet thn
@@ -1103,7 +1103,7 @@ let rec private preSibTerm (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (t: C.Term) 
         for i = rewritten.Count - 2 downto 0 do
             result <- C.TSeqTerm(rewritten.[i], result)
         result
-    | C.TIfJsBool(c, th, el) -> C.TIfJsBool(re c, rt th, rt el)
+    | C.TIfTaggedBool(c, th, el) -> C.TIfTaggedBool(re c, rt th, rt el)
     | C.TIfRawBool(c, th, el) -> C.TIfRawBool(re c, rt th, rt el)
     | C.TBlock b -> C.TBlock(rt b)
     | C.TLoop b -> C.TLoop(rt b)
@@ -1217,12 +1217,12 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                         else rewriteExpr ctx (C.EVar origVar)
                     C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
             C.TSeq(hoistStmts, result)
-    | (C.TIfJsBool(cond, thn, els)
+    | (C.TIfTaggedBool(cond, thn, els)
       | C.TIfRawBool(cond, thn, els)) as term ->
         let rebuild cond thn els =
             match term with
             | C.TIfRawBool _ -> C.TIfRawBool(cond, thn, els)
-            | _ -> C.TIfJsBool(cond, thn, els)
+            | _ -> C.TIfTaggedBool(cond, thn, els)
         // Track box allocations created inside conditional branches.
         // If a TLetRec inside a branch boxes a variable (adding to BoxAccum),
         // the allocation is conditional — it won't run if the branch is dead.
@@ -1813,7 +1813,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     let acc' = stmts |> List.fold (fun a s -> match s with C.SLet(v, _) -> Set.add v a | _ -> a) acc
                     collectSLet term acc'
                 | C.TSeqTerm(t1, t2) -> collectSLet t2 (collectSLet t1 acc)
-                | C.TIfJsBool(_, thn, els)
+                | C.TIfTaggedBool(_, thn, els)
                 | C.TIfRawBool(_, thn, els) -> collectSLet els (collectSLet thn acc)
                 | C.TBlock b | C.TLoop b -> collectSLet b acc
                 | C.TLetRec(_, b) -> collectSLet b acc
@@ -2072,7 +2072,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                             for i = rewritten.Count - 2 downto 0 do
                                 result <- C.TSeqTerm(rewritten.[i], result)
                             result
-                        | C.TIfJsBool(cond, thn, els) -> C.TIfJsBool(rewriteFastExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
+                        | C.TIfTaggedBool(cond, thn, els) -> C.TIfTaggedBool(rewriteFastExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
                         | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(rewriteFastExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
                         | C.TBlock body -> C.TBlock(rewriteFastTerm body)
                         | C.TLoop body -> C.TLoop(rewriteFastTerm body)

@@ -221,7 +221,7 @@ let rec containsAppCont (contName: Ident) (e: LExpr) : bool =
     | LPushCatch(_, body) -> containsAppCont contName body
     | LPopCatch body -> containsAppCont contName body
     | LLetCont(_, _, _, contBody, body) -> containsAppCont contName contBody || containsAppCont contName body
-    | LIfJsBool(_, thn, els)
+    | LIfTaggedBool(_, thn, els)
     | LIfRawBool(_, thn, els) -> containsAppCont contName thn || containsAppCont contName els
     | LCall(_, _, _, body) -> containsAppCont contName body
     | LCallIndirect(_, _, _, body) -> containsAppCont contName body
@@ -255,7 +255,7 @@ let rec countAppCont (contName: Ident) (e: LExpr) : int =
         countAppCont contName body
     | LLetCont(_, _, _, contBody, body) ->
         countAppCont contName contBody + countAppCont contName body
-    | LIfJsBool(_, thn, els)
+    | LIfTaggedBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         countAppCont contName thn + countAppCont contName els
     | LTry(body, catches, catchAll) ->
@@ -283,7 +283,7 @@ let rec private countAppContInCurrentContinuation (contName: Ident) (e: LExpr) :
         countAppContInCurrentContinuation contName body
     | LLetCont(_, _, _, _nestedContBody, body) ->
         countAppContInCurrentContinuation contName body
-    | LIfJsBool(_, thn, els)
+    | LIfTaggedBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         countAppContInCurrentContinuation contName thn + countAppContInCurrentContinuation contName els
     | LTry(body, catches, catchAll) ->
@@ -315,7 +315,7 @@ let scanCatchHandlers (e: LExpr) : System.Collections.Generic.HashSet<string> =
         | LInternalClosureCall(_, _, _, body)
         | LPopCatch body -> scan body
         | LLetCont(_, _, _, contBody, body) -> scan contBody; scan body
-        | LIfJsBool(_, thn, els)
+        | LIfTaggedBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> scan thn; scan els
         | LTry(body, catches, catchAll) ->
             scan body
@@ -360,7 +360,7 @@ let private preRegisterHandlerConts (ctx: LowerCtx) (e: LExpr) =
         | LInternalClosureCall(_, _, _, body)
         | LPushCatch(_, body)
         | LPopCatch body -> scan body
-        | LIfJsBool(_, thn, els)
+        | LIfTaggedBool(_, thn, els)
         | LIfRawBool(_, thn, els) -> scan thn; scan els
         | LTry(body, catches, catchAll) ->
             scan body
@@ -534,7 +534,7 @@ let private containsEnvGetL (expr: LExpr) : bool =
         | LLetCont(_, _, _, contBody, body) ->
             work.Push(body)
             work.Push(contBody)
-        | LIfJsBool(_, thn, els)
+        | LIfTaggedBool(_, thn, els)
         | LIfRawBool(_, thn, els) ->
             work.Push(thn)
             work.Push(els)
@@ -573,7 +573,7 @@ let private collectAddressTakenFunctions (prog: LProgram) =
         | LLetCont(_, _, _, contBody, body) ->
             walk contBody
             walk body
-        | LIfJsBool(_, thn, els)
+        | LIfTaggedBool(_, thn, els)
         | LIfRawBool(_, thn, els) ->
             walk thn
             walk els
@@ -618,7 +618,7 @@ let private collectDirectCallArgCounts (prog: LProgram) =
         | LLetCont(_, _, _, contBody, body) ->
             walk contBody
             walk body
-        | LIfJsBool(_, thn, els)
+        | LIfTaggedBool(_, thn, els)
         | LIfRawBool(_, thn, els) ->
             walk thn
             walk els
@@ -656,7 +656,7 @@ let private containsJsArgumentsBuiltin (expr: LExpr) =
             | LLetCont(_, _, _, contBody, body) ->
                 walk contBody
                 walk body
-            | LIfJsBool(_, thn, els)
+            | LIfTaggedBool(_, thn, els)
             | LIfRawBool(_, thn, els) ->
                 walk thn
                 walk els
@@ -1041,7 +1041,7 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                         callBody b)))))
                     clearLinearPrimCse cse
                     cur <- body
-                | LIfJsBool _ | LIfRawBool _ | LHalt _ ->
+                | LIfTaggedBool _ | LIfRawBool _ | LHalt _ ->
                     keepGoing <- false
                 | LLetCont _ | LAppCont _ | LTry _ | LThrow _ ->
                     clearLinearPrimCse cse
@@ -1175,13 +1175,13 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                                 deliver itemCont (applyFrames lowBody frames))
                         | false, _ ->
                             failwithf "Unknown continuation: %s" (Ident.toLabel cont)
-            | LIfJsBool(cond, thn, els) ->
+            | LIfTaggedBool(cond, thn, els) ->
                 let condAtom = lowerValue ctx cond
                 pushWithCse ctx cse thn (fun lowThn ->
                     pushWithCse ctx cse els (fun lowEls ->
                         deliver itemCont (
                             applyFrames
-                                (Low.CaseJsBool(condAtom, lowThn, lowEls))
+                                (Low.CaseTaggedBool(condAtom, lowThn, lowEls))
                                 frames)))
             | LIfRawBool(cond, thn, els) ->
                 let condAtom = lowerValue ctx cond
@@ -1409,7 +1409,7 @@ let lowerProgramWithOptimizationContract
             | Linearity.LJsClosureCall(_, _, _, body)
             | Linearity.LInternalClosureCall(_, _, _, body) -> countStack.Push(body)
             | Linearity.LLetCont(_, _, _, contBody, body) -> countStack.Push(body); countStack.Push(contBody)
-            | Linearity.LIfJsBool(_, thn, els)
+            | Linearity.LIfTaggedBool(_, thn, els)
             | Linearity.LIfRawBool(_, thn, els) -> countStack.Push(thn); countStack.Push(els)
             | Linearity.LTry(body, catches, catchAll) ->
                 countStack.Push(body)

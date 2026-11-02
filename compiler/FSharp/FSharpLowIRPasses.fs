@@ -219,7 +219,7 @@ let private foldByteArrayLaneReads expr =
         | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, go body)
         | JsCall(v, func, thisArg, args, body) -> JsCall(v, func, thisArg, args, go body)
         | JsCallIndirect(v, addr, thisArg, args, body) -> JsCallIndirect(v, addr, thisArg, args, go body)
-        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
+        | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
         | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
         | Label(name, body) -> Label(name, go body)
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
@@ -355,7 +355,7 @@ let private foldSmiRepacks expr =
 
         let mutable result =
             match cur with
-            | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
+            | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
             | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
             | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
             | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
@@ -503,7 +503,7 @@ let private foldSmiFieldUpdates expr =
 
         let mutable result =
             match cur with
-            | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
+            | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
             | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
             | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
             | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)

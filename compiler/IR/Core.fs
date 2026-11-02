@@ -68,7 +68,7 @@ type Stmt =
 type Term =
     | TSeq of Stmt list * Term
     | TSeqTerm of Term * Term               // run first term for effects, then second for result
-    | TIfJsBool of Expr * Term * Term
+    | TIfTaggedBool of Expr * Term * Term
     | TIfRawBool of Expr * Term * Term
     | TBlock of Term                        // labeled block; TBreak(0) exits
     | TLoop of Term                         // loop; TContinue(0) re-enters, TBreak(0) exits
@@ -153,7 +153,7 @@ let rec prettyTerm (indent: string) (t: Term) : string =
         else ss + "\n" + prettyTerm indent term
     | TSeqTerm(t1, t2) ->
         sprintf "%s\n%s" (prettyTerm indent t1) (prettyTerm indent t2)
-    | TIfJsBool(c, t, e) ->
+    | TIfTaggedBool(c, t, e) ->
         sprintf "%sif[js-bool] %s then\n%s\n%selse\n%s" indent (prettyExpr c) (prettyTerm i t) indent (prettyTerm i e)
     | TIfRawBool(c, t, e) ->
         sprintf "%sif[raw-bool] %s then\n%s\n%selse\n%s" indent (prettyExpr c) (prettyTerm i t) indent (prettyTerm i e)

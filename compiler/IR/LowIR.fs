@@ -103,7 +103,7 @@ type Expr =
     | LetPrim of VReg * Primop * Atom list * Expr
 
     // Nested control flow
-    | CaseJsBool of Atom * Expr * Expr
+    | CaseTaggedBool of Atom * Expr * Expr
     | CaseRawBool of Atom * Expr * Expr
     | Return of Atom
 
@@ -209,7 +209,7 @@ let rec private exprMaxVReg expr =
         max v (max (atomMaxVReg atom) (exprMaxVReg body))
     | LetPrim(v, _, args, body) ->
         max v (max (atomsMaxVReg args) (exprMaxVReg body))
-    | CaseJsBool(cond, thn, els)
+    | CaseTaggedBool(cond, thn, els)
     | CaseRawBool(cond, thn, els) ->
         max (atomMaxVReg cond) (max (exprMaxVReg thn) (exprMaxVReg els))
     | Return atom ->
@@ -307,7 +307,7 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
         match expr with
         | LetAtom(v, atom, body) -> LetAtom(v, atom, go labelParams body)
         | LetPrim(v, prim, args, body) -> LetPrim(v, prim, args, go labelParams body)
-        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go labelParams thn, go labelParams els)
+        | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go labelParams thn, go labelParams els)
         | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go labelParams thn, go labelParams els)
         | Return _ -> expr
         | Label(name, body) -> Label(name, go labelParams body)
@@ -390,7 +390,7 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             go (sprintf "%s.body" path) body
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go (sprintf "%s.then" path) thn @ go (sprintf "%s.else" path) els
         | MultiLabel blocks ->
@@ -424,7 +424,7 @@ let normalizeSemanticBuiltins (expr: Expr) : Expr =
         match expr with
         | LetAtom(v, atom, body) -> LetAtom(v, atom, go body)
         | LetPrim(v, prim, args, body) -> LetPrim(v, normalizeSemanticPrimop prim, args, go body)
-        | CaseJsBool(cond, thn, els) -> CaseJsBool(cond, go thn, go els)
+        | CaseTaggedBool(cond, thn, els) -> CaseTaggedBool(cond, go thn, go els)
         | CaseRawBool(cond, thn, els) -> CaseRawBool(cond, go thn, go els)
         | Return _ -> expr
         | Label(name, body) -> Label(name, go body)

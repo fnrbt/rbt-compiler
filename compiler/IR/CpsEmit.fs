@@ -212,10 +212,10 @@ let private emitTerm (ssa: SSACFG) (bid: BlockId) (t: Term) : CpsExpr =
     | TGoto target ->
         let args = phiArgsForEdge ssa bid target
         CpsAppCont(contName target, args)
-    | TIfJsBool(cond, thenBlock, elseBlock) ->
+    | TIfTaggedBool(cond, thenBlock, elseBlock) ->
         let thenArgs = phiArgsForEdge ssa bid thenBlock
         let elseArgs = phiArgsForEdge ssa bid elseBlock
-        CpsIfJsBool(atomToValue cond,
+        CpsIfTaggedBool(atomToValue cond,
               CpsAppCont(contName thenBlock, thenArgs),
               CpsAppCont(contName elseBlock, elseArgs))
     | TIfRawBool(cond, thenBlock, elseBlock) ->
@@ -258,7 +258,7 @@ let private collectContDefs (e: CpsExpr) : Map<Ident, LambdaKind * CpsExpr * Ide
                 cur <- body
             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
                 linear <- false
-            | CpsIfJsBool(_, thn, els)
+            | CpsIfTaggedBool(_, thn, els)
             | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
             | CpsTry(body, catches, catchAll) ->
                 for (_, _, h) in catches do worklist.Push(h)
@@ -295,7 +295,7 @@ let private collectAppContTargets (e: CpsExpr) : Set<Ident> =
                 cur <- body
             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
                 linear <- false
-            | CpsIfJsBool(_, thn, els)
+            | CpsIfTaggedBool(_, thn, els)
             | CpsIfRawBool(_, thn, els) -> worklist.Push(els); cur <- thn
             | CpsTry(body, catches, catchAll) ->
                 for (_, _, h) in catches do worklist.Push(h)
@@ -341,7 +341,7 @@ let private computeMustEscape (defs: Map<Ident, LambdaKind * CpsExpr * Ident lis
                                 cur <- b
                             | CpsAppFun _ | CpsAppFunIndirect _ | CpsAppJsFun _ | CpsAppJsFunIndirect _ | CpsAppJsClosure _ | CpsAppInternalClosure _ ->
                                 lin <- false
-                            | CpsIfJsBool(_, t, e)
+                            | CpsIfTaggedBool(_, t, e)
                             | CpsIfRawBool(_, t, e) -> wl.Push(e); cur <- t
                             | CpsTry(b, catches, catchAll) ->
                                 for (_, _, h) in catches do wl.Push(h)
@@ -403,7 +403,7 @@ let rec private rewriteEscaping (mustEscape: Set<Ident>) (e: CpsExpr) : CpsExpr 
             // Internal closure calls carry user arguments only; lowering supplies
             // the closure object as the env argument.
             CpsLetCont(k, [retVar], OneShot, CpsHalt(CpsVar retVar), CpsAppInternalClosure(CpsVar cont, args, k))
-        | CpsIfJsBool(c, thn, els) -> CpsIfJsBool(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
+        | CpsIfTaggedBool(c, thn, els) -> CpsIfTaggedBool(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
         | CpsIfRawBool(c, thn, els) -> CpsIfRawBool(c, rewriteEscaping mustEscape thn, rewriteEscaping mustEscape els)
         | CpsTry(body, catches, catchAll) ->
             CpsTry(rewriteEscaping mustEscape body,

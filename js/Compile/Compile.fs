@@ -1197,7 +1197,7 @@ let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
             | Low.LetFuncAddr(_, fn, b) ->
                 calls.Add(fn) |> ignore
                 cur <- b
-            | Low.CaseJsBool(_, thn, els)
+            | Low.CaseTaggedBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -1234,7 +1234,7 @@ let private collectActuallyCalledLowExpr (expr: Low.Expr) : Set<string> =
             | Low.Call(_, fn, _, b) | Low.JsCall(_, fn, _, _, b) ->
                 calls.Add(fn) |> ignore
                 cur <- b
-            | Low.CaseJsBool(_, thn, els)
+            | Low.CaseTaggedBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -1270,7 +1270,7 @@ let private lowExprNodeCount (expr: Low.Expr) : int =
             | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
                 cur <- b
-            | Low.CaseJsBool(_, thn, els)
+            | Low.CaseTaggedBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -1311,7 +1311,7 @@ let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
                 cur <- b
-            | Low.CaseJsBool(_, thn, els)
+            | Low.CaseTaggedBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn
@@ -1349,7 +1349,7 @@ let private lowExprJsCalliSamples (expr: Low.Expr) : string list =
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
             | Low.PushCatch(_, b) | Low.PopCatch(b) | Low.Label(_, b) | Low.LetFuncAddr(_, _, b) ->
                 cur <- b
-            | Low.CaseJsBool(_, thn, els)
+            | Low.CaseTaggedBool(_, thn, els)
             | Low.CaseRawBool(_, thn, els) ->
                 work.Push(els)
                 cur <- thn

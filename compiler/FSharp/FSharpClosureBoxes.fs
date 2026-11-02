@@ -119,7 +119,7 @@ let rec private collectRawFloatTerm
         | C.THalt e -> collectRawFloatExpr seeds e
         | C.TSeq(stmts, term) -> stmts |> List.iter doStmt; work.Push term
         | C.TSeqTerm(t1, t2) -> work.Push t2; work.Push t1
-        | C.TIfJsBool(c, thn, els) | C.TIfRawBool(c, thn, els) ->
+        | C.TIfTaggedBool(c, thn, els) | C.TIfRawBool(c, thn, els) ->
             collectRawFloatExpr seeds c; work.Push els; work.Push thn
         | C.TBlock b | C.TLoop b -> work.Push b
         | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
