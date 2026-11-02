@@ -227,10 +227,6 @@ let private foldByteArrayLaneReads expr =
         | MultiLabel blocks -> MultiLabel(blocks |> List.map (fun (name, pars, body) -> name, pars, go body))
         | Loop(loopVars, initValues, condition, body, after) -> Loop(loopVars, initValues, condition, go body, go after)
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
-        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
-        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
-        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
-        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
         | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
         | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
@@ -350,18 +346,6 @@ let private foldSmiRepacks expr =
                 cur <- body
             | PopCatch body ->
                 frames.Add(fun b -> PopCatch b)
-                cur <- body
-            | LetJsPropGet(v, obj, prop, body) ->
-                frames.Add(fun b -> LetJsPropGet(v, obj, prop, b))
-                cur <- body
-            | LetJsPropGetDyn(v, obj, key, body) ->
-                frames.Add(fun b -> LetJsPropGetDyn(v, obj, key, b))
-                cur <- body
-            | JsPropSet(obj, prop, value, body) ->
-                frames.Add(fun b -> JsPropSet(obj, prop, value, b))
-                cur <- body
-            | JsPropSetDyn(obj, key, value, body) ->
-                frames.Add(fun b -> JsPropSetDyn(obj, key, value, b))
                 cur <- body
             | LetJsArrayGet(v, arr, idx, body) ->
                 frames.Add(fun b -> LetJsArrayGet(v, arr, idx, b))
@@ -519,18 +503,6 @@ let private foldSmiFieldUpdates expr =
                 cur <- body
             | PopCatch body ->
                 frames.Add(fun b -> PopCatch b)
-                cur <- body
-            | LetJsPropGet(v, obj, prop, body) ->
-                frames.Add(fun b -> LetJsPropGet(v, obj, prop, b))
-                cur <- body
-            | LetJsPropGetDyn(v, obj, key, body) ->
-                frames.Add(fun b -> LetJsPropGetDyn(v, obj, key, b))
-                cur <- body
-            | JsPropSet(obj, prop, value, body) ->
-                frames.Add(fun b -> JsPropSet(obj, prop, value, b))
-                cur <- body
-            | JsPropSetDyn(obj, key, value, body) ->
-                frames.Add(fun b -> JsPropSetDyn(obj, key, value, b))
                 cur <- body
             | LetJsArrayGet(v, arr, idx, body) ->
                 frames.Add(fun b -> LetJsArrayGet(v, arr, idx, b))

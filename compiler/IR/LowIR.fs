@@ -155,10 +155,6 @@ type Expr =
     | ThrowWithUnwind of ctxAddr:Atom * value:Atom
 
     // JS structural operations (first-class IR nodes)
-    | LetJsPropGet of VReg * obj:Atom * prop:string * body:Expr
-    | LetJsPropGetDyn of VReg * obj:Atom * key:Atom * body:Expr
-    | JsPropSet of obj:Atom * prop:string * value:Atom * body:Expr
-    | JsPropSetDyn of obj:Atom * key:Atom * value:Atom * body:Expr
     | LetJsArrayGet of VReg * arr:Atom * idx:Atom * body:Expr
     | JsArraySet of arr:Atom * idx:Atom * value:Atom * body:Expr
     | LetJsNewArray of VReg * elems:Atom list * body:Expr
@@ -250,14 +246,8 @@ let rec private exprMaxVReg expr =
         exprMaxVReg body
     | ThrowWithUnwind(ctxAddr, value) ->
         max (atomMaxVReg ctxAddr) (atomMaxVReg value)
-    | LetJsPropGet(v, obj, _, body) ->
-        max v (max (atomMaxVReg obj) (exprMaxVReg body))
-    | LetJsPropGetDyn(v, obj, key, body)
     | LetJsArrayGet(v, obj, key, body) ->
         max v (max (atomMaxVReg obj) (max (atomMaxVReg key) (exprMaxVReg body)))
-    | JsPropSet(obj, _, value, body) ->
-        max (atomMaxVReg obj) (max (atomMaxVReg value) (exprMaxVReg body))
-    | JsPropSetDyn(obj, key, value, body)
     | JsArraySet(obj, key, value, body) ->
         max (atomMaxVReg obj) (max (atomMaxVReg key) (max (atomMaxVReg value) (exprMaxVReg body)))
     | LetJsNewArray(v, elems, body)
@@ -342,10 +332,6 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go labelParams body)
         | PopCatch body -> PopCatch(go labelParams body)
         | ThrowWithUnwind _ -> expr
-        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go labelParams body)
-        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go labelParams body)
-        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go labelParams body)
-        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go labelParams body)
         | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go labelParams body)
         | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go labelParams body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go labelParams body)
@@ -394,10 +380,6 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsPropGet(_, _, _, body)
-        | LetJsPropGetDyn(_, _, _, body)
-        | JsPropSet(_, _, _, body)
-        | JsPropSetDyn(_, _, _, body)
         | LetJsArrayGet(_, _, _, body)
         | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
@@ -470,10 +452,6 @@ let normalizeSemanticBuiltins (expr: Expr) : Expr =
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
         | PopCatch body -> PopCatch(go body)
         | ThrowWithUnwind _ -> expr
-        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
-        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
-        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
-        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
         | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
         | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)

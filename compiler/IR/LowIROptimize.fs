@@ -164,8 +164,6 @@ let rec private exprBindsVReg target expr =
     | CallDirect(v, _, _, body)
     | JsCall(v, _, _, _, body)
     | JsCallIndirect(v, _, _, _, body)
-    | LetJsPropGet(v, _, _, body)
-    | LetJsPropGetDyn(v, _, _, body)
     | LetJsArrayGet(v, _, _, body)
     | LetJsNewArray(v, _, body)
     | LetFSharpPackedAggregate(v, _, _, body)
@@ -177,8 +175,6 @@ let rec private exprBindsVReg target expr =
     | PushCatch(_, body)
     | PopCatch body
     | Label(_, body)
-    | JsPropSet(_, _, _, body)
-    | JsPropSetDyn(_, _, _, body)
     | JsArraySet(_, _, _, body) ->
         exprBindsVReg target body
     | CaseJsBool(_, thn, els)
@@ -284,17 +280,6 @@ let private substituteVReg target replacement expr =
             PopCatch(go body)
         | ThrowWithUnwind(ctxAddr, value) ->
             ThrowWithUnwind(replaceAtom target replacement ctxAddr, replaceAtom target replacement value)
-        | LetJsPropGet(v, obj, prop, body) ->
-            let obj' = replaceAtom target replacement obj
-            if v = target then LetJsPropGet(v, obj', prop, body) else LetJsPropGet(v, obj', prop, go body)
-        | LetJsPropGetDyn(v, obj, key, body) ->
-            let obj' = replaceAtom target replacement obj
-            let key' = replaceAtom target replacement key
-            if v = target then LetJsPropGetDyn(v, obj', key', body) else LetJsPropGetDyn(v, obj', key', go body)
-        | JsPropSet(obj, prop, value, body) ->
-            JsPropSet(replaceAtom target replacement obj, prop, replaceAtom target replacement value, go body)
-        | JsPropSetDyn(obj, key, value, body) ->
-            JsPropSetDyn(replaceAtom target replacement obj, replaceAtom target replacement key, replaceAtom target replacement value, go body)
         | LetJsArrayGet(v, arr, idx, body) ->
             let arr' = replaceAtom target replacement arr
             let idx' = replaceAtom target replacement idx
@@ -438,10 +423,6 @@ let rec private exprPreservesLocalFacts =
     | CallDirect _
     | JsCall _
     | JsCallIndirect _
-    | LetJsPropGet _
-    | LetJsPropGetDyn _
-    | JsPropSet _
-    | JsPropSetDyn _
     | LetJsArrayGet _
     | JsArraySet _
     | LetJsNewArray _
@@ -741,10 +722,6 @@ let private inferMultiLabelParamRanges blocks =
         | CallDirect _
         | JsCall _
         | JsCallIndirect _
-        | LetJsPropGet _
-        | LetJsPropGetDyn _
-        | JsPropSet _
-        | JsPropSetDyn _
         | LetJsArrayGet _
         | JsArraySet _
         | LetJsNewArray _
@@ -1000,14 +977,6 @@ let rec smiFoldExprUsesVReg target expr =
         atomUsesTarget ctxAddr || smiFoldExprUsesVReg target body || smiFoldExprUsesVReg target afterBody
     | ThrowWithUnwind(ctxAddr, value) ->
         atomUsesTarget ctxAddr || atomUsesTarget value
-    | LetJsPropGet(v, obj, _, body) ->
-        atomUsesTarget obj || (v <> target && smiFoldExprUsesVReg target body)
-    | LetJsPropGetDyn(v, obj, key, body) ->
-        atomUsesTarget obj || atomUsesTarget key || (v <> target && smiFoldExprUsesVReg target body)
-    | JsPropSet(obj, _, value, body) ->
-        atomUsesTarget obj || atomUsesTarget value || smiFoldExprUsesVReg target body
-    | JsPropSetDyn(obj, key, value, body) ->
-        atomUsesTarget obj || atomUsesTarget key || atomUsesTarget value || smiFoldExprUsesVReg target body
     | LetJsArrayGet(v, arr, idx, body) ->
         atomUsesTarget arr || atomUsesTarget idx || (v <> target && smiFoldExprUsesVReg target body)
     | JsArraySet(arr, idx, value, body) ->
@@ -1454,35 +1423,9 @@ let private cseExpr expr =
                 frames.Add(fun b -> LetICGet(v, obj', propHash, icDataAddr, b))
                 current <- body
 
-            | LetJsPropGet(v, obj, prop, body) ->
-                let obj' = subst obj
-                bind v
-                clearEffectFacts()
-                frames.Add(fun b -> LetJsPropGet(v, obj', prop, b))
-                current <- body
 
-            | LetJsPropGetDyn(v, obj, key, body) ->
-                let obj' = subst obj
-                let key' = subst key
-                bind v
-                clearEffectFacts()
-                frames.Add(fun b -> LetJsPropGetDyn(v, obj', key', b))
-                current <- body
 
-            | JsPropSet(obj, prop, value, body) ->
-                let obj' = subst obj
-                let value' = subst value
-                clearEffectFacts()
-                frames.Add(fun b -> JsPropSet(obj', prop, value', b))
-                current <- body
 
-            | JsPropSetDyn(obj, key, value, body) ->
-                let obj' = subst obj
-                let key' = subst key
-                let value' = subst value
-                clearEffectFacts()
-                frames.Add(fun b -> JsPropSetDyn(obj', key', value', b))
-                current <- body
 
             | LetJsArrayGet(v, arr, idx, body) ->
                 let arr' = subst arr
@@ -1673,10 +1616,6 @@ let private collectProtectedLabels expr =
         | JsCallIndirect(_, _, _, _, body)
         | Label(_, body)
         | PopCatch body
-        | LetJsPropGet(_, _, _, body)
-        | LetJsPropGetDyn(_, _, _, body)
-        | JsPropSet(_, _, _, body)
-        | JsPropSetDyn(_, _, _, body)
         | LetJsArrayGet(_, _, _, body)
         | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
@@ -1745,10 +1684,6 @@ let private simplifyJumpLabels expr =
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
         | PopCatch body -> PopCatch(go body)
         | ThrowWithUnwind _ -> e
-        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
-        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
-        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
-        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
         | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
         | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
@@ -1846,10 +1781,6 @@ let private simplifyJumpLabels expr =
                         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, retargetGotos body)
                         | PopCatch body -> PopCatch(retargetGotos body)
                         | ThrowWithUnwind _ -> e
-                        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, retargetGotos body)
-                        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, retargetGotos body)
-                        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, retargetGotos body)
-                        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, retargetGotos body)
                         | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, retargetGotos body)
                         | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, retargetGotos body)
                         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, retargetGotos body)
@@ -1922,10 +1853,6 @@ let private computeLabelRefCounts expr =
         | JsCallIndirect(_, _, _, _, body)
         | Label(_, body)
         | PopCatch body
-        | LetJsPropGet(_, _, _, body)
-        | LetJsPropGetDyn(_, _, _, body)
-        | JsPropSet(_, _, _, body)
-        | JsPropSetDyn(_, _, _, body)
         | LetJsArrayGet(_, _, _, body)
         | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
@@ -1996,10 +1923,6 @@ let private specializeConstantLabelParams expr =
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
         | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
         | PopCatch body -> PopCatch(go body)
-        | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
-        | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
-        | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
-        | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
         | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
         | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
         | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
@@ -2075,10 +1998,6 @@ let private specializeConstantLabelParams expr =
             | Label(_, body)
             | PushCatch(_, body)
             | PopCatch body
-            | LetJsPropGet(_, _, _, body)
-            | LetJsPropGetDyn(_, _, _, body)
-            | JsPropSet(_, _, _, body)
-            | JsPropSetDyn(_, _, _, body)
             | LetJsArrayGet(_, _, _, body)
             | JsArraySet(_, _, _, body)
             | LetJsNewArray(_, _, body)
@@ -2212,10 +2131,6 @@ let private specializeConstantLabelParams expr =
                 | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, rewriteSites body, rewriteSites afterBody)
                 | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
                 | PopCatch body -> PopCatch(rewriteSites body)
-                | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, rewriteSites body)
-                | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, rewriteSites body)
-                | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, rewriteSites body)
-                | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, rewriteSites body)
                 | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, rewriteSites body)
                 | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, rewriteSites body)
                 | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
@@ -2314,14 +2229,6 @@ let private exprUsesVReg target expr =
             atomUsesVReg target ctxAddr || go body || go afterBody
         | ThrowWithUnwind(ctxAddr, value) ->
             atomUsesVReg target ctxAddr || atomUsesVReg target value
-        | LetJsPropGet(v, obj, _, body) ->
-            atomUsesVReg target obj || (v <> target && go body)
-        | LetJsPropGetDyn(v, obj, key, body) ->
-            atomUsesVReg target obj || atomUsesVReg target key || (v <> target && go body)
-        | JsPropSet(obj, _, value, body) ->
-            atomUsesVReg target obj || atomUsesVReg target value || go body
-        | JsPropSetDyn(obj, key, value, body) ->
-            atomUsesVReg target obj || atomUsesVReg target key || atomUsesVReg target value || go body
         | LetJsArrayGet(v, arr, idx, body) ->
             atomUsesVReg target arr || atomUsesVReg target idx || (v <> target && go body)
         | JsArraySet(arr, idx, value, body) ->
@@ -2382,10 +2289,6 @@ let private specializeBoolLabelParams expr =
             | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
             | PopCatch body -> PopCatch(go body)
-            | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
-            | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
-            | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
-            | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
             | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
             | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
@@ -2500,10 +2403,6 @@ let private specializeBoolLabelParams expr =
                         | Label(_, body)
                         | PushCatch(_, body)
                         | PopCatch body
-                        | LetJsPropGet(_, _, _, body)
-                        | LetJsPropGetDyn(_, _, _, body)
-                        | JsPropSet(_, _, _, body)
-                        | JsPropSetDyn(_, _, _, body)
                         | LetJsArrayGet(_, _, _, body)
                         | JsArraySet(_, _, _, body)
                         | LetJsNewArray(_, _, body)
@@ -2616,10 +2515,6 @@ let private specializeBoolLabelParams expr =
                             | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) -> PushCatchFrame(ctxAddr, handlerLabel, rewriteSites body, rewriteSites afterBody)
                             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteSites body)
                             | PopCatch body -> PopCatch(rewriteSites body)
-                            | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, rewriteSites body)
-                            | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, rewriteSites body)
-                            | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, rewriteSites body)
-                            | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, rewriteSites body)
                             | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, rewriteSites body)
                             | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, rewriteSites body)
                             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteSites body)
@@ -2747,10 +2642,6 @@ let private exposeCompareBranches expr =
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
             | PopCatch body -> PopCatch(go body)
             | ThrowWithUnwind _ -> e
-            | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
-            | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
-            | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
-            | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
             | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
             | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
@@ -2779,10 +2670,6 @@ let rec private exprSize expr =
     | CallDirect(_, _, _, body)
     | JsCall(_, _, _, _, body)
     | JsCallIndirect(_, _, _, _, body)
-    | LetJsPropGet(_, _, _, body)
-    | LetJsPropGetDyn(_, _, _, body)
-    | JsPropSet(_, _, _, body)
-    | JsPropSetDyn(_, _, _, body)
     | LetJsArrayGet(_, _, _, body)
     | JsArraySet(_, _, _, body)
     | LetJsNewArray(_, _, body)
@@ -2870,14 +2757,6 @@ let rec private exprMaxVReg expr =
         max (atomMax ctxAddr) (max (exprMaxVReg body) (exprMaxVReg afterBody))
     | ThrowWithUnwind(ctxAddr, value) ->
         max (atomMax ctxAddr) (atomMax value)
-    | LetJsPropGet(v, obj, _, body) ->
-        max v (max (atomMax obj) (exprMaxVReg body))
-    | LetJsPropGetDyn(v, obj, key, body) ->
-        max v (max (atomMax obj) (max (atomMax key) (exprMaxVReg body)))
-    | JsPropSet(obj, _, value, body) ->
-        max (atomMax obj) (max (atomMax value) (exprMaxVReg body))
-    | JsPropSetDyn(obj, key, value, body) ->
-        max (atomMax obj) (max (atomMax key) (max (atomMax value) (exprMaxVReg body)))
     | LetJsArrayGet(v, arr, idx, body) ->
         max v (max (atomMax arr) (max (atomMax idx) (exprMaxVReg body)))
     | JsArraySet(arr, idx, value, body) ->
@@ -3032,10 +2911,6 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
                 PushCatchFrame(ctxAddr, handlerLabel, rewriteExpr next body, rewriteExpr next afterBody)
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, rewriteExpr next body)
             | PopCatch body -> PopCatch(rewriteExpr next body)
-            | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, rewriteExpr next body)
-            | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, rewriteExpr next body)
-            | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, rewriteExpr next body)
-            | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, rewriteExpr next body)
             | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, rewriteExpr next body)
             | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, rewriteExpr next body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, rewriteExpr next body)
@@ -3080,9 +2955,8 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
             | LetJsArgsBase(_, body) | LetICGet(_, _, _, _, body)
             | CallIndirect(_, _, _, body) | CallDirect(_, _, _, body)
             | JsCallIndirect(_, _, _, _, body) | Label(_, body)
-            | PushCatch(_, body) | PopCatch body | LetJsPropGet(_, _, _, body)
-            | LetJsPropGetDyn(_, _, _, body) | JsPropSet(_, _, _, body)
-            | JsPropSetDyn(_, _, _, body) | LetJsArrayGet(_, _, _, body)
+            | PushCatch(_, body) | PopCatch body
+            | LetJsArrayGet(_, _, _, body)
             | JsArraySet(_, _, _, body) | LetJsNewArray(_, _, body)
             | LetFSharpPackedAggregate(_, _, _, body)
             | LetJsNewObject(_, _, body) ->
@@ -3144,10 +3018,6 @@ let private collectProtectedVRegs expr =
         | CallDirect(_, _, _, b)
         | JsCall(_, _, _, _, b)
         | JsCallIndirect(_, _, _, _, b)
-        | LetJsPropGet(_, _, _, b)
-        | LetJsPropGetDyn(_, _, _, b)
-        | JsPropSet(_, _, _, b)
-        | JsPropSetDyn(_, _, _, b)
         | LetJsArrayGet(_, _, _, b)
         | JsArraySet(_, _, _, b)
         | LetJsNewArray(_, _, b)
@@ -3233,10 +3103,6 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)
             | PushCatch(handlerLabel, body) -> PushCatch(handlerLabel, go body)
             | PopCatch body -> PopCatch(go body)
-            | LetJsPropGet(v, obj, prop, body) -> LetJsPropGet(v, obj, prop, go body)
-            | LetJsPropGetDyn(v, obj, key, body) -> LetJsPropGetDyn(v, obj, key, go body)
-            | JsPropSet(obj, prop, value, body) -> JsPropSet(obj, prop, value, go body)
-            | JsPropSetDyn(obj, key, value, body) -> JsPropSetDyn(obj, key, value, go body)
             | LetJsArrayGet(v, arr, idx, body) -> LetJsArrayGet(v, arr, idx, go body)
             | JsArraySet(arr, idx, value, body) -> JsArraySet(arr, idx, value, go body)
             | LetJsNewArray(v, elems, body) -> LetJsNewArray(v, elems, go body)
@@ -3409,28 +3275,6 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 current <- body
             | PopCatch body ->
                 frames.Add(fun (body', bodyFree) -> PopCatch body', bodyFree)
-                current <- body
-            | LetJsPropGet(v, obj, prop, body) ->
-                let obj' = subst obj
-                bind v
-                frames.Add(fun (body', bodyFree) -> LetJsPropGet(v, obj', prop, body'), Set.union (atomUses obj') (Set.remove v bodyFree))
-                current <- body
-            | LetJsPropGetDyn(v, obj, key, body) ->
-                let obj' = subst obj
-                let key' = subst key
-                bind v
-                frames.Add(fun (body', bodyFree) -> LetJsPropGetDyn(v, obj', key', body'), Set.unionMany [ atomUses obj'; atomUses key'; Set.remove v bodyFree ])
-                current <- body
-            | JsPropSet(obj, prop, value, body) ->
-                let obj' = subst obj
-                let value' = subst value
-                frames.Add(fun (body', bodyFree) -> JsPropSet(obj', prop, value', body'), Set.unionMany [ atomUses obj'; atomUses value'; bodyFree ])
-                current <- body
-            | JsPropSetDyn(obj, key, value, body) ->
-                let obj' = subst obj
-                let key' = subst key
-                let value' = subst value
-                frames.Add(fun (body', bodyFree) -> JsPropSetDyn(obj', key', value', body'), Set.unionMany [ atomUses obj'; atomUses key'; atomUses value'; bodyFree ])
                 current <- body
             | LetJsArrayGet(v, arr, idx, body) ->
                 let arr' = subst arr

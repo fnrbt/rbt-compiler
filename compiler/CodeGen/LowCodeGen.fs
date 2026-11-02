@@ -1556,8 +1556,6 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
         | LetFuncAddr(v, _, body)
         | LetJsArgCount(v, body)
         | LetJsArgsBase(v, body)
-        | LetJsPropGet(v, _, _, body)
-        | LetJsPropGetDyn(v, _, _, body)
         | LetJsArrayGet(v, _, _, body)
         | LetJsNewArray(v, _, body)
         | LetFSharpPackedAggregate(v, _, _, body)
@@ -1572,8 +1570,6 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
         | Store(_, _, _, body)
         | HeapStore(_, _, _, _, body)
         | SetAllocPtr(_, body)
-        | JsPropSet(_, _, _, body)
-        | JsPropSetDyn(_, _, _, body)
         | JsArraySet(_, _, _, body)
         | PushCatch(_, body)
         | PopCatch body
@@ -1602,12 +1598,12 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
             match work.Pop() with
             | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetPtrAdd(_, _, _, b)
             | LetHeapLoad(_, _, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetJsArgCount(_, b)
-            | LetJsArgsBase(_, b) | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b) | LetJsArrayGet(_, _, _, b)
+            | LetJsArgsBase(_, b) | LetJsArrayGet(_, _, _, b)
             | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b) | LetJsNewObject(_, _, b)
             | LetICGet(_, _, _, _, b) | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
             | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
             | Store(_, _, _, b) | HeapStore(_, _, _, _, b) | SetAllocPtr(_, b)
-            | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b) | JsArraySet(_, _, _, b)
+            | JsArraySet(_, _, _, b)
             | PushCatch(_, b) | PopCatch b | Label(_, b) -> work.Push b
             | PushCatchFrame(_, _, a, b) | Loop(_, _, _, a, b) | CaseJsBool(_, a, b) | CaseRawBool(_, a, b) ->
                 work.Push a; work.Push b
@@ -1779,8 +1775,6 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
                 let changed = assign v (width = W32)
                 let certainChanged = width = W32 && certain.Add v
                 scan body || changed || certainChanged
-            | LetJsPropGet(v, _, _, body)
-            | LetJsPropGetDyn(v, _, _, body)
             | LetJsArrayGet(v, _, _, body)
             | LetICGet(v, _, _, _, body) ->
                 let changed = assign v true
@@ -1823,8 +1817,6 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
             | Store(_, _, _, body)
             | HeapStore(_, _, _, _, body)
             | SetAllocPtr(_, body)
-            | JsPropSet(_, _, _, body)
-            | JsPropSetDyn(_, _, _, body)
             | JsArraySet(_, _, _, body)
             | PushCatch(_, body)
             | PopCatch body
@@ -2050,10 +2042,6 @@ let rec private mutatesExceptionChain expr =
     | JsCall(_, _, _, _, body)
     | JsCallIndirect(_, _, _, _, body)
     | Label(_, body)
-    | LetJsPropGet(_, _, _, body)
-    | LetJsPropGetDyn(_, _, _, body)
-    | JsPropSet(_, _, _, body)
-    | JsPropSetDyn(_, _, _, body)
     | LetJsArrayGet(_, _, _, body)
     | JsArraySet(_, _, _, body)
     | LetJsNewArray(_, _, body)
@@ -2104,8 +2092,6 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
     | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
     | LetAllocPtr(_, b) | SetAllocPtr(_, b)
     | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-    | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
-    | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
     | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
     | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
     | LetJsNewObject(_, _, b)
@@ -2142,8 +2128,6 @@ let private exprReadsJsArgsArea (expr: Expr) : bool =
         | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
         | LetAllocPtr(_, b) | SetAllocPtr(_, b)
         | LetJsArgCount(_, b)
-        | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
-        | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
         | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
         | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
         | LetJsNewObject(_, _, b)
@@ -2185,10 +2169,6 @@ let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
         | JsCallIndirect(_, _, _, _, body)
         | Label(_, body)
         | PopCatch body
-        | LetJsPropGet(_, _, _, body)
-        | LetJsPropGetDyn(_, _, _, body)
-        | JsPropSet(_, _, _, body)
-        | JsPropSetDyn(_, _, _, body)
         | LetJsArrayGet(_, _, _, body)
         | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
@@ -2317,14 +2297,8 @@ let rec private freeVRegsWithLabelsCached
                 freeVRegsWithLabelsCached cache labelLiveIns b
             | ThrowWithUnwind(ctxAddr, value) ->
                 Set.union (atomUses ctxAddr) (atomUses value)
-            | LetJsPropGet(v, obj, _, b) ->
-                Set.union (atomUses obj) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
-            | LetJsPropGetDyn(v, obj, key, b)
             | LetJsArrayGet(v, obj, key, b) ->
                 Set.unionMany [atomUses obj; atomUses key; Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b)]
-            | JsPropSet(obj, _, value, b) ->
-                Set.unionMany [atomUses obj; atomUses value; freeVRegsWithLabelsCached cache labelLiveIns b]
-            | JsPropSetDyn(obj, key, value, b)
             | JsArraySet(obj, key, value, b) ->
                 Set.unionMany [atomUses obj; atomUses key; atomUses value; freeVRegsWithLabelsCached cache labelLiveIns b]
             | LetJsNewArray(v, elems, b) ->
@@ -2408,14 +2382,8 @@ let rec private freeVRegsCached (ctx: AllocCtx) (expr: Expr) : Set<VReg> =
                 freeVRegsCached ctx b
             | ThrowWithUnwind(ctxAddr, value) ->
                 Set.union (atomUses ctxAddr) (atomUses value)
-            | LetJsPropGet(v, obj, _, b) ->
-                Set.union (atomUses obj) (Set.remove v (freeVRegsCached ctx b))
-            | LetJsPropGetDyn(v, obj, key, b)
             | LetJsArrayGet(v, obj, key, b) ->
                 Set.unionMany [atomUses obj; atomUses key; Set.remove v (freeVRegsCached ctx b)]
-            | JsPropSet(obj, _, value, b) ->
-                Set.unionMany [atomUses obj; atomUses value; freeVRegsCached ctx b]
-            | JsPropSetDyn(obj, key, value, b)
             | JsArraySet(obj, key, value, b) ->
                 Set.unionMany [atomUses obj; atomUses key; atomUses value; freeVRegsCached ctx b]
             | LetJsNewArray(v, elems, b)
@@ -2458,8 +2426,6 @@ let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
             | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
             | LetAllocPtr(_, b) | SetAllocPtr(_, b)
             | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-            | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
-            | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
             | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
             | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
             | LetJsNewObject(_, _, b)
@@ -3362,8 +3328,6 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
             | LetFuncAddr(v, _, body)
             | LetJsArgCount(v, body)
             | LetJsArgsBase(v, body)
-            | LetJsPropGet(v, _, _, body)
-            | LetJsPropGetDyn(v, _, _, body)
             | LetJsArrayGet(v, _, _, body)
             | LetJsNewArray(v, _, body)
             | LetFSharpPackedAggregate(v, _, _, body)
@@ -3379,8 +3343,6 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
             | Store(_, _, _, body)
             | HeapStore(_, _, _, _, body)
             | SetAllocPtr(_, body)
-            | JsPropSet(_, _, _, body)
-            | JsPropSetDyn(_, _, _, body)
             | JsArraySet(_, _, _, body)
             | PushCatch(_, body)
             | PopCatch(body)
@@ -3455,11 +3417,7 @@ let private computeSafepointRoots
             | LetJsArgsBase(_, b)
             | PushCatch(_, b)
             | PopCatch(b)
-            | LetJsPropGet(_, _, _, b)
-            | LetJsPropGetDyn(_, _, _, b)
             | LetJsArrayGet(_, _, _, b)
-            | JsPropSet(_, _, _, b)
-            | JsPropSetDyn(_, _, _, b)
             | JsArraySet(_, _, _, b)
             | LetJsNewArray(_, _, b)
             | LetFSharpPackedAggregate(_, _, _, b)
@@ -3621,17 +3579,9 @@ let private computeSafepointRoots
                 results.Push child
             | ThrowWithUnwind(ctxAddr, value) ->
                 results.Push(Set.union (atomUses ctxAddr) (atomUses value), [])
-            | LetJsPropGet(v, obj, _, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.union (atomUses obj) (Set.remove v bodyFree), safepoints)
-            | LetJsPropGetDyn(v, obj, key, _)
             | LetJsArrayGet(v, obj, key, _) ->
                 let (bodyFree, safepoints) = popResult ()
                 results.Push(Set.unionMany [atomUses obj; atomUses key; Set.remove v bodyFree], safepoints)
-            | JsPropSet(obj, _, value, _) ->
-                let (bodyFree, safepoints) = popResult ()
-                results.Push(Set.unionMany [atomUses obj; atomUses value; bodyFree], safepoints)
-            | JsPropSetDyn(obj, key, value, _)
             | JsArraySet(obj, key, value, _) ->
                 let (bodyFree, safepoints) = popResult ()
                 results.Push(Set.unionMany [atomUses obj; atomUses key; atomUses value; bodyFree], safepoints)
@@ -3884,10 +3834,8 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
         | CallIndirect(v, addr, args, b) -> defined.Add v |> ignore; mark addr; markAll args; work.Push b
         | JsCall(v, _, t, args, b) -> defined.Add v |> ignore; mark t; markAll args; work.Push b
         | JsCallIndirect(v, addr, t, args, b) -> defined.Add v |> ignore; mark addr; mark t; markAll args; work.Push b
-        | LetJsPropGet(v, o, _, b) -> defined.Add v |> ignore; mark o; work.Push b
-        | LetJsPropGetDyn(v, o, k, b) | LetJsArrayGet(v, o, k, b) -> defined.Add v |> ignore; mark o; mark k; work.Push b
-        | JsPropSet(o, _, value, b) -> mark o; mark value; work.Push b
-        | JsPropSetDyn(o, k, value, b) | JsArraySet(o, k, value, b) -> mark o; mark k; mark value; work.Push b
+        | LetJsArrayGet(v, o, k, b) -> defined.Add v |> ignore; mark o; mark k; work.Push b
+        | JsArraySet(o, k, value, b) -> mark o; mark k; mark value; work.Push b
         | LetJsNewArray(v, elems, b) -> defined.Add v |> ignore; markAll elems; work.Push b
         | LetFSharpPackedAggregate(v, ctorName, elems, b) ->
             defined.Add v |> ignore
@@ -4085,13 +4033,13 @@ let private analyseRawHeapAddresses (paramClasses: AddrClass option array) (expr
             work.Push b
         | LetICGet(v, _, _, _, b)
         | LetFuncAddr(v, _, b) | LetJsArgCount(v, b) | LetJsArgsBase(v, b)
-        | LetJsPropGet(v, _, _, b) | LetJsPropGetDyn(v, _, _, b) | LetJsArrayGet(v, _, _, b)
+        | LetJsArrayGet(v, _, _, b)
         | LetJsNewArray(v, _, b) | LetFSharpPackedAggregate(v, _, _, b) | LetJsNewObject(v, _, b)
         | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b)
         | JsCall(v, _, _, _, b) | JsCallIndirect(v, _, _, _, b) -> countPlain v; work.Push b
         | Label(_, b) | SetAllocPtr(_, b) | Store(_, _, _, b)
         | PushCatch(_, b) | PopCatch b
-        | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b) | JsArraySet(_, _, _, b) -> work.Push b
+        | JsArraySet(_, _, _, b) -> work.Push b
         | CaseJsBool(_, t, e) | CaseRawBool(_, t, e) -> work.Push t; work.Push e
         | MultiLabel blocks ->
             for (name, pars, body) in blocks do
@@ -4368,7 +4316,6 @@ let private safepointOfNode (builtins: BuiltinRegistry) (functionMaySafepoints: 
     | JsCall(v, name, _, _, _) -> Some (v, "jscall " + name)
     | JsCallIndirect(v, _, _, _, _) -> Some (v, "jscall-indirect")
     | LetICGet(v, _, _, _, _) -> Some (v, "ic-get")
-    | LetJsPropGet(v, _, _, _) | LetJsPropGetDyn(v, _, _, _) -> Some (v, "prop-get")
     | _ -> None
 
 /// For every safepoint node of `body` (by reference): the raw addresses live after it.
@@ -4462,10 +4409,6 @@ let private rematerializeAddressesInBody
             | Throw(label, value) -> line "throw %s -> %s" (atom value) label
             | ThrowWithUnwind(_, value) -> line "throw-unwind %s" (atom value)
             | LetICGet(v, o, _, _, b) -> line "v%d = icget %s" v (atom o); dump indent b
-            | LetJsPropGet(v, o, p, b) -> line "v%d = propget %s.%s" v (atom o) p; dump indent b
-            | LetJsPropGetDyn(v, o, k, b) -> line "v%d = propgetdyn %s[%s]" v (atom o) (atom k); dump indent b
-            | JsPropSet(o, p, x, b) -> line "propset %s.%s <- %s" (atom o) p (atom x); dump indent b
-            | JsPropSetDyn(o, k, x, b) -> line "propsetdyn %s[%s] <- %s" (atom o) (atom k) (atom x); dump indent b
             | LetJsArrayGet(v, a, i, b) -> line "v%d = arrget %s[%s]" v (atom a) (atom i); dump indent b
             | JsArraySet(a, i, x, b) -> line "arrset %s[%s] <- %s" (atom a) (atom i) (atom x); dump indent b
             | LetJsNewArray(v, xs, b) -> line "v%d = newarray(%s)" v (atoms xs); dump indent b
@@ -4575,10 +4518,6 @@ let private rematerializeAddressesInBody
                     | LetJsArgsBase(v, b) -> linear node b (fun b' -> LetJsArgsBase(v, b'))
                     | PushCatch(h, b) -> linear node b (fun b' -> PushCatch(h, b'))
                     | PopCatch b -> linear node b (fun b' -> PopCatch b')
-                    | LetJsPropGet(v, o, prop, b) -> linear node b (fun b' -> LetJsPropGet(v, o, prop, b'))
-                    | LetJsPropGetDyn(v, o, k, b) -> linear node b (fun b' -> LetJsPropGetDyn(v, o, k, b'))
-                    | JsPropSet(o, prop, value, b) -> linear node b (fun b' -> JsPropSet(o, prop, value, b'))
-                    | JsPropSetDyn(o, k, value, b) -> linear node b (fun b' -> JsPropSetDyn(o, k, value, b'))
                     | LetJsArrayGet(v, a, i, b) -> linear node b (fun b' -> LetJsArrayGet(v, a, i, b'))
                     | JsArraySet(a, i, value, b) -> linear node b (fun b' -> JsArraySet(a, i, value, b'))
                     | LetJsNewArray(v, elems, b) -> linear node b (fun b' -> LetJsNewArray(v, elems, b'))
@@ -4752,12 +4691,8 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
         | LetFuncAddr(_, _, body)
         | LetJsArgCount(_, body)
         | LetJsArgsBase(_, body)
-        | LetJsPropGet(_, _, _, body)
-        | LetJsPropGetDyn(_, _, _, body)
         | LetJsArrayGet(_, _, _, body)
         | LetJsNewObject(_, _, body)
-        | JsPropSet(_, _, _, body)
-        | JsPropSetDyn(_, _, _, body)
         | JsArraySet(_, _, _, body)
         | PushCatch(_, body)
         | PopCatch body
@@ -4852,10 +4787,6 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
     | SetAllocPtr(a, b) -> SetAllocPtr(a, ensurePopCatchOnNormalExit localLabels b)
     | LetJsArgCount(v, b) -> LetJsArgCount(v, ensurePopCatchOnNormalExit localLabels b)
     | LetJsArgsBase(v, b) -> LetJsArgsBase(v, ensurePopCatchOnNormalExit localLabels b)
-    | LetJsPropGet(v, o, p, b) -> LetJsPropGet(v, o, p, ensurePopCatchOnNormalExit localLabels b)
-    | LetJsPropGetDyn(v, o, k, b) -> LetJsPropGetDyn(v, o, k, ensurePopCatchOnNormalExit localLabels b)
-    | JsPropSet(o, p, value, b) -> JsPropSet(o, p, value, ensurePopCatchOnNormalExit localLabels b)
-    | JsPropSetDyn(o, k, value, b) -> JsPropSetDyn(o, k, value, ensurePopCatchOnNormalExit localLabels b)
     | LetJsArrayGet(v, arr, idx, b) -> LetJsArrayGet(v, arr, idx, ensurePopCatchOnNormalExit localLabels b)
     | JsArraySet(arr, idx, value, b) -> JsArraySet(arr, idx, value, ensurePopCatchOnNormalExit localLabels b)
     | LetJsNewArray(v, elems, b) -> LetJsNewArray(v, elems, ensurePopCatchOnNormalExit localLabels b)
@@ -8299,22 +8230,6 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(Instr(X64.addImmBest Reg.RAX 32))
             acc.Add(storeTo ctx loc)
             current <- body
-        | LetJsPropGet(vr, _, _, body) ->
-            let loc = allocate ctx vr
-            ctx.RootKinds.[vr] <- true
-            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
-            acc.Add(storeTo ctx loc)
-            current <- body
-        | LetJsPropGetDyn(vr, _, _, body) ->
-            let loc = allocate ctx vr
-            ctx.RootKinds.[vr] <- true
-            acc.Add(Instr(X64.movImm64 Reg.RAX 0UL))
-            acc.Add(storeTo ctx loc)
-            current <- body
-        | LowIR.JsPropSet(_, _, _, body) ->
-            current <- body
-        | LowIR.JsPropSetDyn(_, _, _, body) ->
-            current <- body
         | LetJsArrayGet(vr, arr, idx, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- true
@@ -9468,8 +9383,6 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
                 | LetAllocPtr(_, b) | SetAllocPtr(_, b)
                 | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-                | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
-                | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
                 | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
                 | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
                 | LetJsNewObject(_, _, b)
@@ -9682,8 +9595,6 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                     | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
                     | LetAllocPtr(_, b) | SetAllocPtr(_, b)
                     | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
-                    | LetJsPropGet(_, _, _, b) | LetJsPropGetDyn(_, _, _, b)
-                    | JsPropSet(_, _, _, b) | JsPropSetDyn(_, _, _, b)
                     | LetJsArrayGet(_, _, _, b) | JsArraySet(_, _, _, b)
                     | LetJsNewArray(_, _, b) | LetFSharpPackedAggregate(_, _, _, b)
                     | LetJsNewObject(_, _, b)
@@ -10459,22 +10370,6 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CRaw (X64.movRegReg Reg.RAX framePtr))
             jitEmit cfg block (CRaw (X64.addImmBest Reg.RAX 32))
             block <- jitFlattenS cfg block (storeTo ctx loc)
-            current <- body
-        | LetJsPropGet(vr, _, _, body) ->
-            let loc = allocate ctx vr
-            ctx.RootKinds.[vr] <- true
-            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
-            block <- jitFlattenS cfg block (storeTo ctx loc)
-            current <- body
-        | LetJsPropGetDyn(vr, _, _, body) ->
-            let loc = allocate ctx vr
-            ctx.RootKinds.[vr] <- true
-            jitEmit cfg block (CRaw (X64.movImm64 Reg.RAX 0UL))
-            block <- jitFlattenS cfg block (storeTo ctx loc)
-            current <- body
-        | LowIR.JsPropSet(_, _, _, body) ->
-            current <- body
-        | LowIR.JsPropSetDyn(_, _, _, body) ->
             current <- body
         | LetJsArrayGet(vr, arr, idx, body) ->
             let loc = allocate ctx vr
