@@ -550,6 +550,11 @@ let private tryImm32 (n: int64) =
 let private align8 (value: int) =
     (value + 7) &&& ~~~7
 
+/// JS_GC_HEAPSTORE_VALUE_REFS=0 switches off "the value of a 32-bit heap-node store is a reference"
+/// in the parameter-root inference, for comparison.
+let private heapStoreValueRefs =
+    System.Environment.GetEnvironmentVariable "JS_GC_HEAPSTORE_VALUE_REFS" <> "0"
+
 let private smallArrayLengthSentinel = 0xFFFF
 
 let private smallArrayCapacity (length: int) =
@@ -1804,7 +1809,7 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
             // in a slot the collector traces: the value is a reference by use. Without this a
             // parameter whose only use is to be captured was no root, and the closure captured
             // the copy from before a collection.
-            | HeapStore(W32, _, _, value, body) ->
+            | HeapStore(W32, _, _, value, body) when heapStoreValueRefs ->
                 let valueChanged = markAtomRoot value
                 scan body || valueChanged
             | Store(_, _, _, body)

@@ -27,6 +27,32 @@ let private defineAll () =
     let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
     let objectProtoOffset = Js.Runtime.Context.ContextOffsets.ObjectProtoAddr
 
+    // `xs.[i]` of a ResizeArray: what the JS runtime's arr_get_index does (a hole reads as
+    // undefined, a forwarded element is followed), in a group that allocates nothing, so a read is
+    // a plain call without a safepoint. An F# program reads its resize arrays in loops.
+    defineBuiltinsNoGc <@
+        let fsharp_resize_array_get_index (arr: int64) (index: int64) =
+            if index < 0L then 3L
+            else
+                let a = Arr.open_ (int32 arr)
+                let len = Arr.length a
+                if index < len then
+                    let mutable value = int32 (Arr.get a index)
+                    if value = 7 then
+                        value <- 3
+                    elif value &&& 7 = 0 && value <> 0 then
+                        let mutable absValue = toAbsolute value
+                        let mutable heapTag = load8i absValue
+                        while heapTag = 7L do
+                            value <- JsForwarding.forwarded (JsForwarding.header absValue)
+                            absValue <- toAbsolute value
+                            heapTag <- load8i absValue
+                    int64 value
+                else
+                    3L
+        fsharp_resize_array_get_index
+    @>
+
     // The number of collections so far: an address-keyed table goes stale when it changes.
     let gcCountAddr = Js.Runtime.Builtins.gcMinorCountAddr
     defineBuiltinsNoGc <@
@@ -1440,7 +1466,6 @@ let private registerAliases () =
     registerAlias "fsharp_string_split_parts" "method_str_split"
     registerAlias "fsharp_string_split_parts_remove_empty" "method_str_split_remove_empty"
     registerAlias "fsharp_resize_array_len_smi" "arr_len_smi"
-    registerAlias "fsharp_resize_array_get_index" "arr_get_index"
     registerAlias "fsharp_resize_array_set" "arr_set"
     registerAlias "fsharp_resize_array_push" "method_arr_push"
     registerAlias "fsharp_array_backed_pop" "method_arr_pop"
