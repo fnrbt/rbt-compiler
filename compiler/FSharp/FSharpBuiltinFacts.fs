@@ -17,5 +17,7 @@ let private referenceResult (rootArgs: int list) : PackBuiltinFacts =
 let facts : (string * PackBuiltinFacts) list =
     [ // String(char[]): argument 0 is the compact code-unit array, the result a string.
       "fsharp_string_from_char_array", referenceResult [ 0 ]
+      // .NET's text of a double from its JavaScript text (argument 0) and the number (argument 1).
+      "fsharp_float_text_dotnet", referenceResult [ 0; 1 ]
       // The collection count, behind the identity table.
       "fsharp_gc_count", { Domain = FSharpSemantics; RootArgs = []; Result = ResultIsNonRoot } ]
