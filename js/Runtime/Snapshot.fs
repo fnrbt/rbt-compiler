@@ -107,74 +107,11 @@ type private ExternalCallTargetSnapshot =
       SavedAddr: int64
       Locations: (int * int)[] }
 
-/// Source inputs hashed for snapshot freshness.  A file or directory is
-/// listed here iff editing it can change the bytes/contents of the
-/// compiled-builtin blob or restored runtime image saved into the snapshot.
-///
-/// What DOES belong here:
-///   - Builtin/runtime definitions (Builtins.fs, ObjectDef.fs, SpecBuiltins.fs,
-///     BuiltinRegistry.fs, and related runtime image files)
-///   - The entire compiler/ pipeline that turns F# quotations into JIT
-///     bytes (IR/, CodeGen/LowCodeGen.fs, QuoteLang/, and the Asm
-///     subproject), since any change there alters the emitted code.
-///
-/// What DOES NOT belong here (intentionally excluded so dev iteration is
-/// fast):
-///   - js/Compile/BaselineV4.fs — the
-///     baseline compiler compiles per-script at runtime; its source has no
-///     bearing on the snapshot's builtin bytes.
-///   - js/Lang/*, js/Compile/Js*.fs — front-end (parser, AST lowering)
-///     for user JS, not for builtin compilation.
-///   - Baseline/front-end-only Program plumbing that does not change the saved
-///     runtime image or JIT code.
-///
-/// Note: the entries below can be either file paths (single file) or
-/// directory paths (every .fs file under the directory, sorted by path).
-let private sourceInputsToHash =
-    [ "js/Runtime/Builtins.fs"
-      "js/Runtime/BuiltinRegistry.fs"
-      "js/Runtime/SpecBuiltins.fs"
-      "js/Runtime/Context.fs"
-      "js/Runtime/FuncTable.fs"
-      "js/Runtime/Heap.fs"
-      "js/Runtime/JsEntityDef.fs"
-      "js/Runtime/NameSymbols.fs"
-      "js/Runtime/ObjectDef.fs"
-      "js/Runtime/RuntimeWorld.fs"
-      "js/Runtime/RuntimeImageData.fs"
-      "js/Runtime/Snapshot.fs"
-      "js/Compile/Compile.fs"
-      "js/Compile/JsAstToJsIR.fs"
-      "js/Compile/JsIRToHL.fs"
-      "js/Compile/IcSlots.fs"
-      "js/Program.fs"
-      "app/src/BrowserDomBridge.fs"
-      "compiler/QuoteLang"
-      "compiler/IR"
-      "compiler/CodeGen/LowCodeGen.fs"
-      "compiler/Backend.fs"
-      "compiler/QuoteLang"
-      "compiler/Asm" ]
-
-let private enumerateSourceFiles (repoRoot: string) : string list =
-    // An installed backend language pack contributes its own sources: they shape
-    // the builtin bytes compiled under that pack (and nothing compiled without it).
-    [ for relPath in sourceInputsToHash @ (Js.IR.Backend.current()).SourceInputs do
-        let p = Path.Combine(repoRoot, relPath)
-        if File.Exists(p) then
-            yield p
-        elif Directory.Exists(p) then
-            yield! Directory.GetFiles(p, "*.fs", SearchOption.AllDirectories)
-                   |> Array.sort ]
-
 /// The build identity of the running engine: the module version id of every
 /// managed assembly in the application directory (name-sorted). The compiler
 /// writes a new MVID whenever an assembly's content changes, so a rebuild of
 /// the engine, the compiler, the assembler, the app or a language pack gives a
-/// different identity even when the hashed source files are the same as at
-/// save time (sources edited, a snapshot written by the OLD binary under the
-/// NEW source hash, then the build: the source hash alone accepted that
-/// snapshot). A file that is not a managed assembly contributes its bytes.
+/// different identity. A file that is not a managed assembly contributes its bytes.
 let private binaryIdentity () : byte[] =
     use ms = new MemoryStream()
     let baseDir = AppContext.BaseDirectory
@@ -205,9 +142,13 @@ let private binaryIdentity () : byte[] =
         ms.Write(id, 0, id.Length)
     ms.ToArray()
 
-/// The snapshot key: SHA-256 over the engine's build identity (above) and the
-/// snapshot-relevant source files. Either changing invalidates the snapshot.
-let private computeSourceHash (repoRoot: string) : byte[] =
+/// The snapshot key: SHA-256 over the engine's build identity (above) and the heap
+/// geometry. Every source the image depends on is compiled into one of those
+/// assemblies (builds are deterministic: an MVID changes when the IL does), so the key
+/// does not read source files: it was taken from paths relative to the working
+/// directory, and a run from outside the repository found none and reused a stale
+/// snapshot. A shipped engine has no source tree at all.
+let private computeSnapshotKey () : byte[] =
     use sha = SHA256.Create()
     use ms = new MemoryStream()
     let binId = binaryIdentity ()
@@ -219,14 +160,6 @@ let private computeSourceHash (repoRoot: string) : byte[] =
                 (Environment.GetEnvironmentVariable "JS_HEAP_SIZE_MB")
                 (Environment.GetEnvironmentVariable "JS_GC_NURSERY_KB"))
     ms.Write(geometry, 0, geometry.Length)
-    // Include the file path in the hash so that adding/removing a file
-    // from a hashed directory causes a fresh hash even if total bytes
-    // happen to match.
-    for path in enumerateSourceFiles repoRoot do
-        let relBytes = Encoding.UTF8.GetBytes(path.Replace(repoRoot, ""))
-        ms.Write(relBytes, 0, relBytes.Length)
-        let bytes = File.ReadAllBytes(path)
-        ms.Write(bytes, 0, bytes.Length)
     sha.ComputeHash(ms.ToArray())
 
 let private allowStaleSnapshotForFastIteration () =
@@ -614,7 +547,6 @@ let private writeRuntimeExtension (w: BinaryWriter) (jit: Js.Asm.Jit.JitCompiler
 let saveWithRuntimeExtension
     (path: string)
     (jit: Js.Asm.Jit.JitCompiler)
-    (repoRoot: string)
     (extension: RuntimeExtension option)
     : int64 =
     use fs = File.Create(path)
@@ -623,7 +555,7 @@ let saveWithRuntimeExtension
     writeBytes w (Encoding.ASCII.GetBytes(MAGIC))
     writeU32 w VERSION
     writeI64 w (DateTimeOffset.UtcNow.ToUnixTimeSeconds())
-    writeBytes w (computeSourceHash repoRoot)
+    writeBytes w (computeSnapshotKey ())
     // Body
     let mb (a: int64) = float a / 1048576.0
     let mark (label: string) (prev: int64) = w.Flush(); eprintfn "[snap-size] %-16s %.1f MB" label (mb (fs.Position - prev)); fs.Position
@@ -642,8 +574,8 @@ let saveWithRuntimeExtension
 /// Write a snapshot of the current runtime state to `path`.  Caller is
 /// responsible for invoking this only after init has completed and no
 /// concurrent JS is running.  Returns the number of bytes written.
-let save (path: string) (jit: Js.Asm.Jit.JitCompiler) (repoRoot: string) : int64 =
-    saveWithRuntimeExtension path jit repoRoot None
+let save (path: string) (jit: Js.Asm.Jit.JitCompiler) : int64 =
+    saveWithRuntimeExtension path jit None
 
 let private readU32 (r: BinaryReader) : uint32 = r.ReadUInt32()
 let private readU64 (r: BinaryReader) : uint64 = r.ReadUInt64()
@@ -744,10 +676,10 @@ type LoadedSnapshot = {
 /// Context directly — the caller orchestrates that since heap allocation
 /// and Context initialization live in the init flow.
 ///
-/// Throws if the file is missing, has the wrong magic/version, or the
-/// source-hash check fails (i.e., builtin sources changed since save).
+/// Throws if the file is missing, has the wrong magic/version, or its key is not
+/// the running engine's (another build, or another heap geometry).
 /// Caller should catch and fall back to the slow init path.
-let load (path: string) (repoRoot: string) : LoadedSnapshot =
+let load (path: string) : LoadedSnapshot =
     use fs = File.OpenRead(path)
     use r = new BinaryReader(fs)
     // Header
@@ -760,12 +692,12 @@ let load (path: string) (repoRoot: string) : LoadedSnapshot =
         failwithf "Snapshot version mismatch: got %d, want %d" version VERSION
     let _createdUnix = readI64 r
     let savedHash = readBytes r 32
-    let currentHash = computeSourceHash repoRoot
+    let currentHash = computeSnapshotKey ()
     if not (System.Linq.Enumerable.SequenceEqual(savedHash, currentHash)) then
         if allowStaleSnapshotForFastIteration () then
             eprintfn "[snapshot] WARNING: loading stale snapshot because JS_SNAPSHOT_ALLOW_STALE=1"
         else
-            failwith "Snapshot stale: engine binaries or source files changed since save (sha256 mismatch)"
+            failwith "Snapshot stale: written by another build of the engine or for another heap geometry (key mismatch)"
     // JIT segments — map each saved segment at a fresh executable base, then
     // relocate embedded absolute JIT addresses through the saved relocation
     // table. The saved exec base remains only the coordinate system for

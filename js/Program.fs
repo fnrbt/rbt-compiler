@@ -241,32 +241,39 @@ let private envValueIsExplicitFalse (value: string) =
     | "OFF" -> true
     | _ -> false
 
-let private snapshotRepoRoot () =
-    match Environment.GetEnvironmentVariable("JS_SNAPSHOT_REPO_ROOT") with
-    | null
-    | "" -> System.IO.Directory.GetCurrentDirectory()
-    | r -> r
-
 let private autoSnapshotEnabled () =
     not (envValueIsExplicitFalse (Environment.GetEnvironmentVariable("JS_SNAPSHOT_AUTO")))
 
-/// The runtime builtins are compiled under whatever backend language pack is
-/// installed (Js.IR.Backend), so the pack is part of the snapshot's identity:
-/// the JS engine alone and a process with another pack installed must never
-/// load each other's snapshot.
-let private defaultSnapshotPath (repoRoot: string) =
-    let fileName =
+/// The runtime snapshot lives next to the engine's binaries: the build writes it there
+/// (app/App.fsproj, target RuntimeSnapshot: `App --build-runtime-snapshot`), so a
+/// first launch loads it instead of compiling the runtime. The runtime builtins are
+/// compiled under whatever backend language pack is installed (Js.IR.Backend), so the
+/// pack is part of the name: the JS engine alone and a process with another pack
+/// installed must never load each other's snapshot. A heap geometry other than the
+/// default (JS_HEAP_SIZE_MB, JS_GC_NURSERY_KB: part of the key) has its own file, so a
+/// small-heap run does not replace the default one.
+let runtimeSnapshotPath () =
+    let packPart =
         match (Js.IR.Backend.current()).Name with
-        | "javascript" -> "js-runtime-blv4.snap"
-        | packName -> sprintf "js-runtime-blv4.%s.snap" packName
-    System.IO.Path.Combine(repoRoot, ".cache", fileName)
+        | "javascript" -> ""
+        | packName -> "." + packName
+    let geometryPart =
+        [ "JS_HEAP_SIZE_MB", "heap"; "JS_GC_NURSERY_KB", "nursery" ]
+        |> List.choose (fun (var, tag) ->
+            match Environment.GetEnvironmentVariable var with
+            | null | "" -> None
+            | v -> Some (sprintf ".%s%s" tag (v |> String.filter System.Char.IsLetterOrDigit)))
+        |> String.concat ""
+    System.IO.Path.Combine(AppContext.BaseDirectory, sprintf "js-runtime-blv4%s%s.snap" packPart geometryPart)
+
+let private defaultSnapshotPath () = runtimeSnapshotPath ()
 
 let private configuredSnapshotLoadPath () =
     match Environment.GetEnvironmentVariable("JS_SNAPSHOT_LOAD") with
     | null
     | "" ->
         if autoSnapshotEnabled() then
-            Some (defaultSnapshotPath (snapshotRepoRoot()), true)
+            Some (defaultSnapshotPath (), true)
         else
             None
     | path -> Some (path, false)
@@ -274,7 +281,6 @@ let private configuredSnapshotLoadPath () =
 let private saveSnapshotAtomicallyWithRuntimeExtension
     (path: string)
     (jit: JitCompiler)
-    (repoRoot: string)
     (extension: Js.Runtime.Snapshot.RuntimeExtension)
     =
     let dir = System.IO.Path.GetDirectoryName(path)
@@ -285,7 +291,7 @@ let private saveSnapshotAtomicallyWithRuntimeExtension
     try
         if System.IO.File.Exists(tmpPath) then
             System.IO.File.Delete(tmpPath)
-        let bytes = Js.Runtime.Snapshot.saveWithRuntimeExtension tmpPath jit repoRoot (Some extension)
+        let bytes = Js.Runtime.Snapshot.saveWithRuntimeExtension tmpPath jit (Some extension)
         System.IO.File.Move(tmpPath, path, true)
         bytes
     finally
@@ -506,13 +512,12 @@ let private makeRuntimeExtensionSnapshot (thunks: (string * int64)[]) : Js.Runti
 let private saveRuntimeExtensionSnapshot
     (snapPath: string)
     (jit: JitCompiler)
-    (repoRoot: string)
     (thunks: (string * int64)[])
     (label: string)
     : Js.Runtime.Snapshot.RuntimeExtension option =
     try
         let extension = makeRuntimeExtensionSnapshot thunks
-        let bytes = saveSnapshotAtomicallyWithRuntimeExtension snapPath jit repoRoot extension
+        let bytes = saveSnapshotAtomicallyWithRuntimeExtension snapPath jit extension
         eprintfn "[snapshot] wrote %s runtime extension (%d thunks, %d bytes) to %s"
             label thunks.Length bytes snapPath
         Some extension
@@ -548,12 +553,12 @@ let saveRuntimeSnapshotWithQuoteLangExtension
             match explicitPath with
             | Some p -> Some p
             | None ->
-                if autoSnapshotEnabled() then Some (defaultSnapshotPath (snapshotRepoRoot()))
+                if autoSnapshotEnabled() then Some (defaultSnapshotPath ())
                 else None
         match path with
         | None -> ()
         | Some snapPath ->
-            match saveRuntimeExtensionSnapshot snapPath jit (snapshotRepoRoot()) thunks "QuoteLang" with
+            match saveRuntimeExtensionSnapshot snapPath jit thunks "QuoteLang" with
             | None -> ()
             | Some extension ->
                 loadedRuntimeExtension <- Some extension
@@ -620,20 +625,25 @@ let ensureJitInitialized() =
         // otherwise an automatic repo-local cache is used unless
         // JS_SNAPSHOT_AUTO=0.  The snapshot validates its source hash before
         // restoring any JIT state, so stale caches fall back to slow init.
-        let repoRoot = snapshotRepoRoot()
         let snapshotLoadPath = configuredSnapshotLoadPath()
+        let warnNoSnapshot (snapPath: string) (why: string) =
+            eprintfn "[snapshot] WARNING: no usable runtime snapshot (%s): %s" why snapPath
+            eprintfn "[snapshot] WARNING: compiling the JS runtime now; this start-up takes tens of seconds."
+            eprintfn "[snapshot] WARNING: the build writes the snapshot (dotnet build app/App.fsproj, target RuntimeSnapshot)."
         let snapshotLoaded =
             match snapshotLoadPath with
             | None -> None
             | Some (snapPath, _isAuto) ->
-                if not (System.IO.File.Exists(snapPath)) then None
+                if not (System.IO.File.Exists(snapPath)) then
+                    warnNoSnapshot snapPath "missing"
+                    None
                 else
                     try
-                        let loaded = Js.Runtime.Snapshot.load snapPath repoRoot
+                        let loaded = Js.Runtime.Snapshot.load snapPath
                         eprintfn "[snapshot] loaded %s" snapPath
                         Some loaded
                     with ex ->
-                        eprintfn "[snapshot] load failed (%s), falling back to slow init" ex.Message
+                        warnNoSnapshot snapPath ex.Message
                         None
         let jit =
             match snapshotLoaded with
@@ -783,7 +793,7 @@ let ensureJitInitialized() =
             match runtimeExtensionSavePath with
             | None -> ()
             | Some snapPath ->
-                saveRuntimeExtensionSnapshot snapPath jit repoRoot [||] "base" |> ignore
+                saveRuntimeExtensionSnapshot snapPath jit [||] "base" |> ignore
         newWorldFromRuntimeImage()
         if loadedRuntimeExtensionApplied then
             Js.Compile.Compile.initLazyCompilation jit
