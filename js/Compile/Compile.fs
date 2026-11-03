@@ -1517,10 +1517,8 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(body)
         | HL.Seq(a, b) ->
             work.Push(b); work.Push(a)
-        | HL.IfJsBool(c, t, e)
-        | HL.IfFSharpBool(c, t, e)
-        | HL.IfRawBool(c, t, e)
-        | HL.IfJsTruthy(c, t, e) ->
+        | HL.IfTaggedBool(c, t, e)
+        | HL.IfRawBool(c, t, e) ->
             work.Push(e); work.Push(t); work.Push(c)
         | HL.Block(b) | HL.Loop(b) ->
             work.Push(b)
@@ -1528,10 +1526,6 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
             for v in vs do work.Push(v)
         | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
-        | HL.FSharpFieldGet(_, receiver, slot) ->
-            work.Push(slot); work.Push(receiver)
-        | HL.FSharpFieldSet(_, receiver, slot, value) ->
-            work.Push(value); work.Push(slot); work.Push(receiver)
         | HL.Load(_, p) ->
             work.Push(p)
         | HL.Store(_, p, v) ->
@@ -1583,10 +1577,8 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(body)
         | HL.Seq(a, b) ->
             work.Push(b); work.Push(a)
-        | HL.IfJsBool(c, t, e)
-        | HL.IfFSharpBool(c, t, e)
-        | HL.IfRawBool(c, t, e)
-        | HL.IfJsTruthy(c, t, e) ->
+        | HL.IfTaggedBool(c, t, e)
+        | HL.IfRawBool(c, t, e) ->
             work.Push(e); work.Push(t); work.Push(c)
         | HL.Block(b) | HL.Loop(b) ->
             work.Push(b)
@@ -1594,10 +1586,6 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             for v in vs do work.Push(v)
         | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
-        | HL.FSharpFieldGet(_, receiver, slot) ->
-            work.Push(slot); work.Push(receiver)
-        | HL.FSharpFieldSet(_, receiver, slot, value) ->
-            work.Push(value); work.Push(slot); work.Push(receiver)
         | HL.Load(_, p) ->
             work.Push(p)
         | HL.Store(_, p, v) ->

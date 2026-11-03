@@ -89,14 +89,10 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             HL.Lambda(parms, rest, go false false body)
         | HL.Seq(a, b) ->
             HL.Seq(go allowRewrite inLoop a, go allowRewrite inLoop b)
-        | HL.IfJsBool(c, t, e) ->
-            HL.IfJsBool(go allowRewrite inLoop c, go allowRewrite inLoop t, go allowRewrite inLoop e)
-        | HL.IfFSharpBool(c, t, e) ->
-            HL.IfFSharpBool(go allowRewrite inLoop c, go allowRewrite inLoop t, go allowRewrite inLoop e)
+        | HL.IfTaggedBool(c, t, e) ->
+            HL.IfTaggedBool(go allowRewrite inLoop c, go allowRewrite inLoop t, go allowRewrite inLoop e)
         | HL.IfRawBool(c, t, e) ->
             HL.IfRawBool(go allowRewrite inLoop c, go allowRewrite inLoop t, go allowRewrite inLoop e)
-        | HL.IfJsTruthy(c, t, e) ->
-            HL.IfJsTruthy(go allowRewrite inLoop c, go allowRewrite inLoop t, go allowRewrite inLoop e)
         | HL.Block body ->
             HL.Block(go allowRewrite inLoop body)
         | HL.Loop body ->
@@ -115,10 +111,6 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             HL.JsOp(op, List.map (go allowRewrite inLoop) args)
         | HL.FSharpOp(op, args) ->
             HL.FSharpOp(op, List.map (go allowRewrite inLoop) args)
-        | HL.FSharpFieldGet(op, receiver, slot) ->
-            HL.FSharpFieldGet(op, go allowRewrite inLoop receiver, go allowRewrite inLoop slot)
-        | HL.FSharpFieldSet(op, receiver, slot, value) ->
-            HL.FSharpFieldSet(op, go allowRewrite inLoop receiver, go allowRewrite inLoop slot, go allowRewrite inLoop value)
         | HL.JsPropGet(obj, name) when allowRewrite && inLoop ->
             Js.Runtime.StructuredClone.registerPropertyName name
             let propHash, icDataAddr = allocNamedICSlot name

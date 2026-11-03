@@ -10,6 +10,52 @@ Branch `fcs-js-separation`. Done, each with identical compiled output: families 
 `HL.IfJsBool` and `IfFSharpBool` stay for now: the semantic validators check those names, so they move with the op families.
 Next: family 6. The counts below are those of the audit's commit; `tools/lang-name-gate.py` prints the current ones.
 
+### Plan for the rest (2026-11-03, branch `fcs-js-sep-2`)
+
+Counted on master a1b6bb22 with `tools/lang-name-gate.py --lines` over `compiler/IR` and `compiler/CodeGen` (tokens
+outside comments): 917 F# and 2,010 JS names. The table replaces the remaining rows of "Order of families" below; the
+numbers are the tokens each family removes, and where they are.
+
+| # | Family | Tokens | Where | Difficulty |
+|---|---|---:|---|---|
+| 6 | F# field ops (`FSharpFieldGet/Set`, the `FSharpPrivate*` / `FSharpCompact*` op cases) become `SemanticBuiltin`s of the F# pack | 170 | HighLang 63, BuiltinMetadata 85 (their builtin names), HLToCore 16, HLUniquify 6 | Low |
+| 7 | The rest of family 5 at HighLang: `IfJsBool` / `IfJsTruthy` / `IfFSharpBool`, with the semantic validators' conditions | 74 | HighLang 45, HLToCore 20, HLUniquify 9 | Low; the validators name the conditions |
+| 8 | `FSharpOp` and the F# string-literal nodes (`FSharpStringEqLit` ...) to the F# pack | 60 | HighLang 40, BuiltinMetadata 10 | Medium: front-end churn in TypedLower / LayoutEmit |
+| 9 | BuiltinMetadata: the JS DUs (`JavaScriptStringMethod` ...) collapse to name sets | about 90 | BuiltinMetadata | Low |
+| 10 | BuiltinMetadata: the F# tables to `PackBuiltinFacts`, one table per commit | about 440 | BuiltinMetadata (533 F# in all) | Medium: the CSE rules read some of them (family 12) |
+| 11 | Argument area: `LetJsArgsBase` / `LetJsArgCount` / `JsArgsAreaRoot` get neutral names | 150 | LowIROptimize 74, LowCodeGen 58, LowIR 14 | Low |
+| 12 | The F# CSE rules in `LowIROptimize.cseExpr` behind the pack's `CseRules` | 108 | LowIROptimize | Hard: they read the walk's state |
+| 13 | BuiltinMetadata: the JS tables to the JS pack; the shared-ABI table split entry by entry | about 250 | BuiltinMetadata | Medium |
+| 14 | Receiver call convention: the `JsCall` / `JsCallIndirect` chain renamed at every level | 378 | LowCodeGen 90, LowIROptimize 76, LowerToLowIR 44, CpsOptimize 42, ClosureConvert 22, CoreToCFG 18 ... | Medium; touches ClosureConvert |
+| 15 | JS closure call: `EJsClosureCall` chain merged with the internal closure call where the convention allows | 94 | CpsOptimize 21, ClosureConvert 20, CoreToCFG 12 ... | Medium; touches ClosureConvert |
+| 16 | JS property nodes (`JsPropGet/Set[Dyn]` at every level) and `ICGet` to prims with `LowerPrim` | 456 | CpsOptimize 128, ClosureConvert 52, CoreToCFG 46, LowerToLowIR 44, HLToCore 34 ... | Medium; touches ClosureConvert |
+| 17 | `JsOp` / `LowJsOp` and `JsNewArray` to prims with pack emitters and slow paths | 381 | LowCodeGen 143, LowIROptimize 40, CpsOptimize 32, ClosureConvert 28 ... | Hard: GC-critical code moves; runs gc-stress-gate and gc-trap |
+| 18 | `SemanticDomain`'s language cases to pack ids | 42 | HighLang 20, BuiltinMetadata 11 | Low, last |
+| 19 | `TypedPtr.Offsets` in LowCodeGen | - | LowCodeGen | Medium: JS object layout |
+
+Not counted as work: the 64 `JS_*` environment flags (names only).
+
+Order and why:
+
+- **6 to 13 first.** They stay above Core or inside the backend's own tables and passes, so none touches
+  `compiler/IR/ClosureConvert.fs`, and they shrink what the later families have to edit there. They also shrink the
+  BuiltinMetadata tables that families 14 to 17 would otherwise have to edit.
+- **6, 7, 8 together** clear HighLang of language-named nodes; after them HLToCore and HLUniquify only lower and rename
+  `SemanticBuiltin`s for these. 7 renames what the semantic validators check (`IfJsBool` is "a value already a JS boolean"), so
+  the validators move to the pack descriptor in the same commit.
+- **9 before 10 and 13**: the JS DUs are built only to be tested with `.IsSome`; collapsing them first makes the table moves
+  mechanical.
+- **11 before 14**: the argument area is a LowIR-only family and the receiver call uses it.
+- **12 after 10**: the CSE rules read the F# tables; with the tables behind pack facts, the rules move with a narrow state
+  interface (the substitution, the available-expression map, the fresh-vreg source).
+- **14 to 17 touch ClosureConvert** (122 of its names, counted before linear closure conversion landed on master in
+  831f1105). The file is this branch's to edit; each family makes its renames there itself.
+- **17 last of the real moves**: the operator slow paths and inline-cache accessor calls carry the GC guarantees in CLAUDE.md.
+
+Every commit: one family, or one table of a family; `tools/heavy.sh ... tools/output-hash.sh` identical against the commit
+before (runtime, HL, FCS legs); `tools/lang-name-gate.py --update` to lower the baseline; the usual gates at the end of each
+family.
+
 ## Result in brief
 
 1. **The problem is smaller and in a different place than the plan's table says.** `CpsOptimize.fs` holds no JS knowledge.

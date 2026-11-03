@@ -22,7 +22,7 @@ let private optimizerSemanticValidationOptions : HL.SemanticValidationOptions = 
         ]
     WarnOnUnknownBuiltin = true
     WarnOnBuiltinDomainMismatch = true
-    WarnOnJsBoolValueIf = false
+    WarnOnTaggedBoolIf = false
     WarnOnRuntimeCall = false
 }
 
@@ -53,10 +53,8 @@ let private tryJsBoolOfInt =
 
 let private rebuildIfLike original cond thn els =
     match original with
-    | HL.IfFSharpBool _ -> HL.IfFSharpBool(cond, thn, els)
     | HL.IfRawBool _ -> HL.IfRawBool(cond, thn, els)
-    | HL.IfJsTruthy _ -> HL.IfJsTruthy(cond, thn, els)
-    | _ -> HL.IfJsBool(cond, thn, els)
+    | _ -> HL.IfTaggedBool(cond, thn, els)
 
 let private isFalseExpr =
     function
@@ -66,12 +64,9 @@ let private isFalseExpr =
 
 let rec private branchOnShortCircuitAndWith makeBranch cond ifTrue ifFalse =
     match cond with
-    | HL.IfJsBool(left, right, falseExpr) when isFalseExpr falseExpr ->
-        let makeJsBool c t e = HL.IfJsBool(c, t, e)
+    | HL.IfTaggedBool(left, right, falseExpr) when isFalseExpr falseExpr ->
+        let makeJsBool c t e = HL.IfTaggedBool(c, t, e)
         branchOnShortCircuitAndWith makeJsBool left (branchOnShortCircuitAndWith makeJsBool right ifTrue ifFalse) ifFalse
-    | HL.IfFSharpBool(left, right, falseExpr) when isFalseExpr falseExpr ->
-        let makeFSharpBool c t e = HL.IfFSharpBool(c, t, e)
-        branchOnShortCircuitAndWith makeFSharpBool left (branchOnShortCircuitAndWith makeFSharpBool right ifTrue ifFalse) ifFalse
     | HL.IfRawBool(left, right, falseExpr) when isFalseExpr falseExpr ->
         let makeRawBool c t e = HL.IfRawBool(c, t, e)
         branchOnShortCircuitAndWith makeRawBool left (branchOnShortCircuitAndWith makeRawBool right ifTrue ifFalse) ifFalse
@@ -85,8 +80,7 @@ let private compactShortCircuitAndLoopBody =
     function
     | HL.IfRawBool(cond, HL.Seq(loopBody, HL.Continue 0), HL.Break(0, [])) ->
         match cond with
-        | HL.IfJsBool(_, _, falseExpr)
-        | HL.IfFSharpBool(_, _, falseExpr)
+        | HL.IfTaggedBool(_, _, falseExpr)
         | HL.IfRawBool(_, _, falseExpr) when isFalseExpr falseExpr ->
             Some(branchOnShortCircuitAnd cond (HL.Seq(loopBody, HL.Continue 0)) (HL.Break(0, [])))
         | _ ->
@@ -172,10 +166,8 @@ and private computeFreeVars expr =
         let bound = Set.ofList (HL.Params.all ps) |> fun s -> rest |> Option.map (fun r -> Set.add r s) |> Option.defaultValue s
         Set.difference (freeVars body) bound
     | HL.Seq(a, b) -> Set.union (freeVars a) (freeVars b)
-    | HL.IfJsBool(c, t, e)
-    | HL.IfFSharpBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) -> Set.unionMany [freeVars c; freeVars t; freeVars e]
+    | HL.IfTaggedBool(c, t, e)
+    | HL.IfRawBool(c, t, e) -> Set.unionMany [freeVars c; freeVars t; freeVars e]
     | HL.Block body | HL.Loop body -> freeVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Continue _ -> Set.empty
@@ -184,8 +176,6 @@ and private computeFreeVars expr =
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> Set.union (freeVars receiver) (freeVars slot)
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [freeVars receiver; freeVars slot; freeVars value]
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -235,10 +225,8 @@ let rec private nodeCount expr =
         1 + nodeCount body + (bindings |> List.sumBy (fun (_, _, _, b) -> nodeCount b))
     | HL.Lambda(_, _, body) -> 1 + nodeCount body
     | HL.Seq(a, b) -> 1 + nodeCount a + nodeCount b
-    | HL.IfJsBool(c, t, e)
-    | HL.IfFSharpBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) -> 1 + nodeCount c + nodeCount t + nodeCount e
+    | HL.IfTaggedBool(c, t, e)
+    | HL.IfRawBool(c, t, e) -> 1 + nodeCount c + nodeCount t + nodeCount e
     | HL.Block body | HL.Loop body -> 1 + nodeCount body
     | HL.Break(_, values) | HL.Return values -> 1 + many values
     | HL.Op(_, args)
@@ -246,8 +234,6 @@ let rec private nodeCount expr =
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> 1 + many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> 1 + nodeCount receiver + nodeCount slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> 1 + nodeCount receiver + nodeCount slot + nodeCount value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -282,17 +268,13 @@ let rec private hasHeavyControl expr =
     | HL.Let(_, value, body) -> hasHeavyControl value || hasHeavyControl body
     | HL.Set(_, value) -> hasHeavyControl value
     | HL.Seq(a, b) -> hasHeavyControl a || hasHeavyControl b
-    | HL.IfJsBool(c, t, e)
-    | HL.IfFSharpBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) -> hasHeavyControl c || hasHeavyControl t || hasHeavyControl e
+    | HL.IfTaggedBool(c, t, e)
+    | HL.IfRawBool(c, t, e) -> hasHeavyControl c || hasHeavyControl t || hasHeavyControl e
     | HL.Op(_, args)
     | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> args |> List.exists hasHeavyControl
-    | HL.FSharpFieldGet(_, receiver, slot) -> hasHeavyControl receiver || hasHeavyControl slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> hasHeavyControl receiver || hasHeavyControl slot || hasHeavyControl value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -317,10 +299,8 @@ let rec private modifiedVars expr =
         Set.union (modifiedVars body) (bindings |> List.map (fun (_, _, _, b) -> modifiedVars b) |> Set.unionMany)
     | HL.Lambda(_, _, body) -> modifiedVars body
     | HL.Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
-    | HL.IfJsBool(c, t, e)
-    | HL.IfFSharpBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
+    | HL.IfTaggedBool(c, t, e)
+    | HL.IfRawBool(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
     | HL.Block body | HL.Loop body -> modifiedVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
@@ -328,8 +308,6 @@ let rec private modifiedVars expr =
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> Set.union (modifiedVars receiver) (modifiedVars slot)
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [modifiedVars receiver; modifiedVars slot; modifiedVars value]
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -377,10 +355,8 @@ let rec private boundVars expr =
             boundVars body
         ]
     | HL.Seq(a, b) -> Set.union (boundVars a) (boundVars b)
-    | HL.IfJsBool(c, t, e)
-    | HL.IfFSharpBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) -> Set.unionMany [boundVars c; boundVars t; boundVars e]
+    | HL.IfTaggedBool(c, t, e)
+    | HL.IfRawBool(c, t, e) -> Set.unionMany [boundVars c; boundVars t; boundVars e]
     | HL.Block body | HL.Loop body -> boundVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
@@ -388,8 +364,6 @@ let rec private boundVars expr =
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> Set.union (boundVars receiver) (boundVars slot)
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [boundVars receiver; boundVars slot; boundVars value]
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -454,18 +428,14 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
                 |> fun s -> rest |> Option.map (fun r -> Map.remove r s) |> Option.defaultValue s
             HL.Lambda(ps, rest, substitute subst' body)
         | HL.Seq(a, b) -> HL.Seq(go a, go b)
-        | HL.IfJsBool(c, t, e)
-        | HL.IfFSharpBool(c, t, e)
-        | HL.IfRawBool(c, t, e)
-        | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
+        | HL.IfTaggedBool(c, t, e)
+        | HL.IfRawBool(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
         | HL.Block body -> HL.Block(go body)
         | HL.Loop body -> HL.Loop(go body)
         | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
         | HL.Return values -> HL.Return(List.map go values)
         | HL.Op(op, args) -> HL.Op(op, List.map go args)
         | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
-        | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
-        | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
         | HL.Load(w, ptr) -> HL.Load(w, go ptr)
         | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
         | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -553,10 +523,8 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
         HL.LetRec(bindings |> List.map (fun (n, ps, rest, b) -> n, ps, rest, go b), go body)
     | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.IfJsBool(c, t, e)
-    | HL.IfFSharpBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
+    | HL.IfTaggedBool(c, t, e)
+    | HL.IfRawBool(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
     | HL.Block body -> HL.Block(go body)
     | HL.Loop body ->
         let body' = go body
@@ -565,8 +533,6 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
     | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
-    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
-    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -661,18 +627,14 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
         else
             HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.IfJsBool(c, t, e)
-    | HL.IfFSharpBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
+    | HL.IfTaggedBool(c, t, e)
+    | HL.IfRawBool(c, t, e) -> rebuildIfLike expr (go c) (go t) (go e)
     | HL.Block body -> HL.Block(go body)
     | HL.Loop body -> HL.Loop(go body)
     | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
     | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
-    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
-    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -803,7 +765,7 @@ let rec private optimizeExprPass expr =
         if isNoop a' then b'
         elif isNoop b' && isPure a' then a'
         else HL.Seq(a', b')
-    | HL.IfJsBool(cond, thn, els) ->
+    | HL.IfTaggedBool(cond, thn, els) ->
         match go cond with
         | HL.Lit(HL.LBool true) -> go thn
         | HL.Lit(HL.LBool false) -> go els
@@ -811,18 +773,8 @@ let rec private optimizeExprPass expr =
             match tryJsBoolOfInt n with
             | Some true -> go thn
             | Some false -> go els
-            | None -> HL.IfJsBool(HL.Lit(HL.LInt n), go thn, go els)
-        | cond' -> HL.IfJsBool(cond', go thn, go els)
-    | HL.IfFSharpBool(cond, thn, els) ->
-        match go cond with
-        | HL.Lit(HL.LBool true) -> go thn
-        | HL.Lit(HL.LBool false) -> go els
-        | HL.Lit(HL.LInt n) ->
-            match tryRawBoolOfInt n with
-            | Some true -> go thn
-            | Some false -> go els
-            | None -> HL.IfFSharpBool(HL.Lit(HL.LInt n), go thn, go els)
-        | cond' -> HL.IfFSharpBool(cond', go thn, go els)
+            | None -> HL.IfTaggedBool(HL.Lit(HL.LInt n), go thn, go els)
+        | cond' -> HL.IfTaggedBool(cond', go thn, go els)
     | HL.IfRawBool(cond, thn, els) ->
         match go cond with
         | HL.Lit(HL.LBool true) -> go thn
@@ -833,16 +785,6 @@ let rec private optimizeExprPass expr =
             | Some false -> go els
             | None -> HL.IfRawBool(HL.Lit(HL.LInt n), go thn, go els)
         | cond' -> HL.IfRawBool(cond', go thn, go els)
-    | HL.IfJsTruthy(cond, thn, els) ->
-        match go cond with
-        | HL.Lit(HL.LBool true) -> go thn
-        | HL.Lit(HL.LBool false) -> go els
-        | HL.Lit(HL.LInt n) ->
-            match tryJsBoolOfInt n with
-            | Some true -> go thn
-            | Some false -> go els
-            | None -> HL.IfJsTruthy(HL.Lit(HL.LInt n), go thn, go els)
-        | cond' -> HL.IfJsTruthy(cond', go thn, go els)
     | HL.Block body -> HL.Block(go body)
     | HL.Loop body ->
         let body' = go body
@@ -872,8 +814,6 @@ let rec private optimizeExprPass expr =
             | IMul W64, [HL.Lit(HL.LInt 1L); x] -> x
             | _ -> HL.Op(op, args')
     | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
-    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
-    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -963,10 +903,8 @@ let rec private orderOperands (expr: HL.Expr) : HL.Expr =
         HL.LetRec(bindings |> List.map (fun (name, ps, rest, fnBody) -> name, ps, rest, go fnBody), go body)
     | HL.Lambda(ps, rest, body) -> HL.Lambda(ps, rest, go body)
     | HL.Seq(a, b) -> HL.Seq(go a, go b)
-    | HL.IfJsBool(cond, thn, els) -> HL.IfJsBool(go cond, go thn, go els)
-    | HL.IfFSharpBool(cond, thn, els) -> HL.IfFSharpBool(go cond, go thn, go els)
+    | HL.IfTaggedBool(cond, thn, els) -> HL.IfTaggedBool(go cond, go thn, go els)
     | HL.IfRawBool(cond, thn, els) -> HL.IfRawBool(go cond, go thn, go els)
-    | HL.IfJsTruthy(cond, thn, els) -> HL.IfJsTruthy(go cond, go thn, go els)
     | HL.Block body -> HL.Block(go body)
     | HL.Loop body -> HL.Loop(go body)
     | HL.Break(depth, values) -> node values (fun values' -> HL.Break(depth, values'))
@@ -974,10 +912,6 @@ let rec private orderOperands (expr: HL.Expr) : HL.Expr =
     | HL.Op(op, args) -> node args (fun args' -> HL.Op(op, args'))
     | HL.FSharpOp(op, args) -> node args (fun args' -> HL.FSharpOp(op, args'))
     | HL.JsOp(op, args) -> node args (fun args' -> HL.JsOp(op, args'))
-    | HL.FSharpFieldGet(op, receiver, slot) ->
-        node [ receiver; slot ] (function [ r; s ] -> HL.FSharpFieldGet(op, r, s) | _ -> expr)
-    | HL.FSharpFieldSet(op, receiver, slot, value) ->
-        node [ receiver; slot; value ] (function [ r; s; v ] -> HL.FSharpFieldSet(op, r, s, v) | _ -> expr)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> node [ ptr; value ] (function [ p; v ] -> HL.Store(w, p, v) | _ -> expr)
     | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)

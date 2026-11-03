@@ -3,6 +3,10 @@ module Js.Compile.JsIRToHL
 open Js.Compile.JsIR
 open Js.IR.Ident
 module HL = Js.IR.HighLang
+
+/// A branch on JS truthiness: IfTaggedBool on the value's normalization to a tagged boolean.
+let private truthyIf (cond: HL.Expr, thn: HL.Expr, els: HL.Expr) =
+    HL.IfTaggedBool(HL.javaScriptBuiltin "js_not" [HL.javaScriptBuiltin "js_not" [cond]], thn, els)
 module IterationSlots = Js.QuoteLang.CoroutineLayout.ContextSlot
 
 exception UnsupportedJsIrToHl of string
@@ -131,7 +135,7 @@ let private lowerNameRead (ctx: LowerCtx) name =
         let rec loop = function
             | [] -> globalRead name
             | withObj :: rest ->
-                HL.IfJsTruthy(
+                truthyIf(
                     withHasName withObj name,
                     HL.JsPropGet(HL.Var withObj, name),
                     loop rest)
@@ -144,7 +148,7 @@ let private lowerNameWriteValue (ctx: LowerCtx) name valueExpr =
         let rec loop = function
             | [] -> HL.JsPropSet(globalThis (), name, valueExpr)
             | withObj :: rest ->
-                HL.IfJsTruthy(
+                truthyIf(
                     withHasName withObj name,
                     HL.JsPropSet(HL.Var withObj, name, valueExpr),
                     loop rest)
@@ -325,7 +329,7 @@ let rec private lowerExpr (ctx: LowerCtx) (expr: Expr) : HL.Expr =
     | EBinary(op, a, b) ->
         lowerBinary ctx op a b
     | EConditional(c, t, e) ->
-        HL.IfJsTruthy(lowerExpr ctx c, lowerExpr ctx t, lowerExpr ctx e)
+        truthyIf(lowerExpr ctx c, lowerExpr ctx t, lowerExpr ctx e)
     | EAssign(EVar name, rhs) ->
         let valueTmp = fresh "assign"
         HL.Let([valueTmp], lowerExpr ctx rhs, lowerNameWriteValue ctx name (HL.Var valueTmp))
@@ -413,7 +417,7 @@ and private lowerCall ctx target thisArg args kind =
                     let rec loop = function
                         | [] -> callThisArg
                         | withObj :: rest ->
-                            HL.IfJsTruthy(withHasName withObj name, HL.Var withObj, loop rest)
+                            truthyIf(withHasName withObj name, HL.Var withObj, loop rest)
                     loop ctx.WithScopes
                 | _ -> callThisArg
             | _, Some thisExpr -> lowerExpr ctx thisExpr
@@ -559,17 +563,17 @@ and private lowerBinary ctx op a b =
     // when the left one does not decide the result.
     | Js.Lang.Ast.BinOp.And ->
         let leftId = fresh "andLeft"
-        HL.Let([leftId], l, HL.IfJsTruthy(HL.Var leftId, r, HL.Var leftId))
+        HL.Let([leftId], l, truthyIf(HL.Var leftId, r, HL.Var leftId))
     | Js.Lang.Ast.BinOp.Or ->
         let leftId = fresh "orLeft"
-        HL.Let([leftId], l, HL.IfJsTruthy(HL.Var leftId, HL.Var leftId, r))
+        HL.Let([leftId], l, truthyIf(HL.Var leftId, HL.Var leftId, r))
     | Js.Lang.Ast.BinOp.NullCoalesce ->
         let leftId = fresh "nullishLeft"
         // `x == null` holds exactly for null and undefined.
         HL.Let(
             [leftId],
             l,
-            HL.IfJsBool(HL.JsOp(Js.IR.Types.JsEq, [HL.Var leftId; HL.Lit HL.LNull]), r, HL.Var leftId))
+            HL.IfTaggedBool(HL.JsOp(Js.IR.Types.JsEq, [HL.Var leftId; HL.Lit HL.LNull]), r, HL.Var leftId))
     | Js.Lang.Ast.BinOp.In -> builtin "js_in" [l; r]
     | Js.Lang.Ast.BinOp.InstanceOf -> builtin "js_instanceof" [l; r]
 
@@ -891,7 +895,7 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
     let stepExpr () = step |> Option.map (lowerExpr ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)
     let branchOnLoopCond thn els =
         match cond with
-        | Some condAst -> HL.IfJsTruthy(lowerExpr ctx condAst, thn, els)
+        | Some condAst -> truthyIf(lowerExpr ctx condAst, thn, els)
         | None -> HL.IfRawBool(HL.Lit(HL.LInt 1L), thn, els)
     match kind with
     | IterationKind.While
@@ -939,7 +943,7 @@ and private lowerLoopExpr (ctx: LowerCtx) (labels: string list) kind init cond s
                                 [valueTmp],
                                 HL.Lit HL.LUndefined,
                                 HL.Loop(
-                                    HL.IfJsBool(
+                                    HL.IfTaggedBool(
                                         HL.JsOp(Js.IR.Types.JsLt, [HL.Var idxTmp; HL.Var lenTmp]),
                                         HL.seqList [
                                             HL.Set(valueTmp, HL.JsPropGetDyn(HL.Var itemsTmp, HL.Var idxTmp))
@@ -995,7 +999,7 @@ and private lowerForOf (ctx: LowerCtx) (labels: string list) (loopTarget: Expr) 
         HL.Loop(
             HL.seqList [
                 HL.Set(valueTmp, intrinsic IterationSlots.forofNext [HL.Var recordTmp; HL.Var idxTmp])
-                HL.IfJsBool(
+                HL.IfTaggedBool(
                     HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var valueTmp; HL.Var doneTmp]),
                     // Exhausted: leave the gate with the completion still normal.
                     HL.Break(1, []),
@@ -1069,7 +1073,7 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
     | SThrow expr ->
         HL.Throw(0, [lowerExpr ctx expr])
     | SIf(cond, thn, els) ->
-        HL.Seq(HL.IfJsTruthy(lowerExpr ctx cond, lowerStmtListNested ctx thn, els |> Option.map (lowerStmtListNested ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)), rest)
+        HL.Seq(truthyIf(lowerExpr ctx cond, lowerStmtListNested ctx thn, els |> Option.map (lowerStmtListNested ctx) |> Option.defaultValue (HL.Lit HL.LUndefined)), rest)
     | SBreak _
     | SContinue _ ->
         HL.Seq(lowerExit ctx (ExitJump stmt), rest)
@@ -1102,7 +1106,7 @@ and private lowerStmtInto (ctx: LowerCtx) (stmt: Stmt) (rest: HL.Expr) =
                 | Some test ->
                     [ HL.IfRawBool(
                         HL.Op(Js.IR.Types.ICmp(Js.IR.Types.W64, Js.IR.Types.Eq), [HL.Var matchIdx; HL.Const noMatchVal]),
-                        HL.IfJsBool(
+                        HL.IfTaggedBool(
                             HL.JsOp(Js.IR.Types.JsStrictEq, [HL.Var switchTmp; lowerExpr ctx test]),
                             HL.Set(matchIdx, HL.Const(int64 i <<< 1 ||| 1L)),
                             HL.Lit HL.LUndefined),
