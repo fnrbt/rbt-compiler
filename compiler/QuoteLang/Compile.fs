@@ -847,6 +847,31 @@ let private listLiteralElements apiName expr =
 // JsVal/HeapVal Pattern Matching Helpers
 // ============================================================================
 
+
+/// The operator templates of the SpecificCall patterns below. A quotation literal is deserialised
+/// every time it is evaluated: written in the patterns, each node the compiler visited ran up to 21
+/// of them before reaching its case (thin DOM install: 16k nodes, 95 s of the front-end).
+let private specificCallTemplateMod : Expr = <@ (%) @> :> Expr
+let private specificCallTemplateBitAnd : Expr = <@ (&&&) @> :> Expr
+let private specificCallTemplateAnd : Expr = <@ (&&) @> :> Expr
+let private specificCallTemplateMul : Expr = <@ (*) @> :> Expr
+let private specificCallTemplateAdd : Expr = <@ (+) @> :> Expr
+let private specificCallTemplateSub : Expr = <@ (-) @> :> Expr
+let private specificCallTemplateDiv : Expr = <@ (/) @> :> Expr
+let private specificCallTemplateLt : Expr = <@ (<) @> :> Expr
+let private specificCallTemplateShl : Expr = <@ (<<<) @> :> Expr
+let private specificCallTemplateLe : Expr = <@ (<=) @> :> Expr
+let private specificCallTemplateNe : Expr = <@ (<>) @> :> Expr
+let private specificCallTemplateEq : Expr = <@ (=) @> :> Expr
+let private specificCallTemplateGt : Expr = <@ (>) @> :> Expr
+let private specificCallTemplateGe : Expr = <@ (>=) @> :> Expr
+let private specificCallTemplateShr : Expr = <@ (>>>) @> :> Expr
+let private specificCallTemplateBitXor : Expr = <@ (^^^) @> :> Expr
+let private specificCallTemplateOr : Expr = <@ (||) @> :> Expr
+let private specificCallTemplateBitOr : Expr = <@ (|||) @> :> Expr
+let private specificCallTemplateBitNot : Expr = <@ (~~~) @> :> Expr
+let private specificCallTemplateNot : Expr = <@ not @> :> Expr
+
 /// Check if an expression is a JsVal match (contains jsVal discriminator call)
 let rec isJsValMatch (expr: Expr) : bool =
     match expr with
@@ -859,7 +884,7 @@ and containsJsValCall (expr: Expr) : bool =
     | Call(None, mi, _) when mi.Name = "jsVal" && mi.DeclaringType.Name = "JsTypes" -> true
     | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
         containsJsValCall left || containsJsValCall right
-    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateEq (_, _, [left; right]) ->
         containsJsValCall left || containsJsValCall right
     | _ -> false
 
@@ -875,7 +900,7 @@ and containsHeapValCall (expr: Expr) : bool =
     | Call(None, mi, _) when mi.Name = "heapVal" && mi.DeclaringType.Name = "JsTypes" -> true
     | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
         containsHeapValCall left || containsHeapValCall right
-    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateEq (_, _, [left; right]) ->
         containsHeapValCall left || containsHeapValCall right
     | _ -> false
 
@@ -888,7 +913,7 @@ let rec extractMatchTarget (expr: Expr) : Expr option =
 and extractTargetFromCond (expr: Expr) : Expr option =
     match expr with
     | Call(None, mi, [arg]) when mi.Name = "jsVal" || mi.Name = "heapVal" -> Some arg
-    | SpecificCall <@ (=) @> (_, _, [left; _]) -> extractTargetFromCond left
+    | SpecificCall specificCallTemplateEq (_, _, [left; _]) -> extractTargetFromCond left
     | Call(None, mi, [left; _]) when mi.Name = "op_Equality" -> extractTargetFromCond left
     | _ -> None
 
@@ -1354,31 +1379,31 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             (sourceNeutralBuiltin "ArrayGet" [arrImp; idxImp], TInt64, env'')
 
     // Arithmetic: +, -, *, /
-    | SpecificCall <@ (+) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateAdd (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(IAdd w, [leftImp; rightImp]), resultType w, env'')
 
-    | SpecificCall <@ (-) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateSub (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(ISub w, [leftImp; rightImp]), resultType w, env'')
 
-    | SpecificCall <@ (*) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateMul (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(IMul w, [leftImp; rightImp]), resultType w, env'')
 
-    | SpecificCall <@ (/) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateDiv (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(IDiv w, [leftImp; rightImp]), resultType w, env'')
 
-    | SpecificCall <@ (%) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateMod (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
@@ -1391,75 +1416,75 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         (HL.Op(ISub w, [HL.Lit (HL.LInt 0L); argImp]), resultType w, env')
 
     // Comparisons
-    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateEq (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(ICmp(w, Eq), [leftImp; rightImp]), TInt64, env'')
 
-    | SpecificCall <@ (<>) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateNe (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(ICmp(w, Ne), [leftImp; rightImp]), TInt64, env'')
 
-    | SpecificCall <@ (<) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateLt (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(ICmp(w, Lt), [leftImp; rightImp]), TInt64, env'')
 
-    | SpecificCall <@ (<=) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateLe (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(ICmp(w, Le), [leftImp; rightImp]), TInt64, env'')
 
-    | SpecificCall <@ (>) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateGt (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(ICmp(w, Gt), [leftImp; rightImp]), TInt64, env'')
 
-    | SpecificCall <@ (>=) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateGe (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(ICmp(w, Ge), [leftImp; rightImp]), TInt64, env'')
 
     // Bitwise operations
-    | SpecificCall <@ (&&&) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateBitAnd (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(IAnd w, [leftImp; rightImp]), resultType w, env'')
 
-    | SpecificCall <@ (|||) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateBitOr (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(IOr w, [leftImp; rightImp]), resultType w, env'')
 
-    | SpecificCall <@ (^^^) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateBitXor (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(IXor w, [leftImp; rightImp]), resultType w, env'')
 
-    | SpecificCall <@ (<<<) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateShl (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(IShl w, [leftImp; rightImp]), resultType w, env'')
 
-    | SpecificCall <@ (>>>) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateShr (_, _, [left; right]) ->
         let (leftImp, leftTy, env') = compileExpr env left
         let (rightImp, rightTy, env'') = compileExpr env' right
         let w = inferWidth leftTy rightTy
         (HL.Op(IShr w, [leftImp; rightImp]), resultType w, env'')
 
     // Bitwise NOT (~~~)
-    | SpecificCall <@ (~~~) @> (_, _, [arg]) ->
+    | SpecificCall specificCallTemplateBitNot (_, _, [arg]) ->
         let (argImp, argTy, env') = compileExpr env arg
         let w = inferWidth argTy argTy
         // Implement as XOR with -1 (all bits set)
@@ -1484,21 +1509,21 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
             (HL.IfRawBool(condImp, thenImp, elseImp), thenType, env''')
 
     // Boolean && (short-circuit AND) - F# compiles to IfThenElse but we can also match directly
-    | SpecificCall <@ (&&) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateAnd (_, _, [left; right]) ->
         let (leftImp, _, env') = compileExpr env left
         let (rightImp, _, env'') = compileExpr env' right
         // a && b = if a then b else false
         (HL.IfRawBool(leftImp, rightImp, HL.Lit (HL.LInt 0L)), TInt64, env'')
 
     // Boolean || (short-circuit OR)
-    | SpecificCall <@ (||) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateOr (_, _, [left; right]) ->
         let (leftImp, _, env') = compileExpr env left
         let (rightImp, _, env'') = compileExpr env' right
         // a || b = if a then true (1) else b
         (HL.IfRawBool(leftImp, HL.Lit (HL.LInt 1L), rightImp), TInt64, env'')
 
     // Boolean not
-    | SpecificCall <@ not @> (_, _, [arg]) ->
+    | SpecificCall specificCallTemplateNot (_, _, [arg]) ->
         let (argImp, _, env') = compileExpr env arg
         // not x = x == 0 (comparing to 0 gives 1 if false, 0 if true... wait that's backwards)
         // not x = 1 - x (for boolean 0/1 values)
@@ -5519,7 +5544,7 @@ and compileJsValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Ident)
 and detectJsValCase (cond: Expr) : string option =
     // Look for patterns like: jsVal x = Null, jsVal x = Bool b, etc.
     match cond with
-    | SpecificCall <@ (=) @> (_, _, [left; right]) ->
+    | SpecificCall specificCallTemplateEq (_, _, [left; right]) ->
         detectCaseFromUnion right
     | Call(None, mi, [left; right]) when mi.Name = "op_Equality" ->
         detectCaseFromUnion right
@@ -5532,7 +5557,7 @@ and detectCaseFromUnion (expr: Expr) : string option =
 
 and extractBoundVar (cond: Expr) (caseName: string) : string =
     match cond with
-    | SpecificCall <@ (=) @> (_, _, [_; right]) ->
+    | SpecificCall specificCallTemplateEq (_, _, [_; right]) ->
         extractVarFromUnion right caseName
     | Call(None, mi, [_; right]) when mi.Name = "op_Equality" ->
         extractVarFromUnion right caseName
@@ -5623,7 +5648,7 @@ and compileHeapValCases (env: TypeEnv) (targetVar: string) (targetId: Ident.Iden
 
 and detectHeapValCase (cond: Expr) : string option =
     match cond with
-    | SpecificCall <@ (=) @> (_, _, [_; right]) ->
+    | SpecificCall specificCallTemplateEq (_, _, [_; right]) ->
         detectCaseFromUnion right
     | Call(None, mi, [_; right]) when mi.Name = "op_Equality" ->
         detectCaseFromUnion right
@@ -5631,7 +5656,7 @@ and detectHeapValCase (cond: Expr) : string option =
 
 and extractHeapValVar (cond: Expr) (caseName: string) (idx: int) : string =
     match cond with
-    | SpecificCall <@ (=) @> (_, _, [_; right]) ->
+    | SpecificCall specificCallTemplateEq (_, _, [_; right]) ->
         extractVarFromHeapValUnion right caseName idx
     | Call(None, mi, [_; right]) when mi.Name = "op_Equality" ->
         extractVarFromHeapValUnion right caseName idx

@@ -37,6 +37,23 @@ let private simpleEscapingSingletonCache = System.Collections.Generic.Dictionary
 let private termComparer = RefComparer<C.Term>()
 let private definedVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
 let private freeVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+let private allFuncAddrsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+let private escapingAddrsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+let private setTargetsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+let private mutatedVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+let private nestedFunAddrsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+let private nonTailCallsInTailCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+let private nonTailCallsNotTailCache = System.Collections.Generic.Dictionary<C.Term, Set<Ident>>(termComparer)
+let private seqLetVarsTermCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+/// The SSet targets of a term that are function names (the names a sibling pre-replacement
+/// can rename), and every TLetRec function name of the module being converted.
+let private funNameSetTargetsCache = System.Collections.Generic.Dictionary<C.Term, Set<C.Var>>(termComparer)
+let mutable private moduleFunNames : Set<Ident> = Set.empty
+/// The BoxAccum of the module's top-level scope in the current fixpoint round, and whether
+/// that round's term is certain to be discarded once the top-level scope boxes a variable
+/// (see `runRound`).
+let mutable private rootBoxAccum : System.Collections.Generic.Dictionary<C.Var, C.Var> = null
+let mutable private earlyRound = false
 
 let private memoTermSet (cache: System.Collections.Generic.Dictionary<C.Term, Set<'T>>) (term: C.Term) compute =
     match cache.TryGetValue term with
@@ -118,6 +135,25 @@ type private FreshGen() =
 // ============================================================================
 // Free variable analysis
 // ============================================================================
+
+/// `a` without the elements of `b`, in time proportional to `a`. Set.difference walks its SECOND
+/// set, and here that is usually the large one (everything a long sequence has defined so far),
+/// which made free-variable analysis quadratic in the length of a function body.
+let private setMinus (a: Set<'T>) (b: Set<'T>) : Set<'T> =
+    if a.IsEmpty || b.IsEmpty then a else Set.filter (fun x -> not (b.Contains x)) a
+
+/// The parts of a TSeqTerm chain, in order, without recursing along the chain.
+let private seqTermParts (t: C.Term) : C.Term list =
+    let parts = ResizeArray<C.Term>()
+    let work = System.Collections.Generic.Stack<C.Term>()
+    work.Push t
+    while work.Count > 0 do
+        match work.Pop() with
+        | C.TSeqTerm(t1, t2) ->
+            work.Push t2
+            work.Push t1
+        | part -> parts.Add part
+    List.ofSeq parts
 
 /// Compute free variables in a Core.Expr
 let rec private freeVarsExpr (e: C.Expr) : Set<C.Var> =
@@ -264,9 +300,9 @@ let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
             let mutable bound = Set.empty
             for s in stmts do
                 let (sfree, sdefined) = freeVarsStmt s
-                free <- Set.union free (Set.difference sfree bound)
+                free <- Set.union free (setMinus sfree bound)
                 bound <- Set.union bound sdefined
-            Set.union free (Set.difference (freeVarsTerm term) bound)
+            Set.union free (setMinus (freeVarsTerm term) bound)
         | C.TSeqTerm _ ->
             // Iterative processing avoids quadratic recomputation of definedVarsTerm on
             // long cons-shaped sequence chains.
@@ -284,7 +320,7 @@ let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
             let mutable free = Set.empty
             let mutable defined = Set.empty
             for part in parts do
-                free <- Set.union free (Set.difference (freeVarsTerm part) defined)
+                free <- Set.union free (setMinus (freeVarsTerm part) defined)
                 defined <- Set.union defined (definedVarsTerm part)
             free
         | C.TIfTaggedBool(cond, thn, els)
@@ -302,9 +338,9 @@ let rec private freeVarsTerm (t: C.Term) : Set<C.Var> =
                     let paramBound = Set.ofList f.Params
                     let restBound = match f.Rest with Some r -> Set.singleton (r) | None -> Set.empty
                     let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
-                    let fv = Set.difference (freeVarsTerm f.Body) localBound
+                    let fv = setMinus (freeVarsTerm f.Body) localBound
                     Set.union acc fv) Set.empty
-            Set.union (Set.difference bodyFree funcNameIdents) (Set.difference funsFree bodyDefined)
+            Set.union (setMinus bodyFree funcNameIdents) (setMinus funsFree bodyDefined)
         | C.TTry(body, exnVar, handler) ->
             Set.union (freeVarsTerm body) (Set.remove exnVar (freeVarsTerm handler)))
 
@@ -316,9 +352,9 @@ let rec private shallowFreeVarsTerm (t: C.Term) : Set<C.Var> =
         let mutable bound = Set.empty
         for s in stmts do
             let (sfree, sdefined) = freeVarsStmt s
-            free <- Set.union free (Set.difference sfree bound)
+            free <- Set.union free (setMinus sfree bound)
             bound <- Set.union bound sdefined
-        Set.union free (Set.difference (shallowFreeVarsTerm term) bound)
+        Set.union free (setMinus (shallowFreeVarsTerm term) bound)
     | C.TSeqTerm _ ->
         let parts = ResizeArray<C.Term>()
         let mutable cur = t
@@ -334,7 +370,7 @@ let rec private shallowFreeVarsTerm (t: C.Term) : Set<C.Var> =
         let mutable free = Set.empty
         let mutable defined = Set.empty
         for part in parts do
-            free <- Set.union free (Set.difference (shallowFreeVarsTerm part) defined)
+            free <- Set.union free (setMinus (shallowFreeVarsTerm part) defined)
             defined <- Set.union defined (definedVarsTerm part)
         free
     | C.TIfTaggedBool(cond, thn, els)
@@ -345,7 +381,7 @@ let rec private shallowFreeVarsTerm (t: C.Term) : Set<C.Var> =
         vs |> List.fold (fun acc e -> Set.union acc (freeVarsExpr e)) Set.empty
     | C.TLetRec(funs, body) ->
         let funcNameIdents = funs |> List.map (fun f -> f.Name) |> Set.ofList
-        Set.difference (shallowFreeVarsTerm body) funcNameIdents
+        setMinus (shallowFreeVarsTerm body) funcNameIdents
     | C.TTry(body, exnVar, handler) ->
         Set.union (shallowFreeVarsTerm body) (Set.remove exnVar (shallowFreeVarsTerm handler))
 
@@ -359,34 +395,35 @@ let private computeFunFreeVars (funs: C.FunDef list) : Map<Ident, Set<C.Var>> =
         let restBound = match f.Rest with Some r -> Set.singleton (r) | None -> Set.empty
         let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
         let rawFv = freeVarsTerm f.Body
-        let fv = Set.difference rawFv localBound
+        let fv = setMinus rawFv localBound
         (f.Name, fv))
     |> Map.ofList
 
 /// Collect all variables that are targets of SSet in a term
 let rec private mutatedVarsTerm (t: C.Term) : Set<C.Var> =
-    match t with
-    | C.THalt _ -> Set.empty
-    | C.TSeq(stmts, term) ->
-        let stmtMuts =
-            stmts |> List.fold (fun acc s ->
-                match s with
-                | C.SSet(v, _) -> Set.add v acc
-                | _ -> acc) Set.empty
-        Set.union stmtMuts (mutatedVarsTerm term)
-    | C.TSeqTerm(t1, t2) -> Set.union (mutatedVarsTerm t1) (mutatedVarsTerm t2)
-    | C.TIfTaggedBool(_, thn, els)
-    | C.TIfRawBool(_, thn, els) -> Set.union (mutatedVarsTerm thn) (mutatedVarsTerm els)
-    | C.TBlock body | C.TLoop body -> mutatedVarsTerm body
-    | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> Set.empty
-    | C.TLetRec(funs, body) ->
-        let funMuts = funs |> List.fold (fun acc f ->
-            let paramBound = Set.ofList f.Params
-            let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
-            let localBound = Set.union paramBound restBound
-            Set.union acc (Set.difference (mutatedVarsTerm f.Body) localBound)) Set.empty
-        Set.union funMuts (mutatedVarsTerm body)
-    | C.TTry(body, _, handler) -> Set.union (mutatedVarsTerm body) (mutatedVarsTerm handler)
+    memoTermSet mutatedVarsTermCache t (fun () ->
+        match t with
+        | C.THalt _ -> Set.empty
+        | C.TSeq(stmts, term) ->
+            let stmtMuts =
+                stmts |> List.fold (fun acc s ->
+                    match s with
+                    | C.SSet(v, _) -> Set.add v acc
+                    | _ -> acc) Set.empty
+            Set.union stmtMuts (mutatedVarsTerm term)
+        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (mutatedVarsTerm part)) Set.empty
+        | C.TIfTaggedBool(_, thn, els)
+        | C.TIfRawBool(_, thn, els) -> Set.union (mutatedVarsTerm thn) (mutatedVarsTerm els)
+        | C.TBlock body | C.TLoop body -> mutatedVarsTerm body
+        | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> Set.empty
+        | C.TLetRec(funs, body) ->
+            let funMuts = funs |> List.fold (fun acc f ->
+                let paramBound = Set.ofList f.Params
+                let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
+                let localBound = Set.union paramBound restBound
+                Set.union acc (setMinus (mutatedVarsTerm f.Body) localBound)) Set.empty
+            Set.union funMuts (mutatedVarsTerm body)
+        | C.TTry(body, _, handler) -> Set.union (mutatedVarsTerm body) (mutatedVarsTerm handler))
 
 // ============================================================================
 // Escape analysis: which TLetRec functions are used as values?
@@ -441,22 +478,23 @@ let private escapingAddrsStmt (s: C.Stmt) : Set<Ident> =
     | C.SStoreBox(b, v) -> Set.union (escapingAddrsExpr b) (escapingAddrsExpr v)
 
 let rec private escapingAddrsTerm (t: C.Term) : Set<Ident> =
-    match t with
-    | C.THalt e -> escapingAddrsExpr e
-    | C.TSeq(stmts, term) ->
-        let ss = stmts |> List.fold (fun acc s -> Set.union acc (escapingAddrsStmt s)) Set.empty
-        Set.union ss (escapingAddrsTerm term)
-    | C.TSeqTerm(t1, t2) -> Set.union (escapingAddrsTerm t1) (escapingAddrsTerm t2)
-    | (C.TIfTaggedBool(cond, thn, els)
-      | C.TIfRawBool(cond, thn, els)) as term ->
-        Set.unionMany [escapingAddrsExpr cond; escapingAddrsTerm thn; escapingAddrsTerm els]
-    | C.TBlock body | C.TLoop body -> escapingAddrsTerm body
-    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-        vs |> List.fold (fun acc e -> Set.union acc (escapingAddrsExpr e)) Set.empty
-    | C.TLetRec(funs, body) ->
-        let fe = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty
-        Set.union fe (escapingAddrsTerm body)
-    | C.TTry(body, _, handler) -> Set.union (escapingAddrsTerm body) (escapingAddrsTerm handler)
+    memoTermSet escapingAddrsTermCache t (fun () ->
+        match t with
+        | C.THalt e -> escapingAddrsExpr e
+        | C.TSeq(stmts, term) ->
+            let ss = stmts |> List.fold (fun acc s -> Set.union acc (escapingAddrsStmt s)) Set.empty
+            Set.union ss (escapingAddrsTerm term)
+        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (escapingAddrsTerm part)) Set.empty
+        | (C.TIfTaggedBool(cond, thn, els)
+          | C.TIfRawBool(cond, thn, els)) as term ->
+            Set.unionMany [escapingAddrsExpr cond; escapingAddrsTerm thn; escapingAddrsTerm els]
+        | C.TBlock body | C.TLoop body -> escapingAddrsTerm body
+        | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+            vs |> List.fold (fun acc e -> Set.union acc (escapingAddrsExpr e)) Set.empty
+        | C.TLetRec(funs, body) ->
+            let fe = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty
+            Set.union fe (escapingAddrsTerm body)
+        | C.TTry(body, _, handler) -> Set.union (escapingAddrsTerm body) (escapingAddrsTerm handler))
 
 // ============================================================================
 // Non-tail direct call collection
@@ -511,28 +549,33 @@ let private nonTailCallAddrsStmt (s: C.Stmt) : Set<Ident> =
 /// left of a TSeqTerm runs for its effects and the program goes on; a loop body runs again; a
 /// protected body has a handler to return through.
 let rec private nonTailCallAddrsTermIn (tail: bool) (t: C.Term) : Set<Ident> =
-    match t with
-    | C.THalt(C.ECall(C.EFuncAddr _, args))
-    | C.THalt(C.ERuntimeCall(C.EFuncAddr _, args))
-    | C.THalt(C.EPlainClosureCall(C.EFuncAddr _, args)) when tail ->
-        // Tail call — the callee name is NOT added, only recurse into args
-        args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) Set.empty
-    | C.THalt e -> nonTailCallAddrsExpr e
-    | C.TSeq(stmts, term) ->
-        let ss = stmts |> List.fold (fun acc s -> Set.union acc (nonTailCallAddrsStmt s)) Set.empty
-        Set.union ss (nonTailCallAddrsTermIn tail term)
-    | C.TSeqTerm(t1, t2) -> Set.union (nonTailCallAddrsTermIn false t1) (nonTailCallAddrsTermIn tail t2)
-    | (C.TIfTaggedBool(cond, thn, els)
-      | C.TIfRawBool(cond, thn, els)) as term ->
-        Set.unionMany [nonTailCallAddrsExpr cond; nonTailCallAddrsTermIn tail thn; nonTailCallAddrsTermIn tail els]
-    | C.TBlock body -> nonTailCallAddrsTermIn tail body
-    | C.TLoop body -> nonTailCallAddrsTermIn false body
-    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-        vs |> List.fold (fun acc e -> Set.union acc (nonTailCallAddrsExpr e)) Set.empty
-    | C.TLetRec(funs, body) ->
-        let fe = funs |> List.fold (fun acc f -> Set.union acc (nonTailCallAddrsTermIn true f.Body)) Set.empty
-        Set.union fe (nonTailCallAddrsTermIn tail body)
-    | C.TTry(body, _, handler) -> Set.union (nonTailCallAddrsTermIn false body) (nonTailCallAddrsTermIn false handler)
+    memoTermSet (if tail then nonTailCallsInTailCache else nonTailCallsNotTailCache) t (fun () ->
+        match t with
+        | C.THalt(C.ECall(C.EFuncAddr _, args))
+        | C.THalt(C.ERuntimeCall(C.EFuncAddr _, args))
+        | C.THalt(C.EPlainClosureCall(C.EFuncAddr _, args)) when tail ->
+            // Tail call — the callee name is NOT added, only recurse into args
+            args |> List.fold (fun acc a -> Set.union acc (nonTailCallAddrsExpr a)) Set.empty
+        | C.THalt e -> nonTailCallAddrsExpr e
+        | C.TSeq(stmts, term) ->
+            let ss = stmts |> List.fold (fun acc s -> Set.union acc (nonTailCallAddrsStmt s)) Set.empty
+            Set.union ss (nonTailCallAddrsTermIn tail term)
+        | C.TSeqTerm _ ->
+            // Every part but the last is in non-tail position.
+            let parts = seqTermParts t
+            let last = List.length parts - 1
+            parts |> List.mapi (fun i part -> nonTailCallAddrsTermIn (tail && i = last) part) |> List.fold Set.union Set.empty
+        | (C.TIfTaggedBool(cond, thn, els)
+          | C.TIfRawBool(cond, thn, els)) as term ->
+            Set.unionMany [nonTailCallAddrsExpr cond; nonTailCallAddrsTermIn tail thn; nonTailCallAddrsTermIn tail els]
+        | C.TBlock body -> nonTailCallAddrsTermIn tail body
+        | C.TLoop body -> nonTailCallAddrsTermIn false body
+        | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+            vs |> List.fold (fun acc e -> Set.union acc (nonTailCallAddrsExpr e)) Set.empty
+        | C.TLetRec(funs, body) ->
+            let fe = funs |> List.fold (fun acc f -> Set.union acc (nonTailCallAddrsTermIn true f.Body)) Set.empty
+            Set.union fe (nonTailCallAddrsTermIn tail body)
+        | C.TTry(body, _, handler) -> Set.union (nonTailCallAddrsTermIn false body) (nonTailCallAddrsTermIn false handler))
 
 let private nonTailCallAddrsTerm (t: C.Term) : Set<Ident> = nonTailCallAddrsTermIn true t
 
@@ -567,39 +610,69 @@ let private allFuncAddrsStmt (s: C.Stmt) : Set<Ident> =
     | C.SStoreBox(b, v) -> Set.union (allFuncAddrsExpr b) (allFuncAddrsExpr v)
 
 let rec private allFuncAddrsTerm (t: C.Term) : Set<Ident> =
-    match t with
-    | C.THalt e -> allFuncAddrsExpr e
-    | C.TSeq(stmts, term) ->
-        let ss = stmts |> List.fold (fun acc s -> Set.union acc (allFuncAddrsStmt s)) Set.empty
-        Set.union ss (allFuncAddrsTerm term)
-    | C.TSeqTerm(t1, t2) -> Set.union (allFuncAddrsTerm t1) (allFuncAddrsTerm t2)
-    | (C.TIfTaggedBool(cond, thn, els)
-      | C.TIfRawBool(cond, thn, els)) as term ->
-        Set.unionMany [allFuncAddrsExpr cond; allFuncAddrsTerm thn; allFuncAddrsTerm els]
-    | C.TBlock body | C.TLoop body -> allFuncAddrsTerm body
-    | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
-        vs |> List.fold (fun acc e -> Set.union acc (allFuncAddrsExpr e)) Set.empty
-    | C.TLetRec(funs, body) ->
-        let fe = funs |> List.fold (fun acc f -> Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
-        Set.union fe (allFuncAddrsTerm body)
-    | C.TTry(body, _, handler) -> Set.union (allFuncAddrsTerm body) (allFuncAddrsTerm handler)
+    memoTermSet allFuncAddrsTermCache t (fun () ->
+        match t with
+        | C.THalt e -> allFuncAddrsExpr e
+        | C.TSeq(stmts, term) ->
+            let ss = stmts |> List.fold (fun acc s -> Set.union acc (allFuncAddrsStmt s)) Set.empty
+            Set.union ss (allFuncAddrsTerm term)
+        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (allFuncAddrsTerm part)) Set.empty
+        | (C.TIfTaggedBool(cond, thn, els)
+          | C.TIfRawBool(cond, thn, els)) as term ->
+            Set.unionMany [allFuncAddrsExpr cond; allFuncAddrsTerm thn; allFuncAddrsTerm els]
+        | C.TBlock body | C.TLoop body -> allFuncAddrsTerm body
+        | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->
+            vs |> List.fold (fun acc e -> Set.union acc (allFuncAddrsExpr e)) Set.empty
+        | C.TLetRec(funs, body) ->
+            let fe = funs |> List.fold (fun acc f -> Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
+            Set.union fe (allFuncAddrsTerm body)
+        | C.TTry(body, _, handler) -> Set.union (allFuncAddrsTerm body) (allFuncAddrsTerm handler))
+
+/// Every variable assigned by an SSet anywhere in a term, nested function bodies included.
+let rec private setTargetsTerm (t: C.Term) : Set<C.Var> =
+    memoTermSet setTargetsTermCache t (fun () ->
+        let ofStmts stmts = stmts |> List.fold (fun acc s -> match s with C.SSet(v, _) -> Set.add v acc | _ -> acc) Set.empty
+        match t with
+        | C.TSeq(stmts, term) -> Set.union (ofStmts stmts) (setTargetsTerm term)
+        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (setTargetsTerm part)) Set.empty
+        | C.TIfTaggedBool(_, thn, els) | C.TIfRawBool(_, thn, els) -> Set.union (setTargetsTerm thn) (setTargetsTerm els)
+        | C.TBlock body | C.TLoop body -> setTargetsTerm body
+        | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> Set.empty
+        | C.TLetRec(funs, body) ->
+            funs |> List.fold (fun acc f -> Set.union acc (setTargetsTerm f.Body)) (setTargetsTerm body)
+        | C.TTry(body, _, handler) -> Set.union (setTargetsTerm body) (setTargetsTerm handler))
+
+/// The variables an SLet defines in a term, outside nested function bodies.
+let rec private seqLetVarsTerm (t: C.Term) : Set<C.Var> =
+    memoTermSet seqLetVarsTermCache t (fun () ->
+        match t with
+        | C.TSeq(stmts, term) ->
+            stmts |> List.fold (fun a s -> match s with C.SLet(v, _) -> Set.add v a | _ -> a) (seqLetVarsTerm term)
+        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (seqLetVarsTerm part)) Set.empty
+        | C.TIfTaggedBool(_, thn, els)
+        | C.TIfRawBool(_, thn, els) -> Set.union (seqLetVarsTerm thn) (seqLetVarsTerm els)
+        | C.TBlock b | C.TLoop b -> seqLetVarsTerm b
+        | C.TLetRec(_, b) -> seqLetVarsTerm b
+        | C.TTry(b, _, h) -> Set.union (seqLetVarsTerm b) (seqLetVarsTerm h)
+        | _ -> Set.empty)
 
 /// Collect EFuncAddr names that appear inside nested function definition bodies.
 /// Functions in nested TLetRec groups may be compiled as separate functions by
 /// CoreToCFG, so any EFuncAddr target they reference must be a module-level symbol.
 let rec private funcAddrsInNestedFunBodies (t: C.Term) : Set<Ident> =
-    match t with
-    | C.TLetRec(funs, body) ->
-        let inFunBodies = funs |> List.fold (fun acc f ->
-            Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
-        Set.union inFunBodies (funcAddrsInNestedFunBodies body)
-    | C.TSeq(_, term) -> funcAddrsInNestedFunBodies term
-    | C.TSeqTerm(t1, t2) -> Set.union (funcAddrsInNestedFunBodies t1) (funcAddrsInNestedFunBodies t2)
-    | C.TIfTaggedBool(_, thn, els)
-    | C.TIfRawBool(_, thn, els) -> Set.union (funcAddrsInNestedFunBodies thn) (funcAddrsInNestedFunBodies els)
-    | C.TBlock body | C.TLoop body -> funcAddrsInNestedFunBodies body
-    | C.TTry(body, _, handler) -> Set.union (funcAddrsInNestedFunBodies body) (funcAddrsInNestedFunBodies handler)
-    | _ -> Set.empty
+    memoTermSet nestedFunAddrsTermCache t (fun () ->
+        match t with
+        | C.TLetRec(funs, body) ->
+            let inFunBodies = funs |> List.fold (fun acc f ->
+                Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
+            Set.union inFunBodies (funcAddrsInNestedFunBodies body)
+        | C.TSeq(_, term) -> funcAddrsInNestedFunBodies term
+        | C.TSeqTerm _ -> seqTermParts t |> List.fold (fun acc part -> Set.union acc (funcAddrsInNestedFunBodies part)) Set.empty
+        | C.TIfTaggedBool(_, thn, els)
+        | C.TIfRawBool(_, thn, els) -> Set.union (funcAddrsInNestedFunBodies thn) (funcAddrsInNestedFunBodies els)
+        | C.TBlock body | C.TLoop body -> funcAddrsInNestedFunBodies body
+        | C.TTry(body, _, handler) -> Set.union (funcAddrsInNestedFunBodies body) (funcAddrsInNestedFunBodies handler)
+        | _ -> Set.empty)
 
 // ============================================================================
 // Rewriting
@@ -638,6 +711,10 @@ type private RewriteCtx = {
     /// Source parameter lists for functions currently visible to closure conversion.
     /// Declared (pre-conversion) calling convention of every function in scope.
     FunctionConvs: Map<Ident, FunConv>
+    /// The sibling pre-replacement (preSibTerm) that applies to every term rewritten under
+    /// this context: applied where each expression and statement is rewritten instead of to
+    /// the whole term up front (see composeSib).
+    PendingSib: Map<Ident, C.Var>
 }
 
 /// Resolve a variable for use as a closure capture expression.
@@ -1082,7 +1159,15 @@ let private preSibStmt (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (s: C.Stmt) : C.
     | C.SStoreBox(b, v) -> C.SStoreBox(r b, r v)
 
 let rec private preSibTerm (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (t: C.Term) : C.Term =
-    if Map.isEmpty m then t
+    // A term that names none of the replaced functions (and assigns none of them) is returned
+    // as it is: every nested TLetRec of an escaping function re-applies the enclosing map to the
+    // rest of the function, which made this quadratic in the number of local functions, and an
+    // unchanged term keeps its identity for the memoized analyses above.
+    let mentions () =
+        let addrs = allFuncAddrsTerm t
+        let sets = setTargetsTerm t
+        m |> Map.exists (fun name _ -> addrs.Contains name || sets.Contains name)
+    if Map.isEmpty m || not (mentions ()) then t
     else
     let re = preSibExpr ctx m
     let rt = preSibTerm ctx m
@@ -1121,11 +1206,80 @@ let rec private preSibTerm (ctx: RewriteCtx) (m: Map<Ident, C.Var>) (t: C.Term) 
         C.TLetRec(funs |> List.map (fun f -> { f with Body = rt f.Body }), rt body)
     | C.TTry(body, exn, handler) -> C.TTry(rt body, exn, rt handler)
 
+// ----------------------------------------------------------------------------
+// Pending sibling pre-replacement
+//
+// Every TLetRec in an escaping function (and every TLetRec with closure variables in
+// scope) pre-replaces EFuncAddr(f) by the closure variable of f in its functions and its
+// body. Applied to the term up front, that rebuilt the rest of the function at every
+// nesting level, and every analysis of the rebuilt term missed its memo: quadratic in the
+// number of local functions. The replacement is kept in the context instead and applied
+// where rewriteTerm reaches each expression and statement; the analyses of a replaced
+// term are derived from those of the original (memoized once). It allocates no fresh name.
+// ----------------------------------------------------------------------------
+
+/// Pre-replacing with `m` a term already pre-replaced with `pending`: a name `pending`
+/// replaced is no EFuncAddr any more, and the closure variables it introduced are no
+/// function names, so the composition is `pending` plus the rest of `m`.
+let private composeSib (pending: Map<Ident, C.Var>) (m: Map<Ident, C.Var>) : Map<Ident, C.Var> =
+    if Map.isEmpty pending then m
+    elif Map.isEmpty m then pending
+    else m |> Map.fold (fun acc k v -> if Map.containsKey k acc then acc else Map.add k v acc) pending
+
+let private sibExpr (ctx: RewriteCtx) (e: C.Expr) : C.Expr =
+    if Map.isEmpty ctx.PendingSib then e else preSibExpr ctx ctx.PendingSib e
+
+let private sibStmt (ctx: RewriteCtx) (s: C.Stmt) : C.Stmt =
+    if Map.isEmpty ctx.PendingSib then s else preSibStmt ctx ctx.PendingSib s
+
+/// The replacement turns every EFuncAddr of a replaced name into a variable (closure
+/// conversion's input has no EMakeClosure), so a set of function names loses those names.
+/// Every caller intersects with a small set (a TLetRec group, its escaping siblings), and
+/// the term's own set covers everything after it: filter the small set.
+let private sibWithin (ctx: RewriteCtx) (names: Set<Ident>) (within: Set<Ident>) : Set<Ident> =
+    within |> Set.filter (fun n -> names.Contains n && not (Map.containsKey n ctx.PendingSib))
+
+let private sibAllFuncAddrsWithin (ctx: RewriteCtx) (t: C.Term) within = sibWithin ctx (allFuncAddrsTerm t) within
+let private sibEscapingAddrsWithin (ctx: RewriteCtx) (t: C.Term) within = sibWithin ctx (escapingAddrsTerm t) within
+let private sibNestedFunAddrsWithin (ctx: RewriteCtx) (t: C.Term) within = sibWithin ctx (funcAddrsInNestedFunBodies t) within
+let private sibNonTailCallAddrsWithin (ctx: RewriteCtx) (t: C.Term) within = sibWithin ctx (nonTailCallAddrsTerm t) within
+
+/// An SSet of a replaced name is renamed too. When a term has one, its analyses are taken
+/// on the replaced term itself (none seen so far; this keeps them exact).
+let private sibRenamesSets (ctx: RewriteCtx) (t: C.Term) : bool =
+    not (Map.isEmpty ctx.PendingSib)
+    && (memoTermSet funNameSetTargetsCache t (fun () -> setTargetsTerm t |> Set.filter moduleFunNames.Contains)
+        |> Set.exists (fun v -> Map.containsKey v ctx.PendingSib))
+
+let private sibMutatedVars (ctx: RewriteCtx) (t: C.Term) : Set<C.Var> =
+    if sibRenamesSets ctx t then mutatedVarsTerm (preSibTerm ctx ctx.PendingSib t)
+    else mutatedVarsTerm t
+
+/// Each replaced EFuncAddr becomes a use of the closure variable.
+let private sibFreeVars (ctx: RewriteCtx) (t: C.Term) : Set<C.Var> =
+    if Map.isEmpty ctx.PendingSib then freeVarsTerm t
+    elif sibRenamesSets ctx t then freeVarsTerm (preSibTerm ctx ctx.PendingSib t)
+    else
+        let added =
+            allFuncAddrsTerm t |> Seq.choose (fun n -> Map.tryFind n ctx.PendingSib) |> Set.ofSeq
+        if added.IsEmpty then freeVarsTerm t else Set.union (freeVarsTerm t) added
+
+let private sibComputeFunFreeVars (ctx: RewriteCtx) (funs: C.FunDef list) : Map<Ident, Set<C.Var>> =
+    if Map.isEmpty ctx.PendingSib then computeFunFreeVars funs
+    else
+        let funcNameIdents = funs |> List.map (fun f -> f.Name) |> Set.ofList
+        funs |> List.map (fun f ->
+            let paramBound = Set.ofList f.Params
+            let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
+            let localBound = Set.unionMany [funcNameIdents; paramBound; restBound]
+            (f.Name, setMinus (sibFreeVars ctx f.Body) localBound))
+        |> Map.ofList
+
 let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
     match t with
-    | C.THalt e -> C.THalt(rewriteExpr ctx e)
+    | C.THalt e -> C.THalt(rewriteExpr ctx (sibExpr ctx e))
     | C.TSeq(stmts, term) ->
-        C.TSeq(stmts |> List.map (rewriteStmt ctx), rewriteTerm ctx term)
+        C.TSeq(stmts |> List.map (fun s -> rewriteStmt ctx (sibStmt ctx s)), rewriteTerm ctx term)
     | C.TSeqTerm _ ->
         // Iterative processing of TSeqTerm chains to avoid deep stack growth (200K+ nodes).
         // A later sibling can force boxing for an outer variable used by earlier siblings,
@@ -1187,6 +1341,12 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     yield (kv.Key, kv.Value) ]
         let finalParts =
             if newBoxEntries.IsEmpty then
+                firstPass
+            elif earlyRound && obj.ReferenceEquals(ctx.BoxAccum, rootBoxAccum) then
+                // A new box of the top-level scope: this round's term is discarded, and the next
+                // round rewrites the original with the box seeded. Rewriting the chain again
+                // here only finds boxes that round finds too, and in a chain nested at every
+                // local function (the thin DOM install) it was most of the conversion.
                 firstPass
             else
                 let updatedBoxed =
@@ -1262,7 +1422,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 if not (savedKeys.Contains kv.Key) then
                     yield (kv.Key, kv.Value) ]
         if newBoxEntries.IsEmpty then
-            rebuild (rewriteExpr ctx cond) thn' els'
+            rebuild (rewriteExpr ctx (sibExpr ctx cond)) thn' els'
         else
             // Re-rewrite both branches with the shared boxed context. Without this,
             // a branch that does not introduce the boxing itself can still emit
@@ -1279,7 +1439,7 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     if Set.contains origVar branchDefined then C.EUndefined
                     else rewriteExpr ctx (C.EVar origVar)
                 C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar initExpr)))
-            C.TSeq(hoistStmts, rebuild (rewriteExpr updatedCtx cond) thn'' els'')
+            C.TSeq(hoistStmts, rebuild (rewriteExpr updatedCtx (sibExpr updatedCtx cond)) thn'' els'')
     | C.TBlock body ->
         // Track boxing introduced inside a block. Blocks execute exactly once,
         // so any required box allocation can be inserted at the block entry.
@@ -1336,10 +1496,10 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 C.SLet(boxName, C.EAllocBox(wrapBoxInit origVar (rewriteExpr ctx (C.EVar origVar)))))
             if hoistStmts.IsEmpty then C.TLoop(bodyWithPerIter)
             else C.TSeq(hoistStmts, C.TLoop(bodyWithPerIter))
-    | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (rewriteExpr ctx))
-    | C.TContinue(n, vs) -> C.TContinue(n, vs |> List.map (rewriteExpr ctx))
-    | C.TReturn vs -> C.TReturn(vs |> List.map (rewriteExpr ctx))
-    | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map (rewriteExpr ctx))
+    | C.TBreak(n, vs) -> C.TBreak(n, vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
+    | C.TContinue(n, vs) -> C.TContinue(n, vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
+    | C.TReturn vs -> C.TReturn(vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
+    | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map (sibExpr ctx >> rewriteExpr ctx))
     | C.TTry(body, exnVar, handler) ->
         // Track boxing introduced by the try body (e.g., from a LetRec with
         // mutable captured variables). The handler also needs to see this boxing,
@@ -1387,13 +1547,9 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                         | None -> C.EVar envIdent
                 [C.SLet(selfRef, selfExpr)], Map.add name selfRef m
             | _ -> [], m
-        let funs, body =
-            if Map.isEmpty preReplaceMap then funs, body
-            else
-                let funs' = funs |> List.map (fun f ->
-                    { f with Body = preSibTerm ctx preReplaceMap f.Body })
-                let body' = preSibTerm ctx preReplaceMap body
-                funs', body'
+        let ctx =
+            if Map.isEmpty preReplaceMap then ctx
+            else { ctx with PendingSib = composeSib ctx.PendingSib preReplaceMap }
         let wrapSelfRef result =
             if List.isEmpty selfRefBindings then result
             else C.TSeq(selfRefBindings, result)
@@ -1405,8 +1561,9 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
             // Materialize outer sibling closures as local bindings and pre-replace
             // EFuncAddr references so free-var analysis can track them properly.
             let referencedSiblingNames =
-                let bodyRefs = allFuncAddrsTerm body
-                let funRefs = funs |> List.fold (fun acc f -> Set.union acc (allFuncAddrsTerm f.Body)) Set.empty
+                let siblingNames = ctx.EscapingSiblingCaptures |> Map.toSeq |> Seq.map fst |> Set.ofSeq
+                let bodyRefs = sibAllFuncAddrsWithin ctx body siblingNames
+                let funRefs = funs |> List.fold (fun acc f -> Set.union acc (sibAllFuncAddrsWithin ctx f.Body siblingNames)) Set.empty
                 Set.union bodyRefs funRefs
             let neededSiblingCaptures =
                 ctx.EscapingSiblingCaptures
@@ -1439,9 +1596,6 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                     Map.add name closVar acc) Map.empty
             let stmts = siblingInfo |> List.map (fun (_, _, stmt) -> stmt)
             // Pre-replace EFuncAddr(sibling) → EVar(closVar) in nested function bodies
-            let funs' = funs |> List.map (fun f ->
-                { f with Body = preSibTerm ctx nameToVar f.Body })
-            let body' = preSibTerm ctx nameToVar body
             let newClosureVars =
                 siblingInfo |> List.fold (fun acc (name, closVar, _) ->
                     Map.add name closVar acc) ctx.ClosureVars
@@ -1449,8 +1603,9 @@ let rec private rewriteTerm (ctx: RewriteCtx) (t: C.Term) : C.Term =
                 ctx with
                     ClosureVars = newClosureVars
                     EscapingSiblingCaptures = Map.empty
+                    PendingSib = composeSib ctx.PendingSib nameToVar
             }
-            wrapSelfRef (C.TSeq(stmts, convertLetRec newCtx funs' body'))
+            wrapSelfRef (C.TSeq(stmts, convertLetRec newCtx funs body))
 
 /// Handle a TLetRec node.
 ///
@@ -1496,7 +1651,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     markCc "start" ""
     let freeVarsMap =
         let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-        let res = computeFunFreeVars funs
+        let res = sibComputeFunFreeVars ctx funs
         match sw with | Some s -> timeFree <- timeFree + s.ElapsedMilliseconds | None -> ()
         res
     markCc "free-vars" (sprintf "ms=%d" timeFree)
@@ -1504,7 +1659,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
         let res =
             funs
-            |> List.map (fun f -> (f.Name, mutatedVarsTerm f.Body))
+            |> List.map (fun f -> (f.Name, sibMutatedVars ctx f.Body))
             |> Map.ofList
         match sw with
         | Some s -> markCc "fun-mutations" (sprintf "ms=%d" s.ElapsedMilliseconds)
@@ -1513,7 +1668,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     let bodyMutations =
         lazy
             let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-            let res = mutatedVarsTerm body
+            let res = sibMutatedVars ctx body
             match sw with
             | Some s -> markCc "body-mutations" (sprintf "ms=%d" s.ElapsedMilliseconds)
             | None -> ()
@@ -1521,8 +1676,8 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     // Determine which functions escape (used as first-class values)
     let initialEscaping =
         let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-        let funEsc = funs |> List.fold (fun acc f -> Set.union acc (escapingAddrsTerm f.Body)) Set.empty
-        let bodyEsc = escapingAddrsTerm body
+        let funEsc = funs |> List.fold (fun acc f -> Set.union acc (sibEscapingAddrsWithin ctx f.Body funcNames)) Set.empty
+        let bodyEsc = sibEscapingAddrsWithin ctx body funcNames
         let result = Set.intersect funcNames (Set.union funEsc bodyEsc)
         if traceCC && not (Set.isEmpty result) then
             let fromFun = Set.intersect funcNames funEsc
@@ -1598,7 +1753,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                 let paramBound = Set.ofList f.Params
                 let restBound = match f.Rest with Some r -> Set.singleton r | None -> Set.empty
                 let localBound = Set.union paramBound restBound
-                Set.union acc (Set.difference (Map.find f.Name funMutationsMap) localBound)) Set.empty
+                Set.union acc (setMinus (Map.find f.Name funMutationsMap) localBound)) Set.empty
             let localMuts = Set.union funMuts bodyMutations.Value
             // Include mutations from the enclosing scope so that sibling TLetRec groups
             // that capture the same variable both see it as mutated (shared mutable closure).
@@ -1645,7 +1800,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     // returns, dispatch uses the OVERWRITTEN retAddr, causing infinite loops.
     // Closure-converting such functions gives them real stack frames per call.
     let nonTailCallsInBodies =
-        funs |> List.fold (fun acc f -> Set.union acc (nonTailCallAddrsTerm f.Body)) Set.empty
+        funs |> List.fold (fun acc f -> Set.union acc (sibNonTailCallAddrsWithin ctx f.Body funcNames)) Set.empty
     let recursivePromoted =
         funs |> List.fold (fun acc f ->
             if Set.contains f.Name allEscaping then acc  // already escaping
@@ -1666,8 +1821,8 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
     // Closure conversion achieves this by making it a proper closure.
     let nestedRefs =
         let sw = if traceCCTiming then Some(System.Diagnostics.Stopwatch.StartNew()) else None
-        let bodyRefs = funcAddrsInNestedFunBodies body
-        let funBodyRefs = funs |> List.fold (fun acc f -> Set.union acc (funcAddrsInNestedFunBodies f.Body)) Set.empty
+        let bodyRefs = sibNestedFunAddrsWithin ctx body funcNames
+        let funBodyRefs = funs |> List.fold (fun acc f -> Set.union acc (sibNestedFunAddrsWithin ctx f.Body funcNames)) Set.empty
         match sw with | Some s -> timeNested <- timeNested + s.ElapsedMilliseconds | None -> ()
         Set.intersect funcNames (Set.union bodyRefs funBodyRefs)
     let allEscaping =
@@ -1686,7 +1841,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             if not (Set.isEmpty promoted) then
                 let intraGroupRefs =
                     funs |> List.map (fun f ->
-                        (f.Name, Set.intersect (allFuncAddrsTerm f.Body) funcNames)) |> Map.ofList
+                        (f.Name, sibAllFuncAddrsWithin ctx f.Body funcNames)) |> Map.ofList
                 let mutable changed = true
                 while changed do
                     changed <- false
@@ -1817,20 +1972,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
         // body-defined variables haven't been set yet at closure creation time.
         // Boxing captures the box pointer (allocated before), and the body
         // stores into the box, making the value visible to the closure.
-        let bodyDefinedVars =
-            let rec collectSLet (t: C.Term) (acc: Set<C.Var>) : Set<C.Var> =
-                match t with
-                | C.TSeq(stmts, term) ->
-                    let acc' = stmts |> List.fold (fun a s -> match s with C.SLet(v, _) -> Set.add v a | _ -> a) acc
-                    collectSLet term acc'
-                | C.TSeqTerm(t1, t2) -> collectSLet t2 (collectSLet t1 acc)
-                | C.TIfTaggedBool(_, thn, els)
-                | C.TIfRawBool(_, thn, els) -> collectSLet els (collectSLet thn acc)
-                | C.TBlock b | C.TLoop b -> collectSLet b acc
-                | C.TLetRec(_, b) -> collectSLet b acc
-                | C.TTry(b, _, h) -> collectSLet h (collectSLet b acc)
-                | _ -> acc
-            collectSLet body Set.empty
+        let bodyDefinedVars = seqLetVarsTerm body
         let bodyDefinedCaptured = Set.intersect closureFreeVars bodyDefinedVars
         let needsBoxing =
             Set.union
@@ -1865,8 +2007,8 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
             let hasEscapingSiblingRef =
                 funs |> List.exists (fun f ->
                     let otherEscaping = Set.remove f.Name escapingNames
-                    let refs = allFuncAddrsTerm f.Body
-                    not (Set.isEmpty (Set.intersect refs otherEscaping)))
+                    let refs = sibAllFuncAddrsWithin ctx f.Body otherEscaping
+                    not (Set.isEmpty refs))
             if hasEscapingSiblingRef then
                 closureFuns |> List.map (fun f ->
                     (f.Name, gen.Fresh(Ident.name f.Name + "_closbox"))) |> Map.ofList
@@ -2053,8 +2195,9 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                         | C.EAllocBox e -> C.EAllocBox(rewriteFastExpr e)
                         | C.ELoadBox e -> C.ELoadBox(rewriteFastExpr e)
                         | _ -> e
+                    let fastTopExpr (e: C.Expr) : C.Expr = rewriteFastExpr (sibExpr funCtx e)
                     let rewriteFastStmt (s: C.Stmt) : C.Stmt =
-                        match s with
+                        match sibStmt funCtx s with
                         | C.SLet(v, e) -> C.SLet(v, rewriteFastExpr e)
                         | C.SSet(v, e) -> C.SSet(v, rewriteFastExpr e)
                         | C.SDo e -> C.SDo(rewriteFastExpr e)
@@ -2064,7 +2207,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                         | C.SStoreBox(b, v) -> C.SStoreBox(rewriteFastExpr b, rewriteFastExpr v)
                     let rec rewriteFastTerm (t: C.Term) : C.Term =
                         match t with
-                        | C.THalt e -> C.THalt(rewriteFastExpr e)
+                        | C.THalt e -> C.THalt(fastTopExpr e)
                         | C.TSeq(stmts, term) -> C.TSeq(stmts |> List.map rewriteFastStmt, rewriteFastTerm term)
                         | C.TSeqTerm _ ->
                             let parts = ResizeArray<C.Term>()
@@ -2083,20 +2226,19 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                             for i = rewritten.Count - 2 downto 0 do
                                 result <- C.TSeqTerm(rewritten.[i], result)
                             result
-                        | C.TIfTaggedBool(cond, thn, els) -> C.TIfTaggedBool(rewriteFastExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
-                        | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(rewriteFastExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
+                        | C.TIfTaggedBool(cond, thn, els) -> C.TIfTaggedBool(fastTopExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
+                        | C.TIfRawBool(cond, thn, els) -> C.TIfRawBool(fastTopExpr cond, rewriteFastTerm thn, rewriteFastTerm els)
                         | C.TBlock body -> C.TBlock(rewriteFastTerm body)
                         | C.TLoop body -> C.TLoop(rewriteFastTerm body)
-                        | C.TBreak(label, vs) -> C.TBreak(label, vs |> List.map rewriteFastExpr)
-                        | C.TContinue(label, vs) -> C.TContinue(label, vs |> List.map rewriteFastExpr)
-                        | C.TReturn vs -> C.TReturn(vs |> List.map rewriteFastExpr)
-                        | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map rewriteFastExpr)
+                        | C.TBreak(label, vs) -> C.TBreak(label, vs |> List.map fastTopExpr)
+                        | C.TContinue(label, vs) -> C.TContinue(label, vs |> List.map fastTopExpr)
+                        | C.TReturn vs -> C.TReturn(vs |> List.map fastTopExpr)
+                        | C.TThrow(tag, vs) -> C.TThrow(tag, vs |> List.map fastTopExpr)
                         | C.TLetRec(nestedFuns, nestedBody) ->
                             let selfRef = funCtx.Gen.Fresh(Ident.name f.Name + "_self")
                             let preReplaceMap = Map.add f.Name selfRef funCtx.ClosureVars
-                            let nestedFuns' = nestedFuns |> List.map (fun nf -> { nf with Body = preSibTerm funCtx preReplaceMap nf.Body })
-                            let nestedBody' = preSibTerm funCtx preReplaceMap nestedBody
-                            C.TSeq([C.SLet(selfRef, C.EVar envIdent)], convertLetRec funCtx nestedFuns' nestedBody')
+                            let nestedCtx = { funCtx with PendingSib = composeSib funCtx.PendingSib preReplaceMap }
+                            C.TSeq([C.SLet(selfRef, C.EVar envIdent)], convertLetRec nestedCtx nestedFuns nestedBody)
                         | C.TTry(body, exn, handler) -> C.TTry(rewriteFastTerm body, exn, rewriteFastTerm handler)
                     if simpleCacheable then
                         let cacheKey = struct (f.Name, captureList)
@@ -2155,7 +2297,7 @@ and private convertLetRecWithForced (forcedEscaping: Set<Ident>) (ctx: RewriteCt
                     rwClosure0
                     |> List.fold (fun acc f ->
                         let paramBound = Set.ofList f.Params
-                        let fv = Set.difference (shallowFreeVarsTerm f.Body) paramBound
+                        let fv = setMinus (shallowFreeVarsTerm f.Body) paramBound
                         Set.union acc (Set.intersect fv boxSymbolSet)
                     ) Set.empty
                     |> Set.filter (fun v -> not (List.contains v sharedCaptureList0))
@@ -2266,6 +2408,30 @@ let convert (m: C.Module) : C.Module =
     simpleEscapingSingletonCache.Clear()
     definedVarsTermCache.Clear()
     freeVarsTermCache.Clear()
+    allFuncAddrsTermCache.Clear()
+    escapingAddrsTermCache.Clear()
+    setTargetsTermCache.Clear()
+    mutatedVarsTermCache.Clear()
+    nestedFunAddrsTermCache.Clear()
+    nonTailCallsInTailCache.Clear()
+    nonTailCallsNotTailCache.Clear()
+    seqLetVarsTermCache.Clear()
+    funNameSetTargetsCache.Clear()
+    moduleFunNames <-
+        let names = System.Collections.Generic.HashSet<Ident>()
+        let work = System.Collections.Generic.Stack<C.Term>()
+        work.Push m.Main
+        while work.Count > 0 do
+            match work.Pop() with
+            | C.TSeq(_, t) | C.TBlock t | C.TLoop t -> work.Push t
+            | C.TSeqTerm(a, b) | C.TIfTaggedBool(_, a, b) | C.TIfRawBool(_, a, b) | C.TTry(a, _, b) -> work.Push a; work.Push b
+            | C.TLetRec(funs, body) ->
+                for f in funs do
+                    names.Add f.Name |> ignore
+                    work.Push f.Body
+                work.Push body
+            | C.THalt _ | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> ()
+        Set.ofSeq names
     // Which variables hold raw 64-bit bits that the installed language pack wants
     // tagged through a box (the box value slot is 32-bit). None without a pack hook.
     rawFloatVars <-
@@ -2291,6 +2457,7 @@ let convert (m: C.Module) : C.Module =
         SiblingClosureBoxSlots = Map.empty
         SiblingClosureBoxVars = Map.empty
         FunctionConvs = Map.empty
+        PendingSib = Map.empty
     }
     // Boxing fixpoint. A TLetRec deep in the term can force boxing of a variable
     // whose reads were already rewritten in an enclosing scope the incremental
@@ -2302,6 +2469,10 @@ let convert (m: C.Module) : C.Module =
     let rec runRound (preBoxed: Map<C.Var, C.Var>) (round: int) : C.Term * Map<C.Var, C.Var> =
         allBoxingsThisRound.Clear()
         let ctx = mkCtx preBoxed
+        rootBoxAccum <- ctx.BoxAccum
+        // A round that finds a new top-level box is followed by another (round >= 4 stops);
+        // the last rounds keep the full rewrite, in case convergence takes them.
+        earlyRound <- round < 3
         let main' = rewriteTerm ctx m.Main
         let late =
             [ for kv in ctx.BoxAccum do
@@ -2326,4 +2497,6 @@ let convert (m: C.Module) : C.Module =
         allBoxingsThisRound |> Seq.fold (fun acc (v, b) -> Map.add v b acc) finalBoxed
     validateNoStaleBoxedAccess validationBoxed main'
     allBoxingsThisRound.Clear()
+    rootBoxAccum <- null
+    funNameSetTargetsCache.Clear()
     { C.Module.Main = main' }

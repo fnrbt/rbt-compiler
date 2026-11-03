@@ -1800,6 +1800,13 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
                 let isRoot = callReturnRoot name
                 let changed = assign v isRoot
                 scan body || changed || argsChanged
+            // A 32-bit store into a heap node (a closure's capture slot, a box) puts a JS value
+            // in a slot the collector traces: the value is a reference by use. Without this a
+            // parameter whose only use is to be captured was no root, and the closure captured
+            // the copy from before a collection.
+            | HeapStore(W32, _, _, value, body) ->
+                let valueChanged = markAtomRoot value
+                scan body || valueChanged
             | Store(_, _, _, body)
             | HeapStore(_, _, _, _, body)
             | SetAllocPtr(_, body)
@@ -4811,9 +4818,8 @@ let private markCardBytes (b: RawCodeBuilder) (slot: Reg) (tmp: Reg) =
     markOne Context.CardShift Context.CardTableBase
     markOne Context.CardSummaryShift Context.CardSummaryBase
 
-/// Compilation of code that has its own memory (wasm) turns the barrier off; so does
-/// JS_GC_STORE_BARRIER=0 (measurement only: the heap is not correct without it).
-let mutable storeBarrierEnabled = System.Environment.GetEnvironmentVariable "JS_GC_STORE_BARRIER" <> "0"
+/// Compilation of code that has its own memory (wasm) turns the barrier off.
+let mutable storeBarrierEnabled = true
 
 let storeBarrierBytes (slot: Reg) (value: Reg) (tmp: Reg) : byte[] =
     if not storeBarrierEnabled then [||] else

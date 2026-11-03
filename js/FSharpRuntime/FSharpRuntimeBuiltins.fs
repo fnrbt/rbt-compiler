@@ -27,6 +27,32 @@ let private defineAll () =
     let protoBaseShapeId = int32 (Js.Object.Shape.registry.ProtoBaseShape.Id)
     let objectProtoOffset = Js.Runtime.Context.ContextOffsets.ObjectProtoAddr
 
+    // `xs.[i]` of a ResizeArray: what the JS runtime's arr_get_index does (a hole reads as
+    // undefined, a forwarded element is followed), in a group that allocates nothing, so a read is
+    // a plain call without a safepoint. An F# program reads its resize arrays in loops.
+    defineBuiltinsNoGc <@
+        let fsharp_resize_array_get_index (arr: int64) (index: int64) =
+            if index < 0L then 3L
+            else
+                let a = Arr.open_ (int32 arr)
+                let len = Arr.length a
+                if index < len then
+                    let mutable value = int32 (Arr.get a index)
+                    if value = 7 then
+                        value <- 3
+                    elif value &&& 7 = 0 && value <> 0 then
+                        let mutable absValue = toAbsolute value
+                        let mutable heapTag = load8i absValue
+                        while heapTag = 7L do
+                            value <- JsForwarding.forwarded (JsForwarding.header absValue)
+                            absValue <- toAbsolute value
+                            heapTag <- load8i absValue
+                    int64 value
+                else
+                    3L
+        fsharp_resize_array_get_index
+    @>
+
     // The number of collections so far: an address-keyed table goes stale when it changes.
     let gcCountAddr = Js.Runtime.Builtins.gcMinorCountAddr
     defineBuiltinsNoGc <@
@@ -351,6 +377,119 @@ let private defineAll () =
                     out <- out + 1L
                     src <- src + 1L
             Str.finish newStr
+    @>
+
+    // .NET's text for a double (F#'s `string x`, x.ToString(), x.ToString(InvariantCulture)),
+    // made from the JavaScript text of the same number (`text`): the digits are the same
+    // shortest round-trip ones, but .NET writes -0 as "-0" and uses the exponent form
+    // "d.dddE+XX" (sign always, at least two exponent digits) when the decimal exponent is
+    // below -4 or above 16 (0.0001 and 1e16 are fixed, 1E-05 and 1E+17 are not), where
+    // JavaScript writes "1e-7" below -6 and from 21. In between
+    // both write the same fixed-point text, which is returned as it is. Str.create can collect,
+    // so `text` is reopened after it; `value` is read before it.
+    define "fsharp_float_text_dotnet" <@ fun (text: Val) (value: Val) ->
+        let s0 = Str.open_ text
+        let len = Str.length s0
+        let neg = if len > 0L && Str.get s0 0L = 45L then 1L else 0L
+        let first = if len > neg then Str.get s0 neg else 0L
+        if first < 48L || first > 57L then
+            text
+        else
+            // Mantissa digits (the '.' skipped), the digits before the '.', the exponent after 'e'.
+            let mutable intDigits = 0L
+            let mutable seenDot = 0L
+            let mutable expStart = len
+            let mutable i = neg
+            while i < len do
+                let c = Str.get s0 i
+                if c = 46L then
+                    seenDot <- 1L
+                    i <- i + 1L
+                elif c = 101L then
+                    expStart <- i
+                    i <- len
+                else
+                    if seenDot = 0L then intDigits <- intDigits + 1L
+                    i <- i + 1L
+            let mutable expPart = 0L
+            if expStart < len then
+                let mutable j = expStart + 1L
+                let mutable expNeg = 0L
+                if Str.get s0 j = 45L then
+                    expNeg <- 1L
+                    j <- j + 1L
+                elif Str.get s0 j = 43L then
+                    j <- j + 1L
+                while j < len do
+                    expPart <- expPart * 10L + (Str.get s0 j - 48L)
+                    j <- j + 1L
+                if expNeg = 1L then expPart <- -expPart
+            // Leading zeros of the mantissa, and how many significant digits there are (trailing
+            // zeros dropped).
+            let mutable leading = 0L
+            let mutable sigDigits = 0L
+            let mutable lastNonZero = -1L
+            let mutable count = 0L
+            let mutable k = neg
+            while k < expStart do
+                let c = Str.get s0 k
+                if c <> 46L then
+                    if c = 48L && lastNonZero < 0L then leading <- leading + 1L
+                    else
+                        if c <> 48L then lastNonZero <- count
+                    count <- count + 1L
+                k <- k + 1L
+            if lastNonZero < 0L then
+                // Zero: .NET keeps the sign.
+                if neg = 0L && (value &&& 7) = 0 && value <> 0 && ((Num.bits (toAbsolute value) >>> 63) &&& 1L) = 1L then
+                    Str.literal "-0"
+                else
+                    text
+            else
+                sigDigits <- lastNonZero - leading + 1L
+                let e = intDigits - 1L - leading + expPart
+                if e >= -4L && e < 17L then
+                    text
+                else
+                    let absE = if e < 0L then -e else e
+                    let mutable expDigits = 0L
+                    let mutable t = absE
+                    while t > 0L do
+                        expDigits <- expDigits + 1L
+                        t <- t / 10L
+                    if expDigits < 2L then expDigits <- 2L
+                    let outLen = neg + 1L + (if sigDigits > 1L then sigDigits else 0L) + 2L + expDigits
+                    let out = Str.create outLen
+                    let s = Str.open_ text
+                    let mutable o = 0L
+                    if neg = 1L then
+                        Str.set out 0L 45L
+                        o <- 1L
+                    // The significant digits, a '.' after the first.
+                    let mutable written = 0L
+                    let mutable idx = 0L
+                    let mutable q = neg
+                    while q < expStart && written < sigDigits do
+                        let c = Str.get s q
+                        if c <> 46L then
+                            if idx >= leading then
+                                Str.set out o c
+                                o <- o + 1L
+                                written <- written + 1L
+                                if written = 1L && sigDigits > 1L then
+                                    Str.set out o 46L
+                                    o <- o + 1L
+                            idx <- idx + 1L
+                        q <- q + 1L
+                    Str.set out o 69L
+                    Str.set out (o + 1L) (if e < 0L then 45L else 43L)
+                    let mutable p = o + 1L + expDigits
+                    let mutable n = absE
+                    while p > o + 1L do
+                        Str.set out p (n % 10L + 48L)
+                        n <- n / 10L
+                        p <- p - 1L
+                    Str.finish out
     @>
 
     define "fsharp_int64_to_string" <@ fun (num: int64) ->
@@ -1440,7 +1579,6 @@ let private registerAliases () =
     registerAlias "fsharp_string_split_parts" "method_str_split"
     registerAlias "fsharp_string_split_parts_remove_empty" "method_str_split_remove_empty"
     registerAlias "fsharp_resize_array_len_smi" "arr_len_smi"
-    registerAlias "fsharp_resize_array_get_index" "arr_get_index"
     registerAlias "fsharp_resize_array_set" "arr_set"
     registerAlias "fsharp_resize_array_push" "method_arr_push"
     registerAlias "fsharp_array_backed_pop" "method_arr_pop"
