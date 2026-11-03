@@ -771,7 +771,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                 | LLetPrim(var, LinearBuiltinName "fsharp_resize_array_new", [], body) ->
                     clearLinearPrimCse cse
                     let vreg = bindVar ctx var
-                    frames.Add(fun b -> Low.LetPrim(vreg, Low.javaScriptLowBuiltin "arr_alloc_empty_capacity", [Low.Lit (smi 4L)], b))
+                    // An empty array is the inline allocation of the array literal `[]` (room for
+                    // four elements), not a runtime call per ResizeArray.
+                    frames.Add(fun b -> Low.LetJsNewArray(vreg, [], b))
                     cur <- body
                 | LLetPrim(var, LinearBuiltinName name, args, body) when Low.isHeapRecordConstructorName name ->
                     clearLinearPrimCse cse
