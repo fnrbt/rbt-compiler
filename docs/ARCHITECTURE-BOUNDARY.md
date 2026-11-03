@@ -104,6 +104,120 @@ are two encodings of one thing, with separate allocators and scan cases. The aud
    `Regex` leaves Cascade.fs and Paint.fs for small hand-written parsers: code in the VM does not call a regex engine.
    If it ever must, the JS backtracking engine becomes a neutral runtime piece. Adblock and image code stay in .NET
    and keep .NET `Regex`.
-5. Move DOM, style and layout behind the switch.
+5. Move DOM, style and layout behind the switch. Plan below; no code before the engine split (`fcs-renderer-split`,
+   PaintHost) is on master.
 
 Risk taken on knowingly: a JIT or collector bug takes rendering down with the page. A process per tab contains it.
+
+## Plan for item 5: the engine in the VM
+
+The target is the document world of `experiments/fcs-renderer/DOCUMENT-WORLD-DESIGN.md` and the one-object DOM node of
+`SHARED-HEAP-DOM.md`. This section is the route there, in steps that each ship behind `--engine=vm` while the .NET build
+of `engine/` stays the default and the oracle.
+
+### The seam
+
+The app hosts a *world*: one VM heap (JS runtime, engine code, the document's DOM, style, layout and paint state) and one
+entry point the host calls per frame, `tick`. Today the frame loop on the UI thread flushes the DOM command ring, calls
+`layoutRootOptimized` and `Paint.paint` in .NET, and translates the `DrawOp` list to Rbt.Renderer commands
+(`RendererBackend`). With `--engine=vm` the same loop calls `tick` instead, and only this crosses:
+
+| In (host to VM) | Out (VM to host) |
+|---|---|
+| input events, through a ring (records of plain integers) | the display list: one flat byte buffer per frame |
+| response bytes, font tables, decoded images: buffer chains by handle | requests: fetch, image decode, font load, timer |
+| viewport size, scale, scroll, the clock | page state: title, URL, cursor, scroll extents |
+| answers to PaintHost queries (metrics, shaping, image sizes) | PaintHost queries, as calls out of the VM |
+
+- The display list is serialized in the VM by F# code that both builds compile (tagged records, a string table, image
+  handles), into a raw byte block the collector never scans. The host decodes it into Rbt.Renderer commands. No VM
+  reference leaves the VM: the host holds integers and handles only.
+- PaintHost is the existing seam (`engine/PaintHost.fs`). In the VM its functions are host builtins. They do not call
+  back into the VM, and what they return (glyph positions, metrics) is copied into checked allocations, or returned as a
+  handle to a host buffer that the VM reads.
+- The DOM bridge. Today the DOM is .NET's `MutableDom`; JS sees thin-DOM wrappers by handle and posts mutations
+  through the command ring; layout queries (`getBoundingClientRect`, computed style) are answered from .NET. With the DOM
+  in the VM, the handles, the ring and the layout context go away: a node is one heap object that F# reads by hidden
+  slots and JS through its prototypes. The thin DOM runtime (QuoteLang) is retargeted from ring commands to direct
+  calls into the VM-compiled DOM, and layout queries become calls to layout.
+
+### Order
+
+DOM, style and layout move together. The steps are cut by page lifecycle, not by engine layer, so no step makes data cross
+the boundary per node.
+
+1. **Snapshot and build step.** The FCS layout compiler runs at build time and the engine's compiled code joins the
+   runtime snapshot (below). Nothing user-visible yet; it is required before any of the steps below can ship.
+2. **Static documents.** For a page without scripts (or with scripts off), `tick` parses the HTML and CSS from the
+   response bytes, cascades, lays out, paints and emits the display list, in the VM. Images and fonts come through
+   PaintHost. Shippable as `--engine=vm` for script-free rendering. Pages with scripts fall back to the .NET engine and
+   the log says so.
+3. **Interaction without JS.** Input through the ring: scroll, hover, focus, selection, links. Incremental relayout and
+   hit testing in the VM.
+4. **JS in the same world.** The DOM nodes become the shared objects (`SHARED-HEAP-DOM.md`): the thin DOM runtime calls
+   the VM DOM directly, and the command ring and the handle table are removed for VM pages. Pages with scripts run
+   under `--engine=vm`. This is the large step and is gated hardest.
+5. **The document driver in the VM.** Parser, tasks, microtasks, timers and the fetch and input rings are driven by
+   compiled code (`documentTick`); the host loop only pumps rings and rasterizes.
+6. **Cutover.** `--engine=vm` becomes the default; the .NET engine remains in the test build as the oracle, then leaves
+   the app.
+
+### The oracle
+
+- Both engines run on the same input: the same response bytes from a recorded resource cache (no network), the same
+  viewport, fonts and clock. From step 4 on, JS runs deterministically (fixed clock, seeded `Math.random`, timers in
+  virtual time).
+- Both serialize their display list with the same F# serializer. Both are canonicalized (floats rounded to 1/64 px) and
+  diffed per op, with a readable report (`--engine-diff <url>`).
+- Gates:
+  - **Sim suite:** each sim test also produces a VM display list, which must equal the .NET one (zero diffs).
+  - **Real pages:** a recorded corpus of Wikipedia, MDN, BBC, GitHub, react.dev, lobste.rs and the Python docs, plus
+    the pages of each rendering batch. The diff count per page is tracked against an allowlist that may only shrink.
+    A step ships when its pages have no unexplained diff.
+  - **FCS sweep:** stays at 0 WRONG.
+  - **GC gates:** the stress, trap and small-heap gates get a `--engine=vm` leg.
+
+### Snapshot
+
+The engine runs from compiled code in the runtime snapshot, as the JS runtime and the browser installers do since
+`snapshot-at-build`. FCS never runs at start-up.
+
+- The app build gets a second step after `RuntimeSnapshot`: `FSharpLayoutCompiler --into-snapshot <app output dir>`.
+  It installs the F# pack beside the JS pack, compiles the engine corpus (`engine/Engine.fsproj`), and writes one
+  snapshot: one heap, one image. That snapshot holds the code, the engine's image (UA stylesheet, interned names,
+  prototypes) and the browser installers.
+- Its key is the app directory's assemblies, as now, plus the FCS compiler's own assemblies. The key function takes the
+  directory instead of `AppContext.BaseDirectory`, because the writer is a different executable.
+- Missing or stale: `--engine=vm` falls back to the .NET engine and warns, rather than compiling at start-up.
+- The FCS layout compiler gets its own build step for its harness runs, the same mechanism.
+- To measure first: the build step's time (FCS type check of the corpus plus the backend), the snapshot's size and load
+  time.
+
+### Performance
+
+Measured on both engines, on the page corpus and the sim suite, before each step ships and tracked in this file:
+
+- first launch to first page frame, headed, from a fresh build (`firstframe.sh` from the snapshot work: Wikipedia
+  5.6 s on the .NET engine today);
+- relayout time: a resize, a scroll that changes layout, and a JS style change (from step 4 on);
+- time per frame when nothing is dirty, and GC pauses during relayout;
+- heap after load.
+
+Cutover target: the VM engine at no more than 1.25 times the .NET engine on first frame and relayout. Roadmap item 2
+(FCS text throughput) is a prerequisite: text is most of a real page.
+
+### Risks
+
+- **GC rooting at the hand-off.** The collector moves everything. The host keeps no VM reference across a call: handles
+  and integers only, with `Roots.withRoots` where a value must be held. PaintHost builtins are registered as no-collection
+  and copy their results in through checked allocations. The display list goes out as unscanned bytes. The GC gates'
+  `--engine=vm` legs and trap mode check this.
+- **Thread model.** A world is used from one thread. The JIT context and the heap are not thread-safe. Layout and JS
+  already share the UI thread today, so nothing is lost. Image decoding and font loading stay on .NET threads and hand
+  over handles only, so nothing calls into the VM from another thread. A process per tab later isolates worlds.
+- **Memory.** DOM, style and layout boxes move onto the VM heap, so the old space grows with the page. Item 1's open
+  measurements (promotion cost per MiB, full collections of a large old space) are taken with real pages before step 4.
+  Oracle runs hold both engines and are test-only. The snapshot grows by the engine's code, and its load time is measured
+  (step 1).
+- **Typed front-end coverage.** An engine change that FCS cannot compile blocks the VM build. That is the existing rule
+  (a change to `engine/` must compile on the typed front-end), enforced by the sweep.
