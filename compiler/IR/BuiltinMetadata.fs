@@ -816,12 +816,6 @@ let fSharpCharPredicateBuiltinName =
 let isFSharpCharPredicateName (name: string) =
     tryFSharpCharPredicateBuiltinName name |> Option.isSome
 
-let tryFSharpStringCaseConversionBuiltinName =
-    function
-    | "fsharp_string_to_lower" -> Some StringToLower
-    | "fsharp_string_to_upper" -> Some StringToUpper
-    | _ -> None
-
 let tryJavaScriptStringCaseConversionBuiltinName =
     function
     | "method_str_toLowerCase" -> Some StringToLower

@@ -1524,7 +1524,7 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(b)
         | HL.Break(_, vs) | HL.Return vs ->
             for v in vs do work.Push(v)
-        | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
+        | HL.Op(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
         | HL.Load(_, p) ->
             work.Push(p)
@@ -1584,7 +1584,7 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(b)
         | HL.Break(_, vs) | HL.Return vs ->
             for v in vs do work.Push(v)
-        | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
+        | HL.Op(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
         | HL.Load(_, p) ->
             work.Push(p)
