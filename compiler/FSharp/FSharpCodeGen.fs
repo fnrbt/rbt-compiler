@@ -2519,7 +2519,7 @@ let private tryStringLitPredicateFlavor name =
         None
 
 let private returnsScalarBool name =
-    BuiltinMetadata.isFSharpCharPredicateName name || isFSharpStringPredicateBuiltinName name
+    Js.FSharpBackend.BuiltinNames.isFSharpCharPredicateName name || isFSharpStringPredicateBuiltinName name
 
 let private inlineBuiltin name : InlineBuiltin =
     { Name = name
