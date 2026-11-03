@@ -75,6 +75,9 @@ let templateContent (_nodeId: int64) : int64 = failwith "QuoteLang marker"
 let containsNode (_nodeId: int64) (_otherId: int64) : int64 = failwith "QuoteLang marker"
 /// isConnected (1/0).
 let isConnected (_nodeId: int64) : int64 = failwith "QuoteLang marker"
+/// <img> load state: (status <<< 40) ||| (naturalWidth <<< 20) ||| naturalHeight;
+/// status 0 = no src, 1 = loading, 2 = loaded, 3 = broken.
+let imageState (_nodeId: int64) : int64 = failwith "QuoteLang marker"
 /// hasAttribute (1/0); consumes the name chain.
 let hasAttribute (_nodeId: int64) (_nameChain: int64) : int64 = failwith "QuoteLang marker"
 /// Registry id -> HandleTable handle (0 = unknown id). Reverse of handleToId.
