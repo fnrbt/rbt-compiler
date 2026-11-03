@@ -225,107 +225,6 @@ let private defineAll () =
             Str.finish result
     @>
 
-    // ToLowerInvariant / ToUpperInvariant, ASCII range (what the JS builtin these names used
-    // to alias does). A string with nothing to convert is returned as it is - no allocation, as
-    // in .NET - which is the common case for tag and attribute names; the HTML tokenizer also
-    // lowers its whole input per raw-text element, so the loops take four code units per step:
-    // for 16-bit lanes below 0x80, bit 7 of (x + 63) says x >= 'A' and bit 7 of (x + 37) says
-    // x > 'Z' (31 and 5 for 'a'..'z'); the case bit is bit 5. Str.create can collect, so the
-    // source is reopened after it.
-    define "fsharp_string_to_lower" <@ fun (str: Val) ->
-        let s0 = Str.open_ str
-        let len = Str.length s0
-        // Is there anything to convert? Four code units per step where all four are ASCII.
-        let mutable first = 0L
-        let mutable found = 0L
-        while found = 0L && first + 4L <= len do
-            let w = load64i (s0 + 4L + first * 2L)
-            if (w &&& 0xFF80FF80FF80FF80L) = 0L then
-                if ((w + 0x003F003F003F003FL) &&& ~~~(w + 0x0025002500250025L) &&& 0x0080008000800080L) <> 0L then found <- 1L
-                else first <- first + 4L
-            else
-                let mutable k = 0L
-                while found = 0L && k < 4L do
-                    let ch = Str.get s0 (first + k)
-                    if ch >= 65L && ch <= 90L then found <- 1L
-                    k <- k + 1L
-                if found = 0L then first <- first + 4L
-        while found = 0L && first < len do
-            let ch = Str.get s0 first
-            if ch >= 65L && ch <= 90L then found <- 1L
-            else first <- first + 1L
-        if found = 0L then
-            str
-        else
-            let newStr = Str.create len
-            let s = Str.open_ str
-            let mutable i = 0L
-            while i + 4L <= len do
-                let w = load64i (s + 4L + i * 2L)
-                if (w &&& 0xFF80FF80FF80FF80L) = 0L then
-                    let m = (w + 0x003F003F003F003FL) &&& ~~~(w + 0x0025002500250025L) &&& 0x0080008000800080L
-                    store64i (newStr + 4L + i * 2L) (w ||| (m >>> 2)) |> ignore
-                else
-                    let mutable k = 0L
-                    while k < 4L do
-                        let ch = Str.get s (i + k)
-                        Str.set newStr (i + k) (if ch >= 65L && ch <= 90L then ch + 32L else ch)
-                        k <- k + 1L
-                i <- i + 4L
-            while i < len do
-                let ch = Str.get s i
-                Str.set newStr i (if ch >= 65L && ch <= 90L then ch + 32L else ch)
-                i <- i + 1L
-            Str.finish newStr
-    @>
-
-    define "fsharp_string_to_upper" <@ fun (str: Val) ->
-        let s0 = Str.open_ str
-        let len = Str.length s0
-        // Is there anything to convert? Four code units per step where all four are ASCII.
-        let mutable first = 0L
-        let mutable found = 0L
-        while found = 0L && first + 4L <= len do
-            let w = load64i (s0 + 4L + first * 2L)
-            if (w &&& 0xFF80FF80FF80FF80L) = 0L then
-                if ((w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L) <> 0L then found <- 1L
-                else first <- first + 4L
-            else
-                let mutable k = 0L
-                while found = 0L && k < 4L do
-                    let ch = Str.get s0 (first + k)
-                    if ch >= 97L && ch <= 122L then found <- 1L
-                    k <- k + 1L
-                if found = 0L then first <- first + 4L
-        while found = 0L && first < len do
-            let ch = Str.get s0 first
-            if ch >= 97L && ch <= 122L then found <- 1L
-            else first <- first + 1L
-        if found = 0L then
-            str
-        else
-            let newStr = Str.create len
-            let s = Str.open_ str
-            let mutable i = 0L
-            while i + 4L <= len do
-                let w = load64i (s + 4L + i * 2L)
-                if (w &&& 0xFF80FF80FF80FF80L) = 0L then
-                    let m = (w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L
-                    store64i (newStr + 4L + i * 2L) (w &&& ~~~(m >>> 2)) |> ignore
-                else
-                    let mutable k = 0L
-                    while k < 4L do
-                        let ch = Str.get s (i + k)
-                        Str.set newStr (i + k) (if ch >= 97L && ch <= 122L then ch - 32L else ch)
-                        k <- k + 1L
-                i <- i + 4L
-            while i < len do
-                let ch = Str.get s i
-                Str.set newStr i (if ch >= 97L && ch <= 122L then ch - 32L else ch)
-                i <- i + 1L
-            Str.finish newStr
-    @>
-
     // String.Replace(old, new): EVERY non-overlapping occurrence, left to right (the JS
     // `replace` this name used to alias replaces the first only). An empty `old` would throw in
     // .NET; the front-end passes strings only, and an empty one returns the string unchanged.
@@ -898,7 +797,7 @@ let private defineAll () =
                 let mutable neg = 0L
                 while i < len do
                     let ws = Str.get s i
-                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then
+                    if ws = 32L || (ws >= 9L && ws <= 13L) then
                         i <- i + 1L
                     else
                         i <- i + len + 1L
@@ -920,7 +819,7 @@ let private defineAll () =
                         let mutable ti = i + 3L
                         while ti < len do
                             let tc = Str.get s ti
-                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                            if tc = 32L || (tc >= 9L && tc <= 13L) then ti <- ti + 1L
                             else textOk <- 0L; ti <- len
                         if textOk = 1L then isNaNText <- 1L
                     let mutable isInf = 0L
@@ -938,7 +837,7 @@ let private defineAll () =
                         let mutable ti = i + 8L
                         while ti < len do
                             let tc = Str.get s ti
-                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                            if tc = 32L || (tc >= 9L && tc <= 13L) then ti <- ti + 1L
                             else infOk <- 0L; ti <- len
                         if infOk = 1L then isInf <- 1L
                     if isNaNText = 1L then
@@ -990,7 +889,7 @@ let private defineAll () =
                             let mutable ti = actualEnd
                             while ti < len do
                                 let tc = Str.get s ti
-                                if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                                if tc = 32L || (tc >= 9L && tc <= 13L) then ti <- ti + 1L
                                 else trailOk <- 0L; ti <- len
                         if hasDigit = 1L && trailOk = 1L && (hasE = 0L || eDigits > 0L) then
                             let mutable bits = FloatI.fromInt whole
@@ -1038,7 +937,7 @@ let private defineAll () =
                 let mutable ok = 1L
                 while i < len do
                     let ws = Str.get s i
-                    if ws = 32L || ws = 9L || ws = 10L || ws = 13L then
+                    if ws = 32L || (ws >= 9L && ws <= 13L) then
                         i <- i + 1L
                     else
                         i <- i + len + 1L
@@ -1057,7 +956,7 @@ let private defineAll () =
                         let mutable ti = i + 3L
                         while ti < len do
                             let tc = Str.get s ti
-                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                            if tc = 32L || (tc >= 9L && tc <= 13L) then ti <- ti + 1L
                             else textOk <- 0L; ti <- len
                         if textOk = 1L then isNaNText <- 1L
                     let mutable isInf = 0L
@@ -1075,7 +974,7 @@ let private defineAll () =
                         let mutable ti = i + 8L
                         while ti < len do
                             let tc = Str.get s ti
-                            if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                            if tc = 32L || (tc >= 9L && tc <= 13L) then ti <- ti + 1L
                             else infOk <- 0L; ti <- len
                         if infOk = 1L then isInf <- 1L
                     if isNaNText = 1L || isInf = 1L then
@@ -1112,7 +1011,7 @@ let private defineAll () =
                             let mutable ti = actualEnd
                             while ti < len do
                                 let tc = Str.get s ti
-                                if tc = 32L || tc = 9L || tc = 10L || tc = 13L then ti <- ti + 1L
+                                if tc = 32L || (tc >= 9L && tc <= 13L) then ti <- ti + 1L
                                 else trailOk <- 0L; ti <- len
                         if hasDigit = 1L && trailOk = 1L && (hasE = 0L || eDigits > 0L) then 1L else 0L
             else
@@ -1497,7 +1396,26 @@ let private defineAll () =
         let fsharp_ucd_simple_titlecase (codePoint: int64) =
             fsharp_ucd_binary_search (fsharp_ucd_find_table 1280595011L hint1280595011) codePoint
 
-        fsharp_ucd_simple_titlecase
+        // Char.ToUpperInvariant / ToLowerInvariant / IsWhiteSpace for one char, as the string
+        // functions of the .NET text group below compute them (see there for the exceptions).
+        // Here so that a call per character needs no root frame.
+        let fsharp_char_to_upper_dotnet (codePoint: int64) =
+            if codePoint < 0x80L then
+                if codePoint >= 97L && codePoint <= 122L then codePoint - 32L else codePoint
+            elif codePoint = 0x130L || codePoint = 0x131L then codePoint
+            elif codePoint = 0xA7CFL || codePoint = 0xA7D3L || codePoint = 0xA7D5L then codePoint - 1L
+            elif codePoint >= 0x16EBBL && codePoint <= 0x16ED3L then codePoint - 0x1BL
+            else fsharp_ucd_simple_uppercase codePoint
+
+        let fsharp_char_to_lower_dotnet (codePoint: int64) =
+            if codePoint < 0x80L then
+                if codePoint >= 65L && codePoint <= 90L then codePoint + 32L else codePoint
+            elif codePoint = 0x130L || codePoint = 0x131L then codePoint
+            elif codePoint = 0xA7CEL || codePoint = 0xA7D2L || codePoint = 0xA7D4L then codePoint + 1L
+            elif codePoint >= 0x16EA0L && codePoint <= 0x16EB8L then codePoint + 0x1BL
+            else fsharp_ucd_simple_lowercase codePoint
+
+        fsharp_char_to_lower_dotnet
     @>
 
     // These allocate the result array.
@@ -1569,13 +1487,243 @@ let private defineAll () =
         fsharp_ucd_compatibility_decomposition
     @>
 
+    // .NET's character and string functions over all of Unicode (Char.IsUpper / IsWhiteSpace /
+    // ToUpperInvariant ..., String.ToUpper / ToLower / Trim), from the UCD tables. Checked
+    // against .NET over every code point: the general category agrees everywhere in the BMP, and
+    // so the Char predicates follow from it. The case mappings differ in two ways, handled here:
+    // .NET's invariant casing leaves U+0130 and U+0131 alone, and the UCD file this runtime reads
+    // has no case mapping for letters .NET 10 maps (Unicode 16: U+A7CE/A7CF, A7D2/A7D3,
+    // A7D4/A7D5; Unicode 17: U+16EA0..16EB8 / U+16EBB..16ED3). The `unicode` sweep rows compare
+    // every BMP code point (and the astral letters) with .NET again.
+    //
+    // The char functions allocate nothing; they are in this allocating group with the string
+    // functions so that those can call them (a group's functions call each other directly).
+    defineBuiltins <@
+        let fsharp_dotnet_ucd_table (tagValue: int64) (hint: int64) =
+            let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
+            if int64 (load32i (ucdBase + 8L + hint * 12L)) = tagValue then
+                int64 (load32i (ucdBase + 12L + hint * 12L))
+            else
+            let tableCount = load8i (ucdBase + 7L)
+            let mutable i = 0L
+            let mutable found = 0L
+            while i < tableCount do
+                let dirOff = 8L + i * 12L
+                if int64 (load32i (ucdBase + dirOff)) = tagValue then
+                    found <- int64 (load32i (ucdBase + dirOff + 4L))
+                    i <- tableCount
+                i <- i + 1L
+            found
+
+        // The UCD general category (Lu = 0, Ll = 1, ... Zs = 22, Zl = 23, Zp = 24, Cc = 25 ...).
+        let fsharp_dotnet_category (codePoint: int64) =
+            let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
+            let tableOff = fsharp_dotnet_ucd_table 1163022147L hint1163022147
+            let blockShift = load8i (ucdBase + tableOff)
+            let stage1Len = load16i (ucdBase + tableOff + 1L)
+            let defaultBlk = load16i (ucdBase + tableOff + 8L)
+            let stage1Off = tableOff + 10L
+            let stage2Off = stage1Off + stage1Len * 2L
+            let s1idx = codePoint >>> (int32 blockShift)
+            let blockIdx =
+                if s1idx < stage1Len then load16i (ucdBase + stage1Off + s1idx * 2L)
+                else defaultBlk
+            let idx = blockIdx + (codePoint &&& ((1L <<< (int32 blockShift)) - 1L))
+            signExtend32 (int64 (load32i (ucdBase + stage2Off + idx * 4L))) &&& 0x1FL
+
+        let fsharp_dotnet_ucd_mapping (tableOff: int64) (codePoint: int64) =
+            let ucdBase = load64i (contextBase() + ContextOffsets.UcdBaseAddr)
+            let count = int64 (load32i (ucdBase + tableOff))
+            let entriesOff = tableOff + 4L
+            let mutable lo = 0L
+            let mutable hi = count - 1L
+            let mutable result = codePoint
+            while lo <= hi do
+                let mid = lo + (hi - lo) / 2L
+                let entryOff = entriesOff + mid * 8L
+                let midCp = signExtend32 (int64 (load32i (ucdBase + entryOff)))
+                if midCp = codePoint then
+                    result <- signExtend32 (int64 (load32i (ucdBase + entryOff + 4L)))
+                    lo <- hi + 1L
+                elif midCp < codePoint then
+                    lo <- mid + 1L
+                else
+                    hi <- mid - 1L
+            result
+
+        // Char.ToUpperInvariant of a code point (a BMP char, or the scalar of a surrogate pair).
+        let fsharp_dotnet_to_upper (codePoint: int64) =
+            if codePoint < 0x80L then
+                if codePoint >= 97L && codePoint <= 122L then codePoint - 32L else codePoint
+            elif codePoint = 0x130L || codePoint = 0x131L then codePoint
+            elif codePoint = 0xA7CFL || codePoint = 0xA7D3L || codePoint = 0xA7D5L then codePoint - 1L
+            elif codePoint >= 0x16EBBL && codePoint <= 0x16ED3L then codePoint - 0x1BL
+            else fsharp_dotnet_ucd_mapping (fsharp_dotnet_ucd_table 1380996419L hint1380996419) codePoint
+
+        // Char.ToLowerInvariant of a code point.
+        let fsharp_dotnet_to_lower (codePoint: int64) =
+            if codePoint < 0x80L then
+                if codePoint >= 65L && codePoint <= 90L then codePoint + 32L else codePoint
+            elif codePoint = 0x130L || codePoint = 0x131L then codePoint
+            elif codePoint = 0xA7CEL || codePoint = 0xA7D2L || codePoint = 0xA7D4L then codePoint + 1L
+            elif codePoint >= 0x16EA0L && codePoint <= 0x16EB8L then codePoint + 0x1BL
+            else fsharp_dotnet_ucd_mapping (fsharp_dotnet_ucd_table 1381452867L hint1381452867) codePoint
+
+        // Char.IsWhiteSpace: the separators (Zs, Zl, Zp), U+0009..U+000D and U+0085.
+        let fsharp_dotnet_is_white_space (codePoint: int64) =
+            if codePoint < 0x80L then
+                if codePoint = 32L || (codePoint >= 9L && codePoint <= 13L) then 1L else 0L
+            elif codePoint = 0x85L then 1L
+            else
+                let category = fsharp_dotnet_category codePoint
+                if category >= 22L && category <= 24L then 1L else 0L
+
+        // The mapping of one code point for fsharp_dotnet_string_case: 0 lower, 1 upper, 2 the
+        // fold of .NET's ordinal ignore-case comparison, which is the upper mapping except where
+        // .NET's ordinal casing table has none: U+017F (long s; String.Equals("\u017F", "S",
+        // OrdinalIgnoreCase) is false) and the Unicode 17 letters U+16EBB..16ED3.
+        let fsharp_dotnet_case_of (mode: int64) (codePoint: int64) =
+            if mode = 0L then fsharp_dotnet_to_lower codePoint
+            elif mode = 2L && (codePoint = 0x17FL || (codePoint >= 0x16EBBL && codePoint <= 0x16ED3L)) then codePoint
+            else fsharp_dotnet_to_upper codePoint
+
+        // String.ToLowerInvariant (mode 0) / ToUpperInvariant (1) / the ordinal ignore-case fold
+        // (2): every code unit mapped, a surrogate pair as its scalar; the length does not change
+        // (no simple mapping leaves its plane). A string with nothing to change is returned as it
+        // is - no allocation, as in .NET - which is the common case for tag and attribute names.
+        // The HTML tokenizer lowers its whole input per raw-text element, so where four code
+        // units in a row are ASCII they are handled in one step: for 16-bit lanes below 0x80, bit
+        // 7 of (x + 63) says x >= 'A' and bit 7 of (x + 37) says x > 'Z' (31 and 5 for 'a'..'z');
+        // the case bit is bit 5. Everything else goes through fsharp_dotnet_case_of. Str.create
+        // can collect, so the source is reopened after it.
+        let fsharp_dotnet_string_case (str: Val) (mode: int64) =
+            let s0 = Str.open_ str
+            let len = Str.length s0
+            // Is there anything to change? Runs of four ASCII units in a tight loop (the constants
+            // are literals, so each mode has its own loop), anything else one unit or pair at a time.
+            let mutable found = 0L
+            let mutable i = 0L
+            while found = 0L && i < len do
+                let mutable run = 1L
+                if mode = 0L then
+                    while run = 1L && i + 4L <= len do
+                        let w = load64i (s0 + 4L + i * 2L)
+                        if (w &&& 0xFF80FF80FF80FF80L) <> 0L then run <- 0L
+                        elif ((w + 0x003F003F003F003FL) &&& ~~~(w + 0x0025002500250025L) &&& 0x0080008000800080L) <> 0L then
+                            found <- 1L
+                            run <- 0L
+                        else i <- i + 4L
+                else
+                    while run = 1L && i + 4L <= len do
+                        let w = load64i (s0 + 4L + i * 2L)
+                        if (w &&& 0xFF80FF80FF80FF80L) <> 0L then run <- 0L
+                        elif ((w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L) <> 0L then
+                            found <- 1L
+                            run <- 0L
+                        else i <- i + 4L
+                if found = 0L && i < len then
+                    let ch = Str.get s0 i
+                    if ch < 0x80L then
+                        if mode = 0L then
+                            if ch >= 65L && ch <= 90L then found <- 1L
+                        elif ch >= 97L && ch <= 122L then found <- 1L
+                        i <- i + 1L
+                    elif ch >= 0xD800L && ch <= 0xDBFFL && i + 1L < len && Str.get s0 (i + 1L) >= 0xDC00L && Str.get s0 (i + 1L) <= 0xDFFFL then
+                        let scalar = 0x10000L + ((ch - 0xD800L) <<< 10) + (Str.get s0 (i + 1L) - 0xDC00L)
+                        if fsharp_dotnet_case_of mode scalar <> scalar then found <- 1L
+                        i <- i + 2L
+                    else
+                        if fsharp_dotnet_case_of mode ch <> ch then found <- 1L
+                        i <- i + 1L
+            if found = 0L then
+                str
+            else
+                let out = Str.create len
+                let s = Str.open_ str
+                let mutable j = 0L
+                while j < len do
+                    let mutable run = 1L
+                    if mode = 0L then
+                        while run = 1L && j + 4L <= len do
+                            let w = load64i (s + 4L + j * 2L)
+                            if (w &&& 0xFF80FF80FF80FF80L) <> 0L then run <- 0L
+                            else
+                                let m = (w + 0x003F003F003F003FL) &&& ~~~(w + 0x0025002500250025L) &&& 0x0080008000800080L
+                                store64i (out + 4L + j * 2L) (w ||| (m >>> 2)) |> ignore
+                                j <- j + 4L
+                    else
+                        while run = 1L && j + 4L <= len do
+                            let w = load64i (s + 4L + j * 2L)
+                            if (w &&& 0xFF80FF80FF80FF80L) <> 0L then run <- 0L
+                            else
+                                let m = (w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L
+                                store64i (out + 4L + j * 2L) (w &&& ~~~(m >>> 2)) |> ignore
+                                j <- j + 4L
+                    if j < len then
+                        let ch = Str.get s j
+                        if ch < 0x80L then
+                            if mode = 0L then Str.set out j (if ch >= 65L && ch <= 90L then ch + 32L else ch)
+                            else Str.set out j (if ch >= 97L && ch <= 122L then ch - 32L else ch)
+                            j <- j + 1L
+                        elif ch >= 0xD800L && ch <= 0xDBFFL && j + 1L < len && Str.get s (j + 1L) >= 0xDC00L && Str.get s (j + 1L) <= 0xDFFFL then
+                            let scalar = 0x10000L + ((ch - 0xD800L) <<< 10) + (Str.get s (j + 1L) - 0xDC00L)
+                            let m = fsharp_dotnet_case_of mode scalar
+                            if m >= 0x10000L then
+                                Str.set out j (0xD800L + ((m - 0x10000L) >>> 10))
+                                Str.set out (j + 1L) (0xDC00L + ((m - 0x10000L) &&& 0x3FFL))
+                            else
+                                Str.set out j ch
+                                Str.set out (j + 1L) (Str.get s (j + 1L))
+                            j <- j + 2L
+                        else
+                            let m = fsharp_dotnet_case_of mode ch
+                            Str.set out j (if m <= 0xFFFFL then m else ch)
+                            j <- j + 1L
+                Str.finish out
+
+        let fsharp_string_to_lower (str: Val) = fsharp_dotnet_string_case str 0L
+
+        let fsharp_string_to_upper (str: Val) = fsharp_dotnet_string_case str 1L
+
+        let fsharp_string_ordinal_ignore_case_fold (str: Val) = fsharp_dotnet_string_case str 2L
+
+        // String.Trim (mode 3) / TrimStart (1) / TrimEnd (2): Char.IsWhiteSpace at the ends.
+        let fsharp_dotnet_string_trim (str: Val) (mode: int64) =
+            let s0 = Str.open_ str
+            let len = Str.length s0
+            // ASCII inline (U+0020, U+0009..U+000D), the rest through fsharp_dotnet_is_white_space.
+            let mutable start = 0L
+            if (mode &&& 1L) = 1L then
+                let mutable go = 1L
+                while go = 1L && start < len do
+                    let c = Str.get s0 start
+                    if c = 32L || (c >= 9L && c <= 13L) then start <- start + 1L
+                    elif c >= 0x80L && fsharp_dotnet_is_white_space c = 1L then start <- start + 1L
+                    else go <- 0L
+            let mutable stop = len
+            if (mode &&& 2L) = 2L then
+                let mutable go = 1L
+                while go = 1L && stop > start do
+                    let c = Str.get s0 (stop - 1L)
+                    if c = 32L || (c >= 9L && c <= 13L) then stop <- stop - 1L
+                    elif c >= 0x80L && fsharp_dotnet_is_white_space c = 1L then stop <- stop - 1L
+                    else go <- 0L
+            if start = 0L && stop = len then str
+            else Str.sub (Str.open_ str) start (stop - start)
+
+        let fsharp_string_trim (str: Val) = fsharp_dotnet_string_trim str 3L
+
+        let fsharp_string_trim_start (str: Val) = fsharp_dotnet_string_trim str 1L
+
+        let fsharp_string_trim_end (str: Val) = fsharp_dotnet_string_trim str 2L
+
+        fsharp_string_trim_end
+    @>
+
 let private registerAliases () =
     registerAlias "fsharp_string_substring" "method_str_substring"
     registerAlias "fsharp_string_index_of" "method_str_indexOf"
     registerAlias "fsharp_string_contains" "method_str_includes"
-    registerAlias "fsharp_string_trim" "method_str_trim"
-    registerAlias "fsharp_string_trim_start" "method_str_trimStart"
-    registerAlias "fsharp_string_trim_end" "method_str_trimEnd"
     registerAlias "fsharp_string_split_parts" "method_str_split"
     registerAlias "fsharp_string_split_parts_remove_empty" "method_str_split_remove_empty"
     registerAlias "fsharp_resize_array_len_smi" "arr_len_smi"
