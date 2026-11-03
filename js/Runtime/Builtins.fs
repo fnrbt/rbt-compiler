@@ -2536,6 +2536,17 @@ let gc_clock (clockId: int64) : int64 = builtinStub "gc_clock"
 /// `madvise(addr, len, MADV_DONTNEED)` issued from JIT code: gives an evacuated old space
 /// back to the system, which also zeroes it.
 let gc_release_range (addr: int64) (len: int64) : int64 = builtinStub "gc_release_range"
+/// Two slot helpers of the collector, hand-assembled next to gc_protect_range (Js.Compile.Compile; the
+/// code generator spills every intermediate, and the slot loops are what a promotion spends its time in).
+/// A reference is a non-zero 32-bit slot value with the low three bits clear that, with `heapBase` added,
+/// lies in [c0Lo, c0Hi) or [c1Lo, c1Hi) (condemned space).
+/// gc_next_ref: the address of the first slot in [p, end) that holds one, or `end`; slot (address - base) / 4
+/// is looked at only if that bit of `mask` is set (-1: every slot).
+let gc_next_ref (p: int64) (e: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (mask: int64) (slotBase: int64) : int64 = builtinStub "gc_next_ref"
+/// gc_copy: copy bytes / 8 words from src to dst (not overlapping); returns 0.
+let gc_copy (dst: int64) (src: int64) (bytes: int64) : int64 = builtinStub "gc_copy"
+/// gc_prefetch_range: prefetch the object every such slot in [p, end) refers to; returns 0.
+let gc_prefetch_range (p: int64) (e: int64) (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) : int64 = builtinStub "gc_prefetch_range"
 /// The heap is exhausted: prints why and ends the process (a managed callback,
 /// Js.Compile.Compile.registerHeapExhaustedCallback). Never returns.
 ///   1 = the live data does not fit in old space (found during a collection)
@@ -2546,6 +2557,9 @@ let gc_heap_exhausted (reason: int64) : int64 = builtinStub "gc_heap_exhausted"
 let registerGcCollectMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_protect_range @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_clock @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_next_ref @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_prefetch_range @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_copy @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_release_range @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ gc_heap_exhausted @>)
 
@@ -2666,6 +2680,7 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
     let gcFullCountAddr = builtinPerfAddr gcFullCountSlot
     let gcArraySlotsScannedAddr = builtinPerfAddr gcArraySlotsScannedSlot
     let rawPayloadMagic = Js.QuoteLang.TypedPtr.Offsets.RawPayloadMagic
+    let gcPrefetchAhead = 2048L
     let oldCurBaseOffset = Js.IR.RuntimeContextLayout.GcOldCurBase
     let oldSpaceSizeOffset = Js.IR.RuntimeContextLayout.GcOldSpaceSize
     let oldLimitOffset = Js.IR.RuntimeContextLayout.GcOldLimit
@@ -2770,7 +2785,10 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 let tag = header &&& 0xFFL
                 let slotCount = (header >>> 16) &&& 0xFFFFL
                 let stringLen = header >>> 8
-                if tag = forwardMarker then
+                // The common kinds first: objects, closures, F# aggregates and property arrays
+                // all take the general size (header word plus slotCount slots, rounded to 8).
+                if tag = 2L || tag = fsharpAggregateTag || tag = 3L || tag = 8L then (4L + slotCount * 4L + 7L) &&& ~~~7L
+                elif tag = forwardMarker then
                     let capacity =
                         if slotCount = 0xFFFFL then
                             int64 (load32i (absPtr + largeArrayCapacityOff))
@@ -2821,24 +2839,6 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                     || tag = dynMapTag
                     || (tag = forwardMarker && slotCount <> 0L))
 
-            // An object was just written at `absPtr` in old space: the object maps.
-            // A bit per 8 bytes says where objects start (it does not depend on an
-            // object's size staying readable: an array's length changes in old space).
-            // The cover table gives, per card, the object over the card's first byte.
-            let rec gcNoteOldObject (heapBase: int64) (absPtr: int64) (objSize: int64) =
-                let off = absPtr - load64i (ctxAddr + oldGenBaseOffset)
-                let bitsAddr = load64i (ctxAddr + objectBitsOffset) + (off >>> 6)
-                store8i bitsAddr (load8i bitsAddr ||| (1L <<< int ((off >>> 3) &&& 7L))) |> ignore
-                let cover = load64i (ctxAddr + objectCoverOffset)
-                let firstCard = off >>> cardShift
-                let lastCard = (off + objSize - 1L) >>> cardShift
-                if (off &&& ((1L <<< cardShift) - 1L)) = 0L then
-                    store32i (cover + firstCard * 4L) (int32 (absPtr - heapBase)) |> ignore
-                let mutable c = firstCard + 1L
-                while c <= lastCard do
-                    store32i (cover + c * 4L) (int32 (absPtr - heapBase)) |> ignore
-                    c <- c + 1L
-
             let rec gcForwardVal (heapBase: int64) (c0Lo: int64) (c0Hi: int64) (c1Lo: int64) (c1Hi: int64) (oldAllocPtrAddr: int64) (oldCurEnd: int64) (oldVal: int64) : int64 =
                 if oldVal = 0L || (oldVal &&& 7L) <> 0L then oldVal
                 else
@@ -2866,17 +2866,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                                 gc_heap_exhausted 1L |> ignore
                                 oldVal
                             else
-                                // Eight bytes at a time (object sizes are 8-aligned; the
-                                // byte loop handles a size that is not).
-                                let mutable i = 0L
-                                while i + 8L <= objSize do
-                                    store64i (newAbsPtr + i) (load64i (absPtr + i)) |> ignore
-                                    i <- i + 8L
-                                while i < objSize do
-                                    store8i (newAbsPtr + i) (load8i (absPtr + i)) |> ignore
-                                    i <- i + 1L
+                                // Eight bytes at a time (an object size is a multiple of 8).
+                                gc_copy newAbsPtr absPtr objSize |> ignore
                                 store64i oldAllocPtrAddr (newAbsPtr + objSize) |> ignore
-                                gcNoteOldObject heapBase newAbsPtr objSize
                                 store32i absPtr (int32 forwardMarker) |> ignore
                                 let newCompressed = newAbsPtr - heapBase
                                 store32i (absPtr + 4L) (int32 newCompressed) |> ignore
@@ -3012,10 +3004,35 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         let scanAll = rootMask = 0xFFFFFFFFL
                         let mutable fieldIndex = 0L
                         let mutable bit = 1L
+                        let fastFields = mode = 0L && load64i gcVerifyAddr = 0L
+                        let dataStart = scanPtr + fsharpAggregateDataOff
+                        let dataEnd = dataStart + fieldCount * 4L
+                        if fastFields && clipLo <= dataStart && clipHi >= dataEnd then
+                            // Not clipped (a collection's own walk): gc_next_ref with the root mask.
+                            let mutable p = dataStart
+                            let m = if scanAll then -1L else rootMask
+                            while p < dataEnd do
+                                let hit = gc_next_ref p dataEnd heapBase c0Lo c0Hi c1Lo c1Hi m dataStart
+                                if hit < dataEnd then
+                                    let v = int64 (load32i hit)
+                                    let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd v
+                                    if nv <> v then store32i hit (int32 nv) |> ignore
+                                    p <- hit + 4L
+                                else
+                                    p <- dataEnd
+                            fieldIndex <- fieldCount
                         while fieldIndex < fieldCount do
                             let slotAddr = scanPtr + fsharpAggregateDataOff + fieldIndex * 4L
                             if (scanAll || (rootMask &&& bit) <> 0L) && slotAddr >= clipLo && slotAddr < clipHi then
-                                gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
+                                if fastFields then
+                                    let v = int64 (load32i slotAddr)
+                                    if v <> 0L && (v &&& 7L) = 0L then
+                                        let a = v + heapBase
+                                        if (a >= c0Lo && a < c0Hi) || (a >= c1Lo && a < c1Hi) then
+                                            let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd v
+                                            if nv <> v then store32i slotAddr (int32 nv) |> ignore
+                                else
+                                    gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd slotAddr
                             fieldIndex <- fieldIndex + 1L
                             bit <- bit <<< 1
                     elif tag = fsharpByteArrayTag then
@@ -3040,9 +3057,24 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                         if clipHi < first + scanCount * 4L then (clipHi - first + 3L) >>> 2 else scanCount
                     if mode = 0L && tag = 4L && scanEnd > i then
                         store64i gcArraySlotsScannedAddr (load64i gcArraySlotsScannedAddr + (scanEnd - i)) |> ignore
-                    while i < scanEnd do
-                        gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (first + i * 4L)
-                        i <- i + 1L
+                    if mode = 0L && load64i gcVerifyAddr = 0L then
+                        // The collection proper with the verifier off: gc_next_ref skips the slots that hold no
+                        // reference into a condemned space; only the others need the call.
+                        let endP = first + scanEnd * 4L
+                        let mutable p = first + i * 4L
+                        while p < endP do
+                            let hit = gc_next_ref p endP heapBase c0Lo c0Hi c1Lo c1Hi (-1L) first
+                            if hit < endP then
+                                let v = int64 (load32i hit)
+                                let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd v
+                                if nv <> v then store32i hit (int32 nv) |> ignore
+                                p <- hit + 4L
+                            else
+                                p <- endP
+                    else
+                        while i < scanEnd do
+                            gcVisitSlot mode scanPtr heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (first + i * 4L)
+                            i <- i + 1L
 
             // One card through the object maps: the object over the card's first byte,
             // then every object that starts in it, clipped to the card.
@@ -3270,11 +3302,81 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
             if pauseRecord <> 0L then
                 store64i (pauseRecord + 88L) dirtyCards |> ignore
                 gcPauseStamp (pauseRecord + 112L)
-            // Cheney over what this collection copied.
+            // Cheney over what this collection copied. This walk also builds the object maps of
+            // the copied objects (a start bit per 8 bytes, and per card the object over its first
+            // byte): the copied objects are exactly [oldScanStart, allocation pointer), each seen
+            // once in address order, and nothing reads their maps before the walk is done (the
+            // dirty cards scanned above lie below oldScanStart).
+            let mapBitsBase = load64i (ctxAddr + objectBitsOffset)
+            let mapCoverBase = load64i (ctxAddr + objectCoverOffset)
+            let mapCardMask = (1L <<< cardShift) - 1L
+            // Lookahead: the objects the copied ones refer to are scattered over the condemned space and
+            // mostly not in the cache, and every one costs a miss when it is copied. The slots of the objects
+            // copied since the last request, up to `gcPrefetchAhead` bytes ahead of the walk, are read
+            // here first and their referents prefetched, so by the time the walk gets there they are near.
+            let mutable pfPtr = oldScanStart
             let mutable oldScanPtr = oldScanStart
+            // With the verifier off, the common kinds are walked here without the calls of the general
+            // path: objects and closures (header word, then slots from +8), property arrays (slots from
+            // +4) and F# aggregates (the root mask). Everything else, and every walk with the verifier on,
+            // takes gcObjectSizeAt and gcScanObject as before.
+            let fastWalk = load64i gcVerifyAddr = 0L
             while oldScanPtr < load64i oldAllocPtrAddr do
-                let objSize = gcObjectSizeAt oldScanPtr
-                gcScanObject 0L 0L 0x7FFFFFFFFFFFFFFFL heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldScanPtr
+                let pfEnd0 = oldScanPtr + gcPrefetchAhead
+                let pfEnd = if pfEnd0 < load64i oldAllocPtrAddr then pfEnd0 else load64i oldAllocPtrAddr
+                if pfPtr < oldScanPtr then pfPtr <- oldScanPtr
+                if pfEnd - pfPtr >= 256L then
+                    gc_prefetch_range pfPtr pfEnd heapBase c0Lo c0Hi c1Lo c1Hi |> ignore
+                    pfPtr <- pfEnd
+                let hdr = int64 (load32i oldScanPtr)
+                let tag = hdr &&& 0xFFL
+                let magic = (hdr >>> 8) &&& 0xFFL
+                let slotCount = (hdr >>> 16) &&& 0xFFFFL
+                // 0: the general path; otherwise where the slots start and how many there are
+                let mutable walkFrom = 0L
+                let mutable walkCount = 0L
+                let mutable walkMask = -1L
+                if fastWalk then
+                    if tag = 2L && magic = 0x42L then
+                        walkFrom <- oldScanPtr + 8L
+                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
+                    elif tag = 3L && (magic = 0x42L || magic = 0x43L) then
+                        walkFrom <- oldScanPtr + 8L
+                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
+                    elif tag = 8L && magic = 0x42L then
+                        walkFrom <- oldScanPtr + 4L
+                        walkCount <- slotCount
+                    elif tag = fsharpAggregateTag && magic = 0x42L then
+                        walkFrom <- oldScanPtr + fsharpAggregateDataOff
+                        walkCount <- if slotCount > 0L then slotCount - 1L else 0L
+                        let rootMask = (int64 (load32i (oldScanPtr + fsharpAggregateMetaOff))) &&& 0xFFFFFFFFL
+                        walkMask <- if rootMask = 0xFFFFFFFFL then -1L else rootMask
+                let objSize =
+                    if walkFrom <> 0L then (4L + slotCount * 4L + 7L) &&& ~~~7L
+                    else gcObjectSizeAt oldScanPtr
+                let mapOff = oldScanPtr - oldGenBase
+                let mapBitsAddr = mapBitsBase + (mapOff >>> 6)
+                store8i mapBitsAddr (load8i mapBitsAddr ||| (1L <<< int ((mapOff >>> 3) &&& 7L))) |> ignore
+                let mapRef = int32 (oldScanPtr - heapBase)
+                let mutable mapCard = (mapOff + mapCardMask) >>> cardShift
+                let mapLastCard = (mapOff + objSize - 1L) >>> cardShift
+                while mapCard <= mapLastCard do
+                    store32i (mapCoverBase + mapCard * 4L) mapRef |> ignore
+                    mapCard <- mapCard + 1L
+                if walkFrom <> 0L then
+                    let walkEnd = walkFrom + walkCount * 4L
+                    let mutable p = walkFrom
+                    while p < walkEnd do
+                        let hit = gc_next_ref p walkEnd heapBase c0Lo c0Hi c1Lo c1Hi walkMask walkFrom
+                        if hit < walkEnd then
+                            let v = int64 (load32i hit)
+                            let nv = gcForwardVal heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd v
+                            if nv <> v then store32i hit (int32 nv) |> ignore
+                            p <- hit + 4L
+                        else
+                            p <- walkEnd
+                else
+                    gcScanObject 0L 0L 0x7FFFFFFFFFFFFFFFL heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd oldScanPtr
                 oldScanPtr <- oldScanPtr + objSize
 
             if pauseRecord <> 0L then gcPauseStamp (pauseRecord + 16L)
