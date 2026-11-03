@@ -162,14 +162,12 @@ type Expr =
     | Seq of Expr * Expr
 
     // Control flow
-    // IfJsBool branches on a value already normalized to the JS boolean value
-    // representation. F# source booleans use IfFSharpBool. Helper/machine
-    // scalar booleans use IfRawBool. Raw JS conditions use IfJsTruthy so
-    // lowering inserts the normalization.
-    | IfJsBool of cond:Expr * thn:Expr * els:Expr
-    | IfFSharpBool of cond:Expr * thn:Expr * els:Expr
+    // IfTaggedBool branches on a value already in the runtime's tagged boolean representation
+    // (Tag.True / Tag.False, what a JS boolean is). IfRawBool branches on a raw 0/1 scalar: an F#
+    // source boolean, a helper or machine boolean. A truthiness test is the front-end's to build:
+    // IfTaggedBool on the value's normalization (the JS front-end: JsIRToHL.truthyIf).
+    | IfTaggedBool of cond:Expr * thn:Expr * els:Expr
     | IfRawBool of cond:Expr * thn:Expr * els:Expr
-    | IfJsTruthy of cond:Expr * thn:Expr * els:Expr
     | Block of body:Expr                       // labeled scope - Break exits (for WASM block)
     | Loop of body:Expr                        // break exits with value(s), continue restarts
     | Break of depth:int * values:Expr list    // break N levels, multi-value
@@ -246,18 +244,10 @@ let seqList = function
 let rawBoolWhileLoop cond body =
     Loop(IfRawBool(cond, Seq(body, Continue 0), Break(0, [])))
 
-/// Create a JS bool-value while loop. The condition must already be the tagged
-/// JS boolean representation.
-let jsBoolValueWhileLoop cond body =
-    Loop(IfJsBool(cond, Seq(body, Continue 0), Break(0, [])))
-
-/// Create a JS truthiness while loop. The condition may be any JS value.
-let jsTruthyWhileLoop cond body =
-    Loop(IfJsTruthy(cond, Seq(body, Continue 0), Break(0, [])))
-
-/// Create an F# bool while loop.
-let fsharpBoolWhileLoop cond body =
-    Loop(IfFSharpBool(cond, Seq(body, Continue 0), Break(0, [])))
+/// Create a tagged-bool while loop. The condition must already be in the tagged boolean
+/// representation.
+let taggedBoolWhileLoop cond body =
+    Loop(IfTaggedBool(cond, Seq(body, Continue 0), Break(0, [])))
 
 // ============================================================================
 // Imperative-style helpers (for compatibility with old-style IR code)
@@ -365,16 +355,14 @@ let CtxPtr = runtimeBuiltin "CtxPtr" []
 // ============================================================================
 
 type ConditionSemantics =
-    | JsBoolValueCondition
-    | FSharpBoolCondition
+    | TaggedBoolCondition
     | RawBoolCondition
-    | JsTruthyCondition
 
 type SemanticWarningKind =
     | DisallowedSemanticDomain
     | UnknownBuiltinSemanticDomain
     | BuiltinSemanticDomainMismatch
-    | JsBoolValueConditionWarning
+    | TaggedBoolConditionWarning
     | RuntimeCallSemanticWarning
 
 type SemanticWarning = {
@@ -389,7 +377,7 @@ type SemanticValidationOptions = {
     AllowedDomains: Set<SemanticDomain>
     WarnOnUnknownBuiltin: bool
     WarnOnBuiltinDomainMismatch: bool
-    WarnOnJsBoolValueIf: bool
+    WarnOnTaggedBoolIf: bool
     WarnOnRuntimeCall: bool
 }
 
@@ -435,10 +423,8 @@ let fsharpFrontendBuiltin name args =
         args
 
 let conditionSemantics = function
-    | IfJsBool _ -> Some JsBoolValueCondition
-    | IfFSharpBool _ -> Some FSharpBoolCondition
+    | IfTaggedBool _ -> Some TaggedBoolCondition
     | IfRawBool _ -> Some RawBoolCondition
-    | IfJsTruthy _ -> Some JsTruthyCondition
     | _ -> None
 
 let exprNodeSemanticDomain = function
@@ -460,12 +446,10 @@ let exprNodeSemanticDomain = function
     | JsCall _ -> JavaScriptSemantics
     | WasmCall _ -> WasmSemantics
     | PlainClosureCall _
-    | IfFSharpBool _
     | FSharpOp _ -> FSharpSemantics
 
-    | IfJsBool _ -> JavaScriptSemantics
+    | IfTaggedBool _ -> JavaScriptSemantics
     | IfRawBool _ -> SourceNeutralSemantics
-    | IfJsTruthy _ -> JavaScriptSemantics
 
     | Op _
     | Load _
@@ -493,7 +477,7 @@ let fsharpSemanticValidationOptions = {
     ]
     WarnOnUnknownBuiltin = true
     WarnOnBuiltinDomainMismatch = true
-    WarnOnJsBoolValueIf = true
+    WarnOnTaggedBoolIf = true
     WarnOnRuntimeCall = true
 }
 
@@ -510,7 +494,7 @@ let javaScriptSemanticValidationOptions = {
     ]
     WarnOnUnknownBuiltin = true
     WarnOnBuiltinDomainMismatch = true
-    WarnOnJsBoolValueIf = false
+    WarnOnTaggedBoolIf = false
     WarnOnRuntimeCall = true
 }
 
@@ -523,7 +507,7 @@ let wasmSemanticValidationOptions = {
     ]
     WarnOnUnknownBuiltin = true
     WarnOnBuiltinDomainMismatch = true
-    WarnOnJsBoolValueIf = true
+    WarnOnTaggedBoolIf = true
     WarnOnRuntimeCall = true
 }
 
@@ -540,7 +524,7 @@ let coreBoundarySemanticValidationOptions = {
     ]
     WarnOnUnknownBuiltin = true
     WarnOnBuiltinDomainMismatch = true
-    WarnOnJsBoolValueIf = false
+    WarnOnTaggedBoolIf = false
     WarnOnRuntimeCall = false
 }
 
@@ -556,10 +540,8 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
                 sprintf "binding%d:%s" i (Ident.toLabel name), bindingBody))
     | Lambda(_, _, body) -> ["body", body]
     | Seq(a, b) -> ["first", a; "second", b]
-    | IfJsBool(c, t, e)
-    | IfFSharpBool(c, t, e)
-    | IfRawBool(c, t, e)
-    | IfJsTruthy(c, t, e) -> ["cond", c; "then", t; "else", e]
+    | IfTaggedBool(c, t, e)
+    | IfRawBool(c, t, e) -> ["cond", c; "then", t; "else", e]
     | Block body | Loop body -> ["body", body]
     | Break(_, values) | Return values ->
         values |> List.mapi (fun i value -> sprintf "value%d" i, value)
@@ -606,10 +588,8 @@ let semanticNodeName = function
     | LetRec _ -> "LetRec"
     | Lambda _ -> "Lambda"
     | Seq _ -> "Seq"
-    | IfJsBool _ -> "IfJsBool"
-    | IfFSharpBool _ -> "IfFSharpBool"
+    | IfTaggedBool _ -> "IfTaggedBool"
     | IfRawBool _ -> "IfRawBool"
-    | IfJsTruthy _ -> "IfJsTruthy"
     | Block _ -> "Block"
     | Loop _ -> "Loop"
     | Break _ -> "Break"
@@ -680,13 +660,13 @@ let validateSemantics (options: SemanticValidationOptions) (expr: Expr) =
                       }
               | _ -> ()
               match expr with
-              | IfJsBool _ when options.WarnOnJsBoolValueIf ->
+              | IfTaggedBool _ when options.WarnOnTaggedBoolIf ->
                   yield {
-                      Kind = JsBoolValueConditionWarning
+                      Kind = TaggedBoolConditionWarning
                       Path = path.Value
                       Node = node.Value
                       Domain = Some JavaScriptSemantics
-                      Message = "JS bool-value branch in this semantic context; use IfFSharpBool for F# source booleans, IfRawBool for helper/machine scalar booleans, or IfJsTruthy for raw JS conditions"
+                      Message = "tagged-bool branch in this semantic context; use IfRawBool for F# source booleans and helper/machine scalar booleans"
                   }
               | RuntimeCall _ when options.WarnOnRuntimeCall ->
                   yield {
@@ -766,14 +746,10 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "fun(%s%s) -> %s" (Params.all params |> List.map Ident.toLabel |> String.concat ", ") restStr (prettyPrint body)
     | Seq(a, b) ->
         sprintf "%s;\n%s" (prettyPrint a) (prettyPrint b)
-    | IfJsBool(c, t, e) ->
-        sprintf "if[js-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
-    | IfFSharpBool(c, t, e) ->
-        sprintf "if[fsharp-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
+    | IfTaggedBool(c, t, e) ->
+        sprintf "if[tagged-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
     | IfRawBool(c, t, e) ->
         sprintf "if[raw-bool] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
-    | IfJsTruthy(c, t, e) ->
-        sprintf "if[js-truthy] %s then\n  %s\nelse\n  %s" (prettyPrint c) (indent (prettyPrint t)) (indent (prettyPrint e))
     | Block body ->
         sprintf "block {\n  %s\n}" (indent (prettyPrint body))
     | Loop body ->
@@ -841,10 +817,8 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
         Set.union bindingMods (modifiedVars body)
     | Lambda(_, _, body) -> modifiedVars body
     | Seq(a, b) -> Set.union (modifiedVars a) (modifiedVars b)
-    | IfJsBool(c, t, e)
-    | IfFSharpBool(c, t, e)
-    | IfRawBool(c, t, e)
-    | IfJsTruthy(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
+    | IfTaggedBool(c, t, e)
+    | IfRawBool(c, t, e) -> Set.unionMany [modifiedVars c; modifiedVars t; modifiedVars e]
     | Block body -> modifiedVars body
     | Loop body -> modifiedVars body
     | Break(_, vs) -> vs |> List.map modifiedVars |> Set.unionMany
@@ -914,10 +888,8 @@ let freeVars (expr: Expr) : Set<Ident> =
         | Seq(a, b) ->
             work.Push(b, bound)
             work.Push(a, bound)
-        | IfJsBool(c, t, e)
-        | IfFSharpBool(c, t, e)
-        | IfRawBool(c, t, e)
-        | IfJsTruthy(c, t, e) ->
+        | IfTaggedBool(c, t, e)
+        | IfRawBool(c, t, e) ->
             work.Push(e, bound)
             work.Push(t, bound)
             work.Push(c, bound)

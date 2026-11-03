@@ -120,7 +120,7 @@ let rec isSimple (e: HL.Expr) : bool =
 /// Check if an HL expression contains control flow (can't be flattened to Stmt list)
 let rec hasControlFlow (e: HL.Expr) : bool =
     match e with
-    | HL.IfJsBool _ | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.IfTaggedBool _ | HL.IfRawBool _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
     | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _
     | HL.Lambda _ -> true
     | HL.Seq(e1, e2) -> hasControlFlow e1 || hasControlFlow e2
@@ -145,9 +145,6 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
     | C.TBlock _ | C.TLoop _ -> C.TSeqTerm(term, cont C.EUndefined)
     // These are terminal — don't touch them
     | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> term
-
-let private jsTruthyAsBoolValue (cond: HL.Expr) =
-    HL.javaScriptBuiltin "js_not" [HL.javaScriptBuiltin "js_not" [cond]]
 
 let private coreInt n =
     C.ELit n
@@ -403,18 +400,12 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
         let prefix' = prefix |> List.map (liftCF gen)
         let tail' = liftCF gen tail
         rebuildSeq prefix' tail'
-    | HL.IfJsBool(cond, thn, els) ->
+    | HL.IfTaggedBool(cond, thn, els) ->
         let cond', binds = liftArg gen cond
-        wrapBinds binds (HL.IfJsBool(cond', liftCF gen thn, liftCF gen els))
-    | HL.IfFSharpBool(cond, thn, els) ->
-        let cond', binds = liftArg gen cond
-        wrapBinds binds (HL.IfFSharpBool(cond', liftCF gen thn, liftCF gen els))
+        wrapBinds binds (HL.IfTaggedBool(cond', liftCF gen thn, liftCF gen els))
     | HL.IfRawBool(cond, thn, els) ->
         let cond', binds = liftArg gen cond
         wrapBinds binds (HL.IfRawBool(cond', liftCF gen thn, liftCF gen els))
-    | HL.IfJsTruthy(cond, thn, els) ->
-        let cond', binds = liftArg gen cond
-        wrapBinds binds (HL.IfJsTruthy(cond', liftCF gen thn, liftCF gen els))
     | HL.Block body -> HL.Block(liftCF gen body)
     | HL.Loop body -> HL.Loop(liftCF gen body)
     | HL.Break(n, vs) ->
@@ -576,7 +567,7 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     // Control flow in value position: compile as term with result variable.
     // This arises when control-flow HL expressions are nested in non-tail positions.
     | HL.Let _ | HL.Set _ | HL.Seq _
-    | HL.IfJsBool _ | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
+    | HL.IfTaggedBool _ | HL.IfRawBool _ | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _
     | HL.Return _ | HL.LetRec _ | HL.Throw _ | HL.Try _ ->
         failwithf "Control flow in value position: %A (should be handled by convertTerm)" (e.GetType().Name)
 
@@ -720,21 +711,15 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
                 convertTerm gen cur
         wrapStmts (List.ofSeq stmts) result
 
-    | HL.IfJsBool(cond, thn, els) ->
+    | HL.IfTaggedBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
         wrapStmts ss (C.TIfTaggedBool(condE, convertTerm gen thn, convertTerm gen els))
 
-    | HL.IfFSharpBool(cond, thn, els) ->
-        let ss, condE = exprOf gen cond
-        wrapStmts ss (C.TIfRawBool(condE, convertTerm gen thn, convertTerm gen els))
 
     | HL.IfRawBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
         wrapStmts ss (C.TIfRawBool(condE, convertTerm gen thn, convertTerm gen els))
 
-    | HL.IfJsTruthy(cond, thn, els) ->
-        let ss, condE = exprOf gen (jsTruthyAsBoolValue cond)
-        wrapStmts ss (C.TIfTaggedBool(condE, convertTerm gen thn, convertTerm gen els))
 
     | HL.Block(body) -> C.TBlock(convertTerm gen body)
 
@@ -886,21 +871,15 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
                 convertTermLoop gen cur
         wrapStmts (List.ofSeq stmts) result
 
-    | HL.IfJsBool(cond, thn, els) ->
+    | HL.IfTaggedBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
         wrapStmts ss (C.TIfTaggedBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
-    | HL.IfFSharpBool(cond, thn, els) ->
-        let ss, condE = exprOf gen cond
-        wrapStmts ss (C.TIfRawBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
     | HL.IfRawBool(cond, thn, els) ->
         let ss, condE = exprOf gen cond
         wrapStmts ss (C.TIfRawBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
-    | HL.IfJsTruthy(cond, thn, els) ->
-        let ss, condE = exprOf gen (jsTruthyAsBoolValue cond)
-        wrapStmts ss (C.TIfTaggedBool(condE, convertTermLoop gen thn, convertTermLoop gen els))
 
     | HL.Store(w, ptr, value) ->
         let s1, p = exprOf gen ptr
@@ -920,7 +899,6 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
 
 
     // Control flow: these don't fall through, so delegate to convertTerm
-    | HL.IfFSharpBool _ | HL.IfRawBool _ | HL.IfJsTruthy _
     | HL.Block _ | HL.Loop _ | HL.Break _ | HL.Continue _ | HL.Return _
     | HL.LetRec _ | HL.Throw _ | HL.Try _
     | HL.Lambda _ ->
