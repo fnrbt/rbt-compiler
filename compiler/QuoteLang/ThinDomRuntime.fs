@@ -4627,9 +4627,82 @@ let elementInterfacesQuotation : Expr<JsHeap.Value> = <@
     let protoLI = linkInterface htmlLI
     publishInterface (JsHeap.nameLiteral "HTMLLIElement") htmlLI
     JsHeap.defineOwnData table (JsHeap.nameLiteral "li") protoLI |> ignore
-    let ctorImage (thisArg: JsHeap.Value) = thisArg
+    // new Image(width, height): an <img> element (detached), as document.createElement('img').
+    let ctorImage (_thisArg: JsHeap.Value) (width: JsHeap.Value) (height: JsHeap.Value) =
+        let document = JsHeap.get globalObj (JsHeap.nameLiteral "document")
+        let createElement = JsHeap.get document (JsHeap.nameLiteral "createElement")
+        let img = JsHeap.call1 createElement document (JsHeap.stringLiteral "img")
+        let setAttribute = JsHeap.get img (JsHeap.nameLiteral "setAttribute")
+        if JsHeap.kind width <> JsHeap.ValueKind.undefined then
+            JsHeap.call2 setAttribute img (JsHeap.stringLiteral "width") (JsHeap.toString width) |> ignore
+        if JsHeap.kind height <> JsHeap.ValueKind.undefined then
+            JsHeap.call2 setAttribute img (JsHeap.stringLiteral "height") (JsHeap.toString height) |> ignore
+        img
     let htmlImage = JsHeap.functionValue ctorImage (JsHeap.nameLiteral "HTMLImageElement")
     let protoImage = linkInterface htmlImage
+    // complete / naturalWidth / naturalHeight / decode() read the host's load state of
+    // the element (DomRing.imageState: status 0 no src, 1 loading, 2 loaded, 3 broken).
+    let imageStateOf (thisArg: JsHeap.Value) =
+        let direct = JsHeap.hiddenGet thisArg JsHeap.HiddenSlot.domNodeId
+        if JsHeap.kind direct = JsHeap.ValueKind.number && JsHeap.intValue direct > 0L then
+            DomRing.imageState (JsHeap.intValue direct)
+        else 0L
+    let imageComplete (thisArg: JsHeap.Value) =
+        JsHeap.bool ((imageStateOf thisArg >>> 40) <> 1L)
+    let imageNaturalWidth (thisArg: JsHeap.Value) =
+        let state = imageStateOf thisArg
+        if (state >>> 40) = 2L then JsHeap.int ((state >>> 20) &&& 1048575L) else JsHeap.int 0L
+    let imageNaturalHeight (thisArg: JsHeap.Value) =
+        let state = imageStateOf thisArg
+        if (state >>> 40) = 2L then JsHeap.int (state &&& 1048575L) else JsHeap.int 0L
+    let imageEncodingError () =
+        let message = JsHeap.stringLiteral "The source image cannot be decoded."
+        let name = JsHeap.stringLiteral "EncodingError"
+        let ctor = JsHeap.get globalObj (JsHeap.nameLiteral "DOMException")
+        if JsHeap.kind ctor = JsHeap.ValueKind.function_ then
+            let proto = JsHeap.get ctor (JsHeap.nameLiteral "prototype")
+            let obj =
+                if JsHeap.kind proto = JsHeap.ValueKind.object then JsHeap.newObjectWithPrototype proto
+                else JsHeap.newObject()
+            let result = JsHeap.call2 ctor obj message name
+            if JsHeap.kind result = JsHeap.ValueKind.object then result else obj
+        else
+            let err = JsHeap.newObject()
+            JsHeap.set err (JsHeap.nameLiteral "name") name |> ignore
+            JsHeap.set err (JsHeap.nameLiteral "message") message |> ignore
+            err
+    let imageDecode (thisArg: JsHeap.Value) =
+        let promiseCtor = JsHeap.get globalObj (JsHeap.nameLiteral "Promise")
+        let status = imageStateOf thisArg >>> 40
+        if status = 2L then
+            JsHeap.call1 (JsHeap.get promiseCtor (JsHeap.nameLiteral "resolve")) promiseCtor (JsHeap.undefined())
+        elif status = 1L then
+            let resolvers = JsHeap.call0 (JsHeap.get promiseCtor (JsHeap.nameLiteral "withResolvers")) promiseCtor
+            let resolve = JsHeap.get resolvers (JsHeap.nameLiteral "resolve")
+            let reject = JsHeap.get resolvers (JsHeap.nameLiteral "reject")
+            let onLoad (_target: JsHeap.Value) (_event: JsHeap.Value) =
+                JsHeap.call1 resolve (JsHeap.undefined()) (JsHeap.undefined()) |> ignore
+                JsHeap.undefined()
+            let onError (_target: JsHeap.Value) (_event: JsHeap.Value) =
+                JsHeap.call1 reject (JsHeap.undefined()) (imageEncodingError ()) |> ignore
+                JsHeap.undefined()
+            let options = JsHeap.newObject()
+            JsHeap.set options (JsHeap.nameLiteral "once") (JsHeap.bool true) |> ignore
+            let addEventListener = JsHeap.get thisArg (JsHeap.nameLiteral "addEventListener")
+            JsHeap.call3 addEventListener thisArg (JsHeap.stringLiteral "load")
+                (JsHeap.functionValue onLoad (JsHeap.nameLiteral "HTMLImageElement.decode.load")) options |> ignore
+            JsHeap.call3 addEventListener thisArg (JsHeap.stringLiteral "error")
+                (JsHeap.functionValue onError (JsHeap.nameLiteral "HTMLImageElement.decode.error")) options |> ignore
+            JsHeap.get resolvers (JsHeap.nameLiteral "promise")
+        else
+            JsHeap.call1 (JsHeap.get promiseCtor (JsHeap.nameLiteral "reject")) promiseCtor (imageEncodingError ())
+    JsObjectDef.ofValue<ThinHTMLElementBrand> protoImage
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "complete") (JsHeap.functionValue imageComplete (JsHeap.nameLiteral "HTMLImageElement.complete.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "naturalWidth") (JsHeap.functionValue imageNaturalWidth (JsHeap.nameLiteral "HTMLImageElement.naturalWidth.get")) true true
+    |> JsObjectDef.defineGetter (JsHeap.nameLiteral "naturalHeight") (JsHeap.functionValue imageNaturalHeight (JsHeap.nameLiteral "HTMLImageElement.naturalHeight.get")) true true
+    |> JsObjectDef.defineNamedMethod (JsHeap.nameLiteral "decode") (JsHeap.nameLiteral "HTMLImageElement.decode") imageDecode
+    |> JsObjectDef.value
+    |> ignore
     publishInterface (JsHeap.nameLiteral "HTMLImageElement") htmlImage
     JsHeap.defineOwnData table (JsHeap.nameLiteral "img") protoImage |> ignore
     let ctorUList (thisArg: JsHeap.Value) = thisArg
