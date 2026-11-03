@@ -180,6 +180,24 @@ the boundary per node.
 
 1. **Snapshot and build step.** The FCS layout compiler runs at build time and the engine's compiled code joins the
    runtime snapshot (below). Nothing user-visible yet; it is required before any of the steps below can ship.
+   Status (branch `engine-vm-snapshot`):
+   - `dotnet build app/App.fsproj -p:EngineSnapshot=true` writes `js-runtime-blv4.fsharp+javascript.snap` next to
+     the binaries. It holds the runtime and the 14 installers under both packs, plus `engine/vm/VmEntry.fs`'s
+     `renderStaticOracle` (HTML to the canonical display list through `engine/StaticRender.fs`).
+   - The step is opt-in while it is slow: about 6 minutes in Debug (FCS front-end about 85 s, backend the rest),
+     and 26 MB. Its key sees `App.dll`, so any change to the app reruns it.
+   - The FCS layout compiler builds its own runtime snapshot (target `RuntimeSnapshot`).
+   - Entry inputs and outputs are host buffer chains (shared ABI). The input is a reserved chain id
+     (`SharedMemory.EngineInputChainId`) until a runtime-context slot exists for it; that layout lives in
+     `compiler/IR`.
+   - `App --engine-diff <file|url> [w h] [--out dir]` runs both engines from the same bytes under
+     `StaticRender.installOracleHost` (estimated text metrics, no fonts or images) and diffs the canonical text.
+     A small document gives 0 differences. Wikipedia's Flexbox page gives 152 of 10,675 ops, all text x positions:
+     the typed front-end lowers `Char.IsUpper` / `IsLower` / `IsWhiteSpace` to ASCII-only tests, so the width
+     estimate differs on Cyrillic capitals and no-break spaces.
+   - Found on the way: the runtime's arrays hold at most 65,534 elements (a 16-bit length). The entry reads its input
+     in pieces; the rest of the engine did not hit the limit on Wikipedia, but larger pages and data tables can, so
+     it is a step 2 risk.
 2. **Static documents.** For a page without scripts (or with scripts off), `tick` parses the HTML and CSS from the
    response bytes, cascades, lays out, paints and emits the display list, in the VM. Images and fonts come through
    PaintHost. Shippable as `--engine=vm` for script-free rendering. Pages with scripts fall back to the .NET engine and
