@@ -2468,6 +2468,34 @@ and private parseClassBody state className =
 
     // Parse class body { ... }
     expect state TLBrace
+    // Every private name the body declares is in scope in the whole body, before its
+    // declaration too (a field initializer #i = this.#c.bind(this) ahead of a method #c(); MDN's
+    // script failed with "Private field #c used outside of class body"). Declare them first: a
+    // private name at member start at the body's own depth (after `{`, `;`, `}`, static, async, *,
+    // an accessor keyword, or first on its line).
+    do
+        let mutable depth = 0
+        let mutable i = state.Pos
+        let mutable prev: TokenInfo option = None
+        while i < state.Tokens.Length && depth >= 0 do
+            let info = state.Tokens.[i]
+            match info.Token with
+            | TLBrace | TLParen | TLBracket -> depth <- depth + 1
+            | TRBrace | TRParen | TRBracket -> depth <- depth - 1
+            | TPrivateIdent name when depth = 0 ->
+                let atMemberStart =
+                    match prev with
+                    | None -> true
+                    | Some p ->
+                        p.Line < info.Line
+                        || (match p.Token with
+                            | TLBrace | TSemi | TRBrace | TStatic | TAsync | TStar | TIdent _ -> true
+                            | _ -> false)
+                if atMemberStart then getOrCreatePrivateSymbol name |> ignore
+            | TEof -> depth <- -1
+            | _ -> ()
+            prev <- Some info
+            i <- i + 1
     let mutable constructorParams = []
     let mutable constructorBody = []
     let mutable methods: (string * bool * bool * bool * string list * Stmt list) list = []
@@ -2487,6 +2515,9 @@ and private parseClassBody state className =
     let mutable hasExplicitConstructor = false
     // Private fields/methods: (privateSymbolId, initExpr)
     let mutable privateInstanceFields: (int * Expr) list = []
+    // Private methods: installed before any field initializer runs (a field may use one that is
+    // declared after it: #i = this.#c.bind(this) ahead of #c() in MDN's script).
+    let mutable privateInstanceMethods: (int * Expr) list = []
 
     while not (check state TRBrace) && not (atEnd state) do
         // Skip semicolons (empty statements in class body)
@@ -2585,7 +2616,7 @@ and private parseClassBody state className =
                 | Some id ->
                     // Private method: emit as computed-key field initialized to function
                     let funcExpr = if isAsync then EAsyncFunction(None, parameters', body') else EFunction(None, parameters', body')
-                    privateInstanceFields <- privateInstanceFields @ [(id, funcExpr)]
+                    privateInstanceMethods <- privateInstanceMethods @ [(id, funcExpr)]
                 | None ->
                     methods <- methods @ [(actualName, isGetter, isSetter, isAsync, parameters', body')]
 
@@ -2730,7 +2761,10 @@ and private parseClassBody state className =
     let privateFieldInits =
         privateInstanceFields |> List.map (fun (id, value) ->
             SExpr(EAssign(EIndex(EThis, EPrivateSymbol id), value)))
-    let fieldInits = instanceFieldInits @ privateFieldInits
+    let privateMethodInits =
+        privateInstanceMethods |> List.map (fun (id, value) ->
+            SExpr(EAssign(EIndex(EThis, EPrivateSymbol id), value)))
+    let fieldInits = privateMethodInits @ instanceFieldInits @ privateFieldInits
 
     let fullBody =
         match parentClass with
