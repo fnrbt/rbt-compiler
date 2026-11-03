@@ -2832,6 +2832,15 @@ let ringEventDispatchQuotation : Expr<JsHeap.Value> =
             let wsDispatch = HostWebSocket.dispatchHandler()
             if isFunction wsDispatch then
                 JsHeap.call5 wsDispatch (JsHeap.undefined()) (JsHeap.int wsId) (JsHeap.int wsSubtype) (JsHeap.int wsOpcode) (JsHeap.int wsCode) (JsHeap.int wsChain) |> ignore
+        elif typ = 100L && HostEvent.u16 4L >= 8L then
+            // An <img> load ended: 8 = load, 9 = error (non-bubbling, not cancelable).
+            // complete / naturalWidth / naturalHeight read the host state directly.
+            let target = wrapHandle (HostEvent.i32 0L)
+            if usable target then
+                let eventType =
+                    if HostEvent.u16 4L = 8L then JsHeap.stringLiteral "load"
+                    else JsHeap.stringLiteral "error"
+                dispatch target (makeEvent (JsHeap.nameLiteral "Event") eventType (eventInit false false)) |> ignore
         elif typ = 100L then
             let target = wrapHandle (HostEvent.i32 0L)
             if usable target then

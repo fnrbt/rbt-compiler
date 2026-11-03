@@ -3157,6 +3157,10 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (nodeImp, _, env') = compileExpr env nodeExpr
         (hostBuiltin "dom_thin_is_connected" [nodeImp], TInt64, env')
 
+    | Call(None, mi, [nodeExpr]) when isModuleCall "DomRing" mi && mi.Name = "imageState" ->
+        let (nodeImp, _, env') = compileExpr env nodeExpr
+        (hostBuiltin "dom_thin_image_state" [nodeImp], TInt64, env')
+
     | Call(None, mi, [nodeExpr; chainExpr]) when isModuleCall "DomRing" mi && mi.Name = "hasAttribute" ->
         let (nodeImp, _, env') = compileExpr env nodeExpr
         let (chainImp, _, env'') = compileExpr env' chainExpr
