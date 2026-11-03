@@ -12,6 +12,77 @@ open Js.IR.Types
 open Js.IR.SemanticDomains
 open Js.IR.Linearity
 
+// ============================================================================
+// Let-chains
+//
+// A function body is one LExpr whose lets nest as deep as the function is long, so a pass that
+// recursed once per node ran out of stack on a large program. The passes here walk a chain with
+// a loop and recurse only into branches (an if's arms, a continuation's body, a try's handlers).
+// ============================================================================
+
+/// The rest of the chain after a node that goes on in exactly one place: every let-like node,
+/// every call, LPushCatch / LPopCatch, and the BODY of LLetCont (not its continuation body).
+/// None for a branch or a terminator.
+let private tryChainBody (e: LExpr) : LExpr option =
+    match e with
+    | LLetVal(_, _, body)
+    | LLetPrim(_, _, _, body)
+    | LLetLoad(_, _, _, body)
+    | LStore(_, _, _, body)
+    | LLetAllocBox(_, _, body)
+    | LLetLoadBox(_, _, body)
+    | LStoreBox(_, _, body)
+    | LLetMakeClosure(_, _, _, body)
+    | LLetEnvGet(_, _, _, body)
+    | LLetJsPropGet(_, _, _, body)
+    | LJsPropSet(_, _, _, body)
+    | LLetJsPropGetDyn(_, _, _, body)
+    | LJsPropSetDyn(_, _, _, body)
+    | LLetJsNewArray(_, _, body)
+    | LLetFuncAddr(_, _, body)
+    | LLetICGet(_, _, _, _, body)
+    | LLetCont(_, _, _, _, body)
+    | LCall(_, _, _, body)
+    | LCallIndirect(_, _, _, body)
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body -> Some body
+    | LAppCont _ | LIfTaggedBool _ | LIfRawBool _ | LTry _ | LThrow _ | LHalt _ -> None
+
+/// The same node with the rest of its chain replaced (see tryChainBody).
+let private withChainBody (node: LExpr) (body: LExpr) : LExpr =
+    match node with
+    | LLetVal(v, value, _) -> LLetVal(v, value, body)
+    | LLetPrim(v, prim, args, _) -> LLetPrim(v, prim, args, body)
+    | LLetLoad(v, width, ptr, _) -> LLetLoad(v, width, ptr, body)
+    | LStore(width, ptr, value, _) -> LStore(width, ptr, value, body)
+    | LLetAllocBox(v, initial, _) -> LLetAllocBox(v, initial, body)
+    | LLetLoadBox(v, box, _) -> LLetLoadBox(v, box, body)
+    | LStoreBox(box, value, _) -> LStoreBox(box, value, body)
+    | LLetMakeClosure(v, funcName, captures, _) -> LLetMakeClosure(v, funcName, captures, body)
+    | LLetEnvGet(v, env, slot, _) -> LLetEnvGet(v, env, slot, body)
+    | LLetJsPropGet(v, obj, prop, _) -> LLetJsPropGet(v, obj, prop, body)
+    | LJsPropSet(obj, prop, value, _) -> LJsPropSet(obj, prop, value, body)
+    | LLetJsPropGetDyn(v, obj, key, _) -> LLetJsPropGetDyn(v, obj, key, body)
+    | LJsPropSetDyn(obj, key, value, _) -> LJsPropSetDyn(obj, key, value, body)
+    | LLetJsNewArray(v, elems, _) -> LLetJsNewArray(v, elems, body)
+    | LLetFuncAddr(v, funcName, _) -> LLetFuncAddr(v, funcName, body)
+    | LLetICGet(v, obj, propHash, icDataAddr, _) -> LLetICGet(v, obj, propHash, icDataAddr, body)
+    | LLetCont(name, pars, kind, contBody, _) -> LLetCont(name, pars, kind, contBody, body)
+    | LCall(v, func, args, _) -> LCall(v, func, args, body)
+    | LCallIndirect(v, addr, args, _) -> LCallIndirect(v, addr, args, body)
+    | LJsCall(v, func, args, _) -> LJsCall(v, func, args, body)
+    | LJsCallIndirect(v, addr, args, _) -> LJsCallIndirect(v, addr, args, body)
+    | LJsClosureCall(v, closure, args, _) -> LJsClosureCall(v, closure, args, body)
+    | LInternalClosureCall(v, closure, args, _) -> LInternalClosureCall(v, closure, args, body)
+    | LPushCatch(handler, _) -> LPushCatch(handler, body)
+    | LPopCatch _ -> LPopCatch body
+    | LAppCont _ | LIfTaggedBool _ | LIfRawBool _ | LTry _ | LThrow _ | LHalt _ ->
+        failwith "withChainBody: not a chain node"
+
 let private rebuildIfLike raw cond thn els =
     if raw then LIfRawBool(cond, thn, els) else LIfTaggedBool(cond, thn, els)
 
