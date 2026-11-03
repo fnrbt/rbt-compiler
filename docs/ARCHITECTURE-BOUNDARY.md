@@ -25,6 +25,38 @@ is unsupported, as in a browser without that codec: AVIF images fall back throug
 large to rewrite (dav1d for AVIF, later JPEG XL) compiled to wasm and run in our own wasm runtime, which sandboxes them by
 construction.
 
+## The split in `engine/`
+
+`engine/Engine.fsproj` is the VM corpus: the files of the left column above, the only project the FCS harness
+compiles. It references the text packages (compiled in the VM from their package sources) and nothing on the host
+side: not Rbt.Renderer, not the platform, not the network. What paint asks of the host (font metrics and shaping,
+decoded images, SVG text, iframe documents, canvas and video pixels) goes through `engine/PaintHost.fs`, a record of
+functions the host installs; with nothing installed every query fails loudly. An image in the display list is
+`DrawOp.ImageBitmap`: its size and an opaque handle for its pixels, which paint never reads.
+
+`engine/host/Engine.Host.fsproj` is the .NET host. `Browser.EngineHost.install ()` installs its answers to PaintHost and the
+layout measurer; every .NET entry point (the app, the engine's own executable, the X11 app) calls it once at start-up.
+
+Moved from `engine/` to `engine/host/` (host side):
+
+- `UrlResolver.fs`: URL resolution for fetches.
+- `HttpFetch.fs`: the network.
+- `AdblockFilter.fs`, `AdblockParser.fs`, `AdblockNetwork.fs`, `AdblockCosmetic.fs`, `AdblockEngine.fs`: request filtering (.NET `Regex`).
+- `FontCache.fs`: font files and shaping through Rbt.Renderer.Text; its types are PaintHost's.
+- `ImageLoader.fs`: image decoding (platform decoders) and the SVG text cache.
+- `IframeLoader.fs`: fetching and parsing iframe documents; `IframeDocument` is PaintHost's.
+- `RendererBackend.fs`: the display list translated to Rbt.Renderer commands.
+- `BrowserServices.fs`: the services the app shell calls.
+- `WasmHost.fs`: the WebAssembly host.
+- `Program.fs`, `ProgramWindow.fs`, `InteractiveWindow.fs`: the engine's own executables.
+
+New: `engine/PaintHost.fs` (VM side, the queries and their types), `engine/host/ImageHandles.fs` (the framebuffer behind an
+`ImageBitmap`; the canvas and video frames per node, which moved out of `Paint.fs`), `engine/host/EngineHost.fs`
+(`install`).
+
+The FCS resolver keeps a package that a package without sources depends on as an assembly (their types would differ
+from the source build's) and warns when it does; the engine corpus no longer triggers it.
+
 ## Where this stands
 
 The destination is not reached. The browser still runs the .NET build of `engine/`; the FCS build runs only in the

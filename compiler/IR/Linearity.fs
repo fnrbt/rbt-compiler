@@ -161,7 +161,9 @@ let mutable packProgramPasses : ProgramPass list = []
 // Free variable collection for LExpr (syntactic - no analysis needed)
 // ============================================================================
 
-/// Collect free variables in an LExpr
+/// Collect free variables in an LExpr. A function body nests as deep as it is long, so the chain
+/// of lets is walked with a loop (each node's bound variable and the variables it uses, then
+/// folded back from the end); only branches recurse.
 let rec freeVarsL (e: LExpr) : Set<Ident> =
     let freeValue v =
         match v with
@@ -170,139 +172,102 @@ let rec freeVarsL (e: LExpr) : Set<Ident> =
 
     let freeValues vs = vs |> List.map freeValue |> Set.unionMany
 
-    match e with
-    | LLetVal(var, value, body) ->
-        Set.union (freeValue value) (Set.remove var (freeVarsL body))
-
-    | LLetPrim(var, _, args, body) ->
-        Set.union (freeValues args) (Set.remove var (freeVarsL body))
-
-    | LLetLoad(var, _, ptr, body) ->
-        Set.union (freeValue ptr) (Set.remove var (freeVarsL body))
-
-    | LStore(_, ptr, value, body) ->
-        Set.unionMany [freeValue ptr; freeValue value; freeVarsL body]
-
-    | LLetAllocBox(var, initial, body) ->
-        Set.union (freeValue initial) (Set.remove var (freeVarsL body))
-
-    | LLetLoadBox(var, box, body) ->
-        Set.union (freeValue box) (Set.remove var (freeVarsL body))
-
-    | LStoreBox(box, value, body) ->
-        Set.unionMany [freeValue box; freeValue value; freeVarsL body]
-
-    | LLetMakeClosure(var, _, captures, body) ->
-        Set.union (freeValues captures) (Set.remove var (freeVarsL body))
-
-    | LLetEnvGet(var, env, _, body) ->
-        Set.add env (Set.remove var (freeVarsL body))
-
-    | LLetJsPropGet(var, obj, _, body) ->
-        Set.union (freeValue obj) (Set.remove var (freeVarsL body))
-
-    | LJsPropSet(obj, _, value, body) ->
-        Set.unionMany [freeValue obj; freeValue value; freeVarsL body]
-
-    | LLetJsPropGetDyn(var, obj, key, body) ->
-        Set.unionMany [freeValue obj; freeValue key; Set.remove var (freeVarsL body)]
-
-    | LJsPropSetDyn(obj, key, value, body) ->
-        Set.unionMany [freeValue obj; freeValue key; freeValue value; freeVarsL body]
-
-
-
-    | LLetJsNewArray(var, elems, body) ->
-        Set.union (freeValues elems) (Set.remove var (freeVarsL body))
-
-
-    | LLetFuncAddr(var, _, body) ->
-        Set.remove var (freeVarsL body)
-
-    | LLetICGet(var, obj, _, _, body) ->
-        Set.union (freeValue obj) (Set.remove var (freeVarsL body))
-
-    | LPushCatch(_, body)
-    | LPopCatch body ->
-        freeVarsL body
-
-    | LLetCont(name, pars, _, contBody, body) ->
-        // Free vars of cont body minus params, union with free vars of body
-        let contFv = Set.difference (freeVarsL contBody) (Set.ofList pars)
-        Set.union contFv (freeVarsL body)
-
-    | LAppCont(_, args) ->
-        freeValues args
-
-    | LIfTaggedBool(cond, thn, els)
-    | LIfRawBool(cond, thn, els) ->
-        Set.unionMany [freeValue cond; freeVarsL thn; freeVarsL els]
-
-    | LCall(var, _, args, body) ->
-        Set.union (freeValues args) (Set.remove var (freeVarsL body))
-
-    | LCallIndirect(var, addr, args, body) ->
-        Set.unionMany [freeValue addr; freeValues args; Set.remove var (freeVarsL body)]
-
-    | LJsCall(var, _, args, body) ->
-        Set.union (freeValues args) (Set.remove var (freeVarsL body))
-
-    | LJsCallIndirect(var, addr, args, body) ->
-        Set.unionMany [freeValue addr; freeValues args; Set.remove var (freeVarsL body)]
-
-    | LJsClosureCall(var, closure, args, body) ->
-        Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
-    | LInternalClosureCall(var, closure, args, body) ->
-        Set.unionMany [freeValue closure; freeValues args; Set.remove var (freeVarsL body)]
-
-    | LTry(body, catches, catchAll) ->
-        let bodyFv = freeVarsL body
-        let catchFvs = catches |> List.map (fun (_, pars, h) ->
-            Set.difference (freeVarsL h) (Set.ofList pars))
-        let catchAllFv = catchAll |> Option.map freeVarsL |> Option.defaultValue Set.empty
-        Set.unionMany (bodyFv :: catchAllFv :: catchFvs)
-
-    | LThrow(_, payload) ->
-        freeValues payload
-
-
-    | LHalt v ->
-        freeValue v
+    let steps = ResizeArray<Ident option * Set<Ident>>()
+    let mutable cur = e
+    let mutable tailFv : Set<Ident> option = None
+    let step bound uses body =
+        steps.Add((bound, uses))
+        body
+    while tailFv.IsNone do
+        match cur with
+        | LLetVal(var, value, body) -> cur <- step (Some var) (freeValue value) body
+        | LLetPrim(var, _, args, body) -> cur <- step (Some var) (freeValues args) body
+        | LLetLoad(var, _, ptr, body) -> cur <- step (Some var) (freeValue ptr) body
+        | LStore(_, ptr, value, body) -> cur <- step None (Set.union (freeValue ptr) (freeValue value)) body
+        | LLetAllocBox(var, initial, body) -> cur <- step (Some var) (freeValue initial) body
+        | LLetLoadBox(var, box, body) -> cur <- step (Some var) (freeValue box) body
+        | LStoreBox(box, value, body) -> cur <- step None (Set.union (freeValue box) (freeValue value)) body
+        | LLetMakeClosure(var, _, captures, body) -> cur <- step (Some var) (freeValues captures) body
+        | LLetEnvGet(var, env, _, body) -> cur <- step (Some var) (Set.singleton env) body
+        | LLetJsPropGet(var, obj, _, body) -> cur <- step (Some var) (freeValue obj) body
+        | LJsPropSet(obj, _, value, body) -> cur <- step None (Set.union (freeValue obj) (freeValue value)) body
+        | LLetJsPropGetDyn(var, obj, key, body) -> cur <- step (Some var) (Set.union (freeValue obj) (freeValue key)) body
+        | LJsPropSetDyn(obj, key, value, body) ->
+            cur <- step None (Set.unionMany [freeValue obj; freeValue key; freeValue value]) body
+        | LLetJsNewArray(var, elems, body) -> cur <- step (Some var) (freeValues elems) body
+        | LLetFuncAddr(var, _, body) -> cur <- step (Some var) Set.empty body
+        | LLetICGet(var, obj, _, _, body) -> cur <- step (Some var) (freeValue obj) body
+        | LPushCatch(_, body)
+        | LPopCatch body -> cur <- step None Set.empty body
+        | LLetCont(_, pars, _, contBody, body) ->
+            // Free vars of cont body minus params, union with free vars of body
+            cur <- step None (Set.difference (freeVarsL contBody) (Set.ofList pars)) body
+        | LCall(var, _, args, body)
+        | LJsCall(var, _, args, body) -> cur <- step (Some var) (freeValues args) body
+        | LCallIndirect(var, addr, args, body)
+        | LJsCallIndirect(var, addr, args, body)
+        | LJsClosureCall(var, addr, args, body)
+        | LInternalClosureCall(var, addr, args, body) ->
+            cur <- step (Some var) (Set.union (freeValue addr) (freeValues args)) body
+        | LAppCont(_, args) -> tailFv <- Some(freeValues args)
+        | LIfTaggedBool(cond, thn, els)
+        | LIfRawBool(cond, thn, els) -> tailFv <- Some(Set.unionMany [freeValue cond; freeVarsL thn; freeVarsL els])
+        | LTry(body, catches, catchAll) ->
+            let bodyFv = freeVarsL body
+            let catchFvs = catches |> List.map (fun (_, pars, h) ->
+                Set.difference (freeVarsL h) (Set.ofList pars))
+            let catchAllFv = catchAll |> Option.map freeVarsL |> Option.defaultValue Set.empty
+            tailFv <- Some(Set.unionMany (bodyFv :: catchAllFv :: catchFvs))
+        | LThrow(_, payload) -> tailFv <- Some(freeValues payload)
+        | LHalt v -> tailFv <- Some(freeValue v)
+    let mutable fv = tailFv.Value
+    for k = steps.Count - 1 downto 0 do
+        let bound, uses = steps.[k]
+        fv <- Set.union uses (match bound with Some v -> Set.remove v fv | None -> fv)
+    fv
 
 let rec private containsEnvGet (e: LExpr) : bool =
-    match e with
-    | LLetEnvGet _ -> true
-    | LLetVal(_, _, body)
-    | LLetPrim(_, _, _, body)
-    | LLetLoad(_, _, _, body)
-    | LStore(_, _, _, body)
-    | LLetAllocBox(_, _, body)
-    | LLetLoadBox(_, _, body)
-    | LStoreBox(_, _, body)
-    | LLetMakeClosure(_, _, _, body)
-    | LLetJsPropGet(_, _, _, body)
-    | LJsPropSet(_, _, _, body)
-    | LLetJsPropGetDyn(_, _, _, body)
-    | LJsPropSetDyn(_, _, _, body)
-    | LLetJsNewArray(_, _, body)
-    | LLetFuncAddr(_, _, body)
-    | LLetICGet(_, _, _, _, body)
-    | LCall(_, _, _, body)
-    | LCallIndirect(_, _, _, body)
-    | LJsCall(_, _, _, body)
-    | LJsCallIndirect(_, _, _, body)
-    | LJsClosureCall(_, _, _, body)
-    | LInternalClosureCall(_, _, _, body)
-    | LPushCatch(_, body)
-    | LPopCatch body
-    | LLetCont(_, _, _, _, body) -> containsEnvGet body
-    | LAppCont _ | LThrow _ | LHalt _ -> false
-    | LIfTaggedBool(_, thn, els)
-    | LIfRawBool(_, thn, els) -> containsEnvGet thn || containsEnvGet els
-    | LTry(body, catches, catchAll) ->
-        containsEnvGet body
-        || (catches |> List.exists (fun (_, _, h) -> containsEnvGet h))
-        || (catchAll |> Option.exists containsEnvGet)
+    // Along the chain with a loop (a continuation's own body is not looked into), then into the
+    // branches that end it.
+    let mutable cur = e
+    let mutable result : bool option = None
+    while result.IsNone do
+        match cur with
+        | LLetEnvGet _ -> result <- Some true
+        | LLetVal(_, _, body)
+        | LLetPrim(_, _, _, body)
+        | LLetLoad(_, _, _, body)
+        | LStore(_, _, _, body)
+        | LLetAllocBox(_, _, body)
+        | LLetLoadBox(_, _, body)
+        | LStoreBox(_, _, body)
+        | LLetMakeClosure(_, _, _, body)
+        | LLetJsPropGet(_, _, _, body)
+        | LJsPropSet(_, _, _, body)
+        | LLetJsPropGetDyn(_, _, _, body)
+        | LJsPropSetDyn(_, _, _, body)
+        | LLetJsNewArray(_, _, body)
+        | LLetFuncAddr(_, _, body)
+        | LLetICGet(_, _, _, _, body)
+        | LCall(_, _, _, body)
+        | LCallIndirect(_, _, _, body)
+        | LJsCall(_, _, _, body)
+        | LJsCallIndirect(_, _, _, body)
+        | LJsClosureCall(_, _, _, body)
+        | LInternalClosureCall(_, _, _, body)
+        | LPushCatch(_, body)
+        | LPopCatch body
+        | LLetCont(_, _, _, _, body) -> cur <- body
+        | LAppCont _ | LThrow _ | LHalt _ -> result <- Some false
+        | LIfTaggedBool(_, thn, els)
+        | LIfRawBool(_, thn, els) -> result <- Some(containsEnvGet thn || containsEnvGet els)
+        | LTry(body, catches, catchAll) ->
+            result <-
+                Some(
+                    containsEnvGet body
+                    || (catches |> List.exists (fun (_, _, h) -> containsEnvGet h))
+                    || (catchAll |> Option.exists containsEnvGet))
+    result.Value
 
 /// Does the expression read a slot of the closure environment variable
 /// (`Ident.closureEnv`, the operand of every lowered `CpsLetEnvGet`)? Reads of
