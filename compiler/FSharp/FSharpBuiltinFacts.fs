@@ -20,4 +20,9 @@ let facts : (string * PackBuiltinFacts) list =
       // .NET's text of a double from its JavaScript text (argument 0) and the number (argument 1).
       "fsharp_float_text_dotnet", referenceResult [ 0; 1 ]
       // The collection count, behind the identity table.
-      "fsharp_gc_count", { Domain = FSharpSemantics; RootArgs = []; Result = ResultIsNonRoot } ]
+      "fsharp_gc_count", { Domain = FSharpSemantics; RootArgs = []; Result = ResultIsNonRoot }
+      // Char.ToUpperInvariant / ToLowerInvariant above U+007F: a code point in, a code point out.
+      // The fold of an ordinal ignore-case comparison: a string in, a string out.
+      "fsharp_string_ordinal_ignore_case_fold", referenceResult [ 0 ]
+      "fsharp_char_to_upper_dotnet", { Domain = FSharpSemantics; RootArgs = []; Result = ResultIsNonRoot }
+      "fsharp_char_to_lower_dotnet", { Domain = FSharpSemantics; RootArgs = []; Result = ResultIsNonRoot } ]
