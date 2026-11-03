@@ -1,23 +1,198 @@
-/// Metadata for the F# pack's runtime builtins (js/FSharpRuntime/): what the
-/// generic backend needs to know about a builtin it has no table entry for.
-/// Supplied through the pack (Backend.LanguagePack.BuiltinFacts) so that a new
-/// F# builtin does not add a name to the shared compiler/IR/BuiltinMetadata.fs.
-///
-/// (The F# builtins that predate the pack mechanism are still named in the
-/// shared tables; only builtins added since are listed here.)
+/// Metadata for the F# pack's runtime builtins (js/FSharpRuntime/ and the ones the F# code
+/// generator emits inline): what the generic backend needs to know about each of them - semantic
+/// domain, heap-reference arguments and result, and whether the CSE passes may merge it. Supplied
+/// through the pack (Backend.LanguagePack.BuiltinFacts): the generic tables in
+/// compiler/IR/BuiltinMetadata.fs name no F# builtin.
 module Js.FSharpBackend.BuiltinFacts
 
 open Js.IR
 open Js.IR.SemanticDomains
 open Js.IR.BuiltinMetadata
 
-let private referenceResult (rootArgs: int list) : PackBuiltinFacts =
-    { Domain = FSharpSemantics; RootArgs = rootArgs; Result = ResultIsRoot }
+let private fsharp = packBuiltinFactsOf FSharpSemantics
+
+let private group (fact: PackBuiltinFacts) (names: string list) = names |> List.map (fun name -> name, fact)
 
 let facts : (string * PackBuiltinFacts) list =
-    [ // String(char[]): argument 0 is the compact code-unit array, the result a string.
-      "fsharp_string_from_char_array", referenceResult [ 0 ]
+    List.concat [
+      // String(char[]): argument 0 is the compact code-unit array, the result a string.
+      group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_string_from_char_array" ]
       // .NET's text of a double from its JavaScript text (argument 0) and the number (argument 1).
-      "fsharp_float_text_dotnet", referenceResult [ 0; 1 ]
+      group { fsharp with RootArgs = RootArgsAt [ 0; 1 ]; Result = ResultIsRoot } [ "fsharp_float_text_dotnet" ]
       // The collection count, behind the identity table.
-      "fsharp_gc_count", { Domain = FSharpSemantics; RootArgs = []; Result = ResultIsNonRoot } ]
+      group { fsharp with Result = ResultIsNonRoot } [ "fsharp_gc_count" ]
+      // The builtins named in the generic tables before the pack mechanism, with what those said.
+      group fsharp [
+          "fsharp_array_alloc"
+          "fsharp_array_alloc_raw"
+          "fsharp_array_alloc_root"
+          "fsharp_array_new"
+          "fsharp_array_wb"
+          "fsharp_byte_array_alloc"
+          "fsharp_byte_array_new"
+          "fsharp_char_to_string"
+          "fsharp_float_box_raw"
+          "fsharp_int64_to_string"
+          "fsharp_list_cons"
+          "fsharp_ref_field_wb"
+          "fsharp_resize_array_new"
+          "fsharp_tuple_new"
+          "fsharp_ucd_bidi_class"
+          "fsharp_ucd_bidi_mirroring_glyph"
+          "fsharp_ucd_bidi_paired_bracket"
+          "fsharp_ucd_bidi_paired_bracket_type"
+          "fsharp_ucd_canonical_combining_class"
+          "fsharp_ucd_canonical_compose"
+          "fsharp_ucd_canonical_decomposition"
+          "fsharp_ucd_compatibility_decomposition"
+          "fsharp_ucd_east_asian_width"
+          "fsharp_ucd_general_category"
+          "fsharp_ucd_grapheme_cluster_break"
+          "fsharp_ucd_indic_positional_category"
+          "fsharp_ucd_indic_syllabic_category"
+          "fsharp_ucd_is_alphabetic"
+          "fsharp_ucd_is_bidi_control"
+          "fsharp_ucd_is_default_ignorable"
+          "fsharp_ucd_is_emoji"
+          "fsharp_ucd_is_emoji_component"
+          "fsharp_ucd_is_emoji_modifier"
+          "fsharp_ucd_is_emoji_modifier_base"
+          "fsharp_ucd_is_emoji_presentation"
+          "fsharp_ucd_is_extended_pictographic"
+          "fsharp_ucd_is_grapheme_base"
+          "fsharp_ucd_is_grapheme_extend"
+          "fsharp_ucd_is_id_continue"
+          "fsharp_ucd_is_id_start"
+          "fsharp_ucd_is_join_control"
+          "fsharp_ucd_is_lowercase"
+          "fsharp_ucd_is_math"
+          "fsharp_ucd_is_noncharacter"
+          "fsharp_ucd_is_uppercase"
+          "fsharp_ucd_is_variation_selector"
+          "fsharp_ucd_is_white_space"
+          "fsharp_ucd_is_xid_continue"
+          "fsharp_ucd_is_xid_start"
+          "fsharp_ucd_joining_group"
+          "fsharp_ucd_joining_type"
+          "fsharp_ucd_line_break"
+          "fsharp_ucd_nfc_quick_check"
+          "fsharp_ucd_nfd_quick_check"
+          "fsharp_ucd_nfkc_quick_check"
+          "fsharp_ucd_nfkd_quick_check"
+          "fsharp_ucd_script"
+          "fsharp_ucd_sentence_break"
+          "fsharp_ucd_simple_lowercase"
+          "fsharp_ucd_simple_titlecase"
+          "fsharp_ucd_simple_uppercase"
+          "fsharp_ucd_vertical_orientation"
+          "fsharp_ucd_word_break" ]
+      group { fsharp with RootArgs = RootArgsAt [0] } [
+          "fsharp_array_backed_pop"
+          "fsharp_float_to_string"
+          "fsharp_string_builder_to_string"
+          "fsharp_string_substring"
+          "fsharp_string_to_lower"
+          "fsharp_string_to_upper"
+          "fsharp_string_trim"
+          "fsharp_string_trim_end"
+          "fsharp_string_trim_start" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; LowIrCse = true } [
+          "fsharp_array_get_index"
+          "fsharp_resize_array_get_index" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LowIrCse = true } [
+          "fsharp_array_get_index_raw"
+          "fsharp_array_get_index_raw_known_length"
+          "fsharp_array_get_index_raw_unchecked"
+          "fsharp_array_len_smi"
+          "fsharp_byte_array_len_smi"
+          "fsharp_resize_array_len_smi" ]
+      group { fsharp with RootArgs = RootArgsAt [0; 2]; Result = ResultIsNonRoot; DummyResult = true } [
+          "fsharp_array_set"
+          "fsharp_byte_array_set_u8"
+          "fsharp_resize_array_set" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LowIrCse = true; IntegerRange = Some(UnsignedIntegerResult 16) } [
+          "fsharp_byte_array_get_u16_be_unchecked" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LowIrCse = true; IntegerRange = Some(UnsignedIntegerResult 32) } [
+          "fsharp_byte_array_get_u32_be_unchecked" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LowIrCse = true; IntegerRange = Some(UnsignedIntegerResult 8) } [
+          "fsharp_byte_array_get_u8_known_length"
+          "fsharp_byte_array_get_u8_raw"
+          "fsharp_byte_array_get_u8_unchecked" ]
+      group { fsharp with Result = ResultIsNonRoot; LinearCse = true; LowIrCse = true } [
+          "fsharp_char_is_css_ident_char_ascii"
+          "fsharp_char_is_css_ident_start_ascii"
+          "fsharp_char_is_digit_ascii"
+          "fsharp_char_is_hex_digit_ascii"
+          "fsharp_char_is_html_attr_name_ascii"
+          "fsharp_char_is_html_ident_char_ascii"
+          "fsharp_char_is_html_ident_start_ascii"
+          "fsharp_char_is_letter_ascii"
+          "fsharp_char_is_letter_or_digit_ascii"
+          "fsharp_char_is_whitespace_ascii" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; LinearCse = true; LowIrCse = true } [
+          "fsharp_compact_field_get"
+          "fsharp_list_head"
+          "fsharp_list_tail"
+          "fsharp_private_immutable_field_get"
+          "fsharp_private_immutable_field_get_raw"
+          "fsharp_private_immutable_field_get_unchecked" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LinearCse = true; LowIrCse = true } [
+          "fsharp_compact_field_get_smi"
+          "fsharp_private_field_get_smi"
+          "fsharp_private_field_get_smi_unchecked"
+          "fsharp_private_immutable_field_get_smi"
+          "fsharp_private_union_tag"
+          "fsharp_string_ends_with_lit"
+          "fsharp_string_ends_with_lower_lit"
+          "fsharp_string_eq_lit"
+          "fsharp_string_eq_lit_value"
+          "fsharp_string_eq_lower_lit"
+          "fsharp_string_index_of_char"
+          "fsharp_string_length_unchecked_value"
+          "fsharp_string_length_value"
+          "fsharp_string_starts_with_lit"
+          "fsharp_string_starts_with_lower_lit"
+          "fsharp_union_tag" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; DummyResult = true } [
+          "fsharp_compact_field_set_smi"
+          "fsharp_private_field_set_smi"
+          "fsharp_resize_array_splice"
+          "fsharp_ucd_copy_to_byte_array" ]
+      group { fsharp with RootArgs = RootArgsAt [1; 2] } [
+          "fsharp_float_arith" ]
+      group { fsharp with RootArgs = RootArgsAt [1; 2]; Result = ResultIsNonRoot } [
+          "fsharp_float_compare_raw" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot } [
+          "fsharp_float_from_value_raw"
+          "fsharp_float_parse_ok_raw"
+          "fsharp_float_unbox_raw"
+          "fsharp_int64_parse_ok_raw"
+          "fsharp_int64_parse_radix_ok_raw"
+          "fsharp_int64_parse_radix_raw"
+          "fsharp_int64_parse_raw"
+          "fsharp_uint64_parse_ok_raw"
+          "fsharp_uint64_parse_radix_ok_raw" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; DirectInlineEffect = true } [
+          "fsharp_private_field_add_smi_unchecked" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; DummyResult = true; DirectInlineEffect = true } [
+          "fsharp_private_field_set_smi_unchecked" ]
+      group { fsharp with RootArgs = RootArgsAt [0; 2]; Result = ResultIsNonRoot; DummyResult = true; DirectInlineEffect = true } [
+          "fsharp_private_field_set_unchecked" ]
+      group { fsharp with RootArgs = RootArgsAt [0; 1]; Result = ResultIsNonRoot; DummyResult = true } [
+          "fsharp_resize_array_push" ]
+      group { fsharp with RootArgs = RootArgsAt [0]; Result = ResultIsNonRoot; LinearCse = true; LowIrCse = true; IntegerRange = Some(UnsignedIntegerResult 16) } [
+          "fsharp_string_char_code_at"
+          "fsharp_string_char_code_at_unchecked" ]
+      group { fsharp with RootArgs = RootArgsAt [0; 1]; Result = ResultIsNonRoot } [
+          "fsharp_string_contains"
+          "fsharp_string_index_of" ]
+      group { fsharp with RootArgs = RootArgsAt [0; 1]; Result = ResultIsNonRoot; LinearCse = true; LowIrCse = true } [
+          "fsharp_string_ends_with"
+          "fsharp_string_starts_with" ]
+      group { fsharp with RootArgs = RootArgsAt [0; 1; 2] } [
+          "fsharp_string_replace"
+          "fsharp_string_split_parts"
+          "fsharp_string_split_parts_remove_empty" ]
+      group { fsharp with Result = ResultIsNonRoot; LowIrCse = true } [
+          "fsharp_ucd_data_length" ]
+    ]

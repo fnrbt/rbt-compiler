@@ -59,14 +59,6 @@ type FSharpStringScalarAccess =
     | StringLengthValue of FSharpStringScalarBoundsMode
     | StringCharCodeAt of FSharpStringScalarBoundsMode
 
-type FSharpStringBuiltin =
-    | FSharpStringRootArgs of int list
-
-type FSharpFloatBuiltin =
-    | FSharpFloatUnary
-    | FSharpFloatBinary
-    | FSharpFloatOpcodeBinary
-
 /// The heap-reference arguments of a builtin: the ones at these indexes, or all.
 type BuiltinRootArgs =
     | RootArgsAt of int list
@@ -107,10 +99,32 @@ type FreshAggregateProjectionShape =
 /// its own here instead of adding names to them. Empty unless a pack is installed.
 type PackBuiltinFacts = {
     Domain: SemanticDomain
-    /// Indexes of the arguments that are heap references (roots at the call).
-    RootArgs: int list
+    /// The arguments that are heap references (roots at the call): builtinRootArgMask.
+    RootArgs: BuiltinRootArgs
+    /// resultRootKind.
     Result: BuiltinResultRootKind
+    /// A pure read the linear-IR CSE may merge (and so the LowIR CSE): isLinearCseBuiltinName.
+    LinearCse: bool
+    /// A read only the LowIR CSE merges: isLowIrCseBuiltinName (true also when LinearCse is).
+    LowIrCse: bool
+    /// The result is a dummy (a write): hasOnlyDummyResult.
+    DummyResult: bool
+    /// A store simple enough for the LowIR direct-call inliner: isSimpleDirectInlineEffectBuiltinName.
+    DirectInlineEffect: bool
+    /// tryIntegerResultRange.
+    IntegerRange: BuiltinIntegerResultRange option
 }
+
+/// A builtin of this domain with no root argument and nothing else known.
+let packBuiltinFactsOf (domain: SemanticDomain) : PackBuiltinFacts =
+    { Domain = domain
+      RootArgs = RootArgsAt []
+      Result = ResultRootUnknown
+      LinearCse = false
+      LowIrCse = false
+      DummyResult = false
+      DirectInlineEffect = false
+      IntegerRange = None }
 
 let private packBuiltinFacts =
     Collections.Generic.Dictionary<string, PackBuiltinFacts>(StringComparer.Ordinal)
@@ -149,159 +163,6 @@ let tryHeapRecordConstructor (name: string) = packHeapRecords name
 
 let private hasPrefix (prefix: string) (value: string) =
     value.StartsWith(prefix, StringComparison.Ordinal)
-
-let private knownFSharpBuiltinNames =
-    Set.ofList [
-        "fsharp_array_alloc"
-        "fsharp_array_alloc_raw"
-        "fsharp_array_alloc_root"
-        "fsharp_array_get_index"
-        "fsharp_array_get_index_raw"
-        "fsharp_array_get_index_raw_known_length"
-        "fsharp_array_get_index_raw_unchecked"
-        "fsharp_array_len_smi"
-        "fsharp_array_new"
-        "fsharp_array_set"
-        "fsharp_array_wb"
-        "fsharp_array_backed_pop"
-        "fsharp_byte_array_alloc"
-        "fsharp_byte_array_get_u16_be_unchecked"
-        "fsharp_byte_array_get_u32_be_unchecked"
-        "fsharp_byte_array_get_u8_known_length"
-        "fsharp_byte_array_get_u8_raw"
-        "fsharp_byte_array_get_u8_unchecked"
-        "fsharp_byte_array_len_smi"
-        "fsharp_byte_array_new"
-        "fsharp_byte_array_set_u8"
-        "fsharp_char_is_css_ident_char_ascii"
-        "fsharp_char_is_css_ident_start_ascii"
-        "fsharp_char_is_digit_ascii"
-        "fsharp_char_is_hex_digit_ascii"
-        "fsharp_char_is_html_attr_name_ascii"
-        "fsharp_char_is_html_ident_char_ascii"
-        "fsharp_char_is_html_ident_start_ascii"
-        "fsharp_char_is_letter_ascii"
-        "fsharp_char_is_letter_or_digit_ascii"
-        "fsharp_char_is_whitespace_ascii"
-        "fsharp_char_to_string"
-        "fsharp_compact_field_get"
-        "fsharp_compact_field_get_smi"
-        "fsharp_compact_field_set_smi"
-        "fsharp_float_arith"
-        "fsharp_float_box_raw"
-        "fsharp_float_compare_raw"
-        "fsharp_float_from_value_raw"
-        "fsharp_float_parse_ok_raw"
-        "fsharp_float_to_string"
-        "fsharp_float_unbox_raw"
-        "fsharp_int64_to_string"
-        "fsharp_int64_parse_ok_raw"
-        "fsharp_int64_parse_radix_ok_raw"
-        "fsharp_int64_parse_radix_raw"
-        "fsharp_int64_parse_raw"
-        "fsharp_uint64_parse_ok_raw"
-        "fsharp_uint64_parse_radix_ok_raw"
-        "fsharp_list_cons"
-        "fsharp_list_head"
-        "fsharp_list_tail"
-        "fsharp_private_field_add_smi_unchecked"
-        "fsharp_private_field_get_smi"
-        "fsharp_private_field_get_smi_unchecked"
-        "fsharp_private_field_set_smi"
-        "fsharp_private_field_set_smi_unchecked"
-        "fsharp_private_field_set_unchecked"
-        "fsharp_private_immutable_field_get"
-        "fsharp_private_immutable_field_get_raw"
-        "fsharp_private_immutable_field_get_smi"
-        "fsharp_private_immutable_field_get_unchecked"
-        "fsharp_private_union_tag"
-        "fsharp_ref_field_wb"
-        "fsharp_resize_array_get_index"
-        "fsharp_resize_array_len_smi"
-        "fsharp_resize_array_new"
-        "fsharp_resize_array_push"
-        "fsharp_resize_array_set"
-        "fsharp_resize_array_splice"
-        "fsharp_string_builder_to_string"
-        "fsharp_string_char_code_at"
-        "fsharp_string_char_code_at_unchecked"
-        "fsharp_string_contains"
-        "fsharp_string_ends_with"
-        "fsharp_string_ends_with_lit"
-        "fsharp_string_ends_with_lower_lit"
-        "fsharp_string_eq_lit"
-        "fsharp_string_eq_lit_value"
-        "fsharp_string_eq_lower_lit"
-        "fsharp_string_index_of"
-        "fsharp_string_index_of_char"
-        "fsharp_string_length_unchecked_value"
-        "fsharp_string_length_value"
-        "fsharp_string_replace"
-        "fsharp_string_split_parts"
-        "fsharp_string_split_parts_remove_empty"
-        "fsharp_string_starts_with"
-        "fsharp_string_starts_with_lit"
-        "fsharp_string_starts_with_lower_lit"
-        "fsharp_string_substring"
-        "fsharp_string_to_lower"
-        "fsharp_string_to_upper"
-        "fsharp_string_trim"
-        "fsharp_string_trim_end"
-        "fsharp_string_trim_start"
-        "fsharp_tuple_new"
-        "fsharp_ucd_bidi_class"
-        "fsharp_ucd_bidi_mirroring_glyph"
-        "fsharp_ucd_bidi_paired_bracket"
-        "fsharp_ucd_bidi_paired_bracket_type"
-        "fsharp_ucd_canonical_combining_class"
-        "fsharp_ucd_canonical_compose"
-        "fsharp_ucd_canonical_decomposition"
-        "fsharp_ucd_compatibility_decomposition"
-        "fsharp_ucd_copy_to_byte_array"
-        "fsharp_ucd_data_length"
-        "fsharp_ucd_east_asian_width"
-        "fsharp_ucd_general_category"
-        "fsharp_ucd_grapheme_cluster_break"
-        "fsharp_ucd_indic_positional_category"
-        "fsharp_ucd_indic_syllabic_category"
-        "fsharp_ucd_is_alphabetic"
-        "fsharp_ucd_is_bidi_control"
-        "fsharp_ucd_is_default_ignorable"
-        "fsharp_ucd_is_emoji"
-        "fsharp_ucd_is_emoji_component"
-        "fsharp_ucd_is_emoji_modifier"
-        "fsharp_ucd_is_emoji_modifier_base"
-        "fsharp_ucd_is_emoji_presentation"
-        "fsharp_ucd_is_extended_pictographic"
-        "fsharp_ucd_is_grapheme_base"
-        "fsharp_ucd_is_grapheme_extend"
-        "fsharp_ucd_is_id_continue"
-        "fsharp_ucd_is_id_start"
-        "fsharp_ucd_is_join_control"
-        "fsharp_ucd_is_lowercase"
-        "fsharp_ucd_is_math"
-        "fsharp_ucd_is_noncharacter"
-        "fsharp_ucd_is_uppercase"
-        "fsharp_ucd_is_variation_selector"
-        "fsharp_ucd_is_white_space"
-        "fsharp_ucd_is_xid_continue"
-        "fsharp_ucd_is_xid_start"
-        "fsharp_ucd_joining_group"
-        "fsharp_ucd_joining_type"
-        "fsharp_ucd_line_break"
-        "fsharp_ucd_nfc_quick_check"
-        "fsharp_ucd_nfd_quick_check"
-        "fsharp_ucd_nfkc_quick_check"
-        "fsharp_ucd_nfkd_quick_check"
-        "fsharp_ucd_script"
-        "fsharp_ucd_sentence_break"
-        "fsharp_ucd_simple_lowercase"
-        "fsharp_ucd_simple_titlecase"
-        "fsharp_ucd_simple_uppercase"
-        "fsharp_ucd_vertical_orientation"
-        "fsharp_ucd_word_break"
-        "fsharp_union_tag"
-    ]
 
 let private knownSharedAbiBuiltinNames =
     Set.ofList [
@@ -941,66 +802,12 @@ let fSharpStringCharCodeAtBuiltinName bounds =
 let isFSharpStringScalarAccessBuiltinName name =
     tryFSharpStringScalarAccessBuiltinName name |> Option.isSome
 
-let tryFSharpStringBuiltinName =
-    function
-    | "fsharp_string_builder_to_string"
-    | "fsharp_string_char_code_at"
-    | "fsharp_string_char_code_at_unchecked"
-    | "fsharp_string_ends_with_lit"
-    | "fsharp_string_ends_with_lower_lit"
-    | "fsharp_string_eq_lit"
-    | "fsharp_string_eq_lit_value"
-    | "fsharp_string_eq_lower_lit"
-    | "fsharp_string_index_of_char"
-    | "fsharp_string_length_unchecked_value"
-    | "fsharp_string_length_value"
-    | "fsharp_string_starts_with_lit"
-    | "fsharp_string_starts_with_lower_lit"
-    | "fsharp_string_substring"
-    | "fsharp_string_to_lower"
-    | "fsharp_string_to_upper"
-    | "fsharp_string_trim"
-    | "fsharp_string_trim_end"
-    | "fsharp_string_trim_start" ->
-        Some(FSharpStringRootArgs [0])
-    | "fsharp_string_contains"
-    | "fsharp_string_ends_with"
-    | "fsharp_string_index_of"
-    | "fsharp_string_starts_with" ->
-        Some(FSharpStringRootArgs [0; 1])
-    | "fsharp_string_replace"
-    | "fsharp_string_split_parts"
-    | "fsharp_string_split_parts_remove_empty" ->
-        Some(FSharpStringRootArgs [0; 1; 2])
-    | _ ->
-        None
-
-let isFSharpStringBuiltinName name =
-    tryFSharpStringBuiltinName name |> Option.isSome
-
-let tryFSharpFloatBuiltinName =
-    function
-    | "fsharp_float_from_value_raw"
-    | "fsharp_float_unbox_raw" ->
-        Some FSharpFloatUnary
-    | "fsharp_float_arith"
-    | "fsharp_float_compare_raw" ->
-        Some FSharpFloatOpcodeBinary
-    | _ ->
-        None
-
-let isFSharpFloatBuiltinName name =
-    tryFSharpFloatBuiltinName name |> Option.isSome
-
-let private isJavaScriptStringScalarAccessBuiltinName name =
+let private isStringScalarAccessBuiltinName name =
     match name with
     | "js_string_length_value"
     | "js_string_char_code_at" -> true
     | _ -> false
 
-let isStringScalarAccessBuiltinName name =
-    isFSharpStringScalarAccessBuiltinName name
-    || isJavaScriptStringScalarAccessBuiltinName name
 
 let isFSharpByteArrayGetU8UncheckedBuiltinName (name: string) =
     match tryFSharpByteArrayReadBuiltinName name with
@@ -1018,16 +825,10 @@ let isFSharpByteArrayGetU8RawOrUncheckedBuiltinName (name: string) =
     | Some { Width = ByteArrayReadU8; Bounds = ByteArrayUncheckedBounds } -> true
     | _ -> false
 
-let tryIntegerResultRange name =
-    match tryFSharpByteArrayReadBuiltinName name with
-    | Some { Width = ByteArrayReadU8 } -> Some(UnsignedIntegerResult 8)
-    | Some { Width = ByteArrayReadU16BE } -> Some(UnsignedIntegerResult 16)
-    | Some { Width = ByteArrayReadU32BE } -> Some(UnsignedIntegerResult 32)
-    | None ->
-        match tryFSharpStringScalarAccessBuiltinName name with
-        | Some(StringCharCodeAt _) -> Some(UnsignedIntegerResult 16)
-        | Some(StringLengthValue _)
-        | None -> None
+let tryIntegerResultRange (name: string) =
+    match tryPackBuiltinFacts name with
+    | Some fact -> fact.IntegerRange
+    | None -> None
 
 let tryFSharpPrivateFieldSmiBuiltinName =
     function
@@ -1083,82 +884,35 @@ let isSmiProducingBuiltinName =
         tryFSharpCompactFieldFactKind name = Some CompactFieldSmi
         || tryFSharpCompactFieldFactKind name = Some CompactImmutableFieldSmi
 
-let isSimpleDirectInlineEffectBuiltinName =
-    function
-    | name when
-        tryFSharpPrivateFieldSmiBuiltinName name = Some PrivateFieldSetSmiUnchecked
-        || tryFSharpPrivateFieldSmiBuiltinName name = Some PrivateFieldAddSmiUnchecked -> true
-    | "fsharp_private_field_set_unchecked"
-        -> true
-    | _ -> false
+let isSimpleDirectInlineEffectBuiltinName (name: string) =
+    match tryPackBuiltinFacts name with
+    | Some fact -> fact.DirectInlineEffect
+    | None -> false
 
 let isLinearCseBuiltinName (name: string) =
     match name with
-    | _ when isFSharpCharPredicateName name -> true
-    | "fsharp_list_head"
-    | "fsharp_list_tail"
-    | "fsharp_union_tag"
-    | "fsharp_private_union_tag"
-    | "fsharp_compact_field_get"
-    | "fsharp_compact_field_get_smi"
-    | "fsharp_private_field_get_smi_unchecked"
-    | "fsharp_private_field_get_smi"
-    | "fsharp_private_immutable_field_get"
-    | "fsharp_private_immutable_field_get_unchecked"
-    | "fsharp_private_immutable_field_get_raw"
-    | "fsharp_private_immutable_field_get_smi"
-    | "fsharp_string_index_of_char"
-    | "fsharp_string_eq_lower_lit"
-    | "fsharp_string_eq_lit"
-    | "fsharp_string_eq_lit_value"
-    | "fsharp_string_starts_with"
-    | "fsharp_string_starts_with_lit"
-    | "fsharp_string_starts_with_lower_lit"
-    | "fsharp_string_ends_with"
-    | "fsharp_string_ends_with_lit"
-    | "fsharp_string_ends_with_lower_lit" -> true
+    | _ when packBuiltinFacts.Count > 0 && packBuiltinFacts.ContainsKey name -> packBuiltinFacts.[name].LinearCse
     | _ when isStringScalarAccessBuiltinName name -> true
     | _ -> false
 
 let isLowIrCseBuiltinName (name: string) =
-    if isLinearCseBuiltinName name then
+    if packBuiltinFacts.Count > 0 && packBuiltinFacts.ContainsKey name then
+        packBuiltinFacts.[name].LowIrCse
+    elif isLinearCseBuiltinName name then
         true
     else
         match name with
         | "arr_get_index"
-        | "fsharp_resize_array_get_index"
-        | "fsharp_array_get_index"
-        | "fsharp_array_get_index_raw"
-        | "fsharp_array_get_index_raw_known_length"
-        | "fsharp_array_get_index_raw_unchecked"
-        | "fsharp_byte_array_get_u8_raw"
-        | "fsharp_byte_array_get_u8_known_length"
-        | "fsharp_byte_array_get_u8_unchecked"
-        | "fsharp_byte_array_get_u16_be_unchecked"
-        | "fsharp_byte_array_get_u32_be_unchecked"
         | "arr_len_smi"
-        | "fsharp_resize_array_len_smi"
-        | "fsharp_array_len_smi"
-        | "fsharp_byte_array_len_smi"
-        | "fsharp_ucd_data_length"
         | "str_eq" -> true
         | _ -> false
 
 let hasOnlyDummyResult (name: string) =
     match name with
-    | "fsharp_compact_field_set_smi"
-    | "fsharp_private_field_set_smi_unchecked"
-    | "fsharp_private_field_set_smi"
-    | "fsharp_private_field_set_unchecked"
-    | "fsharp_array_set"
-    | "fsharp_byte_array_set_u8"
-    | "fsharp_ucd_copy_to_byte_array"
-    | "fsharp_resize_array_set"
-    | "fsharp_resize_array_splice"
+    | _ when packBuiltinFacts.Count > 0 && packBuiltinFacts.ContainsKey name -> packBuiltinFacts.[name].DummyResult
     | "arr_set"
     | "hidden_slot_set"
-    | "method_arr_push"
-    | "fsharp_resize_array_push" -> true
+    | "method_arr_push" -> true
     | _ -> false
 
 let builtinRootArgMask (name: string) (argCount: int) =
@@ -1169,7 +923,10 @@ let builtinRootArgMask (name: string) (argCount: int) =
     let none () = Array.create argCount false
 
     let tryPackMask () =
-        tryPackBuiltinFacts name |> Option.map (fun fact -> only fact.RootArgs)
+        match tryPackBuiltinFacts name with
+        | Some { RootArgs = RootArgsAt indexes } -> Some(only indexes)
+        | Some { RootArgs = AllRootArgs } -> Some(all())
+        | None -> None
 
     let tryKnownMask () =
         match name with
@@ -1178,24 +935,13 @@ let builtinRootArgMask (name: string) (argCount: int) =
             Some(only [0])
         | "allocNumber"
         | "allocString"
-        | "fsharp_float_box_raw"
         | "json_buffer_byte"
         | "json_buffer_retain_slice"
         | "stringEqual" ->
             Some(none())
         | "str_concat" ->
             Some(all())
-        | "fsharp_float_parse_ok_raw"
-        | "fsharp_float_to_string"
-        | "fsharp_int64_parse_ok_raw"
-        | "fsharp_int64_parse_raw" ->
-            Some(only [0])
-        | "fsharp_int64_parse_radix_ok_raw"
-        | "fsharp_int64_parse_radix_raw" ->
-            Some(only [0])
-        | "fsharp_uint64_parse_ok_raw" ->
-            Some(only [0])
-        | "fsharp_uint64_parse_radix_ok_raw" ->
+        | "debug_arr_raw_len" ->
             Some(only [0])
         | _ ->
             None
@@ -1206,83 +952,13 @@ let builtinRootArgMask (name: string) (argCount: int) =
         | true, AllRootArgs -> Some(all())
         | false, _ -> None
 
-    let tryLegacyStringMask () =
-        match name with
-        | _ when isFSharpStringBuiltinName name ->
-            match tryFSharpStringBuiltinName name with
-            | Some(FSharpStringRootArgs indexes) ->
-                Some(only indexes)
-            | None ->
-                None
-        | _ when isJavaScriptStringScalarAccessBuiltinName name ->
-            Some(only [0])
-        | _ ->
-            None
-
-    let tryFSharpScalarMask () =
-        match name with
-        | _ when isFSharpFloatBuiltinName name ->
-            match tryFSharpFloatBuiltinName name with
-            | Some FSharpFloatUnary ->
-                Some(only [0])
-            | Some FSharpFloatBinary ->
-                Some(all())
-            | Some FSharpFloatOpcodeBinary ->
-                Some(only [1; 2])
-            | None ->
-                None
-        | "fsharp_resize_array_len_smi"
-        | "fsharp_array_len_smi"
-        | "fsharp_byte_array_len_smi"
-        | "fsharp_resize_array_get_index"
-        | "fsharp_array_get_index"
-        | "fsharp_array_get_index_raw"
-        | "fsharp_array_get_index_raw_known_length"
-        | "fsharp_array_get_index_raw_unchecked"
-        | "fsharp_byte_array_get_u8_raw"
-        | "fsharp_byte_array_get_u8_known_length"
-        | "fsharp_byte_array_get_u8_unchecked"
-        | "fsharp_byte_array_get_u16_be_unchecked"
-        | "fsharp_byte_array_get_u32_be_unchecked"
-        | "debug_arr_raw_len"
-        | "fsharp_list_head"
-        | "fsharp_list_tail"
-        | "fsharp_union_tag"
-        | "fsharp_private_union_tag"
-        | "fsharp_compact_field_get"
-        | "fsharp_compact_field_get_smi"
-        | "fsharp_private_field_get_smi_unchecked"
-        | "fsharp_private_field_get_smi"
-        | "fsharp_private_immutable_field_get"
-        | "fsharp_private_immutable_field_get_unchecked"
-        | "fsharp_private_immutable_field_get_raw"
-        | "fsharp_private_immutable_field_get_smi"
-        | "fsharp_private_field_set_smi_unchecked"
-        | "fsharp_private_field_set_smi"
-        | "fsharp_compact_field_set_smi"
-        | "fsharp_private_field_add_smi_unchecked" ->
-            Some(only [0])
-        | "fsharp_resize_array_push" ->
-            Some(only [0; 1])
-        | "fsharp_array_backed_pop" ->
-            Some(only [0])
-        | "fsharp_resize_array_splice" ->
-            Some(only [0])
-        | "fsharp_resize_array_set"
-        | "fsharp_array_set"
-        | "fsharp_byte_array_set_u8"
-        | "fsharp_private_field_set_unchecked" ->
-            Some(only [0; 2])
-        | "fsharp_ucd_copy_to_byte_array" ->
-            Some(only [0])
-        | _ ->
-            None
+    let tryStringScalarMask () =
+        if isStringScalarAccessBuiltinName name then Some(only [0]) else None
 
     [ tryPackMask
       tryKnownMask
       tryJavaScriptMask
-      tryLegacyStringMask
-      tryFSharpScalarMask ]
+      tryStringScalarMask ]
     |> List.tryPick (fun tryMask -> tryMask())
     |> Option.defaultValue (none())
 
@@ -1317,75 +993,22 @@ let resultRootKind (name: string) =
     | "objSetNamedObjectPropFillNewShape"
     | "heap_abs_from_ref" -> ResultIsNonRoot
     | _ when Set.contains name knownNonRootDomResultBuiltinNames -> ResultIsNonRoot
-    | _ when isFSharpCharPredicateName name -> ResultIsNonRoot
     | _ when isStringScalarAccessBuiltinName name -> ResultIsNonRoot
     | "js_value_kind"
-    | "fsharp_string_index_of_char"
-    | "fsharp_string_eq_lower_lit"
-    | "fsharp_string_eq_lit"
-    | "fsharp_string_eq_lit_value"
-    | "fsharp_string_starts_with"
-    | "fsharp_string_starts_with_lit"
-    | "fsharp_string_starts_with_lower_lit"
-    | "fsharp_string_ends_with"
-    | "fsharp_string_ends_with_lit"
-    | "fsharp_string_ends_with_lower_lit"
-    | "fsharp_string_index_of"
-    | "fsharp_string_contains"
     | "arr_shape"
     | "arr_len"
     | "arr_len_smi"
-    | "fsharp_resize_array_len_smi"
-    | "fsharp_array_len_smi"
-    | "fsharp_array_get_index_raw"
-    | "fsharp_array_get_index_raw_known_length"
-    | "fsharp_array_get_index_raw_unchecked"
-    | "fsharp_byte_array_len_smi"
-    | "fsharp_byte_array_get_u8_raw"
-    | "fsharp_byte_array_get_u8_known_length"
-    | "fsharp_byte_array_get_u8_unchecked"
-    | "fsharp_byte_array_get_u16_be_unchecked"
-    | "fsharp_byte_array_get_u32_be_unchecked"
     | "arr_has_index"
     | "method_arr_push"
-    | "fsharp_resize_array_push"
-    | "fsharp_resize_array_set"
-    | "fsharp_resize_array_splice"
     | "debug_arr_raw_len"
     | "number_to_int_raw"
-    | "fsharp_int64_parse_ok_raw"
-    | "fsharp_int64_parse_radix_ok_raw"
-    | "fsharp_int64_parse_radix_raw"
-    | "fsharp_int64_parse_raw"
-    | "fsharp_uint64_parse_ok_raw"
-    | "fsharp_uint64_parse_radix_ok_raw"
-    | "fsharp_float_from_value_raw"
-    | "fsharp_float_parse_ok_raw"
-    | "fsharp_float_unbox_raw"
-    | "fsharp_float_compare_raw"
-    | "js_array_length_value"
-    | "fsharp_union_tag"
-    | "fsharp_private_union_tag"
-    | "fsharp_private_field_get_smi_unchecked"
-    | "fsharp_private_field_get_smi"
-    | "fsharp_compact_field_get_smi"
-    | "fsharp_private_immutable_field_get_smi"
-    | "fsharp_private_field_set_smi_unchecked"
-    | "fsharp_private_field_set_smi"
-    | "fsharp_compact_field_set_smi"
-    | "fsharp_private_field_set_unchecked"
-    | "fsharp_private_field_add_smi_unchecked"
-    | "fsharp_array_set"
-    | "fsharp_byte_array_set_u8"
-    | "fsharp_ucd_copy_to_byte_array"
-    | "fsharp_ucd_data_length" -> ResultIsNonRoot
+    | "js_array_length_value" -> ResultIsNonRoot
 
     | _ -> ResultRootUnknown
 
 let semanticDomain (name: string) =
     match name with
     | _ when packBuiltinFacts.Count > 0 && packBuiltinFacts.ContainsKey name -> packBuiltinFacts.[name].Domain
-    | _ when Set.contains name knownFSharpBuiltinNames -> FSharpSemantics
     | _ when (tryHeapRecordConstructor name).IsSome -> (tryHeapRecordConstructor name).Value.Domain
     | "NewArray"
     | "ArrayGet"
