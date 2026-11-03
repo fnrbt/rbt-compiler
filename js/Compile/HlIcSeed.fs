@@ -115,10 +115,6 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             HL.JsOp(op, List.map (go allowRewrite inLoop) args)
         | HL.FSharpOp(op, args) ->
             HL.FSharpOp(op, List.map (go allowRewrite inLoop) args)
-        | HL.FSharpFieldGet(op, receiver, slot) ->
-            HL.FSharpFieldGet(op, go allowRewrite inLoop receiver, go allowRewrite inLoop slot)
-        | HL.FSharpFieldSet(op, receiver, slot, value) ->
-            HL.FSharpFieldSet(op, go allowRewrite inLoop receiver, go allowRewrite inLoop slot, go allowRewrite inLoop value)
         | HL.JsPropGet(obj, name) when allowRewrite && inLoop ->
             Js.Runtime.StructuredClone.registerPropertyName name
             let propHash, icDataAddr = allocNamedICSlot name

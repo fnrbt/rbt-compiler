@@ -106,8 +106,6 @@ let rec isSimple (e: HL.Expr) : bool =
     | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
     | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
         args |> List.forall isSimple
-    | HL.FSharpFieldGet(_, receiver, slot) -> isSimple receiver && isSimple slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> isSimple receiver && isSimple slot && isSimple value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -128,8 +126,6 @@ let rec hasControlFlow (e: HL.Expr) : bool =
     | HL.Seq(e1, e2) -> hasControlFlow e1 || hasControlFlow e2
     | HL.Let(_, rhs, body) -> hasControlFlow rhs || hasControlFlow body
     | HL.Set(_, value) -> hasControlFlow value
-    | HL.FSharpFieldGet(_, receiver, slot) -> hasControlFlow receiver || hasControlFlow slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> hasControlFlow receiver || hasControlFlow slot || hasControlFlow value
     | _ -> false
 
 /// Replace all THalt(x) in a term with cont(x).
@@ -381,15 +377,6 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     | HL.SemanticBuiltin(builtin, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.SemanticBuiltin(builtin, args'))
-    | HL.FSharpFieldGet(op, receiver, slot) ->
-        let receiver', b1 = liftArg gen receiver
-        let slot', b2 = liftArg gen slot
-        wrapBinds (b1 @ b2) (HL.FSharpFieldGet(op, receiver', slot'))
-    | HL.FSharpFieldSet(op, receiver, slot, value) ->
-        let receiver', b1 = liftArg gen receiver
-        let slot', b2 = liftArg gen slot
-        let value', b3 = liftArg gen value
-        wrapBinds (b1 @ b2 @ b3) (HL.FSharpFieldSet(op, receiver', slot', value'))
     | HL.Intrinsic(intr, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.Intrinsic(intr, args'))
@@ -538,12 +525,6 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     | HL.SemanticBuiltin(builtin, args) ->
         let ss, es = argsOf gen args
         ss, C.ESemanticBuiltin(builtin, es)
-    | HL.FSharpFieldGet(op, receiver, slot) ->
-        let ss, es = argsOf gen [receiver; slot]
-        ss, C.ESemanticBuiltin(HL.semanticBuiltinRef FSharpSemantics (HL.fsharpFieldGetBuiltinName op), es)
-    | HL.FSharpFieldSet(op, receiver, slot, value) ->
-        let ss, es = argsOf gen [receiver; slot; value]
-        ss, C.ESemanticBuiltin(HL.semanticBuiltinRef FSharpSemantics (HL.fsharpFieldSetBuiltinName op), es)
     | HL.Intrinsic(intr, args) ->
         let ss, es = argsOf gen args
         ss, C.EIntrinsic(intr, es)
@@ -660,7 +641,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
     | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsNewArray _ | HL.ICGet _
     | HL.RuntimeCall _ | HL.JsCall _ | HL.PlainClosureCall _ | HL.WasmCall _
-    | HL.SemanticBuiltin _ | HL.FSharpFieldGet _ | HL.FSharpFieldSet _ | HL.Intrinsic _ ->
+    | HL.SemanticBuiltin _ | HL.Intrinsic _ ->
         let ss, expr = exprOf gen e
         wrapStmts ss (C.THalt expr)
 
@@ -833,7 +814,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
     | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsNewArray _ | HL.ICGet _
     | HL.RuntimeCall _ | HL.JsCall _ | HL.PlainClosureCall _ | HL.WasmCall _
-    | HL.SemanticBuiltin _ | HL.FSharpFieldGet _ | HL.FSharpFieldSet _ | HL.Intrinsic _ ->
+    | HL.SemanticBuiltin _ | HL.Intrinsic _ ->
         let ss, _ = exprOf gen e
         wrapStmts ss (C.TContinue(0, []))
 

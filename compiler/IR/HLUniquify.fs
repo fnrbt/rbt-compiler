@@ -79,8 +79,6 @@ let rec private maxNs (e: HL.Expr) : int =
     | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
     | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
         maxExprs args
-    | HL.FSharpFieldGet(_, receiver, slot) -> max (maxNs receiver) (maxNs slot)
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> max (maxNs receiver) (max (maxNs slot) (maxNs value))
     | HL.Load(_, ptr) -> maxNs ptr
     | HL.Store(_, ptr, v) -> max (maxNs ptr) (maxNs v)
     | HL.JsPropGet(obj, _) | HL.ICGet(obj, _, _) -> maxNs obj
@@ -165,8 +163,6 @@ let rec private rewrite (gen: FreshGen) (env: Env) (e: HL.Expr) : HL.Expr =
     | HL.Return vs -> HL.Return(vs |> List.map (rewrite gen env))
     | HL.Op(op, args) -> HL.Op(op, args |> List.map (rewrite gen env))
     | HL.FSharpOp(op, args) -> HL.FSharpOp(op, args |> List.map (rewrite gen env))
-    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, rewrite gen env receiver, rewrite gen env slot)
-    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, rewrite gen env receiver, rewrite gen env slot, rewrite gen env value)
     | HL.Load(w, ptr) -> HL.Load(w, rewrite gen env ptr)
     | HL.Store(w, ptr, v) -> HL.Store(w, rewrite gen env ptr, rewrite gen env v)
     | HL.JsOp(op, args) -> HL.JsOp(op, args |> List.map (rewrite gen env))

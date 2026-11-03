@@ -95,21 +95,6 @@ type FSharpOp =
     | FSharpFloatBinaryMath of FSharpFloatBinaryMathOp
     | FSharpFloatPredicate of FSharpFloatPredicateOp
 
-type FSharpFieldGetOp =
-    | FSharpPrivateImmutableFieldGet
-    | FSharpPrivateImmutableFieldGetUnchecked
-    | FSharpPrivateImmutableFieldGetSmi
-    | FSharpPrivateFieldGetSmi
-    | FSharpPrivateFieldGetSmiUnchecked
-    | FSharpCompactFieldGet
-    | FSharpCompactFieldGetSmi
-
-type FSharpFieldSetOp =
-    | FSharpPrivateFieldSetUnchecked
-    | FSharpPrivateFieldSetSmi
-    | FSharpPrivateFieldSetSmiUnchecked
-    | FSharpCompactFieldSetSmi
-
 type FSharpStringLiteralTestOp =
     | FSharpStringEqLit
     | FSharpStringEqLitValue
@@ -203,8 +188,6 @@ type Expr =
     // resolution, not guesses from final identifier names. Later stages may
     // lower them to machine ops, but passes can see that the contract is F#.
     | FSharpOp of FSharpOp * Expr list
-    | FSharpFieldGet of FSharpFieldGetOp * receiver:Expr * slot:Expr
-    | FSharpFieldSet of FSharpFieldSetOp * receiver:Expr * slot:Expr * value:Expr
 
     // JS structural
     | JsPropGet of obj:Expr * prop:string
@@ -356,27 +339,6 @@ let fsharpLowercaseStringLiteralTestBuiltinRef = function
     | FSharpStringEndsWithLit ->
         Some(semanticBuiltinRef FSharpSemantics "fsharp_string_ends_with_lower_lit")
 
-let fsharpFieldGetBuiltinName = function
-    | FSharpPrivateImmutableFieldGet -> "fsharp_private_immutable_field_get"
-    | FSharpPrivateImmutableFieldGetUnchecked -> "fsharp_private_immutable_field_get_unchecked"
-    | FSharpPrivateImmutableFieldGetSmi -> "fsharp_private_immutable_field_get_smi"
-    | FSharpPrivateFieldGetSmi -> "fsharp_private_field_get_smi"
-    | FSharpPrivateFieldGetSmiUnchecked -> "fsharp_private_field_get_smi_unchecked"
-    | FSharpCompactFieldGet -> "fsharp_compact_field_get"
-    | FSharpCompactFieldGetSmi -> "fsharp_compact_field_get_smi"
-
-let fsharpFieldSetBuiltinName = function
-    | FSharpPrivateFieldSetUnchecked -> "fsharp_private_field_set_unchecked"
-    | FSharpPrivateFieldSetSmi -> "fsharp_private_field_set_smi"
-    | FSharpPrivateFieldSetSmiUnchecked -> "fsharp_private_field_set_smi_unchecked"
-    | FSharpCompactFieldSetSmi -> "fsharp_compact_field_set_smi"
-
-let fsharpFieldGet op receiver slot =
-    FSharpFieldGet(op, receiver, slot)
-
-let fsharpFieldSet op receiver slot value =
-    FSharpFieldSet(op, receiver, slot, value)
-
 let javaScriptBuiltin name args =
     classifiedSemanticBuiltin JavaScriptSemantics "JavaScript" name args
 
@@ -499,9 +461,7 @@ let exprNodeSemanticDomain = function
     | WasmCall _ -> WasmSemantics
     | PlainClosureCall _
     | IfFSharpBool _
-    | FSharpOp _
-    | FSharpFieldGet _
-    | FSharpFieldSet _ -> FSharpSemantics
+    | FSharpOp _ -> FSharpSemantics
 
     | IfJsBool _ -> JavaScriptSemantics
     | IfRawBool _ -> SourceNeutralSemantics
@@ -611,8 +571,6 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
         args |> List.mapi (fun i arg -> sprintf "arg%d" i, arg)
     | Load(_, ptr) -> ["ptr", ptr]
     | Store(_, ptr, value) -> ["ptr", ptr; "value", value]
-    | FSharpFieldGet(_, receiver, slot) -> ["receiver", receiver; "slot", slot]
-    | FSharpFieldSet(_, receiver, slot, value) -> ["receiver", receiver; "slot", slot; "value", value]
     | JsPropGet(obj, _) | ICGet(obj, _, _) -> ["obj", obj]
     | JsPropSet(obj, _, value) -> ["obj", obj; "value", value]
     | JsPropGetDyn(obj, key) -> ["obj", obj; "key", key]
@@ -659,8 +617,6 @@ let semanticNodeName = function
     | Return _ -> "Return"
     | Op(op, _) -> sprintf "Op(%A)" op
     | FSharpOp(op, _) -> sprintf "FSharpOp(%A)" op
-    | FSharpFieldGet(op, _, _) -> sprintf "FSharpFieldGet(%s)" (fsharpFieldGetBuiltinName op)
-    | FSharpFieldSet(op, _, _, _) -> sprintf "FSharpFieldSet(%s)" (fsharpFieldSetBuiltinName op)
     | Load(width, _) -> sprintf "Load(%A)" width
     | Store(width, _, _) -> sprintf "Store(%A)" width
     | JsOp(op, _) -> sprintf "JsOp(%A)" op
@@ -838,10 +794,6 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "%A(%s)" op (args |> List.map prettyPrint |> String.concat ", ")
     | FSharpOp(op, args) ->
         sprintf "fsharp_%A(%s)" op (args |> List.map prettyPrint |> String.concat ", ")
-    | FSharpFieldGet(op, receiver, slot) ->
-        sprintf "fsharp_field_get[%s](%s, %s)" (fsharpFieldGetBuiltinName op) (prettyPrint receiver) (prettyPrint slot)
-    | FSharpFieldSet(op, receiver, slot, value) ->
-        sprintf "fsharp_field_set[%s](%s, %s, %s)" (fsharpFieldSetBuiltinName op) (prettyPrint receiver) (prettyPrint slot) (prettyPrint value)
     | JsPropGet(obj, prop) ->
         sprintf "%s.%s" (prettyPrint obj) prop
     | JsPropSet(obj, prop, v) ->
@@ -900,8 +852,6 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
     | Return vs -> vs |> List.map modifiedVars |> Set.unionMany
     | Op(_, args) -> args |> List.map modifiedVars |> Set.unionMany
     | FSharpOp(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | FSharpFieldGet(_, receiver, slot) -> Set.union (modifiedVars receiver) (modifiedVars slot)
-    | FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [modifiedVars receiver; modifiedVars slot; modifiedVars value]
     | Load(_, ptr) -> modifiedVars ptr
     | Store(_, ptr, v) -> Set.union (modifiedVars ptr) (modifiedVars v)
     | JsOp(_, args) -> args |> List.map modifiedVars |> Set.unionMany
@@ -978,13 +928,6 @@ let freeVars (expr: Expr) : Set<Ident> =
         | Continue _ -> ()
         | Op(_, args) | FSharpOp(_, args) | JsOp(_, args) | SemanticBuiltin(_, args) | Intrinsic(_, args) ->
             for a in args do work.Push(a, bound)
-        | FSharpFieldGet(_, receiver, slot) ->
-            work.Push(slot, bound)
-            work.Push(receiver, bound)
-        | FSharpFieldSet(_, receiver, slot, value) ->
-            work.Push(value, bound)
-            work.Push(slot, bound)
-            work.Push(receiver, bound)
         | Load(_, ptr) ->
             work.Push(ptr, bound)
         | Store(_, ptr, v) ->

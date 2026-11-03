@@ -1528,10 +1528,6 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
             for v in vs do work.Push(v)
         | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
-        | HL.FSharpFieldGet(_, receiver, slot) ->
-            work.Push(slot); work.Push(receiver)
-        | HL.FSharpFieldSet(_, receiver, slot, value) ->
-            work.Push(value); work.Push(slot); work.Push(receiver)
         | HL.Load(_, p) ->
             work.Push(p)
         | HL.Store(_, p, v) ->
@@ -1594,10 +1590,6 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             for v in vs do work.Push(v)
         | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
-        | HL.FSharpFieldGet(_, receiver, slot) ->
-            work.Push(slot); work.Push(receiver)
-        | HL.FSharpFieldSet(_, receiver, slot, value) ->
-            work.Push(value); work.Push(slot); work.Push(receiver)
         | HL.Load(_, p) ->
             work.Push(p)
         | HL.Store(_, p, v) ->

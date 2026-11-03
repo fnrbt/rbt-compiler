@@ -184,8 +184,6 @@ and private computeFreeVars expr =
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> Set.union (freeVars receiver) (freeVars slot)
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [freeVars receiver; freeVars slot; freeVars value]
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -246,8 +244,6 @@ let rec private nodeCount expr =
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> 1 + many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> 1 + nodeCount receiver + nodeCount slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> 1 + nodeCount receiver + nodeCount slot + nodeCount value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -291,8 +287,6 @@ let rec private hasHeavyControl expr =
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> args |> List.exists hasHeavyControl
-    | HL.FSharpFieldGet(_, receiver, slot) -> hasHeavyControl receiver || hasHeavyControl slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> hasHeavyControl receiver || hasHeavyControl slot || hasHeavyControl value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -328,8 +322,6 @@ let rec private modifiedVars expr =
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> Set.union (modifiedVars receiver) (modifiedVars slot)
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [modifiedVars receiver; modifiedVars slot; modifiedVars value]
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -388,8 +380,6 @@ let rec private boundVars expr =
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> Set.union (boundVars receiver) (boundVars slot)
-    | HL.FSharpFieldSet(_, receiver, slot, value) -> Set.unionMany [boundVars receiver; boundVars slot; boundVars value]
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -464,8 +454,6 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
         | HL.Return values -> HL.Return(List.map go values)
         | HL.Op(op, args) -> HL.Op(op, List.map go args)
         | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
-        | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
-        | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
         | HL.Load(w, ptr) -> HL.Load(w, go ptr)
         | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
         | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -565,8 +553,6 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
     | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
-    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
-    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -671,8 +657,6 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
     | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
-    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
-    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -872,8 +856,6 @@ let rec private optimizeExprPass expr =
             | IMul W64, [HL.Lit(HL.LInt 1L); x] -> x
             | _ -> HL.Op(op, args')
     | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
-    | HL.FSharpFieldGet(op, receiver, slot) -> HL.FSharpFieldGet(op, go receiver, go slot)
-    | HL.FSharpFieldSet(op, receiver, slot, value) -> HL.FSharpFieldSet(op, go receiver, go slot, go value)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -974,10 +956,6 @@ let rec private orderOperands (expr: HL.Expr) : HL.Expr =
     | HL.Op(op, args) -> node args (fun args' -> HL.Op(op, args'))
     | HL.FSharpOp(op, args) -> node args (fun args' -> HL.FSharpOp(op, args'))
     | HL.JsOp(op, args) -> node args (fun args' -> HL.JsOp(op, args'))
-    | HL.FSharpFieldGet(op, receiver, slot) ->
-        node [ receiver; slot ] (function [ r; s ] -> HL.FSharpFieldGet(op, r, s) | _ -> expr)
-    | HL.FSharpFieldSet(op, receiver, slot, value) ->
-        node [ receiver; slot; value ] (function [ r; s; v ] -> HL.FSharpFieldSet(op, r, s, v) | _ -> expr)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> node [ ptr; value ] (function [ p; v ] -> HL.Store(w, p, v) | _ -> expr)
     | HL.JsPropGet(obj, prop) -> HL.JsPropGet(go obj, prop)
