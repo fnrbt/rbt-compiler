@@ -59,14 +59,6 @@ type FSharpStringScalarAccess =
     | StringLengthValue of FSharpStringScalarBoundsMode
     | StringCharCodeAt of FSharpStringScalarBoundsMode
 
-type JavaScriptStringScalarAccess =
-    | JsStringLengthValue
-    | JsStringCharCodeAt
-
-type StringCaseConversionSemantics =
-    | StringToLower
-    | StringToUpper
-
 type FSharpStringBuiltin =
     | FSharpStringRootArgs of int list
 
@@ -75,41 +67,10 @@ type FSharpFloatBuiltin =
     | FSharpFloatBinary
     | FSharpFloatOpcodeBinary
 
-type JavaScriptStringMethod =
-    | JsStringReceiverOnly
-    | JsStringWithSearchValue
-    | JsStringWithOneStringLikeArgument
-    | JsStringWithTwoStringLikeArguments
-    | JsStringWithPadFillArgument
-
-type JavaScriptArrayBuiltin =
-    | JsArrayNoRootArgs
-    | JsArrayReceiverOnly
-    | JsArrayReceiverAndValue
-    | JsArrayReceiverAndIndexValue
-
-type JavaScriptMathBuiltin =
-    | JsMathUnaryInput
-    | JsMathBinaryInput
-
-type JavaScriptNumberBuiltin =
-    | JsNumberPredicate
-    | JsNumberToIntRaw
-
-type JavaScriptFunctionBuiltin =
-    | JsFunctionApply
-
-type JavaScriptPromiseBuiltin =
-    | JsPromiseReceiverOnly
-
-type JavaScriptRegexBuiltin =
-    | JsRegexNoRootArgs
-    | JsRegexReceiverOnly
-    | JsRegexReceiverAndValue
-
-type JavaScriptObjectBuiltin =
-    | JsObjectNoRootArgs
-    | JsObjectRootArgs of int list
+/// The heap-reference arguments of a builtin: the ones at these indexes, or all.
+type BuiltinRootArgs =
+    | RootArgsAt of int list
+    | AllRootArgs
 
 type FSharpCharPredicateSemantics =
     | CharIsWhitespaceAscii
@@ -718,9 +679,6 @@ let private knownJavaScriptBuiltinNames =
         "typeofOp"
     ]
 
-let isJavaScriptBuiltinName name =
-    Set.contains name knownJavaScriptBuiltinNames
-
 let private knownNonRootDomResultBuiltinNames =
     Set.ofList [
         "dom_ring_create"
@@ -816,236 +774,85 @@ let fSharpCharPredicateBuiltinName =
 let isFSharpCharPredicateName (name: string) =
     tryFSharpCharPredicateBuiltinName name |> Option.isSome
 
-let tryJavaScriptStringCaseConversionBuiltinName =
-    function
-    | "method_str_toLowerCase" -> Some StringToLower
-    | "method_str_toUpperCase" -> Some StringToUpper
-    | _ -> None
+/// The JS runtime's builtins of the string-method, function, promise, regex, object, array, math
+/// and number families, with their heap-reference arguments (builtinRootArgMask).
+let private javaScriptBuiltinRootArgs =
+    let at indexes names = names |> List.map (fun name -> name, RootArgsAt indexes)
+    let all names = names |> List.map (fun name -> name, AllRootArgs)
+    let table = Collections.Generic.Dictionary<string, BuiltinRootArgs>(StringComparer.Ordinal)
+    let entries =
+        List.concat [
+            // String methods
+            at [0] [
+                "method_str_at"; "method_str_charAt"; "method_str_charCodeAt"; "method_str_codePointAt"
+                "method_str_substring"; "method_str_substr"; "method_str_slice"; "method_str_toString"
+                "method_str_toUpperCase"; "method_str_toLowerCase"; "method_str_trim"; "method_str_trimStart"
+                "method_str_trimEnd"; "method_str_repeat"
+              ]
+            at [0; 1] [
+                "method_str_indexOf"; "method_str_lastIndexOf"; "method_str_includes"; "method_str_split"
+                "method_str_split_remove_empty"
+              ]
+            at [0; 1] [ "method_str_startsWith"; "method_str_endsWith" ]
+            at [0; 1; 2] [ "method_str_replace" ]
+            at [0; 2] [ "method_str_padStart"; "method_str_padEnd" ]
+            // Function
+            all [ "fn_apply"; "fn_apply_protected" ]
+            // Promise
+            at [0] [ "promise_get_state_any"; "promise_get_value_any" ]
+            // RegExp
+            at [] [ "regexVmRun" ]
+            at [0] [ "regex_is_global"; "regex_get_last_index"; "regex_get_source"; "regex_get_flags_bits" ]
+            at [0; 1] [
+                "regex_set_last_index"; "regex_compile"; "regex_exec_from"; "regex_linear_exec"; "regex_test"
+                "regex_match_all"; "regex_find_all_pos"
+              ]
+            // Object
+            at [] [ "obj_create_default" ]
+            at [0] [
+                "obj_create"; "obj_tostring_tag"; "obj_get_prototype"; "obj_keys"; "obj_symbol_keys"; "obj_values"
+                "obj_entries"; "obj_prevent_extensions"; "obj_is_extensible"; "obj_keys_enum"; "obj_keys_enum_proto"
+              ]
+            at [0; 1] [
+                "obj_set_prototype"; "obj_get_by_name"; "baseline_named_get"; "obj_get_by_val"; "obj_get_accessor_setter"
+                "obj_get_prop_flags"; "obj_assign"; "obj_delete_by_name"; "obj_delete_by_key"; "objDeleteOwnByNameFast"
+              ]
+            at [0] [ "obj_get_by_hash" ]
+            at [0; 1; 2] [ "obj_set_prop"; "obj_set_accessor_setter"; "obj_set_by_val"; "obj_define_own_data_by_name" ]
+            at [0; 1] [ "obj_set_prop_flags" ]
+            at [0; 1; 2; 3] [ "objDefineOwnPropertyByNameFlags" ]
+            // Array
+            at [] [ "arr_alloc"; "arr_alloc_empty_capacity"; "arr_set_ctx"; "method_arr_push_ctx" ]
+            at [0] [
+                "arr_shape"; "arr_len"; "arr_len_smi"; "arr_get"; "arr_get_index"; "arr_has_index"; "arr_fixup_alloc"
+                "arr_pop"; "arr_is_array"; "method_arr_pop"; "method_arr_shift"; "method_arr_reverse"; "method_arr_slice"
+                "method_arr_splice"; "method_arr_sort_numeric"; "method_arr_flat"
+              ]
+            at [0; 1] [
+                "arr_push"; "array_spread_append"; "iter_take"; "method_arr_push"; "method_arr_unshift"
+                "method_arr_indexOf"; "method_arr_indexOf_from"; "method_arr_includes"; "method_arr_concat"
+                "method_arr_fill"; "method_arr_join"
+              ]
+            at [0; 2] [ "arr_set" ]
+            // Math
+            at [0] [
+                "math_abs"; "math_floor"; "math_ceil"; "math_round"; "math_sqrt"; "math_sin"; "math_cos"; "math_tan"
+                "math_log"; "math_log2"; "math_log10"; "math_exp"; "math_cbrt"; "math_asin"; "math_acos"; "math_atan"
+                "math_sinh"; "math_cosh"; "math_tanh"; "math_log1p"; "math_expm1"; "math_asinh"; "math_acosh"; "math_atanh"
+                "math_clz32"; "math_random"
+              ]
+            all [ "math_pow"; "math_atan2"; "math_hypot"; "math_imul" ]
+            // Number: no heap-reference argument
+            at [] [ "number_isNaN"; "number_isFinite"; "number_isInteger"; "number_isSafeInteger" ]
+            at [] [ "number_to_int_raw" ]
+        ]
+    for name, rootArgs in entries do
+        if not (table.ContainsKey name) then
+            table.[name] <- rootArgs
+    table
 
-let tryJavaScriptStringMethodBuiltinName =
-    function
-    | "method_str_at"
-    | "method_str_charAt"
-    | "method_str_charCodeAt"
-    | "method_str_codePointAt"
-    | "method_str_substring"
-    | "method_str_substr"
-    | "method_str_slice"
-    | "method_str_toString"
-    | "method_str_toUpperCase"
-    | "method_str_toLowerCase"
-    | "method_str_trim"
-    | "method_str_trimStart"
-    | "method_str_trimEnd"
-    | "method_str_repeat" ->
-        Some JsStringReceiverOnly
-    | "method_str_indexOf"
-    | "method_str_lastIndexOf"
-    | "method_str_includes"
-    | "method_str_split"
-    | "method_str_split_remove_empty" ->
-        Some JsStringWithSearchValue
-    | "method_str_startsWith"
-    | "method_str_endsWith" ->
-        Some JsStringWithOneStringLikeArgument
-    | "method_str_replace" ->
-        Some JsStringWithTwoStringLikeArguments
-    | "method_str_padStart"
-    | "method_str_padEnd" ->
-        Some JsStringWithPadFillArgument
-    | _ ->
-        None
-
-let isJavaScriptStringMethodBuiltinName name =
-    tryJavaScriptStringMethodBuiltinName name |> Option.isSome
-
-let tryJavaScriptArrayBuiltinName =
-    function
-    | "arr_alloc"
-    | "arr_alloc_empty_capacity"
-    | "arr_set_ctx"
-    | "method_arr_push_ctx" ->
-        Some JsArrayNoRootArgs
-    | "arr_shape"
-    | "arr_len"
-    | "arr_len_smi"
-    | "arr_get"
-    | "arr_get_index"
-    | "arr_has_index"
-    | "arr_fixup_alloc"
-    | "arr_pop"
-    | "arr_is_array"
-    | "method_arr_pop"
-    | "method_arr_shift"
-    | "method_arr_reverse"
-    | "method_arr_slice"
-    | "method_arr_splice"
-    | "method_arr_sort_numeric"
-    | "method_arr_flat" ->
-        Some JsArrayReceiverOnly
-    | "arr_push"
-    | "array_spread_append"
-    | "iter_take"
-    | "method_arr_push"
-    | "method_arr_unshift"
-    | "method_arr_indexOf"
-    | "method_arr_indexOf_from"
-    | "method_arr_includes"
-    | "method_arr_concat"
-    | "method_arr_fill"
-    | "method_arr_join" ->
-        Some JsArrayReceiverAndValue
-    | "arr_set" ->
-        Some JsArrayReceiverAndIndexValue
-    | _ ->
-        None
-
-let isJavaScriptArrayBuiltinName name =
-    tryJavaScriptArrayBuiltinName name |> Option.isSome
-
-let tryJavaScriptMathBuiltinName =
-    function
-    | "math_abs"
-    | "math_floor"
-    | "math_ceil"
-    | "math_round"
-    | "math_sqrt"
-    | "math_sin"
-    | "math_cos"
-    | "math_tan"
-    | "math_log"
-    | "math_log2"
-    | "math_log10"
-    | "math_exp"
-    | "math_cbrt"
-    | "math_asin"
-    | "math_acos"
-    | "math_atan"
-    | "math_sinh"
-    | "math_cosh"
-    | "math_tanh"
-    | "math_log1p"
-    | "math_expm1"
-    | "math_asinh"
-    | "math_acosh"
-    | "math_atanh"
-    | "math_clz32"
-    | "math_random" ->
-        Some JsMathUnaryInput
-    | "math_pow"
-    | "math_atan2"
-    | "math_hypot"
-    | "math_imul" ->
-        Some JsMathBinaryInput
-    | _ ->
-        None
-
-let isJavaScriptMathBuiltinName name =
-    tryJavaScriptMathBuiltinName name |> Option.isSome
-
-let tryJavaScriptNumberBuiltinName =
-    function
-    | "number_isNaN"
-    | "number_isFinite"
-    | "number_isInteger"
-    | "number_isSafeInteger" ->
-        Some JsNumberPredicate
-    | "number_to_int_raw" ->
-        Some JsNumberToIntRaw
-    | _ ->
-        None
-
-let isJavaScriptNumberBuiltinName name =
-    tryJavaScriptNumberBuiltinName name |> Option.isSome
-
-let tryJavaScriptFunctionBuiltinName =
-    function
-    | "fn_apply"
-    | "fn_apply_protected" ->
-        Some JsFunctionApply
-    | _ ->
-        None
-
-let isJavaScriptFunctionBuiltinName name =
-    tryJavaScriptFunctionBuiltinName name |> Option.isSome
-
-let tryJavaScriptPromiseBuiltinName =
-    function
-    | "promise_get_state_any"
-    | "promise_get_value_any" ->
-        Some JsPromiseReceiverOnly
-    | _ ->
-        None
-
-let isJavaScriptPromiseBuiltinName name =
-    tryJavaScriptPromiseBuiltinName name |> Option.isSome
-
-let tryJavaScriptRegexBuiltinName =
-    function
-    | "regexVmRun" ->
-        Some JsRegexNoRootArgs
-    | "regex_is_global"
-    | "regex_get_last_index"
-    | "regex_get_source"
-    | "regex_get_flags_bits" ->
-        Some JsRegexReceiverOnly
-    | "regex_set_last_index"
-    | "regex_compile"
-    | "regex_exec_from"
-    | "regex_linear_exec"
-    | "regex_test"
-    | "regex_match_all"
-    | "regex_find_all_pos" ->
-        Some JsRegexReceiverAndValue
-    | _ ->
-        None
-
-let isJavaScriptRegexBuiltinName name =
-    tryJavaScriptRegexBuiltinName name |> Option.isSome
-
-let tryJavaScriptObjectBuiltinName =
-    function
-    | "obj_create_default" ->
-        Some JsObjectNoRootArgs
-    | "obj_create"
-    | "obj_tostring_tag"
-    | "obj_get_prototype"
-    | "obj_keys"
-    | "obj_symbol_keys"
-    | "obj_values"
-    | "obj_entries"
-    | "obj_prevent_extensions"
-    | "obj_is_extensible"
-    | "obj_keys_enum"
-    | "obj_keys_enum_proto" ->
-        Some(JsObjectRootArgs [0])
-    | "obj_set_prototype"
-    | "obj_get_by_name"
-    | "baseline_named_get"
-    | "obj_get_by_val"
-    | "obj_get_accessor_setter"
-    | "obj_get_prop_flags"
-    | "obj_assign"
-    | "obj_delete_by_name"
-    | "obj_delete_by_key"
-    | "objDeleteOwnByNameFast" ->
-        Some(JsObjectRootArgs [0; 1])
-    | "obj_get_by_hash" ->
-        Some(JsObjectRootArgs [0])
-    | "obj_set_prop"
-    | "obj_set_accessor_setter"
-    | "obj_set_by_val"
-    | "obj_define_own_data_by_name" ->
-        Some(JsObjectRootArgs [0; 1; 2])
-    | "obj_set_prop_flags" ->
-        Some(JsObjectRootArgs [0; 1])
-    | "objDefineOwnPropertyByNameFlags" ->
-        Some(JsObjectRootArgs [0; 1; 2; 3])
-    | _ ->
-        None
-
-let isJavaScriptObjectBuiltinName name =
-    tryJavaScriptObjectBuiltinName name |> Option.isSome
+let private isJavaScriptFamilyBuiltinName name =
+    javaScriptBuiltinRootArgs.ContainsKey name
 
 let tryFSharpArrayReadBuiltinName =
     function
@@ -1185,14 +992,11 @@ let tryFSharpFloatBuiltinName =
 let isFSharpFloatBuiltinName name =
     tryFSharpFloatBuiltinName name |> Option.isSome
 
-let tryJavaScriptStringScalarAccessBuiltinName =
-    function
-    | "js_string_length_value" -> Some JsStringLengthValue
-    | "js_string_char_code_at" -> Some JsStringCharCodeAt
-    | _ -> None
-
-let isJavaScriptStringScalarAccessBuiltinName name =
-    tryJavaScriptStringScalarAccessBuiltinName name |> Option.isSome
+let private isJavaScriptStringScalarAccessBuiltinName name =
+    match name with
+    | "js_string_length_value"
+    | "js_string_char_code_at" -> true
+    | _ -> false
 
 let isStringScalarAccessBuiltinName name =
     isFSharpStringScalarAccessBuiltinName name
@@ -1396,63 +1200,11 @@ let builtinRootArgMask (name: string) (argCount: int) =
         | _ ->
             None
 
-    let tryJavaScriptStringMethodMask () =
-        match tryJavaScriptStringMethodBuiltinName name with
-        | Some JsStringReceiverOnly ->
-            Some(only [0])
-        | Some JsStringWithSearchValue
-        | Some JsStringWithOneStringLikeArgument ->
-            Some(only [0; 1])
-        | Some JsStringWithTwoStringLikeArguments ->
-            Some(only [0; 1; 2])
-        | Some JsStringWithPadFillArgument ->
-            Some(only [0; 2])
-        | None ->
-            None
-
-    let tryJavaScriptFamilyMask () =
-        match tryJavaScriptFunctionBuiltinName name with
-        | Some JsFunctionApply ->
-            Some(all())
-        | None ->
-            match tryJavaScriptPromiseBuiltinName name with
-            | Some JsPromiseReceiverOnly ->
-                Some(only [0])
-            | None ->
-                match tryJavaScriptRegexBuiltinName name with
-                | Some JsRegexNoRootArgs ->
-                    Some(none())
-                | Some JsRegexReceiverOnly ->
-                    Some(only [0])
-                | Some JsRegexReceiverAndValue ->
-                    Some(only [0; 1])
-                | None ->
-                    match tryJavaScriptObjectBuiltinName name with
-                    | Some JsObjectNoRootArgs ->
-                        Some(none())
-                    | Some(JsObjectRootArgs indexes) ->
-                        Some(only indexes)
-                    | None ->
-                        match tryJavaScriptArrayBuiltinName name with
-                        | Some JsArrayNoRootArgs ->
-                            Some(none())
-                        | Some JsArrayReceiverOnly ->
-                            Some(only [0])
-                        | Some JsArrayReceiverAndValue ->
-                            Some(only [0; 1])
-                        | Some JsArrayReceiverAndIndexValue ->
-                            Some(only [0; 2])
-                        | None ->
-                            None
-
-    let tryJavaScriptMathMask () =
-        match tryJavaScriptMathBuiltinName name with
-        | Some JsMathUnaryInput ->
-            Some(only [0])
-        | Some JsMathBinaryInput ->
-            Some(all())
-        | None ->
-            None
+    let tryJavaScriptMask () =
+        match javaScriptBuiltinRootArgs.TryGetValue name with
+        | true, RootArgsAt indexes -> Some(only indexes)
+        | true, AllRootArgs -> Some(all())
+        | false, _ -> None
 
     let tryLegacyStringMask () =
         match name with
@@ -1528,9 +1280,7 @@ let builtinRootArgMask (name: string) (argCount: int) =
 
     [ tryPackMask
       tryKnownMask
-      tryJavaScriptStringMethodMask
-      tryJavaScriptFamilyMask
-      tryJavaScriptMathMask
+      tryJavaScriptMask
       tryLegacyStringMask
       tryFSharpScalarMask ]
     |> List.tryPick (fun tryMask -> tryMask())
@@ -1681,15 +1431,8 @@ let semanticDomain (name: string) =
     | "runtime_scratch_root2"
     | "runtime_scratch_root3" -> RuntimeSemantics
 
-    | _ when isJavaScriptArrayBuiltinName name -> JavaScriptSemantics
-    | _ when isJavaScriptStringMethodBuiltinName name -> JavaScriptSemantics
-    | _ when isJavaScriptObjectBuiltinName name -> JavaScriptSemantics
-    | _ when isJavaScriptBuiltinName name -> JavaScriptSemantics
-    | _ when isJavaScriptFunctionBuiltinName name -> JavaScriptSemantics
-    | _ when isJavaScriptPromiseBuiltinName name -> JavaScriptSemantics
-    | _ when isJavaScriptNumberBuiltinName name -> JavaScriptSemantics
-    | _ when isJavaScriptMathBuiltinName name -> JavaScriptSemantics
-    | _ when isJavaScriptRegexBuiltinName name -> JavaScriptSemantics
+    | _ when isJavaScriptFamilyBuiltinName name -> JavaScriptSemantics
+    | _ when Set.contains name knownJavaScriptBuiltinNames -> JavaScriptSemantics
     | "load_global_this"
     | "global_set_by_val"
     | "load_array_prototype"
