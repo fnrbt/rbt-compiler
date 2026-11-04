@@ -21,6 +21,10 @@ let facts : (string * PackBuiltinFacts) list =
       group { fsharp with RootArgs = RootArgsAt [ 0; 1 ]; Result = ResultIsRoot } [ "fsharp_float_text_dotnet" ]
       // The collection count, behind the identity table.
       group { fsharp with Result = ResultIsNonRoot } [ "fsharp_gc_count" ]
+      // The fold of an ordinal ignore-case comparison: a string in, a string out.
+      group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsRoot } [ "fsharp_string_ordinal_ignore_case_fold" ]
+      // Char.ToUpperInvariant / ToLowerInvariant above U+007F: a code point in, a code point out.
+      group { fsharp with Result = ResultIsNonRoot } [ "fsharp_char_to_upper_dotnet"; "fsharp_char_to_lower_dotnet" ]
       // The builtins named in the generic tables before the pack mechanism, with what those said.
       group fsharp [
           "fsharp_array_alloc"
