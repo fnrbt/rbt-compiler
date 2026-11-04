@@ -211,8 +211,8 @@ let private foldByteArrayLaneReads expr =
         | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
         | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
         | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-        | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
-        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+        | LetArgCount(v, body) -> LetArgCount(v, go body)
+        | LetArgsBase(v, body) -> LetArgsBase(v, go body)
         | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
         | Call(v, func, args, body) -> Call(v, func, args, go body)
         | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
@@ -311,11 +311,11 @@ let private foldSmiRepacks expr =
             | LetFuncAddr(v, funcName, body) ->
                 frames.Add(fun b -> LetFuncAddr(v, funcName, b))
                 cur <- body
-            | LetJsArgCount(v, body) ->
-                frames.Add(fun b -> LetJsArgCount(v, b))
+            | LetArgCount(v, body) ->
+                frames.Add(fun b -> LetArgCount(v, b))
                 cur <- body
-            | LetJsArgsBase(v, body) ->
-                frames.Add(fun b -> LetJsArgsBase(v, b))
+            | LetArgsBase(v, body) ->
+                frames.Add(fun b -> LetArgsBase(v, b))
                 cur <- body
             | LetICGet(v, obj, propHash, icDataAddr, body) ->
                 frames.Add(fun b -> LetICGet(v, obj, propHash, icDataAddr, b))
@@ -459,11 +459,11 @@ let private foldSmiFieldUpdates expr =
             | LetFuncAddr(v, funcName, body) ->
                 frames.Add(fun b -> LetFuncAddr(v, funcName, b))
                 cur <- body
-            | LetJsArgCount(v, body) ->
-                frames.Add(fun b -> LetJsArgCount(v, b))
+            | LetArgCount(v, body) ->
+                frames.Add(fun b -> LetArgCount(v, b))
                 cur <- body
-            | LetJsArgsBase(v, body) ->
-                frames.Add(fun b -> LetJsArgsBase(v, b))
+            | LetArgsBase(v, body) ->
+                frames.Add(fun b -> LetArgsBase(v, b))
                 cur <- body
             | LetICGet(v, obj, propHash, icDataAddr, body) ->
                 frames.Add(fun b -> LetICGet(v, obj, propHash, icDataAddr, b))
