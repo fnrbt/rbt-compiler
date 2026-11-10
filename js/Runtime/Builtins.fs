@@ -10770,6 +10770,19 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let fnMetaCellAddr = Js.QuoteLang.JsHeap.fnMetaCellAddress
     let symbolCoercionThrowerOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
+    // GC: an operand converted first (`pa`) is held while the other one is converted,
+    // and that conversion runs page code (valueOf / toString / Symbol.toPrimitive),
+    // which allocates and can collect. `pa` is only passed on (through callIndirect):
+    // nothing in these functions says it is a JS value. It is a root today only because
+    // the code generator infers that the helper it came from (coerce_toPrimitive /
+    // coerce_notSymbol / coerce_toNumeric) returns one (JS_GC_ROOT_TRACE_FUNC=js_add_slow
+    // lists it), an inference a change to a helper silently removes. So it is stated:
+    // a 64-bit store into a context root slot is a JS-value use (LowCodeGen, references
+    // by use), which makes the stored value a root of the function across every
+    // safepoint; this slot (the one QuoteLang local functions mark their reference
+    // parameters in) is never read. Every value held across a conversion is marked so.
+    let referenceMarkOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L
     defineBuiltins <@
         /// The heap ref a value currently forwards to (non-heap values unchanged).
         let coerce_liveBits (bits: int64) =
@@ -10874,7 +10887,9 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) <> 0L && (b &&& 7L) <> 0L then callIndirect2 lessThanOrig a b
             else
                 let pa = coerce_toPrimitive a 1L
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toPrimitive b 1L
+                store64i (contextBase() + referenceMarkOffset) pb |> ignore
                 // Two strings compare as strings; a string against anything else compares
                 // as a number.
                 let stringA = coerce_heapTag pa = 1L
@@ -10892,7 +10907,9 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) <> 0L && (b &&& 7L) <> 0L then callIndirect2 lessOrEqualOrig a b
             else
                 let pa = coerce_toPrimitive a 1L
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toPrimitive b 1L
+                store64i (contextBase() + referenceMarkOffset) pb |> ignore
                 // Two strings compare as strings; a string against anything else compares
                 // as a number.
                 let stringA = coerce_heapTag pa = 1L
@@ -10914,8 +10931,10 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 let objA = coerce_isObject a
                 let objB = coerce_isObject b
                 if objA && not objB && b <> int64 jsNull && b <> int64 jsUndefined then
+                    store64i (contextBase() + referenceMarkOffset) b |> ignore
                     callIndirect2 looseEqOrig (coerce_toPrimitive a 0L) b
                 elif objB && not objA && a <> int64 jsNull && a <> int64 jsUndefined then
+                    store64i (contextBase() + referenceMarkOffset) a |> ignore
                     let pb = coerce_toPrimitive b 0L
                     callIndirect2 looseEqOrig a pb
                 else
@@ -10938,31 +10957,37 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 int64 (Str.finish newStr)
             else
                 let pa = coerce_notSymbol (coerce_toPrimitive a 0L)
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_notSymbol (coerce_toPrimitive b 0L)
                 callIndirect2 addSlowOrig pa pb
 
         let js_sub_slow_runtime (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 subSlowOrig pa pb
 
         let js_mul_slow_runtime (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 mulSlowOrig pa pb
 
         let js_div_slow_runtime (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 divSlowOrig pa pb
 
         let js_mod_slow_runtime (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 modSlowOrig pa pb
 
         let math_pow (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 powOrig pa pb
 
@@ -10971,6 +10996,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 bitAndOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 bitAndOrig pa pb
 
@@ -10978,6 +11004,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 bitOrOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 bitOrOrig pa pb
 
@@ -10985,6 +11012,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 bitXorOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 bitXorOrig pa pb
 
@@ -10992,6 +11020,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 shlOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 shlOrig pa pb
 
@@ -10999,6 +11028,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 shrOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 shrOrig pa pb
 
@@ -11006,6 +11036,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 ushrOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 ushrOrig pa pb
 
