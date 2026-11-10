@@ -6458,7 +6458,32 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
 
 /// Initialize GC — must be called after heap is initialized, before any compilation
 let initializeGC (jit: JitCompiler) =
-    Js.IR.LowCodeGen.setGcTrampoline (compileNativeGcTrampoline jit)
+    let trampolineAddr = compileNativeGcTrampoline jit
+    Js.IR.LowCodeGen.setGcTrampoline trampolineAddr
+    // force_minor_gc(): an ordinary 0-parameter builtin (published as the global function
+    // `__forceMinorGC` by the runtime bootstrap) that runs a minor collection and returns
+    // undefined. It is registered in the default mode, not no-GC, so every call site roots
+    // its frame (the baseline call word publishes the eval stack, env and locals;
+    // optimizing code treats the call as a safepoint). Arguments are on the stack like any
+    // builtin's; the allocation pointer is published before the collection and reloaded after.
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    let spillDisp = int ContextOffsets.GcRootSpillBase - ContextSize
+    let buf = CodeBuffer()
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RBP)
+    buf.Emit(movRegMemDisp32 Reg.RSI Reg.R14 spillDisp)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 trampolineAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.ret ())
+    let forceAddr = int64 (jit.WriteCode(buf.ToArray()))
+    Js.Runtime.BuiltinRegistry.registerByAddress "force_minor_gc" forceAddr 0
 
 let forceMinorGcForTesting () =
     let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()

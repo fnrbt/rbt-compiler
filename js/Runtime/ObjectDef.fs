@@ -1720,6 +1720,8 @@ let bootstrapCoreRuntime (jit: Js.Asm.Jit.JitCompiler) =
     publishGlobal "strPadStartNative" (defineBuiltinFunctionValue3 jit "method_str_padStart")
     publishGlobal "strPadEndNative" (defineBuiltinFunctionValue3 jit "method_str_padEnd")
     publishGlobal "compiledCountNative" (defineBuiltinFunctionValue0 jit "lazy_compiled_count")
+    // Test hook: a minor collection on demand. An ordinary global function; no tier knows its name.
+    publishGlobal "__forceMinorGC" (defineBuiltinFunctionValue0 jit "force_minor_gc")
     if dbg then eprintfn "[objectdef-bootstrap] after-runtime-helper-globals"
 
     let asyncFunctionCtor = functionCtor
