@@ -885,7 +885,7 @@ let private defineAll () =
                             i <- i + 1L
                         let mutable trailOk = 1L
                         if i > len then
-                            let actualEnd = i - len - 1L
+                            let actualEnd = i - len - 2L
                             let mutable ti = actualEnd
                             while ti < len do
                                 let tc = Str.get s ti
@@ -1007,7 +1007,7 @@ let private defineAll () =
                             i <- i + 1L
                         let mutable trailOk = 1L
                         if i > len then
-                            let actualEnd = i - len - 1L
+                            let actualEnd = i - len - 2L
                             let mutable ti = actualEnd
                             while ti < len do
                                 let tc = Str.get s ti
@@ -1716,6 +1716,191 @@ let private defineAll () =
         let fsharp_string_trim_start (str: Val) = fsharp_dotnet_string_trim str 1L
 
         let fsharp_string_trim_end (str: Val) = fsharp_dotnet_string_trim str 2L
+
+        // Char.IsWhiteSpace trimming of [a, b): the new start (fromEnd 0) or the new end (fromEnd 1). String.Split and the
+        // NaN / Infinity symbols of Double.Parse use it.
+        let fsharp_dotnet_trim_bound (str: Val) (a: int64) (b: int64) (fromEnd: int64) =
+            let s = Str.open_ str
+            let mutable lo = a
+            let mutable hi = b
+            if fromEnd = 0L then
+                let mutable go = 1L
+                while go = 1L && lo < hi do
+                    let c = Str.get s lo
+                    if c = 32L || (c >= 9L && c <= 13L) then lo <- lo + 1L
+                    elif c >= 0x80L && fsharp_dotnet_is_white_space c = 1L then lo <- lo + 1L
+                    else go <- 0L
+                lo
+            else
+                let mutable go = 1L
+                while go = 1L && hi > lo do
+                    let c = Str.get s (hi - 1L)
+                    if c = 32L || (c >= 9L && c <= 13L) then hi <- hi - 1L
+                    elif c >= 0x80L && fsharp_dotnet_is_white_space c = 1L then hi <- hi - 1L
+                    else go <- 0L
+                hi
+
+        // ---- Double.Parse / Double.TryParse, as .NET's Number.TryParseFloat does it -------------
+        // `styles` is the NumberStyles: 1 AllowLeadingWhite, 2 AllowTrailingWhite, 4
+        // AllowLeadingSign, 8 AllowTrailingSign, 16 AllowParentheses, 32 AllowDecimalPoint, 64
+        // AllowThousands, 128 AllowExponent (Float = 167, Float ||| AllowThousands = 231), with the
+        // invariant culture's symbols ('.', ',', '+', '-', "Infinity", "NaN"). The whole string
+        // must be the number (trailing NULs aside); otherwise, after Char.IsWhiteSpace trimming, an
+        // optional sign and "Infinity" or "NaN" in any case. Returns the double's bits, or
+        // 0x7FF0000000000BAD (a NaN no parse produces) when the text is not a number.
+        //
+        // The value is correctly rounded when the significant digits form an integer below 2^53
+        // (or one a double holds exactly) and the decimal exponent is within -22..37 - the
+        // numbers style sheets and markup hold. Otherwise (more than 18 significant digits, or
+        // a larger exponent) it is scaled in steps and can be one unit in the last place off.
+        let fsharp_dotnet_pow10 (k: int64) =
+            let ten = FloatI.fromInt 10L
+            let mutable r = FloatI.fromInt 1L
+            let mutable j = 0L
+            while j < k do
+                r <- FloatI.mul r ten
+                j <- j + 1L
+            r
+
+        let fsharp_float_parse_dotnet_raw (value: Val) (styles: int64) =
+            let bad = 0x7FF0000000000BADL
+            if (value &&& 7) <> 0 || value = 0 then bad
+            elif load8i (toAbsolute value) <> 1L then bad
+            else
+            let s = Str.open_ value
+            let len = Str.length s
+            let mutable i = 0L
+            let mutable neg = 0L
+            let mutable signSeen = 0L
+            let mutable parens = 0L
+            let mutable go = 1L
+            while go = 1L && i < len do
+                let c = Str.get s i
+                if (c = 32L || (c >= 9L && c <= 13L)) && (styles &&& 1L) <> 0L && signSeen = 0L then
+                    i <- i + 1L
+                elif (c = 43L || c = 45L) && (styles &&& 4L) <> 0L && signSeen = 0L then
+                    signSeen <- 1L
+                    if c = 45L then neg <- 1L
+                    i <- i + 1L
+                elif c = 40L && (styles &&& 16L) <> 0L && signSeen = 0L then
+                    signSeen <- 1L
+                    parens <- 1L
+                    neg <- 1L
+                    i <- i + 1L
+                else go <- 0L
+            // value = mant * 10^scale; at most 18 significant digits are kept, `sticky` says a
+            // dropped one was not 0.
+            let mutable mant = 0L
+            let mutable kept = 0L
+            let mutable scale = 0L
+            let mutable digits = 0L
+            let mutable dot = 0L
+            let mutable sticky = 0L
+            go <- 1L
+            while go = 1L && i < len do
+                let c = Str.get s i
+                if c >= 48L && c <= 57L then
+                    digits <- 1L
+                    if kept < 18L then
+                        if mant <> 0L || c <> 48L then
+                            mant <- mant * 10L + (c - 48L)
+                            kept <- kept + 1L
+                        if dot = 1L then scale <- scale - 1L
+                    else
+                        if c <> 48L then sticky <- 1L
+                        if dot = 0L then scale <- scale + 1L
+                    i <- i + 1L
+                elif c = 46L && (styles &&& 32L) <> 0L && dot = 0L then
+                    dot <- 1L
+                    i <- i + 1L
+                elif c = 44L && (styles &&& 64L) <> 0L && digits = 1L && dot = 0L then
+                    i <- i + 1L
+                else go <- 0L
+            let mutable ok = digits
+            if ok = 1L then
+                if i < len && (styles &&& 128L) <> 0L && (Str.get s i = 101L || Str.get s i = 69L) then
+                    let mutable j = i + 1L
+                    let mutable eneg = 0L
+                    if j < len && Str.get s j = 43L then j <- j + 1L
+                    elif j < len && Str.get s j = 45L then
+                        eneg <- 1L
+                        j <- j + 1L
+                    if j < len && Str.get s j >= 48L && Str.get s j <= 57L then
+                        let mutable e = 0L
+                        while j < len && Str.get s j >= 48L && Str.get s j <= 57L do
+                            if e < 100000L then e <- e * 10L + (Str.get s j - 48L)
+                            j <- j + 1L
+                        if eneg = 1L then scale <- scale - e else scale <- scale + e
+                        i <- j
+                go <- 1L
+                while go = 1L && i < len do
+                    let c = Str.get s i
+                    if (c = 32L || (c >= 9L && c <= 13L)) && (styles &&& 2L) <> 0L then
+                        i <- i + 1L
+                    elif (c = 43L || c = 45L) && (styles &&& 8L) <> 0L && signSeen = 0L then
+                        signSeen <- 1L
+                        if c = 45L then neg <- 1L
+                        i <- i + 1L
+                    elif c = 41L && parens = 1L then
+                        parens <- 0L
+                        i <- i + 1L
+                    else go <- 0L
+                if parens = 1L then ok <- 0L
+                while ok = 1L && i < len do
+                    if Str.get s i = 0L then i <- i + 1L else ok <- 0L
+            if ok = 1L then
+                let mutable bits = 0L
+                if mant = 0L then bits <- 0L
+                elif scale > 330L then bits <- 0x7FF0000000000000L
+                elif scale < -360L then bits <- 0L
+                else
+                    let m = FloatI.fromInt mant
+                    let exact = if sticky = 0L && FloatI.toInt m = mant then 1L else 0L
+                    if exact = 1L && scale >= 0L && scale <= 22L then
+                        bits <- FloatI.mul m (fsharp_dotnet_pow10 scale)
+                    elif exact = 1L && scale < 0L && scale >= -22L then
+                        bits <- FloatI.div m (fsharp_dotnet_pow10 (0L - scale))
+                    elif exact = 1L && scale > 22L && scale <= 37L
+                         && mant <= 9007199254740992L / (FloatI.toInt (fsharp_dotnet_pow10 (scale - 22L))) then
+                        let wide = mant * FloatI.toInt (fsharp_dotnet_pow10 (scale - 22L))
+                        bits <- FloatI.mul (FloatI.fromInt wide) (fsharp_dotnet_pow10 22L)
+                    else
+                        let big = fsharp_dotnet_pow10 22L
+                        let mutable r = m
+                        let mutable e = scale
+                        while e > 22L do
+                            r <- FloatI.mul r big
+                            e <- e - 22L
+                        while e < -22L do
+                            r <- FloatI.div r big
+                            e <- e + 22L
+                        if e >= 0L then bits <- FloatI.mul r (fsharp_dotnet_pow10 e)
+                        else bits <- FloatI.div r (fsharp_dotnet_pow10 (0L - e))
+                if neg = 1L then bits ||| 0x8000000000000000L else bits
+            else
+                // "Infinity" / "NaN" with an optional sign, Char.IsWhiteSpace around them.
+                let a0 = fsharp_dotnet_trim_bound value 0L len 0L
+                let b = fsharp_dotnet_trim_bound value a0 len 1L
+                let mutable a = a0
+                let mutable sign = 0L
+                if a < b && Str.get s a = 43L then
+                    sign <- 1L
+                    a <- a + 1L
+                elif a < b && Str.get s a = 45L then
+                    sign <- -1L
+                    a <- a + 1L
+                // ASCII letters only: (c ||| 32) is a lower-case letter L only for L and its capital.
+                if b - a = 8L
+                   && (Str.get s a ||| 32L) = 105L && (Str.get s (a + 1L) ||| 32L) = 110L
+                   && (Str.get s (a + 2L) ||| 32L) = 102L && (Str.get s (a + 3L) ||| 32L) = 105L
+                   && (Str.get s (a + 4L) ||| 32L) = 110L && (Str.get s (a + 5L) ||| 32L) = 105L
+                   && (Str.get s (a + 6L) ||| 32L) = 116L && (Str.get s (a + 7L) ||| 32L) = 121L then
+                    if sign < 0L then 0xFFF0000000000000L else 0x7FF0000000000000L
+                elif b - a = 3L
+                     && (Str.get s a ||| 32L) = 110L && (Str.get s (a + 1L) ||| 32L) = 97L
+                     && (Str.get s (a + 2L) ||| 32L) = 110L then
+                    0x7FF8000000000000L
+                else bad
 
         fsharp_string_trim_end
     @>
