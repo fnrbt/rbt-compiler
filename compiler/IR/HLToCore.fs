@@ -103,7 +103,7 @@ let rec wrapStmts (stmts: C.Stmt list) (term: C.Term) : C.Term =
 let rec isSimple (e: HL.Expr) : bool =
     match e with
     | HL.Lit _ | HL.Var _ -> true
-    | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
+    | HL.Op(_, args) | HL.JsOp(_, args) | HL.JsNewArray args
     | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
         args |> List.forall isSimple
     | HL.RuntimeCall(func, args)
@@ -146,167 +146,9 @@ let rec replaceHalt (cont: C.Expr -> C.Term) (term: C.Term) : C.Term =
     // These are terminal — don't touch them
     | C.TBreak _ | C.TContinue _ | C.TReturn _ | C.TThrow _ -> term
 
-let private coreInt n =
-    C.ELit n
-
-let private corePrim op args =
-    C.EPrim(op, args)
-
-let private coreRawFloatIsNaN bits =
-    let exponent =
-        corePrim
-            (IAnd W64)
-            [
-                corePrim (IShrU W64) [bits; coreInt 52L]
-                coreInt 0x7FFL
-            ]
-    let mantissa =
-        corePrim
-            (IAnd W64)
-            [
-                bits
-                coreInt 0x000FFFFFFFFFFFFFL
-            ]
-    corePrim
-        (IAnd W64)
-        [
-            corePrim (ICmp(W64, Eq)) [exponent; coreInt 0x7FFL]
-            corePrim (ICmp(W64, Ne)) [mantissa; coreInt 0L]
-        ]
-
-let private coreRawFloatIsInfinity bits =
-    let absBits =
-        corePrim (IAnd W64) [bits; coreInt 0x7FFFFFFFFFFFFFFFL]
-    corePrim (ICmp(W64, Eq)) [absBits; coreInt 0x7FF0000000000000L]
-
-let private fsharpFloatCompareToCore cmp left right =
-    let nan =
-        corePrim (IOr W64) [coreRawFloatIsNaN left; coreRawFloatIsNaN right]
-    let rawCmp =
-        C.EIntrinsic(FloatCmp, [left; right])
-    let cmpTest =
-        match cmp with
-        | Lt -> corePrim (ICmp(W64, Lt)) [rawCmp; coreInt 0L]
-        | Le -> corePrim (ICmp(W64, Le)) [rawCmp; coreInt 0L]
-        | Gt -> corePrim (ICmp(W64, Gt)) [rawCmp; coreInt 0L]
-        | Ge -> corePrim (ICmp(W64, Ge)) [rawCmp; coreInt 0L]
-        | Eq -> corePrim (ICmp(W64, Eq)) [rawCmp; coreInt 0L]
-        | Ne -> corePrim (ICmp(W64, Ne)) [rawCmp; coreInt 0L]
-    match cmp with
-    | Ne -> corePrim (IOr W64) [nan; cmpTest]
-    | _ ->
-        let notNan = corePrim (ICmp(W64, Eq)) [nan; coreInt 0L]
-        corePrim (IAnd W64) [notNan; cmpTest]
-
-let private fsharpFloatUnaryMathIntrinsic = function
-    | HL.FloatMathAbs -> None
-    | HL.FloatMathSqrt -> Some FloatSqrt
-    | HL.FloatMathSin -> Some FloatSin
-    | HL.FloatMathCos -> Some FloatCos
-    | HL.FloatMathTan -> Some FloatTan
-    | HL.FloatMathAsin -> Some FloatAsin
-    | HL.FloatMathAcos -> Some FloatAcos
-    | HL.FloatMathAtan -> Some FloatAtan
-    | HL.FloatMathLog -> Some FloatLog
-    | HL.FloatMathLog2 -> Some FloatLog2
-    | HL.FloatMathLog10 -> Some FloatLog10
-    | HL.FloatMathExp -> Some FloatExp
-    | HL.FloatMathCbrt -> Some FloatCbrt
-    | HL.FloatMathFloor -> Some FloatFloor
-    | HL.FloatMathCeil -> Some FloatCeil
-    | HL.FloatMathRound -> Some FloatNearest
-    | HL.FloatMathTrunc -> Some FloatTrunc
-
-let private fsharpOpToCore op args =
-    match op, args with
-    | HL.FSharpIntCompare(width, isUnsigned, cmp), [left; right] ->
-        let prim =
-            if isUnsigned then ICmpU(width, cmp)
-            else ICmp(width, cmp)
-        C.EPrim(prim, [left; right])
-    | HL.FSharpIntBinary(width, isUnsigned, op), [left; right] ->
-        let prim =
-            match op with
-            | HL.IntAdd -> IAdd width
-            | HL.IntSub -> ISub width
-            | HL.IntMul -> IMul width
-            | HL.IntDiv -> if isUnsigned then IDivU width else IDiv width
-            | HL.IntRem -> if isUnsigned then IRemU width else IRem width
-            | HL.IntAnd -> IAnd width
-            | HL.IntOr -> IOr width
-            | HL.IntXor -> IXor width
-            | HL.IntShl -> IShl width
-            | HL.IntShr -> if isUnsigned then IShrU width else IShr width
-        C.EPrim(prim, [left; right])
-    | HL.FSharpIntUnary(width, _, op), [value] ->
-        match op with
-        | HL.IntNeg ->
-            corePrim (ISub width) [coreInt 0L; value]
-        | HL.IntAbs ->
-            let shift =
-                match width with
-                | W8 -> 7L
-                | W16 -> 15L
-                | W32 -> 31L
-                | W64 -> 63L
-            let mask = corePrim (IShr width) [value; coreInt shift]
-            corePrim (ISub width) [corePrim (IXor width) [value; mask]; mask]
-    | HL.FSharpIntMinMax(width, isUnsigned, op), [left; right] ->
-        let cmp =
-            match op with
-            | HL.IntMin -> Lt
-            | HL.IntMax -> Gt
-        let comparePrim =
-            if isUnsigned then ICmpU(width, cmp)
-            else ICmp(width, cmp)
-        let cond = corePrim comparePrim [left; right]
-        let mask = corePrim (ISub width) [coreInt 0L; cond]
-        let inverseMask = corePrim (IXor width) [mask; coreInt -1L]
-        corePrim
-            (IOr width)
-            [
-                corePrim (IAnd width) [mask; left]
-                corePrim (IAnd width) [inverseMask; right]
-            ]
-    | HL.FSharpBoolUnary op, [value] ->
-        match op with
-        | HL.BoolNot ->
-            corePrim (ICmp(W64, Eq)) [value; coreInt 0L]
-    | HL.FSharpIntToFloat64(_, _), [value] ->
-        C.EIntrinsic(FloatFromInt, [value])
-    | HL.FSharpFloatUnary op, [value] ->
-        match op with
-        | HL.FloatNeg ->
-            let signBit = corePrim (IShl W64) [coreInt 1L; coreInt 63L]
-            corePrim (IXor W64) [value; signBit]
-    | HL.FSharpFloatBinary op, [left; right] ->
-        let intrinsic =
-            match op with
-            | HL.FloatAdd -> FloatAdd
-            | HL.FloatSub -> FloatSub
-            | HL.FloatMul -> FloatMul
-            | HL.FloatDiv -> FloatDiv
-        C.EIntrinsic(intrinsic, [left; right])
-    | HL.FSharpFloatCompare cmp, [left; right] ->
-        fsharpFloatCompareToCore cmp left right
-    | HL.FSharpFloatToInt64, [value] ->
-        C.EIntrinsic(FloatToInt, [value])
-    | HL.FSharpFloatUnaryMath op, [value] ->
-        match fsharpFloatUnaryMathIntrinsic op with
-        | Some intrinsic -> C.EIntrinsic(intrinsic, [value])
-        | None -> corePrim (IAnd W64) [value; coreInt 0x7FFFFFFFFFFFFFFFL]
-    | HL.FSharpFloatBinaryMath op, [left; right] ->
-        let intrinsic =
-            match op with
-            | HL.FloatMathPow -> FloatPow
-            | HL.FloatMathAtan2 -> FloatAtan2
-        C.EIntrinsic(intrinsic, [left; right])
-    | HL.FSharpFloatPredicate op, [value] ->
-        match op with
-        | HL.FloatIsNaN -> coreRawFloatIsNaN value
-        | HL.FloatIsInfinity -> coreRawFloatIsInfinity value
-    | _ ->
-        failwithf "Unsupported HighLang FSharpOp lowering: %A with %d args" op args.Length
+/// A language pack's HighLang builtins that are not runtime calls but lower straight to Core
+/// expressions over the converted operands (the F# pack's arithmetic). Set by Backend.install.
+let mutable packBuiltinLowering : SemanticBuiltinRef -> C.Expr list -> C.Expr option = fun _ _ -> None
 
 let private collectSeq (e: HL.Expr) : HL.Expr list * HL.Expr =
     let rec loop acc cur =
@@ -333,9 +175,6 @@ let rec liftCF (gen: FreshGen) (e: HL.Expr) : HL.Expr =
     | HL.Op(op, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.Op(op, args'))
-    | HL.FSharpOp(op, args) ->
-        let args', binds = liftArgs gen args
-        wrapBinds binds (HL.FSharpOp(op, args'))
     | HL.JsOp(op, args) ->
         let args', binds = liftArgs gen args
         wrapBinds binds (HL.JsOp(op, args'))
@@ -462,9 +301,6 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
     | HL.Op(op, args) ->
         let ss, es = argsOf gen args
         ss, C.EPrim(op, es)
-    | HL.FSharpOp(op, args) ->
-        let ss, es = argsOf gen args
-        ss, fsharpOpToCore op es
     | HL.JsOp(op, args) ->
         let ss, es = argsOf gen args
         ss, C.EJsPrim(op, es)
@@ -515,7 +351,9 @@ let rec exprOf (gen: FreshGen) (e: HL.Expr) : C.Stmt list * C.Expr =
         s1 @ s2, C.ECall(f, es)
     | HL.SemanticBuiltin(builtin, args) ->
         let ss, es = argsOf gen args
-        ss, C.ESemanticBuiltin(builtin, es)
+        match packBuiltinLowering builtin es with
+        | Some lowered -> ss, lowered
+        | None -> ss, C.ESemanticBuiltin(builtin, es)
     | HL.Intrinsic(intr, args) ->
         let ss, es = argsOf gen args
         ss, C.EIntrinsic(intr, es)
@@ -629,7 +467,7 @@ and convertTerm (gen: FreshGen) (e: HL.Expr) : C.Term =
     match e with
     // Values in tail position → THalt
     | HL.Lit _ | HL.Var _
-    | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
+    | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsNewArray _ | HL.ICGet _
     | HL.RuntimeCall _ | HL.JsCall _ | HL.PlainClosureCall _ | HL.WasmCall _
     | HL.SemanticBuiltin _ | HL.Intrinsic _ ->
@@ -796,7 +634,7 @@ and convertTermLoop (gen: FreshGen) (e: HL.Expr) : C.Term =
     match e with
     // Expressions that would normally fall through → TContinue(0) instead
     | HL.Lit _ | HL.Var _
-    | HL.Op _ | HL.FSharpOp _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
+    | HL.Op _ | HL.JsOp _ | HL.Load _ | HL.JsPropGet _ | HL.JsPropGetDyn _
     | HL.JsNewArray _ | HL.ICGet _
     | HL.RuntimeCall _ | HL.JsCall _ | HL.PlainClosureCall _ | HL.WasmCall _
     | HL.SemanticBuiltin _ | HL.Intrinsic _ ->

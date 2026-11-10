@@ -109,8 +109,6 @@ let seedModule (shapeRegistry: Js.Object.Shape.ShapeRegistry) (module': HL.Modul
             HL.Store(width, go allowRewrite inLoop ptr, go allowRewrite inLoop value)
         | HL.JsOp(op, args) ->
             HL.JsOp(op, List.map (go allowRewrite inLoop) args)
-        | HL.FSharpOp(op, args) ->
-            HL.FSharpOp(op, List.map (go allowRewrite inLoop) args)
         | HL.JsPropGet(obj, name) when allowRewrite && inLoop ->
             Js.Runtime.StructuredClone.registerPropertyName name
             let propHash, icDataAddr = allocNamedICSlot name

@@ -13,6 +13,7 @@ let pack : Backend.LanguagePack =
       SourceInputs = [ "compiler/FSharp"; "js/FSharpRuntime/FSharpRuntimeBuiltins.fs" ]
       BuiltinFacts = BuiltinFacts.facts
       HeapRecords = HeapRecords.recognize
+      CoreLowering = Ops.coreLowering
       InlineBuiltins = CodeGen.inlineBuiltins
       RawBoxValues = Some ClosureBoxes.rawFloatBoxHook
       LinearPasses = LinearPasses.programPasses

@@ -1185,7 +1185,7 @@ let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
             match cur with
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
@@ -1225,7 +1225,7 @@ let private collectActuallyCalledLowExpr (expr: Low.Expr) : Set<string> =
             match cur with
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
@@ -1263,7 +1263,7 @@ let private lowExprNodeCount (expr: Low.Expr) : int =
             match cur with
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
@@ -1305,7 +1305,7 @@ let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
                 cur <- b
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
@@ -1343,7 +1343,7 @@ let private lowExprJsCalliSamples (expr: Low.Expr) : string list =
                 cur <- b
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
@@ -1524,7 +1524,7 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(b)
         | HL.Break(_, vs) | HL.Return vs ->
             for v in vs do work.Push(v)
-        | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
+        | HL.Op(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
         | HL.Load(_, p) ->
             work.Push(p)
@@ -1584,7 +1584,7 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(b)
         | HL.Break(_, vs) | HL.Return vs ->
             for v in vs do work.Push(v)
-        | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
+        | HL.Op(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
         | HL.Load(_, p) ->
             work.Push(p)

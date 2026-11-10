@@ -8,6 +8,8 @@ open Js.IR.Types
 open Js.IR.SemanticDomains
 
 module HL = Js.IR.HighLang
+module Ops = Js.FSharpBackend.Ops
+module StringOps = Js.FSharpBackend.StringOps
 
 let private optimizerSemanticValidationOptions : HL.SemanticValidationOptions = {
     AllowedDomains =
@@ -172,7 +174,6 @@ and private computeFreeVars expr =
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Continue _ -> Set.empty
     | HL.Op(_, args)
-    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
@@ -200,8 +201,8 @@ let rec private isPure expr =
     match expr with
     | HL.Lit _ | HL.Var _ -> true
     | HL.Op(_, args)
-    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
+    | Ops.FSharpOp(_, args)
     | HL.Intrinsic(_, args) -> List.forall isPure args
     | HL.Load(_, ptr) -> isPure ptr
     | HL.Lambda _ -> true
@@ -230,7 +231,6 @@ let rec private nodeCount expr =
     | HL.Block body | HL.Loop body -> 1 + nodeCount body
     | HL.Break(_, values) | HL.Return values -> 1 + many values
     | HL.Op(_, args)
-    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> 1 + many args
@@ -271,7 +271,6 @@ let rec private hasHeavyControl expr =
     | HL.IfTaggedBool(c, t, e)
     | HL.IfRawBool(c, t, e) -> hasHeavyControl c || hasHeavyControl t || hasHeavyControl e
     | HL.Op(_, args)
-    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> args |> List.exists hasHeavyControl
@@ -304,7 +303,6 @@ let rec private modifiedVars expr =
     | HL.Block body | HL.Loop body -> modifiedVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
-    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
@@ -360,7 +358,6 @@ let rec private boundVars expr =
     | HL.Block body | HL.Loop body -> boundVars body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
-    | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args) -> many args
@@ -435,7 +432,6 @@ let rec private substitute (subst: Map<Ident.Ident, HL.Expr>) (expr: HL.Expr) : 
         | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
         | HL.Return values -> HL.Return(List.map go values)
         | HL.Op(op, args) -> HL.Op(op, List.map go args)
-        | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
         | HL.Load(w, ptr) -> HL.Load(w, go ptr)
         | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
         | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -532,7 +528,6 @@ let rec private inlineCalls (candidates: Map<Ident.Ident, Ident.Ident list * HL.
     | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
-    | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -582,9 +577,9 @@ let private lowerCaseLiteralTestsEnabled () =
 let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.Expr) (expr: HL.Expr) : HL.Expr =
     let go = rewriteLowercaseLiteralTests lowered source
     let rewriteBuiltin builtin args =
-        match HL.tryFSharpStringLiteralTestBuiltin builtin, args with
+        match StringOps.tryLiteralTestBuiltin builtin, args with
         | Some op, HL.Var value :: rest when value = lowered ->
-            match HL.fsharpLowercaseStringLiteralTestBuiltinRef op with
+            match StringOps.lowercaseLiteralTestBuiltinRef op with
             | Some replacement ->
                 HL.SemanticBuiltin(replacement, source :: rest)
             | None ->
@@ -634,7 +629,6 @@ let rec private rewriteLowercaseLiteralTests (lowered: Ident.Ident) (source: HL.
     | HL.Break(depth, values) -> HL.Break(depth, List.map go values)
     | HL.Return values -> HL.Return(List.map go values)
     | HL.Op(op, args) -> HL.Op(op, List.map go args)
-    | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -684,8 +678,7 @@ let rec private optimizeExprPass expr =
             | [lowered], value' when
                 (match tryBuiltinRefCall value' with
                  | Some(lowerBuiltin, [source]) ->
-                     lowerBuiltin.Domain = FSharpSemantics
-                     && BuiltinMetadata.tryFSharpStringCaseConversionBuiltinName lowerBuiltin.Name = Some BuiltinMetadata.StringToLower
+                     StringOps.tryCaseConversionBuiltin lowerBuiltin = Some StringOps.FSharpStringToLower
                      && lowerCaseLiteralTestsEnabled()
                      && not (Set.contains lowered (modifiedVars body'))
                  | _ -> false) ->
@@ -813,7 +806,6 @@ let rec private optimizeExprPass expr =
             | IMul W64, [x; HL.Lit(HL.LInt 1L)]
             | IMul W64, [HL.Lit(HL.LInt 1L); x] -> x
             | _ -> HL.Op(op, args')
-    | HL.FSharpOp(op, args) -> HL.FSharpOp(op, List.map go args)
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> HL.Store(w, go ptr, go value)
     | HL.JsOp(op, args) -> HL.JsOp(op, List.map go args)
@@ -910,7 +902,6 @@ let rec private orderOperands (expr: HL.Expr) : HL.Expr =
     | HL.Break(depth, values) -> node values (fun values' -> HL.Break(depth, values'))
     | HL.Return values -> node values HL.Return
     | HL.Op(op, args) -> node args (fun args' -> HL.Op(op, args'))
-    | HL.FSharpOp(op, args) -> node args (fun args' -> HL.FSharpOp(op, args'))
     | HL.JsOp(op, args) -> node args (fun args' -> HL.JsOp(op, args'))
     | HL.Load(w, ptr) -> HL.Load(w, go ptr)
     | HL.Store(w, ptr, value) -> node [ ptr; value ] (function [ p; v ] -> HL.Store(w, p, v) | _ -> expr)

@@ -158,8 +158,10 @@ type Expr =
     // Uses LEA with RIP-relative addressing to get label address
     | LetFuncAddr of VReg * funcName:string * body:Expr
 
-    | LetJsArgCount of VReg * body:Expr
-    | LetJsArgsBase of VReg * body:Expr
+    // The caller-pushed argument area of a function called with an argument count (JS functions,
+    // QuoteLang variadic runtime functions): the count, and the address of the first argument.
+    | LetArgCount of VReg * body:Expr
+    | LetArgsBase of VReg * body:Expr
 
     // Exception handling (two-continuation CPS)
     // Throw jumps to exception continuation label with value
@@ -236,8 +238,8 @@ let rec private exprMaxVReg expr =
         max v (max (atomMaxVReg addr) (max (atomMaxVReg thisArg) (max (atomsMaxVReg args) (exprMaxVReg body))))
     | LetAllocPtr(v, body)
     | LetFuncAddr(v, _, body)
-    | LetJsArgCount(v, body)
-    | LetJsArgsBase(v, body) ->
+    | LetArgCount(v, body)
+    | LetArgsBase(v, body) ->
         max v (exprMaxVReg body)
     | SetAllocPtr(atom, body) ->
         max (atomMaxVReg atom) (exprMaxVReg body)
@@ -334,8 +336,8 @@ let lowerGotoArgsToAssignments (expr: Expr) : Expr =
         | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go labelParams body)
         | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go labelParams body)
         | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go labelParams body)
-        | LetJsArgCount(v, body) -> LetJsArgCount(v, go labelParams body)
-        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go labelParams body)
+        | LetArgCount(v, body) -> LetArgCount(v, go labelParams body)
+        | LetArgsBase(v, body) -> LetArgsBase(v, go labelParams body)
         | Throw _ -> expr
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             PushCatchFrame(ctxAddr, handlerLabel, go labelParams body, go labelParams afterBody)
@@ -376,8 +378,8 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | LetAllocPtr(_, body)
         | SetAllocPtr(_, body)
         | LetFuncAddr(_, _, body)
-        | LetJsArgCount(_, body)
-        | LetJsArgsBase(_, body)
+        | LetArgCount(_, body)
+        | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
@@ -448,8 +450,8 @@ let normalizeSemanticBuiltins (expr: Expr) : Expr =
         | HeapStore(width, ptr, offset, value, body) -> HeapStore(width, ptr, offset, value, go body)
         | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
         | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-        | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
-        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+        | LetArgCount(v, body) -> LetArgCount(v, go body)
+        | LetArgsBase(v, body) -> LetArgsBase(v, go body)
         | Throw _ -> expr
         | PushCatchFrame(ctxAddr, handlerLabel, body, afterBody) ->
             PushCatchFrame(ctxAddr, handlerLabel, go body, go afterBody)

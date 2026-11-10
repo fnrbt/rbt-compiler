@@ -7755,7 +7755,7 @@ let private thisFrameDisp = 16
 /// A function that reads `this` re-reads the caller-pushed slot at every use, so
 /// the slot has to be a GC root of this frame: nobody else keeps it current (the
 /// caller pushed a copy and owes nothing more: the callee owns the rooting of what
-/// it was passed - see AllocCtx.JsArgsAreaRoot in LowCodeGen.fs). Listing it in the frame's root table makes every
+/// it was passed - see AllocCtx.ArgsAreaRoot in LowCodeGen.fs). Listing it in the frame's root table makes every
 /// root frame of this function carry it and write the updated value back.
 let private markThisRooted (emitter: ThreadedEmitter) =
     if emitter.FunctionIndex.IsSome then markLocalRootDisp emitter thisFrameDisp

@@ -273,23 +273,23 @@ let private tryConstNonNegativeSlot elems index =
 let private tryFreshAggregateProjectionSlot aliases elems prim args =
     match prim, args with
     | BuiltinName name, [LVar aggregate] when Set.contains aggregate aliases ->
-        match BuiltinMetadata.tryFreshAggregateProjectionShape name with
-        | Some (BuiltinMetadata.FixedSlotProjection index) ->
+        match Js.FSharpBackend.BuiltinNames.tryFreshAggregateProjectionShape name with
+        | Some (Js.FSharpBackend.BuiltinNames.FixedSlotProjection index) ->
             tryConstNonNegativeSlot elems index
             |> Option.map (fun slot -> aggregate, slot)
         | _ ->
             None
     | BuiltinName name, [LVar aggregate; LConst index] when Set.contains aggregate aliases ->
-        match BuiltinMetadata.tryFreshAggregateProjectionShape name with
-        | Some BuiltinMetadata.IndexedSlotProjection ->
+        match Js.FSharpBackend.BuiltinNames.tryFreshAggregateProjectionShape name with
+        | Some Js.FSharpBackend.BuiltinNames.IndexedSlotProjection ->
             tryConstNonNegativeSlot elems index
             |> Option.map (fun slot -> aggregate, slot)
         | _ ->
             None
     | BuiltinName name, [LVar aggregate; LConst index; LConst length]
         when Set.contains aggregate aliases ->
-        match BuiltinMetadata.tryFreshAggregateProjectionShape name with
-        | Some BuiltinMetadata.IndexedSlotWithKnownLengthProjection when length = int64 (List.length elems) ->
+        match Js.FSharpBackend.BuiltinNames.tryFreshAggregateProjectionShape name with
+        | Some Js.FSharpBackend.BuiltinNames.IndexedSlotWithKnownLengthProjection when length = int64 (List.length elems) ->
             tryConstNonNegativeSlot elems index
             |> Option.map (fun slot -> aggregate, slot)
         | _ ->
@@ -299,7 +299,7 @@ let private tryFreshAggregateProjectionSlot aliases elems prim args =
 
 let private tryFreshAggregateLengthRead aliases prim args =
     match prim, args with
-    | BuiltinName name, [LVar aggregate] when Set.contains aggregate aliases && BuiltinMetadata.isFreshAggregateLengthReadBuiltinName name ->
+    | BuiltinName name, [LVar aggregate] when Set.contains aggregate aliases && Js.FSharpBackend.BuiltinNames.isFreshAggregateLengthReadBuiltinName name ->
         Some aggregate
     | _ -> None
 
