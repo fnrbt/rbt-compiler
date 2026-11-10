@@ -10770,6 +10770,10 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let fnMetaCellAddr = Js.QuoteLang.JsHeap.fnMetaCellAddress
     let symbolCoercionThrowerOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
+    let getByValOrig = origAddr "obj_get_by_val"
+    let setByValOrig = origAddr "obj_set_by_val"
+    let inOrig = origAddr "js_in"
+    let definePropertyOrig = origAddr "js_object_define_property"
     // GC: an operand converted first (`pa`) is held while the other one is converted,
     // and that conversion runs page code (valueOf / toString / Symbol.toPrimitive),
     // which allocates and can collect. `pa` is only passed on (through callIndirect):
@@ -11050,7 +11054,62 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
         let js_neg_runtime (a: int64) =
             callIndirect2 mulSlowOrig (coerce_toNumeric a) (int64 (mkSmi -1))
 
-        js_neg_runtime
+        // ---- property keys ----
+        /// A key that ToPropertyKey has to convert: an object, function, array or regexp
+        /// (strings, numbers, symbols and immediates are left to the property builtins,
+        /// which convert those themselves). The common string key is decided here
+        /// without a call.
+        let coerce_keyIsObject (key: int64) =
+            if key = 0L || (key &&& 7L) <> 0L then false
+            else
+                let ht = load8i (key + QMarkers.heapBase())
+                if ht = 1L || ht = 0L || ht = 5L then false
+                else coerce_isObject key
+
+        /// ToPropertyKey of an object key: ToPrimitive(string); a symbol stays a symbol,
+        /// anything else becomes its string.
+        let coerce_toPropertyKey (key: int64) =
+            let p = coerce_toPrimitive key 2L
+            if (p &&& 7L) = 6L || coerce_heapTag p = 5L then p
+            else callIndirect1 toStringOrig p
+
+        // `o[k]`, `o[k] = v` (also `delete o[k]` and computed keys of object literals),
+        // `k in o` and Object.defineProperty (class members): an object key is converted to its property key first
+        // (it used to be read and written as the key ""). The receiver and the value are
+        // held across the conversion, which runs page code.
+        let obj_get_by_val (obj: int64) (key: int64) =
+            if not (coerce_keyIsObject key) then callIndirect2 getByValOrig obj key
+            else
+                store64i (contextBase() + referenceMarkOffset) obj |> ignore
+                let k = coerce_toPropertyKey key
+                callIndirect2 getByValOrig obj k
+
+        let obj_set_by_val (obj: int64) (key: int64) (value: int64) =
+            if not (coerce_keyIsObject key) then callIndirect3 setByValOrig obj key value
+            else
+                store64i (contextBase() + referenceMarkOffset) obj |> ignore
+                store64i (contextBase() + referenceMarkOffset) value |> ignore
+                let k = coerce_toPropertyKey key
+                callIndirect3 setByValOrig obj k value
+
+        let js_in (key: int64) (obj: int64) =
+            if not (coerce_keyIsObject key) then callIndirect2 inOrig key obj
+            else
+                store64i (contextBase() + referenceMarkOffset) obj |> ignore
+                let k = coerce_toPropertyKey key
+                callIndirect2 inOrig k obj
+
+        /// Object.defineProperty, and through it the members of a class body and the
+        /// accessors / computed data of object literals (LangIntrinsicsRuntime).
+        let js_object_define_property (thisArg: int64) (obj: int64) (key: int64) (desc: int64) =
+            if not (coerce_keyIsObject key) then callIndirect4 definePropertyOrig thisArg obj key desc
+            else
+                store64i (contextBase() + referenceMarkOffset) obj |> ignore
+                store64i (contextBase() + referenceMarkOffset) desc |> ignore
+                let k = coerce_toPropertyKey key
+                callIndirect4 definePropertyOrig thisArg obj k desc
+
+        js_object_define_property
     @>
 
 /// OrdinaryOwnPropertyKeys: the ONE place that decides own-key order. Every
