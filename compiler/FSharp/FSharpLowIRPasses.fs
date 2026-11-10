@@ -93,7 +93,7 @@ let private tryFoldByteArrayU32BELane arr index firstByte body =
         when isW32OrW64 width1
              && index1' = index1
              && atomsEqual arr arr1
-             && (primopBuiltinName secondPrim |> Option.exists BuiltinMetadata.isFSharpByteArrayGetU8UncheckedBuiltinName)
+             && (primopBuiltinName secondPrim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpByteArrayGetU8UncheckedBuiltinName)
              && isAtomPlusOffset index 1L addArgs1 ->
         match tryShiftedMaskedByteOperand 16L secondByte afterSecond with
         | Some(secondShifted, secondTemps, LetPrim(highPair, LowOp(IOr orWidth1), orArgs1, afterHighPair))
@@ -105,7 +105,7 @@ let private tryFoldByteArrayU32BELane arr index firstByte body =
                 when isW32OrW64 width2
                      && index2' = index2
                      && atomsEqual arr arr2
-                     && (primopBuiltinName thirdPrim |> Option.exists BuiltinMetadata.isFSharpByteArrayGetU8UncheckedBuiltinName)
+                     && (primopBuiltinName thirdPrim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpByteArrayGetU8UncheckedBuiltinName)
                      && isAtomPlusOffset index 2L addArgs2 ->
                 match tryShiftedMaskedByteOperand 8L thirdByte afterThird with
                 | Some(thirdShifted, thirdTemps, LetPrim(highThree, LowOp(IOr orWidth2), orArgs2, afterHighThree))
@@ -117,7 +117,7 @@ let private tryFoldByteArrayU32BELane arr index firstByte body =
                         when isW32OrW64 width3
                              && index3' = index3
                              && atomsEqual arr arr3
-                             && (primopBuiltinName fourthPrim |> Option.exists BuiltinMetadata.isFSharpByteArrayGetU8UncheckedBuiltinName)
+                             && (primopBuiltinName fourthPrim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpByteArrayGetU8UncheckedBuiltinName)
                              && isAtomPlusOffset index 3L addArgs3 ->
                         match tryUnshiftedMaskedByteOperand fourthByte afterFourth with
                         | Some(fourthOperand, fourthTemps, LetPrim(result, LowOp(IOr orWidth3), orArgs3, rest))
@@ -156,7 +156,7 @@ let private tryFoldByteArrayU16BELane arr index highByte body =
             when isW32OrW64 width
                  && nextIndex' = nextIndex
                  && atomsEqual arr arr'
-                 && (primopBuiltinName lowPrim |> Option.exists BuiltinMetadata.isFSharpByteArrayGetU8UncheckedBuiltinName)
+                 && (primopBuiltinName lowPrim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpByteArrayGetU8UncheckedBuiltinName)
                  && isAtomPlusOne index addArgs ->
             match tryMaskedByteOperand lowByte afterLow with
             | Some(lowOperand, lowMaskTemps, LetPrim(result, LowOp(IOr W16), orArgs, rest))
@@ -181,7 +181,7 @@ let private foldByteArrayLaneReads expr =
     let rec go e =
         match e with
         | LetPrim(highByte, prim, ([arr; index] as args), body)
-            when primopBuiltinName prim |> Option.exists BuiltinMetadata.isFSharpByteArrayGetU8UncheckedBuiltinName ->
+            when primopBuiltinName prim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpByteArrayGetU8UncheckedBuiltinName ->
             match tryFoldByteArrayU32BELane arr index highByte body with
             | Some(result, rest) ->
                 folded <- folded + 1L
@@ -211,8 +211,8 @@ let private foldByteArrayLaneReads expr =
         | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
         | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
         | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-        | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
-        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+        | LetArgCount(v, body) -> LetArgCount(v, go body)
+        | LetArgsBase(v, body) -> LetArgsBase(v, go body)
         | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
         | Call(v, func, args, body) -> Call(v, func, args, go body)
         | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
@@ -272,7 +272,7 @@ let private foldSmiRepacks expr =
         while linear do
             match cur with
             | LetPrim(tagged, prim, args, body)
-                when primopBuiltinName prim |> Option.exists BuiltinMetadata.isSmiProducingBuiltinName ->
+                when primopBuiltinName prim |> Option.exists Js.FSharpBackend.BuiltinNames.isSmiProducingBuiltinName ->
                 match tryFoldSmiRepack tagged body with
                 | Some(retagged, rest) ->
                     folded <- folded + 1L
@@ -311,11 +311,11 @@ let private foldSmiRepacks expr =
             | LetFuncAddr(v, funcName, body) ->
                 frames.Add(fun b -> LetFuncAddr(v, funcName, b))
                 cur <- body
-            | LetJsArgCount(v, body) ->
-                frames.Add(fun b -> LetJsArgCount(v, b))
+            | LetArgCount(v, body) ->
+                frames.Add(fun b -> LetArgCount(v, b))
                 cur <- body
-            | LetJsArgsBase(v, body) ->
-                frames.Add(fun b -> LetJsArgsBase(v, b))
+            | LetArgsBase(v, body) ->
+                frames.Add(fun b -> LetArgsBase(v, b))
                 cur <- body
             | LetICGet(v, obj, propHash, icDataAddr, body) ->
                 frames.Add(fun b -> LetICGet(v, obj, propHash, icDataAddr, b))
@@ -386,7 +386,7 @@ let private tryFoldSmiFieldUpdateDelta getTagged body =
              && updated' = updated
              && retagged' = retagged
              && stored' = stored
-             && (primopBuiltinName setPrim |> Option.exists BuiltinMetadata.isFSharpPrivateFieldSetSmiUncheckedBuiltinName) ->
+             && (primopBuiltinName setPrim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpPrivateFieldSetSmiUncheckedBuiltinName) ->
         match tryTaggedSmiDelta op left right with
         | Some(raw', delta)
             when raw' = raw
@@ -412,7 +412,7 @@ let private foldSmiFieldUpdates expr =
         while linear do
             match cur with
             | LetPrim(getTagged, getPrim, [obj; slot], body)
-                when primopBuiltinName getPrim |> Option.exists BuiltinMetadata.isFSharpPrivateFieldGetSmiUncheckedBuiltinName ->
+                when primopBuiltinName getPrim |> Option.exists Js.FSharpBackend.BuiltinNames.isFSharpPrivateFieldGetSmiUncheckedBuiltinName ->
                 match tryFoldSmiFieldUpdateDelta getTagged body with
                 | Some(ignoreResult, storeObj, storeSlot, delta, rest)
                     when atomsEqual obj storeObj && atomsEqual slot storeSlot ->
@@ -422,7 +422,7 @@ let private foldSmiFieldUpdates expr =
                             ignoreResult,
                             lowBuiltinLike
                                 getPrim
-                                (BuiltinMetadata.fSharpPrivateFieldSmiBuiltinName BuiltinMetadata.PrivateFieldAddSmiUnchecked),
+                                (Js.FSharpBackend.BuiltinNames.fSharpPrivateFieldSmiBuiltinName Js.FSharpBackend.BuiltinNames.PrivateFieldAddSmiUnchecked),
                             [obj; slot; Lit(int64 delta)],
                             b))
                     cur <- rest
@@ -459,11 +459,11 @@ let private foldSmiFieldUpdates expr =
             | LetFuncAddr(v, funcName, body) ->
                 frames.Add(fun b -> LetFuncAddr(v, funcName, b))
                 cur <- body
-            | LetJsArgCount(v, body) ->
-                frames.Add(fun b -> LetJsArgCount(v, b))
+            | LetArgCount(v, body) ->
+                frames.Add(fun b -> LetArgCount(v, b))
                 cur <- body
-            | LetJsArgsBase(v, body) ->
-                frames.Add(fun b -> LetJsArgsBase(v, b))
+            | LetArgsBase(v, body) ->
+                frames.Add(fun b -> LetArgsBase(v, b))
                 cur <- body
             | LetICGet(v, obj, propHash, icDataAddr, body) ->
                 frames.Add(fun b -> LetICGet(v, obj, propHash, icDataAddr, b))

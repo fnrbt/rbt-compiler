@@ -7755,7 +7755,7 @@ let private thisFrameDisp = 16
 /// A function that reads `this` re-reads the caller-pushed slot at every use, so
 /// the slot has to be a GC root of this frame: nobody else keeps it current (the
 /// caller pushed a copy and owes nothing more: the callee owns the rooting of what
-/// it was passed - see AllocCtx.JsArgsAreaRoot in LowCodeGen.fs). Listing it in the frame's root table makes every
+/// it was passed - see AllocCtx.ArgsAreaRoot in LowCodeGen.fs). Listing it in the frame's root table makes every
 /// root frame of this function carry it and write the updated value back.
 let private markThisRooted (emitter: ThreadedEmitter) =
     if emitter.FunctionIndex.IsSome then markLocalRootDisp emitter thisFrameDisp
@@ -9328,9 +9328,6 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         | Computed keyExpr -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
         | _ -> withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
         emitThreadedCall emitter (getPropertyDeleteKeyWord jit)
-    | ECall(EVar "__forceMinorGC", _, [], Plain, _isOptional)
-    | ECall(ERead(EGlobalThis, Named "__forceMinorGC", false), _, [], _, _isOptional) ->
-        emitThreadedCall emitter (getForceMinorGcWord jit)
     | ECall(ERead(baseExpr, key, false), Some _, args, Method, _isOptional) ->
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
         match key with

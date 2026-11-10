@@ -156,8 +156,8 @@ let rec private exprBindsVReg target expr =
     | LetHeapLoad(v, _, _, _, body)
     | LetAllocPtr(v, body)
     | LetFuncAddr(v, _, body)
-    | LetJsArgCount(v, body)
-    | LetJsArgsBase(v, body)
+    | LetArgCount(v, body)
+    | LetArgsBase(v, body)
     | LetICGet(v, _, _, _, body)
     | Call(v, _, _, body)
     | CallIndirect(v, _, _, body)
@@ -219,10 +219,10 @@ let private substituteVReg target replacement expr =
             SetAllocPtr(replaceAtom target replacement atom, go body)
         | LetFuncAddr(v, funcName, body) ->
             if v = target then e else LetFuncAddr(v, funcName, go body)
-        | LetJsArgCount(v, body) ->
-            if v = target then e else LetJsArgCount(v, go body)
-        | LetJsArgsBase(v, body) ->
-            if v = target then e else LetJsArgsBase(v, go body)
+        | LetArgCount(v, body) ->
+            if v = target then e else LetArgCount(v, go body)
+        | LetArgsBase(v, body) ->
+            if v = target then e else LetArgsBase(v, go body)
         | LetICGet(v, obj, propHash, icDataAddr, body) ->
             let obj' = replaceAtom target replacement obj
             if v = target then LetICGet(v, obj', propHash, icDataAddr, body) else LetICGet(v, obj', propHash, icDataAddr, go body)
@@ -403,8 +403,8 @@ let rec private exprPreservesLocalFacts =
     | LetAllocPtr _
     | SetAllocPtr _
     | LetFuncAddr _
-    | LetJsArgCount _
-    | LetJsArgsBase _
+    | LetArgCount _
+    | LetArgsBase _
     | LetICGet _
     | Call _
     | CallIndirect _
@@ -699,8 +699,8 @@ let private inferMultiLabelParamRanges blocks =
         | LetAllocPtr _
         | SetAllocPtr _
         | LetFuncAddr _
-        | LetJsArgCount _
-        | LetJsArgsBase _
+        | LetArgCount _
+        | LetArgsBase _
         | LetICGet _
         | Call _
         | CallIndirect _
@@ -894,8 +894,8 @@ let rec smiFoldExprUsesVReg target expr =
         atomUsesTarget ptr || atomUsesTarget value || smiFoldExprUsesVReg target body
     | LetAllocPtr(v, body)
     | LetFuncAddr(v, _, body)
-    | LetJsArgCount(v, body)
-    | LetJsArgsBase(v, body) ->
+    | LetArgCount(v, body)
+    | LetArgsBase(v, body) ->
         v <> target && smiFoldExprUsesVReg target body
     | SetAllocPtr(atom, body) ->
         atomUsesTarget atom || smiFoldExprUsesVReg target body
@@ -1291,16 +1291,16 @@ let private cseExpr expr =
                 frames.Add(fun b -> LetFuncAddr(v, funcName, b))
                 current <- body
 
-            | LetJsArgCount(v, body) ->
+            | LetArgCount(v, body) ->
                 bind v
                 clearEffectFacts()
-                frames.Add(fun b -> LetJsArgCount(v, b))
+                frames.Add(fun b -> LetArgCount(v, b))
                 current <- body
 
-            | LetJsArgsBase(v, body) ->
+            | LetArgsBase(v, body) ->
                 bind v
                 clearEffectFacts()
-                frames.Add(fun b -> LetJsArgsBase(v, b))
+                frames.Add(fun b -> LetArgsBase(v, b))
                 current <- body
 
             | LetAllocPtr(v, body) ->
@@ -1536,8 +1536,8 @@ let private collectProtectedLabels expr =
         | LetAllocPtr(_, body)
         | SetAllocPtr(_, body)
         | LetFuncAddr(_, _, body)
-        | LetJsArgCount(_, body)
-        | LetJsArgsBase(_, body)
+        | LetArgCount(_, body)
+        | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
@@ -1590,8 +1590,8 @@ let private simplifyJumpLabels expr =
         | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
         | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
         | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-        | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
-        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+        | LetArgCount(v, body) -> LetArgCount(v, go body)
+        | LetArgsBase(v, body) -> LetArgsBase(v, go body)
         | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
         | Call(v, func, args, body) -> Call(v, func, args, go body)
         | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
@@ -1672,8 +1672,8 @@ let private simplifyJumpLabels expr =
                         | LetAllocPtr(v, body) -> LetAllocPtr(v, retargetGotos body)
                         | SetAllocPtr(atom, body) -> SetAllocPtr(atom, retargetGotos body)
                         | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, retargetGotos body)
-                        | LetJsArgCount(v, body) -> LetJsArgCount(v, retargetGotos body)
-                        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, retargetGotos body)
+                        | LetArgCount(v, body) -> LetArgCount(v, retargetGotos body)
+                        | LetArgsBase(v, body) -> LetArgsBase(v, retargetGotos body)
                         | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, retargetGotos body)
                         | Call(v, func, args, body) -> Call(v, func, args, retargetGotos body)
                         | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, retargetGotos body)
@@ -1764,8 +1764,8 @@ let private computeLabelRefCounts expr =
         | LetAllocPtr(_, body)
         | SetAllocPtr(_, body)
         | LetFuncAddr(_, _, body)
-        | LetJsArgCount(_, body)
-        | LetJsArgsBase(_, body)
+        | LetArgCount(_, body)
+        | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
@@ -1826,8 +1826,8 @@ let private specializeConstantLabelParams expr =
         | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
         | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
         | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-        | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
-        | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+        | LetArgCount(v, body) -> LetArgCount(v, go body)
+        | LetArgsBase(v, body) -> LetArgsBase(v, go body)
         | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
         | Call(v, func, args, body) -> Call(v, func, args, go body)
         | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
@@ -1902,8 +1902,8 @@ let private specializeConstantLabelParams expr =
             | LetAllocPtr(_, body)
             | SetAllocPtr(_, body)
             | LetFuncAddr(_, _, body)
-            | LetJsArgCount(_, body)
-            | LetJsArgsBase(_, body)
+            | LetArgCount(_, body)
+            | LetArgsBase(_, body)
             | LetICGet(_, _, _, _, body)
             | Call(_, _, _, body)
             | CallIndirect(_, _, _, body)
@@ -2027,8 +2027,8 @@ let private specializeConstantLabelParams expr =
                 | LetAllocPtr(v, body) -> LetAllocPtr(v, rewriteSites body)
                 | SetAllocPtr(atom, body) -> SetAllocPtr(atom, rewriteSites body)
                 | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, rewriteSites body)
-                | LetJsArgCount(v, body) -> LetJsArgCount(v, rewriteSites body)
-                | LetJsArgsBase(v, body) -> LetJsArgsBase(v, rewriteSites body)
+                | LetArgCount(v, body) -> LetArgCount(v, rewriteSites body)
+                | LetArgsBase(v, body) -> LetArgsBase(v, rewriteSites body)
                 | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, rewriteSites body)
                 | Call(v, func, args, body) -> Call(v, func, args, rewriteSites body)
                 | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, rewriteSites body)
@@ -2096,8 +2096,8 @@ let private exprUsesVReg target expr =
             atomUsesVReg target ptr || atomUsesVReg target value || go body
         | LetAllocPtr(v, body)
         | LetFuncAddr(v, _, body)
-        | LetJsArgCount(v, body)
-        | LetJsArgsBase(v, body) ->
+        | LetArgCount(v, body)
+        | LetArgsBase(v, body) ->
             v <> target && go body
         | SetAllocPtr(atom, body) ->
             atomUsesVReg target atom || go body
@@ -2176,8 +2176,8 @@ let private specializeBoolLabelParams expr =
             | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
             | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
             | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-            | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
-            | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+            | LetArgCount(v, body) -> LetArgCount(v, go body)
+            | LetArgsBase(v, body) -> LetArgsBase(v, go body)
             | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
             | Call(v, func, args, body) -> Call(v, func, args, go body)
             | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
@@ -2291,8 +2291,8 @@ let private specializeBoolLabelParams expr =
                         | LetAllocPtr(_, body)
                         | SetAllocPtr(_, body)
                         | LetFuncAddr(_, _, body)
-                        | LetJsArgCount(_, body)
-                        | LetJsArgsBase(_, body)
+                        | LetArgCount(_, body)
+                        | LetArgsBase(_, body)
                         | LetICGet(_, _, _, _, body)
                         | Call(_, _, _, body)
                         | CallIndirect(_, _, _, body)
@@ -2395,8 +2395,8 @@ let private specializeBoolLabelParams expr =
                             | LetAllocPtr(v, body) -> LetAllocPtr(v, rewriteSites body)
                             | SetAllocPtr(atom, body) -> SetAllocPtr(atom, rewriteSites body)
                             | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, rewriteSites body)
-                            | LetJsArgCount(v, body) -> LetJsArgCount(v, rewriteSites body)
-                            | LetJsArgsBase(v, body) -> LetJsArgsBase(v, rewriteSites body)
+                            | LetArgCount(v, body) -> LetArgCount(v, rewriteSites body)
+                            | LetArgsBase(v, body) -> LetArgsBase(v, rewriteSites body)
                             | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, rewriteSites body)
                             | Call(v, func, args, body) -> Call(v, func, args, rewriteSites body)
                             | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, rewriteSites body)
@@ -2514,8 +2514,8 @@ let private exposeCompareBranches expr =
             | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
             | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
             | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-            | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
-            | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+            | LetArgCount(v, body) -> LetArgCount(v, go body)
+            | LetArgsBase(v, body) -> LetArgsBase(v, go body)
             | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
             | Call(v, func, args, body) -> Call(v, func, args, go body)
             | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
@@ -2552,8 +2552,8 @@ let rec private exprSize expr =
     | LetAllocPtr(_, body)
     | SetAllocPtr(_, body)
     | LetFuncAddr(_, _, body)
-    | LetJsArgCount(_, body)
-    | LetJsArgsBase(_, body)
+    | LetArgCount(_, body)
+    | LetArgsBase(_, body)
     | LetICGet(_, _, _, _, body)
     | Call(_, _, _, body)
     | CallIndirect(_, _, _, body)
@@ -2605,8 +2605,8 @@ let rec private exprMaxVReg expr =
         max (atomMax ptr) (max (atomMax value) (exprMaxVReg body))
     | LetAllocPtr(v, body)
     | LetFuncAddr(v, _, body)
-    | LetJsArgCount(v, body)
-    | LetJsArgsBase(v, body) ->
+    | LetArgCount(v, body)
+    | LetArgsBase(v, body) ->
         max v (exprMaxVReg body)
     | SetAllocPtr(atom, body) ->
         max (atomMax atom) (exprMaxVReg body)
@@ -2773,8 +2773,8 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
             | LetAllocPtr(v, body) -> LetAllocPtr(v, rewriteExpr next body)
             | SetAllocPtr(atom, body) -> SetAllocPtr(atom, rewriteExpr next body)
             | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, rewriteExpr next body)
-            | LetJsArgCount(v, body) -> LetJsArgCount(v, rewriteExpr next body)
-            | LetJsArgsBase(v, body) -> LetJsArgsBase(v, rewriteExpr next body)
+            | LetArgCount(v, body) -> LetArgCount(v, rewriteExpr next body)
+            | LetArgsBase(v, body) -> LetArgsBase(v, rewriteExpr next body)
             | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, rewriteExpr next body)
             | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, rewriteExpr next body)
             | CallDirect(v, addr, args, body) -> CallDirect(v, addr, args, rewriteExpr next body)
@@ -2828,8 +2828,8 @@ let private inlineSmallDirectCalls (contract: ProgramOptimizationContract) (prog
             | LetAtom(_, _, body) | LetPrim(_, _, _, body) | LetLoad(_, _, _, body)
             | Store(_, _, _, body) | LetPtrAdd(_, _, _, body)
             | LetHeapLoad(_, _, _, _, body) | HeapStore(_, _, _, _, body)
-            | LetAllocPtr(_, body) | SetAllocPtr(_, body) | LetJsArgCount(_, body)
-            | LetJsArgsBase(_, body) | LetICGet(_, _, _, _, body)
+            | LetAllocPtr(_, body) | SetAllocPtr(_, body) | LetArgCount(_, body)
+            | LetArgsBase(_, body) | LetICGet(_, _, _, _, body)
             | CallIndirect(_, _, _, body) | CallDirect(_, _, _, body)
             | JsCallIndirect(_, _, _, _, body) | Label(_, body)
             | PushCatch(_, body) | PopCatch body
@@ -2882,8 +2882,8 @@ let private collectProtectedVRegs expr =
         | LetAllocPtr(_, b)
         | SetAllocPtr(_, b)
         | LetFuncAddr(_, _, b)
-        | LetJsArgCount(_, b)
-        | LetJsArgsBase(_, b)
+        | LetArgCount(_, b)
+        | LetArgsBase(_, b)
         | PushCatch(_, b)
         | PopCatch b
         | Label(_, b)
@@ -2956,8 +2956,8 @@ let private optimizeExpr foldBranches purePrimDce expr =
             | LetAllocPtr(v, body) -> LetAllocPtr(v, go body)
             | SetAllocPtr(atom, body) -> SetAllocPtr(atom, go body)
             | LetFuncAddr(v, funcName, body) -> LetFuncAddr(v, funcName, go body)
-            | LetJsArgCount(v, body) -> LetJsArgCount(v, go body)
-            | LetJsArgsBase(v, body) -> LetJsArgsBase(v, go body)
+            | LetArgCount(v, body) -> LetArgCount(v, go body)
+            | LetArgsBase(v, body) -> LetArgsBase(v, go body)
             | LetICGet(v, obj, propHash, icDataAddr, body) -> LetICGet(v, obj, propHash, icDataAddr, go body)
             | Call(v, func, args, body) -> Call(v, func, args, go body)
             | CallIndirect(v, addr, args, body) -> CallIndirect(v, addr, args, go body)
@@ -3126,13 +3126,13 @@ let private optimizeExpr foldBranches purePrimDce expr =
                 let value' = subst value
                 frames.Add(fun (body', bodyFree) -> HeapStore(width, ptr', offset, value', body'), Set.unionMany [ atomUses ptr'; atomUses value'; bodyFree ])
                 current <- body
-            | LetJsArgCount(v, body) ->
+            | LetArgCount(v, body) ->
                 bind v
-                frames.Add(fun (body', bodyFree) -> LetJsArgCount(v, body'), Set.remove v bodyFree)
+                frames.Add(fun (body', bodyFree) -> LetArgCount(v, body'), Set.remove v bodyFree)
                 current <- body
-            | LetJsArgsBase(v, body) ->
+            | LetArgsBase(v, body) ->
                 bind v
-                frames.Add(fun (body', bodyFree) -> LetJsArgsBase(v, body'), Set.remove v bodyFree)
+                frames.Add(fun (body', bodyFree) -> LetArgsBase(v, body'), Set.remove v bodyFree)
                 current <- body
             | LetICGet(v, obj, propHash, icDataAddr, body) ->
                 let obj' = subst obj

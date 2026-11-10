@@ -21,90 +21,6 @@ type Literal =
     | LNull
     | LUndefined
 
-type FSharpIntBinaryOp =
-    | IntAdd
-    | IntSub
-    | IntMul
-    | IntDiv
-    | IntRem
-    | IntAnd
-    | IntOr
-    | IntXor
-    | IntShl
-    | IntShr
-
-type FSharpIntUnaryOp =
-    | IntNeg
-    | IntAbs
-
-type FSharpIntMinMaxOp =
-    | IntMin
-    | IntMax
-
-type FSharpBoolUnaryOp =
-    | BoolNot
-
-type FSharpFloatBinaryOp =
-    | FloatAdd
-    | FloatSub
-    | FloatMul
-    | FloatDiv
-
-type FSharpFloatUnaryOp =
-    | FloatNeg
-
-type FSharpFloatUnaryMathOp =
-    | FloatMathAbs
-    | FloatMathSqrt
-    | FloatMathSin
-    | FloatMathCos
-    | FloatMathTan
-    | FloatMathAsin
-    | FloatMathAcos
-    | FloatMathAtan
-    | FloatMathLog
-    | FloatMathLog2
-    | FloatMathLog10
-    | FloatMathExp
-    | FloatMathCbrt
-    | FloatMathFloor
-    | FloatMathCeil
-    | FloatMathRound
-    | FloatMathTrunc
-
-type FSharpFloatBinaryMathOp =
-    | FloatMathPow
-    | FloatMathAtan2
-
-type FSharpFloatPredicateOp =
-    | FloatIsNaN
-    | FloatIsInfinity
-
-type FSharpOp =
-    | FSharpIntCompare of Width * isUnsigned:bool * CmpOp
-    | FSharpIntBinary of Width * isUnsigned:bool * FSharpIntBinaryOp
-    | FSharpIntUnary of Width * isUnsigned:bool * FSharpIntUnaryOp
-    | FSharpIntMinMax of Width * isUnsigned:bool * FSharpIntMinMaxOp
-    | FSharpBoolUnary of FSharpBoolUnaryOp
-    | FSharpIntToFloat64 of Width * isUnsigned:bool
-    | FSharpFloatUnary of FSharpFloatUnaryOp
-    | FSharpFloatBinary of FSharpFloatBinaryOp
-    | FSharpFloatCompare of CmpOp
-    | FSharpFloatToInt64
-    | FSharpFloatUnaryMath of FSharpFloatUnaryMathOp
-    | FSharpFloatBinaryMath of FSharpFloatBinaryMathOp
-    | FSharpFloatPredicate of FSharpFloatPredicateOp
-
-type FSharpStringLiteralTestOp =
-    | FSharpStringEqLit
-    | FSharpStringEqLitValue
-    | FSharpStringStartsWithLit
-    | FSharpStringEndsWithLit
-
-type FSharpStringCaseConversionOp =
-    | FSharpStringToLower
-    | FSharpStringToUpper
-
 type SemanticDomain = SemanticDomains.SemanticDomain
 type SemanticBuiltinRef = SemanticDomains.SemanticBuiltinRef
 
@@ -181,11 +97,6 @@ type Expr =
 
     // JS ops (compiler can reason about semantics)
     | JsOp of JsOp * Expr list
-
-    // F# semantic ops. These are source-language operations after type/shape
-    // resolution, not guesses from final identifier names. Later stages may
-    // lower them to machine ops, but passes can see that the contract is F#.
-    | FSharpOp of FSharpOp * Expr list
 
     // JS structural
     | JsPropGet of obj:Expr * prop:string
@@ -289,45 +200,6 @@ let sourceNeutralBuiltin name args =
 
 let fsharpBuiltin name args =
     classifiedSemanticBuiltin FSharpSemantics "F#" name args
-
-let fsharpStringCaseConversionBuiltinName = function
-    | FSharpStringToLower -> "fsharp_string_to_lower"
-    | FSharpStringToUpper -> "fsharp_string_to_upper"
-
-let fsharpStringCaseConversionBuiltinRef op =
-    semanticBuiltinRef FSharpSemantics (fsharpStringCaseConversionBuiltinName op)
-
-let fsharpStringCaseConversion op value =
-    SemanticBuiltin(fsharpStringCaseConversionBuiltinRef op, [value])
-
-let fsharpStringLiteralTestBuiltinName = function
-    | FSharpStringEqLit -> "fsharp_string_eq_lit"
-    | FSharpStringEqLitValue -> "fsharp_string_eq_lit_value"
-    | FSharpStringStartsWithLit -> "fsharp_string_starts_with_lit"
-    | FSharpStringEndsWithLit -> "fsharp_string_ends_with_lit"
-
-let tryFSharpStringLiteralTestBuiltin (builtin: SemanticBuiltinRef) =
-    if builtin.Domain <> FSharpSemantics then
-        None
-    else
-        match builtin.Name with
-        | "fsharp_string_eq_lit" -> Some FSharpStringEqLit
-        | "fsharp_string_eq_lit_value" -> Some FSharpStringEqLitValue
-        | "fsharp_string_starts_with_lit" -> Some FSharpStringStartsWithLit
-        | "fsharp_string_ends_with_lit" -> Some FSharpStringEndsWithLit
-        | _ -> None
-
-let fsharpStringLiteralTestBuiltinRef op =
-    semanticBuiltinRef FSharpSemantics (fsharpStringLiteralTestBuiltinName op)
-
-let fsharpLowercaseStringLiteralTestBuiltinRef = function
-    | FSharpStringEqLit
-    | FSharpStringEqLitValue ->
-        Some(semanticBuiltinRef FSharpSemantics "fsharp_string_eq_lower_lit")
-    | FSharpStringStartsWithLit ->
-        Some(semanticBuiltinRef FSharpSemantics "fsharp_string_starts_with_lower_lit")
-    | FSharpStringEndsWithLit ->
-        Some(semanticBuiltinRef FSharpSemantics "fsharp_string_ends_with_lower_lit")
 
 let javaScriptBuiltin name args =
     classifiedSemanticBuiltin JavaScriptSemantics "JavaScript" name args
@@ -445,8 +317,7 @@ let exprNodeSemanticDomain = function
     | RuntimeCall _ -> RuntimeSemantics
     | JsCall _ -> JavaScriptSemantics
     | WasmCall _ -> WasmSemantics
-    | PlainClosureCall _
-    | FSharpOp _ -> FSharpSemantics
+    | PlainClosureCall _ -> FSharpSemantics
 
     | IfTaggedBool _ -> JavaScriptSemantics
     | IfRawBool _ -> SourceNeutralSemantics
@@ -546,7 +417,6 @@ let rec private semanticChildren (expr: Expr) : (string * Expr) list =
     | Break(_, values) | Return values ->
         values |> List.mapi (fun i value -> sprintf "value%d" i, value)
     | Op(_, args)
-    | FSharpOp(_, args)
     | JsOp(_, args)
     | SemanticBuiltin(_, args)
     | Intrinsic(_, args) ->
@@ -596,7 +466,6 @@ let semanticNodeName = function
     | Continue _ -> "Continue"
     | Return _ -> "Return"
     | Op(op, _) -> sprintf "Op(%A)" op
-    | FSharpOp(op, _) -> sprintf "FSharpOp(%A)" op
     | Load(width, _) -> sprintf "Load(%A)" width
     | Store(width, _, _) -> sprintf "Store(%A)" width
     | JsOp(op, _) -> sprintf "JsOp(%A)" op
@@ -768,8 +637,6 @@ let rec prettyPrint (expr: Expr) : string =
         sprintf "store%A(%s, %s)" w (prettyPrint ptr) (prettyPrint v)
     | JsOp(op, args) ->
         sprintf "%A(%s)" op (args |> List.map prettyPrint |> String.concat ", ")
-    | FSharpOp(op, args) ->
-        sprintf "fsharp_%A(%s)" op (args |> List.map prettyPrint |> String.concat ", ")
     | JsPropGet(obj, prop) ->
         sprintf "%s.%s" (prettyPrint obj) prop
     | JsPropSet(obj, prop, v) ->
@@ -825,7 +692,6 @@ let rec modifiedVars (expr: Expr) : Set<Ident> =
     | Continue _ -> Set.empty
     | Return vs -> vs |> List.map modifiedVars |> Set.unionMany
     | Op(_, args) -> args |> List.map modifiedVars |> Set.unionMany
-    | FSharpOp(_, args) -> args |> List.map modifiedVars |> Set.unionMany
     | Load(_, ptr) -> modifiedVars ptr
     | Store(_, ptr, v) -> Set.union (modifiedVars ptr) (modifiedVars v)
     | JsOp(_, args) -> args |> List.map modifiedVars |> Set.unionMany
@@ -898,7 +764,7 @@ let freeVars (expr: Expr) : Set<Ident> =
         | Break(_, vs) | Return vs ->
             for v in vs do work.Push(v, bound)
         | Continue _ -> ()
-        | Op(_, args) | FSharpOp(_, args) | JsOp(_, args) | SemanticBuiltin(_, args) | Intrinsic(_, args) ->
+        | Op(_, args) | JsOp(_, args) | SemanticBuiltin(_, args) | Intrinsic(_, args) ->
             for a in args do work.Push(a, bound)
         | Load(_, ptr) ->
             work.Push(ptr, bound)

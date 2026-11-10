@@ -1185,7 +1185,7 @@ let private collectDirectCalleesInLowExpr (expr: Low.Expr) : Set<string> =
             match cur with
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
@@ -1225,7 +1225,7 @@ let private collectActuallyCalledLowExpr (expr: Low.Expr) : Set<string> =
             match cur with
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
@@ -1263,7 +1263,7 @@ let private lowExprNodeCount (expr: Low.Expr) : int =
             match cur with
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.JsCallIndirect(_, _, _, _, b)
@@ -1305,7 +1305,7 @@ let private lowExprIndirectCallCounts (expr: Low.Expr) : int * int =
                 cur <- b
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
@@ -1343,7 +1343,7 @@ let private lowExprJsCalliSamples (expr: Low.Expr) : string list =
                 cur <- b
             | Low.LetAtom(_, _, b) | Low.LetPrim(_, _, _, b) | Low.LetLoad(_, _, _, b) | Low.Store(_, _, _, b)
             | Low.LetPtrAdd(_, _, _, b) | Low.LetHeapLoad(_, _, _, _, b) | Low.HeapStore(_, _, _, _, b) | Low.LetAllocPtr(_, b) | Low.SetAllocPtr(_, b)
-            | Low.LetJsArgCount(_, b) | Low.LetJsArgsBase(_, b)
+            | Low.LetArgCount(_, b) | Low.LetArgsBase(_, b)
             | Low.LetJsNewArray(_, _, b) | Low.LetHeapRecord(_, _, _, b)
             | Low.LetICGet(_, _, _, _, b) | Low.CallIndirect(_, _, _, b)
             | Low.CallDirect(_, _, _, b) | Low.Call(_, _, _, b) | Low.JsCall(_, _, _, _, b)
@@ -1524,7 +1524,7 @@ let private collectDirectCalleesInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(b)
         | HL.Break(_, vs) | HL.Return vs ->
             for v in vs do work.Push(v)
-        | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
+        | HL.Op(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
         | HL.Load(_, p) ->
             work.Push(p)
@@ -1584,7 +1584,7 @@ let private collectVarRefsInHLExpr (expr: HL.Expr) : Set<string> =
             work.Push(b)
         | HL.Break(_, vs) | HL.Return vs ->
             for v in vs do work.Push(v)
-        | HL.Op(_, args) | HL.FSharpOp(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
+        | HL.Op(_, args) | HL.JsOp(_, args) | HL.SemanticBuiltin(_, args) | HL.Intrinsic(_, args) ->
             for a in args do work.Push(a)
         | HL.Load(_, p) ->
             work.Push(p)
@@ -6458,7 +6458,32 @@ let private compileNativeGcTrampoline (jit: JitCompiler) : int64 =
 
 /// Initialize GC — must be called after heap is initialized, before any compilation
 let initializeGC (jit: JitCompiler) =
-    Js.IR.LowCodeGen.setGcTrampoline (compileNativeGcTrampoline jit)
+    let trampolineAddr = compileNativeGcTrampoline jit
+    Js.IR.LowCodeGen.setGcTrampoline trampolineAddr
+    // force_minor_gc(): an ordinary 0-parameter builtin (published as the global function
+    // `__forceMinorGC` by the runtime bootstrap) that runs a minor collection and returns
+    // undefined. It is registered in the default mode, not no-GC, so every call site roots
+    // its frame (the baseline call word publishes the eval stack, env and locals;
+    // optimizing code treats the call as a safepoint). Arguments are on the stack like any
+    // builtin's; the allocation pointer is published before the collection and reloaded after.
+    let allocPtrDisp = int ContextOffsets.AllocPtr - ContextSize
+    let spillDisp = int ContextOffsets.GcRootSpillBase - ContextSize
+    let buf = CodeBuffer()
+    buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
+    buf.Emit(X64.push Reg.RBX)
+    buf.Emit(X64.movRegReg Reg.RBX Reg.RSP)
+    buf.Emit(X64.movRegReg Reg.RDI Reg.RBP)
+    buf.Emit(movRegMemDisp32 Reg.RSI Reg.R14 spillDisp)
+    buf.Emit(andImm32 Reg.RSP -16)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 trampolineAddr))
+    buf.Emit(X64.callReg Reg.RAX)
+    buf.Emit(X64.movRegReg Reg.RSP Reg.RBX)
+    buf.Emit(X64.pop Reg.RBX)
+    buf.Emit(movRegMemDisp32 Reg.R12 Reg.R14 allocPtrDisp)
+    buf.Emit(X64.movImm64 Reg.RAX (uint64 Js.Value.Tagged.jsUndefined))
+    buf.Emit(X64.ret ())
+    let forceAddr = int64 (jit.WriteCode(buf.ToArray()))
+    Js.Runtime.BuiltinRegistry.registerByAddress "force_minor_gc" forceAddr 0
 
 let forceMinorGcForTesting () =
     let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()

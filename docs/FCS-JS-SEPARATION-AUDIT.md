@@ -6,9 +6,22 @@ hits are split by kind). `--lines <file>` shows each hit.
 
 ## Status
 
-Branch `fcs-js-separation`. Done, each with identical compiled output: families 0-3, family 4, and family 5 below HighLang.
-`HL.IfJsBool` and `IfFSharpBool` stay for now: the semantic validators check those names, so they move with the op families.
-Next: family 6. The counts below are those of the audit's commit; `tools/lang-name-gate.py` prints the current ones.
+Done, each with identical compiled output unless its commit says why not: families 0-5 (branch `fcs-js-separation`),
+6 and 7 (branch `fcs-js-sep-2`, merged), and 8 to 11 of the plan below (branch `fcs-js-sep-3`, 2026-11-04):
+
+- **8**: the F# arithmetic (`FSharpOp` and its op types) and the F# string literal-test / case-conversion ops are
+  SemanticBuiltins of the F# pack (`compiler/FSharp/FSharpOps.fs`, `FSharpStringOps.fs`). Their lowering to Core moved
+  with them; HLToCore asks the packs for it (`LanguagePack.CoreLowering`, tried on every SemanticBuiltin).
+- **9**: BuiltinMetadata's eight JS DUs are one table, builtin name -> `BuiltinRootArgs`.
+- **10**: every F# entry of the generic builtin queries (domain, root masks, result kind, the two CSE sets, dummy
+  result, direct-inline effect, integer range) is a `PackBuiltinFacts` of the F# pack (`FSharpBuiltinFacts.fs`, 149
+  names; generated from the old tables and checked name by name against them). The F# tables only the pack reads are
+  in `compiler/FSharp/FSharpBuiltinNames.fs`. Left: the array / byte-array read tables the LowIR CSE rules read
+  (family 12) and the `fsharp_dom_*` shared-ABI names (family 13).
+- **11**: `LetArgCount` / `LetArgsBase` / `ArgsAreaRoot`.
+
+`tools/lang-name-gate.py` over compiler/IR and compiler/CodeGen: F# 803 -> 214, JS 1945 -> 1661 (from master 5ddf0b10).
+Next: family 12. The counts in the sections below are those of the audit's commit.
 
 ### Plan for the rest (2026-11-03, branch `fcs-js-sep-2`)
 

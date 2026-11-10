@@ -28,6 +28,8 @@ type LanguagePack = {
     BuiltinFacts: (string * BuiltinMetadata.PackBuiltinFacts) list
     /// The builtin names that allocate a heap record, and of which kind.
     HeapRecords: string -> BuiltinMetadata.PackHeapRecord option
+    /// HLToCore: the pack's HighLang builtins that lower to Core expressions, not to a call.
+    CoreLowering: SemanticDomains.SemanticBuiltinRef -> Core.Expr list -> Core.Expr option
     /// Inline code generators (and the codegen facts that go with them) for the
     /// pack's builtins. LowCodeGen has no name-keyed arm for any of them.
     InlineBuiltins: LowCodeGen.InlineBuiltin list
@@ -51,6 +53,7 @@ let generic : LanguagePack =
       SourceInputs = []
       BuiltinFacts = []
       HeapRecords = fun _ -> None
+      CoreLowering = fun _ _ -> None
       InlineBuiltins = []
       RawBoxValues = None
       LinearPasses = []
@@ -72,6 +75,7 @@ let private combined (packs: LanguagePack list) : LanguagePack =
           SourceInputs = packs |> List.collect _.SourceInputs
           BuiltinFacts = packs |> List.collect _.BuiltinFacts
           HeapRecords = fun name -> packs |> List.tryPick (fun pack -> pack.HeapRecords name)
+          CoreLowering = fun builtin args -> packs |> List.tryPick (fun pack -> pack.CoreLowering builtin args)
           InlineBuiltins = packs |> List.collect _.InlineBuiltins
           RawBoxValues = firstHook _.RawBoxValues
           LinearPasses = packs |> List.collect _.LinearPasses
@@ -91,6 +95,7 @@ let install (pack: LanguagePack) : unit =
         let all = combined installed
         BuiltinMetadata.setPackBuiltinFacts all.BuiltinFacts
         BuiltinMetadata.setPackHeapRecords all.HeapRecords
+        HLToCore.packBuiltinLowering <- all.CoreLowering
         LowCodeGen.setPackInlineBuiltins all.InlineBuiltins
         ClosureConvert.packRawBoxValueHook <- all.RawBoxValues
         Linearity.packProgramPasses <- all.LinearPasses

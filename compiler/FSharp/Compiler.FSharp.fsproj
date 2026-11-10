@@ -10,7 +10,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="FSharpBuiltinNames.fs" />
     <Compile Include="FSharpFieldOps.fs" />
+    <Compile Include="FSharpOps.fs" />
+    <Compile Include="FSharpStringOps.fs" />
     <Compile Include="FSharpHeapRecords.fs" />
     <Compile Include="HighLangOptimize.fs" />
     <Compile Include="FSharpLowIRPasses.fs" />

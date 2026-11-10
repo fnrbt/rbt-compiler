@@ -631,7 +631,7 @@ let private collectDirectCallArgCounts (prog: LProgram) =
     walk prog.Main
     counts
 
-let private containsJsArgumentsBuiltin (expr: LExpr) =
+let private containsArgsAreaBuiltin (expr: LExpr) =
     let mutable found = false
     let rec walk e =
         if not found then
@@ -673,7 +673,7 @@ let private computeDirectCallAbiCandidates (prog: LProgram) =
     let addressTaken = collectAddressTakenFunctions prog
     let directCalls = collectDirectCallArgCounts prog
     for f in prog.Functions do
-        if not f.Conv.HasThis && not f.Conv.HasEnv && not (addressTaken.Contains f.Name) && not (containsJsArgumentsBuiltin f.Body) then
+        if not f.Conv.HasThis && not f.Conv.HasEnv && not (addressTaken.Contains f.Name) && not (containsArgsAreaBuiltin f.Body) then
             match directCalls.TryGetValue(f.Name) with
             | true, counts when counts |> Seq.forall (fun count -> count = f.Params.Length) ->
                 result.Add(f.Name) |> ignore
@@ -737,9 +737,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let totalAdj = envAdj + ctx.CaptureParamCount
                     if totalAdj > 0 then
                         let rawReg = fresh ctx
-                        frames.Add(fun b -> Low.LetJsArgCount(rawReg, Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg rawReg; Low.Lit (int64 totalAdj)], b)))
+                        frames.Add(fun b -> Low.LetArgCount(rawReg, Low.LetPrim(vreg, Low.LowOp(ISub W64), [Low.Vreg rawReg; Low.Lit (int64 totalAdj)], b)))
                     else
-                        frames.Add(fun b -> Low.LetJsArgCount(vreg, b))
+                        frames.Add(fun b -> Low.LetArgCount(vreg, b))
                     cur <- body
                 | LLetPrim(var, LinearBuiltinName "js_args_base", [], body) ->
                     let vreg = bindVar ctx var
@@ -748,9 +748,9 @@ let rec lower (ctx: LowerCtx) (e: LExpr) : Low.Expr =
                     let totalBaseAdj = envAdj + captureAdj
                     if totalBaseAdj > 0 then
                         let rawReg = fresh ctx
-                        frames.Add(fun b -> Low.LetJsArgsBase(rawReg, Low.LetPrim(vreg, Low.LowOp(IAdd W64), [Low.Vreg rawReg; Low.Lit (int64 totalBaseAdj)], b)))
+                        frames.Add(fun b -> Low.LetArgsBase(rawReg, Low.LetPrim(vreg, Low.LowOp(IAdd W64), [Low.Vreg rawReg; Low.Lit (int64 totalBaseAdj)], b)))
                     else
-                        frames.Add(fun b -> Low.LetJsArgsBase(vreg, b))
+                        frames.Add(fun b -> Low.LetArgsBase(vreg, b))
                     cur <- body
                 | LPushCatch(handler, body) ->
                     clearLinearPrimCse cse

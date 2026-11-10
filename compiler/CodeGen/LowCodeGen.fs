@@ -88,7 +88,7 @@ type private GcStackMap = {
     SlotCount: int
     BitmapWords: uint64 array
     RootSlotCount: int
-    /// The function reads its caller-pushed JS argument area (`LetJsArgsBase`), so
+    /// The function reads its caller-pushed JS argument area (`LetArgsBase`), so
     /// every root frame it pushes is preceded by an argument-area frame.
     ArgsArea: bool
 }
@@ -188,7 +188,7 @@ type AllocCtx = {
     /// Track which caller-saved registers have been allocated (avoids O(n) scan of VRegLoc)
     AllocatedCallerSaved: System.Collections.Generic.HashSet<Reg>
     /// The function reads the caller-pushed JS argument area at run time
-    /// (`LetJsArgsBase`: variadic runtime functions). Its declared parameters are
+    /// (`LetArgsBase`: variadic runtime functions). Its declared parameters are
     /// copied into rooted vregs by the prologue like everyone's, but the rest of the
     /// area is re-read from the stack whenever the body asks, so the area itself has
     /// to be a GC root for as long as the function can reach a safepoint: every root
@@ -196,7 +196,7 @@ type AllocCtx = {
     /// collector updates in place. The invariant on both tiers: the caller pushes
     /// copies and keeps nothing alive for the callee; a callee roots whatever it
     /// reads after its first safepoint in its own frame.
-    JsArgsAreaRoot: bool
+    ArgsAreaRoot: bool
     /// Vregs that are never used as a JS value (computeRawIntegerVRegs): never roots,
     /// whatever their definition looks like.
     RawIntegerVRegs: System.Collections.Generic.HashSet<VReg>
@@ -1020,7 +1020,7 @@ let private buildGcStackMap (ctx: AllocCtx) (liveRoots: VReg array) =
           SlotCount = 0
           BitmapWords = [||]
           RootSlotCount = 0
-          ArgsArea = ctx.JsArgsAreaRoot }
+          ArgsArea = ctx.ArgsAreaRoot }
     else
         let baseOffset = rootOffsets |> Array.max
         let minOffset = rootOffsets |> Array.min
@@ -1044,7 +1044,7 @@ let private buildGcStackMap (ctx: AllocCtx) (liveRoots: VReg array) =
           SlotCount = slotCount
           BitmapWords = bitmapWords
           RootSlotCount = rootOffsets.Length
-          ArgsArea = ctx.JsArgsAreaRoot }
+          ArgsArea = ctx.ArgsAreaRoot }
 
 let private formatRootMapDetails (ctx: AllocCtx) (liveRoots: VReg array) =
     let fmtLoc = function
@@ -1549,8 +1549,8 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
         | LetHeapLoad(v, _, _, _, body)
         | LetAllocPtr(v, body)
         | LetFuncAddr(v, _, body)
-        | LetJsArgCount(v, body)
-        | LetJsArgsBase(v, body)
+        | LetArgCount(v, body)
+        | LetArgsBase(v, body)
         | LetJsNewArray(v, _, body)
         | LetHeapRecord(v, _, _, body)
         | LetICGet(v, _, _, _, body)
@@ -1589,8 +1589,8 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
         while work.Count > 0 do
             match work.Pop() with
             | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | LetPtrAdd(_, _, _, b)
-            | LetHeapLoad(_, _, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetJsArgCount(_, b)
-            | LetJsArgsBase(_, b)
+            | LetHeapLoad(_, _, _, _, b) | LetAllocPtr(_, b) | LetFuncAddr(_, _, b) | LetArgCount(_, b)
+            | LetArgsBase(_, b)
             | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
             | LetICGet(_, _, _, _, b) | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
             | JsCall(_, _, _, _, b) | JsCallIndirect(_, _, _, _, b)
@@ -1757,8 +1757,8 @@ let private inferFunctionRootInfo (knownRefs: Map<string, System.Collections.Gen
             | LetAllocPtr(v, body)
             | LetPtrAdd(v, _, _, body)
             | LetFuncAddr(v, _, body)
-            | LetJsArgCount(v, body)
-            | LetJsArgsBase(v, body) ->
+            | LetArgCount(v, body)
+            | LetArgsBase(v, body) ->
                 let changed = assign v false
                 scan body || changed
             | LetLoad(v, width, _, body)
@@ -2025,8 +2025,8 @@ let rec private mutatesExceptionChain expr =
     | LetAllocPtr(_, body)
     | SetAllocPtr(_, body)
     | LetFuncAddr(_, _, body)
-    | LetJsArgCount(_, body)
-    | LetJsArgsBase(_, body)
+    | LetArgCount(_, body)
+    | LetArgsBase(_, body)
     | LetICGet(_, _, _, _, body)
     | Call(_, _, _, body)
     | CallIndirect(_, _, _, body)
@@ -2080,7 +2080,7 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
     | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
     | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-    | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+    | LetArgCount(_, b) | LetArgsBase(_, b)
     | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
     | LetICGet(_, _, _, _, b)
     | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
@@ -2097,14 +2097,14 @@ let rec private collectLabelsInExpr (expr: Expr) : Set<string> =
 let private argsAreaRootFrameEnabled =
     lazy (System.Environment.GetEnvironmentVariable "JS_GC_ARGS_AREA_FRAME" <> "0")
 
-/// True if the body reads the caller-pushed JS argument area (see AllocCtx.JsArgsAreaRoot).
-let private exprReadsJsArgsArea (expr: Expr) : bool =
+/// True if the body reads the caller-pushed JS argument area (see AllocCtx.ArgsAreaRoot).
+let private exprReadsArgsArea (expr: Expr) : bool =
     let mutable found = false
     let work = System.Collections.Generic.Stack<Expr>()
     work.Push expr
     while not found && work.Count > 0 do
         match work.Pop() with
-        | LetJsArgsBase _ -> found <- true
+        | LetArgsBase _ -> found <- true
         | Label(_, body) -> work.Push body
         | MultiLabel blocks -> for (_, _, body) in blocks do work.Push body
         | CaseTaggedBool(_, thn, els)
@@ -2114,7 +2114,7 @@ let private exprReadsJsArgsArea (expr: Expr) : bool =
         | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
         | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
         | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-        | LetJsArgCount(_, b)
+        | LetArgCount(_, b)
         | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
         | LetICGet(_, _, _, _, b)
         | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
@@ -2144,8 +2144,8 @@ let private computeLabelRefCounts (expr: Expr) : Map<string, int> =
         | LetAllocPtr(_, body)
         | SetAllocPtr(_, body)
         | LetFuncAddr(_, _, body)
-        | LetJsArgCount(_, body)
-        | LetJsArgsBase(_, body)
+        | LetArgCount(_, body)
+        | LetArgsBase(_, body)
         | LetICGet(_, _, _, _, body)
         | Call(_, _, _, body)
         | CallIndirect(_, _, _, body)
@@ -2267,8 +2267,8 @@ let rec private freeVRegsWithLabelsCached
             | LetICGet(v, obj, _, _, b) ->
                 Set.union (atomUses obj) (Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b))
             | LetFuncAddr(v, _, b)
-            | LetJsArgCount(v, b)
-            | LetJsArgsBase(v, b) ->
+            | LetArgCount(v, b)
+            | LetArgsBase(v, b) ->
                 Set.remove v (freeVRegsWithLabelsCached cache labelLiveIns b)
             | Throw(_, value) ->
                 atomUses value
@@ -2345,8 +2345,8 @@ let rec private freeVRegsCached (ctx: AllocCtx) (expr: Expr) : Set<VReg> =
             | LetICGet(v, obj, _, _, b) ->
                 Set.union (atomUses obj) (Set.remove v (freeVRegsCached ctx b))
             | LetFuncAddr(v, _, b)
-            | LetJsArgCount(v, b)
-            | LetJsArgsBase(v, b) ->
+            | LetArgCount(v, b)
+            | LetArgsBase(v, b) ->
                 Set.remove v (freeVRegsCached ctx b)
             | Throw(_, value) ->
                 atomUses value
@@ -2393,7 +2393,7 @@ let private collectLabelDefs (expr: Expr) : (string * VReg list * Expr) list =
             | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
             | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
             | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-            | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+            | LetArgCount(_, b) | LetArgsBase(_, b)
             | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
             | LetICGet(_, _, _, _, b)
             | Call(_, _, _, b) | CallIndirect(_, _, _, b) | CallDirect(_, _, _, b)
@@ -3292,8 +3292,8 @@ let private computeVRegBindCounts (expr: Expr) : System.Collections.Generic.Dict
             | LetHeapLoad(v, _, _, _, body)
             | LetAllocPtr(v, body)
             | LetFuncAddr(v, _, body)
-            | LetJsArgCount(v, body)
-            | LetJsArgsBase(v, body)
+            | LetArgCount(v, body)
+            | LetArgsBase(v, body)
             | LetJsNewArray(v, _, body)
             | LetHeapRecord(v, _, _, body)
             | LetICGet(v, _, _, _, body)
@@ -3376,8 +3376,8 @@ let private computeSafepointRoots
             | HeapStore(_, _, _, _, b)
             | LetICGet(_, _, _, _, b)
             | LetFuncAddr(_, _, b)
-            | LetJsArgCount(_, b)
-            | LetJsArgsBase(_, b)
+            | LetArgCount(_, b)
+            | LetArgsBase(_, b)
             | PushCatch(_, b)
             | PopCatch(b)
             | LetJsNewArray(_, _, b)
@@ -3521,8 +3521,8 @@ let private computeSafepointRoots
                 let (bodyFree, safepoints) = popResult ()
                 results.Push(Set.union (atomUses obj) (Set.remove v bodyFree), safepoints)
             | LetFuncAddr(v, _, _)
-            | LetJsArgCount(v, _)
-            | LetJsArgsBase(v, _) ->
+            | LetArgCount(v, _)
+            | LetArgsBase(v, _) ->
                 let (bodyFree, safepoints) = popResult ()
                 results.Push(Set.remove v bodyFree, safepoints)
             | Throw(_, value) ->
@@ -3769,7 +3769,7 @@ let private computeRawIntegerVRegs (paramCount: int) (expr: Expr) : System.Colle
                 args |> List.iteri (fun i a -> if roots.[i] then mark a)
             | _ -> markAll args
             work.Push b
-        | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetJsArgCount(v, b) | LetJsArgsBase(v, b) -> defined.Add v |> ignore; work.Push b
+        | LetAllocPtr(v, b) | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b) -> defined.Add v |> ignore; work.Push b
         | SetAllocPtr(_, b) -> work.Push b
         | LetLoad(v, w, ptr, b) -> defined.Add v |> ignore; loads.Add((v, w, ptr)); work.Push b
         | Store(w, ptr, value, b) ->
@@ -3979,7 +3979,7 @@ let private analyseRawHeapAddresses (paramClasses: AddrClass option array) (expr
             (match ptr with Vreg r -> heapDerefs.Add r |> ignore | Lit _ -> ())
             work.Push b
         | LetICGet(v, _, _, _, b)
-        | LetFuncAddr(v, _, b) | LetJsArgCount(v, b) | LetJsArgsBase(v, b)
+        | LetFuncAddr(v, _, b) | LetArgCount(v, b) | LetArgsBase(v, b)
         | LetJsNewArray(v, _, b) | LetHeapRecord(v, _, _, b)
         | CallIndirect(v, _, _, b) | CallDirect(v, _, _, b)
         | JsCall(v, _, _, _, b) | JsCallIndirect(v, _, _, _, b) -> countPlain v; work.Push b
@@ -4355,8 +4355,8 @@ let private rematerializeAddressesInBody
             | ThrowWithUnwind(_, value) -> line "throw-unwind %s" (atom value)
             | LetICGet(v, o, _, _, b) -> line "v%d = icget %s" v (atom o); dump indent b
             | LetJsNewArray(v, xs, b) -> line "v%d = newarray(%s)" v (atoms xs); dump indent b
-            | LetJsArgCount(v, b) -> line "v%d = argcount" v; dump indent b
-            | LetJsArgsBase(v, b) -> line "v%d = argsbase" v; dump indent b
+            | LetArgCount(v, b) -> line "v%d = argcount" v; dump indent b
+            | LetArgsBase(v, b) -> line "v%d = argsbase" v; dump indent b
             | other ->
                 let text = sprintf "%A" other
                 line "%s" (text.Substring(0, min text.Length 160).Replace("\n", " "))
@@ -4455,8 +4455,8 @@ let private rematerializeAddressesInBody
                     | HeapStore(w, ptr, off, value, b) -> linear node b (fun b' -> HeapStore(w, ptr, off, value, b'))
                     | LetICGet(v, o, h, ic, b) -> linear node b (fun b' -> LetICGet(v, o, h, ic, b'))
                     | LetFuncAddr(v, f, b) -> linear node b (fun b' -> LetFuncAddr(v, f, b'))
-                    | LetJsArgCount(v, b) -> linear node b (fun b' -> LetJsArgCount(v, b'))
-                    | LetJsArgsBase(v, b) -> linear node b (fun b' -> LetJsArgsBase(v, b'))
+                    | LetArgCount(v, b) -> linear node b (fun b' -> LetArgCount(v, b'))
+                    | LetArgsBase(v, b) -> linear node b (fun b' -> LetArgsBase(v, b'))
                     | PushCatch(h, b) -> linear node b (fun b' -> PushCatch(h, b'))
                     | PopCatch b -> linear node b (fun b' -> PopCatch b')
                     | LetJsNewArray(v, elems, b) -> linear node b (fun b' -> LetJsNewArray(v, elems, b'))
@@ -4627,8 +4627,8 @@ let private inferFunctionMaySafepoints (builtins: BuiltinRegistry) (prog: Progra
         | HeapStore(_, _, _, _, body)
         | SetAllocPtr(_, body)
         | LetFuncAddr(_, _, body)
-        | LetJsArgCount(_, body)
-        | LetJsArgsBase(_, body)
+        | LetArgCount(_, body)
+        | LetArgsBase(_, body)
         | PushCatch(_, body)
         | PopCatch body
         | Label(_, body) ->
@@ -4720,8 +4720,8 @@ let rec private ensurePopCatchOnNormalExit (localLabels: Set<string>) (expr: Exp
     | HeapStore(w, ptr, off, value, b) -> HeapStore(w, ptr, off, value, ensurePopCatchOnNormalExit localLabels b)
     | LetAllocPtr(v, b) -> LetAllocPtr(v, ensurePopCatchOnNormalExit localLabels b)
     | SetAllocPtr(a, b) -> SetAllocPtr(a, ensurePopCatchOnNormalExit localLabels b)
-    | LetJsArgCount(v, b) -> LetJsArgCount(v, ensurePopCatchOnNormalExit localLabels b)
-    | LetJsArgsBase(v, b) -> LetJsArgsBase(v, ensurePopCatchOnNormalExit localLabels b)
+    | LetArgCount(v, b) -> LetArgCount(v, ensurePopCatchOnNormalExit localLabels b)
+    | LetArgsBase(v, b) -> LetArgsBase(v, ensurePopCatchOnNormalExit localLabels b)
     | LetJsNewArray(v, elems, b) -> LetJsNewArray(v, elems, ensurePopCatchOnNormalExit localLabels b)
     | LetHeapRecord(v, record, elems, b) -> LetHeapRecord(v, record, elems, ensurePopCatchOnNormalExit localLabels b)
     | LetICGet(v, o, h, d, b) -> LetICGet(v, o, h, d, ensurePopCatchOnNormalExit localLabels b)
@@ -8145,13 +8145,13 @@ let private compileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (acc: Resi
             acc.Add(Js.Asm.StructuredAsm.LeaLabel(Reg.RAX, funcName))
             acc.Add(storeTo ctx loc)
             current <- body
-        | LetJsArgCount(vr, body) ->
+        | LetArgCount(vr, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
             acc.Add(Frame.loadArgCount Reg.RAX)
             acc.Add(storeTo ctx loc)
             current <- body
-        | LetJsArgsBase(vr, body) ->
+        | LetArgsBase(vr, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
             // lea RAX, [RBP+32]
@@ -9078,7 +9078,7 @@ let compileFunctionToBytes (backend: IBackend) (builtins: BuiltinRegistry) (func
         InitialStackOffset = initialStackOffset
         ExnChainSlot = exnChainSlot
         IsMainEntry = false
-        JsArgsAreaRoot = false
+        ArgsAreaRoot = false
         RawIntegerVRegs = computeRawIntegerVRegs func.Params func.Body
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         GcStackMapCount = 0
@@ -9294,7 +9294,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
                 | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
                 | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-                | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+                | LetArgCount(_, b) | LetArgsBase(_, b)
                 | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
                 | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
                 | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
@@ -9366,7 +9366,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                 InitialStackOffset = initialStackOffset
                 ExnChainSlot = exnChainSlot
                 IsMainEntry = false
-                JsArgsAreaRoot = argsAreaRootFrameEnabled.Value && not (usesDirectCallAbi jsCallConvention func) && exprReadsJsArgsArea func.Body
+                ArgsAreaRoot = argsAreaRootFrameEnabled.Value && not (usesDirectCallAbi jsCallConvention func) && exprReadsArgsArea func.Body
                 RawIntegerVRegs = computeRawIntegerVRegs func.Params func.Body
                 AllocatedCallerSaved = System.Collections.Generic.HashSet()
                 GcStackMapCount = 0
@@ -9446,7 +9446,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
         InitialStackOffset = mainInitialStackOffset2
         ExnChainSlot = mainExnChainSlot2
         IsMainEntry = true
-        JsArgsAreaRoot = false
+        ArgsAreaRoot = false
         RawIntegerVRegs = computeRawIntegerVRegs 0 prog.Main
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         GcStackMapCount = 0
@@ -9504,7 +9504,7 @@ let compileProgramToBytes (backend: IBackend) (builtins: BuiltinRegistry) (prog:
                     | LetAtom(_, _, b) | LetPrim(_, _, _, b) | LetLoad(_, _, _, b) | Store(_, _, _, b)
                     | LetPtrAdd(_, _, _, b) | LetHeapLoad(_, _, _, _, b) | HeapStore(_, _, _, _, b)
                     | LetAllocPtr(_, b) | SetAllocPtr(_, b)
-                    | LetJsArgCount(_, b) | LetJsArgsBase(_, b)
+                    | LetArgCount(_, b) | LetArgsBase(_, b)
                     | LetJsNewArray(_, _, b) | LetHeapRecord(_, _, _, b)
                     | LetICGet(_, _, _, _, b) | CallIndirect(_, _, _, b)
                     | CallDirect(_, _, _, b) | JsCallIndirect(_, _, _, _, b)
@@ -10270,13 +10270,13 @@ let rec private jitCompileLinear (ctx: AllocCtx) (builtins: BuiltinRegistry) (cf
             jitEmit cfg block (CLeaLabel(Reg.RAX, idx))
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
-        | LetJsArgCount(vr, body) ->
+        | LetArgCount(vr, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
             jitEmit cfg block (CRaw (Frame.loadArgCountBytes Reg.RAX))
             block <- jitFlattenS cfg block (storeTo ctx loc)
             current <- body
-        | LetJsArgsBase(vr, body) ->
+        | LetArgsBase(vr, body) ->
             let loc = allocate ctx vr
             ctx.RootKinds.[vr] <- false
             jitEmit cfg block (CRaw (X64.movRegReg Reg.RAX framePtr))
@@ -11056,7 +11056,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
             InitialStackOffset = initialStackOffset
             ExnChainSlot = exnChainSlot
             IsMainEntry = false
-            JsArgsAreaRoot = argsAreaRootFrameEnabled.Value && not (usesDirectRegCallAbi directRegCallAbiFunctions func) && not (usesDirectCallAbi jsCallConvention func) && exprReadsJsArgsArea func.Body
+            ArgsAreaRoot = argsAreaRootFrameEnabled.Value && not (usesDirectRegCallAbi directRegCallAbiFunctions func) && not (usesDirectCallAbi jsCallConvention func) && exprReadsArgsArea func.Body
             RawIntegerVRegs = computeRawIntegerVRegs func.Params func.Body
             AllocatedCallerSaved = System.Collections.Generic.HashSet()
             GcStackMapCount = 0
@@ -11191,7 +11191,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
         InitialStackOffset = mainInitialStackOffset
         ExnChainSlot = mainExnChainSlot
         IsMainEntry = true
-        JsArgsAreaRoot = false
+        ArgsAreaRoot = false
         RawIntegerVRegs = computeRawIntegerVRegs 0 prog.Main
         AllocatedCallerSaved = System.Collections.Generic.HashSet()
         GcStackMapCount = 0
