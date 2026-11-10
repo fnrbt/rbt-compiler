@@ -192,12 +192,29 @@ the boundary per node.
      `compiler/IR`.
    - `App --engine-diff <file|url> [w h] [--out dir]` runs both engines from the same bytes under
      `StaticRender.installOracleHost` (estimated text metrics, no fonts or images) and diffs the canonical text.
-     A small document gives 0 differences. Wikipedia's Flexbox page gives 152 of 10,675 ops, all text x positions:
-     the typed front-end lowers `Char.IsUpper` / `IsLower` / `IsWhiteSpace` to ASCII-only tests, so the width
-     estimate differs on Cyrillic capitals and no-break spaces.
+     A small document gives 0 differences. Wikipedia's Flexbox page gave 152 of 10,675 ops, all text x positions
+     (ASCII-only `Char.IsUpper` / `IsLower` / `IsWhiteSpace` in the typed front-end); since bc51d7db it gives 0.
    - Found on the way: the runtime's arrays hold at most 65,534 elements (a 16-bit length). The entry reads its input
      in pieces; the rest of the engine did not hit the limit on Wikipedia, but larger pages and data tables can, so
      it is a step 2 risk.
+   - The oracle gates (branch `engine-vm-oracle`): `tools/heavy.sh -t 3600 -m 12 tools/engine-oracle-gate.sh` builds
+     the VM engine's snapshot, writes the sim suite's documents as cases and compares them (`--engine-diff-batch`,
+     each case in its own process), then the recorded corpus (`App --engine-record <url> <dir>`, at
+     `~/Dev/engine-corpus`, checked against `tests/engine-oracle/corpus.sha256`). Allowlists in `tests/engine-oracle/`,
+     a reason for every line. 2026-11-04: sim 82 of 82 cases equal; corpus: BBC, lobste.rs, MDN and Wikipedia equal
+     (VM/.NET time over two runs on a shared machine: 0.75-1.10, 0.58-0.60, 0.63-2.56, 0.67-0.85, the .NET engine
+     cold in each process), react.dev 2,627 of 12,337 ops differ (1.00-1.78), GitHub and the Python docs fail loudly at the array limit (6.5 MB of CSS past 65,534 tokens; a
+     display list past 65,534 ops).
+   - Causes the oracle found, VM against .NET: `match s with "" ->` (fixed); ASCII-only Char classification
+     (fixed); `String.Split(string[], options)` never split, so `@supports ((a) or (b))` recursed until the stack
+     overflowed (the engine uses `Split(string, options)` now; repro `stringArraySeparatorSplitBench`); the float
+     parse reads a numeric prefix (`Double.TryParse "100%"` is true; `float ""` is NaN; repro
+     `floatParseInvalidBench`; react.dev); `Math.Round(x, MidpointRounding.AwayFromZero)` lowered as one decimal
+     digit (repro `mathRoundMidpointBench`; rgba alpha on the Python docs). The repros are in
+     `experiments/fcs-renderer/src/FSharpRenderFixesBench.fs`, out of the sweep table until fixed.
+   - Capacity errors (an array past the limit raises `System.OutOfMemoryException` in the VM) are not swallowed: every
+     catch-all in the engine corpus rethrows it, so a page past a limit fails instead of rendering with less (the CSS
+     parser's catch-all used to return an empty stylesheet). `List.init` past the limit fails too (it builds an array).
 2. **Static documents.** For a page without scripts (or with scripts off), `tick` parses the HTML and CSS from the
    response bytes, cascades, lays out, paints and emits the display list, in the VM. Images and fonts come through
    PaintHost. Shippable as `--engine=vm` for script-free rendering. Pages with scripts fall back to the .NET engine and
