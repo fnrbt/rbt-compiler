@@ -11044,7 +11044,13 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L then callIndirect1 bitNotOrig a
             else callIndirect1 bitNotOrig (coerce_toNumeric a)
 
-        js_bitnot
+        /// Unary `-`: ToNumeric, then x * -1 (the primitive multiply gives -0 for 0 and
+        /// for +0.0, which `0 - x` did not). The baseline word negates a Smi other than
+        /// 0 and the smallest one inline and calls this for the rest.
+        let js_neg_runtime (a: int64) =
+            callIndirect2 mulSlowOrig (coerce_toNumeric a) (int64 (mkSmi -1))
+
+        js_neg_runtime
     @>
 
 /// OrdinaryOwnPropertyKeys: the ONE place that decides own-key order. Every

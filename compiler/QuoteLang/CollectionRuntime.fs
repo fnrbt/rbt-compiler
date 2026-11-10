@@ -27,6 +27,14 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
         and usable (value: JsHeap.Value) =
             not (isUndefinedOrNull value)
 
+        /// Map.prototype.set and Set.prototype.add store a -0 key as +0.
+        and normalizedZeroKey (key: JsHeap.Value) =
+            if JsHeap.kind key = JsHeap.ValueKind.number
+               && JsHeap.float64Bits key = -9223372036854775807L - 1L then
+                JsHeap.int 0L
+            else
+                key
+
         and isFunction (value: JsHeap.Value) =
             JsHeap.kind value = JsHeap.ValueKind.function_
 
@@ -295,9 +303,12 @@ let collectionGlobalsQuotation : Expr<JsHeap.Value> =
             (valuesSlot: int64)
             (stringSlot: int64)
             (objectSlot: int64)
-            (key: JsHeap.Value)
-            (value: JsHeap.Value)
+            (rawKey: JsHeap.Value)
+            (rawValue: JsHeap.Value)
             =
+            let key = normalizedZeroKey rawKey
+            // A Set stores its value as its key: the same normalization.
+            let value = if valuesSlot = 0L then key else rawValue
             let index = collFindIndex coll keysSlot stringSlot objectSlot key
             if index >= 0L then
                 if valuesSlot <> 0L then

@@ -6679,6 +6679,11 @@ let rec private genPrimopWithCallerSaved
                     Instr(X64.movsxd Reg.RCX)
                     Instr(X64.sarImm Reg.RCX 3)
                     Instr(X64.imulRegReg Reg.RAX Reg.RCX)
+                    // A zero product is -0 when one factor is negative (`0 * -1`), which
+                    // no Smi holds: zero takes the slow path, which decides the sign.
+                    Br(Cond.CZero(Reg.RAX), "mul_overflow", "mul_tag")
+                ])
+                ("mul_tag", seqList [
                     Instr(X64.shlImm Reg.RAX 3)
                     Instr(X64.orImmBest Reg.RAX 1)
                     // Check if tagged result fits in signed 32-bit range
@@ -6772,6 +6777,13 @@ let rec private genPrimopWithCallerSaved
                     Br(Cond.CZero Reg.RDX, "do_div_exact", "do_div_frac")
                 ])
                 ("do_div_exact", seqList [
+                    // 0 / negative is -0, which no Smi holds: the double path computes it.
+                    Br(Cond.CZero Reg.RAX, "do_div_zero_quotient", "do_div_exact_tag")
+                ])
+                ("do_div_zero_quotient", seqList [
+                    Br(Cond.CLessImm32(Reg.RCX, 0), "do_div_frac", "do_div_exact_tag")
+                ])
+                ("do_div_exact_tag", seqList [
                     Instr(X64.pop Reg.RCX)
                     Instr(X64.pop Reg.RCX)
                     Instr(X64.shlImm Reg.RAX 3)
@@ -6838,6 +6850,24 @@ let rec private genPrimopWithCallerSaved
                 ("ok", seqList [
                     Instr(cqo())
                     Instr(idivReg Reg.RCX)
+                    Br(Cond.CZero Reg.RDX, "rem_zero", "rem_tag")
+                ])
+                // A zero remainder of a negative dividend is -0 (`-4 % 2`), which no Smi
+                // holds. The dividend is quotient * divisor: negative when the quotient is
+                // not zero and the two signs differ. That case takes the slow path.
+                ("rem_zero", seqList [
+                    Br(Cond.CZero Reg.RAX, "rem_tag", "rem_sign")
+                ])
+                ("rem_sign", seqList [
+                    Instr(X64.xorRegReg Reg.RAX Reg.RCX)
+                    Br(Cond.CLessImm32(Reg.RAX, 0), "rem_negative_zero", "rem_tag")
+                ])
+                ("rem_negative_zero", seqList [
+                    loadAtomTo ctx a Reg.RAX
+                    loadAtomTo ctx b Reg.RCX
+                    Goto "slow"
+                ])
+                ("rem_tag", seqList [
                     Instr(X64.movRegReg Reg.RAX Reg.RDX)
                     Instr(X64.shlImm Reg.RAX 3)
                     Instr(X64.orImmBest Reg.RAX 1)
