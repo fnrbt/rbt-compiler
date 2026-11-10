@@ -9328,9 +9328,6 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         | Computed keyExpr -> withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter keyExpr)
         | _ -> withStackCacheSuppressed emitter (fun () -> emitPushBits jit emitter (propertyKeyBits key))
         emitThreadedCall emitter (getPropertyDeleteKeyWord jit)
-    | ECall(EVar "__forceMinorGC", _, [], Plain, _isOptional)
-    | ECall(ERead(EGlobalThis, Named "__forceMinorGC", false), _, [], _, _isOptional) ->
-        emitThreadedCall emitter (getForceMinorGcWord jit)
     | ECall(ERead(baseExpr, key, false), Some _, args, Method, _isOptional) ->
         withStackCacheSuppressed emitter (fun () -> emitExpr jit emitter baseExpr)
         match key with
