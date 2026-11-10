@@ -1740,6 +1740,197 @@ let private defineAll () =
                     else go <- 0L
                 hi
 
+        // ---- String.Split, as .NET's SplitInternal / SplitWithPostProcessing / ------------------
+        // SplitWithoutPostProcessing do it. `mode` says what `seps` is: 0 one string separator
+        // (null or "" splits nothing), 1 a compact F# string[] (null or empty: whitespace; a null or
+        // "" element is skipped; at each position the FIRST element that matches wins), 2 a string
+        // whose code units are the separator chars (a char[]; "" means whitespace), 3 whitespace
+        // (Char.IsWhiteSpace). `options` is StringSplitOptions: 1 RemoveEmptyEntries, 2
+        // TrimEntries (Char.IsWhiteSpace at both ends of each entry).
+
+        // The length of the separator that starts at `i`, 0 when none does.
+        let fsharp_dotnet_split_sep_at (str: Val) (seps: Val) (mode: int64) (i: int64) =
+            let s = Str.open_ str
+            let len = Str.length s
+            let c = Str.get s i
+            if mode = 3L then
+                if c = 32L || (c >= 9L && c <= 13L) then 1L
+                elif c >= 0x80L then fsharp_dotnet_is_white_space c
+                else 0L
+            elif mode = 2L then
+                let sp = Str.open_ seps
+                let n = Str.length sp
+                let mutable k = 0L
+                let mutable found = 0L
+                while found = 0L && k < n do
+                    if Str.get sp k = c then found <- 1L
+                    k <- k + 1L
+                found
+            elif mode = 0L then
+                let sp = Str.open_ seps
+                let n = Str.length sp
+                if n = 0L || n > len - i then 0L
+                else
+                    let mutable k = 0L
+                    while k < n && Str.get s (i + k) = Str.get sp k do
+                        k <- k + 1L
+                    if k = n then n else 0L
+            else
+                let mutable arr = seps
+                let mutable a = toAbsolute arr
+                while load8i a = 7L do
+                    arr <- JsForwarding.forwarded (JsForwarding.header a)
+                    a <- toAbsolute arr
+                let count = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L
+                let mutable k = 0L
+                let mutable found = 0L
+                while found = 0L && k < count do
+                    let mutable e = load32i (a + 8L + k * 4L)
+                    if (e &&& 7) = 0 && e <> 0 then
+                        let mutable ea = toAbsolute e
+                        while load8i ea = 7L do
+                            e <- JsForwarding.forwarded (JsForwarding.header ea)
+                            ea <- toAbsolute e
+                        if load8i ea = 1L then
+                            let n = Str.length ea
+                            if n > 0L && n <= len - i then
+                                let mutable m = 0L
+                                while m < n && Str.get s (i + m) = Str.get ea m do
+                                    m <- m + 1L
+                                if m = n then found <- n
+                    k <- k + 1L
+                found
+
+        // The first position at or after `from` where a separator starts, -1 when there is none.
+        let fsharp_dotnet_split_next (str: Val) (seps: Val) (mode: int64) (from: int64) =
+            let len = Str.length (Str.open_ str)
+            let mutable i = from
+            let mutable found = -1L
+            while found < 0L && i < len do
+                if fsharp_dotnet_split_sep_at str seps mode i > 0L then found <- i
+                i <- i + 1L
+            found
+
+        // One pass over the separators with `count` >= 2 and at least one separator present.
+        // With `out` = 0 it only counts the entries; otherwise it stores them into the JS array
+        // `out` (whose length that count is). Returns the number of entries.
+        let fsharp_dotnet_split_pass (str: Val) (seps: Val) (mode: int64) (count: int64) (options: int64) (out: Val) =
+            let len = Str.length (Str.open_ str)
+            let mutable entries = 0L
+            let mutable curr = 0L
+            if options = 0L then
+                // SplitWithoutPostProcessing: the first count - 1 separators, then the rest.
+                let mutable go = 1L
+                while go = 1L && entries < count - 1L do
+                    let q = fsharp_dotnet_split_next str seps mode curr
+                    if q < 0L then go <- 0L
+                    else
+                        if out <> 0 then
+                            let piece = Str.sub (Str.open_ str) curr (q - curr)
+                            Arr.set (Arr.open_ out) entries piece
+                        entries <- entries + 1L
+                        curr <- q + fsharp_dotnet_split_sep_at str seps mode q
+                if out <> 0 then
+                    let piece = Str.sub (Str.open_ str) curr (len - curr)
+                    Arr.set (Arr.open_ out) entries piece
+                entries <- entries + 1L
+            else
+                let removeEmpty = options &&& 1L
+                let trim = options &&& 2L
+                let mutable go = 1L
+                while go = 1L do
+                    let q = fsharp_dotnet_split_next str seps mode curr
+                    if q < 0L then go <- 0L
+                    else
+                        let mutable a = curr
+                        let mutable b = q
+                        if trim <> 0L then
+                            a <- fsharp_dotnet_trim_bound str a b 0L
+                            b <- fsharp_dotnet_trim_bound str a b 1L
+                        if b > a || removeEmpty = 0L then
+                            if out <> 0 then
+                                let piece = Str.sub (Str.open_ str) a (b - a)
+                                Arr.set (Arr.open_ out) entries piece
+                            entries <- entries + 1L
+                        curr <- q + fsharp_dotnet_split_sep_at str seps mode q
+                        if entries = count - 1L then
+                            // The next entry is the last: skip the empty ones before it.
+                            if removeEmpty <> 0L then
+                                let mutable skipping = 1L
+                                while skipping = 1L do
+                                    let q2 = fsharp_dotnet_split_next str seps mode curr
+                                    if q2 < 0L then skipping <- 0L
+                                    else
+                                        let mutable a2 = curr
+                                        let mutable b2 = q2
+                                        if trim <> 0L then
+                                            a2 <- fsharp_dotnet_trim_bound str a2 b2 0L
+                                            b2 <- fsharp_dotnet_trim_bound str a2 b2 1L
+                                        if b2 > a2 then skipping <- 0L
+                                        else curr <- q2 + fsharp_dotnet_split_sep_at str seps mode q2
+                            go <- 0L
+                let mutable a = curr
+                let mutable b = len
+                if trim <> 0L then
+                    a <- fsharp_dotnet_trim_bound str a b 0L
+                    b <- fsharp_dotnet_trim_bound str a b 1L
+                if b > a || removeEmpty = 0L then
+                    if out <> 0 then
+                        let piece = Str.sub (Str.open_ str) a (b - a)
+                        Arr.set (Arr.open_ out) entries piece
+                    entries <- entries + 1L
+            entries
+
+        // String.Split: a JS array of the entries. `modeAndOptions` is mode <<< 4 ||| options.
+        // A negative count or an options value .NET rejects is checked by the caller.
+        let fsharp_string_split_dotnet (str: Val) (seps: Val) (modeAndOptions: int64) (count: int64) =
+            let len = Str.length (Str.open_ str)
+            let options = modeAndOptions &&& 3L
+            let mutable mode = modeAndOptions >>> 4
+            let mutable cnt = count
+            let mutable single = 0L
+            if mode = 1L then
+                if seps = 0 then mode <- 3L
+                else
+                    let mutable arr = seps
+                    let mutable a = toAbsolute arr
+                    while load8i a = 7L do
+                        arr <- JsForwarding.forwarded (JsForwarding.header a)
+                        a <- toAbsolute arr
+                    if ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L <= 0L then mode <- 3L
+            elif mode = 2L then
+                if seps = 0 then mode <- 3L
+                elif Str.length (Str.open_ seps) = 0L then mode <- 3L
+            if cnt <= 1L || len = 0L then single <- 1L
+            elif mode = 0L && seps = 0 then
+                cnt <- 1L
+                single <- 1L
+            elif mode = 0L && Str.length (Str.open_ seps) = 0L then
+                cnt <- 1L
+                single <- 1L
+            elif fsharp_dotnet_split_next str seps mode 0L < 0L then
+                cnt <- 1L
+                single <- 1L
+            if single = 1L then
+                let mutable a = 0L
+                let mutable b = len
+                if (options &&& 2L) <> 0L && cnt > 0L then
+                    a <- fsharp_dotnet_trim_bound str a b 0L
+                    b <- fsharp_dotnet_trim_bound str a b 1L
+                if (options &&& 1L) <> 0L && b = a then cnt <- 0L
+                if cnt = 0L then
+                    Arr.finish (Arr.create 0L)
+                else
+                    let piece = if a = 0L && b = len then str else Str.sub (Str.open_ str) a (b - a)
+                    let arr = toOffset (Arr.create 1L)
+                    Arr.set (Arr.open_ arr) 0L piece
+                    Arr.finish (Arr.open_ arr)
+            else
+                let n = fsharp_dotnet_split_pass str seps mode cnt options 0
+                let arr = toOffset (Arr.create n)
+                fsharp_dotnet_split_pass str seps mode cnt options arr |> ignore
+                Arr.finish (Arr.open_ arr)
+
         // ---- Double.Parse / Double.TryParse, as .NET's Number.TryParseFloat does it -------------
         // `styles` is the NumberStyles: 1 AllowLeadingWhite, 2 AllowTrailingWhite, 4
         // AllowLeadingSign, 8 AllowTrailingSign, 16 AllowParentheses, 32 AllowDecimalPoint, 64
