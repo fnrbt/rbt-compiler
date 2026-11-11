@@ -2473,6 +2473,28 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
         let (keyImp, _, env'') = compileExpr env' keyExpr
         (jsBuiltin "obj_get_by_val" [objImp; keyImp], TInt64, env'')
 
+    | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getByStringInvokingAccessors" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (keyImp, _, env'') = compileExpr env' keyExpr
+        (jsBuiltin "baseline_named_get" [objImp; keyImp], TInt64, env'')
+
+    | Call(None, mi, [prototypeExpr; receiverExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getFromPrototypeByString" ->
+        let (prototypeImp, _, env') = compileExpr env prototypeExpr
+        let (receiverImp, _, env'') = compileExpr env' receiverExpr
+        let (keyImp, _, env''') = compileExpr env'' keyExpr
+        let result =
+            bindExpr "__prototype_value" (jsBuiltin "objGetProtoByName" [prototypeImp; receiverImp; keyImp]) (fun value ->
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Eq), [value; intLit 7L]),
+                    jsBuiltin "invoke_accessor_getter" [value],
+                    value))
+        (result, TInt64, env''')
+
+    | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "hasByValue" ->
+        let (objImp, _, env') = compileExpr env objExpr
+        let (keyImp, _, env'') = compileExpr env' keyExpr
+        (jsBuiltin "js_in" [keyImp; objImp], TInt64, env'')
+
     | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getOwnPropertyDescriptor" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (keyImp, _, env'') = compileExpr env' keyExpr

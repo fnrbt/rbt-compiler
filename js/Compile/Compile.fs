@@ -733,6 +733,59 @@ let private maskNativeAddresses (code: byte[]) =
             i <- i + 1
     masked
 
+// Keep each intermediate graph in a separate non-inlined frame. The caller
+// still owns the HL expression (including the large-stack worker's closure).
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private compileIRToLinear optimizationContract (ir: HL.Expr) (sw: System.Diagnostics.Stopwatch) =
+    let prog: HL.Module = { Main = ir }
+    eprintfn "[compile-ir] stage=cps"
+    let cpsProg = compileModuleToCps prog
+    let t1 = sw.ElapsedMilliseconds
+    eprintfn "[compile-ir] stage=linearity"
+    let linearProg = Linearity.linearizeProgramWithOptimizationContract optimizationContract cpsProg
+    let t2 = sw.ElapsedMilliseconds
+    linearProg, t1, t2
+
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private compileIRToLow optimizationContract jsCallConvention (ir: HL.Expr) (sw: System.Diagnostics.Stopwatch) =
+    let linearProg, t1, t2 = compileIRToLinear optimizationContract ir sw
+    match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_LINEARITY_PRETTY") with
+    | null | "" -> ()
+    | path ->
+        try
+            let text =
+                [
+                    yield "=== Functions ==="
+                    for f in linearProg.Functions do
+                        yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.Conv.HasThis f.Conv.HasEnv
+                        yield Js.IR.Linearity.prettyExpr "  " f.Body
+                        yield ""
+                    yield "=== Main ==="
+                    yield Js.IR.Linearity.prettyExpr "" linearProg.Main
+                ]
+                |> String.concat "\n"
+            System.IO.File.WriteAllText(path, text)
+        with ex ->
+            eprintfn "[dump-ir-linearity-pretty] failed: %s" ex.Message
+    eprintfn "[compile-ir] stage=lower"
+    let lowProg = LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linearProg jsCallConvention false
+    let t3 = sw.ElapsedMilliseconds
+    lowProg, t1, t2, t3
+
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private compileIRToCode optimizationContract (backend: IBackend) jsCallConvention (ir: HL.Expr) (sw: System.Diagnostics.Stopwatch) =
+    let lowProg, t1, t2, t3 = compileIRToLow optimizationContract jsCallConvention ir sw
+    match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_LOWIR") with
+    | null | "" -> ()
+    | path ->
+        try
+            System.IO.File.WriteAllText(path, sprintf "%A" lowProg)
+        with ex ->
+            eprintfn "[dump-ir-lowir] failed: %s" ex.Message
+    eprintfn "[compile-ir] stage=codegen"
+    let code, addrPatches, labelOffsets = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg jsCallConvention
+    code, addrPatches, labelOffsets, t1, t2, t3
+
 let compileIRToMachineCodeWithOptimizationContractAndConvention
     (optimizationContract: ProgramOptimizationContract)
     (backend: IBackend)
@@ -751,43 +804,8 @@ let compileIRToMachineCodeWithOptimizationContractAndConvention
         Js.IR.CpsEmit.allocPermanentString <- allocPermString
         Js.IR.CpsEmit.allocPermanentNumber <- allocPermanentNumberLiteral
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        let prog: HL.Module = { Main = ir }
-        eprintfn "[compile-ir] stage=cps"
-        let cpsProg = compileModuleToCps prog
-        let t1 = sw.ElapsedMilliseconds
-        eprintfn "[compile-ir] stage=linearity"
-        let linearProg = Linearity.linearizeProgramWithOptimizationContract optimizationContract cpsProg
-        let t2 = sw.ElapsedMilliseconds
-        match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_LINEARITY_PRETTY") with
-        | null | "" -> ()
-        | path ->
-            try
-                let text =
-                    [
-                        yield "=== Functions ==="
-                        for f in linearProg.Functions do
-                            yield sprintf "fun %s(%s) this=%b env=%b =" (Js.IR.Ident.toLabel f.Name) (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ", ") f.Conv.HasThis f.Conv.HasEnv
-                            yield Js.IR.Linearity.prettyExpr "  " f.Body
-                            yield ""
-                        yield "=== Main ==="
-                        yield Js.IR.Linearity.prettyExpr "" linearProg.Main
-                    ]
-                    |> String.concat "\n"
-                System.IO.File.WriteAllText(path, text)
-            with ex ->
-                eprintfn "[dump-ir-linearity-pretty] failed: %s" ex.Message
-        eprintfn "[compile-ir] stage=lower"
-        let lowProg = LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linearProg jsCallConvention false
-        let t3 = sw.ElapsedMilliseconds
-        match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_LOWIR") with
-        | null | "" -> ()
-        | path ->
-            try
-                System.IO.File.WriteAllText(path, sprintf "%A" lowProg)
-            with ex ->
-                eprintfn "[dump-ir-lowir] failed: %s" ex.Message
-        eprintfn "[compile-ir] stage=codegen"
-        let (code, addrPatches, labelOffsets) = compileProgramToBytesWithLabels backend (getBuiltinRegistry()) lowProg jsCallConvention
+        let (code, addrPatches, labelOffsets, t1, t2, t3) =
+            compileIRToCode optimizationContract backend jsCallConvention ir sw
         match System.Environment.GetEnvironmentVariable("JS_DUMP_IR_CODE_PREFIX") with
         | null | "" -> ()
         | prefix ->

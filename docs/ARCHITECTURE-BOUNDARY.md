@@ -257,6 +257,15 @@ The engine runs from compiled code in the runtime snapshot, as the JS runtime an
   directory instead of `AppContext.BaseDirectory`, because the writer is a different executable.
 - Missing or stale: `--engine=vm` falls back to the .NET engine and warns, rather than compiling at start-up.
 - The FCS layout compiler gets its own build step for its harness runs, the same mechanism.
+
+- Build-time publication is one transaction across initialization, installers, and any engine entry compilation
+  (`Js.Program.buildRuntimeSnapshotAtomically`). Intermediate images stay in a uniquely named file beside the
+  destination; the old published file is not deleted. Before rename, a streaming validator checks the staged file's
+  format, build/heap key, runtime extension, and required thunk labels/code locations without loading another JIT.
+  The engine's deterministic self-test must match the .NET oracle before the transaction publishes.
+- Build-time save/validation/self-test failures fail the producer and the build. Targets never touch an old image
+  after failure. Ordinary exception cleanup removes only the current attempt's files; an abrupt kill may leave an
+  orphan stage, which later attempts never load or reuse. Normal opportunistic runtime cache writes remain best-effort.
 - To measure first: the build step's time (FCS type check of the corpus plus the backend), the snapshot's size and load
   time.
 

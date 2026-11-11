@@ -363,12 +363,86 @@ let lowerProgramGotoArgsToAssignments (program: Program) : Program =
     { Functions = program.Functions |> List.map lowerFunction
       Main = main }
 
+// Body edges dominate LowIR paths. Keep consecutive edges as a count rather than
+// copying the entire path (or allocating a breadcrumb) at every binding.
+type private SemanticDomainPath =
+    | DomainRoot
+    | DomainBodies of SemanticDomainPath * int
+    | DomainBranch of SemanticDomainPath * string
+
+type private SemanticDomainWork =
+    | DomainVisit of Expr * SemanticDomainPath
+    | DomainBlocks of (string * VReg list * Expr) list * SemanticDomainPath
+
+let private formatSemanticDomainPath (path: SemanticDomainPath) (bodyCount: int) (v: VReg) =
+    let parts = ResizeArray<SemanticDomainPath>()
+    let mutable cursor = path
+    let mutable collecting = true
+    while collecting do
+        match cursor with
+        | DomainRoot -> collecting <- false
+        | DomainBodies(parent, _)
+        | DomainBranch(parent, _) ->
+            parts.Add(cursor)
+            cursor <- parent
+
+    let result = System.Text.StringBuilder("root")
+    for i = parts.Count - 1 downto 0 do
+        match parts.[i] with
+        | DomainBodies(_, count) ->
+            for _ = 1 to count do
+                result.Append(".body") |> ignore
+        | DomainBranch(_, name) ->
+            result.Append('.').Append(name) |> ignore
+        | DomainRoot -> ()
+    for _ = 1 to bodyCount do
+        result.Append(".body") |> ignore
+    result.Append(".LetPrim(v").Append(v).Append(')') |> ignore
+    result.ToString()
+
 let validateSemanticBuiltinDomains (expr: Expr) : string list =
-    let rec go path expr =
-        match expr with
+    let errors = ResizeArray<string>()
+    let work = ResizeArray<SemanticDomainWork>()
+    let mutable current = expr
+    let mutable path = DomainRoot
+    let mutable bodyCount = 0
+    let mutable visiting = true
+    let resume () =
+        let mutable resumed = false
+        while work.Count > 0 && not resumed do
+            let i = work.Count - 1
+            let item = work.[i]
+            work.RemoveAt(i)
+            match item with
+            | DomainVisit(body, branchPath) ->
+                current <- body
+                path <- branchPath
+                bodyCount <- 0
+                resumed <- true
+            | DomainBlocks((name, _, body) :: remaining, branchPath) ->
+                if not (List.isEmpty remaining) then
+                    work.Add(DomainBlocks(remaining, branchPath))
+                current <- body
+                path <- DomainBranch(branchPath, name)
+                bodyCount <- 0
+                resumed <- true
+            | DomainBlocks([], _) -> ()
+        if not resumed then visiting <- false
+    while visiting do
+        match current with
         | LetPrim(v, prim, _, body) ->
-            primopSemanticDomainMismatches (sprintf "%s.LetPrim(v%d)" path v) prim
-            @ go (sprintf "%s.body" path) body
+            // With no legacy label, only a classified semantic builtin can fail.
+            // Do not build a path (or call the formatting helper) for valid nodes.
+            match prim with
+            | LowSemanticBuiltin builtin ->
+                let classified = HighLang.builtinSemanticDomain builtin.Name
+                if classified <> UnknownSemantics && classified <> builtin.Domain then
+                    let mismatchPath = formatSemanticDomainPath path bodyCount v
+                    for error in primopSemanticDomainMismatches mismatchPath prim do
+                        errors.Add(error)
+            | _ -> ()
+            current <- body
+            bodyCount <- bodyCount + 1
         | LetAtom(_, _, body)
         | LetLoad(_, _, _, body)
         | Store(_, _, _, body)
@@ -391,25 +465,44 @@ let validateSemanticBuiltinDomains (expr: Expr) : string list =
         | PopCatch body
         | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
-            go (sprintf "%s.body" path) body
+            current <- body
+            bodyCount <- bodyCount + 1
         | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
-            go (sprintf "%s.then" path) thn @ go (sprintf "%s.else" path) els
+            let parent = if bodyCount = 0 then path else DomainBodies(path, bodyCount)
+            work.Add(DomainVisit(els, DomainBranch(parent, "else")))
+            current <- thn
+            path <- DomainBranch(parent, "then")
+            bodyCount <- 0
         | MultiLabel blocks ->
-            blocks
-            |> List.collect (fun (name, _, body) -> go (sprintf "%s.%s" path name) body)
+            match blocks with
+            | (name, _, body) :: remaining ->
+                let parent = if bodyCount = 0 then path else DomainBodies(path, bodyCount)
+                if not (List.isEmpty remaining) then
+                    work.Add(DomainBlocks(remaining, parent))
+                current <- body
+                path <- DomainBranch(parent, name)
+                bodyCount <- 0
+            | [] -> resume ()
         | Loop(_, _, _, body, after) ->
-            go (sprintf "%s.loop-body" path) body @ go (sprintf "%s.after" path) after
+            let parent = if bodyCount = 0 then path else DomainBodies(path, bodyCount)
+            work.Add(DomainVisit(after, DomainBranch(parent, "after")))
+            current <- body
+            path <- DomainBranch(parent, "loop-body")
+            bodyCount <- 0
         | PushCatchFrame(_, _, body, afterBody) ->
-            go (sprintf "%s.catch-body" path) body @ go (sprintf "%s.after-catch" path) afterBody
+            let parent = if bodyCount = 0 then path else DomainBodies(path, bodyCount)
+            work.Add(DomainVisit(afterBody, DomainBranch(parent, "after-catch")))
+            current <- body
+            path <- DomainBranch(parent, "catch-body")
+            bodyCount <- 0
         | Return _
         | Goto _
         | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
-            []
-
-    go "root" expr
+            resume ()
+    List.ofSeq errors
 
 let requireSemanticBuiltinDomains context expr =
     match validateSemanticBuiltinDomains expr with

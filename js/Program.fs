@@ -44,6 +44,9 @@ type private RuntimeImage = Js.Runtime.RuntimeImageData.Image
 let mutable private runtimeImage: RuntimeImage option = None
 let mutable private loadedRuntimeExtension: Js.Runtime.Snapshot.RuntimeExtension option = None
 let mutable private loadedRuntimeExtensionApplied = false
+// A build publishes only after every runtime/QuoteLang stage has completed.
+// Ordinary opportunistic cache saves remain best-effort.
+let mutable private strictSnapshotBuild = false
 
 let private pageSnippetCache = System.Collections.Generic.Dictionary<string, Js.Compile.Compile.CompiledFuncWithHeap>()
 let private programResultId = 1
@@ -286,17 +289,57 @@ let private saveSnapshotAtomicallyWithRuntimeExtension
     let dir = System.IO.Path.GetDirectoryName(path)
     if not (String.IsNullOrEmpty dir) then
         System.IO.Directory.CreateDirectory(dir) |> ignore
-    let tmpPath =
-        sprintf "%s.%d.tmp" path System.Environment.ProcessId
+    // Never reuse another attempt's temporary file (including a killed build's).
+    let tmpPath = sprintf "%s.%s.tmp" path (Guid.NewGuid().ToString("N"))
+    let mutable ownsTemp = false
     try
-        if System.IO.File.Exists(tmpPath) then
-            System.IO.File.Delete(tmpPath)
+        let reserved = new System.IO.FileStream(tmpPath, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write)
+        ownsTemp <- true
+        reserved.Dispose()
         let bytes = Js.Runtime.Snapshot.saveWithRuntimeExtension tmpPath jit (Some extension)
         System.IO.File.Move(tmpPath, path, true)
         bytes
     finally
-        if System.IO.File.Exists(tmpPath) then
+        if ownsTemp && System.IO.File.Exists(tmpPath) then
             try System.IO.File.Delete(tmpPath) with _ -> ()
+
+/// Cold-build all snapshot stages into one private file, validate the finished
+/// extension and publish it only after the caller's build (and self-tests) returns.
+/// Language packs must already be installed before computing the destination.
+let buildRuntimeSnapshotAtomically
+    (requiredThunkLabels: string[])
+    (build: unit -> 'T)
+    : string * 'T =
+    if strictSnapshotBuild || globalTestJit.IsSome then
+        failwith "Snapshot build requires an uninitialized runtime"
+    let path = runtimeSnapshotPath ()
+    let dir = System.IO.Path.GetDirectoryName(path)
+    if not (String.IsNullOrEmpty dir) then
+        System.IO.Directory.CreateDirectory(dir) |> ignore
+    let stagedPath = sprintf "%s.%s.staging" path (Guid.NewGuid().ToString("N"))
+    // Reserve this build's stage exclusively; every save writes through its own
+    // unique temporary file before replacing this stage.
+    let mutable ownsStage = false
+    try
+        let reserved = new System.IO.FileStream(stagedPath, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write)
+        ownsStage <- true
+        reserved.Dispose()
+        strictSnapshotBuild <- true
+        let result =
+            try
+                withTemporaryEnvVars
+                    [ "JS_SNAPSHOT_LOAD", None
+                      "JS_SNAPSHOT_AUTO", Some "0"
+                      "JS_SNAPSHOT_SAVE", Some stagedPath ]
+                    build
+            finally
+                strictSnapshotBuild <- false
+        Js.Runtime.Snapshot.validateForPublication stagedPath requiredThunkLabels
+        System.IO.File.Move(stagedPath, path, true)
+        path, result
+    finally
+        if ownsStage && System.IO.File.Exists(stagedPath) then
+            try System.IO.File.Delete(stagedPath) with _ -> ()
 
 let private snapshotPropNameStringCache () =
     Js.Compile.Compile.getPropNameStringCache()
@@ -522,6 +565,7 @@ let private saveRuntimeExtensionSnapshot
             label thunks.Length bytes snapPath
         Some extension
     with ex ->
+        if strictSnapshotBuild then reraise()
         eprintfn "[snapshot] %s runtime extension save failed: %s" label ex.Message
         None
 

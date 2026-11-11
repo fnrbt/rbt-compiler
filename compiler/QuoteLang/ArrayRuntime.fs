@@ -50,25 +50,52 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                 else
                     true
 
+        /// ToIntegerOrInfinity, saturated beyond every valid array-like index.
         and intOrZero (value: JsHeap.Value) =
-            if JsHeap.kind value = JsHeap.ValueKind.number then
-                Float.toInt (JsHeap.float64Bits value)
+            let bits = JsHeap.float64Bits value
+            let expMask = 9218868437227405312L
+            let exponent = (bits &&& expMask) >>> 52
+            if (bits &&& expMask) = expMask then
+                if (bits &&& 4503599627370495L) <> 0L then 0L
+                elif bits < 0L then -9007199254740992L
+                else 9007199254740992L
+            elif exponent >= 1076L then
+                if bits < 0L then -9007199254740992L else 9007199254740992L
             else
-                0L
+                Float.toInt bits
 
         and lengthOf (value: JsHeap.Value) =
-            let lengthValue = JsHeap.get value (JsHeap.nameLiteral "length")
+            let lengthValue = JsHeap.getInvokingAccessors value (JsHeap.nameLiteral "length")
             let length = intOrZero lengthValue
-            if length > 0L then length else 0L
+            if length < 0L then 0L
+            elif length > 9007199254740991L then 9007199254740991L
+            else length
+
+        and indexKey (index: int64) =
+            let number =
+                if index <= 268435455L then JsHeap.int index
+                else JsHeap.numberFromFloat64Bits (Float.fromInt index)
+            JsHeap.toString number
 
         and itemAt (arrayLike: JsHeap.Value) (index: int64) =
-            JsHeap.getByValue arrayLike (JsHeap.int index)
+            if isArray arrayLike then
+                if JsHeap.arrayHasIndex arrayLike index then
+                    JsHeap.arrayGetIndex arrayLike index
+                else
+                    JsHeap.getFromPrototypeByString (JsHeap.prototypeOf arrayLike) arrayLike (indexKey index)
+            else
+                JsHeap.getByStringInvokingAccessors arrayLike (indexKey index)
 
         and hasItem (arrayLike: JsHeap.Value) (index: int64) =
             if isArray arrayLike then
-                JsHeap.arrayHasIndex arrayLike index
+                if JsHeap.arrayHasIndex arrayLike index then true
+                else
+                    let prototype = JsHeap.prototypeOf arrayLike
+                    usable prototype && JsHeap.hasByValue prototype (indexKey index) = JsHeap.bool true
+            elif isString arrayLike then
+                index >= 0L && index < JsHeap.stringLength arrayLike
             else
-                JsHeap.kind (itemAt arrayLike index) <> JsHeap.ValueKind.undefined
+                JsHeap.hasByValue arrayLike (indexKey index) = JsHeap.bool true
 
         and setItem (arrayLike: JsHeap.Value) (index: int64) (value: JsHeap.Value) =
             JsHeap.setByValue arrayLike (JsHeap.int index) value |> ignore
@@ -148,24 +175,32 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             result
 
         and arrayLengthArg (value: JsHeap.Value) =
-            if JsHeap.kind value = JsHeap.ValueKind.number then
-                let bits = JsHeap.float64Bits value
-                let length = Float.toInt bits
-                if length >= 0L && Float.cmp bits (Float.fromInt length) = 0L then
-                    length
-                else
-                    -1L
-            else
+            let bits = JsHeap.float64Bits value
+            let expMask = 9218868437227405312L
+            if (bits &&& expMask) = expMask
+               || Float.cmp bits (Float.fromInt 0L) < 0L
+               || Float.cmp bits (Float.fromInt 4294967295L) > 0L then
                 -1L
+            else
+                let length = Float.toInt bits
+                if Float.cmp bits (Float.fromInt length) = 0L then length else -1L
+
+        and newArrayWithLength (length: int64) =
+            // arr_alloc accepts a signed 29-bit Smi length. Reject larger lengths
+            // before that conversion can wrap; allocation itself checks heap capacity.
+            if length < 0L || length > 268435455L then
+                let ctor = JsHeap.get (JsHeap.globalThis()) (JsHeap.nameLiteral "RangeError")
+                JsHeap.throwValue (JsHeap.call1 ctor (JsHeap.undefined()) (JsHeap.stringLiteral "Invalid array length"))
+            else
+                JsHeap.newArray length
 
         and arrayConstructor (_thisArg: JsHeap.Value) (_value: JsHeap.Value) =
             let args = JsArgs.current()
             let argc = JsArgs.count args
             if argc = 1L then
                 let first = JsArgs.at args 0L
-                let length = arrayLengthArg first
-                if length >= 0L then
-                    JsHeap.newArray length
+                if JsHeap.kind first = JsHeap.ValueKind.number then
+                    newArrayWithLength (arrayLengthArg first)
                 else
                     let result = JsHeap.newArray 0L
                     JsHeap.arrayPush result first |> ignore
@@ -206,10 +241,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             (mapper: JsHeap.Value)
             (mapThisArg: JsHeap.Value)
             =
+            if mapper <> JsHeap.undefined() then
+                requireCallback mapper
             // Copy an array directly only while iterating it is unobservable: both
             // Array.prototype[Symbol.iterator] and %ArrayIteratorPrototype%.next are
             // the engine's own (the fast marker, else the two generic reads).
-            if not (isFunction mapper)
+            if mapper = JsHeap.undefined()
                && (JsHeap.arrayIterationPristineFast source
                    || (isArray source
                        && JsHeap.get source (JsHeap.nameLiteral "@@1")
@@ -229,11 +266,12 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
                     mapper
                     mapThisArg
 
+        and requireCallback (callback: JsHeap.Value) =
+            if not (isFunction callback) then
+                JsHeap.throwValue (typeError (JsHeap.stringLiteral "Array callback is not callable")) |> ignore
+
         and callback3 (callback: JsHeap.Value) (thisArg: JsHeap.Value) (value: JsHeap.Value) (index: int64) (self: JsHeap.Value) =
-            if isFunction callback then
-                JsHeap.call3 callback thisArg value (JsHeap.int index) self
-            else
-                JsHeap.undefined()
+            JsHeap.call3 callback thisArg value (JsHeap.int index) self
 
         and callback4
             (callback: JsHeap.Value)
@@ -243,13 +281,11 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
             (index: int64)
             (self: JsHeap.Value)
             =
-            if isFunction callback then
-                JsHeap.call4 callback thisArg accumulator value (JsHeap.int index) self
-            else
-                accumulator
+            JsHeap.call4 callback thisArg accumulator value (JsHeap.int index) self
 
         and arrayForEach (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
+            requireCallback callback
             let mutable i = 0L
             while i < len do
                 if hasItem thisArg i then
@@ -259,7 +295,8 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayMap (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
-            let result = JsHeap.newArray len
+            requireCallback callback
+            let result = newArrayWithLength len
             let mutable i = 0L
             while i < len do
                 if hasItem thisArg i then
@@ -269,6 +306,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayFilter (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
+            requireCallback callback
             let result = JsHeap.newArray 0L
             let mutable i = 0L
             while i < len do
@@ -281,6 +319,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayFlatMap (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
+            requireCallback callback
             let result = JsHeap.newArray 0L
             let mutable i = 0L
             while i < len do
@@ -670,6 +709,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayReduce (thisArg: JsHeap.Value) (callback: JsHeap.Value) (initialValue: JsHeap.Value) =
             let len = lengthOf thisArg
+            requireCallback callback
             let mutable i = 0L
             let mutable accumulator = initialValue
             if accumulator = JsHeap.undefined() then
@@ -686,6 +726,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayReduceRight (thisArg: JsHeap.Value) (callback: JsHeap.Value) (initialValue: JsHeap.Value) =
             let len = lengthOf thisArg
+            requireCallback callback
             let mutable i = len - 1L
             let mutable accumulator = initialValue
             if accumulator = JsHeap.undefined() then
@@ -704,6 +745,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayFind (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
+            requireCallback callback
             let mutable foundIndex = -1L
             let mutable i = 0L
             while i < len && foundIndex < 0L do
@@ -715,6 +757,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayFindIndex (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
+            requireCallback callback
             let mutable result = -1L
             let mutable found = false
             let mutable i = 0L
@@ -727,6 +770,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayFindLast (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let mutable i = lengthOf thisArg - 1L
+            requireCallback callback
             let mutable foundIndex = -1L
             while i >= 0L && foundIndex < 0L do
                 let value = itemAt thisArg i
@@ -737,6 +781,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayFindLastIndex (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let mutable i = lengthOf thisArg - 1L
+            requireCallback callback
             let mutable result = -1L
             let mutable found = false
             while i >= 0L && not found do
@@ -748,6 +793,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arrayEvery (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
+            requireCallback callback
             let mutable result = true
             let mutable i = 0L
             while i < len && result do
@@ -758,6 +804,7 @@ let prototypeMethodsQuotation : Expr<JsHeap.Value> =
 
         and arraySome (thisArg: JsHeap.Value) (callback: JsHeap.Value) (callbackThis: JsHeap.Value) =
             let len = lengthOf thisArg
+            requireCallback callback
             let mutable result = false
             let mutable i = 0L
             while i < len && not result do

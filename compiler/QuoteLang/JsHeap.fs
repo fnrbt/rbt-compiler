@@ -313,6 +313,12 @@ let get (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
 /// accessor marker). An exception thrown by the getter propagates.
 let getInvokingAccessors (_obj: Value) (_name: Name) : Value = failwith "QuoteLang marker"
 let getByValue (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+/// Accessor-invoking read with an already converted string property key.
+let getByStringInvokingAccessors (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+/// Read from a prototype chain while preserving the original getter receiver.
+let getFromPrototypeByString (_prototype: Value) (_receiver: Value) (_key: Value) : Value = failwith "QuoteLang marker"
+/// Property membership without reading the property's value.
+let hasByValue (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 let getOwnPropertyDescriptor (_obj: Value) (_key: Value) : Value = failwith "QuoteLang marker"
 let set (_obj: Value) (_name: Name) (_value: Value) : Value = failwith "QuoteLang marker"
 let setByValue (_obj: Value) (_key: Value) (_value: Value) : Value = failwith "QuoteLang marker"

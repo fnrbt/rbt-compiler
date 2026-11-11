@@ -11241,10 +11241,6 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     // function entries; LabelMap is diagnostic and may include scoped local
     // labels/helper blocks so tests can inspect generated code shape without
     // making those labels executable roots.
-    let labelMap =
-        cfg.Labels
-        |> Seq.map (fun kv -> kv.Key, kv.Value)
-        |> Map.ofSeq
     let placementRoots =
         cfg.RootLabels
         |> Seq.map (fun name -> cfg.Labels.[name])
@@ -11252,7 +11248,7 @@ let compileProgramToBytesWithLabels (backend: IBackend) (builtins: BuiltinRegist
     let cfunc =
         { Blocks = cfg.Blocks.ToArray()
           Entry = mainEntryBlock
-          LabelMap = labelMap
+          LabelMap = cfg.Labels
           PlacementRoots = placementRoots }
     let tBuild = swTotal.ElapsedMilliseconds
     let (code, addrPatches, labelOffsets) = Js.Asm.StructuredAsm.emitWithAddrPatches backend cfunc

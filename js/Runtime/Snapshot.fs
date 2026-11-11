@@ -802,3 +802,124 @@ let load (path: string) : LoadedSnapshot =
         else
             None
     { Jit = jit; RuntimeExtension = runtimeExtension }
+
+/// Check a completed file before publishing it, without mapping JIT code or
+/// restoring any process-global runtime state. Large code/heap blocks are
+/// traversed in the file rather than copied into a second heap.
+let validateForPublication (path: string) (requiredThunkLabels: string[]) : unit =
+    use fs = File.OpenRead(path)
+    use r = new BinaryReader(fs)
+    let invalid message = failwithf "Invalid snapshot for publication: %s" message
+    let remaining () = fs.Length - fs.Position
+    let skip (size: int64) =
+        if size < 0L || size > remaining () then invalid "truncated or invalid block length"
+        fs.Seek(size, SeekOrigin.Current) |> ignore
+    let count (minimumBytes: int64) =
+        let n = int64 (readU32 r)
+        if n > int64 Int32.MaxValue || n > remaining () / minimumBytes then
+            invalid "truncated or invalid entry count"
+        int n
+    let block () = skip (int64 (readU32 r))
+    let skipString () = block ()
+    let readLabel () =
+        let size = int64 (readU32 r)
+        if size = 0L || size > 65536L || size > remaining () then
+            invalid "invalid thunk label length"
+        let bytes = r.ReadBytes(int size)
+        (UTF8Encoding(false, true)).GetString(bytes)
+    let checkLocation (segments: uint64[]) (segIdx: uint32) (off: uint64) =
+        if uint64 segIdx >= uint64 segments.Length || off >= segments.[int segIdx] then
+            invalid "invalid JIT code location"
+    let magic = r.ReadBytes(MAGIC.Length)
+    if magic.Length <> MAGIC.Length || Encoding.ASCII.GetString(magic) <> MAGIC then
+        invalid "magic mismatch"
+    if readU32 r <> VERSION then invalid "version mismatch"
+    readI64 r |> ignore // creation time
+    let savedKey = r.ReadBytes(32)
+    if savedKey.Length <> 32
+       || not (System.Linq.Enumerable.SequenceEqual(savedKey, computeSnapshotKey ())) then
+        invalid "build or heap-geometry key mismatch"
+
+    let segments =
+        Array.init (count 16L) (fun _ ->
+            let execBase = readU64 r
+            let size = readU64 r
+            if execBase = 0UL || size > uint64 (remaining ()) then
+                invalid "invalid JIT segment"
+            skip (int64 size)
+            size)
+    if not (Array.exists (fun size -> size > 0UL) segments) then invalid "missing JIT code"
+    for _ = 1 to count 24L do
+        let source = readU32 r
+        let sourceOffset = readU64 r
+        let target = readU32 r
+        let targetOffset = readU64 r
+        checkLocation segments source sourceOffset
+        if segments.[int source] - sourceOffset < 8UL then
+            invalid "truncated JIT relocation location"
+        checkLocation segments target targetOffset
+    for _ = 1 to count 16L do
+        skipString ()
+        readI64 r |> ignore
+        for _ = 1 to count 12L do
+            let segment = readU32 r
+            let offset = readU64 r
+            if uint64 segment >= uint64 segments.Length
+               || offset > segments.[int segment]
+               || segments.[int segment] - offset < 8UL then
+                invalid "invalid external call location"
+    skip 48L // six compile-time JIT addresses
+    for _ = 1 to count 18L do
+        skipString ()
+        skip 6L // param count, managed flag, mode
+        let segment = readU32 r
+        let offset = readU64 r
+        if segment <> 0xFFFFFFFFu && segment <> 0xFFFFFFFEu then
+            checkLocation segments segment offset
+
+    if readU8 r <> 1uy then invalid "missing runtime extension"
+    let funcCount = readI32 r
+    if funcCount < 0 then invalid "invalid function table count"
+    let funcBytes = readU32 r
+    if uint64 funcBytes <> uint64 funcCount * 8UL then
+        invalid "invalid function table length"
+    skip (int64 funcBytes)
+    skip 24L // runtime image allocation pointer, shape count, validity cell
+    skip 16L // name-symbol capacities and counts
+    block () // name-symbol table
+    block () // name-symbol map
+    for _ = 1 to count 8L do
+        skipString ()
+        skip 4L
+    let contextSize = readU32 r
+    if contextSize = 0u then invalid "empty runtime context"
+    skip (int64 contextSize)
+    skip 8L // heap-byte offset
+    block () // heap bytes
+    block () // object start bits
+    block () // object cover bytes
+    skip 8L // old-space used bytes
+    skip 8L // permanent-space offset
+    block () // permanent bytes
+    block () // shapes
+    block () // validity cells
+    for _ = 1 to count 16L do
+        skip 8L // native table count
+        block () // entries
+        let heads = count 8L
+        skip (int64 heads * 8L)
+
+    let required = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+    for label in requiredThunkLabels do
+        if String.IsNullOrEmpty label || not (required.Add label) then
+            invalid "invalid or duplicate required thunk label"
+    let seen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+    for _ = 1 to count 16L do
+        let label = readLabel ()
+        if not (seen.Add label) then invalid (sprintf "duplicate thunk label %s" label)
+        let segment = readU32 r
+        let offset = readU64 r
+        checkLocation segments segment offset
+    for label in required do
+        if not (seen.Contains label) then invalid (sprintf "missing thunk %s" label)
+    if fs.Position <> fs.Length then invalid "unexpected trailing bytes"
