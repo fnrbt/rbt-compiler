@@ -161,6 +161,8 @@ let mathGlobalsQuotation : Expr<JsHeap.Value> =
                         sawNaN <- true
                     elif not sawNaN && Float.cmp bits result > 0L then
                         result <- bits
+                    elif not sawNaN && bits = 0L && result = -9223372036854775807L - 1L then
+                        result <- bits  // +0 is larger than -0
                     i <- i + 1L
                 if sawNaN then numberFromBits (nanBits ()) else numberFromBits result
 
@@ -180,6 +182,8 @@ let mathGlobalsQuotation : Expr<JsHeap.Value> =
                         sawNaN <- true
                     elif not sawNaN && Float.cmp bits result < 0L then
                         result <- bits
+                    elif not sawNaN && bits = -9223372036854775807L - 1L && result = 0L then
+                        result <- bits  // -0 is smaller than +0
                     i <- i + 1L
                 if sawNaN then numberFromBits (nanBits ()) else numberFromBits result
 

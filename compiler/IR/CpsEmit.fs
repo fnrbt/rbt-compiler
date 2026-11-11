@@ -32,8 +32,9 @@ let mutable allocPermanentNumber: (float -> int64) = fun _ -> Tag.Undefined
 let private smiBits (n: int64) : int64 =
     (n <<< 3) ||| Tag.Smi
 
+/// -0 is integral and in range but has no Smi: it stays a (permanent) heap number.
 let private floatToSmiConst (f: float) : int64 option =
-    if System.Double.IsFinite f then
+    if System.Double.IsFinite f && not (f = 0.0 && System.Double.IsNegative f) then
         let i = int64 f
         if double i = f && i >= -268435456L && i <= 268435455L then
             Some(smiBits i)

@@ -755,18 +755,18 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
         // Grouped equality helpers/builtins.
         // This exercises shared direct helper references inside one quotation group.
         registerBuiltinGroup <@
-            let numericBitsOrInvalid (v: Val) =
+            /// A Smi or a heap number (the bits of a negative number, -0 among them, are a
+            /// negative int64, so "bits or -1" cannot tell a number from anything else).
+            let isNumericValue (v: Val) =
                 let tag = v &&& 7
-                if tag = 1 then
-                    FloatI.fromInt (int64 (decodeSmi v))
+                if tag = 1 then 1L
                 elif tag = 0 && v <> 0 then
-                    let abs = toAbsolute v
-                    if int64 (JsString.tag (JsString.header abs)) = 0L then
-                        JsNumber.bits (JsNumber.header abs)
-                    else
-                        -1L
-                else
-                    -1L
+                    if int64 (JsString.tag (JsString.header (toAbsolute v))) = 0L then 1L else 0L
+                else 0L
+
+            let numericBits (v: Val) =
+                if (v &&& 7) = 1 then FloatI.fromInt (int64 (decodeSmi v))
+                else JsNumber.bits (JsNumber.header (toAbsolute v))
 
             let strict_eq_slow (a: Val) (b: Val) =
                 if a = b then
@@ -846,9 +846,9 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                 if a = b then
                     5
                 else
-                    let bitsA = numericBitsOrInvalid a
-                    let bitsB = numericBitsOrInvalid b
-                    if bitsA >= 0L && bitsB >= 0L then
+                    if isNumericValue a = 1L && isNumericValue b = 1L then
+                        let bitsA = numericBits a
+                        let bitsB = numericBits b
                         let expA = (bitsA >>> 52) &&& 0x7FFL
                         let manA = bitsA &&& 0x000FFFFFFFFFFFFFL
                         let expB = (bitsB >>> 52) &&& 0x7FFL
@@ -3439,7 +3439,8 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             if tagA = 1 && tagB = 1 then
                 let ai = int64 (decodeSmi a)
                 let bi = int64 (decodeSmi b)
-                if bi <> 0L && ai % bi = 0L then
+                // 0 / negative is -0, which no Smi holds: the double path below.
+                if bi <> 0L && ai % bi = 0L && not (ai = 0L && bi < 0L) then
                     let q = ai / bi
                     if q >= -268435456L && q <= 268435455L then
                         fast <- 1L
@@ -3568,7 +3569,11 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
             // a % b = a - trunc(a/b) * b
             let quotient = FloatI.div fa fb
             let truncQ = FloatI.fromInt (FloatI.toInt quotient)
-            let resultBits = FloatI.sub fa (FloatI.mul truncQ fb)
+            let rawBits = FloatI.sub fa (FloatI.mul truncQ fb)
+            // The result has the sign of the dividend: a zero remainder of a negative
+            // dividend (`-4 % 2`, `-0 % 5`) is -0, not the +0 the subtraction gives.
+            let resultBits =
+                if (rawBits &&& 0x7FFFFFFFFFFFFFFFL) = 0L && fa < 0L then 0x8000000000000000L else rawBits
             let ri = FloatI.toInt resultBits
             if FloatI.fromInt ri = resultBits && ri >= -268435456L && ri <= 268435455L then
                 mkSmi (int32 ri)
@@ -6744,10 +6749,13 @@ let initialize (jitCompiler: JitCompiler) (registerExtra: unit -> unit) =
                         // Large integer: already exact, return as-is
                         x
                     elif unbiased < -1L then
-                        mkSmi 0  // |value| < 0.5 → 0
+                        // |value| < 0.5 → 0, and -0 for a negative value (or -0 itself).
+                        if sign = 0L then mkSmi 0 else Num.create 0x8000000000000000L
                     elif unbiased = -1L then
                         if sign = 0L then mkSmi 1  // positive 0.5-1 → 1
-                        else mkSmi 0  // negative 0.5-1 → 0
+                        // -0.5 → -0; (-1, -0.5) → -1
+                        elif (bits &&& 0x000FFFFFFFFFFFFFL) = 0L then Num.create 0x8000000000000000L
+                        else mkSmi -1
                     else
                         let fracBits = 52L - unbiased
                         let fracMask = (1L <<< int fracBits) - 1L

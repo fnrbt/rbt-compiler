@@ -10789,6 +10789,23 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
     let fnMetaCellAddr = Js.QuoteLang.JsHeap.fnMetaCellAddress
     let symbolCoercionThrowerOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.JsHeap.RuntimeContextSlot.symbolCoercionThrower * 8L
+    let getByValOrig = origAddr "obj_get_by_val"
+    let setByValOrig = origAddr "obj_set_by_val"
+    let inOrig = origAddr "js_in"
+    let definePropertyOrig = origAddr "js_object_define_property"
+    // GC: an operand converted first (`pa`) is held while the other one is converted,
+    // and that conversion runs page code (valueOf / toString / Symbol.toPrimitive),
+    // which allocates and can collect. `pa` is only passed on (through callIndirect):
+    // nothing in these functions says it is a JS value. It is a root today only because
+    // the code generator infers that the helper it came from (coerce_toPrimitive /
+    // coerce_notSymbol / coerce_toNumeric) returns one (JS_GC_ROOT_TRACE_FUNC=js_add_slow
+    // lists it), an inference a change to a helper silently removes. So it is stated:
+    // a 64-bit store into a context root slot is a JS-value use (LowCodeGen, references
+    // by use), which makes the stored value a root of the function across every
+    // safepoint; this slot (the one QuoteLang local functions mark their reference
+    // parameters in) is never read. Every value held across a conversion is marked so.
+    let referenceMarkOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L
     defineBuiltins <@
         /// The heap ref a value currently forwards to (non-heap values unchanged).
         let coerce_liveBits (bits: int64) =
@@ -10893,7 +10910,9 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) <> 0L && (b &&& 7L) <> 0L then callIndirect2 lessThanOrig a b
             else
                 let pa = coerce_toPrimitive a 1L
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toPrimitive b 1L
+                store64i (contextBase() + referenceMarkOffset) pb |> ignore
                 // Two strings compare as strings; a string against anything else compares
                 // as a number.
                 let stringA = coerce_heapTag pa = 1L
@@ -10911,7 +10930,9 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) <> 0L && (b &&& 7L) <> 0L then callIndirect2 lessOrEqualOrig a b
             else
                 let pa = coerce_toPrimitive a 1L
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toPrimitive b 1L
+                store64i (contextBase() + referenceMarkOffset) pb |> ignore
                 // Two strings compare as strings; a string against anything else compares
                 // as a number.
                 let stringA = coerce_heapTag pa = 1L
@@ -10933,8 +10954,10 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 let objA = coerce_isObject a
                 let objB = coerce_isObject b
                 if objA && not objB && b <> int64 jsNull && b <> int64 jsUndefined then
+                    store64i (contextBase() + referenceMarkOffset) b |> ignore
                     callIndirect2 looseEqOrig (coerce_toPrimitive a 0L) b
                 elif objB && not objA && a <> int64 jsNull && a <> int64 jsUndefined then
+                    store64i (contextBase() + referenceMarkOffset) a |> ignore
                     let pb = coerce_toPrimitive b 0L
                     callIndirect2 looseEqOrig a pb
                 else
@@ -10957,31 +10980,37 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
                 int64 (Str.finish newStr)
             else
                 let pa = coerce_notSymbol (coerce_toPrimitive a 0L)
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_notSymbol (coerce_toPrimitive b 0L)
                 callIndirect2 addSlowOrig pa pb
 
         let js_sub_slow_runtime (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 subSlowOrig pa pb
 
         let js_mul_slow_runtime (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 mulSlowOrig pa pb
 
         let js_div_slow_runtime (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 divSlowOrig pa pb
 
         let js_mod_slow_runtime (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 modSlowOrig pa pb
 
         let math_pow (a: int64) (b: int64) =
             let pa = coerce_toNumeric a
+            store64i (contextBase() + referenceMarkOffset) pa |> ignore
             let pb = coerce_toNumeric b
             callIndirect2 powOrig pa pb
 
@@ -10990,6 +11019,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 bitAndOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 bitAndOrig pa pb
 
@@ -10997,6 +11027,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 bitOrOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 bitOrOrig pa pb
 
@@ -11004,6 +11035,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 bitXorOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 bitXorOrig pa pb
 
@@ -11011,6 +11043,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 shlOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 shlOrig pa pb
 
@@ -11018,6 +11051,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 shrOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 shrOrig pa pb
 
@@ -11025,6 +11059,7 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L && (b &&& 7L) = 1L then callIndirect2 ushrOrig a b
             else
                 let pa = coerce_toNumeric a
+                store64i (contextBase() + referenceMarkOffset) pa |> ignore
                 let pb = coerce_toNumeric b
                 callIndirect2 ushrOrig pa pb
 
@@ -11032,7 +11067,68 @@ let createCoercionBuiltins (fnApplyAddr: int64) (origAddr: string -> int64) : Bu
             if (a &&& 7L) = 1L then callIndirect1 bitNotOrig a
             else callIndirect1 bitNotOrig (coerce_toNumeric a)
 
-        js_bitnot
+        /// Unary `-`: ToNumeric, then x * -1 (the primitive multiply gives -0 for 0 and
+        /// for +0.0, which `0 - x` did not). The baseline word negates a Smi other than
+        /// 0 and the smallest one inline and calls this for the rest.
+        let js_neg_runtime (a: int64) =
+            callIndirect2 mulSlowOrig (coerce_toNumeric a) (int64 (mkSmi -1))
+
+        // ---- property keys ----
+        /// A key that ToPropertyKey has to convert: an object, function, array or regexp
+        /// (strings, numbers, symbols and immediates are left to the property builtins,
+        /// which convert those themselves). The common string key is decided here
+        /// without a call.
+        let coerce_keyIsObject (key: int64) =
+            if key = 0L || (key &&& 7L) <> 0L then false
+            else
+                let ht = load8i (key + QMarkers.heapBase())
+                if ht = 1L || ht = 0L || ht = 5L then false
+                else coerce_isObject key
+
+        /// ToPropertyKey of an object key: ToPrimitive(string); a symbol stays a symbol,
+        /// anything else becomes its string.
+        let coerce_toPropertyKey (key: int64) =
+            let p = coerce_toPrimitive key 2L
+            if (p &&& 7L) = 6L || coerce_heapTag p = 5L then p
+            else callIndirect1 toStringOrig p
+
+        // `o[k]`, `o[k] = v` (also `delete o[k]` and computed keys of object literals),
+        // `k in o` and Object.defineProperty (class members): an object key is converted to its property key first
+        // (it used to be read and written as the key ""). The receiver and the value are
+        // held across the conversion, which runs page code.
+        let obj_get_by_val (obj: int64) (key: int64) =
+            if not (coerce_keyIsObject key) then callIndirect2 getByValOrig obj key
+            else
+                store64i (contextBase() + referenceMarkOffset) obj |> ignore
+                let k = coerce_toPropertyKey key
+                callIndirect2 getByValOrig obj k
+
+        let obj_set_by_val (obj: int64) (key: int64) (value: int64) =
+            if not (coerce_keyIsObject key) then callIndirect3 setByValOrig obj key value
+            else
+                store64i (contextBase() + referenceMarkOffset) obj |> ignore
+                store64i (contextBase() + referenceMarkOffset) value |> ignore
+                let k = coerce_toPropertyKey key
+                callIndirect3 setByValOrig obj k value
+
+        let js_in (key: int64) (obj: int64) =
+            if not (coerce_keyIsObject key) then callIndirect2 inOrig key obj
+            else
+                store64i (contextBase() + referenceMarkOffset) obj |> ignore
+                let k = coerce_toPropertyKey key
+                callIndirect2 inOrig k obj
+
+        /// Object.defineProperty, and through it the members of a class body and the
+        /// accessors / computed data of object literals (LangIntrinsicsRuntime).
+        let js_object_define_property (thisArg: int64) (obj: int64) (key: int64) (desc: int64) =
+            if not (coerce_keyIsObject key) then callIndirect4 definePropertyOrig thisArg obj key desc
+            else
+                store64i (contextBase() + referenceMarkOffset) obj |> ignore
+                store64i (contextBase() + referenceMarkOffset) desc |> ignore
+                let k = coerce_toPropertyKey key
+                callIndirect4 definePropertyOrig thisArg obj k desc
+
+        js_object_define_property
     @>
 
 /// OrdinaryOwnPropertyKeys: the ONE place that decides own-key order. Every

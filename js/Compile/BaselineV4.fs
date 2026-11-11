@@ -2131,7 +2131,9 @@ let private taggedLiteralBits = function
     | LUndefined -> Some(int64 Js.Value.Tagged.jsUndefined)
     | LNull -> Some(int64 Js.Value.Tagged.jsNull)
     | LBool value -> Some(int64 (Js.Value.Tagged.mkBool value))
-    | LNumber n when Double.IsFinite n && Math.Truncate n = n && n >= -268435456.0 && n <= 268435455.0 ->
+    // -0 is integral and in range, but no Smi holds it: it is pushed as a heap number.
+    | LNumber n when Double.IsFinite n && Math.Truncate n = n && n >= -268435456.0 && n <= 268435455.0
+                     && not (n = 0.0 && Double.IsNegative n) ->
         Some(int64 (Js.Value.Tagged.mkSmi (int32 n)))
     // An elided array-literal element: the hole marker an array element slot holds.
     | LHole -> Some 7L
@@ -6280,10 +6282,23 @@ let private compileThrowWord (jit: JitCompiler) =
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileThrowWord" buf
 
-let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
+/// A one-argument builtin called by address: (a -- result). `fastPath`, when given,
+/// runs first with the operand in RDI: it leaves the result in RAX, or branches to the
+/// slow-path patches it records (RDI intact), which call the builtin.
+let private compileUnaryBuiltinWordWith (jit: JitCompiler) (builtinName: string) fastPath =
     let buf = CodeBuffer()
     buf.Emit(X64.subImm32 Reg.R13 8)
     buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 0y)
+    match fastPath with
+    | Some (emitFastPath: CodeBuffer -> (int -> unit) -> unit) ->
+        let slowPatches = System.Collections.Generic.List<int>()
+        emitFastPath buf slowPatches.Add
+        buf.Emit(movMemDisp8Reg Reg.R13 0y Reg.RAX)
+        buf.Emit(X64.addImm32 Reg.R13 8)
+        buf.Emit(X64.ret())
+        let slowPos = buf.Position
+        for p in slowPatches do patchRel32 buf p slowPos
+    | None -> ()
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     if builtinCallNeedsRootFrame builtinName then
         emitRootedRawBuiltinCall buf 8 1 builtinName
@@ -6301,6 +6316,9 @@ let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     buf.Emit(X64.addImm32 Reg.R13 8)
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileUnaryBuiltinWord" buf
+
+let private compileUnaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
+    compileUnaryBuiltinWordWith jit builtinName None
 
 let private compileNullaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     let buf = CodeBuffer()
@@ -6366,7 +6384,9 @@ let private compileTernaryBuiltinWord (jit: JitCompiler) (builtinName: string) =
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileTernaryBuiltinWord" buf
 
-let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: string) depth =
+/// The stack-cache form of compileUnaryBuiltinWordWith. A fast path must leave RDX
+/// (the cached second slot) and RDI alone.
+let private compileUnaryBuiltinCachedWordWith (jit: JitCompiler) (builtinName: string) depth fastPath =
     let depth = min 2 (max 0 depth)
     let buf = CodeBuffer()
     if depth >= 2 then
@@ -6376,6 +6396,14 @@ let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: strin
         buf.Emit(X64.movRegReg Reg.RDI Reg.RAX)
     else
         buf.Emit(movRegMemDisp8 Reg.RDI Reg.R13 -8y)
+    match fastPath with
+    | Some (emitFastPath: CodeBuffer -> (int -> unit) -> unit) ->
+        let slowPatches = System.Collections.Generic.List<int>()
+        emitFastPath buf slowPatches.Add
+        buf.Emit(X64.ret())
+        let slowPos = buf.Position
+        for p in slowPatches do patchRel32 buf p slowPos
+    | None -> ()
     buf.Emit(movMemDisp32Reg Reg.R14 allocPtrDisp Reg.R12)
     if builtinCallNeedsRootFrame builtinName then
         emitRootedRawBuiltinCall buf 0 1 builtinName
@@ -6393,6 +6421,9 @@ let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: strin
         buf.Emit(movRegMemDisp8 Reg.RDX Reg.R13 -16y)
     buf.Emit(X64.ret())
     writePerfMappedBuffer jit "b4_compileUnaryBuiltinCachedWord" buf
+
+let private compileUnaryBuiltinCachedWord (jit: JitCompiler) (builtinName: string) depth =
+    compileUnaryBuiltinCachedWordWith jit builtinName depth None
 
 let private compileBinaryBuiltinCachedWord (jit: JitCompiler) (builtinName: string) (invertBool: bool) (swapOperands: bool) depth =
     let depth = min 2 (max 0 depth)
@@ -6619,6 +6650,23 @@ let private emitSmiSmiSubFastPath (buf: CodeBuffer) (recordSlowPatch: int -> uni
     buf.Emit(X64.joRel32 0); recordSlowPatch (buf.Position - 4)
     buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
     buf.Emit(X64.addImm32 Reg.RAX 1)
+    buf.Emit(X64.movsxd Reg.RAX)
+
+/// Emit the Smi fast path of unary `-`. Operand in RDI (left intact), result in RAX.
+/// x = v<<3 | 1, so -x tagged is (-v)<<3 | 1 = 2 - x. Smi 0 (whose negation is the
+/// heap number -0) and the smallest Smi (2 - x overflows) take the slow path.
+let private emitSmiNegFastPath (buf: CodeBuffer) (recordSlowPatch: int -> unit) =
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(andImm32 Reg.RAX 7)
+    buf.Emit(X64.cmpImm32 Reg.RAX 1)
+    buf.Emit(X64.jneRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movRegReg Reg.RAX Reg.RDI)
+    buf.Emit(X64.truncate32 Reg.RAX)
+    buf.Emit(X64.cmpImm32 Reg.RAX (int32 (Js.Value.Tagged.mkSmi 0)))
+    buf.Emit(X64.jeRel32 0); recordSlowPatch (buf.Position - 4)
+    buf.Emit(X64.movImm32 Reg.RAX 2u)
+    buf.Emit(subRegReg32 Reg.RAX Reg.RDI)
+    buf.Emit(X64.joRel32 0); recordSlowPatch (buf.Position - 4)
     buf.Emit(X64.movsxd Reg.RAX)
 
 /// Emit a Smi-Smi fast path for a signed comparison.  Both operands must be
@@ -7164,11 +7212,15 @@ let private getBinaryBuiltinWordSwapped jit builtinName invertBool =
         binaryWordAddrCache.[key] <- addr
         addr
 
+let private unaryBuiltinSmiFastPath = function
+    | "js_neg_runtime" -> Some emitSmiNegFastPath
+    | _ -> None
+
 let private getUnaryBuiltinWord jit builtinName =
     match unaryWordAddrCache.TryGetValue builtinName with
     | true, addr -> addr
     | _ ->
-        let addr = compileUnaryBuiltinWord jit builtinName
+        let addr = compileUnaryBuiltinWordWith jit builtinName (unaryBuiltinSmiFastPath builtinName)
         unaryWordAddrCache.[builtinName] <- addr
         addr
 
@@ -7210,7 +7262,7 @@ let private getUnaryBuiltinCachedWord jit builtinName depth =
     match unaryCachedWordAddrCache.TryGetValue key with
     | true, addr -> addr
     | _ ->
-        let addr = compileUnaryBuiltinCachedWord jit builtinName depth
+        let addr = compileUnaryBuiltinCachedWordWith jit builtinName depth (unaryBuiltinSmiFastPath builtinName)
         unaryCachedWordAddrCache.[key] <- addr
         addr
 
@@ -9383,9 +9435,10 @@ and private emitExpr (jit: JitCompiler) (emitter: ThreadedEmitter) (expr: Expr) 
         | _ ->
             failwithf "BaselineV4: builtin access supports up to 3 arguments for '%s' (%d provided)" name args.Length
     | EUnary(Js.Lang.Ast.Neg, inner) ->
-        emitPushBits jit emitter (int64 (Js.Value.Tagged.mkSmi 0))
+        // Not `0 - x`: that is +0 for x = 0. A Smi other than 0 and the smallest one is
+        // negated inline; the rest (-0, heap numbers, values to convert) is js_neg_runtime.
         emitExpr jit emitter inner
-        emitBinaryBuiltinInline emitter "js_sub_slow_runtime" false false
+        emitUnaryBuiltinInline emitter "js_neg_runtime"
     | EUnary(Js.Lang.Ast.Pos, inner) ->
         emitExpr jit emitter inner
         emitUnaryBuiltinInline emitter "to_number_runtime"
