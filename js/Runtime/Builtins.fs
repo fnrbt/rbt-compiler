@@ -2525,7 +2525,8 @@ do
     // generic slot is raw" as its control for that rule.
     Js.IR.LowCodeGen.declareContextRootSlots
         [ Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
-          + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L ]
+          + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L
+          Js.IR.RuntimeContextLayout.EmbedderStateRoot ]
 
 /// `mprotect(addr, len, prot)` issued from JIT code (hand-assembled in
 /// Js.Compile.Compile, registered before the collector is compiled). Only called
@@ -3189,6 +3190,9 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd (ctxAddr + off)
                 symbolSlotIdx <- symbolSlotIdx + 1L
 
+            gcRewriteRoot64 heapBase c0Lo c0Hi c1Lo c1Hi oldAllocPtrAddr oldCurEnd
+                (ctxAddr + Js.IR.RuntimeContextLayout.EmbedderStateRoot)
+
             let mutable contextSlotIdx = 0L
             while contextSlotIdx < runtimeContextHeapSlotCount do
                 gcRewriteRoot64
@@ -3476,6 +3480,15 @@ let createGcCollectBuiltin (ctxAddr: int64) : Builtin =
                 while bitAddr < bitEnd do
                     store64i bitAddr 0L |> ignore
                     bitAddr <- bitAddr + 8L
+                // Cover entries belong to the evacuated semispace too. In trap mode the
+                // next destination begins at a page boundary, leaving its first cards
+                // empty; stale covers there would point back to forwarding markers.
+                let coverBase = load64i (ctxAddr + objectCoverOffset)
+                let mutable coverAddr = coverBase + (((oldCurBase0 - oldGenBase) >>> cardShift) * 4L)
+                let coverEnd = coverBase + (((oldUsedEnd - oldGenBase + (1L <<< cardShift) - 1L) >>> cardShift) * 4L)
+                while coverAddr < coverEnd do
+                    store32i coverAddr 0 |> ignore
+                    coverAddr <- coverAddr + 4L
                 let live = load64i oldAllocPtrAddr - oldCurBase
                 let headroom = if live > 33554432L then live else 33554432L
                 let next = oldCurBase + live + headroom

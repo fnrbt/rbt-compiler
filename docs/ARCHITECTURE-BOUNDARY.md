@@ -197,7 +197,7 @@ the boundary per node.
    - Found on the way: the runtime's arrays hold at most 65,534 elements (a 16-bit length). The entry reads its input
      in pieces; the rest of the engine did not hit the limit on Wikipedia, but larger pages and data tables can, so
      it is a step 2 risk.
-   - The oracle gates (branch `engine-vm-oracle`): `tools/heavy.sh -t 3600 -m 12 tools/engine-oracle-gate.sh` builds
+   - The oracle gates: `tools/heavy.sh -t 3600 -m 2 tools/engine-oracle-gate.sh` builds
      the VM engine's snapshot, writes the sim suite's documents as cases and compares them (`--engine-diff-batch`,
      each case in its own process), then the recorded corpus (`App --engine-record <url> <dir>`, at
      `~/Dev/engine-corpus`, checked against `tests/engine-oracle/corpus.sha256`). Allowlists in `tests/engine-oracle/`,
@@ -205,20 +205,24 @@ the boundary per node.
      (VM/.NET time over two runs on a shared machine: 0.75-1.10, 0.58-0.60, 0.63-2.56, 0.67-0.85, the .NET engine
      cold in each process), react.dev 2,627 of 12,337 ops differ (1.00-1.78), GitHub and the Python docs fail loudly at the array limit (6.5 MB of CSS past 65,534 tokens; a
      display list past 65,534 ops).
-   - Causes the oracle found, VM against .NET: `match s with "" ->` (fixed); ASCII-only Char classification
-     (fixed); `String.Split(string[], options)` never split, so `@supports ((a) or (b))` recursed until the stack
-     overflowed (the engine uses `Split(string, options)` now; repro `stringArraySeparatorSplitBench`); the float
-     parse reads a numeric prefix (`Double.TryParse "100%"` is true; `float ""` is NaN; repro
-     `floatParseInvalidBench`; react.dev); `Math.Round(x, MidpointRounding.AwayFromZero)` lowered as one decimal
-     digit (repro `mathRoundMidpointBench`; rgba alpha on the Python docs). The repros are in
-     `experiments/fcs-renderer/src/FSharpRenderFixesBench.fs`, out of the sweep table until fixed.
+   - The subsequent verified integration `b9b4c3ad` fixes `String.Split(string[], options)`, strict float parsing
+     (`Double.TryParse "100%"` must fail), and `Math.Round(x, MidpointRounding.AwayFromZero)`. Their three
+     regressions in `experiments/fcs-renderer/src/FSharpRenderFixesBench.fs` now run in the sweep and match .NET.
+     React's 2,627 differences are now zero and its allowance is removed. Oracle sim remains 82/82; five corpus
+     cases match exactly, while GitHub and Python docs retain their explicit array-capacity refusals.
    - Capacity errors (an array past the limit raises `System.OutOfMemoryException` in the VM) are not swallowed: every
      catch-all in the engine corpus rethrows it, so a page past a limit fails instead of rendering with less (the CSS
      parser's catch-all used to return an empty stylesheet). `List.init` past the limit fails too (it builds an array).
-2. **Static documents.** For a page without scripts (or with scripts off), `tick` parses the HTML and CSS from the
-   response bytes, cascades, lays out, paints and emits the display list, in the VM. Images and fonts come through
-   PaintHost. Shippable as `--engine=vm` for script-free rendering. Pages with scripts fall back to the .NET engine and
-   the log says so.
+2. **Static documents.** `--engine=vm` uses the build-time `engine-document-dispatch` entry.
+   Open parses HTML/CSS once into VM-owned DOM, stylesheets, iframe documents and layout state.
+   Subsequent ticks reuse that state for viewport/zoom changes and resource completion, emitting
+   lossless drawing operations through byte chains. Real fonts, shaping and decoded images come
+   from host services; the shell keeps no managed DOM/layout mirror for a VM document.
+   Each document owns a checkpointed heap world; switching documents or returning to .NET JS
+   preserves its traced state and indexed native roots without replacing the navigation base image.
+   Executable scripts, event attributes, JavaScript URLs and `srcdoc` take an explicit logged .NET
+   fallback, as do missing/stale engine images. There is no scripts-off flag or JS-in-VM driver.
+   Integration verification is recorded in `ENGINE-CONTINUATION-PLAN.md`, “Static-document VM continuation”.
 3. **Interaction without JS.** Input through the ring: scroll, hover, focus, selection, links. Incremental relayout and
    hit testing in the VM.
 4. **JS in the same world.** The DOM nodes become the shared objects (`SHARED-HEAP-DOM.md`): the thin DOM runtime calls

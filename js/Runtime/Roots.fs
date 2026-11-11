@@ -101,3 +101,40 @@ let getPersistentRootActiveCount () =
 
 let publishNativeRootTableToContext () =
     writeGlobalRootContext ()
+
+/// Preserve values and their managed owners' indices across a world switch.
+type WorldRoots =
+    private
+        { Values: int64 array
+          PinnedFloor: int
+          ActiveCount: int
+          FreeSlots: int array }
+
+let requireQuiescentWorld () =
+    lock globalRootTableLock (fun () ->
+        if globalRootCount <> pinnedRootFloor then
+            invalidOp "Cannot switch worlds inside a temporary native-root scope")
+
+let captureWorldRoots () : WorldRoots =
+    lock globalRootTableLock (fun () ->
+        requireQuiescentWorld ()
+        { Values = Array.init globalRootCount readGlobalRootValueByIndex
+          PinnedFloor = pinnedRootFloor
+          ActiveCount = persistentRootActiveCount
+          FreeSlots = persistentRootFreeSlots.ToArray() })
+
+let restoreWorldRoots (roots: WorldRoots) =
+    lock globalRootTableLock (fun () ->
+        requireQuiescentWorld ()
+        ensureGlobalRootCapacity roots.Values.Length
+        for i = 0 to roots.Values.Length - 1 do
+            writeGlobalRootValueByIndex i roots.Values.[i]
+        globalRootCount <- roots.Values.Length
+        pinnedRootFloor <- roots.PinnedFloor
+        persistentRootActiveCount <- roots.ActiveCount
+        persistentRootFreeSlots.Clear()
+        persistentRootFreeSet.Clear()
+        for i = roots.FreeSlots.Length - 1 downto 0 do
+            persistentRootFreeSlots.Push roots.FreeSlots.[i]
+            persistentRootFreeSet.Add roots.FreeSlots.[i] |> ignore
+        writeGlobalRootContext ())

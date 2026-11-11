@@ -352,7 +352,7 @@ let private restorePropNameStringCache (entries: (string * int32)[]) =
     for (name, bits) in entries do
         cache.[name] <- bits
 
-let private captureRuntimeImageFromCurrentWorld () =
+let private captureWorldImage () : RuntimeImage =
     let heap = Js.Runtime.Heap.get()
     heap.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
     // The image is old space: everything live in one contiguous run, the nursery empty.
@@ -399,23 +399,25 @@ let private captureRuntimeImageFromCurrentWorld () =
     let imageValidityBytesLen = Js.Runtime.Context.getValidityCellSize()
     let imageValidityBytes = Array.zeroCreate<byte> imageValidityBytesLen
     Marshal.Copy(Js.Runtime.Context.validityCellPtr, imageValidityBytes, 0, imageValidityBytesLen)
-    runtimeImage <- Some
-        { AllocPtrOffset = imageAllocPtrOffset
-          ShapeCount = imageShapeCount
-          ValidityCell = imageValidityCell
-          NameSymbols = imageNameSymbols
-          PropNameStringCache = imagePropNameStringCache
-          ContextBytes = imageContextBytes
-          HeapBytesOffset = imageHeapBytesOffset
-          HeapBytes = imageHeapBytes
-          ObjectBitsBytes = imageBits
-          ObjectCoverBytes = imageCover
-          OldUsedBytes = int64 imageHeapBytesLen
-          PermanentBytesOffset = imagePermanentBytesOffset
-          PermanentBytes = imagePermanentBytes
-          ShapeBytes = imageShapeBytes
-          ValidityBytes = imageValidityBytes
-          NativeTables = Js.Runtime.Context.captureNativeSideTables () }
+    { AllocPtrOffset = imageAllocPtrOffset
+      ShapeCount = imageShapeCount
+      ValidityCell = imageValidityCell
+      NameSymbols = imageNameSymbols
+      PropNameStringCache = imagePropNameStringCache
+      ContextBytes = imageContextBytes
+      HeapBytesOffset = imageHeapBytesOffset
+      HeapBytes = imageHeapBytes
+      ObjectBitsBytes = imageBits
+      ObjectCoverBytes = imageCover
+      OldUsedBytes = int64 imageHeapBytesLen
+      PermanentBytesOffset = imagePermanentBytesOffset
+      PermanentBytes = imagePermanentBytes
+      ShapeBytes = imageShapeBytes
+      ValidityBytes = imageValidityBytes
+      NativeTables = Js.Runtime.Context.captureNativeSideTables () }
+
+let private captureRuntimeImageFromCurrentWorld () =
+    runtimeImage <- Some (captureWorldImage ())
 
 let private syncCoreGlobalsToGlobalThis () =
     // Global publication is owned by runtime/QuoteLang installers writing
@@ -465,11 +467,11 @@ let private rebindRuntimeImageContextFields (image: RuntimeImage) =
 
 /// Create a new mutable JS world by cloning the immutable initialized runtime image.
 /// The clone gets fresh heap/shape bytes; compiled builtins and trampolines remain shared.
-let private cloneRuntimeImage () =
+let private cloneRuntimeImageFrom (source: RuntimeImage option) =
     // Shape ids are reused after a world reset: drop the array-iteration
     // pristine check's (shapeId, slot) inline cache.
     Js.Runtime.BuiltinRegistry.resetArrayIterPristineCache()
-    match runtimeImage with
+    match source with
     | None -> () // Runtime image is created by ensureJitInitialized.
     | Some image ->
         // These caches can contain compiled code with heap constants from the
@@ -513,6 +515,26 @@ let private cloneRuntimeImage () =
         Js.Runtime.NameSymbols.restore image.NameSymbols
         restorePropNameStringCache image.PropNameStringCache
         Js.Runtime.RuntimeWorld.clearNativeRootTableForNewWorld()
+
+let private cloneRuntimeImage () =
+    cloneRuntimeImageFrom runtimeImage
+
+/// A quiescent world's live heap and indexed managed roots. Code is shared and
+/// the initialized navigation image is not replaced by a document checkpoint.
+type WorldCheckpoint =
+    private
+        { Image: RuntimeImage
+          Roots: Js.Runtime.Roots.WorldRoots }
+
+let captureWorldCheckpoint () : WorldCheckpoint =
+    Js.Runtime.Roots.requireQuiescentWorld ()
+    let image = captureWorldImage ()
+    { Image = image; Roots = Js.Runtime.Roots.captureWorldRoots () }
+
+let restoreWorldCheckpoint (checkpoint: WorldCheckpoint) =
+    Js.Runtime.Roots.requireQuiescentWorld ()
+    cloneRuntimeImageFrom (Some checkpoint.Image)
+    Js.Runtime.Roots.restoreWorldRoots checkpoint.Roots
 
 let newWorldFromRuntimeImage () =
     cloneRuntimeImage ()
