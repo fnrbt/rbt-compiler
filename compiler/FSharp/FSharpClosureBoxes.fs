@@ -63,7 +63,7 @@ let private rawFloatArgBuiltin (name: string) : bool =
 let private rawFloatResultBuiltin (name: string) : bool =
     match name with
     | "fsharp_float_unbox_raw" | "fsharp_float_from_value_raw" | "fsharp_float_arith"
-    | "fsharp_float_parse_ok_raw" -> true
+    | "fsharp_float_parse_ok_raw" | "fsharp_float_parse_dotnet_raw" -> true
     | _ -> false
 
 /// Collect raw-f64 seed variables and pure-copy edges from an expression.

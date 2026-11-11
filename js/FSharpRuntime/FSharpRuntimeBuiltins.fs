@@ -885,7 +885,7 @@ let private defineAll () =
                             i <- i + 1L
                         let mutable trailOk = 1L
                         if i > len then
-                            let actualEnd = i - len - 1L
+                            let actualEnd = i - len - 2L
                             let mutable ti = actualEnd
                             while ti < len do
                                 let tc = Str.get s ti
@@ -1007,7 +1007,7 @@ let private defineAll () =
                             i <- i + 1L
                         let mutable trailOk = 1L
                         if i > len then
-                            let actualEnd = i - len - 1L
+                            let actualEnd = i - len - 2L
                             let mutable ti = actualEnd
                             while ti < len do
                                 let tc = Str.get s ti
@@ -1786,6 +1786,382 @@ let private defineAll () =
         let fsharp_string_trim_start (str: Val) = fsharp_dotnet_string_trim str 1L
 
         let fsharp_string_trim_end (str: Val) = fsharp_dotnet_string_trim str 2L
+
+        // Char.IsWhiteSpace trimming of [a, b): the new start (fromEnd 0) or the new end (fromEnd 1). String.Split and the
+        // NaN / Infinity symbols of Double.Parse use it.
+        let fsharp_dotnet_trim_bound (str: Val) (a: int64) (b: int64) (fromEnd: int64) =
+            let s = Str.open_ str
+            let mutable lo = a
+            let mutable hi = b
+            if fromEnd = 0L then
+                let mutable go = 1L
+                while go = 1L && lo < hi do
+                    let c = Str.get s lo
+                    if c = 32L || (c >= 9L && c <= 13L) then lo <- lo + 1L
+                    elif c >= 0x80L && fsharp_dotnet_is_white_space c = 1L then lo <- lo + 1L
+                    else go <- 0L
+                lo
+            else
+                let mutable go = 1L
+                while go = 1L && hi > lo do
+                    let c = Str.get s (hi - 1L)
+                    if c = 32L || (c >= 9L && c <= 13L) then hi <- hi - 1L
+                    elif c >= 0x80L && fsharp_dotnet_is_white_space c = 1L then hi <- hi - 1L
+                    else go <- 0L
+                hi
+
+        // ---- String.Split, as .NET's SplitInternal / SplitWithPostProcessing / ------------------
+        // SplitWithoutPostProcessing do it. `mode` says what `seps` is: 0 one string separator
+        // (null or "" splits nothing), 1 a compact F# string[] (null or empty: whitespace; a null or
+        // "" element is skipped; at each position the FIRST element that matches wins), 2 a string
+        // whose code units are the separator chars (a char[]; "" means whitespace), 3 whitespace
+        // (Char.IsWhiteSpace). `options` is StringSplitOptions: 1 RemoveEmptyEntries, 2
+        // TrimEntries (Char.IsWhiteSpace at both ends of each entry).
+
+        // The length of the separator that starts at `i`, 0 when none does.
+        let fsharp_dotnet_split_sep_at (str: Val) (seps: Val) (mode: int64) (i: int64) =
+            let s = Str.open_ str
+            let len = Str.length s
+            let c = Str.get s i
+            if mode = 3L then
+                if c = 32L || (c >= 9L && c <= 13L) then 1L
+                elif c >= 0x80L then fsharp_dotnet_is_white_space c
+                else 0L
+            elif mode = 2L then
+                let sp = Str.open_ seps
+                let n = Str.length sp
+                let mutable k = 0L
+                let mutable found = 0L
+                while found = 0L && k < n do
+                    if Str.get sp k = c then found <- 1L
+                    k <- k + 1L
+                found
+            elif mode = 0L then
+                let sp = Str.open_ seps
+                let n = Str.length sp
+                if n = 0L || n > len - i then 0L
+                else
+                    let mutable k = 0L
+                    while k < n && Str.get s (i + k) = Str.get sp k do
+                        k <- k + 1L
+                    if k = n then n else 0L
+            else
+                let mutable arr = seps
+                let mutable a = toAbsolute arr
+                while load8i a = 7L do
+                    arr <- JsForwarding.forwarded (JsForwarding.header a)
+                    a <- toAbsolute arr
+                let count = ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L
+                let mutable k = 0L
+                let mutable found = 0L
+                while found = 0L && k < count do
+                    let mutable e = load32i (a + 8L + k * 4L)
+                    if (e &&& 7) = 0 && e <> 0 then
+                        let mutable ea = toAbsolute e
+                        while load8i ea = 7L do
+                            e <- JsForwarding.forwarded (JsForwarding.header ea)
+                            ea <- toAbsolute e
+                        if load8i ea = 1L then
+                            let n = Str.length ea
+                            if n > 0L && n <= len - i then
+                                let mutable m = 0L
+                                while m < n && Str.get s (i + m) = Str.get ea m do
+                                    m <- m + 1L
+                                if m = n then found <- n
+                    k <- k + 1L
+                found
+
+        // The first position at or after `from` where a separator starts, -1 when there is none.
+        let fsharp_dotnet_split_next (str: Val) (seps: Val) (mode: int64) (from: int64) =
+            let len = Str.length (Str.open_ str)
+            let mutable i = from
+            let mutable found = -1L
+            while found < 0L && i < len do
+                if fsharp_dotnet_split_sep_at str seps mode i > 0L then found <- i
+                i <- i + 1L
+            found
+
+        // One pass over the separators with `count` >= 2 and at least one separator present.
+        // With `out` = 0 it only counts the entries; otherwise it stores them into the JS array
+        // `out` (whose length that count is). Returns the number of entries.
+        let fsharp_dotnet_split_pass (str: Val) (seps: Val) (mode: int64) (count: int64) (options: int64) (out: Val) =
+            let len = Str.length (Str.open_ str)
+            let mutable entries = 0L
+            let mutable curr = 0L
+            if options = 0L then
+                // SplitWithoutPostProcessing: the first count - 1 separators, then the rest.
+                let mutable go = 1L
+                while go = 1L && entries < count - 1L do
+                    let q = fsharp_dotnet_split_next str seps mode curr
+                    if q < 0L then go <- 0L
+                    else
+                        if out <> 0 then
+                            let piece = Str.sub (Str.open_ str) curr (q - curr)
+                            Arr.set (Arr.open_ out) entries piece
+                        entries <- entries + 1L
+                        curr <- q + fsharp_dotnet_split_sep_at str seps mode q
+                if out <> 0 then
+                    let piece = Str.sub (Str.open_ str) curr (len - curr)
+                    Arr.set (Arr.open_ out) entries piece
+                entries <- entries + 1L
+            else
+                let removeEmpty = options &&& 1L
+                let trim = options &&& 2L
+                let mutable go = 1L
+                while go = 1L do
+                    let q = fsharp_dotnet_split_next str seps mode curr
+                    if q < 0L then go <- 0L
+                    else
+                        let mutable a = curr
+                        let mutable b = q
+                        if trim <> 0L then
+                            a <- fsharp_dotnet_trim_bound str a b 0L
+                            b <- fsharp_dotnet_trim_bound str a b 1L
+                        if b > a || removeEmpty = 0L then
+                            if out <> 0 then
+                                let piece = Str.sub (Str.open_ str) a (b - a)
+                                Arr.set (Arr.open_ out) entries piece
+                            entries <- entries + 1L
+                        curr <- q + fsharp_dotnet_split_sep_at str seps mode q
+                        if entries = count - 1L then
+                            // The next entry is the last: skip the empty ones before it.
+                            if removeEmpty <> 0L then
+                                let mutable skipping = 1L
+                                while skipping = 1L do
+                                    let q2 = fsharp_dotnet_split_next str seps mode curr
+                                    if q2 < 0L then skipping <- 0L
+                                    else
+                                        let mutable a2 = curr
+                                        let mutable b2 = q2
+                                        if trim <> 0L then
+                                            a2 <- fsharp_dotnet_trim_bound str a2 b2 0L
+                                            b2 <- fsharp_dotnet_trim_bound str a2 b2 1L
+                                        if b2 > a2 then skipping <- 0L
+                                        else curr <- q2 + fsharp_dotnet_split_sep_at str seps mode q2
+                            go <- 0L
+                let mutable a = curr
+                let mutable b = len
+                if trim <> 0L then
+                    a <- fsharp_dotnet_trim_bound str a b 0L
+                    b <- fsharp_dotnet_trim_bound str a b 1L
+                if b > a || removeEmpty = 0L then
+                    if out <> 0 then
+                        let piece = Str.sub (Str.open_ str) a (b - a)
+                        Arr.set (Arr.open_ out) entries piece
+                    entries <- entries + 1L
+            entries
+
+        // String.Split: a JS array of the entries. `modeAndOptions` is mode <<< 4 ||| options.
+        // A negative count or an options value .NET rejects is checked by the caller.
+        let fsharp_string_split_dotnet (str: Val) (seps: Val) (modeAndOptions: int64) (count: int64) =
+            let len = Str.length (Str.open_ str)
+            let options = modeAndOptions &&& 3L
+            let mutable mode = modeAndOptions >>> 4
+            let mutable cnt = count
+            let mutable single = 0L
+            if mode = 1L then
+                if seps = 0 then mode <- 3L
+                else
+                    let mutable arr = seps
+                    let mutable a = toAbsolute arr
+                    while load8i a = 7L do
+                        arr <- JsForwarding.forwarded (JsForwarding.header a)
+                        a <- toAbsolute arr
+                    if ((int64 (load32i a) >>> 16) &&& 0xFFFFL) - 1L <= 0L then mode <- 3L
+            elif mode = 2L then
+                if seps = 0 then mode <- 3L
+                elif Str.length (Str.open_ seps) = 0L then mode <- 3L
+            if cnt <= 1L || len = 0L then single <- 1L
+            elif mode = 0L && seps = 0 then
+                cnt <- 1L
+                single <- 1L
+            elif mode = 0L && Str.length (Str.open_ seps) = 0L then
+                cnt <- 1L
+                single <- 1L
+            elif fsharp_dotnet_split_next str seps mode 0L < 0L then
+                cnt <- 1L
+                single <- 1L
+            if single = 1L then
+                let mutable a = 0L
+                let mutable b = len
+                if (options &&& 2L) <> 0L && cnt > 0L then
+                    a <- fsharp_dotnet_trim_bound str a b 0L
+                    b <- fsharp_dotnet_trim_bound str a b 1L
+                if (options &&& 1L) <> 0L && b = a then cnt <- 0L
+                if cnt = 0L then
+                    Arr.finish (Arr.create 0L)
+                else
+                    let piece = if a = 0L && b = len then str else Str.sub (Str.open_ str) a (b - a)
+                    let arr = toOffset (Arr.create 1L)
+                    Arr.set (Arr.open_ arr) 0L piece
+                    Arr.finish (Arr.open_ arr)
+            else
+                let n = fsharp_dotnet_split_pass str seps mode cnt options 0
+                let arr = toOffset (Arr.create n)
+                fsharp_dotnet_split_pass str seps mode cnt options arr |> ignore
+                Arr.finish (Arr.open_ arr)
+
+        // ---- Double.Parse / Double.TryParse, as .NET's Number.TryParseFloat does it -------------
+        // `styles` is the NumberStyles: 1 AllowLeadingWhite, 2 AllowTrailingWhite, 4
+        // AllowLeadingSign, 8 AllowTrailingSign, 16 AllowParentheses, 32 AllowDecimalPoint, 64
+        // AllowThousands, 128 AllowExponent (Float = 167, Float ||| AllowThousands = 231), with the
+        // invariant culture's symbols ('.', ',', '+', '-', "Infinity", "NaN"). The whole string
+        // must be the number (trailing NULs aside); otherwise, after Char.IsWhiteSpace trimming, an
+        // optional sign and "Infinity" or "NaN" in any case. Returns the double's bits, or
+        // 0x7FF0000000000BAD (a NaN no parse produces) when the text is not a number.
+        //
+        // The value is correctly rounded when the significant digits form an integer below 2^53
+        // (or one a double holds exactly) and the decimal exponent is within -22..37 - the
+        // numbers style sheets and markup hold. Otherwise (more than 18 significant digits, or
+        // a larger exponent) it is scaled in steps and can be one unit in the last place off.
+        let fsharp_dotnet_pow10 (k: int64) =
+            let ten = FloatI.fromInt 10L
+            let mutable r = FloatI.fromInt 1L
+            let mutable j = 0L
+            while j < k do
+                r <- FloatI.mul r ten
+                j <- j + 1L
+            r
+
+        let fsharp_float_parse_dotnet_raw (value: Val) (styles: int64) =
+            let bad = 0x7FF0000000000BADL
+            if (value &&& 7) <> 0 || value = 0 then bad
+            elif load8i (toAbsolute value) <> 1L then bad
+            else
+            let s = Str.open_ value
+            let len = Str.length s
+            let mutable i = 0L
+            let mutable neg = 0L
+            let mutable signSeen = 0L
+            let mutable parens = 0L
+            let mutable go = 1L
+            while go = 1L && i < len do
+                let c = Str.get s i
+                if (c = 32L || (c >= 9L && c <= 13L)) && (styles &&& 1L) <> 0L && signSeen = 0L then
+                    i <- i + 1L
+                elif (c = 43L || c = 45L) && (styles &&& 4L) <> 0L && signSeen = 0L then
+                    signSeen <- 1L
+                    if c = 45L then neg <- 1L
+                    i <- i + 1L
+                elif c = 40L && (styles &&& 16L) <> 0L && signSeen = 0L then
+                    signSeen <- 1L
+                    parens <- 1L
+                    neg <- 1L
+                    i <- i + 1L
+                else go <- 0L
+            // value = mant * 10^scale; at most 18 significant digits are kept, `sticky` says a
+            // dropped one was not 0.
+            let mutable mant = 0L
+            let mutable kept = 0L
+            let mutable scale = 0L
+            let mutable digits = 0L
+            let mutable dot = 0L
+            let mutable sticky = 0L
+            go <- 1L
+            while go = 1L && i < len do
+                let c = Str.get s i
+                if c >= 48L && c <= 57L then
+                    digits <- 1L
+                    if kept < 18L then
+                        if mant <> 0L || c <> 48L then
+                            mant <- mant * 10L + (c - 48L)
+                            kept <- kept + 1L
+                        if dot = 1L then scale <- scale - 1L
+                    else
+                        if c <> 48L then sticky <- 1L
+                        if dot = 0L then scale <- scale + 1L
+                    i <- i + 1L
+                elif c = 46L && (styles &&& 32L) <> 0L && dot = 0L then
+                    dot <- 1L
+                    i <- i + 1L
+                elif c = 44L && (styles &&& 64L) <> 0L && digits = 1L && dot = 0L then
+                    i <- i + 1L
+                else go <- 0L
+            let mutable ok = digits
+            if ok = 1L then
+                if i < len && (styles &&& 128L) <> 0L && (Str.get s i = 101L || Str.get s i = 69L) then
+                    let mutable j = i + 1L
+                    let mutable eneg = 0L
+                    if j < len && Str.get s j = 43L then j <- j + 1L
+                    elif j < len && Str.get s j = 45L then
+                        eneg <- 1L
+                        j <- j + 1L
+                    if j < len && Str.get s j >= 48L && Str.get s j <= 57L then
+                        let mutable e = 0L
+                        while j < len && Str.get s j >= 48L && Str.get s j <= 57L do
+                            if e < 100000L then e <- e * 10L + (Str.get s j - 48L)
+                            j <- j + 1L
+                        if eneg = 1L then scale <- scale - e else scale <- scale + e
+                        i <- j
+                go <- 1L
+                while go = 1L && i < len do
+                    let c = Str.get s i
+                    if (c = 32L || (c >= 9L && c <= 13L)) && (styles &&& 2L) <> 0L then
+                        i <- i + 1L
+                    elif (c = 43L || c = 45L) && (styles &&& 8L) <> 0L && signSeen = 0L then
+                        signSeen <- 1L
+                        if c = 45L then neg <- 1L
+                        i <- i + 1L
+                    elif c = 41L && parens = 1L then
+                        parens <- 0L
+                        i <- i + 1L
+                    else go <- 0L
+                if parens = 1L then ok <- 0L
+                while ok = 1L && i < len do
+                    if Str.get s i = 0L then i <- i + 1L else ok <- 0L
+            if ok = 1L then
+                let mutable bits = 0L
+                if mant = 0L then bits <- 0L
+                elif scale > 330L then bits <- 0x7FF0000000000000L
+                elif scale < -360L then bits <- 0L
+                else
+                    let m = FloatI.fromInt mant
+                    let exact = if sticky = 0L && FloatI.toInt m = mant then 1L else 0L
+                    if exact = 1L && scale >= 0L && scale <= 22L then
+                        bits <- FloatI.mul m (fsharp_dotnet_pow10 scale)
+                    elif exact = 1L && scale < 0L && scale >= -22L then
+                        bits <- FloatI.div m (fsharp_dotnet_pow10 (0L - scale))
+                    elif exact = 1L && scale > 22L && scale <= 37L
+                         && mant <= 9007199254740992L / (FloatI.toInt (fsharp_dotnet_pow10 (scale - 22L))) then
+                        let wide = mant * FloatI.toInt (fsharp_dotnet_pow10 (scale - 22L))
+                        bits <- FloatI.mul (FloatI.fromInt wide) (fsharp_dotnet_pow10 22L)
+                    else
+                        let big = fsharp_dotnet_pow10 22L
+                        let mutable r = m
+                        let mutable e = scale
+                        while e > 22L do
+                            r <- FloatI.mul r big
+                            e <- e - 22L
+                        while e < -22L do
+                            r <- FloatI.div r big
+                            e <- e + 22L
+                        if e >= 0L then bits <- FloatI.mul r (fsharp_dotnet_pow10 e)
+                        else bits <- FloatI.div r (fsharp_dotnet_pow10 (0L - e))
+                if neg = 1L then bits ||| 0x8000000000000000L else bits
+            else
+                // "Infinity" / "NaN" with an optional sign, Char.IsWhiteSpace around them.
+                let a0 = fsharp_dotnet_trim_bound value 0L len 0L
+                let b = fsharp_dotnet_trim_bound value a0 len 1L
+                let mutable a = a0
+                let mutable sign = 0L
+                if a < b && Str.get s a = 43L then
+                    sign <- 1L
+                    a <- a + 1L
+                elif a < b && Str.get s a = 45L then
+                    sign <- -1L
+                    a <- a + 1L
+                // ASCII letters only: (c ||| 32) is a lower-case letter L only for L and its capital.
+                if b - a = 8L
+                   && (Str.get s a ||| 32L) = 105L && (Str.get s (a + 1L) ||| 32L) = 110L
+                   && (Str.get s (a + 2L) ||| 32L) = 102L && (Str.get s (a + 3L) ||| 32L) = 105L
+                   && (Str.get s (a + 4L) ||| 32L) = 110L && (Str.get s (a + 5L) ||| 32L) = 105L
+                   && (Str.get s (a + 6L) ||| 32L) = 116L && (Str.get s (a + 7L) ||| 32L) = 121L then
+                    if sign < 0L then 0xFFF0000000000000L else 0x7FF0000000000000L
+                elif b - a = 3L
+                     && (Str.get s a ||| 32L) = 110L && (Str.get s (a + 1L) ||| 32L) = 97L
+                     && (Str.get s (a + 2L) ||| 32L) = 110L then
+                    0x7FF8000000000000L
+                else bad
 
         fsharp_string_trim_end
     @>

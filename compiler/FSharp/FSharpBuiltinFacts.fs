@@ -193,6 +193,11 @@ let facts : (string * PackBuiltinFacts) list =
       group { fsharp with RootArgs = RootArgsAt [0; 1]; Result = ResultIsNonRoot; LinearCse = true; LowIrCse = true } [
           "fsharp_string_ends_with"
           "fsharp_string_starts_with" ]
+      // String.Split as .NET does it: the string, the separators (a string or a string[]); a JS
+      // array of the entries.
+      group { fsharp with RootArgs = RootArgsAt [ 0; 1 ]; Result = ResultIsRoot } [ "fsharp_string_split_dotnet" ]
+      // Double.Parse / TryParse: the string in, the double's bits (or the not-a-number mark) out.
+      group { fsharp with RootArgs = RootArgsAt [ 0 ]; Result = ResultIsNonRoot } [ "fsharp_float_parse_dotnet_raw" ]
       group { fsharp with RootArgs = RootArgsAt [0; 1; 2] } [
           "fsharp_string_replace"
           "fsharp_string_split_parts"
