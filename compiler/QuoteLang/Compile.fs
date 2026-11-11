@@ -2476,7 +2476,7 @@ let rec compileExpr (env: TypeEnv) (expr: Expr) : HL.Expr * TrackedType * TypeEn
     | Call(None, mi, [objExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getByStringInvokingAccessors" ->
         let (objImp, _, env') = compileExpr env objExpr
         let (keyImp, _, env'') = compileExpr env' keyExpr
-        (jsBuiltin "baseline_named_get" [objImp; keyImp], TInt64, env'')
+        (jsBuiltin "baseline_indexed_get" [objImp; keyImp], TInt64, env'')
 
     | Call(None, mi, [prototypeExpr; receiverExpr; keyExpr]) when isModuleCall "JsHeap" mi && mi.Name = "getFromPrototypeByString" ->
         let (prototypeImp, _, env') = compileExpr env prototypeExpr

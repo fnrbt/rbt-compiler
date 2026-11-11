@@ -2463,6 +2463,7 @@ let createICTrySetOwnDynMapKeyBuiltin (ctxAddr: int64) : Builtin =
 // shows up there.
 let referenceParameterDeclarations : (string * int list) list =
     [ "baseline_named_get", [ 0; 1 ]            // receiver, nameStr
+      "baseline_indexed_get", [ 0; 1 ]          // receiver, numeric string key
       "baseline_named_set", [ 0; 1; 2 ]         // receiver, nameStr, value (returned)
       "objGetShapeChain", [ 2; 3 ]              // receiver, nameStr
       "objSetNamedObjectPropEnsureCapacity", [ 0 ] // the object (re-read after its allocation)
@@ -3600,6 +3601,8 @@ let obj_set_accessor_setter (obj: int64) (nameStr: int64) (setter: int64) : int6
 let obj_get_by_val (obj: int64) (key: int64) : int64 = builtinStub "obj_get_by_val"
 let obj_set_by_val (obj: int64) (key: int64) (value: int64) : int64 = builtinStub "obj_set_by_val"
 let obj_set_prop_flags (obj: int64) (nameStr: int64) (flags: int64) : int64 = builtinStub "obj_set_prop_flags"
+let obj_get_prop_flags (obj: int64) (nameStr: int64) : int64 = builtinStub "obj_get_prop_flags"
+let to_string (value: int64) : int64 = builtinStub "to_string"
 let objDefineOwnPropertyByNameFlags (obj: int64) (nameStr: int64) (value: int64) (setter: int64) (flags: int64) : int64 = builtinStub "objDefineOwnPropertyByNameFlags"
 let objDeleteOwnByNameFast (obj: int64) (nameStr: int64) : int64 = builtinStub "objDeleteOwnByNameFast"
 let symbol_to_key (sym: int64) : int64 = builtinStub "symbol_to_key"
@@ -4272,6 +4275,8 @@ let registerObjGetByNameMarkers () =
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_by_val @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_set_by_val @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_set_prop_flags @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_get_prop_flags @>)
+    QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ to_string @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDefineOwnPropertyByNameFlags @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ objDeleteOwnByNameFast @>)
     QLang.registerBuiltinMethod (Js.Runtime.BuiltinRegistry.getMethodInfo <@ obj_keys @>)
@@ -10603,6 +10608,20 @@ let createBaselineNamedAccessBuiltins
                 callIndirect3 fnApplyAddr fn thisArg args
             else
                 let value = callIndirect2 objGetByNameAddr receiver nameStr
+                if value = 7L then callIndirect1 invokeAccessorGetterAddr value else value
+
+        // Array-like indexed reads need the value-key lookup: it recognizes typed
+        // array elements after the ordinary named-property lookup misses.
+        let baseline_indexed_get (receiver: int64) (nameStr: int64) =
+            let proxyCall = callIndirect2 proxyPrepareGetCallAddr receiver nameStr
+            if proxyCall <> 3L then
+                let pkgAbs = proxyCall + QMarkers.heapBase()
+                let fn = int64 (load32i(pkgAbs + 8L))
+                let thisArg = int64 (load32i(pkgAbs + 12L))
+                let args = int64 (load32i(pkgAbs + 16L))
+                callIndirect3 fnApplyAddr fn thisArg args
+            else
+                let value = obj_get_by_val receiver nameStr
                 if value = 7L then callIndirect1 invokeAccessorGetterAddr value else value
 
         let baseline_named_set (receiver: int64) (nameStr: int64) (value: int64) =
@@ -17567,19 +17586,62 @@ let createReflectDefinePropertyBuiltin () : Builtin =
     }
 
 let createReflectDeletePropertyBuiltin () : Builtin =
-    let target = Js.IR.Ident.gen "target"
-    let prop = Js.IR.Ident.gen "prop"
-    {
-        Name = "reflect_delete_property"
-        Parameters = [ "target"; "prop" ]
-        Body =
-            HL.Seq(
-                jsBuiltin
-                    "obj_set_by_val"
-                    [ HL.Var target; HL.Var prop; HL.Lit(HL.LInt Js.Value.Tagged.Tag.Reserved2) ],
-                HL.Lit(HL.LInt(int64 jsTrue)))
-        Mode = None
-    }
+    let symbolToKeyCellAddr = Js.QuoteLang.JsHeap.symbolToKeyCellAddress
+    let quot = <@
+        fun (target: int64) (prop: int64) ->
+            let key =
+                if (prop &&& 7L) = 6L ||
+                   ((prop &&& 7L) = 0L && prop <> 0L && load8i (toAbsolute (int32 prop)) = 5L) then
+                    callIndirect1 (load64i symbolToKeyCellAddr) prop
+                else
+                    to_string prop
+            let flags = obj_get_prop_flags target key
+            if flags = int64 (mkSmi (-1)) then
+                int64 jsTrue
+            elif (((flags >>> 3) &&& 4L) = 0L) then
+                int64 jsFalse
+            else
+                let mutable abs = toAbsolute (int32 target)
+                let mutable tag = load8i abs
+                while tag = 7L do
+                    abs <- toAbsolute (load32i (abs + 4L))
+                    tag <- load8i abs
+                let mutable owner = abs - QMarkers.heapBase()
+                if tag = 4L then
+                    let s = Str.open_ (int32 key)
+                    let n = Str.length s
+                    let mutable index = 0L
+                    let mutable valid = n >= 1L && n <= 9L && (n = 1L || Str.get s 0L <> 48L)
+                    let mutable i = 0L
+                    while i < n && valid do
+                        let ch = Str.get s i
+                        if ch < 48L || ch > 57L then valid <- false
+                        else index <- index * 10L + ch - 48L
+                        i <- i + 1L
+                    if valid && index < Arr.length abs then
+                        Arr.set abs index 7
+                    if ((int64 (load32i abs) >>> 16) &&& 0xFFFFL) <> 0xFFFFL then
+                        let companion = int64 (load32i (abs + 4L))
+                        if companion <> 0L && (companion &&& 7L) = 0L then owner <- companion
+                        else owner <- 0L
+                    else owner <- 0L
+                if owner <> 0L then
+                    let mutable ownerAbs = toAbsolute (int32 owner)
+                    while load8i ownerAbs = 7L do
+                        ownerAbs <- toAbsolute (load32i (ownerAbs + 4L))
+                    if load8i ownerAbs = 3L then
+                        owner <- int64 (load32i (ownerAbs + 8L))
+                    if owner <> 0L && (owner &&& 7L) = 0L && load8i (toAbsolute (int32 owner)) = 2L then
+                        if objDynMapGetFlags owner key >= 0L then
+                            objDynMapSet owner key 7L |> ignore
+                        else
+                            // Change accessor metadata on a private shape before tombstoning its slot.
+                            if ((flags >>> 3) &&& 0x18L) <> 0L then
+                                obj_set_prop_flags owner key 7L |> ignore
+                            objDeleteOwnByNameFast owner key |> ignore
+                int64 jsTrue
+    @>
+    defineBuiltin "reflect_delete_property" quot.Raw
 
 let createReflectSetPrototypeOfBuiltin () : Builtin =
     let target = Js.IR.Ident.gen "target"

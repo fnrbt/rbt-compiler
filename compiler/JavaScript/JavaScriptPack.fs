@@ -11,4 +11,9 @@ open Js.IR
 let pack : Backend.LanguagePack =
     { Backend.generic with
         Name = "javascript"
-        SourceInputs = [ "compiler/JavaScript" ] }
+        SourceInputs = [ "compiler/JavaScript" ]
+        BuiltinFacts =
+            [ "baseline_indexed_get",
+              { BuiltinMetadata.packBuiltinFactsOf SemanticDomains.JavaScriptSemantics with
+                  RootArgs = BuiltinMetadata.RootArgsAt [ 0; 1 ]
+                  Result = BuiltinMetadata.ResultIsRoot } ] }

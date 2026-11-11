@@ -6611,7 +6611,6 @@ let initializeIC (jit: JitCompiler) =
     compileSingleBuiltin jit (createObjSetByValBuiltin ctxAddr) 3 |> ignore
     compileSingleBuiltin jit (createReflectHasBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectSetBuiltin()) 3 |> ignore
-    compileSingleBuiltin jit (createReflectDeletePropertyBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectSetPrototypeOfBuiltin()) 2 |> ignore
     compileSingleBuiltin jit (createReflectIsExtensibleBuiltin()) 1 |> ignore
     compileSingleBuiltin jit (createReflectPreventExtensionsBuiltin()) 1 |> ignore
@@ -6677,6 +6676,7 @@ let initializeIC (jit: JitCompiler) =
             yield (b, List.length b.Parameters)
     ]
     let objGetPropFlagsAddr = compileSingleBuiltin jit (createObjGetPropFlagsBuiltin ctxAddr) 2
+    compileSingleBuiltin jit (createReflectDeletePropertyBuiltin()) 2 |> ignore
     let descriptorBuiltins =
         createJsObjectDescriptorBuiltins ctxAddr objGetByNameAddr objSetPropAddr objSetPropFlagsAddr objGetPropFlagsAddr
     compileBatchBuiltins jit [
