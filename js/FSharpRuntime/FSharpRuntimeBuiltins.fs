@@ -1681,9 +1681,79 @@ let private defineAll () =
                             j <- j + 1L
                 Str.finish out
 
-        let fsharp_string_to_lower (str: Val) = fsharp_dotnet_string_case str 0L
+        // ASCII fast path of fsharp_string_to_lower: one branch-free scan over the whole string (four code units per step)
+        // collects whether any unit is >= U+0080 and whether any needs changing; only a string with a
+        // non-ASCII unit goes to fsharp_dotnet_string_case. Then it is returned as it is (nothing to
+        // change, no allocation) or rewritten four units per step.
+        let fsharp_string_to_lower (str: Val) =
+            let s0 = Str.open_ str
+            let len = Str.length s0
+            let mutable wide = 0L
+            let mutable change = 0L
+            let mutable i = 0L
+            while i + 4L <= len do
+                let w = load64i (s0 + 4L + i * 2L)
+                wide <- wide ||| (w &&& 0xFF80FF80FF80FF80L)
+                change <- change ||| ((w + 0x003F003F003F003FL) &&& ~~~(w + 0x0025002500250025L) &&& 0x0080008000800080L)
+                i <- i + 4L
+            while i < len do
+                let ch = Str.get s0 i
+                if ch >= 0x80L then wide <- 1L
+                elif ch >= 65L && ch <= 90L then change <- 1L
+                i <- i + 1L
+            if wide <> 0L then fsharp_dotnet_string_case str 0L
+            elif change = 0L then str
+            else
+                let out = Str.create len
+                let s = Str.open_ str
+                let mutable j = 0L
+                while j + 4L <= len do
+                    let w = load64i (s + 4L + j * 2L)
+                    let m = (w + 0x003F003F003F003FL) &&& ~~~(w + 0x0025002500250025L) &&& 0x0080008000800080L
+                    store64i (out + 4L + j * 2L) (w ||| (m >>> 2)) |> ignore
+                    j <- j + 4L
+                while j < len do
+                    let ch = Str.get s j
+                    Str.set out j (if ch >= 65L && ch <= 90L then ch + 32L else ch)
+                    j <- j + 1L
+                Str.finish out
 
-        let fsharp_string_to_upper (str: Val) = fsharp_dotnet_string_case str 1L
+        // ASCII fast path of fsharp_string_to_upper: one branch-free scan over the whole string (four code units per step)
+        // collects whether any unit is >= U+0080 and whether any needs changing; only a string with a
+        // non-ASCII unit goes to fsharp_dotnet_string_case. Then it is returned as it is (nothing to
+        // change, no allocation) or rewritten four units per step.
+        let fsharp_string_to_upper (str: Val) =
+            let s0 = Str.open_ str
+            let len = Str.length s0
+            let mutable wide = 0L
+            let mutable change = 0L
+            let mutable i = 0L
+            while i + 4L <= len do
+                let w = load64i (s0 + 4L + i * 2L)
+                wide <- wide ||| (w &&& 0xFF80FF80FF80FF80L)
+                change <- change ||| ((w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L)
+                i <- i + 4L
+            while i < len do
+                let ch = Str.get s0 i
+                if ch >= 0x80L then wide <- 1L
+                elif ch >= 97L && ch <= 122L then change <- 1L
+                i <- i + 1L
+            if wide <> 0L then fsharp_dotnet_string_case str 1L
+            elif change = 0L then str
+            else
+                let out = Str.create len
+                let s = Str.open_ str
+                let mutable j = 0L
+                while j + 4L <= len do
+                    let w = load64i (s + 4L + j * 2L)
+                    let m = (w + 0x001F001F001F001FL) &&& ~~~(w + 0x0005000500050005L) &&& 0x0080008000800080L
+                    store64i (out + 4L + j * 2L) (w &&& ~~~(m >>> 2)) |> ignore
+                    j <- j + 4L
+                while j < len do
+                    let ch = Str.get s j
+                    Str.set out j (if ch >= 97L && ch <= 122L then ch - 32L else ch)
+                    j <- j + 1L
+                Str.finish out
 
         let fsharp_string_ordinal_ignore_case_fold (str: Val) = fsharp_dotnet_string_case str 2L
 
